@@ -17,18 +17,20 @@ observed on a real system stays open here and *verify* in the design document.
 
 - [x] Every [CI lane](release.md#continuous-integration) passed on the release commit (`c3e2147`).
 - [x] The release workflow produced and verified every archive, checksum and provenance file and the notarized macOS disk image, and the signed update envelope verified with the compiled release key.
-- [ ] The envelope refresh workflow ran once by hand and once on its schedule.
+- Envelope refresh: not run for 0.1.0; 0.2.0 replaced it as the latest release first, and the refresh only renews the latest one.
 
 The native checks below were not completed before 0.1.0 was published. They
-carry over to 0.2.0.
+carried over to 0.2.0.
 
-## Release 0.2.0
+## Release 0.2.0 (published 2026-11-28)
 
 The first release that existing installations receive through the updater, so
 the update checks run from an installed 0.1.0.
 
-- [ ] Every [CI lane](release.md#continuous-integration) passed on the release commit.
-- [ ] The release workflow produced and verified every archive, checksum and provenance file and the notarized macOS disk image, and the signed update envelope verified with the compiled release key.
+- [x] Every [CI lane](release.md#continuous-integration) passed on the release commit (`5eed8f1`), and a manual release dry run passed on all four platforms.
+- [x] The release workflow produced and verified every archive, checksum and provenance file and the notarized macOS disk image (build 300000007), and the signed update envelope verified with the compiled release key.
+- [x] The envelope refresh workflow ran once by hand after publication and replaced the envelope with new dates and the same build.
+- [ ] The envelope refresh workflow ran on its schedule.
 - [ ] Each final archive installed and ran on a clean instance of its supported OS.
 - [ ] On macOS, the notarized DMG downloaded in Safari, dragged to Applications in Finder, ejected and opened from Applications as a standard user passed Gatekeeper without translocation, and running directly from the mounted image was refused for agent registration and updates.
 - [ ] A synthetic recording captured, saved and played the expected tracks.
@@ -37,5 +39,8 @@ the update checks run from an installed 0.1.0.
 - [ ] Each platform updated from an installed 0.1.0 through the in-app updater, then passed the rollback and recovery rehearsal.
 - [ ] Each platform passed a native uninstall, including the refusal and retry cases in the [release checklist](release.md#publication-checklist).
 - [ ] The published archives and update artifacts matched the verified exact hashes.
+
+The open native checks were not completed before 0.2.0 was published either. They
+carry over to the next release.
 
 See [release.md](release.md#publication-checklist) for the publication checklist.
