@@ -196,19 +196,26 @@ impl SettingsView {
             let automatic = threshold_percent(naming.auto_name.expect("preset automatic naming"));
             let suggest = threshold_percent(naming.suggest.expect("preset suggestion"));
             let lead = threshold_percent(naming.margin.expect("preset minimum lead"));
-            choices = choices.option(kit::radio_option(
-                id,
-                format!("{label} · name automatically at {automatic}, suggest at {suggest}, minimum lead {lead}"),
-                selected == preset,
-                !busy,
-                cx,
-                move |view, window, cx| {
-                    if view.speaker_naming.saved == naming {
-                        view.speaker_naming.reset(window, cx);
-                    }
-                    view.save_speaker_naming(naming, cx);
-                },
-            ));
+            let facts = format!(
+                "Name automatically at {automatic}, suggest at {suggest}, minimum lead {lead}"
+            );
+            choices = choices.option(
+                kit::radio_option(
+                    id,
+                    label,
+                    selected == preset,
+                    !busy,
+                    cx,
+                    move |view, window, cx| {
+                        if view.speaker_naming.saved == naming {
+                            view.speaker_naming.reset(window, cx);
+                        }
+                        view.save_speaker_naming(naming, cx);
+                    },
+                )
+                .accessibility_label(format!("{label} · {}", facts.to_lowercase()))
+                .details(muted(format!("{id}-details"), facts, cx)),
+            );
         }
         choices = choices.option(
             kit::radio_option(
