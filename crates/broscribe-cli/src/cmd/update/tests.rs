@@ -108,6 +108,7 @@ struct AgentModel {
     last_fence: u64,
     /// `(fence, durable, holder connection)`.
     held: Option<(u64, bool, u64)>,
+    status_unavailable: bool,
     calls: Vec<Call>,
     /// The IPC protocol it speaks; any other than this crate's refuses
     /// every request in its own protocol, as a real agent of it does.
@@ -128,6 +129,9 @@ impl AgentModel {
                 "build":self.build.map(|build| json!({"build":build,"target":TARGET})),
                 "mode":"normal", "readiness":"normal_operational",
             })),
+            Call::Status if self.status_unavailable => {
+                Err(IpcError::new(IpcError::BUSY, "synthetic status failure"))
+            }
             Call::Status => Ok(json!({
                 "pid": self.pid,
                 "version": VERSION,
@@ -1267,6 +1271,44 @@ fn status_reports_the_same_durable_admission_while_the_agent_restarts() {
     std::fs::write(&record, b"invalid").unwrap();
     assert_eq!(status(&world)["running"], Value::Null);
     assert_eq!(std::fs::read(&record).unwrap(), b"invalid");
+}
+
+#[test]
+fn status_reports_the_durable_admission_when_the_agent_status_query_fails() {
+    use broscribe_ipc::InstallHold;
+    use broscribe_ipc::install_admission::Persisted;
+
+    let mut world = World::new();
+    world.enable();
+    world.start_agent().model().status_unavailable = true;
+    let record = Persisted::path(&world.data_dir());
+    let hold = InstallHold {
+        fence: 4,
+        durable: true,
+    };
+    broscribe_core::fsutil::write_json_atomic(
+        &record,
+        &Persisted {
+            last_fence: hold.fence,
+            held: Some(hold),
+        },
+    )
+    .unwrap();
+
+    let (exit, value) = world.run(&["update", "status"]);
+    assert_eq!(exit, 0, "{value}");
+    assert_eq!(value["update"]["state"], "idle");
+    assert_eq!(
+        value["agent"],
+        json!({
+            "running": null, "code": "busy", "message": "synthetic status failure",
+            "install": hold,
+        })
+    );
+    assert_eq!(
+        Persisted::load(&world.data_dir()).unwrap().unwrap().held,
+        Some(hold)
+    );
 }
 
 #[test]

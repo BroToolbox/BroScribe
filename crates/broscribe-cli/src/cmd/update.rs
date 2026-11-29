@@ -745,6 +745,13 @@ fn settle_handoff(ctx: &Ctx<'_>) -> Result<()> {
 
 // ---- status, check, download, discard ----
 
+fn persisted_durable_hold(data_dir: &Path) -> Result<Option<InstallHold>> {
+    // Only confirmed holds survive an agent restart.
+    Ok(Persisted::load(data_dir)?
+        .and_then(|record| record.held)
+        .filter(|hold| hold.durable))
+}
+
 fn status(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
     let data_dir = ctx.data_dir().to_path_buf();
@@ -765,18 +772,17 @@ fn status(ctx: &mut Ctx<'_>) -> Result<()> {
         Ok(Some(state)) => json!({
             "running": true, "pid": state.pid, "version": state.version, "install": state.install,
         }),
-        Ok(None) => match Persisted::load(&data_dir) {
-            Ok(record) => {
-                // Only a confirmed hold survives its agent. Reading the record
-                // here also covers a restart between the probe and this read.
-                let install = record
-                    .and_then(|record| record.held)
-                    .filter(|hold| hold.durable);
-                json!({ "running": false, "install": install })
-            }
+        Ok(None) => match persisted_durable_hold(&data_dir) {
+            Ok(install) => json!({ "running": false, "install": install }),
             Err(e) => json!({ "running": null, "code": e.code(), "message": e.to_string() }),
         },
-        Err(e) => json!({ "running": null, "code": e.code(), "message": e.to_string() }),
+        Err(e) => {
+            let mut agent = json!({ "running": null, "code": e.code(), "message": e.to_string() });
+            if let Ok(Some(install)) = persisted_durable_hold(&data_dir) {
+                agent["install"] = json!(install);
+            }
+            agent
+        }
     };
     let runner = RunnerReport::load(&data_dir)?;
     if !ctx.json

@@ -158,6 +158,8 @@ pub struct UpdateSnapshot {
     pub installed: Option<Release>,
     /// Unknown when the local agent query failed.
     pub agent_running: Option<bool>,
+    /// Status can establish release only with a known agent state and an install field.
+    admission_known: bool,
     /// The agent holds an install admission: nothing can record.
     pub admission_held: bool,
     pub admission_in_progress: bool,
@@ -193,6 +195,9 @@ pub fn parse_status(value: &Value) -> UpdateSnapshot {
     let runner = value["runner"]["outcome"]
         .as_object()
         .map(|_| runner_text(&value["runner"]));
+    let agent = &value["agent"];
+    let agent_running = agent["running"].as_bool();
+    let install = agent.get("install");
     UpdateSnapshot {
         state,
         enabled: settings["enabled"].as_bool().unwrap_or(false),
@@ -201,9 +206,11 @@ pub fn parse_status(value: &Value) -> UpdateSnapshot {
             && settings["trusted_keys"].as_u64().unwrap_or(0) > 0,
         signer_pin: settings["signer"].as_str().map(str::to_owned),
         installed: Release::from_value(&value["installed"]),
-        agent_running: value["agent"]["running"].as_bool(),
-        admission_held: value["agent"]["install"].is_object(),
-        admission_in_progress: value["agent"]["install"]["durable"].as_bool() == Some(false),
+        agent_running,
+        admission_known: agent_running.is_some()
+            && install.is_some_and(|install| install.is_null() || install.is_object()),
+        admission_held: install.is_some_and(Value::is_object),
+        admission_in_progress: agent["install"]["durable"].as_bool() == Some(false),
         handed_off: !value["handed_off"].is_null(),
         runner,
     }
@@ -760,10 +767,8 @@ impl UpdateNotices {
 
     pub(crate) fn set_update_state(&mut self, snapshot: &UpdateSnapshot, cx: &mut Context<Self>) {
         let hold = UpdateHold::of(snapshot).or_else(|| {
-            // A failed agent query cannot establish that admission ended.
-            self.hold
-                .clone()
-                .filter(|_| snapshot.agent_running.is_none())
+            // Failed queries and legacy status replies cannot establish release.
+            self.hold.clone().filter(|_| !snapshot.admission_known)
         });
         let installed = snapshot.installed.as_ref().map(|release| release.build);
         let staged = match &snapshot.state {
@@ -965,16 +970,12 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                 .background_executor()
                 .spawn(async move { Config::load(&data_dir) })
                 .await;
-            let Ok((operation_running, retry_status)) = view.read_with(cx, |view, cx| {
+            let Ok((operation_running, retry_status)) = view.read_with(cx, |view, _| {
                 (
                     view.operation_running(),
                     view.status_message.is_some()
                         || view.snapshot.as_ref().is_some_and(|snapshot| {
-                            snapshot.settings_revision.is_none()
-                                // A successful status may still leave a cached hold unresolved.
-                                || (snapshot.agent_running.is_none()
-                                    && view.notices.read(cx).holding()
-                                    && UpdateHold::of(snapshot).is_none())
+                            snapshot.settings_revision.is_none() || !snapshot.admission_known
                         }),
                 )
             }) else {
@@ -1439,6 +1440,7 @@ impl UpdateView {
                 };
                 self.notices.update(cx, |notices, cx| {
                     notices.notice_ready = !recording
+                        && snapshot.admission_known
                         && !matches!(
                             snapshot.state,
                             UpdateState::Off | UpdateState::Unavailable { .. }
@@ -1860,6 +1862,11 @@ impl UpdateView {
                         "update_restored_agent_start_required",
                     ) => {
                         self.restart = Some(Restart::Relaunch);
+                        self.notices.update(cx, |notices, cx| {
+                            // The restored build is in place and its admission is still held.
+                            notices.hold = Some(UpdateHold::Held { handed_off: false });
+                            cx.notify();
+                        });
                         "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.".into()
                     }
                     _ => refusal_text(&e),
@@ -4495,6 +4502,89 @@ exit 1"#,
 
     #[cfg(unix)]
     #[gpui::test]
+    fn agent_refusals_keep_recovery_visible_after_a_legacy_rollback(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["update"] = staged(10, 11);
+        status["update"]["state"] = json!("awaiting_confirmation");
+        status["agent"] = json!({"running": false, "install": {"fence": 4, "durable": true}});
+        std::fs::write(&path, status.to_string()).unwrap();
+        write_check_offer(dir.path(), 12);
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        let recovery = "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.";
+        for (step, code, expected, refusal, restart) in [
+            (
+                Step::Confirm,
+                "update_agent_registration_required",
+                "Recording stays off. Start or set up BroScribe Agent from the installed copy, approve it in System Settings if asked, then choose Keep this version again.",
+                Some("Approve it in System Settings"),
+                None,
+            ),
+            (
+                Step::Confirm,
+                "update_agent_unproven",
+                "Couldn't keep this version. The agent did not prove its build. Recording stays off.",
+                Some("Restart the installed BroScribe and choose Finish recovery."),
+                None,
+            ),
+            (
+                Step::Rollback,
+                "update_restored_agent_start_required",
+                recovery,
+                None,
+                Some(Restart::Relaunch),
+            ),
+        ] {
+            let error = CliError::answered(code, "The agent did not prove its build.");
+            if let Some(refusal) = refusal {
+                assert!(refusal_text(&error).contains(refusal));
+            } else {
+                // The restored 0.2.0 CLI now answers the post-rollback refresh.
+                status["agent"] = json!({"running": false});
+                status["update"] = json!({"state": "idle"});
+                status["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("revision");
+                status["installed"]["version"] = json!("0.2.0");
+                std::fs::write(&path, status.to_string()).unwrap();
+            }
+            view.update(cx, |view, cx| view.finished(step, Err(error), cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.message(), Some(&(true, expected.into())));
+                assert_eq!(view.restart(), restart);
+                let notices = view.notices.read(cx);
+                assert!(notices.holding());
+                assert_eq!(notices.offer().unwrap().release.build, 12);
+                assert!(notices.visible_offer(false).is_none());
+                assert!(view.banner_state(cx).unwrap().available.is_none());
+            });
+        }
+
+        view.read_with(cx, |view, cx| {
+            let snapshot = view.snapshot().unwrap();
+            assert_eq!(snapshot.agent_running, Some(false));
+            assert_eq!(snapshot.state, UpdateState::Idle);
+            assert!(!snapshot.admission_known);
+            assert_eq!(view.message(), Some(&(true, recovery.into())));
+            assert_eq!(view.restart(), Some(Restart::Relaunch));
+            assert!(view.notices.read(cx).notice_deferred(false));
+            assert!(view.notices.read(cx).visible_offer(false).is_none());
+            let banner = view.banner_state(cx).unwrap();
+            assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
+            assert_eq!(banner.message.as_ref(), view.message());
+            assert!(banner.available.is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
     fn background_controls_keep_the_status_revision_across_external_enable(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -4749,6 +4839,91 @@ exit 1"#,
         assert!(!notices.read_with(cx, |notices, _| notices.holding()));
         assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
         assert!(notifier.actions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn assert_cold_start_defers_offers_until_agent_status_recovers(
+        cx: &mut gpui::TestAppContext,
+        durable_hold: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = write_synthetic_cli(dir.path());
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["agent"] = json!({"running": null, "code": "busy"});
+        if durable_hold {
+            status["agent"]["install"] = json!({"fence": 4, "durable": true});
+        }
+        std::fs::write(&path, status.to_string()).unwrap();
+        write_check_offer(dir.path(), 11);
+
+        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, _host, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, _) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, host, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let notices = view.notices.read(cx);
+            assert_eq!(notices.holding(), durable_hold);
+            assert!(notices.notice_deferred(false));
+            assert_eq!(notices.verified_notice(cx).unwrap().1.build, 11);
+            assert!(notices.visible_offer(false).is_none());
+            assert!(
+                view.banner_state(cx)
+                    .and_then(|banner| banner.available)
+                    .is_none()
+            );
+        });
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        let reads = ran(dir.path(), "update status");
+
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        status["agent"] = json!({"running": true, "install": null});
+        std::fs::write(&path, status.to_string()).unwrap();
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 2);
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert_eq!(
+            view.read_with(cx, |view, cx| view
+                .banner_state(cx)
+                .unwrap()
+                .available
+                .unwrap()
+                .build),
+            11
+        );
+        let posted = notifier.actions.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].id.ends_with("-11"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cold_start_defers_offers_when_a_failed_agent_query_reports_a_durable_hold(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert_cold_start_defers_offers_until_agent_status_recovers(cx, true);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cold_start_defers_offers_when_a_failed_agent_query_reports_no_hold(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert_cold_start_defers_offers_until_agent_status_recovers(cx, false);
     }
 
     #[cfg(unix)]
@@ -5279,7 +5454,7 @@ esac
             "settings": { "enabled": update["state"] != "off", "feed_configured": true,
                           "revision": 3, "trusted_keys": 1, "signer": "TEAMID1234" },
             "update": update,
-            "agent": { "running": true }, "handed_off": null, "runner": null,
+            "agent": { "running": true, "install": null }, "handed_off": null, "runner": null,
             "installed": identity(10),
         });
         std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
