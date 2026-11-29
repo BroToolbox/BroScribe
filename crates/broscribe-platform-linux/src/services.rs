@@ -343,6 +343,7 @@ type ActionCallback = Arc<dyn Fn(NotificationAction) + Send + Sync>;
 /// `notify_actionable` returned `Pending` (the convention the app shares
 /// with macOS): the server accepted `Notify`, or the prompt cannot be shown.
 const DELIVERED: &str = "__delivered";
+const DELIVERED_WITHOUT_OPEN: &str = "__delivered_without_open";
 const DENIED: &str = "__denied";
 /// How long an action listener lives; the server is asked to expire the
 /// prompt itself sooner ([`EXPIRY_MS`]).
@@ -539,7 +540,7 @@ impl NotificationServer for ZbusServer {
 }
 
 /// Starts one prompt's I/O thread; the caller learns the outcome through
-/// `callback` ([`DELIVERED`], [`DENIED`] or an action).
+/// `callback` ([`DELIVERED`], [`DELIVERED_WITHOUT_OPEN`], [`DENIED`] or an action).
 fn spawn_delivery<S, C, F>(
     registry: &Arc<Registry>,
     notification: Notification,
@@ -622,10 +623,9 @@ async fn deliver<S: NotificationServer>(
         return deny();
     };
     if registry.is_current(&id, generation) {
-        // Keep the native notice informational. If it also had no explicit
-        // buttons, offer its missing Open action through the in-app fallback.
+        // Report the visible post and let the host offer the missing action.
         report(if open_in_app && notification.actions.is_empty() {
-            DENIED
+            DELIVERED_WITHOUT_OPEN
         } else {
             DELIVERED
         });
@@ -692,7 +692,7 @@ impl Notifier for LinuxNotifier {
             .map(|_| ())
     }
     /// Returns `Pending` at once; the outcome reaches `callback` as
-    /// [`DELIVERED`] or [`DENIED`], then any chosen action.
+    /// [`DELIVERED`], [`DELIVERED_WITHOUT_OPEN`] or [`DENIED`], then any chosen action.
     fn notify_actionable(
         &self,
         notification: Notification,
@@ -1807,7 +1807,7 @@ mod tests {
     }
 
     #[test]
-    fn a_server_without_body_activation_posts_an_actionless_notice_and_keeps_fallback() {
+    fn a_server_without_body_activation_reports_visible_delivery() {
         let registry = Arc::new(Registry::default());
         let log = ServerLog::default();
         let (mut fake, signal) = server(&log, 7);
@@ -1826,7 +1826,10 @@ mod tests {
             WAIT * 12,
         )
         .unwrap();
-        assert_eq!(outcomes.recv_timeout(WAIT).unwrap().action, DENIED);
+        assert_eq!(
+            outcomes.recv_timeout(WAIT).unwrap().action,
+            DELIVERED_WITHOUT_OPEN
+        );
         signal
             .unbounded_send(ServerSignal::Action(7, "default".into()))
             .unwrap();

@@ -552,7 +552,11 @@ pub(crate) enum UpdateCmd {
     Status,
     /// Fetch and verify the signed release envelope: offers a newer build
     /// for this installation; downloads nothing.
-    Check,
+    Check {
+        /// Fence an app check to the same feed, channel and trusted keys.
+        #[arg(long, hide = true)]
+        expect_feed_scope: Option<String>,
+    },
     /// Download, verify and stage the offered build; nothing is replaced.
     Download,
     /// Delete the staged download.

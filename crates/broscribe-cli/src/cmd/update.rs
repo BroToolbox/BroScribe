@@ -47,6 +47,7 @@ use std::time::{Duration, Instant};
 
 use broscribe_core::config::{CONFIG_STALE, Config, UpdateSettings};
 use broscribe_core::{Error, Result, fsutil};
+use broscribe_ipc::install_admission::Persisted;
 use broscribe_ipc::{AgentBuild, Call, DaemonState, InstallHold, IpcError, PROTOCOL_VERSION};
 use broscribe_platform::paths::ENV_DATA_DIR;
 use broscribe_platform::update::{
@@ -134,7 +135,7 @@ impl UpdateDeps {
 pub(super) fn run(ctx: &mut Ctx<'_>, action: UpdateCmd) -> Result<()> {
     match action {
         UpdateCmd::Status => status(ctx),
-        UpdateCmd::Check => check(ctx),
+        UpdateCmd::Check { expect_feed_scope } => check(ctx, expect_feed_scope.as_deref()),
         UpdateCmd::Download => download(ctx),
         UpdateCmd::Discard => discard(ctx),
         // clap requires `--yes` or `--expectation-stdin` for both.
@@ -744,6 +745,13 @@ fn settle_handoff(ctx: &Ctx<'_>) -> Result<()> {
 
 // ---- status, check, download, discard ----
 
+fn persisted_durable_hold(data_dir: &Path) -> Result<Option<InstallHold>> {
+    // Only confirmed holds survive an agent restart.
+    Ok(Persisted::load(data_dir)?
+        .and_then(|record| record.held)
+        .filter(|hold| hold.durable))
+}
+
 fn status(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
     let data_dir = ctx.data_dir().to_path_buf();
@@ -764,8 +772,17 @@ fn status(ctx: &mut Ctx<'_>) -> Result<()> {
         Ok(Some(state)) => json!({
             "running": true, "pid": state.pid, "version": state.version, "install": state.install,
         }),
-        Ok(None) => json!({ "running": false }),
-        Err(e) => json!({ "running": null, "code": e.code(), "message": e.to_string() }),
+        Ok(None) => match persisted_durable_hold(&data_dir) {
+            Ok(install) => json!({ "running": false, "install": install }),
+            Err(e) => json!({ "running": null, "code": e.code(), "message": e.to_string() }),
+        },
+        Err(e) => {
+            let mut agent = json!({ "running": null, "code": e.code(), "message": e.to_string() });
+            if let Ok(Some(install)) = persisted_durable_hold(&data_dir) {
+                agent["install"] = json!(install);
+            }
+            agent
+        }
     };
     let runner = RunnerReport::load(&data_dir)?;
     if !ctx.json
@@ -781,6 +798,7 @@ fn status(ctx: &mut Ctx<'_>) -> Result<()> {
     }
     let value = json!({
         "settings": {
+            "revision": config.revision(),
             "enabled": settings.enabled,
             "feed_configured": true,
             "source": update_source(settings),
@@ -831,7 +849,7 @@ fn offer_value(offer: &UpdateOffer, pin: Option<&str>) -> Value {
     })
 }
 
-fn check(ctx: &mut Ctx<'_>) -> Result<()> {
+fn check(ctx: &mut Ctx<'_>, expected_scope: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let data_dir = ctx.data_dir().to_path_buf();
     let deps = ctx.deps;
@@ -842,6 +860,12 @@ fn check(ctx: &mut Ctx<'_>) -> Result<()> {
         &config.updates,
         transport.as_ref(),
     )?;
+    if expected_scope.is_some_and(|scope| scope != updater.feed_scope()) {
+        return Err(Error::Service {
+            code: CONFIG_STALE,
+            message: "the update source changed before the check started".into(),
+        });
+    }
     updater.track_seen_profiles(discover_update_profiles(ctx)?.0);
     let value = match with_inventory_warnings(ctx, &mut updater, |updater| {
         updater.check(Utc::now(), &Cancel::new())

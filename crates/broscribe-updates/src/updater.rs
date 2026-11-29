@@ -1226,10 +1226,9 @@ impl<'a> Updater<'a> {
         self.verify_staged_payload(journal, incoming)
     }
 
-    fn feed_scope(&self) -> String {
-        self.config
-            .anchors
-            .feed_scope(&self.config.feed_url, &self.config.channel)
+    /// The feed scope for the configuration this updater actually opened.
+    pub fn feed_scope(&self) -> String {
+        self.config.feed_scope()
     }
 
     fn highest_seen(&self) -> Result<u64> {

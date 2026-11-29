@@ -7,6 +7,16 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.3.0] - 2026-11-29
 
+### Added
+
+- **Update notices.** With automatic checks on, BroScribe checks for a signed
+  update every 6 hours, counting time the computer was asleep, and retries a
+  failed check after an hour. A newer build shows a banner in the main window
+  and one system notification; both wait until recording ends. The banner opens
+  **Settings → Updates**, and so does clicking the notification where the
+  desktop supports it. **Later** hides the banner until a newer build arrives.
+  Downloading and installing still wait for your confirmation.
+
 ### Fixed
 
 - macOS updates start BroScribe Agent from the installed app after replacing

@@ -14,9 +14,33 @@ use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Ta
 
 use crate::daemon::{DaemonClient, DaemonEvent};
 use crate::state::AppState;
+use crate::ui_state;
+use crate::views::update::UpdateNotices;
 
 const MAIN_WINDOW_CLOSED: &str = "window-closed";
 const PANEL_CLOSED_WHILE_RECORDING: &str = "still-recording";
+const UPDATE_AVAILABLE_PREFIX: &str = "update-available-";
+
+fn is_update_notice(id: &str) -> bool {
+    let Some(suffix) = id.strip_prefix(UPDATE_AVAILABLE_PREFIX) else {
+        return false;
+    };
+    let build = if let Some((scope, build)) = suffix.split_once('-') {
+        if scope.len() != 64
+            || !scope
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return false;
+        }
+        build
+    } else {
+        suffix
+    };
+    build
+        .parse::<u64>()
+        .is_ok_and(|number| number.to_string() == build)
+}
 
 #[derive(Clone, Debug)]
 pub enum NotificationEvent {
@@ -27,6 +51,7 @@ pub enum NotificationEvent {
     OpenRecording(String),
     OpenLibrary,
     OpenIntegrations(String),
+    OpenUpdates,
 }
 
 #[derive(Default)]
@@ -108,6 +133,10 @@ impl FallbackState {
         }
     }
     pub fn denied(&mut self, id: &str) -> bool {
+        // Update offers already have a dismissible banner in the main window.
+        if id.starts_with(UPDATE_AVAILABLE_PREFIX) {
+            return false;
+        }
         if let Some(request) = self.pending.get(id)
             && self.fallbacks.get(id) != Some(request)
         {
@@ -129,14 +158,45 @@ impl FallbackState {
     }
 }
 
+enum UpdateDelivery {
+    Saving {
+        _task: Task<()>,
+    },
+    Claimed,
+    Pending,
+    Finished,
+    RetryAfterCheck {
+        checked_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+}
+
+struct UpdateDeliveryClaim {
+    id: String,
+    scope: String,
+    build: u64,
+    delivery: UpdateDelivery,
+}
+
+struct DeliveredUpdate {
+    scope: String,
+    build: u64,
+    previous: Option<u64>,
+}
+
+struct Delivery {
+    serial: u64,
+    update: Option<DeliveredUpdate>,
+}
+
 pub struct NotificationHost {
     state: FallbackState,
     pub fallbacks: BTreeMap<String, NotificationRequest>,
     daemon: Entity<DaemonClient>,
     notifier: Box<dyn Notifier>,
-    callbacks: mpsc::UnboundedSender<(u64, NotificationAction)>,
+    callbacks: mpsc::UnboundedSender<(Option<u64>, NotificationAction)>,
+    update_claim: Option<UpdateDeliveryClaim>,
     delivery_serial: u64,
-    deliveries: BTreeMap<String, u64>,
+    deliveries: BTreeMap<String, Delivery>,
     app_state: Option<gpui::WeakEntity<AppState>>,
     data_dir: PathBuf,
     caption_session: Option<String>,
@@ -192,7 +252,11 @@ impl NotificationHost {
         data_dir: PathBuf,
         cx: &mut App,
     ) -> Entity<Self> {
-        let (callbacks, mut rx) = mpsc::unbounded::<(u64, NotificationAction)>();
+        let (callbacks, mut rx) = mpsc::unbounded::<(Option<u64>, NotificationAction)>();
+        let retained = callbacks.clone();
+        notifier.set_unmatched_action_handler(Arc::new(move |action| {
+            let _ = retained.unbounded_send((None, action));
+        }));
         cx.new(|cx: &mut Context<Self>| {
             let subscription =
                 cx.subscribe(&daemon, |this, _, event: &DaemonEvent, cx| match event {
@@ -243,11 +307,40 @@ impl NotificationHost {
                 while let Some((serial, action)) = rx.next().await {
                     if this
                         .update(cx, |this, cx| {
-                            if this.deliveries.get(&action.id) != Some(&serial) {
+                            let Some(serial) = serial else {
+                                if action.action == "open" && is_update_notice(&action.id) {
+                                    this.act(&action.id, "open", cx);
+                                }
+                                return;
+                            };
+                            if this.delivery_serial(&action.id) != Some(serial) {
                                 return;
                             }
+                            if let Some(claim) = &mut this.update_claim
+                                && claim.id == action.id
+                                && matches!(claim.delivery, UpdateDelivery::Pending)
+                            {
+                                let post_failed = action.action == "__post_failed";
+                                claim.delivery = if post_failed {
+                                    UpdateDelivery::RetryAfterCheck {
+                                        checked_at: UpdateNotices::current(cx)
+                                            .and_then(|notices| notices.verified_check_at(cx)),
+                                    }
+                                } else {
+                                    UpdateDelivery::Finished
+                                };
+                                ui_state::finish_update_claim(
+                                    cx,
+                                    &claim.scope,
+                                    claim.build,
+                                    !post_failed && action.action != "__denied",
+                                );
+                            }
                             match action.action.as_str() {
-                                "__denied" => {
+                                "__denied" | "__post_failed" | "__delivered_without_open" => {
+                                    if action.action == "__denied" {
+                                        this.update_delivery_failed(&action.id, cx);
+                                    }
                                     if this.state.denied(&action.id) {
                                         this.changed(cx);
                                     }
@@ -272,6 +365,7 @@ impl NotificationHost {
                 daemon,
                 notifier,
                 callbacks,
+                update_claim: None,
                 delivery_serial: 0,
                 deliveries: BTreeMap::new(),
                 app_state: None,
@@ -305,6 +399,154 @@ impl NotificationHost {
     }
     pub fn follow_meeting_focus(&mut self, state: &Entity<AppState>) {
         self.app_state = Some(state.downgrade());
+    }
+
+    pub fn follow_update_offers(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
+        self.follow_meeting_focus(state);
+        let notices = UpdateNotices::global(cx);
+        cx.observe(&notices, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
+        cx.observe(&self.daemon, |this, _, cx| this.post_update_if_ready(cx))
+            .detach();
+        self.post_update_if_ready(cx);
+    }
+
+    fn post_update_if_ready(&mut self, cx: &mut Context<Self>) {
+        let Some(notices) = UpdateNotices::current(cx) else {
+            return;
+        };
+        let daemon = self.daemon.read(cx);
+        let deferred = notices
+            .notice_deferred(daemon.record_start_pending() || daemon.panel.recording.is_some());
+        let offer = notices.verified_notice(cx).map(|(scope, release)| {
+            let id = format!("{UPDATE_AVAILABLE_PREFIX}{scope}-{}", release.build);
+            (id, scope.to_owned(), release.clone())
+        });
+        let seen = notices
+            .saved_notice(cx)
+            .and_then(|state| state.notified_build);
+        let checked_at = notices.verified_check_at(cx);
+
+        let Some((id, scope, release)) = offer.filter(|_| !deferred) else {
+            // The claim remains retryable while delivery is deferred.
+            if let Some(claim) = self.update_claim.as_mut()
+                && matches!(claim.delivery, UpdateDelivery::Pending)
+            {
+                claim.delivery = UpdateDelivery::Claimed;
+                let id = claim.id.clone();
+                self.dismiss(&id, cx);
+            }
+            return;
+        };
+        if self.update_claim.as_ref().is_some_and(|claim| {
+            claim.id != id
+                || match claim.delivery {
+                    UpdateDelivery::Finished => false,
+                    UpdateDelivery::RetryAfterCheck {
+                        checked_at: failed_at,
+                    } => checked_at.is_some() && checked_at != failed_at,
+                    _ => !ui_state::update_claim_is_current(cx, &scope, release.build),
+                }
+        }) && let Some(claim) = self.update_claim.take()
+        {
+            if matches!(claim.delivery, UpdateDelivery::Pending) {
+                self.dismiss(&claim.id, cx);
+            }
+            ui_state::finish_update_claim(cx, &claim.scope, claim.build, false);
+        }
+
+        if let Some(claim) = &self.update_claim {
+            if !matches!(claim.delivery, UpdateDelivery::Claimed) {
+                return;
+            }
+            let delivery = self.submit(
+                NotificationRequest {
+                    id: id.clone(),
+                    title: format!("BroScribe {} is available", release.version),
+                    body: "Open Settings to download it. Installation needs your confirmation."
+                        .into(),
+                    actions: Vec::new(),
+                    meeting_id: None,
+                },
+                cx,
+            );
+            if delivery == NotificationDelivery::Delivered {
+                self.deliveries.get_mut(&id).unwrap().update = Some(DeliveredUpdate {
+                    scope: scope.clone(),
+                    build: release.build,
+                    previous: seen,
+                });
+            }
+            self.update_claim.as_mut().unwrap().delivery = match delivery {
+                NotificationDelivery::Pending => UpdateDelivery::Pending,
+                NotificationDelivery::Delivered | NotificationDelivery::Denied => {
+                    ui_state::finish_update_claim(
+                        cx,
+                        &scope,
+                        release.build,
+                        delivery == NotificationDelivery::Delivered,
+                    );
+                    UpdateDelivery::Finished
+                }
+            };
+        } else if seen.is_none_or(|build| build < release.build) {
+            let save = ui_state::claim_update_notice(cx, &scope, release.build);
+            let task = cx.spawn(async move |this, cx| {
+                let saved = save.await;
+                this.update(cx, |this, cx| {
+                    if let Some(claim) = &mut this.update_claim {
+                        claim.delivery = if saved {
+                            UpdateDelivery::Claimed
+                        } else {
+                            ui_state::finish_update_claim(cx, &claim.scope, claim.build, false);
+                            UpdateDelivery::RetryAfterCheck { checked_at }
+                        };
+                    }
+                    this.post_update_if_ready(cx);
+                })
+                .ok();
+            });
+            self.update_claim = Some(UpdateDeliveryClaim {
+                id,
+                scope,
+                build: release.build,
+                delivery: UpdateDelivery::Saving { _task: task },
+            });
+        }
+    }
+
+    fn delivery_serial(&self, id: &str) -> Option<u64> {
+        self.deliveries.get(id).map(|delivery| delivery.serial)
+    }
+
+    fn update_delivery_failed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(update) = self
+            .deliveries
+            .get_mut(id)
+            .and_then(|delivery| delivery.update.take())
+        else {
+            return;
+        };
+        // A newer delivery may have been posted before this failure arrived.
+        // If it also fails, it should restore the last surviving delivery.
+        for delivery in self
+            .deliveries
+            .values_mut()
+            .filter_map(|entry| entry.update.as_mut())
+        {
+            if delivery.scope == update.scope && delivery.previous == Some(update.build) {
+                delivery.previous = update.previous;
+            }
+        }
+        ui_state::undo_update_delivery(cx, &update.scope, update.build, update.previous);
+        if let Some(claim) = &mut self.update_claim
+            && claim.id == id
+        {
+            claim.delivery = UpdateDelivery::RetryAfterCheck {
+                checked_at: UpdateNotices::current(cx)
+                    .and_then(|notices| notices.verified_check_at(cx)),
+            };
+        }
     }
 
     fn post(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
@@ -349,10 +591,7 @@ impl NotificationHost {
     }
 
     fn post_new(&mut self, request: NotificationRequest, cx: &mut Context<Self>) {
-        self.delivery_serial += 1;
-        let serial = self.delivery_serial;
-        self.deliveries.insert(request.id.clone(), serial);
-        self.submit(request, serial, cx);
+        self.submit(request, cx);
     }
 
     /// A new generation for the same meeting and target replaces the previous
@@ -442,7 +681,20 @@ impl NotificationHost {
             cx,
         );
     }
-    fn submit(&mut self, request: NotificationRequest, serial: u64, cx: &mut Context<Self>) {
+    fn submit(
+        &mut self,
+        request: NotificationRequest,
+        cx: &mut Context<Self>,
+    ) -> NotificationDelivery {
+        self.delivery_serial += 1;
+        let serial = self.delivery_serial;
+        self.deliveries.insert(
+            request.id.clone(),
+            Delivery {
+                serial,
+                update: None,
+            },
+        );
         let notification = Notification {
             id: request.id.clone(),
             title: request.title.clone(),
@@ -451,6 +703,7 @@ impl NotificationHost {
             opens_on_click: request.meeting_id.is_some()
                 || request.id == MAIN_WINDOW_CLOSED
                 || request.id == PANEL_CLOSED_WHILE_RECORDING
+                || request.id.starts_with(UPDATE_AVAILABLE_PREFIX)
                 || request.id == crate::views::panel::OVERLAY_NOTICE_ID
                 || request.id.starts_with("failed-")
                 || request.is_recording_prompt(),
@@ -471,7 +724,7 @@ impl NotificationHost {
             .notify_actionable(
                 notification,
                 Arc::new(move |action| {
-                    let _ = callbacks.unbounded_send((serial, action));
+                    let _ = callbacks.unbounded_send((Some(serial), action));
                 }),
             )
             .unwrap_or_else(|error| {
@@ -482,6 +735,7 @@ impl NotificationHost {
         if self.state.delivered(request, delivery) || ask {
             self.changed(cx);
         }
+        delivery
     }
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.fallbacks = self.state.fallbacks.clone();
@@ -507,6 +761,11 @@ impl NotificationHost {
         self.dismiss(id, cx);
     }
     pub fn act(&mut self, id: &str, action: &str, cx: &mut Context<Self>) {
+        if action == "open" && is_update_notice(id) {
+            self.dismiss_local(id, cx);
+            cx.emit(NotificationEvent::OpenUpdates);
+            return;
+        }
         let Some(request) = self.state.pending.get(id) else {
             if action == "open" && id.starts_with("failed-") {
                 cx.emit(NotificationEvent::OpenLibrary);
@@ -551,7 +810,7 @@ impl NotificationHost {
         }
         let meeting = request.meeting_id.clone();
         let id = id.to_owned();
-        let serial = self.deliveries.get(&id).copied();
+        let serial = self.delivery_serial(&id);
         let action = action.to_owned();
         let task = self.daemon.read(cx).request_reporting(
             Call::NotificationAction {
@@ -564,7 +823,7 @@ impl NotificationHost {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                let current = this.deliveries.get(&id).copied();
+                let current = this.delivery_serial(&id);
                 if current.is_some() && current != serial {
                     return;
                 }
@@ -1005,6 +1264,23 @@ mod tests {
             meeting_id: None,
         }
     }
+    #[test]
+    fn denied_update_notifications_leave_the_main_window_banner_as_the_only_fallback() {
+        let mut state = FallbackState::default();
+        let id = "update-available-11";
+        let request = NotificationRequest {
+            id: id.into(),
+            title: "A synthetic update".into(),
+            body: String::new(),
+            actions: Vec::new(),
+            meeting_id: None,
+        };
+        assert!(!state.delivered(request, NotificationDelivery::Pending));
+        assert!(state.pending.contains_key(id));
+        assert!(!state.denied(id));
+        assert!(state.fallbacks.is_empty());
+    }
+
     #[test]
     fn denial_preserves_prompt_until_explicit_action_or_daemon_dismissal() {
         let mut state = FallbackState::default();

@@ -129,6 +129,11 @@ pub struct UpdateConfig {
 }
 
 impl UpdateConfig {
+    /// Identifies the feed, channel and trusted key set used for build history.
+    pub fn feed_scope(&self) -> String {
+        self.anchors.feed_scope(&self.feed_url, &self.channel)
+    }
+
     /// Refuses a disabled or incomplete configuration with
     /// [`Error::NotConfigured`] and malformed values with
     /// [`Error::InvalidInput`].

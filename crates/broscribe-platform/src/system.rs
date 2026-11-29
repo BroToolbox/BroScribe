@@ -364,7 +364,8 @@ pub struct NotificationActionSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationAction {
     pub id: String,
-    /// `__denied` / `__delivered` report asynchronous delivery outcomes.
+    /// Delivery callbacks report `__denied`, `__post_failed`, `__delivered`,
+    /// or `__delivered_without_open` (visible, with no body-click action).
     pub action: String,
 }
 
@@ -407,6 +408,14 @@ pub trait Notifier: Send + Sync {
     ) -> Result<NotificationDelivery> {
         Ok(NotificationDelivery::Denied)
     }
+    /// Listen on the UI loop for actions on native notifications left by an
+    /// earlier process. Implementations without retained actions can ignore it.
+    fn set_unmatched_action_handler(
+        &self,
+        _callback: std::sync::Arc<dyn Fn(NotificationAction) + Send + Sync>,
+    ) {
+    }
+
     /// Withdraw an expired or answered notification on the UI loop.
     fn withdraw(&self, _id: &str) -> Result<()> {
         Ok(())

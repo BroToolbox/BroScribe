@@ -5041,7 +5041,7 @@ impl SettingsView {
             (
                 "updates",
                 "Updates",
-                "When automatic checks are on, BroScribe asks its update feed for new versions a minute after it starts and every 12 hours.",
+                "When automatic checks are on, BroScribe asks its update feed for new versions shortly after it starts if a check is due, then every 6 hours.",
                 SettingsPage::Updates,
             ),
             (
