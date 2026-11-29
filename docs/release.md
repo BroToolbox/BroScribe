@@ -127,7 +127,7 @@ Either maintainer can authorize preparation and publication under this workflow.
 
 ### Gates on the release commit
 
-- [ ] On the release commit, move the `[Unreleased]` entries in CHANGELOG.md under the new version with its date and update the compare links, and name the new version in README.md (status note and Platforms), SECURITY.md (Status) and docs/install.md (opening paragraph and platform table).
+- [ ] On the release commit, move the `[Unreleased]` entries in CHANGELOG.md under the new version and update the compare links. Before publication, confirm the date and review the release and platform descriptions in README.md, SECURITY.md and docs/install.md. Their latest-release links follow the current published release.
 
 - [ ] `cargo fmt --all --check`, Clippy with `-D warnings`, `cargo test --workspace` on macOS.
 - [ ] `scripts/check-publish-age.py` passes for `Cargo.lock`.
@@ -155,9 +155,10 @@ Either maintainer can authorize preparation and publication under this workflow.
   migration.
 - [ ] Attach the four archives, their checksum and provenance files, the
   notarized macOS disk image and its checksum, and the signed
-  `broscribe-update.json` to one draft. Verify and publish it. Do not
-  enable release immutability: the refresh workflow must replace
-  `broscribe-update.json` every month. Protect the `v*` tags instead. Either
+  `broscribe-update.json` to one draft. Add the version's user-facing changes
+  from the changelog to the draft notes and verify its packages and update
+  envelope before publication. Keep releases editable so the refresh workflow
+  can replace `broscribe-update.json` every month. Protect the `v*` tags. Either
   maintainer may authorize the release they prepared.
 
 ### macOS artifact

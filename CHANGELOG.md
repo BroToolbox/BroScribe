@@ -9,6 +9,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Speaker naming presets.** TitaNet Large uses **Standard** on new installs
+  and upgrades without a saved preset. Choose **Conservative** for stricter
+  matching or **Custom** to set your own thresholds under
+  **Settings → Transcription → Speaker naming**. Your speaker grouping
+  settings carry forward.
+- **Learning from corrections.** Correcting a transcript line or resolving
+  an identity check can add a voice sample when enough clean audio supports
+  the correction. New confirmed samples can trigger a recheck of unconfirmed
+  names in earlier meetings.
 - **Update notices.** With automatic checks on, BroScribe checks for a signed
   update every 6 hours, counting time the computer was asleep, and retries a
   failed check after an hour. A newer build shows a banner in the main window
@@ -23,6 +32,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it. If an older updater started the agent from its rollback copy, **Keep this
   version** restarts the agent and verifies the installed build before recording
   resumes.
+- Opening the Word list from a transcript takes you directly to its card in
+  **Settings → Transcription**.
 
 ## [0.2.0] - 2026-11-28
 

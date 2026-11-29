@@ -46,6 +46,14 @@ carry over to the next release.
 
 ## Release 0.3.0 (in preparation)
 
+- The full [hosted CI matrix](https://github.com/BroToolbox/BroScribe/actions/runs/46285106678)
+  passed on `dbae380`, which includes the macOS updater fix, speaker naming
+  changes and update notices. The [package rehearsal](https://github.com/BroToolbox/BroScribe/actions/runs/46212168307)
+  passed on all four targets at `1f5b5cf`, before the speaker naming and update
+  notice changes.
+- [ ] The final release commit passes every CI lane and the release workflow
+  builds and verifies all four packages, the macOS disk image and the signed
+  update envelope for the same version, build and source revision.
 - On macOS, a separate Developer ID–signed test bundle and launchd label reproduced the old service registration after a bundle move. With the same stop and bundle layout, starting through the CLI at the installation path started the agent from that path.
 - [ ] Update and rollback with the built 0.3.0 release artifacts on isolated prior-release installations.
 - [ ] Update notices on each platform: a due check after sleep and wake, the system notification (and, where the desktop supports clicks, opening **Settings → Updates** from it; on Xfce only that it appears), the main-window banner with **Update** and **Later**, and the screen-reader text.
