@@ -1282,6 +1282,7 @@ fn status_reports_the_durable_admission_when_the_agent_status_query_fails() {
     world.enable();
     world.start_agent().model().status_unavailable = true;
     let record = Persisted::path(&world.data_dir());
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     let hold = InstallHold {
         fence: 4,
         durable: true,
