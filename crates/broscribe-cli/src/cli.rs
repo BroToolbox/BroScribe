@@ -2439,6 +2439,9 @@ pub(crate) enum DaemonCmd {
     Status,
     /// Start the recording agent and report its status.
     Start,
+    /// Start the installed agent under an inherited login registration lock.
+    #[command(hide = true)]
+    StartUpdatedAgent,
     /// Stop the recording agent when it is safe to do so.
     Stop,
     /// Register the recording agent to start at login.

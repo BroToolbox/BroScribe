@@ -487,6 +487,12 @@ fn known_refusal(code: &str) -> Option<&'static str> {
             "BroScribe Agent and the app are different versions. Restart the installed \
                               BroScribe, then choose Finish recovery."
         }
+        "update_agent_registration_required" => {
+            "Start or set up BroScribe Agent from the installed copy. Approve it in System Settings if asked, then retry."
+        }
+        "update_confirm_record_missing" => {
+            "BroScribe cannot verify this installation. Choose Roll back to restore the previous version."
+        }
         "update_agent_unproven" => {
             "BroScribe Agent hasn't confirmed the installed build. \
                                     Restart the installed BroScribe and choose Finish recovery. \
@@ -1258,7 +1264,25 @@ impl UpdateView {
                         notices.set(Some(AutoCheck::Failed(e.clone())), cx)
                     });
                 } else {
-                    self.message = Some((true, refusal_text(&e)));
+                    let message = match (step, e.code.as_str()) {
+                        (Step::Confirm, "update_agent_registration_required") => {
+                            "Recording stays off. Start or set up BroScribe Agent from the installed copy, approve it in System Settings if asked, then choose Keep this version again.".into()
+                        }
+                        (Step::Confirm, "update_agent_unproven") => failure_text(
+                            "Couldn't keep this version.",
+                            &e.user_text(),
+                            "Recording stays off.",
+                        ),
+                        (
+                            Step::Rollback | Step::Recover,
+                            "update_restored_agent_start_required",
+                        ) => {
+                            self.restart = Some(Restart::Relaunch);
+                            "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.".into()
+                        }
+                        _ => refusal_text(&e),
+                    };
+                    self.message = Some((true, message));
                 }
             }
         }

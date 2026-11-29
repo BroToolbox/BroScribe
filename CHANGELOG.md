@@ -5,6 +5,15 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Fixed
+
+- macOS updates start BroScribe Agent from the installed app after replacing
+  it. If an older updater started the agent from its rollback copy, **Keep this
+  version** restarts the agent and verifies the installed build before recording
+  resumes.
+
 ## [0.2.0] - 2026-11-28
 
 The first release that installations of 0.1.0 receive through the in-app
@@ -53,6 +62,7 @@ envelope.
 
 See the [verification page](docs/acceptance.md) for current platform evidence.
 
-[Unreleased]: https://github.com/BroToolbox/BroScribe/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/BroToolbox/BroScribe/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/BroToolbox/BroScribe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/BroToolbox/BroScribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BroToolbox/BroScribe/releases/tag/v0.1.0

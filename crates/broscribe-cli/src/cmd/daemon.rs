@@ -895,6 +895,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: DaemonCmd) -> Result<()> {
             ctx.deps.autostart.start()?;
             lifecycle_status(ctx)
         }
+        DaemonCmd::StartUpdatedAgent => {
+            ctx.deps.autostart.start_with_inherited_registration()?;
+            emit(ctx, json!({ "started": true }))
+        }
         DaemonCmd::Install => {
             check_mcp_start(ctx)?;
             ctx.deps.autostart.set_enabled(true)?;

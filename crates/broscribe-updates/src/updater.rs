@@ -871,9 +871,13 @@ impl<'a> Updater<'a> {
         remove_stage(&journal.staging)
     }
 
-    /// Removes the previous copy once the new version runs. The journal
-    /// goes last, so an interrupted removal is finished by confirming again.
-    pub fn confirm(&mut self) -> Result<PayloadIdentity> {
+    /// Verify the installation before repairing its agent, without committing
+    /// the update or removing its rollback copy.
+    pub fn prepare_confirmation(&mut self) -> Result<()> {
+        self.confirmation_journal().map(drop)
+    }
+
+    fn confirmation_journal(&mut self) -> Result<Journal> {
         let journal = self.journal_in(Phase::Committed)?;
         self.lock_installation(&journal.install_root)?;
         self.check_stage(&journal)?;
@@ -887,6 +891,13 @@ impl<'a> Updater<'a> {
             ));
         }
         self.check_release_tree(&journal.install_root, &journal, &journal.to)?;
+        Ok(journal)
+    }
+
+    /// Removes the previous copy once the new version runs. The journal
+    /// goes last, so an interrupted removal is finished by confirming again.
+    pub fn confirm(&mut self) -> Result<PayloadIdentity> {
+        let journal = self.confirmation_journal()?;
         self.remove_replacement_stage(&journal)?;
         self.state.remember_installation(&journal, self.platform)?;
         self.state.clear_journal(self.platform)?;

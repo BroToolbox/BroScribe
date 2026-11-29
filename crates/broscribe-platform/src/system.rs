@@ -146,6 +146,15 @@ impl Drop for LoginRegistrationGuard {
 impl LoginRegistrationGuard {
     pub const DEFAULT_WAIT: Duration = Duration::from_secs(15);
 
+    /// Duplicates the still-locked file for a replacement CLI's stdin.
+    pub fn clone_locked_file(&self) -> Result<File> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| Error::Internal("the login registration lock is missing".into()))?
+            .try_clone()
+            .map_err(|error| Error::io("duplicating the login registration lock", error))
+    }
+
     /// Opens the lock in a private directory and waits at most `wait` for it.
     pub fn acquire(path: &Path, wait: Duration) -> Result<Self> {
         let mut options = OpenOptions::new();
@@ -257,6 +266,32 @@ pub trait Autostart: Send + Sync {
         _library: &Path,
     ) -> Result<()> {
         self.start_with_registration(registration)
+    }
+    /// Start the agent after an in-place replacement. The registration guard
+    /// remains held until the starter returns.
+    fn start_after_update(
+        &self,
+        registration: &LoginRegistrationGuard,
+        data_dir: &Path,
+        library: Option<&Path>,
+    ) -> Result<()> {
+        if let Some(library) = library {
+            self.start_for_update(registration, data_dir, library)
+        } else {
+            self.start_with_registration(registration)
+        }
+    }
+    /// Internal child entry point. Native implementations must verify that
+    /// stdin carries the descriptor for the actual login-registration lock.
+    fn start_with_inherited_registration(&self) -> Result<()> {
+        Err(Error::Unsupported(
+            "this platform does not inherit login registration locks".into(),
+        ))
+    }
+    /// Whether an old, still-admitted agent can be rebound when the newly
+    /// installed app confirms an in-place update.
+    fn rebind_at_update_confirmation(&self) -> bool {
+        false
     }
     fn stop(&self) -> Result<()> {
         Err(Error::Unsupported(

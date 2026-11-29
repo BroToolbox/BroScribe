@@ -3,7 +3,9 @@
 //! an anonymous bare daemon (stable TCC identity).
 use broscribe_platform::RegisteredProfile;
 use broscribe_platform::about::is_temporary;
-use broscribe_platform::bounded::{LOGIN_MANAGER_TIMEOUT, login_manager_output};
+use broscribe_platform::bounded::{
+    LOGIN_MANAGER_TIMEOUT, login_manager_output, login_manager_output_with_input,
+};
 use broscribe_platform::{
     AppPaths, Autostart, Error, LoginJob, LoginRegistrationGuard, Result, stable_path,
 };
@@ -12,6 +14,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSString};
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -48,6 +52,11 @@ impl MacAutostart {
     /// disappears. Temporary folders are About's rule. The installation is
     /// never moved.
     fn check_location(path: &Path) -> Result<()> {
+        if crate::update::is_staged_bundle(path) {
+            return Err(Error::Unsupported(
+                "Open the installed copy of BroScribe to start its agent".into(),
+            ));
+        }
         match location_problem(path, read_only_volume(path), &temporary_folders()) {
             Some(problem) => Err(Error::Unsupported(problem.into())),
             None => Ok(()),
@@ -207,7 +216,42 @@ impl MacAutostart {
     /// starts it.
     fn reregister(&self) -> Result<()> {
         self.change_service(false)?;
-        self.change_service(true)
+        self.register_for_start()
+    }
+    fn register_for_start(&self) -> Result<()> {
+        let registered = self.change_service(true);
+        match self.status() {
+            AgentStatus::RequiresApproval => Err(registration_required()),
+            AgentStatus::Enabled => Ok(()),
+            _ => registered,
+        }
+    }
+    fn start_registered_agent(&self) -> Result<()> {
+        if self.bundled() {
+            Self::check_location(&self.canonical_executable()?)?;
+            self.register_for_start()?;
+        } else if !self.dev_plist()?.is_file() {
+            return Err(Error::Unsupported(
+                "Install BroScribe Agent before starting it".into(),
+            ));
+        }
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let label = format!("{domain}/org.broscribe.broscribed");
+        let bundled = self.bundled();
+        // Never `kickstart -k`: it kills a running helper and its recording.
+        match start_action(launchctl_print(&label)?.as_deref(), bundled) {
+            StartAction::AlreadyRunning => Ok(()),
+            StartAction::Kickstart => match launchctl(&["kickstart", &label]) {
+                Err(Error::Unsupported(_)) if bundled => self.reregister(),
+                result => result.map(drop),
+            },
+            StartAction::Reregister => self.reregister(),
+            StartAction::Bootstrap => {
+                let plist = self.dev_plist()?;
+                launchctl_bootstrap(&domain, &plist)?;
+                launchctl(&["kickstart", &label]).map(drop)
+            }
+        }
     }
     fn stop_registered_job(&self, registration: &LoginRegistrationGuard) -> Result<()> {
         let label = format!("gui/{}/org.broscribe.broscribed", unsafe { libc::getuid() });
@@ -274,10 +318,7 @@ impl Autostart for MacAutostart {
         if can_start {
             Ok(())
         } else {
-            Err(Error::Service {
-                code: "update_agent_unproven",
-                message: "The macOS login job must be enabled in System Settings before updating BroScribe.".into(),
-            })
+            Err(registration_required())
         }
     }
     fn update_restart_library(&self, configured: Option<&Path>, default: &Path) -> Result<PathBuf> {
@@ -303,40 +344,56 @@ impl Autostart for MacAutostart {
         job.restart_library(configured, default)
     }
     fn start_with_registration(&self, _: &LoginRegistrationGuard) -> Result<()> {
-        // Register even for a stopped service; an already-enabled registration
-        // is harmless, but approval-required must remain an explicit error.
-        if self.bundled() {
-            Self::check_location(&self.canonical_executable()?)?;
-            if let Err(error) = self.change_service(true)
-                && self.status() != AgentStatus::Enabled
-            {
-                return Err(error);
-            }
-            if self.status() == AgentStatus::RequiresApproval {
-                return Err(Error::Unsupported("Approve BroScribe Agent in System Settings › General › Login Items before starting it".into()));
-            }
-        } else if !self.dev_plist()?.is_file() {
-            return Err(Error::Unsupported(
-                "Install BroScribe Agent before starting it".into(),
+        self.start_registered_agent()
+    }
+    fn start_after_update(
+        &self,
+        registration: &LoginRegistrationGuard,
+        _: &Path,
+        _: Option<&Path>,
+    ) -> Result<()> {
+        let installed_cli = self.canonical_executable()?;
+        if !bundled_at(&installed_cli) {
+            return self.start_with_registration(registration);
+        }
+        Self::check_location(&installed_cli)?;
+        // ServiceManagement uses the calling process's bundle, which can
+        // now be the rollback copy. The installed CLI shares our locked
+        // open file description on stdin. We keep it until the child exits.
+        let output = login_manager_output_with_input(
+            Command::new(installed_cli).args(["--json", "daemon", "start-updated-agent"]),
+            LOGIN_MANAGER_TIMEOUT * 4,
+            registration.clone_locked_file()?.into(),
+        )?;
+        restart_child_result(output)
+    }
+    fn start_with_inherited_registration(&self) -> Result<()> {
+        let (_, expected) = open_login_registration_lock()
+            .map_err(|error| Error::io("opening the login registration lock", error))?;
+        let inherited = std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map(std::fs::File::from)
+            .map_err(|error| Error::io("inheriting the login registration lock", error))?;
+        let (actual, expected) = inherited
+            .metadata()
+            .and_then(|actual| expected.metadata().map(|expected| (actual, expected)))
+            .map_err(|error| Error::io("reading the login registration lock", error))?;
+        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            return Err(Error::InvalidInput(
+                "the installed CLI did not inherit the login registration lock".into(),
             ));
         }
-        let domain = format!("gui/{}", unsafe { libc::getuid() });
-        let label = format!("{domain}/org.broscribe.broscribed");
-        let bundled = self.bundled();
-        // Never `kickstart -k`: it kills a running helper and its recording.
-        match start_action(launchctl_print(&label)?.as_deref(), bundled) {
-            StartAction::AlreadyRunning => Ok(()),
-            StartAction::Kickstart => match launchctl(&["kickstart", &label]) {
-                Err(Error::Unsupported(_)) if bundled => self.reregister(),
-                result => result.map(drop),
-            },
-            StartAction::Reregister => self.reregister(),
-            StartAction::Bootstrap => {
-                let plist = self.dev_plist()?;
-                launchctl_bootstrap(&domain, &plist)?;
-                launchctl(&["kickstart", &label]).map(drop)
-            }
-        }
+        inherited.try_lock().map_err(|_| Error::Service {
+            code: "busy",
+            message: "The installed CLI could not lock the login registration".into(),
+        })?;
+        // Do not explicitly unlock: the parent retains this open file
+        // description and releases the reservation once we have exited.
+        self.start_registered_agent()
+    }
+    fn rebind_at_update_confirmation(&self) -> bool {
+        self.bundled()
     }
     fn stop(&self) -> Result<()> {
         let registration = self.lock_login_registration(LoginRegistrationGuard::DEFAULT_WAIT)?;
@@ -413,6 +470,40 @@ impl Autostart for MacAutostart {
         let label = format!("gui/{}/org.broscribe.broscribed", unsafe { libc::getuid() });
         // bootout stops a service without deleting its installed plist.
         launchctl(&["bootout", &label]).map(drop)
+    }
+}
+
+fn restart_child_result(output: Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let reply = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_default();
+    let error = &reply["error"];
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = error["message"].as_str().unwrap_or_else(|| stderr.trim());
+    if error["code"] == "update_agent_registration_required" {
+        return Err(registration_required());
+    }
+    // Older rollback targets cannot inherit the lock. The outgoing
+    // process cannot register their service on their behalf.
+    if output.status.code() == Some(2)
+        && detail.contains("unrecognized subcommand 'start-updated-agent'")
+    {
+        return Err(Error::Service {
+            code: "update_restored_agent_start_required",
+            message: "Start BroScribe Agent from the restored copy".into(),
+        });
+    }
+    Err(Error::Service {
+        code: "update_agent_unproven",
+        message: format!("The installed CLI could not start BroScribe Agent: {detail}"),
+    })
+}
+
+fn registration_required() -> Error {
+    Error::Service {
+        code: "update_agent_registration_required",
+        message: "Start BroScribe Agent from the installed copy and approve it in System Settings if macOS asks.".into(),
     }
 }
 
@@ -815,6 +906,33 @@ fn read_only_volume(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_restart_retains_registration_and_legacy_child_refusals() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let reply = |status, stdout: &[u8]| Output {
+            status: std::process::ExitStatus::from_raw(status << 8),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        };
+        let missing_approval = reply(
+            1,
+            br#"{"error":{"code":"update_agent_registration_required","message":"Approve BroScribe Agent"}}"#,
+        );
+        assert_eq!(
+            restart_child_result(missing_approval).unwrap_err().code(),
+            "update_agent_registration_required"
+        );
+        let legacy = reply(
+            2,
+            br#"{"error":{"code":"invalid_input","message":"invalid input: unrecognized subcommand 'start-updated-agent'"}}"#,
+        );
+        assert_eq!(
+            restart_child_result(legacy).unwrap_err().code(),
+            "update_restored_agent_start_required"
+        );
+    }
 
     #[test]
     fn unloaded_registered_job_keeps_its_profile() {

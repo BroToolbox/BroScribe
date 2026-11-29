@@ -25,7 +25,16 @@ pub const LOGIN_MANAGER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Captures both streams separately, up to 1 MiB each, within the deadline.
 pub fn login_manager_output(command: &mut Command, timeout: Duration) -> Result<Output> {
-    capture(command, timeout, 1 << 20, None, true)
+    login_manager_output_with_input(command, timeout, Stdio::null())
+}
+
+/// Captures both streams with the supplied stdin descriptor.
+pub fn login_manager_output_with_input(
+    command: &mut Command,
+    timeout: Duration,
+    stdin: Stdio,
+) -> Result<Output> {
+    capture(command, timeout, 1 << 20, None, true, stdin)
 }
 
 /// Runs `command` (stdin and stderr discarded) until it exits, `timeout`
@@ -37,7 +46,8 @@ pub fn output_within(
     max_stdout: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<BoundedOutput> {
-    let Output { status, stdout, .. } = capture(command, timeout, max_stdout, cancel, false)?;
+    let Output { status, stdout, .. } =
+        capture(command, timeout, max_stdout, cancel, false, Stdio::null())?;
     Ok(BoundedOutput { status, stdout })
 }
 
@@ -47,10 +57,11 @@ fn capture(
     limit: usize,
     cancel: Option<&AtomicBool>,
     capture_stderr: bool,
+    stdin: Stdio,
 ) -> Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(if capture_stderr {
             Stdio::piped()
