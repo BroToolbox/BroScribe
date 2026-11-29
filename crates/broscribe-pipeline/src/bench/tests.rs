@@ -390,7 +390,7 @@ fn worker_report_round_trips_as_json() {
     let report = run_worker(&fx.env(), &provider(), &data, &opts, &USAGE).unwrap();
     assert_eq!(report.schema_version, WORKER_SCHEMA_VERSION);
     assert_eq!(report.peak_rss_bytes, Some(123_456_789));
-    assert_eq!(report.thresholds_source, "none");
+    assert_eq!(report.thresholds_source, "config");
     assert_eq!(report.people_with_voiceprints, 0);
     let x = &report.excerpts[0];
     assert!(x.error.is_none(), "{x:?}");
@@ -1187,8 +1187,14 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
         [true, false, true, false, false]
     );
     let config = Config::load(&data).unwrap();
-    assert_eq!(config.thresholds("nemo-titanet-small"), Some(&fitted));
-    assert_eq!(config.thresholds("nemo-titanet-large"), Some(&fitted));
+    assert_eq!(config.thresholds("nemo-titanet-small"), Some(fitted));
+    assert_eq!(
+        config.thresholds("nemo-titanet-large"),
+        Some(Thresholds {
+            auto_name: Some(0.8),
+            ..fitted
+        })
+    );
     assert_eq!(config.profile.speaker_embedding, "nemo-titanet-small");
     let inactive = out.results.candidates[1].calibration.as_ref().unwrap();
     assert!(inactive.written);

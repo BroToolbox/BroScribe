@@ -168,7 +168,7 @@ pub fn run_worker(
     let mut models_used = CandidateModels::from(&profile);
     models_used.speaker_embedding.clone_from(&model);
 
-    let mut thresholds = env.config.thresholds(&model).copied();
+    let mut thresholds = env.config.thresholds(&model);
     let mut thresholds_source = if thresholds.is_some() {
         "config"
     } else {

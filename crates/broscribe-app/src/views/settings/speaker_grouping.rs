@@ -87,11 +87,11 @@ impl SpeakerGroupingEditor {
     }
 }
 
-fn percent(score: Option<f32>) -> String {
+pub(super) fn percent(score: Option<f32>) -> String {
     score.map_or_else(String::new, |value| (value * 100.0).to_string())
 }
 
-fn parse_percent(input: &str, label: &str) -> Result<Option<f32>, String> {
+pub(super) fn parse_percent(input: &str, label: &str) -> Result<Option<f32>, String> {
     let input = input.trim();
     if input.is_empty() {
         return Ok(None);

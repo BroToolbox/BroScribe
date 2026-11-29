@@ -2400,7 +2400,7 @@ impl PeopleView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model).copied();
+        let thresholds = app.config().thresholds(&model);
         let task = cx.background_executor().spawn({
             let id = id.clone();
             async move {

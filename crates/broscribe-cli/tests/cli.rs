@@ -1022,15 +1022,7 @@ fn setup_voice_from_file_commits_only_for_the_current_session() {
     // A mismatched phrase changes nothing, and its quality diagnostics survive
     // the CLI error path for both ways of choosing the comparison threshold.
     for suggest in [None, Some(0.9)] {
-        let mut config = Config::load(&f.data_dir()).unwrap();
-        config.identity.insert(
-            config.profile.speaker_embedding.clone(),
-            broscribe_core::config::Thresholds {
-                suggest,
-                ..Default::default()
-            },
-        );
-        config.save(&f.data_dir()).unwrap();
+        set_suggest(&f, suggest);
         let wav = f.passage_wav("p2.wav", 200.0);
         let other = f.phrase_wav("c2.wav", 440.0);
         write_wav(&other, &sine(440.0, 9.0, 1.0));
@@ -1308,13 +1300,10 @@ impl broscribe_models::SpeakerEmbedder for UnembeddableEmbedder {
 /// Sets the calibrated `suggest` threshold of the configured speaker model.
 fn set_suggest(f: &Fixture, suggest: Option<f32>) {
     let mut config = Config::load(&f.data_dir()).unwrap();
-    config.identity.insert(
-        config.profile.speaker_embedding.clone(),
-        broscribe_core::config::Thresholds {
-            suggest,
-            ..Default::default()
-        },
-    );
+    let model = config.profile.speaker_embedding.clone();
+    let naming = broscribe_core::config::SpeakerNaming::custom(None, None, None).unwrap();
+    config.set_speaker_naming(&model, naming).unwrap();
+    config.identity.get_mut(&model).unwrap().suggest = suggest;
     config.save(&f.data_dir()).unwrap();
 }
 
@@ -1396,7 +1385,7 @@ fn setup_voice_report_unconfirmed_saves_nothing_until_an_explicit_save() {
     );
     assert_report(&v, "below_threshold");
     assert_eq!(v["confirmation"]["passed"], false, "{v}");
-    assert_eq!(v["confirmation"]["method"], "relative", "{v}");
+    assert_eq!(v["confirmation"]["method"], "calibrated", "{v}");
     let score = v["confirmation"]["score"].as_f64().unwrap();
     assert!(
         score < v["confirmation"]["threshold"].as_f64().unwrap(),
@@ -2386,24 +2375,19 @@ fn try_it_resolves_people_read_only_with_configured_thresholds() {
             .contains("Robin Synthetic"),
         "{result}"
     );
-    assert_eq!(result["me"], "suggested");
-    assert_eq!(result["recognised_me"], false);
+    assert_eq!(result["me"], "named");
+    assert_eq!(result["recognised_me"], true);
     assert_eq!(f.library().list_people().unwrap(), before);
     assert_eq!(f.library().list_meeting_dirs().unwrap().len(), 1);
     let mut config = Config::load(&f.data_dir()).unwrap();
     let model = config.profile.speaker_embedding.clone();
-    config.identity.insert(
-        model.clone(),
-        broscribe_core::config::Thresholds {
-            auto_name: Some(0.5),
-            ..Default::default()
-        },
-    );
+    let naming = broscribe_core::config::SpeakerNaming::custom(None, None, None).unwrap();
+    config.set_speaker_naming(&model, naming).unwrap();
     config.save(&f.data_dir()).unwrap();
-    let wav = f.wav("try-named.wav");
+    let wav = f.wav("try-suggested.wav");
     let result = f.json(&["setup", "try", "--from-file", wav.to_str().unwrap()]);
-    assert_eq!(result["me"], "named");
-    assert_eq!(result["recognised_me"], true);
+    assert_eq!(result["me"], "suggested");
+    assert_eq!(result["recognised_me"], false);
     config.identity.insert(
         model,
         broscribe_core::config::Thresholds {

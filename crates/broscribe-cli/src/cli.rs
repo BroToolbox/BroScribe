@@ -1271,6 +1271,13 @@ pub(crate) enum SettingsCmd {
         #[command(subcommand)]
         preset: Option<SpeakerGroupingCmd>,
     },
+    /// Report or set naming thresholds for the active speaker model and recheck saved meetings.
+    SpeakerNaming {
+        #[arg(long, hide = true)]
+        expected_model: Option<String>,
+        #[command(subcommand)]
+        preset: Option<SpeakerNamingCmd>,
+    },
     /// Report or change the library folder used on the next launch.
     LibraryFolder { path: Option<PathBuf> },
     /// Report or set the default meeting language. Use `auto` for detection.
@@ -1301,6 +1308,23 @@ pub(crate) enum SpeakerGroupingCmd {
         suggest_at: Option<f32>,
         #[arg(long, value_name = "PERCENT")]
         auto_merge_at: Option<f32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SpeakerNamingCmd {
+    /// Use the model's standard thresholds (80% name, 70% suggest, 10% lead for TitaNet Large).
+    Standard,
+    /// Use the model's conservative thresholds (90% name, 80% suggest, 15% lead for TitaNet Large).
+    Conservative,
+    /// Set naming percentages from 0 to 100. Omit a value to leave that threshold unset.
+    Custom {
+        #[arg(long, value_name = "PERCENT")]
+        name_at: Option<f32>,
+        #[arg(long, value_name = "PERCENT")]
+        suggest_at: Option<f32>,
+        #[arg(long, value_name = "PERCENT")]
+        minimum_lead: Option<f32>,
     },
 }
 

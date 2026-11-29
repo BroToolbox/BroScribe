@@ -777,7 +777,7 @@ impl ReviewView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model).copied();
+        let thresholds = app.config().thresholds(&model);
         let task = cx.background_executor().spawn(async move {
             load_review_with_identity(&lib, Some((&model, thresholds.as_ref())))
         });
@@ -1407,7 +1407,7 @@ impl ReviewView {
         let (lib, model, thresholds, cli) = {
             let s = self.state.read(cx);
             let model = s.config().profile.speaker_embedding.clone();
-            let thresholds = s.config().thresholds(&model).copied();
+            let thresholds = s.config().thresholds(&model);
             (s.library().clone(), model, thresholds, s.cli().clone())
         };
         self.saving = Some((key.clone(), action.decision()));
@@ -4059,7 +4059,7 @@ mod tests {
         use std::ffi::OsString;
         use std::rc::Rc;
 
-        use broscribe_core::config::{Config, Thresholds};
+        use broscribe_core::config::Config;
         use broscribe_core::learning::REIDENTIFY_KIND;
         use broscribe_core::queue::Queue;
         use broscribe_core::schema::{ProcessingStatus, Source, Speaker};
@@ -4073,15 +4073,10 @@ mod tests {
         // recorded, and its exit is reported through the same channel.
         let launches: Rc<RefCell<Vec<Vec<OsString>>>> = Rc::default();
         let mut config = Config::default();
-        config.identity.insert(
-            voice_model(),
-            Thresholds {
-                auto_name: Some(0.90),
-                suggest: Some(0.80),
-                margin: Some(0.10),
-                ..Default::default()
-            },
-        );
+        let naming =
+            broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(80.0), Some(10.0))
+                .unwrap();
+        config.set_speaker_naming(&voice_model(), naming).unwrap();
         // The worker reads the active model and thresholds from the data
         // folder's config, as the agent does, never from the app's copy.
         config.save(&dir.path().join("data")).unwrap();

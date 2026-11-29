@@ -785,7 +785,7 @@ pub(crate) fn voice_matches(
         &m,
         sid,
         Some(&roster),
-        config.thresholds(&model),
+        config.thresholds(&model).as_ref(),
         &model,
         limit,
     )?;
@@ -882,7 +882,7 @@ pub(crate) fn speaker_duplicates(
     let thresholds = config.thresholds(&model);
     let proven = ops::caption_proven(lib, &m)?;
     let people = lib.people_lookup()?;
-    let duplicates = ops::duplicate_suggestions(&m, &model, thresholds, &proven)?
+    let duplicates = ops::duplicate_suggestions(&m, &model, thresholds.as_ref(), &proven)?
         .into_iter()
         .map(|d| DuplicateRow {
             a_name: speaker_label(&m, Some(d.a), &people),

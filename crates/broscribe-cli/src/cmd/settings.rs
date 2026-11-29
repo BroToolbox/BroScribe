@@ -1,10 +1,14 @@
-use broscribe_core::Result;
-use broscribe_core::config::{AutoEnrich, Config, ReadingSize, SpeakerGrouping};
+use broscribe_core::config::{
+    AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
+};
 use broscribe_core::schema::Handling;
+use broscribe_core::{Error, Result, learning};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::cli::{HandlingArg, OnOff, SettingsCmd, SpeakerGroupingCmd, TextSizeArg};
+use crate::cli::{
+    HandlingArg, OnOff, SettingsCmd, SpeakerGroupingCmd, SpeakerNamingCmd, TextSizeArg,
+};
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
     match action {
@@ -49,6 +53,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             })
         }
         SettingsCmd::SpeakerGrouping { preset } => speaker_grouping(ctx, preset),
+        SettingsCmd::SpeakerNaming {
+            expected_model,
+            preset,
+        } => speaker_naming(ctx, expected_model.as_deref(), preset),
         SettingsCmd::LibraryFolder { path } => {
             let path = if let Some(path) = path {
                 if ctx.paths.library_from_env.is_some() {
@@ -206,6 +214,87 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             )
         }
     }
+}
+
+fn speaker_naming(
+    ctx: &mut Ctx<'_>,
+    expected_model: Option<&str>,
+    preset: Option<SpeakerNamingCmd>,
+) -> Result<()> {
+    let mut recheck = None;
+    let mut agent_notified = false;
+    let config = if let Some(preset) = preset {
+        let (config, ()) = Config::update(ctx.data_dir(), |config| {
+            ctx.check_request_cancelled()?;
+            let model = config.profile.speaker_embedding.clone();
+            if expected_model.is_some_and(|expected| expected != model) {
+                return Err(Error::InvalidInput(
+                    "The speaker model changed. Choose naming thresholds for the current model."
+                        .into(),
+                ));
+            }
+            let naming = match preset {
+                SpeakerNamingCmd::Standard | SpeakerNamingCmd::Conservative => {
+                    let preset = match preset {
+                        SpeakerNamingCmd::Standard => SpeakerNamingPreset::Standard,
+                        _ => SpeakerNamingPreset::Conservative,
+                    };
+                    SpeakerNaming::named(&model, preset).ok_or_else(|| Error::InvalidInput(
+                        format!("The {model} speaker model has no named speaker naming presets. Choose Custom."),
+                    ))?
+                }
+                SpeakerNamingCmd::Custom {
+                    name_at,
+                    suggest_at,
+                    minimum_lead,
+                } => SpeakerNaming::custom(name_at, suggest_at, minimum_lead)?,
+            };
+            config.set_speaker_naming(&model, naming)
+        })?;
+        let queued = match ctx.library_existing(&config) {
+            Ok(lib) => lib
+                .write(|tx| learning::request(tx, &config.profile.speaker_embedding, None))
+                .map(Some),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        recheck = queued.map_err(|error| Error::Service {
+            code: error.code(),
+            message: format!("Speaker naming was saved, but the recheck could not be queued ({error}). Save the preset again to retry."),
+        })?;
+        if recheck.is_some() {
+            agent_notified = super::kick_recheck(ctx);
+        }
+        config
+    } else {
+        ctx.config()?
+    };
+    let model = &config.profile.speaker_embedding;
+    let naming = config.speaker_naming(model);
+    let percentage = |score: Option<f32>| {
+        score.map(|score| (f64::from(score) * 10_000_000.0).round() / 100_000.0)
+    };
+    let name_at = percentage(naming.auto_name);
+    let suggest_at = percentage(naming.suggest);
+    let minimum_lead = percentage(naming.margin);
+    let display =
+        |value: Option<f64>| value.map_or_else(|| "unset".to_owned(), |v| format!("{v}%"));
+    ctx.emit(
+        json!({
+            "model": model, "preset": naming.preset, "name_at": name_at,
+            "suggest_at": suggest_at, "minimum_lead": minimum_lead, "recheck": recheck, "agent_notified": agent_notified,
+        }),
+        |out| {
+            writeln!(out, "Speaker naming ({model}): {:?}", naming.preset)?;
+            writeln!(out, "Name automatically at: {}", display(name_at))?;
+            writeln!(out, "Suggest at: {}", display(suggest_at))?;
+            writeln!(out, "Minimum lead: {}", display(minimum_lead))?;
+            if recheck.is_some() {
+                writeln!(out, "Saved meetings will be rechecked.")?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn speaker_grouping(ctx: &mut Ctx<'_>, preset: Option<SpeakerGroupingCmd>) -> Result<()> {

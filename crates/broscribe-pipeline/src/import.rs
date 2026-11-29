@@ -847,7 +847,7 @@ fn resume_import(
     ));
     lease.commit(env.lib, JobState::Done, |tx, _| {
         let model = env.config.profile.speaker_embedding.clone();
-        let thresholds = env.thresholds(&model).copied();
+        let thresholds = env.thresholds(&model);
         let mut index = Index::open(tx.root())?;
         finish_meeting(tx, &mut index, id, &model, thresholds.as_ref()).map(|_| ())
     })?;
@@ -946,7 +946,7 @@ fn run_import(
     }
     meeting.recording = Some(recording(path, sha, bytes, handling, &ext));
 
-    let thresholds = env.thresholds(&model).copied();
+    let thresholds = env.thresholds(&model);
     let id = meeting.id.clone();
     // A move stays unfinished in the queue until the original is gone.
     let state = if journal.is_some() {

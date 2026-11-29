@@ -61,8 +61,10 @@ use crate::views::templates::TemplatesSettings;
 use crate::views::update::UpdateView;
 
 mod speaker_grouping;
+mod speaker_naming;
 mod uninstall;
 use speaker_grouping::SpeakerGroupingEditor;
+use speaker_naming::SpeakerNamingEditor;
 
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
@@ -1637,6 +1639,7 @@ pub struct SettingsView {
     seen_retention_days: String,
     retention: RetentionGuard,
     speaker_grouping: SpeakerGroupingEditor,
+    speaker_naming: SpeakerNamingEditor,
     setting_notices: std::collections::BTreeMap<&'static str, Notice>,
     saving: std::collections::BTreeSet<&'static str>,
     window_page: Option<SettingsPage>,
@@ -1700,6 +1703,7 @@ impl SettingsView {
     ) -> Self {
         let config = state.read(cx).config().clone();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
+        let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
         let seen_language = language_text(&config);
         let language = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1792,7 +1796,10 @@ impl SettingsView {
                 let days = retention_days_text(config);
                 let model = config.profile.speaker_embedding.clone();
                 let grouping = config.speaker_grouping(&model);
-                this.speaker_grouping.sync(model, grouping, window, cx);
+                let naming = config.speaker_naming(&model);
+                this.speaker_grouping
+                    .sync(model.clone(), grouping, window, cx);
+                this.speaker_naming.sync(model, naming, window, cx);
                 if saved != this.seen_instructions {
                     let current = this.summary_instructions.read(cx).value().to_string();
                     if current.trim() == this.seen_instructions {
@@ -1821,6 +1828,7 @@ impl SettingsView {
             }),
         ];
         subscriptions.extend(speaker_grouping.subscribe(window, cx));
+        subscriptions.extend(speaker_naming.subscribe(window, cx));
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let mut this = Self {
@@ -1833,6 +1841,7 @@ impl SettingsView {
             seen_retention_days,
             retention,
             speaker_grouping,
+            speaker_naming,
             setting_notices: std::collections::BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
             window_page: None,
@@ -6162,6 +6171,7 @@ impl SettingsView {
                         .child(self.render_default_language(cx)),
                 )
                 .child(group(cx).child(self.render_your_voice(cx)))
+                .child(group(cx).child(self.render_speaker_naming(cx)))
                 .child(group(cx).child(self.render_speaker_grouping(cx)))
                 .child(group(cx).child(self.render_word_list(cx)))
                 .child(group(cx).child(self.render_search_model(cx)))

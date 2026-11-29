@@ -844,6 +844,32 @@ impl Server {
     }
 
     #[tool(
+        description = "Apply a naming preset or custom percentages for the active embedding model.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_speaker_naming(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<NamingInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::SpeakerNaming {
+                    expected_model: None,
+                    preset: Some(p.preset.into_cli()),
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Set the default meeting language or choose auto-detection.",
         annotations(
             read_only_hint = false,

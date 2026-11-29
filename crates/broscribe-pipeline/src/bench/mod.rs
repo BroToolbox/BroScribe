@@ -759,7 +759,7 @@ fn store_calibration(
             env.lib,
             model,
             Some(&thresholds),
-            &env.config.live,
+            &config.live,
         )?;
         out.re_resolved_changes = Some(applied.iter().map(|p| p.changes.len()).sum());
     } else {

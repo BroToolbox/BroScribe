@@ -58,15 +58,16 @@ fn manifest(people: Vec<ManifestPerson>, meetings: Vec<ManifestMeeting>) -> Mani
 }
 
 fn calibrated(fx: &mut Fixture, merge: Option<f32>) {
+    let naming =
+        broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(50.0), Some(10.0)).unwrap();
+    fx.config.set_speaker_naming(MODEL, naming).unwrap();
     fx.config.identity.insert(
         MODEL.into(),
         Thresholds {
-            auto_name: Some(0.9),
-            suggest: Some(0.5),
-            margin: Some(0.1),
             merge,
             // Re-finishing a `done` meeting never groups, whatever the threshold.
             auto_merge: merge,
+            ..fx.config.thresholds(MODEL).unwrap()
         },
     );
 }

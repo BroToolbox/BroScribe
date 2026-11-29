@@ -538,7 +538,7 @@ fn reprocess_published(
         "{meeting_id}: analyzing stored recording tracks"
     ));
     let model = models.embedder.model_id().to_owned();
-    let thresholds = env.thresholds(&model).copied();
+    let thresholds = env.thresholds(&model);
     let models_used = crate::import::models_used(env, &model, true);
 
     if opts.asr_only {

@@ -494,7 +494,7 @@ type VoiceSettings = (String, Option<Thresholds>);
 fn voice_settings(state: &AppState) -> VoiceSettings {
     let config = state.config();
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     (model, thresholds)
 }
 
@@ -2320,7 +2320,10 @@ mod tests {
                 let v = picker.option_voice(1, &jose).unwrap();
                 assert_eq!(v.score, "voice 0.80");
                 assert_eq!(v.aria, "voice similarity 0.80, current suggestion");
-                assert!(v.current && !v.likely, "no thresholds: no badge");
+                assert!(
+                    v.current && !v.likely,
+                    "a lower-ranked suggestion is not likely"
+                );
                 assert!(
                     !picker.status().contains("highlighted"),
                     "highlight changes stay out of the live status line: {}",
@@ -2362,16 +2365,10 @@ mod tests {
         // New thresholds: scores clear at once, then Ana gets the badge.
         app.update(cx, |st, cx| {
             let mut config = st.config().clone();
-            config.identity.insert(
-                voice_model(),
-                Thresholds {
-                    auto_name: Some(0.9),
-                    suggest: Some(0.5),
-                    margin: Some(0.1),
-                    merge: None,
-                    auto_merge: None,
-                },
-            );
+            use broscribe_core::config::{SpeakerNaming, SpeakerNamingPreset};
+            let model = voice_model();
+            let naming = SpeakerNaming::named(&model, SpeakerNamingPreset::Conservative).unwrap();
+            config.set_speaker_naming(&model, naming).unwrap();
             st.set_config(config, cx);
         });
         assert!(closest(&window, cx).is_empty());

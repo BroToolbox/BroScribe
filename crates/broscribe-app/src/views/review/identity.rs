@@ -287,7 +287,7 @@ impl ReviewView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model).copied();
+        let thresholds = app.config().thresholds(&model);
         let focus = match &write {
             Write::Identify(batch) => batch.occurrences.first().map(|occurrence| {
                 (

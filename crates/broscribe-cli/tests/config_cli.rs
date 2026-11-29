@@ -99,6 +99,49 @@ fn speaker_grouping_settings_share_presets_and_validate_custom_percentages() {
 }
 
 #[test]
+fn speaker_naming_settings_report_defaults_and_queue_a_library_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let (_, standard, _) = command(&deps, &["settings", "speaker-naming"]);
+    assert_eq!(standard["preset"], "standard");
+    assert_eq!(standard["name_at"], 80.0);
+    assert_eq!(standard["suggest_at"], 70.0);
+    assert_eq!(standard["minimum_lead"], 10.0);
+
+    let root = dir.path().join("naming-library");
+    let library = Library::open(&root).unwrap();
+    let root = root.to_str().unwrap();
+    let path = ["--library", root, "settings", "speaker-naming"];
+    let mut invalid = path.to_vec();
+    invalid.extend(["custom", "--name-at", "70", "--suggest-at", "80"]);
+    assert_ne!(command(&deps, &invalid).0, 0);
+    let mut stale = path.to_vec();
+    stale.extend(["--expected-model", "other-model", "conservative"]);
+    assert_ne!(command(&deps, &stale).0, 0);
+    assert_eq!(command(&deps, &path).1, standard);
+
+    let mut set = path.to_vec();
+    set.push("conservative");
+    let (code, conservative, _) = command(&deps, &set);
+    assert_eq!(code, 0, "{conservative}");
+    assert_eq!(conservative["preset"], "conservative");
+    assert_eq!(conservative["name_at"], 90.0);
+    assert_eq!(conservative["suggest_at"], 80.0);
+    assert!((conservative["minimum_lead"].as_f64().unwrap() - 15.0).abs() < 0.00001);
+    let job = Queue::open(library.root())
+        .unwrap()
+        .list(broscribe_core::learning::REIDENTIFY_KIND)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        job.id.as_str(),
+        conservative["recheck"]["job_id"].as_str().unwrap()
+    );
+    assert_eq!(job.input["requested"], 1);
+}
+
+#[test]
 fn setup_deferral_is_reported_without_changing_completed_steps() {
     let dir = tempfile::tempdir().unwrap();
     let deps = fixture(dir.path());

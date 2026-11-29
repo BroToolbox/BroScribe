@@ -1016,6 +1016,28 @@ impl Server {
     }
 
     #[tool(
+        description = "Read naming thresholds for the active speaker model.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn get_speaker_naming(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::SpeakerNaming {
+                    expected_model: None,
+                    preset: None,
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Read the effective library folder of this connection.",
         annotations(
             read_only_hint = true,

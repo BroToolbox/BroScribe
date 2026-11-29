@@ -63,6 +63,9 @@ pub struct Config {
     /// take precedence over the grouping floor fitted by calibration.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     speaker_grouping_presets: BTreeMap<String, SpeakerGroupingPreset>,
+    /// Per-model naming choices. Named presets resolve from the current release.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    speaker_naming_presets: BTreeMap<String, SpeakerNamingPreset>,
     pub setup: SetupProgress,
     /// What happens to recordings the library owns (design §7.2).
     pub retention: Retention,
@@ -768,13 +771,93 @@ impl SpeakerGrouping {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerNamingPreset {
+    Standard,
+    Conservative,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeakerNaming {
+    pub preset: SpeakerNamingPreset,
+    pub auto_name: Option<f32>,
+    pub suggest: Option<f32>,
+    pub margin: Option<f32>,
+}
+
+impl SpeakerNaming {
+    pub fn named(model: &str, preset: SpeakerNamingPreset) -> Option<Self> {
+        use SpeakerNamingPreset::*;
+        let (auto_name, suggest, margin) = match (model, preset) {
+            ("nemo-titanet-large", Standard) => (0.80, 0.70, 0.10),
+            ("nemo-titanet-large", Conservative) => (0.90, 0.80, 0.15),
+            _ => return None,
+        };
+        Some(Self {
+            preset,
+            auto_name: Some(auto_name),
+            suggest: Some(suggest),
+            margin: Some(margin),
+        })
+    }
+
+    /// Settings inputs are percentages. A missing margin imposes no lead requirement.
+    pub fn custom(
+        auto_name_percent: Option<f32>,
+        suggest_percent: Option<f32>,
+        margin_percent: Option<f32>,
+    ) -> Result<Self> {
+        for percent in [auto_name_percent, suggest_percent, margin_percent]
+            .into_iter()
+            .flatten()
+        {
+            if !(0.0..=100.0).contains(&percent) {
+                return Err(Error::InvalidInput(
+                    "Enter a percentage from 0 to 100 for each naming threshold.".into(),
+                ));
+            }
+        }
+        if let (Some(auto), Some(suggest)) = (auto_name_percent, suggest_percent)
+            && suggest > auto
+        {
+            return Err(Error::InvalidInput(
+                "The suggestion threshold must be at most the automatic naming threshold.".into(),
+            ));
+        }
+        Ok(Self {
+            preset: SpeakerNamingPreset::Custom,
+            auto_name: auto_name_percent.map(|v| v / 100.0),
+            suggest: suggest_percent.map(|v| v / 100.0),
+            margin: margin_percent.map(|v| v / 100.0),
+        })
+    }
+
+    fn apply(self, thresholds: &mut Thresholds) {
+        thresholds.auto_name = self.auto_name;
+        thresholds.suggest = self.suggest;
+        thresholds.margin = self.margin;
+    }
+}
+
 impl Thresholds {
     /// Every threshold must be a finite number: scores (`auto_name`,
     /// `suggest`, `merge`, `auto_merge`) at least −1 (cosines; above 1 never
     /// matches, which turns that step off) and `margin` at least 0. NaN is an
     /// error (a NaN `merge` would merge every compatible pair). `auto_merge`
-    /// is at least `merge` when both are set.
+    /// is at least `merge`, and `auto_name` is at least `suggest`.
     pub fn validate(&self) -> std::result::Result<(), String> {
+        self.validate_ranges_and_grouping()?;
+        if let (Some(auto), Some(suggest)) = (self.auto_name, self.suggest)
+            && suggest > auto
+        {
+            return Err(format!("suggest = {suggest} must be ≤ auto_name = {auto}"));
+        }
+        Ok(())
+    }
+
+    fn validate_ranges_and_grouping(&self) -> std::result::Result<(), String> {
         let fields = [
             ("auto_name", self.auto_name, -1.0),
             ("suggest", self.suggest, -1.0),
@@ -841,8 +924,22 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(Error::io_at(&path, e)),
         };
-        let config: Self = toml::from_str(&text)
+        let mut config: Self = toml::from_str(&text)
             .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
+        // Older calibration could write a suggestion floor above automatic naming.
+        // Preserve legacy grouping, switch known models to their named default and
+        // repair the inverted floors of models that still use legacy calibration.
+        for (model, t) in &mut config.identity {
+            t.validate_ranges_and_grouping().map_err(|e| {
+                Error::InvalidInput(format!("{}: [identity.{model:?}] {e}", path.display()))
+            })?;
+            if !config.speaker_naming_presets.contains_key(model)
+                && let (Some(auto), Some(suggest)) = (t.auto_name, t.suggest)
+            {
+                t.suggest = Some(suggest.min(auto));
+            }
+        }
+        config.strip_named_naming_values();
         config.validate(&path)?;
         Ok(config)
     }
@@ -922,27 +1019,86 @@ impl Config {
     /// and has checked the file's revision.
     fn write_locked(&mut self, data_dir: &Path) -> Result<()> {
         let path = Self::path(data_dir);
-        self.validate(&path)?;
-        let previous = self.revision;
-        self.revision = previous
+        let mut next = self.clone();
+        next.strip_named_naming_values();
+        next.validate(&path)?;
+        next.revision = self
+            .revision
             .checked_add(1)
             .ok_or_else(|| Error::Internal("config revision overflow".into()))?;
-        let written = toml::to_string(self)
-            .map_err(|e| Error::Internal(format!("serialising config: {e}")))
-            .and_then(|text| fsutil::write_atomic(&path, text.as_bytes()));
-        if written.is_err() {
-            self.revision = previous;
-        }
-        written
+        let text = toml::to_string(&next)
+            .map_err(|e| Error::Internal(format!("serialising config: {e}")))?;
+        fsutil::write_atomic(&path, text.as_bytes())?;
+        *self = next;
+        Ok(())
     }
 
-    /// Thresholds for `model`, if any were calibrated or set.
-    pub fn thresholds(&self, model: &str) -> Option<&Thresholds> {
-        self.identity.get(model)
+    /// Effective thresholds for a speaker model, including shipped naming defaults.
+    pub fn thresholds(&self, model: &str) -> Option<Thresholds> {
+        let stored = self.identity.get(model).copied();
+        if let Some(naming) = Self::named_naming(&self.speaker_naming_presets, model) {
+            let mut effective = stored.unwrap_or_default();
+            naming.apply(&mut effective);
+            Some(effective)
+        } else {
+            stored
+        }
+    }
+
+    fn named_naming(
+        presets: &BTreeMap<String, SpeakerNamingPreset>,
+        model: &str,
+    ) -> Option<SpeakerNaming> {
+        let preset = presets
+            .get(model)
+            .copied()
+            .unwrap_or(SpeakerNamingPreset::Standard);
+        SpeakerNaming::named(model, preset)
+    }
+
+    fn strip_named_naming_values(&mut self) {
+        self.identity.retain(|model, thresholds| {
+            if Self::named_naming(&self.speaker_naming_presets, model).is_some() {
+                thresholds.auto_name = None;
+                thresholds.suggest = None;
+                thresholds.margin = None;
+                thresholds.merge.is_some() || thresholds.auto_merge.is_some()
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn speaker_naming(&self, model: &str) -> SpeakerNaming {
+        let thresholds = self.thresholds(model).unwrap_or_default();
+        SpeakerNaming {
+            preset: Self::named_naming(&self.speaker_naming_presets, model)
+                .map_or(SpeakerNamingPreset::Custom, |naming| naming.preset),
+            auto_name: thresholds.auto_name,
+            suggest: thresholds.suggest,
+            margin: thresholds.margin,
+        }
+    }
+
+    pub fn set_speaker_naming(&mut self, model: &str, naming: SpeakerNaming) -> Result<()> {
+        if naming.preset == SpeakerNamingPreset::Custom {
+            let mut thresholds = self.identity.get(model).copied().unwrap_or_default();
+            naming.apply(&mut thresholds);
+            thresholds.validate().map_err(Error::InvalidInput)?;
+            self.identity.insert(model.to_owned(), thresholds);
+        } else if SpeakerNaming::named(model, naming.preset).is_none() {
+            return Err(Error::InvalidInput(format!(
+                "The {model} speaker model has no named speaker naming presets. Choose Custom."
+            )));
+        }
+        self.speaker_naming_presets
+            .insert(model.to_owned(), naming.preset);
+        self.strip_named_naming_values();
+        Ok(())
     }
 
     pub fn speaker_grouping(&self, model: &str) -> SpeakerGrouping {
-        let thresholds = self.thresholds(model).copied().unwrap_or_default();
+        let thresholds = self.identity.get(model).copied().unwrap_or_default();
         let custom = SpeakerGrouping {
             preset: SpeakerGroupingPreset::Custom,
             merge: thresholds.merge,
@@ -965,8 +1121,8 @@ impl Config {
         thresholds.auto_merge = grouping.auto_merge;
     }
 
-    /// Saves a calibration while preserving explicit grouping choices and
-    /// existing values that already match a named preset.
+    /// Saves a calibration while preserving naming presets and existing
+    /// grouping choices. Returns the resulting effective thresholds.
     pub fn set_calibrated_thresholds(&mut self, model: &str, mut fitted: Thresholds) -> Thresholds {
         let grouping = self.speaker_grouping(model);
         if grouping.preset != SpeakerGroupingPreset::Custom
@@ -975,9 +1131,13 @@ impl Config {
             fitted.merge = grouping.merge;
             fitted.auto_merge = grouping.auto_merge;
         } else {
-            fitted = fitted.keep_auto_merge(self.thresholds(model));
+            fitted = fitted.keep_auto_merge(self.identity.get(model));
         }
         self.identity.insert(model.to_owned(), fitted);
+        self.strip_named_naming_values();
+        if let Some(naming) = Self::named_naming(&self.speaker_naming_presets, model) {
+            naming.apply(&mut fitted);
+        }
         fitted
     }
 
@@ -1097,17 +1257,97 @@ mod tests {
 
         let custom = SpeakerGrouping::custom(Some(50.0), Some(80.0)).unwrap();
         config.set_speaker_grouping(&model, custom);
-        assert_eq!(config.thresholds(&model).unwrap().auto_name, Some(0.9));
+        assert_eq!(config.thresholds(&model).unwrap().auto_name, Some(0.8));
         config.save(dir.path()).unwrap();
         let mut config = Config::load(dir.path()).unwrap();
         assert_eq!(config.speaker_grouping(&model), custom);
         assert_eq!(config.speaker_grouping("other").auto_merge, None);
 
         let fitted = config.set_calibrated_thresholds(&model, calibration);
-        assert_eq!(fitted.auto_name, Some(0.85));
+        assert_eq!(fitted.auto_name, Some(0.8));
         assert_eq!(config.speaker_grouping(&model), custom);
         assert!(SpeakerGrouping::custom(Some(80.0), Some(79.9)).is_err());
         assert!(SpeakerGrouping::custom(None, Some(f32::NAN)).is_err());
+    }
+
+    #[test]
+    fn speaker_naming_migrates_legacy_values_and_persists_only_the_named_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = "nemo-titanet-large";
+        let standard = SpeakerNaming::named(model, SpeakerNamingPreset::Standard).unwrap();
+        let conservative = SpeakerNaming::named(model, SpeakerNamingPreset::Conservative).unwrap();
+        assert_eq!(Config::default().speaker_naming(model), standard);
+        assert_eq!(Config::default().thresholds("nemo-titanet-small"), None);
+        std::fs::write(
+            Config::path(dir.path()),
+            "[identity.\"nemo-titanet-large\"]\nauto_name = 0.79\nsuggest = 0.896\nmargin = 0.12\nmerge = 0.5\nauto_merge = 0.8\n[speaker_grouping_presets]\n\"nemo-titanet-large\" = \"custom\"\n",
+        )
+        .unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.speaker_naming(model), standard);
+        let grouping = config.speaker_grouping(model);
+        assert_eq!(
+            grouping,
+            SpeakerGrouping::custom(Some(50.0), Some(80.0)).unwrap()
+        );
+        config.set_speaker_naming(model, conservative).unwrap();
+        config.save(dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(Config::path(dir.path())).unwrap();
+        assert!(text.contains("[speaker_naming_presets]"));
+        assert!(text.contains("conservative"));
+        for field in ["auto_name", "suggest", "margin"] {
+            assert!(!text.contains(&format!("{field} =")), "{field}");
+        }
+        let saved = Config::load(dir.path()).unwrap();
+        assert_eq!(saved.speaker_naming(model), conservative);
+        assert_eq!(saved.speaker_grouping(model), grouping);
+    }
+
+    #[test]
+    fn speaker_naming_calibration_changes_custom_only_and_floors_are_validated() {
+        let model = "nemo-titanet-large";
+        let mut config = Config::default();
+        let fitted = Thresholds {
+            auto_name: Some(0.85),
+            suggest: Some(0.65),
+            margin: Some(0.12),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.set_calibrated_thresholds(model, fitted).auto_name,
+            Some(0.80)
+        );
+        let custom = SpeakerNaming::custom(Some(75.0), Some(55.0), Some(5.0)).unwrap();
+        config.set_speaker_naming(model, custom).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        config.save(dir.path()).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.speaker_naming(model), custom);
+        assert_eq!(config.set_calibrated_thresholds(model, fitted), fitted);
+        assert_eq!(
+            config.speaker_naming(model).preset,
+            SpeakerNamingPreset::Custom
+        );
+        assert_eq!(
+            config.set_calibrated_thresholds("another-model", fitted),
+            fitted
+        );
+        assert_eq!(
+            config.speaker_naming("another-model").preset,
+            SpeakerNamingPreset::Custom
+        );
+
+        assert!(SpeakerNaming::custom(Some(60.0), Some(65.0), None).is_err());
+        assert!(SpeakerNaming::custom(None, None, Some(f32::NAN)).is_err());
+        assert!(
+            Thresholds {
+                suggest: Some(0.9),
+                ..fitted
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

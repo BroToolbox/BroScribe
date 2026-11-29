@@ -3287,7 +3287,7 @@ impl MeetingView {
     fn model_and_thresholds(&self, cx: &App) -> (String, Option<Thresholds>) {
         let config = self.state.read(cx).config();
         let model = config.profile.speaker_embedding.clone();
-        let thresholds = config.thresholds(&model).copied();
+        let thresholds = config.thresholds(&model);
         (model, thresholds)
     }
 

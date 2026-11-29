@@ -852,7 +852,7 @@ fn publish_pass(
         events[0].apply_to(&mut meeting);
         link_calendar_attendees(&mut meeting, &known_people, &removed);
     }
-    let thresholds = env.thresholds(&model).copied();
+    let thresholds = env.thresholds(&model);
     lease.commit(env.lib, JobState::Running, |tx, job_dir| {
         // The discard fence, under the same lock a discard checks: a session
         // discarded meanwhile (or whose journal is gone) publishes nothing.

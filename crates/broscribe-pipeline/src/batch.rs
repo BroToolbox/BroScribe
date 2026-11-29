@@ -1860,7 +1860,7 @@ impl Run<'_, '_> {
     /// embedding model are skipped with a note, and keep the batch open.
     fn phase3(&self, jobs: &[Job], summary: &mut BatchSummary) -> Result<()> {
         let lib = self.env.lib;
-        let thresholds = self.env.thresholds(&self.model).copied();
+        let thresholds = self.env.thresholds(&self.model);
         let mut unfinished = false;
         for job in jobs {
             let result = (|| -> Result<()> {

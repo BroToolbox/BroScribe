@@ -1581,7 +1581,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
                         &centroid.vector()?,
                         pool.all(),
                         &[],
-                        config.thresholds(model),
+                        config.thresholds(model).as_ref(),
                         None,
                         None,
                     );

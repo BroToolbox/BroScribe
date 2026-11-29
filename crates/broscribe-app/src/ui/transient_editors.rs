@@ -112,6 +112,7 @@ const SURFACES: &[Surface] = &[
     ("views/settings.rs", "request_model", Confirm, 1, SharedConfirmation),
     ("views/settings.rs", "should_close", AlertDialog, 1, Component),
     ("views/settings/speaker_grouping.rs", "new", Field, 2, In("Custom speaker grouping")),
+    ("views/settings/speaker_naming.rs", "new", Field, 3, In("Custom speaker naming")),
     ("views/settings/uninstall.rs", "open_uninstall", AlertDialog, 1, Component),
     ("views/setup.rs", "all_steps", Menu, 1, Component),
     ("views/setup.rs", "new", Field, 5, In("Setup Assistant")),
