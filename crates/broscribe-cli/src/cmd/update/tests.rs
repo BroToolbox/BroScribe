@@ -1206,6 +1206,70 @@ fn settings_value(settings: &UpdateSettings) -> Value {
 // ---- scenarios ----
 
 #[test]
+fn status_reports_the_same_durable_admission_while_the_agent_restarts() {
+    use broscribe_ipc::InstallHold;
+    use broscribe_ipc::install_admission::Persisted;
+
+    let mut world = World::new();
+    world.enable();
+    let data = world.data_dir();
+    let record = Persisted::path(&data);
+    let hold = InstallHold {
+        fence: 4,
+        durable: true,
+    };
+    let expected = json!(hold);
+    let status = |world: &World| {
+        let (code, value) = world.run(&["update", "status"]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["update"]["state"], "idle");
+        value["agent"].clone()
+    };
+
+    world.start_agent().model().held = Some((hold.fence, hold.durable, 0));
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    broscribe_core::fsutil::write_json_atomic(
+        &record,
+        &Persisted {
+            last_fence: hold.fence,
+            held: Some(hold),
+        },
+    )
+    .unwrap();
+    assert_eq!(status(&world)["install"], expected);
+    drop(world.agent.take());
+    assert_eq!(
+        status(&world),
+        json!({"running": false, "install": expected})
+    );
+
+    let restored = Persisted::load(&data).unwrap().unwrap().held.unwrap();
+    {
+        let mut agent = world.start_agent().model();
+        agent.restart(Some(10));
+        agent.last_fence = restored.fence;
+        agent.held = Some((restored.fence, restored.durable, 0));
+    }
+    assert_eq!(status(&world)["install"], expected);
+    super::release(&data, hold.fence).unwrap();
+    broscribe_core::fsutil::write_json_atomic(
+        &record,
+        &Persisted {
+            last_fence: hold.fence,
+            held: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(status(&world)["install"], Value::Null);
+    drop(world.agent.take());
+    assert_eq!(status(&world), json!({"running": false, "install": null}));
+
+    std::fs::write(&record, b"invalid").unwrap();
+    assert_eq!(status(&world)["running"], Value::Null);
+    assert_eq!(std::fs::read(&record).unwrap(), b"invalid");
+}
+
+#[test]
 fn defaults_check_the_builtin_source_and_explicit_opt_out_makes_no_requests() {
     let world = World::new();
     let (status, value) = world.run(&["update", "status"]);
@@ -1213,7 +1277,15 @@ fn defaults_check_the_builtin_source_and_explicit_opt_out_makes_no_requests() {
     assert_eq!(value["update"]["state"], "idle");
     assert_eq!(value["settings"]["enabled"], true);
     assert_eq!(value["settings"]["source"], "built_in");
-    let (status, value) = world.run(&["update", "check"]);
+    let (status, value) = world.run(&["update", "check", "--expect-feed-scope", &"0".repeat(64)]);
+    assert_eq!(status, 1);
+    assert_eq!(code(&value), "config_stale");
+    assert!(world.transport.requests().is_empty());
+
+    let scope = broscribe_updates::UpdateConfig::from_settings(&UpdateSettings::default())
+        .unwrap()
+        .feed_scope();
+    let (status, value) = world.run(&["update", "check", "--expect-feed-scope", &scope]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(value["state"], "no_verified_update");
     let feed = broscribe_core::config::RELEASE_FEED;

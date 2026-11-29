@@ -551,7 +551,7 @@ fn launched(
         paths.data_dir.clone(),
         cx,
     );
-    notifications.update(cx, |host, _| host.follow_meeting_focus(&state));
+    notifications.update(cx, |host, cx| host.follow_update_offers(&state, cx));
     // Finished generations the user started are announced locally.
     state.update(cx, |state, _| {
         let notifications = notifications.clone();
@@ -956,6 +956,7 @@ fn launched(
                         shell.show(Some(Route::library()), cx);
                     }
                     NotificationEvent::OpenMainWindow => shell.show(None, cx),
+                    NotificationEvent::OpenUpdates => shell.app_command(AppCommand::Updates, cx),
                     NotificationEvent::OpenIntegrations(provider) => {
                         if let Err(error) = ui::settings_window::show_calendar(
                             &shell.state,

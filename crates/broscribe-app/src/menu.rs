@@ -681,6 +681,17 @@ pub(crate) fn status_item_hidden(cx: &App) -> bool {
         .is_some_and(|status| status.0.borrow().item.is_none())
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn tray_record_start_enabled(cx: &App) -> bool {
+    let status = cx.global::<TaskbarStatus>().0.borrow();
+    status.shown.as_ref().is_some_and(|shown| {
+        shown
+            .menu
+            .iter()
+            .any(|item| item.id == "record-start" && item.enabled)
+    })
+}
+
 pub fn install(
     item: Option<Box<dyn StatusItem>>,
     mut clicks: UnboundedReceiver<String>,

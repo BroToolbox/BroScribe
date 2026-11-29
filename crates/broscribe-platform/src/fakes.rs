@@ -1066,9 +1066,24 @@ pub struct FakeNotifier {
     pub delivery: Arc<Mutex<Option<crate::system::NotificationDelivery>>>,
     pub actions: Arc<Mutex<Vec<crate::system::Notification>>>,
     callbacks: Arc<Mutex<std::collections::BTreeMap<String, NotificationCallback>>>,
+    unmatched_action: Arc<Mutex<Option<NotificationCallback>>>,
 }
 
 impl FakeNotifier {
+    /// Simulate opening a notification whose original app process quit.
+    pub fn act_on_retained(&self, id: &str, action: &str) -> bool {
+        let callback = lock(&self.unmatched_action).clone();
+        if let Some(callback) = callback {
+            callback(crate::system::NotificationAction {
+                id: id.into(),
+                action: action.into(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn act(&self, id: &str, action: &str) -> bool {
         let callback = lock(&self.callbacks).get(id).cloned();
         if let Some(callback) = callback {
@@ -1109,6 +1124,10 @@ impl Notifier for FakeNotifier {
         lock(&self.callbacks).insert(notification.id.clone(), callback);
         lock(&self.actions).push(notification);
         Ok(lock(&self.delivery).unwrap_or(crate::system::NotificationDelivery::Denied))
+    }
+
+    fn set_unmatched_action_handler(&self, callback: NotificationCallback) {
+        *lock(&self.unmatched_action) = Some(callback);
     }
 
     fn withdraw(&self, id: &str) -> Result<()> {

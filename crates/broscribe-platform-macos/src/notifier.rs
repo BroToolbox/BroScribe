@@ -82,6 +82,7 @@ impl Callbacks {
 #[derive(Default)]
 struct DelegateIvars {
     callbacks: Mutex<Callbacks>,
+    unmatched_action: Mutex<Option<Callback>>,
 }
 
 define_class!(
@@ -126,6 +127,13 @@ define_class!(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
+            let callback = callback.or_else(|| {
+                self.ivars()
+                    .unmatched_action
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
             if let Some(callback) = callback {
                 callback(NotificationAction { id, action });
             }
@@ -359,6 +367,15 @@ fn un_category(category: &Category) -> Retained<UNNotificationCategory> {
     )
 }
 
+fn with_delegate(center: &UNUserNotificationCenter, register: impl FnOnce(&DelegateIvars)) {
+    DELEGATE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let delegate = slot.get_or_insert_with(NotificationDelegate::new);
+        register(delegate.ivars());
+        center.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
+    });
+}
+
 fn is_current(id: &str, callback: &Callback) -> bool {
     DELEGATE.with(|slot| {
         slot.borrow().as_ref().is_some_and(|delegate| {
@@ -401,7 +418,7 @@ fn post_authorized(notification: Notification, callback: Callback) {
             action: if error.is_null() {
                 "__delivered"
             } else {
-                "__denied"
+                "__post_failed"
             }
             .into(),
         });
@@ -474,23 +491,16 @@ impl Notifier for MacNotifier {
         }
         // An unbundled command-line executable has no notification identity;
         // currentNotificationCenter may raise an Objective-C exception there.
-        if !std::env::current_exe().is_ok_and(|path| {
-            path.components()
-                .any(|part| part.as_os_str().to_string_lossy().ends_with(".app"))
-        }) {
+        if !bundled() {
             return Ok(NotificationDelivery::Denied);
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        DELEGATE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let delegate = slot.get_or_insert_with(NotificationDelegate::new);
+        with_delegate(&center, |delegate| {
             delegate
-                .ivars()
                 .callbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(notification.id.clone(), callback.clone());
-            center.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
         });
         let id = notification.id.clone();
         let settings_center = center.clone();
@@ -533,6 +543,20 @@ impl Notifier for MacNotifier {
             &block,
         );
         Ok(NotificationDelivery::Pending)
+    }
+
+    fn set_unmatched_action_handler(&self, callback: Callback) {
+        if MainThreadMarker::new().is_some() && bundled() {
+            with_delegate(
+                &UNUserNotificationCenter::currentNotificationCenter(),
+                |delegate| {
+                    *delegate
+                        .unmatched_action
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(callback);
+                },
+            );
+        }
     }
 
     fn withdraw(&self, id: &str) -> Result<()> {

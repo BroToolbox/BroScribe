@@ -26,7 +26,7 @@
 //! land in the order they were made: an older copy never replaces a newer
 //! one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -251,9 +251,97 @@ pub struct UiState {
     pub seen_notices: Vec<String>,
     #[serde(default, skip_serializing_if = "RecordingControlsState::is_empty")]
     pub recording_controls: RecordingControlsState,
+    #[serde(default, skip_serializing_if = "UpdateNoticeState::is_empty")]
+    pub update_notices: UpdateNoticeState,
     /// Keys this version doesn't know, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// Check timing and the build numbers the app has already surfaced.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateNoticeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<UpdateCheckAttempt>,
+    /// The updater's hash of the feed URL, channel and trusted keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outstanding_offer: Option<SavedUpdateOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_build: Option<u64>,
+    /// A durable claim can authorize a submission, but only delivery deduplicates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_build: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_build: Option<u64>,
+    /// Delivered builds still deduplicate if the user returns to an earlier feed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_notified_builds: BTreeMap<String, u64>,
+    /// Previous feeds in order of last use, oldest first.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub prior_notified_order: VecDeque<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedUpdateOffer {
+    pub version: String,
+    pub build: u64,
+}
+
+const MAX_PRIOR_UPDATE_SCOPES: usize = 32;
+
+impl UpdateNoticeState {
+    pub(crate) fn use_scope(&mut self, scope: &str) {
+        if self.feed_scope.as_deref() != Some(scope) {
+            let previous = self.feed_scope.replace(scope.to_owned());
+            if let (Some(previous), Some(build)) = (previous, self.notified_build) {
+                self.prior_notified_order.retain(|scope| scope != &previous);
+                self.prior_notified_order.push_back(previous.clone());
+                self.prior_notified_builds.insert(previous, build);
+            }
+            self.last_attempt = None;
+            self.outstanding_offer = None;
+            self.notified_build = self.prior_notified_builds.remove(scope);
+            self.prior_notified_order.retain(|prior| prior != scope);
+            self.claimed_build = None;
+            self.dismissed_build = None;
+        }
+        self.trim_update_history();
+    }
+
+    fn trim_update_history(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        // If a scope occurs twice, the later entry records its last use.
+        self.prior_notified_order.make_contiguous().reverse();
+        self.prior_notified_order.retain(|scope| {
+            self.prior_notified_builds.contains_key(scope) && seen.insert(scope.clone())
+        });
+        self.prior_notified_order.make_contiguous().reverse();
+        while self.prior_notified_builds.len() > MAX_PRIOR_UPDATE_SCOPES {
+            // Older files have build numbers but no recency. Drop those first.
+            if let Some(legacy) = self
+                .prior_notified_builds
+                .keys()
+                .find(|scope| !self.prior_notified_order.contains(scope))
+                .cloned()
+            {
+                self.prior_notified_builds.remove(&legacy);
+            } else if let Some(oldest) = self.prior_notified_order.pop_front() {
+                self.prior_notified_builds.remove(&oldest);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckAttempt {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub failed: bool,
 }
 
 impl UiState {
@@ -261,10 +349,16 @@ impl UiState {
     /// unreadable or damaged (logged, never fatal).
     pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                tracing::warn!(%error, "ignoring the damaged window state file");
-                Self::default()
-            }),
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(mut state) => {
+                    state.update_notices.trim_update_history();
+                    state
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring the damaged window state file");
+                    Self::default()
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(error) => {
                 tracing::warn!(%error, "cannot read the window state file");
@@ -407,7 +501,7 @@ pub struct UiStateStore {
     /// The number of the last copy handed to a write.
     generation: u64,
     /// The number of the last copy written; writes hold it while writing.
-    written: Arc<Mutex<u64>>,
+    written: Arc<Mutex<WriteProgress>>,
     /// The recording controls' write, waiting for them to settle.
     panel_write: Option<Task<()>>,
     uninstalling: bool,
@@ -449,15 +543,82 @@ fn update(cx: &mut App, change: impl FnOnce(&mut UiState)) {
     }
 }
 
+pub(crate) fn remember_update_notice(cx: &mut App, change: impl FnOnce(&mut UpdateNoticeState)) {
+    update(cx, |state| change(&mut state.update_notices));
+    save(cx).detach();
+}
+
+/// Save a claim before submitting the corresponding notice. A claim left
+/// by an earlier host is retryable until the platform acknowledges delivery.
+pub(crate) fn claim_update_notice(cx: &mut App, scope: &str, build: u64) -> Task<bool> {
+    let Some(store) = cx.try_global::<UiStateStore>() else {
+        return Task::ready(false);
+    };
+    if store.uninstalling || store.state.update_notices.feed_scope.as_deref() != Some(scope) {
+        return Task::ready(false);
+    }
+    let store = cx.global_mut::<UiStateStore>();
+    store.state.update_notices.claimed_build = Some(build);
+    store.dirty = true;
+    save_state(cx, |saved| saved)
+}
+
+/// A newer feed, offer or uninstall can supersede an in-flight claim.
+pub(crate) fn update_claim_is_current(cx: &App, scope: &str, build: u64) -> bool {
+    cx.try_global::<UiStateStore>().is_some_and(|store| {
+        !store.uninstalling
+            && store.state.update_notices.feed_scope.as_deref() == Some(scope)
+            && store.state.update_notices.claimed_build == Some(build)
+    })
+}
+
+pub(crate) fn finish_update_claim(cx: &mut App, scope: &str, build: u64, delivered: bool) {
+    if update_claim_is_current(cx, scope, build) {
+        remember_update_notice(cx, |saved| {
+            saved.claimed_build = None;
+            if delivered {
+                saved.notified_build = saved.notified_build.max(Some(build));
+            }
+        });
+    }
+}
+
+/// Rewind an acknowledged post when the platform later reports that it failed.
+pub(crate) fn undo_update_delivery(cx: &mut App, scope: &str, build: u64, previous: Option<u64>) {
+    remember_update_notice(cx, |saved| {
+        if saved.feed_scope.as_deref() == Some(scope) {
+            if saved.notified_build == Some(build) {
+                saved.notified_build = previous;
+            }
+        } else if saved.prior_notified_builds.get(scope) == Some(&build) {
+            if let Some(previous) = previous {
+                saved
+                    .prior_notified_builds
+                    .insert(scope.to_owned(), previous);
+            } else {
+                saved.prior_notified_builds.remove(scope);
+                saved.prior_notified_order.retain(|entry| entry != scope);
+            }
+        }
+    });
+}
+
 /// Writes the remembered state off the UI thread when it changed since
 /// the last write; the task ends when it is written.
 pub fn save(cx: &mut App) -> Task<()> {
+    save_state(cx, |_| ())
+}
+
+fn save_state<T: Send + 'static>(
+    cx: &mut App,
+    result: impl FnOnce(bool) -> T + Send + 'static,
+) -> Task<T> {
     if !cx.has_global::<UiStateStore>() {
-        return Task::ready(());
+        return Task::ready(result(false));
     }
     let store = cx.global_mut::<UiStateStore>();
     if store.uninstalling || !store.dirty {
-        return Task::ready(());
+        return Task::ready(result(false));
     }
     store.dirty = false;
     store.generation += 1;
@@ -465,8 +626,13 @@ pub fn save(cx: &mut App) -> Task<()> {
     let state = store.state.clone();
     let path = store.path.clone();
     let written = store.written.clone();
-    cx.background_executor()
-        .spawn(async move { write_in_order(&path, &state, generation, &written) })
+    cx.background_executor().spawn(async move {
+        let saved = write_in_order(&path, &state, generation, &written).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot save the window state");
+            false
+        });
+        result(saved)
+    })
 }
 
 /// Wait for any geometry write already underway, then suppress later writes
@@ -495,21 +661,34 @@ pub(crate) fn resume_after_failed_uninstall(cx: &mut App) {
     }
 }
 
-fn advance_write_floor(written: &Mutex<u64>, generation: u64) {
-    let mut last = written.lock().unwrap_or_else(|error| error.into_inner());
-    *last = (*last).max(generation);
+#[derive(Default)]
+struct WriteProgress {
+    saved: u64,
+    retired: u64,
 }
 
-/// Writes copy number `generation` unless an equal or newer copy was written or retired.
-fn write_in_order(path: &Path, state: &UiState, generation: u64, written: &Mutex<u64>) {
-    let mut last = written.lock().unwrap_or_else(|e| e.into_inner());
-    if generation <= *last {
-        return;
+fn advance_write_floor(written: &Mutex<WriteProgress>, generation: u64) {
+    let mut progress = written.lock().unwrap_or_else(|error| error.into_inner());
+    progress.retired = progress.retired.max(generation);
+}
+
+/// Return whether this snapshot or a newer one has been written. A snapshot
+/// retired during uninstall cannot authorize a notification.
+fn write_in_order(
+    path: &Path,
+    state: &UiState,
+    generation: u64,
+    written: &Mutex<WriteProgress>,
+) -> broscribe_core::Result<bool> {
+    let mut progress = written.lock().unwrap_or_else(|e| e.into_inner());
+    if generation <= progress.retired {
+        return Ok(false);
     }
-    match state.save(path) {
-        Ok(()) => *last = generation,
-        Err(error) => tracing::warn!(%error, "cannot save the window state"),
+    if generation > progress.saved {
+        state.save(path)?;
+        progress.saved = generation;
     }
+    Ok(true)
 }
 
 fn saved_window(window: &Window, cx: &App) -> SavedWindow {
@@ -720,6 +899,111 @@ mod tests {
     }
 
     #[test]
+    fn scoped_update_notices_round_trip_in_ui_state() {
+        let state = UiState {
+            update_notices: UpdateNoticeState {
+                last_attempt: Some(UpdateCheckAttempt {
+                    at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+                    failed: true,
+                }),
+                feed_scope: Some("a".repeat(64)),
+                outstanding_offer: Some(SavedUpdateOffer {
+                    version: "1.2.0".into(),
+                    build: 12,
+                }),
+                notified_build: Some(12),
+                claimed_build: Some(13),
+                dismissed_build: Some(11),
+                prior_notified_builds: BTreeMap::from([("b".repeat(64), 14)]),
+                prior_notified_order: VecDeque::from(["b".repeat(64)]),
+            },
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["update_notices"]["outstanding_offer"]["build"], 12);
+        assert_eq!(serde_json::from_value::<UiState>(value).unwrap(), state);
+
+        let mut legacy = serde_json::from_value::<UiState>(serde_json::json!({
+            "update_notices": {"notified_build": 999, "dismissed_build": 999}
+        }))
+        .unwrap();
+        legacy.update_notices.use_scope(&"a".repeat(64));
+        assert_eq!(legacy.update_notices.claimed_build, None);
+        assert_eq!(legacy.update_notices.notified_build, None);
+        assert_eq!(legacy.update_notices.dismissed_build, None);
+    }
+
+    #[test]
+    fn update_notice_history_keeps_the_most_recent_32_previous_feeds() {
+        let mut notices = UpdateNoticeState::default();
+        for build in 0..=32 {
+            notices.use_scope(&format!("feed-{build}"));
+            notices.notified_build = Some(build);
+        }
+        assert_eq!(notices.prior_notified_builds.len(), 32);
+
+        // Revisiting an old feed preserves its watermark and refreshes its recency.
+        notices.use_scope("feed-0");
+        assert_eq!(notices.notified_build, Some(0));
+        notices.use_scope("next");
+        assert_eq!(notices.prior_notified_builds.len(), 32);
+        assert!(!notices.prior_notified_builds.contains_key("feed-1"));
+        assert_eq!(notices.prior_notified_builds.get("feed-0"), Some(&0));
+
+        let file = tempfile::tempdir().unwrap();
+        let path = file.path().join("ui-state.json");
+        UiState {
+            update_notices: notices,
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let mut restored = UiState::load(&path).update_notices;
+        restored.use_scope("feed-32");
+        assert_eq!(restored.notified_build, Some(32));
+        restored.use_scope("other");
+        restored.notified_build = Some(33);
+        restored.use_scope("last");
+        assert!(!restored.prior_notified_builds.contains_key("feed-2"));
+        assert_eq!(restored.prior_notified_builds.len(), 32);
+    }
+
+    #[test]
+    fn loading_an_old_update_notice_history_caps_it_without_losing_its_shape() {
+        let file = tempfile::tempdir().unwrap();
+        let path = file.path().join("ui-state.json");
+        let previous: BTreeMap<_, _> = (0..40)
+            .map(|build| (format!("feed-{build:02}"), build))
+            .collect();
+        let old = serde_json::json!({ "update_notices": { "prior_notified_builds": previous } });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut notices = UiState::load(&path).update_notices;
+        assert_eq!(notices.prior_notified_builds.len(), 32);
+        notices.use_scope("feed-39");
+        assert_eq!(notices.notified_build, Some(39));
+    }
+
+    #[test]
+    fn loading_normalizes_duplicate_and_orphaned_order_entries_below_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui-state.json");
+        std::fs::write(
+            &path,
+            r#"{"update_notices":{
+                "prior_notified_builds":{"a":11,"b":12,"c":13},
+                "prior_notified_order":["a","orphan","b","a"]
+            }}"#,
+        )
+        .unwrap();
+        let notices = UiState::load(&path).update_notices;
+        assert_eq!(
+            notices.prior_notified_order,
+            VecDeque::from(["b".into(), "a".into()])
+        );
+        assert_eq!(notices.prior_notified_builds.len(), 3);
+    }
+
+    #[test]
     fn the_file_round_trips_bounds_maximized_sidebar_section_and_panel_frames() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
@@ -740,6 +1024,7 @@ mod tests {
             settings_page: Some("recording".into()),
             seen_notices: vec!["tray-tip".into()],
             recording_controls: RecordingControlsState::default(),
+            update_notices: UpdateNoticeState::default(),
             other: Map::new(),
         };
         state.recording_controls.frames.insert(
@@ -766,7 +1051,7 @@ mod tests {
     fn writes_are_atomic_and_an_older_copy_never_replaces_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let written = Mutex::new(0);
+        let written = Mutex::new(WriteProgress::default());
         let older = UiState {
             about_window: Some(windowed(1., 1., None)),
             ..UiState::default()
@@ -775,8 +1060,8 @@ mod tests {
             about_window: Some(windowed(2., 2., None)),
             ..UiState::default()
         };
-        write_in_order(&path, &newer, 2, &written);
-        write_in_order(&path, &older, 1, &written);
+        write_in_order(&path, &newer, 2, &written).unwrap();
+        write_in_order(&path, &older, 1, &written).unwrap();
         assert_eq!(UiState::load(&path), newer);
         // Nothing but the file itself is left behind.
         let names: Vec<String> = std::fs::read_dir(dir.path())
@@ -797,14 +1082,14 @@ mod tests {
     fn a_failed_uninstall_can_admit_new_writes_without_replaying_old_ones() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let written = Mutex::new(0);
+        let written = Mutex::new(WriteProgress::default());
         let state = UiState::default();
         advance_write_floor(&written, 2);
-        write_in_order(&path, &state, 2, &written);
+        assert!(!write_in_order(&path, &state, 2, &written).unwrap());
         assert!(!path.exists());
-        write_in_order(&path, &state, 3, &written);
+        write_in_order(&path, &state, 3, &written).unwrap();
         assert!(path.exists());
-        assert_eq!(*written.lock().unwrap(), 3);
+        assert_eq!(written.lock().unwrap().saved, 3);
     }
 
     #[test]

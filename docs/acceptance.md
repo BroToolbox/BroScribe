@@ -48,5 +48,6 @@ carry over to the next release.
 
 - On macOS, a separate Developer ID–signed test bundle and launchd label reproduced the old service registration after a bundle move. With the same stop and bundle layout, starting through the CLI at the installation path started the agent from that path.
 - [ ] Update and rollback with the built 0.3.0 release artifacts on isolated prior-release installations.
+- [ ] Update notices on each platform: a due check after sleep and wake, the system notification and its click to Settings › Updates, the main-window banner with **Update** and **Later**, and the screen-reader text.
 
 See [release.md](release.md#publication-checklist) for the publication checklist.

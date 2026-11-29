@@ -21,6 +21,7 @@ broscribe-platform.workspace = true
 broscribe-platform-native.workspace = true
 broscribe-readers.workspace = true
 broscribe-ipc.workspace = true
+broscribe-updates.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures.workspace = true

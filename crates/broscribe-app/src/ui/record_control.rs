@@ -507,7 +507,7 @@ mod tests {
                     serde_json::Value::Null
                 };
                 let snapshot = parse_status(
-                    &json!({"update": {"state": "idle"}, "agent": {"install": install}}),
+                    &json!({"update": {"state": "idle"}, "agent": {"running": true, "install": install}}),
                 );
                 UpdateNotices::global(cx)
                     .update(cx, |notices, cx| notices.set_update_state(&snapshot, cx));

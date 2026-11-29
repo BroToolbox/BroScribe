@@ -921,6 +921,7 @@ dependencies = [
  "broscribe-platform",
  "broscribe-platform-native",
  "broscribe-readers",
+ "broscribe-updates",
  "chrono",
  "clap",
  "futures",

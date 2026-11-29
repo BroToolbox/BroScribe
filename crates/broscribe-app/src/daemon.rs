@@ -643,9 +643,12 @@ impl DaemonClient {
             self.menu_start_refusal = None;
         }
         if let Event::State(state) = &event {
+            // The first state can supersede a disk-only hold even when both
+            // cached and current agent admissions are empty.
+            let first_state = self.reported_library.is_none();
             self.reported_library = Some(PathBuf::from(&state.library));
             self.publish_agent_library();
-            if self.install != state.install {
+            if first_state || self.install != state.install {
                 self.install = state.install;
                 crate::views::update::admission_changed(self.install.is_some(), cx);
             }
