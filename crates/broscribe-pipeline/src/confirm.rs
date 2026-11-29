@@ -8,13 +8,14 @@ use std::path::Path;
 
 use broscribe_core::identity;
 use broscribe_core::ops::ConfirmationSample;
+use broscribe_core::schema::Meeting;
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::{MIN_CLEAN_S, embed_ranges, stored_clean_turns};
-use crate::audio::{TARGET_RATE, decode_16k, slice_s};
+use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
 /// Shortest enrollment chunk embedded.
@@ -354,26 +355,48 @@ pub(crate) fn confirmation_samples_for(
     }) else {
         return Ok(Vec::new());
     };
+    let Some(audio) = decode_confirmation_track(lib, decoders, &m, &source)? else {
+        return Ok(Vec::new());
+    };
+    let mut samples = embed_confirmation_turns(&audio, embedder, &turns, source.offset_s)?;
+    for sample in &mut samples {
+        // `ops::name_speaker` refuses them if the meeting is reanalysed.
+        sample.namespace = Some(m.speaker_namespace.clone());
+    }
+    Ok(samples)
+}
+
+pub(crate) fn decode_confirmation_track(
+    lib: &Library,
+    decoders: &DecoderChain,
+    meeting: &Meeting,
+    source: &TrackSource,
+) -> Result<Option<Vec<f32>>> {
     let path = if source.path.is_absolute() {
         source.path.clone()
     } else {
-        lib.meeting_dir(&m.id)?.join(&source.path)
+        lib.meeting_dir(&meeting.id)?.join(&source.path)
     };
     if !path.is_file() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let audio = crate::audio::decode_meeting_track(lib, decoders, &m, &source)?;
-    let local_turns: Vec<_> = turns
+    crate::audio::decode_meeting_track(lib, decoders, meeting, source).map(Some)
+}
+
+pub(crate) fn embed_confirmation_turns(
+    audio: &[f32],
+    embedder: &dyn SpeakerEmbedder,
+    turns: &[Range],
+    offset_s: f64,
+) -> Result<Vec<ConfirmationSample>> {
+    let local: Vec<_> = turns
         .iter()
-        .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
-        .filter(|(a, b)| b > a)
+        .map(|(a, b)| ((a - offset_s).max(0.0), b - offset_s))
         .collect();
-    let mut samples = embed_sample_ranges(&audio, embedder, &local_turns)?;
+    let mut samples = embed_sample_ranges(audio, embedder, &local)?;
     for sample in &mut samples {
-        sample.start += source.offset_s as f32;
-        sample.end += source.offset_s as f32;
-        // `ops::name_speaker` refuses them if the meeting is reanalysed.
-        sample.namespace = Some(m.speaker_namespace.clone());
+        sample.start += offset_s as f32;
+        sample.end += offset_s as f32;
     }
     Ok(samples)
 }

@@ -18,9 +18,7 @@ use crate::{
     fsutil, identity,
     index::Index,
     learning, live_identity,
-    schema::{
-        Meeting, Person, Strength, VoiceprintOrigin, VoiceprintSource, Voiceprints, voiceprint_id,
-    },
+    schema::{Meeting, Person, Strength, VoiceprintOrigin, VoiceprintSource, Voiceprints},
 };
 
 const PENDING: &str = ".merge-pending.json";
@@ -395,6 +393,9 @@ pub fn merge_people(
             .iter()
             .map(|p| p.model.clone())
             .collect::<BTreeSet<_>>();
+        for model in &models {
+            super::cap_confirmed_voiceprints(&mut prints, model)?;
+        }
         learning::request_all(tx, models)?;
         for (source, dest) in enrollment_copies {
             let bytes = fs::read(&source).map_err(|e| Error::io_at(&source, e))?;
@@ -454,14 +455,7 @@ fn append_unique(target: &mut Vec<String>, incoming: impl IntoIterator<Item = St
 fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
     for mut print in source.embeddings {
         if let Some(origin) = VoiceprintOrigin::of_source(&print.source) {
-            print.id = voiceprint_id(
-                &keep.person_id,
-                &print.model,
-                origin,
-                print.source.start,
-                print.source.end,
-                print.source.kind,
-            );
+            print.id = print.source.id_for(&keep.person_id, &print.model, origin);
         }
         if let Some(existing) = keep.embeddings.iter_mut().find(|p| p.id == print.id) {
             if existing.strength == Strength::Weak && print.strength == Strength::Confirmed {

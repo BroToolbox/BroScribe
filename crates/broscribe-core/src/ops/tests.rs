@@ -1186,6 +1186,11 @@ fn caption_samples_cannot_self_match_and_rejection_removes_them() {
     let prints = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings;
     assert_eq!(prints.len(), 2); // other speaker's caption and reconciled auto sample
     assert!(prints.iter().all(|p| p.source.start == 5.0));
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    let job = queue.get(&crate::learning::job_id(MODEL)).unwrap();
+    let recheck = crate::learning::ReidentifyInput::of(&job).unwrap();
+    assert_eq!(recheck.requested, 1);
+    assert_eq!(recheck.source_meetings, [m.id]);
 }
 
 #[test]
@@ -1863,7 +1868,7 @@ fn fingerprints(lib: &Library, ids: &[u32]) -> Vec<SegmentFingerprint> {
 fn attribute(lib: &Library, ids: &[u32], person: Option<&str>) -> Result<Meeting> {
     let f = fingerprints(lib, ids);
     with_index(lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), &f, person)
+        set_utterance_people(tx, idx, &mid(MA), &f, person, MODEL)
     })
 }
 
@@ -2025,7 +2030,7 @@ fn line_corrections_are_refused_before_done_while_enriching_or_when_stale() {
     let mut stale = fingerprints(&lib, &[1]);
     stale[0].text_sha256 = schema::sha256_hex(b"words said before reprocessing");
     let err = with_index(&lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), &stale, Some(BIA_NAME))
+        set_utterance_people(tx, idx, &mid(MA), &stale, Some(BIA_NAME), MODEL)
     })
     .unwrap_err();
     assert_eq!(err.code(), "invalid_input");
@@ -2033,7 +2038,7 @@ fn line_corrections_are_refused_before_done_while_enriching_or_when_stale() {
     let mut moved = fingerprints(&lib, &[1]);
     moved[0].start += 0.001;
     let err = with_index(&lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), &moved, Some(BIA_NAME))
+        set_utterance_people(tx, idx, &mid(MA), &moved, Some(BIA_NAME), MODEL)
     })
     .unwrap_err();
     assert_eq!(err.code(), "invalid_input");

@@ -519,6 +519,7 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: if i == 0 {
@@ -688,6 +689,7 @@ fn enroll(fx: &Fixture, person: &Person, wav: &Path, meeting: Option<&MeetingId>
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: None,
         strength: schema::Strength::Confirmed,

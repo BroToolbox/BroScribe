@@ -16,8 +16,10 @@
 //!   "speaker_id","person_id","model"}`. Revalidates the person, the
 //!   assignment, the model and forget state outside and again inside the
 //!   commit; the samples replace the centroid voiceprint naming added. Voiceprint
-//!   IDs are deterministic, so running a job twice changes nothing. A commit
-//!   that changes the person's voiceprints first requests identity
+//!   IDs are deterministic, so running a job twice changes nothing. Samples
+//!   for manually named transcript lines use the same job kind and sample
+//!   writer, fenced by the selected track, explicit attribution and forget state.
+//!   A commit that changes the person's voiceprints first requests identity
 //!   reevaluation with the meeting first ([`broscribe_core::learning`]).
 //! - [`REIDENTIFY_KIND`]: identity reevaluation of one embedding model after
 //!   confirmed evidence changed ([`crate::reidentify`]). Keyed by the model;
@@ -47,7 +49,10 @@ use std::sync::Arc;
 
 use broscribe_core::identity;
 use broscribe_core::index::Index;
-use broscribe_core::ops::{ConfirmationSample, HINTS_JSON};
+use broscribe_core::ops::{
+    ConfirmationSample, HINTS_JSON, LineConfirmationInput, SegmentFingerprint,
+    cap_confirmed_voiceprints,
+};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::queue::{
     CONFIRM_KIND, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, PLAYBACK_KIND,
@@ -55,8 +60,8 @@ use broscribe_core::queue::{
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
-    self, Assignment, Meeting, RecordingState, Strength, Voiceprint, VoiceprintKind,
-    VoiceprintOrigin, VoiceprintSource,
+    self, Assignment, Meeting, RecordingState, Strength, UtterancePerson, Voiceprint,
+    VoiceprintKind, VoiceprintOrigin, VoiceprintSource, Voiceprints,
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, fsutil, paths};
 use broscribe_models::{ModelProvider, ModelSet};
@@ -64,10 +69,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::audio::TARGET_RATE;
-use crate::batch::{BatchSummary, MeetingFailure, cap_confirmed, job_batch_active, resume_batches};
+use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
 use crate::confirm::confirmation_samples;
-use crate::confirm::confirmation_samples_for;
+use crate::confirm::{
+    confirmation_samples_for, decode_confirmation_track, embed_confirmation_turns,
+};
 use crate::enrich::{ENRICH_KIND, QueuedRun};
 use crate::import::{
     MoveOutcome, MoveRecovery, discard_abandoned_setup_imports, is_folder_import, is_setup_import,
@@ -1372,6 +1379,9 @@ fn confirm_job(
     data_dir: &Path,
     emit: EventSink<'_>,
 ) -> Result<String> {
+    if job.input.get("lines").is_some() {
+        return confirm_lines_job(env, provider, lease, job, data_dir, emit);
+    }
     let inp = ConfirmInput::from_json(job)?;
     let live: LiveConfirmationFence = input(job)?;
     // The active model as configured now, not when the worker started.
@@ -1419,6 +1429,155 @@ fn confirm_job(
             .speaker_embedding;
         commit_confirmation(tx, &inp, &active, &namespace, &samples, &live)
     })
+}
+
+fn line_confirmation_meeting(
+    lib: &Library,
+    data_dir: &Path,
+    inp: &LineConfirmationInput,
+) -> Result<Option<Meeting>> {
+    let active = broscribe_core::config::Config::load(data_dir)?
+        .profile
+        .speaker_embedding;
+    if inp.model != active
+        || !lib
+            .person_dir(&inp.person_id)
+            .join(paths::PERSON_MD)
+            .is_file()
+        || broscribe_core::live_identity::forget_fence(lib, inp.person_id.as_str())?
+            != inp.forget_fence
+    {
+        return Ok(None);
+    }
+    match lib.load_meeting(&inp.meeting_id) {
+        Ok(meeting)
+            if meeting.speaker_namespace == inp.speaker_namespace
+                && meeting.processing.status == schema::ProcessingStatus::Done =>
+        {
+            Ok(Some(meeting))
+        }
+        Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn line_confirmation_source(
+    meeting: &Meeting,
+    input: &LineConfirmationInput,
+) -> Option<crate::audio::TrackSource> {
+    crate::audio::meeting_tracks(meeting)
+        .into_iter()
+        .find(|source| source.track == input.track)
+}
+
+fn confirm_lines_job(
+    env: &Env<'_>,
+    provider: &dyn ModelProvider,
+    lease: &LeaseHandle,
+    job: &Job,
+    data_dir: &Path,
+    emit: EventSink<'_>,
+) -> Result<String> {
+    let inp: LineConfirmationInput = input(job)?;
+    // Take the read under the library lock so enqueueing and publishing the
+    // attribution in one edit cannot make the worker observe an old line.
+    let snapshot = env
+        .lib
+        .write(|tx| line_confirmation_meeting(tx.library(), data_dir, &inp))?;
+    let Some((meeting, source)) = snapshot.as_ref().and_then(|meeting| {
+        line_confirmation_source(meeting, &inp).map(|source| (meeting, source))
+    }) else {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok(
+            "skipped: line confirmation is no longer current or its recording is unavailable"
+                .into(),
+        );
+    };
+    let mut lines: Vec<_> = inp
+        .lines
+        .iter()
+        .filter(|line| {
+            line.end - line.start >= crate::analyze::MIN_CLEAN_S
+                && inp.line_is_current(meeting, line)
+        })
+        .collect();
+    lines.sort_by(|a, b| (b.end - b.start).total_cmp(&(a.end - a.start)));
+    lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
+    if lines.is_empty() {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok("no eligible transcript lines to sample".into());
+    }
+    let Some(audio) = decode_confirmation_track(env.lib, env.decoders, meeting, &source)? else {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok("recording unavailable for line confirmation".into());
+    };
+    emit(&WorkerEvent::job(
+        WorkerEventKind::Progress,
+        job,
+        Some(0.1),
+        Some("embedding the named transcript lines".into()),
+    ));
+    let embedder = provider.load_embedder(&inp.model)?;
+    let mut samples = Vec::new();
+    for line in lines {
+        let turns = [(line.start, line.end)];
+        samples.extend(
+            embed_confirmation_turns(&audio, embedder.as_ref(), &turns, source.offset_s)?
+                .into_iter()
+                .map(|sample| (line, sample)),
+        );
+    }
+    lease.commit(env.lib, JobState::Done, |tx, _| {
+        commit_line_confirmation(tx, data_dir, &inp, &source, &samples)
+    })
+}
+
+fn commit_line_confirmation(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    data_dir: &Path,
+    inp: &LineConfirmationInput,
+    source: &crate::audio::TrackSource,
+    samples: &[(&UtterancePerson, ConfirmationSample)],
+) -> Result<String> {
+    let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp)? else {
+        return Ok("skipped: line confirmation is no longer current".into());
+    };
+    if line_confirmation_source(&meeting, inp).as_ref() != Some(source) {
+        return Ok("skipped: the recording track changed".into());
+    }
+    let prints: Vec<_> = samples
+        .iter()
+        .filter(|(line, _)| inp.line_is_current(&meeting, line))
+        .map(|(line, sample)| {
+            let source = VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(meeting.id.clone()),
+                sha256: meeting
+                    .recording
+                    .as_ref()
+                    .map(|recording| recording.sha256.clone()),
+                start: f64::from(sample.start),
+                end: f64::from(sample.end),
+                ranges: Vec::new(),
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: Some(SegmentFingerprint::from(*line)),
+            };
+            confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample)
+        })
+        .collect();
+    if prints.is_empty() {
+        return Ok("no eligible transcript line samples".into());
+    }
+    let existing = tx.library().load_voiceprints(&inp.person_id)?;
+    save_confirmed_samples(
+        tx,
+        &meeting.id,
+        &inp.model,
+        existing.clone(),
+        &existing,
+        prints,
+    )
 }
 
 #[derive(Default, Deserialize)]
@@ -1524,20 +1683,32 @@ fn commit_confirmation(
         }
         vps.embeddings = kept;
     }
+    save_confirmed_samples(tx, &inp.meeting_id, &inp.model, vps, &before, prints)
+}
+
+fn save_confirmed_samples(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    meeting: &MeetingId,
+    model: &str,
+    mut vps: Voiceprints,
+    before: &Voiceprints,
+    prints: Vec<Voiceprint>,
+) -> Result<String> {
+    let n = prints.len();
     // Samples already stored keep their record (and creation time).
     for p in prints {
         if !vps.embeddings.iter().any(|e| e.id == p.id) {
             vps.embeddings.push(p);
         }
     }
-    cap_confirmed(&mut vps, &inp.model)?;
-    if vps != before {
+    cap_confirmed_voiceprints(&mut vps, model)?;
+    if &vps != before {
         // The confirmed evidence changes: request reevaluation, this
         // meeting first, before the voiceprints are written. Unchanged
         // samples (a retry) request nothing.
-        broscribe_core::learning::request(tx, &inp.model, Some(&inp.meeting_id))?;
+        broscribe_core::learning::request(tx, model, Some(meeting))?;
         tx.save_voiceprints(&vps)?;
-        let person = lib.load_person(&inp.person_id)?;
+        let person = tx.library().load_person(&vps.person_id)?;
         let mut index = Index::open(tx.root())?;
         index.upsert_person(tx, &person)?;
     }
@@ -1554,31 +1725,35 @@ fn sample_voiceprint(
     s: &ConfirmationSample,
     kind: VoiceprintKind,
 ) -> Voiceprint {
-    let (start, end) = (f64::from(s.start), f64::from(s.end));
-    let mut v = s.vector.clone();
-    identity::l2_normalize(&mut v);
+    let source = VoiceprintSource {
+        kind,
+        meeting_id: Some(meeting.id.clone()),
+        sha256: meeting.recording.as_ref().map(|r| r.sha256.clone()),
+        start: f64::from(s.start),
+        end: f64::from(s.end),
+        ranges: Vec::new(),
+        speaker_id: Some(speaker),
+        speaker_namespace: namespace.to_owned(),
+        line: None,
+    };
+    confirmation_voiceprint(person, model, meeting, source, s)
+}
+
+fn confirmation_voiceprint(
+    person: &PersonId,
+    model: &str,
+    meeting: &Meeting,
+    source: VoiceprintSource,
+    sample: &ConfirmationSample,
+) -> Voiceprint {
+    let mut vector = sample.vector.clone();
+    identity::l2_normalize(&mut vector);
     Voiceprint {
-        id: schema::voiceprint_id(
-            person,
-            model,
-            VoiceprintOrigin::of_meeting(meeting),
-            start,
-            end,
-            kind,
-        ),
+        id: source.id_for(person, model, VoiceprintOrigin::of_meeting(meeting)),
         model: model.to_owned(),
-        dim: v.len(),
-        vector_b64: schema::encode_vector(&v),
-        source: VoiceprintSource {
-            kind,
-            meeting_id: Some(meeting.id.clone()),
-            sha256: meeting.recording.as_ref().map(|r| r.sha256.clone()),
-            start,
-            end,
-            ranges: Vec::new(),
-            speaker_id: Some(speaker),
-            speaker_namespace: namespace.to_owned(),
-        },
+        dim: vector.len(),
+        vector_b64: schema::encode_vector(&vector),
+        source,
         device: None,
         strength: Strength::Confirmed,
         created_at: schema::now(),
@@ -2898,6 +3073,127 @@ mod tests {
                 .iter()
                 .any(|v| v.source.kind == VoiceprintKind::Confirmation)
         );
+    }
+
+    #[test]
+    fn transcript_lines_learn_clean_audio_and_undo_or_reassignment_withdraws_it() {
+        let fx = Fixture::new();
+        let file = fx.wav("line-confirmation.wav", &[(Some(0), 8.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let meeting_id = out.meeting_id;
+        let model = &fx.config.profile.speaker_embedding;
+        let cache = fx._tmp.path().join("cache");
+        let (fingerprints, speaker, first, second) = ops::with_index(&fx.lib, |tx, index| {
+            let mut meeting = tx.library().load_meeting(&meeting_id)?;
+            let mut clean = meeting.segments[0].clone();
+            clean.start = 0.0;
+            clean.end = 3.0;
+            clean.words.clear();
+            clean.speech_overlap.clear();
+            let speaker = clean.speaker.unwrap();
+            let mut overlap = clean.clone();
+            overlap.id += 1;
+            overlap.start = 3.0;
+            overlap.end = 6.0;
+            overlap.speech_overlap = vec![[4.0, 5.0]];
+            let mut short = clean.clone();
+            short.id += 2;
+            short.start = 6.0;
+            short.end = 7.0;
+            meeting.segments = vec![clean, overlap, short];
+            let fingerprints = meeting
+                .segments
+                .iter()
+                .map(ops::segment_fingerprint)
+                .collect::<Vec<_>>();
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+            let first = schema::Person::new(tx.library().new_person_id(), "Synthetic Iris");
+            let second = schema::Person::new(tx.library().new_person_id(), "Synthetic Kai");
+            for person in [&first, &second] {
+                tx.save_person(person)?;
+                index.upsert_person(tx, person)?;
+            }
+            Ok((fingerprints, speaker, first.id, second.id))
+        })
+        .unwrap();
+        let write_lines = |person: &PersonId| {
+            ops::with_index(&fx.lib, |tx, index| {
+                ops::record_review_edit(tx, index, model, |tx, index| {
+                    ops::set_utterance_people(
+                        tx,
+                        index,
+                        &meeting_id,
+                        &fingerprints,
+                        Some(person.as_str()),
+                        model,
+                    )
+                })
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+        let prints = |person: &PersonId| fx.lib.load_voiceprints(person).unwrap().embeddings;
+        let generation = || {
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            queue
+                .get(&broscribe_core::learning::job_id(model))
+                .ok()
+                .as_ref()
+                .and_then(broscribe_core::learning::ReidentifyInput::of)
+                .map_or(0, |input| input.requested)
+        };
+
+        let mut edit = write_lines(&first);
+        let before_samples = generation();
+        run(&fx, &cache);
+        assert!(generation() > before_samples);
+        let evidence = prints(&first);
+        assert_eq!(evidence.len(), 1, "{evidence:?}");
+        assert_eq!(evidence[0].source.kind, VoiceprintKind::Confirmation);
+        assert_eq!(evidence[0].source.line.as_ref(), Some(&fingerprints[0]));
+        assert_eq!(evidence[0].strength, Strength::Confirmed);
+        let meeting = fx.lib.load_meeting(&meeting_id).unwrap();
+        assert_eq!(
+            meeting.speaker(speaker).unwrap().assignment,
+            Assignment::None
+        );
+        let pool = ops::load_person_samples(&fx.lib, model).unwrap();
+        assert!(pool.for_meeting(&meeting_id).is_empty());
+        assert_eq!(pool.for_meeting(&MeetingId::random())[0].person_id, first);
+
+        let mut older = evidence[0].clone();
+        older.id.push_str("-older-model");
+        older.model = "earlier-model".into();
+        fx.lib
+            .write(|tx| tx.upsert_voiceprints(&first, vec![older]))
+            .unwrap();
+        let before_undo = generation();
+        edit.replay(&fx.lib, false).unwrap();
+        assert!(prints(&first).is_empty());
+        assert!(generation() > before_undo);
+        edit.replay(&fx.lib, true).unwrap();
+        run(&fx, &cache);
+        assert_eq!(prints(&first).len(), 1);
+
+        let _edit_second = write_lines(&second);
+        assert!(prints(&first).is_empty());
+        // Clear while the replacement is queued. It must not publish samples.
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_utterance_people(tx, index, &meeting_id, &fingerprints, None, model)
+        })
+        .unwrap();
+        run(&fx, &cache);
+        assert!(prints(&second).is_empty());
+
+        let _stale_after_forget = write_lines(&second);
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::forget_voice(tx, index, second.as_str())
+        })
+        .unwrap();
+        run(&fx, &cache);
+        assert!(prints(&second).is_empty());
     }
 
     #[test]

@@ -5331,6 +5331,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(
             clip_of(&p.id, &enrollment),
@@ -5352,6 +5353,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(clip_of(&p.id, &hint), None);
         let empty_range = VoiceprintSource {
@@ -5363,6 +5365,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(clip_of(&p.id, &empty_range), None);
     }

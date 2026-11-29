@@ -171,6 +171,9 @@ impl UserSpeakerEvidence {
         person: &PersonId,
     ) -> bool {
         let kind = print.source.kind;
+        if print.source.line.is_some() {
+            return super::attribution::line_sample_supported(meeting, print, person);
+        }
         if matches!(kind, VoiceprintKind::Hint | VoiceprintKind::Enrollment) {
             return true;
         }

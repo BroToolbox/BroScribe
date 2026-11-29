@@ -2066,6 +2066,7 @@ impl Server {
             value["vectors_error"] = code.into();
         }
         self.report_retention(id, &mut value).await?;
+        self.kick_agent().await;
         Ok(value)
     }
 

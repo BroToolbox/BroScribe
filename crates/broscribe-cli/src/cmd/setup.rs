@@ -550,6 +550,7 @@ fn enroll_me(
                         ranges: Vec::new(),
                         speaker_id: None,
                         speaker_namespace: String::new(),
+                        line: None,
                     },
                     device: None,
                     strength: Strength::Confirmed,
@@ -557,10 +558,18 @@ fn enroll_me(
                 }
             })
             .collect();
-        tx.upsert_voiceprints(&me.id, prints)?;
+        let before = tx.library().load_voiceprints(&me.id)?;
+        let mut voiceprints = before.clone();
+        voiceprints.upsert(prints);
+        ops::cap_confirmed_voiceprints(&mut voiceprints, &model)?;
+        broscribe_core::learning::request(tx, &model, meeting_id.as_ref())?;
+        if voiceprints != before {
+            tx.save_voiceprints(&voiceprints)?;
+        }
         index.upsert_person(tx, &me)?;
         Ok((me, created))
     })?;
+    let _ = super::kick_agent(ctx);
     Ok(json!({
         "person_id": me.id,
         "created": created,

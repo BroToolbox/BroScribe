@@ -282,12 +282,19 @@ pub(super) fn attribute(
                         .collect::<Result<Vec<_>>>()?
                 }
             };
-            let updated =
-                ops::set_utterance_people(tx, index, &id, &fingerprints, person.as_deref())?;
+            let updated = ops::set_utterance_people(
+                tx,
+                index,
+                &id,
+                &fingerprints,
+                person.as_deref(),
+                &config.profile.speaker_embedding,
+            )?;
             Ok((updated, fingerprints))
         },
     )?;
     super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&id)));
+    let _ = super::kick_agent(ctx);
     // The segments the fingerprints name now (the same IDs for --segment).
     let ids: Vec<u32> = updated
         .segments
@@ -821,6 +828,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             } else {
                 super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
             }
+            let _ = super::kick_agent(ctx);
             let people = lib.people_lookup()?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
@@ -877,6 +885,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 )
             })?;
             if outcome.changed {
+                let _ = super::kick_agent(ctx);
                 super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
             }
             let g = &outcome.group;

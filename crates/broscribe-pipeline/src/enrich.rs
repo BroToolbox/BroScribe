@@ -3251,7 +3251,14 @@ endpoint = "chat/completions"
         let m = fx.lib.load_meeting(id).unwrap();
         let f = ops::segment_fingerprint(m.segments.iter().find(|s| s.id == segment).unwrap());
         let m = ops::with_index(&fx.lib, |tx, index| {
-            ops::set_utterance_people(tx, index, id, &[f], Some(name))
+            ops::set_utterance_people(
+                tx,
+                index,
+                id,
+                &[f],
+                Some(name),
+                &fx.config.profile.speaker_embedding,
+            )
         })
         .unwrap();
         m.utterance_people

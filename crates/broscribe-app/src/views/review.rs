@@ -471,10 +471,7 @@ impl Action {
 
 enum Done {
     Named(Naming, Option<Box<ops::ReviewEdit>>),
-    /// Whether a `refresh-vectors` job was queued.
-    Rejected {
-        queued: bool,
-    },
+    Rejected,
     Dismissed(DismissOutcome),
 }
 
@@ -1474,7 +1471,7 @@ impl ReviewView {
                     &shown,
                     &cli,
                 )
-                .map(|queued| Done::Rejected { queued }),
+                .map(|_| Done::Rejected),
                 Action::Dismiss(_) | Action::UndoDismiss => set_review_dismissed(
                     &lib,
                     &meeting_id,
@@ -1497,7 +1494,7 @@ impl ReviewView {
                 view.message = Some(match &result {
                     // Saved now; the others are only being checked.
                     Ok(Done::Named(naming, _)) => naming.message(&label),
-                    Ok(Done::Rejected { .. }) => format!("{label}: suggestion rejected."),
+                    Ok(Done::Rejected) => format!("{label}: suggestion rejected."),
                     Ok(Done::Dismissed(outcome)) if outcome.dismissed => {
                         format!("{label}: dismissed.")
                     }
@@ -1544,8 +1541,8 @@ impl ReviewView {
                         view.state
                             .update(cx, |s, cx| s.recheck_requested(request, cx));
                     }
-                    // Runs the queued refresh-vectors job.
-                    Ok(Done::Rejected { queued: true }) => {
+                    // Recheck saved meetings and run any vector refresh.
+                    Ok(Done::Rejected) => {
                         view.state.update(cx, |s, cx| s.kick_jobs(cx));
                     }
                     _ => {}

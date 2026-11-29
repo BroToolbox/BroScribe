@@ -5073,6 +5073,7 @@ impl SetupAssistant {
             (outcome, _) => outcome,
         };
         if matches!(outcome, VoiceOutcome::Enrolled { .. }) {
+            self.state.update(cx, crate::state::AppState::kick_jobs);
             self.saved_identity = self.identity_inputs(cx);
             self.voice_saved = Some(true);
             let task = mark_step(&self.state, Step::Voice.id(), cx);
@@ -11285,6 +11286,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,

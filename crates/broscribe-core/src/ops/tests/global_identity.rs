@@ -280,6 +280,71 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
 }
 
 #[test]
+fn merging_profiles_caps_confirmed_samples_per_model_and_requests_recheck() {
+    let half = MAX_CONFIRMED / 2 + 1;
+    let mut sources = vec![basis(0); half];
+    sources[0] = basis(1);
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![basis(0); half]),
+            (Person::new(pid(BIA), "Bia Example"), sources),
+        ],
+        Vec::new(),
+    );
+    let other_model = "second-embedder";
+    lib.write(|tx| {
+        for person in [pid(ANA), pid(BIA)] {
+            let copies = lib
+                .load_voiceprints(&person)?
+                .embeddings
+                .into_iter()
+                .map(|mut print| {
+                    print.model = other_model.into();
+                    print.id.push_str("-other");
+                    print
+                })
+                .collect();
+            tx.upsert_voiceprints(&person, copies)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let row = person_duplicates(&lib, MODEL, None).unwrap().remove(0);
+    let request = MergePeople {
+        keep: pid(ANA),
+        source: pid(BIA),
+        revision: row.revision,
+    };
+    with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    })
+    .unwrap();
+    let prints = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings;
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    for model in [MODEL, other_model] {
+        assert_eq!(
+            prints
+                .iter()
+                .filter(|print| print.model == model && print.strength == Strength::Confirmed)
+                .count(),
+            MAX_CONFIRMED
+        );
+        assert!(
+            prints
+                .iter()
+                .any(|print| print.model == model && print.vector().unwrap() == basis(1))
+        );
+        let job = queue.get(&crate::learning::job_id(model)).unwrap();
+        assert_eq!(
+            crate::learning::ReidentifyInput::of(&job)
+                .unwrap()
+                .requested,
+            1
+        );
+    }
+}
+
+#[test]
 fn interrupted_merge_cleanup_refuses_new_source_edits_and_can_resume() {
     let (_tmp, lib) = setup(
         vec![

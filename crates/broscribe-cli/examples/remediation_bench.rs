@@ -981,6 +981,7 @@ fn identity_scenario(root: &Path, args: &Args) -> Res<Value> {
                     ranges: Vec::new(),
                     speaker_id: None,
                     speaker_namespace: String::new(),
+                    line: None,
                 },
                 device: None,
                 strength,

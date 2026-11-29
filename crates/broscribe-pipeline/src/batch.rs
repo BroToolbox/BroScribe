@@ -36,17 +36,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broscribe_core::config::SetupProgress;
-use broscribe_core::identity::{self, AgreementReason, MAX_CONFIRMED};
+use broscribe_core::identity::{self, AgreementReason};
 use broscribe_core::index::Index;
 use broscribe_core::lock::QueueLock;
 use broscribe_core::names::validate_name;
-use broscribe_core::ops::{self, HINTS_JSON};
+use broscribe_core::ops::{self, HINTS_JSON, cap_confirmed_voiceprints};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::queue::{Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, Queue};
 use broscribe_core::schema::{
     self, Handling, LanguageSpan, Meeting, Participant, Person, Processing, ProcessingStatus,
     Source, Strength, Track, TrackRole, Voiceprint, VoiceprintKind, VoiceprintOrigin,
-    VoiceprintSource, Voiceprints,
+    VoiceprintSource,
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil};
 use broscribe_models::ModelSet;
@@ -1832,7 +1832,7 @@ impl Run<'_, '_> {
                     if !new.is_empty() {
                         added += new.len();
                         vps.upsert(new);
-                        cap_confirmed(&mut vps, model)?;
+                        cap_confirmed_voiceprints(&mut vps, model)?;
                         tx.save_voiceprints(&vps)?;
                     }
                 }
@@ -2277,40 +2277,12 @@ fn hint_voiceprint(person: &PersonId, model: &str, s: &PooledSample) -> Voicepri
             ranges: vec![[s.start as f32, s.end as f32]],
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: None,
         strength: Strength::Confirmed,
         created_at: schema::now(),
     }
-}
-
-/// Keeps at most [`MAX_CONFIRMED`] diverse confirmed samples of `model`.
-pub(crate) fn cap_confirmed(vps: &mut Voiceprints, model: &str) -> Result<()> {
-    let idx: Vec<usize> = (0..vps.embeddings.len())
-        .filter(|&i| {
-            let e = &vps.embeddings[i];
-            e.model == model && e.strength == Strength::Confirmed
-        })
-        .collect();
-    if idx.len() <= MAX_CONFIRMED {
-        return Ok(());
-    }
-    let vectors = idx
-        .iter()
-        .map(|&i| vps.embeddings[i].vector())
-        .collect::<Result<Vec<_>>>()?;
-    let keep: BTreeSet<usize> = identity::cap_samples(&vectors, MAX_CONFIRMED)
-        .into_iter()
-        .map(|k| idx[k])
-        .collect();
-    let drop: BTreeSet<usize> = idx.into_iter().filter(|i| !keep.contains(i)).collect();
-    let mut i = 0;
-    vps.embeddings.retain(|_| {
-        let k = !drop.contains(&i);
-        i += 1;
-        k
-    });
-    Ok(())
 }
 
 /// Merges a manifest entry into an existing meeting: `source_id` when it has

@@ -1330,7 +1330,14 @@ fn record_live_public_clear_overrides_every_supporting_decision() {
     assert_eq!(lines(&meeting), [(2.0, ana.id.clone(), true)]);
     let line = ops::segment_fingerprint(&meeting.segments[0]);
     let mut cleared = ops::with_index(&lib, |tx, index| {
-        ops::set_utterance_people(tx, index, &meeting.id, std::slice::from_ref(&line), None)
+        ops::set_utterance_people(
+            tx,
+            index,
+            &meeting.id,
+            std::slice::from_ref(&line),
+            None,
+            &broscribe_core::config::Profile::default().speaker_embedding,
+        )
     })
     .unwrap();
     assert!(cleared.utterance_people.is_empty());

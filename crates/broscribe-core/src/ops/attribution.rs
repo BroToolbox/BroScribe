@@ -1,6 +1,6 @@
 //! "Only this line" attribution (design §6.4): the user attributes single
-//! transcript segments to a person without touching speakers, centroids,
-//! voiceprints, samples, the speaker namespace or the queue.
+//! transcript segments to a person. Clean audio from those lines can teach
+//! a voice without confirming the speaker who previously owned the lines.
 //!
 //! Entries live in `meeting.json` (`utterance_people`), keyed by a segment
 //! fingerprint (track, exact start and end, SHA-256 of the text), never by
@@ -17,22 +17,15 @@ use sha2::{Digest, Sha256};
 use super::{EditBusy, editable_meeting, person_names, resolve_or_new_person, save_and_index};
 use crate::index::{Index, meeting_window_revision};
 use crate::live_identity::{self, LiveAction};
+use crate::queue::{CONFIRM_KIND, Queue};
 use crate::render::{format_hms, is_line_label, map_placeholders};
 use crate::schema::{
     self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
-    hex, sha256_hex,
+    Voiceprint, hex, sha256_hex,
 };
-use crate::{Error, MeetingId, PersonId, Result, WriteTx};
+use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
 
-/// Identifies one transcript segment independently of its ID.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SegmentFingerprint {
-    pub track: String,
-    pub start: f64,
-    pub end: f64,
-    /// Lowercase hex SHA-256 of the segment's text.
-    pub text_sha256: String,
-}
+pub use crate::schema::SegmentFingerprint;
 
 /// The fingerprint of `segment`.
 pub fn segment_fingerprint(segment: &Segment) -> SegmentFingerprint {
@@ -208,10 +201,10 @@ pub fn mark_generated_stale(meeting: &mut Meeting) -> bool {
 
 /// Attributes the segments `fingerprints` name to the person `person_ref`
 /// names (ID, e-mail or name, as [`super::name_speaker`]; a new name creates
-/// the person), or removes their line corrections with `None`. Speakers,
-/// samples, voiceprints and the queue are left alone; generated content
-/// (the enrichment, template results) whose revisions no longer match is
-/// marked stale.
+/// the person), or removes their line corrections with `None`. Queues
+/// confirmation samples for eligible audio and withdraws prior samples no
+/// longer supported by the current attribution. Generated content whose
+/// revisions no longer match is marked stale.
 ///
 /// The edit is the user's final word on those lines: every live-preview
 /// decision that claims one of them (its mapped range overlaps the line on
@@ -230,6 +223,7 @@ pub fn set_utterance_people(
     meeting_id: &MeetingId,
     fingerprints: &[SegmentFingerprint],
     person_ref: Option<&str>,
+    model: &str,
 ) -> Result<Meeting> {
     let lib = tx.library().clone();
     let mut meeting = editable_meeting(tx, meeting_id, "correcting lines", EditBusy::Enrichment)?;
@@ -348,17 +342,190 @@ pub fn set_utterance_people(
             .then(a.track.cmp(&b.track))
             .then(a.end.total_cmp(&b.end))
     });
-    if kept == before && !overrides_changed {
+    let changed = kept != before || overrides_changed;
+    meeting.utterance_people = kept;
+    // An explicit repeat can supply evidence for a line saved before this
+    // feature, or retry an extraction whose audio was unavailable.
+    if let Some(person) = &person {
+        let lines = meeting.utterance_people.iter().filter(|line| {
+            &line.person_id == person
+                && targets.contains(&(
+                    line.track.clone(),
+                    line.start.to_bits(),
+                    line.end.to_bits(),
+                    line.text_sha256.clone(),
+                ))
+        });
+        queue_line_confirmations(tx, &meeting, model, lines)?;
+    }
+    if !changed {
         return Ok(meeting);
     }
+    withdraw_line_samples(tx, &before, &meeting)?;
     if overrides_changed {
         live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
     }
-    meeting.utterance_people = kept;
     super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(meeting)
+}
+
+/// A batch of lines on one track, taken under the same analysis and forget fence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LineConfirmationInput {
+    pub meeting_id: MeetingId,
+    pub person_id: PersonId,
+    pub model: String,
+    pub speaker_namespace: String,
+    pub forget_fence: String,
+    pub track: String,
+    pub lines: Vec<UtterancePerson>,
+}
+
+fn matching_line<'a>(
+    meeting: &'a Meeting,
+    fingerprint: &SegmentFingerprint,
+) -> Option<&'a UtterancePerson> {
+    meeting.utterance_people.iter().rev().find(|line| {
+        line.track == fingerprint.track
+            && line.start.to_bits() == fingerprint.start.to_bits()
+            && line.end.to_bits() == fingerprint.end.to_bits()
+            && line.text_sha256 == fingerprint.text_sha256
+    })
+}
+
+/// The audio for a manually attributed line may teach a voice only when the
+/// canonical segment has a single diarized speaker and no overlapping voice.
+fn clean_line(meeting: &Meeting, fingerprint: &SegmentFingerprint) -> bool {
+    let Some(target) = meeting.segments.iter().find(|segment| {
+        segment.track == fingerprint.track
+            && segment.start.to_bits() == fingerprint.start.to_bits()
+            && segment.end.to_bits() == fingerprint.end.to_bits()
+            && sha256_hex(segment.text.as_bytes()) == fingerprint.text_sha256
+    }) else {
+        return false;
+    };
+    target
+        .speaker
+        .is_some_and(|id| meeting.speaker(id).is_some_and(|s| s.track == target.track))
+        && target.speech_overlap.is_empty()
+        && meeting.segments.iter().all(|other| {
+            other.track != target.track
+                || other.speaker == target.speaker
+                || other.end.min(target.end) - other.start.max(target.start)
+                    <= live_identity::ROUNDING_S
+        })
+}
+
+impl From<&UtterancePerson> for SegmentFingerprint {
+    fn from(line: &UtterancePerson) -> Self {
+        Self {
+            track: line.track.clone(),
+            start: line.start,
+            end: line.end,
+            text_sha256: line.text_sha256.clone(),
+        }
+    }
+}
+
+impl LineConfirmationInput {
+    /// A queued line must still be the same explicit attribution.
+    pub fn line_is_current(&self, meeting: &Meeting, line: &UtterancePerson) -> bool {
+        let fingerprint = SegmentFingerprint::from(line);
+        line.person_id == self.person_id
+            && line.track == self.track
+            && line.live_decision.is_none()
+            && matching_line(meeting, &fingerprint) == Some(line)
+            && clean_line(meeting, &fingerprint)
+    }
+}
+
+pub(super) fn queue_line_confirmations<'a>(
+    tx: &mut WriteTx<'_>,
+    meeting: &Meeting,
+    model: &str,
+    lines: impl Iterator<Item = &'a UtterancePerson>,
+) -> Result<()> {
+    if !meeting
+        .recording
+        .as_ref()
+        .is_some_and(|recording| recording.state == schema::RecordingState::Available)
+    {
+        return Ok(());
+    }
+    let mut by_owner = BTreeMap::<_, Vec<_>>::new();
+    for line in lines.filter(|line| {
+        line.live_decision.is_none() && clean_line(meeting, &SegmentFingerprint::from(*line))
+    }) {
+        by_owner
+            .entry((line.person_id.clone(), line.track.clone()))
+            .or_default()
+            .push(line.clone());
+    }
+    for ((person_id, track), lines) in by_owner {
+        let input = LineConfirmationInput {
+            meeting_id: meeting.id.clone(),
+            model: model.to_owned(),
+            speaker_namespace: meeting.speaker_namespace.clone(),
+            forget_fence: live_identity::forget_fence(tx.library(), person_id.as_str())?,
+            person_id,
+            track,
+            lines,
+        };
+        let value = serde_json::to_value(&input)
+            .map_err(|e| Error::Internal(format!("line confirmation input: {e}")))?;
+        let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
+        Queue::open(tx.root())?.enqueue(tx, CONFIRM_KIND, &key, value)?;
+    }
+    Ok(())
+}
+
+/// Whether a line sample still has its explicit attribution and clean audio.
+pub(super) fn line_sample_supported(
+    meeting: &Meeting,
+    print: &Voiceprint,
+    person: &PersonId,
+) -> bool {
+    print.source.line.as_ref().is_some_and(|fingerprint| {
+        matching_line(meeting, fingerprint)
+            .is_some_and(|line| &line.person_id == person && line.live_decision.is_none())
+            && clean_line(meeting, fingerprint)
+    })
+}
+
+/// Withdraw line samples whose attribution or clean audio changed, across models.
+/// The pre-edit attributions identify the profiles that can carry those samples.
+pub fn withdraw_line_samples(
+    tx: &mut WriteTx<'_>,
+    before: &[UtterancePerson],
+    meeting: &Meeting,
+) -> Result<()> {
+    let people: BTreeSet<_> = before
+        .iter()
+        .filter(|line| line.live_decision.is_none())
+        .map(|line| &line.person_id)
+        .collect();
+    for person in people {
+        let mut prints = tx.library().load_voiceprints(person)?;
+        let mut affected_models = BTreeSet::new();
+        prints.embeddings.retain(|print| {
+            let withdraw = print.source.line.is_some()
+                && print.source.meeting_id.as_ref() == Some(&meeting.id)
+                && !line_sample_supported(meeting, print, person);
+            if withdraw {
+                affected_models.insert(print.model.clone());
+            }
+            !withdraw
+        });
+        if !affected_models.is_empty() {
+            for model in affected_models {
+                learning::request(tx, &model, Some(&meeting.id))?;
+            }
+            tx.save_voiceprints(&prints)?;
+        }
+    }
+    Ok(())
 }
 
 /// Refused: the live review item changed since it was shown (its

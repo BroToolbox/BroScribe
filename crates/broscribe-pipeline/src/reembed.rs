@@ -174,9 +174,13 @@ pub fn reembed(
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(s, _)| s.track.as_str());
-            let selected = track
-                .and_then(|track| audio.get(track))
-                .or_else(|| (audio.len() == 1).then(|| audio.values().next()).flatten());
+            let selected = if let Some(line) = &vp.source.line {
+                audio.get(&line.track)
+            } else {
+                track
+                    .and_then(|track| audio.get(track))
+                    .or_else(|| (audio.len() == 1).then(|| audio.values().next()).flatten())
+            };
             let Some((source, samples)) = selected else {
                 report.voiceprints_kept += 1;
                 continue;
@@ -279,7 +283,7 @@ pub fn reembed(
                 if !fresh.is_empty() {
                     added += fresh.len();
                     vps.upsert(fresh);
-                    crate::batch::cap_confirmed(&mut vps, &model)?;
+                    ops::cap_confirmed_voiceprints(&mut vps, &model)?;
                     tx.save_voiceprints(&vps)?;
                 }
             }
@@ -345,7 +349,7 @@ pub fn reembed(
                 return Ok(0);
             }
             prints.upsert(vec![fresh]);
-            crate::batch::cap_confirmed(&mut prints, &model)?;
+            ops::cap_confirmed_voiceprints(&mut prints, &model)?;
             tx.save_voiceprints(&prints)?;
             Ok(1)
         })?;
@@ -355,14 +359,7 @@ pub fn reembed(
 
 /// The deterministic ID of `vp`'s new-model counterpart from `origin`.
 fn new_id(person: &PersonId, model: &str, vp: &Voiceprint, origin: VoiceprintOrigin<'_>) -> String {
-    schema::voiceprint_id(
-        person,
-        model,
-        origin,
-        vp.source.start,
-        vp.source.end,
-        vp.source.kind,
-    )
+    vp.source.id_for(person, model, origin)
 }
 
 #[cfg(test)]
@@ -431,6 +428,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -545,6 +543,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -607,6 +606,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -675,6 +675,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -733,6 +734,7 @@ mod tests {
                 ranges: vec![[0.0, 2.0], [10.0, 12.0]],
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Weak,

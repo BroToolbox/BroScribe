@@ -1308,6 +1308,86 @@ fn set_suggest(f: &Fixture, suggest: Option<f32>) {
 }
 
 #[test]
+fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
+    use broscribe_core::identity::MAX_CONFIRMED;
+    use broscribe_core::queue::Queue;
+    use broscribe_core::schema::{self, Voiceprint, VoiceprintKind, VoiceprintSource};
+
+    for passage in [false, true] {
+        let f = Fixture::new();
+        let lib = Library::open(f.lib()).unwrap();
+        let model = Config::default().profile.speaker_embedding;
+        let mut person = schema::Person::new(lib.new_person_id(), "Synthetic Lee");
+        person.is_self = true;
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.upsert_voiceprints(
+                &person.id,
+                (0..MAX_CONFIRMED)
+                    .map(|i| {
+                        let mut vector = vec![0.0; 16];
+                        vector[i % 16] = 1.0;
+                        Voiceprint {
+                            id: format!("synthetic-voice-{i}"),
+                            model: model.clone(),
+                            dim: vector.len(),
+                            vector_b64: schema::encode_vector(&vector),
+                            source: VoiceprintSource {
+                                kind: VoiceprintKind::Hint,
+                                meeting_id: None,
+                                sha256: None,
+                                start: 0.0,
+                                end: 2.0,
+                                ranges: Vec::new(),
+                                speaker_id: None,
+                                speaker_namespace: String::new(),
+                                line: None,
+                            },
+                            device: None,
+                            strength: schema::Strength::Confirmed,
+                            created_at: schema::now(),
+                        }
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap();
+        let result = if passage {
+            let wav = f.passage_wav("full-passages.wav", 200.0);
+            f.json(&["setup", "voice", "--from-file", wav.to_str().unwrap()])
+        } else {
+            let wav = f.wav("full-range.wav");
+            f.json(&[
+                "setup",
+                "--enroll-me",
+                wav.to_str().unwrap(),
+                "--range",
+                "0.5-4.5",
+            ])["enrollment"]
+                .clone()
+        };
+        assert_eq!(result["person_id"], person.id.as_str());
+        let prints = lib.load_voiceprints(&person.id).unwrap().embeddings;
+        assert_eq!(prints.len(), MAX_CONFIRMED);
+        assert!(
+            prints
+                .iter()
+                .any(|print| print.source.kind == VoiceprintKind::Enrollment)
+        );
+        let queue = Queue::open(lib.root()).unwrap();
+        let job = queue
+            .get(&broscribe_core::learning::job_id(&model))
+            .unwrap();
+        assert_eq!(
+            broscribe_core::learning::ReidentifyInput::of(&job)
+                .unwrap()
+                .requested,
+            1
+        );
+    }
+}
+
+#[test]
 fn setup_voice_report_unconfirmed_saves_nothing_until_an_explicit_save() {
     let f = Fixture::new();
     f.set_session(Some("s-1"));

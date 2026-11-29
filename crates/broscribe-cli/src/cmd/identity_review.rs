@@ -330,6 +330,7 @@ fn session_command(
                         &meeting,
                         &fingerprints,
                         person.as_deref(),
+                        model,
                     )?;
                     vectors(tx, &meeting)?;
                     json!({ "meeting_id": meeting, "lines": fingerprints.len() })
