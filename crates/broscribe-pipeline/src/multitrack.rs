@@ -156,10 +156,7 @@ pub(crate) fn single_person(
     }
     let mut speaker = broscribe_core::schema::Speaker::new(SpeakerId::new(1)?, "t0");
     speaker.talk_s = turns.iter().map(|t| t.end - t.start).sum();
-    speaker.clean_speech = crate::ranges::union(analyze::speaker_ranges(&turns, speaker.id))
-        .into_iter()
-        .map(|(start, end)| [start, end])
-        .collect();
+    // VAD regions alone cannot establish single-speaker coverage.
     let values: Vec<_> = vectors.iter().map(|(_, v)| v).collect();
     speaker.centroid = broscribe_core::identity::mean_normalized(&values).map(|v| {
         let mut centroid = broscribe_core::schema::Centroid::new(
@@ -883,6 +880,20 @@ mod participant_tests {
             ))
         }
     }
+
+    #[test]
+    fn line_samples_require_diarization_on_participant_tracks() {
+        let mut set = models();
+        set.diarizer = Box::new(RejectDiarization);
+        let audio = conversation(&[(Some(0), 1.5), (Some(1), 1.5)]);
+        let analysis = single_person(&audio, &mut set, &[]).unwrap();
+        let [speaker] = analysis.speakers.as_slice() else {
+            panic!("expected the VAD-only participant fallback");
+        };
+        assert_eq!(speaker.centroid.as_ref().unwrap().ranges.len(), 1);
+        assert!(speaker.clean_speech.is_empty());
+    }
+
     #[test]
     fn multitrack_participant_skips_diarization_unless_windows_contain_distinct_voices() {
         let mut single = models();

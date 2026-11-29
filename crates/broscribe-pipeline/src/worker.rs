@@ -51,7 +51,7 @@ use broscribe_core::identity;
 use broscribe_core::index::Index;
 use broscribe_core::ops::{
     ConfirmationSample, HINTS_JSON, LineConfirmationInput, SegmentFingerprint,
-    cap_confirmed_voiceprints,
+    cap_confirmed_voiceprints, line_sample_supported,
 };
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::queue::{
@@ -1564,6 +1564,7 @@ fn commit_line_confirmation(
             };
             confirmation_voiceprint(&inp.person_id, &inp.model, &meeting, source, sample)
         })
+        .filter(|print| line_sample_supported(&meeting, print, &inp.person_id))
         .collect();
     if prints.is_empty() {
         return Ok("no eligible transcript line samples".into());
@@ -3127,6 +3128,70 @@ mod tests {
                 ops::withdraw_line_samples(tx, &before, &meeting)
             })
             .unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn line_samples_recheck_the_embedded_range_at_commit() {
+        let fx = Fixture::new();
+        let file = fx.wav("line-coverage-race.wav", &[(Some(0), 3.0)]);
+        let meeting_id = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        ops::with_index(&fx.lib, |tx, index| {
+            let meeting = tx.library().load_meeting(&meeting_id)?;
+            let line = ops::segment_fingerprint(&meeting.segments[0]);
+            tx.save_person(&person)?;
+            index.upsert_person(tx, &person)?;
+            ops::set_utterance_people(
+                tx,
+                index,
+                &meeting_id,
+                &[line],
+                Some(person.id.as_str()),
+                &fx.config.profile.speaker_embedding,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let job = &queue.list(CONFIRM_KIND).unwrap()[0];
+        let opts = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &opts,
+            &job.id,
+            &mut |event| {
+                if event.event == WorkerEventKind::Progress {
+                    // The worker has captured the old coverage. Publish shorter
+                    // coverage with the same speaker and line before it commits.
+                    fx.lib
+                        .write(|tx| {
+                            tx.update_meeting(&meeting_id, |meeting| {
+                                meeting.speakers[0].clean_speech = vec![[0.0, 2.0]];
+                                Ok(())
+                            })
+                        })
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.done, 1, "{summary:?}");
         assert!(
             fx.lib
                 .load_voiceprints(&person.id)

@@ -505,11 +505,7 @@ pub(super) fn queue_line_confirmations<'a>(
 }
 
 /// Whether a line sample still has its explicit attribution and clean audio.
-pub(super) fn line_sample_supported(
-    meeting: &Meeting,
-    print: &Voiceprint,
-    person: &PersonId,
-) -> bool {
+pub fn line_sample_supported(meeting: &Meeting, print: &Voiceprint, person: &PersonId) -> bool {
     let Some(fingerprint) = &print.source.line else {
         return false;
     };
@@ -522,8 +518,9 @@ pub(super) fn line_sample_supported(
         let rounding = live_identity::ROUNDING_S;
         print.source.audio_ranges().all(|[start, end]| {
             speaker.clean_speech.iter().any(|&[from, to]| {
-                f64::from(start) >= from.max(line.start) - rounding
-                    && f64::from(end) <= to.min(line.end) + rounding
+                // Allow one f32 step for stored bounds, in addition to frame rounding.
+                f64::from(start.next_up()) >= from.max(line.start) - rounding
+                    && f64::from(end.next_down()) <= to.min(line.end) + rounding
             })
         })
     })

@@ -2203,6 +2203,32 @@ fn entry(seg: &Segment, person: &str) -> schema::UtterancePerson {
 }
 
 #[test]
+fn line_samples_allow_storage_rounding_in_long_recordings() {
+    let start = 4096.256;
+    let end = 4098.0003;
+    let person = pid(ANA);
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.duration_s = end;
+    m.segments[0].start = start;
+    m.segments[0].end = end;
+    m.speakers[0].clean_speech = vec![[start, end]];
+    m.utterance_people = vec![entry(&m.segments[0], ANA)];
+    let mut print = confirmed_print(&person, &basis(0), start);
+    print.source.line = Some(segment_fingerprint(&m.segments[0]));
+    print.source.ranges = vec![[start as f32, end as f32]];
+
+    assert!(super::attribution::line_sample_supported(
+        &m, &print, &person
+    ));
+    for bounds in [[start + 0.001, end], [start, end - 0.001]] {
+        m.speakers[0].clean_speech = vec![bounds];
+        assert!(!super::attribution::line_sample_supported(
+            &m, &print, &person
+        ));
+    }
+}
+
+#[test]
 fn reprocessing_moves_line_corrections_by_overlap_and_text_or_drops_them() {
     let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None), spk(1, None)]);
     m.segments[2].text = "third line".into();
