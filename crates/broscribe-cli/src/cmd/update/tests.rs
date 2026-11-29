@@ -2478,6 +2478,8 @@ fn rollback_to_a_legacy_bundle_requires_starting_its_agent_before_recovery() {
     assert_eq!(status, 0, "{value}");
     let fence = value["fence"].as_u64().unwrap();
     let mut deps = world.deps(true);
+    deps.agents.cli =
+        PathBuf::from("/Applications/Restored BroScribe.app/Contents/MacOS/broscribe");
     deps.autostart = Box::new(AgentService {
         model: world.agent().model.clone(),
         registered: true,
@@ -2492,8 +2494,15 @@ fn rollback_to_a_legacy_bundle_requires_starting_its_agent_before_recovery() {
     assert_eq!(status, 1, "{value}");
     assert_eq!(code(&value), super::RESTORED_AGENT_START_REQUIRED);
     let message = value["error"]["message"].as_str().unwrap();
-    assert!(message.contains("broscribe daemon start"), "{message}");
-    assert!(message.contains("broscribe update recover"), "{message}");
+    let cli = "'/Applications/Restored BroScribe.app/Contents/MacOS/broscribe'";
+    assert_eq!(
+        message.lines().skip(1).collect::<Vec<_>>(),
+        [
+            format!("{cli} daemon start"),
+            format!("{cli} update recover")
+        ],
+        "{message}"
+    );
     assert_eq!(world.installed(), identity(10));
     world.assert_held(fence);
 
