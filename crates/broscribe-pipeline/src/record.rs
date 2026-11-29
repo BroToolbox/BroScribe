@@ -40,6 +40,7 @@ pub use broscribe_ipc::RecordJobInput as RecordInput;
 pub(crate) struct MeEvidence {
     model: String,
     held_out: Vec<MeetingId>,
+    excluded_line_source: Option<MeetingId>,
     person: Option<broscribe_core::PersonId>,
     prints: Vec<schema::Voiceprint>,
 }
@@ -74,16 +75,29 @@ impl MeEvidence {
         Ok(Self {
             model: model.to_owned(),
             held_out: held_out.to_vec(),
+            excluded_line_source: None,
             person,
             prints,
         })
+    }
+
+    /// A line can teach other meetings, but cannot verify Me where it was recorded.
+    pub(crate) fn excluding_line_samples_from(mut self, meeting: &MeetingId) -> Self {
+        self.prints.retain(|print| {
+            print.source.line.is_none() || print.source.meeting_id.as_ref() != Some(meeting)
+        });
+        self.excluded_line_source = Some(meeting.clone());
+        self
     }
 
     /// Whether the self person is still the same one and every print this
     /// evidence holds is still stored, unchanged. Prints added since only
     /// add to what was known, so they keep the evidence current.
     pub(crate) fn still_current(&self, lib: &broscribe_core::Library) -> Result<bool> {
-        let now = Self::load(lib, &self.model, &self.held_out)?;
+        let mut now = Self::load(lib, &self.model, &self.held_out)?;
+        if let Some(meeting) = &self.excluded_line_source {
+            now = now.excluding_line_samples_from(meeting);
+        }
         Ok(now.person == self.person && self.prints.iter().all(|p| now.prints.contains(p)))
     }
 }

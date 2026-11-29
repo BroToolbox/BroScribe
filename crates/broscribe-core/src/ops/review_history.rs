@@ -86,6 +86,7 @@ fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 fn speaker_identity(speaker: &Speaker) -> Speaker {
     let mut identity = speaker.clone();
     identity.centroid = None;
+    identity.clean_speech.clear();
     identity
 }
 
@@ -271,6 +272,7 @@ impl MeetingChange {
             }
             identity = desired;
             identity.centroid = speaker.centroid.take();
+            identity.clean_speech = std::mem::take(&mut speaker.clean_speech);
             *speaker = identity;
         }
         replace(&self.groups, &mut meeting.speaker_groups, redo, retry)?;

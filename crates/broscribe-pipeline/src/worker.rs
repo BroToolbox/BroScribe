@@ -1496,12 +1496,12 @@ fn confirm_lines_job(
     let mut lines: Vec<_> = inp
         .lines
         .iter()
-        .filter(|line| {
-            line.end - line.start >= crate::analyze::MIN_CLEAN_S
-                && inp.line_is_current(meeting, line)
+        .filter_map(|line| {
+            let turns = inp.clean_ranges(meeting, line);
+            (!turns.is_empty()).then_some((line, turns))
         })
         .collect();
-    lines.sort_by(|a, b| (b.end - b.start).total_cmp(&(a.end - a.start)));
+    lines.sort_by(|(a, _), (b, _)| (b.end - b.start).total_cmp(&(a.end - a.start)));
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
     if lines.is_empty() {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
@@ -1519,8 +1519,7 @@ fn confirm_lines_job(
     ));
     let embedder = provider.load_embedder(&inp.model)?;
     let mut samples = Vec::new();
-    for line in lines {
-        let turns = [(line.start, line.end)];
+    for (line, turns) in lines {
         samples.extend(
             embed_confirmation_turns(&audio, embedder.as_ref(), &turns, source.offset_s)?
                 .into_iter()
@@ -1547,7 +1546,7 @@ fn commit_line_confirmation(
     }
     let prints: Vec<_> = samples
         .iter()
-        .filter(|(line, _)| inp.line_is_current(&meeting, line))
+        .filter(|(line, _)| !inp.clean_ranges(&meeting, line).is_empty())
         .map(|(line, sample)| {
             let source = VoiceprintSource {
                 kind: VoiceprintKind::Confirmation,
@@ -1558,7 +1557,7 @@ fn commit_line_confirmation(
                     .map(|recording| recording.sha256.clone()),
                 start: f64::from(sample.start),
                 end: f64::from(sample.end),
-                ranges: Vec::new(),
+                ranges: vec![[sample.start, sample.end]],
                 speaker_id: None,
                 speaker_namespace: String::new(),
                 line: Some(SegmentFingerprint::from(*line)),
@@ -3076,6 +3075,68 @@ mod tests {
     }
 
     #[test]
+    fn untimed_line_learns_only_its_speakers_turn_and_revalidates_that_range() {
+        let fx = Fixture::new();
+        let file = fx.wav("adjacent-speakers.wav", &[(Some(0), 3.0), (Some(1), 2.0)]);
+        let mut set = models();
+        set.asr = Box::new(broscribe_models::fakes::FakeAsr::new(&["Synthetic line"]));
+        let meeting_id = import_file(&fx.env(), &mut set, &file, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let model = &fx.config.profile.speaker_embedding;
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let fingerprint = ops::with_index(&fx.lib, |tx, index| {
+            let mut meeting = tx.library().load_meeting(&meeting_id)?;
+            let turn_owner = meeting.speakers[0].id;
+            let line = &mut meeting.segments[0];
+            line.speaker = Some(turn_owner);
+            line.start = 0.0;
+            line.end = 5.0;
+            line.words.clear();
+            let fingerprint = ops::segment_fingerprint(line);
+            meeting.segments.truncate(1);
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+            tx.save_person(&person)?;
+            index.upsert_person(tx, &person)?;
+            ops::set_utterance_people(
+                tx,
+                index,
+                &meeting_id,
+                std::slice::from_ref(&fingerprint),
+                Some(person.id.as_str()),
+                model,
+            )?;
+            Ok(fingerprint)
+        })
+        .unwrap();
+        run(&fx, &fx._tmp.path().join("cache"));
+        let evidence = fx.lib.load_voiceprints(&person.id).unwrap().embeddings;
+        assert_eq!(evidence.len(), 1, "{evidence:?}");
+        assert_eq!(evidence[0].source.line.as_ref(), Some(&fingerprint));
+        assert_eq!(evidence[0].source.ranges, [[0.0, 3.0]]);
+
+        // The same line remains after reanalysis, but its speaker has less
+        // clean audio and can no longer support the original sample.
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.library().load_meeting(&meeting_id)?;
+                let before = meeting.utterance_people.clone();
+                let speaker = meeting.segments[0].speaker.unwrap();
+                meeting.speaker_mut(speaker).unwrap().clean_speech = vec![[0.0, 2.0]];
+                ops::withdraw_line_samples(tx, &before, &meeting)
+            })
+            .unwrap();
+        assert!(
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn transcript_lines_learn_clean_audio_and_undo_or_reassignment_withdraws_it() {
         let fx = Fixture::new();
         let file = fx.wav("line-confirmation.wav", &[(Some(0), 8.0)]);
@@ -3144,6 +3205,29 @@ mod tests {
                 .and_then(broscribe_core::learning::ReidentifyInput::of)
                 .map_or(0, |input| input.requested)
         };
+
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_utterance_people(
+                tx,
+                index,
+                &meeting_id,
+                &fingerprints[2..],
+                Some(first.as_str()),
+                model,
+            )
+        })
+        .unwrap();
+        assert!(
+            Queue::open(fx.lib.root())
+                .unwrap()
+                .list(CONFIRM_KIND)
+                .unwrap()
+                .is_empty()
+        );
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_utterance_people(tx, index, &meeting_id, &fingerprints[2..], None, model)
+        })
+        .unwrap();
 
         let mut edit = write_lines(&first);
         let before_samples = generation();

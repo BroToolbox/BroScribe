@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use broscribe_core::config::{Config, SetupProgress, Thresholds};
+use broscribe_core::config::{Config, SetupProgress, SpeakerNamingPreset, Thresholds};
 use broscribe_core::identity::{
     self, CalMeeting, EvalInterval, EvalReport, MAX_CONFIRMED, NameKind, PersonOrSelf,
     PersonSamples, Trial,
@@ -83,7 +83,10 @@ pub struct CalibrationReport {
     pub splits: SplitCounts,
     pub enrollment: EnrollmentCounts,
     pub fitting: FittingCounts,
+    /// Effective thresholds after updating the config.
     pub thresholds: Option<Thresholds>,
+    /// Fitted thresholds used to score the evaluation set.
+    pub fitted_thresholds: Option<Thresholds>,
     pub evaluation: Option<EvalReport>,
     /// Speakers of the user's library whose naming changed.
     pub changes: Vec<ops::SpeakerChange>,
@@ -528,7 +531,7 @@ pub fn calibrate(
         return Ok(report);
     };
     thresholds.merge = merge;
-    report.thresholds = Some(thresholds);
+    report.fitted_thresholds = Some(thresholds);
 
     // 6. Evaluate once with the frozen thresholds.
     let mut intervals = Vec::new();
@@ -545,10 +548,12 @@ pub fn calibrate(
 
     // 7. Write (a fresh edit under the config lock, so a concurrent
     // settings change is kept) and re-resolve the user's library.
-    let (_, thresholds) = Config::update(data_dir, |config| {
+    let (config, thresholds) = Config::update(data_dir, |config| {
         Ok(config.set_calibrated_thresholds(&model, thresholds))
     })?;
     report.written = true;
+    report.thresholds = Some(thresholds);
+    report_retained_naming_preset(env, &config, &model);
     env.say("thresholds written; re-resolving unconfirmed speakers");
     report.changes = crate::reresolve::re_resolve_with_live(
         env.lib,
@@ -560,6 +565,17 @@ pub fn calibrate(
     .flat_map(|p| p.changes)
     .collect();
     Ok(report)
+}
+
+pub(crate) fn report_retained_naming_preset(env: &Env<'_>, config: &Config, model: &str) {
+    let preset = match config.speaker_naming(model).preset {
+        SpeakerNamingPreset::Standard => "Standard",
+        SpeakerNamingPreset::Conservative => "Conservative",
+        SpeakerNamingPreset::Custom => return,
+    };
+    env.say(format_args!(
+        "The {preset} speaker naming preset for {model} kept its naming thresholds."
+    ));
 }
 
 /// Enrolls from the enrollment set; returns the enrolled people's samples
@@ -986,6 +1002,13 @@ mod tests {
             issues: Vec::new(),
         };
         let data = fx._tmp.path().join("data");
+        let model = &fx.config.profile.speaker_embedding;
+        let preset = broscribe_core::config::SpeakerNaming::named(
+            model,
+            broscribe_core::config::SpeakerNamingPreset::Conservative,
+        )
+        .unwrap();
+        Config::update(&data, |config| config.set_speaker_naming(model, preset)).unwrap();
         let r = calibrate(
             &fx.env(),
             &mut models(),
@@ -996,6 +1019,11 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(r.written);
+        assert_eq!(r.thresholds, Config::load(&data).unwrap().thresholds(model));
+        assert_eq!(r.thresholds.unwrap().auto_name, preset.auto_name);
+        assert_ne!(r.fitted_thresholds, r.thresholds);
+        assert!(r.evaluation.is_some());
         assert_eq!(r.analyzed, 5);
         assert_eq!(r.enrollment.hinted, 2, "{:?}", r.people);
         // The registry is transient: the user's library has no people.

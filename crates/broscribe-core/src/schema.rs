@@ -1023,6 +1023,10 @@ pub struct Speaker {
     pub track: String,
     #[serde(default)]
     pub talk_s: f64,
+    /// Non-overlapping diarization coverage of this speaker in meeting time.
+    /// Legacy analyses may have no saved coverage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clean_speech: Vec<[f64; 2]>,
     #[serde(default)]
     pub centroid: Option<Centroid>,
     /// Set when `assignment` is `confirmed` or `auto`.
@@ -1123,6 +1127,7 @@ impl Speaker {
             id,
             track: track.into(),
             talk_s: 0.0,
+            clean_speech: Vec::new(),
             centroid: None,
             person_id: None,
             assignment: Assignment::None,

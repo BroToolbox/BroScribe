@@ -27,6 +27,9 @@ use crate::{Error, MeetingId, PersonId, Result, WriteTx, learning};
 
 pub use crate::schema::SegmentFingerprint;
 
+/// Minimum duration in seconds for a clean voice sample.
+pub const MIN_CLEAN_S: f64 = 1.5;
+
 /// The fingerprint of `segment`.
 pub fn segment_fingerprint(segment: &Segment) -> SegmentFingerprint {
     SegmentFingerprint {
@@ -397,25 +400,38 @@ fn matching_line<'a>(
 
 /// The audio for a manually attributed line may teach a voice only when the
 /// canonical segment has a single diarized speaker and no overlapping voice.
-fn clean_line(meeting: &Meeting, fingerprint: &SegmentFingerprint) -> bool {
-    let Some(target) = meeting.segments.iter().find(|segment| {
+fn clean_line_speaker<'a>(
+    meeting: &'a Meeting,
+    fingerprint: &SegmentFingerprint,
+) -> Option<&'a Speaker> {
+    let target = meeting.segments.iter().find(|segment| {
         segment.track == fingerprint.track
             && segment.start.to_bits() == fingerprint.start.to_bits()
             && segment.end.to_bits() == fingerprint.end.to_bits()
             && sha256_hex(segment.text.as_bytes()) == fingerprint.text_sha256
-    }) else {
-        return false;
-    };
-    target
-        .speaker
-        .is_some_and(|id| meeting.speaker(id).is_some_and(|s| s.track == target.track))
+    })?;
+    let speaker = meeting.speaker(target.speaker?)?;
+    (speaker.track == target.track
         && target.speech_overlap.is_empty()
         && meeting.segments.iter().all(|other| {
             other.track != target.track
                 || other.speaker == target.speaker
                 || other.end.min(target.end) - other.start.max(target.start)
                     <= live_identity::ROUNDING_S
-        })
+        }))
+    .then_some(speaker)
+}
+
+fn clean_line_ranges(
+    meeting: &Meeting,
+    fingerprint: &SegmentFingerprint,
+) -> impl Iterator<Item = (f64, f64)> {
+    let (start, end) = (fingerprint.start, fingerprint.end);
+    clean_line_speaker(meeting, fingerprint)
+        .into_iter()
+        .flat_map(|speaker| &speaker.clean_speech)
+        .map(move |&[from, to]| (start.max(from), end.min(to)))
+        .filter(|(from, to)| to - from >= MIN_CLEAN_S)
 }
 
 impl From<&UtterancePerson> for SegmentFingerprint {
@@ -430,14 +446,17 @@ impl From<&UtterancePerson> for SegmentFingerprint {
 }
 
 impl LineConfirmationInput {
-    /// A queued line must still be the same explicit attribution.
-    pub fn line_is_current(&self, meeting: &Meeting, line: &UtterancePerson) -> bool {
+    /// Diarization coverage for a queued line that still has its explicit attribution.
+    pub fn clean_ranges(&self, meeting: &Meeting, line: &UtterancePerson) -> Vec<(f64, f64)> {
         let fingerprint = SegmentFingerprint::from(line);
-        line.person_id == self.person_id
-            && line.track == self.track
-            && line.live_decision.is_none()
-            && matching_line(meeting, &fingerprint) == Some(line)
-            && clean_line(meeting, &fingerprint)
+        if line.person_id != self.person_id
+            || line.track != self.track
+            || line.live_decision.is_some()
+            || matching_line(meeting, &fingerprint) != Some(line)
+        {
+            return Vec::new();
+        }
+        clean_line_ranges(meeting, &fingerprint).collect()
     }
 }
 
@@ -456,7 +475,11 @@ pub(super) fn queue_line_confirmations<'a>(
     }
     let mut by_owner = BTreeMap::<_, Vec<_>>::new();
     for line in lines.filter(|line| {
-        line.live_decision.is_none() && clean_line(meeting, &SegmentFingerprint::from(*line))
+        line.end - line.start >= MIN_CLEAN_S
+            && line.live_decision.is_none()
+            && clean_line_ranges(meeting, &SegmentFingerprint::from(*line))
+                .next()
+                .is_some()
     }) {
         by_owner
             .entry((line.person_id.clone(), line.track.clone()))
@@ -487,10 +510,22 @@ pub(super) fn line_sample_supported(
     print: &Voiceprint,
     person: &PersonId,
 ) -> bool {
-    print.source.line.as_ref().is_some_and(|fingerprint| {
-        matching_line(meeting, fingerprint)
-            .is_some_and(|line| &line.person_id == person && line.live_decision.is_none())
-            && clean_line(meeting, fingerprint)
+    let Some(fingerprint) = &print.source.line else {
+        return false;
+    };
+    let Some(line) = matching_line(meeting, fingerprint)
+        .filter(|line| &line.person_id == person && line.live_decision.is_none())
+    else {
+        return false;
+    };
+    clean_line_speaker(meeting, fingerprint).is_some_and(|speaker| {
+        let rounding = live_identity::ROUNDING_S;
+        print.source.audio_ranges().all(|[start, end]| {
+            speaker.clean_speech.iter().any(|&[from, to]| {
+                f64::from(start) >= from.max(line.start) - rounding
+                    && f64::from(end) <= to.min(line.end) + rounding
+            })
+        })
     })
 }
 

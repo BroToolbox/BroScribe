@@ -1158,13 +1158,14 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
             },
             &USAGE,
         )?;
-        report.thresholds = Some(fitted);
+        report.thresholds = Config::load(&data)?.thresholds(&report.models.speaker_embedding);
         // A measuring worker reads the stored thresholds from its config.
         report.thresholds_source = "config".into();
         if req.calibrate_only {
             report.thresholds_source = "calibrated".into();
             report.calibration = Some(worker::WorkerCalibration {
                 thresholds: Some(fitted),
+                report: serde_json::json!({"thresholds": fitted, "fitted_thresholds": fitted}),
                 ..worker::WorkerCalibration::default()
             });
         }
@@ -1201,6 +1202,15 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
     let inactive = out.results.candidates[1].calibration.as_ref().unwrap();
     assert!(inactive.written);
     assert_eq!(inactive.re_resolved_changes, None);
+    assert_eq!(inactive.thresholds, config.thresholds("nemo-titanet-large"));
+    assert_eq!(
+        inactive.report["thresholds"],
+        serde_json::json!(inactive.thresholds)
+    );
+    assert_eq!(
+        inactive.report["fitted_thresholds"],
+        serde_json::json!(fitted)
+    );
     let active = out.results.candidates[0].calibration.as_ref().unwrap();
     assert!(active.written);
     assert_eq!(active.re_resolved_changes, Some(0));

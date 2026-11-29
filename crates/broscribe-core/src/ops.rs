@@ -54,12 +54,12 @@ pub use identity_checks::{
 };
 
 pub use attribution::{
-    LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, STALE_REVIEW, SegmentAttribution,
-    SegmentFingerprint, attribution_revision, carry_line_labels, dismiss_live_review,
-    effective_attribution, enrichment_is_stale, forget_line_people, generated_is_stale,
-    mark_generated_stale, meeting_references_person, reapply_utterance_people, relabel_actions,
-    relabel_generated, segment_fingerprint, set_utterance_people, template_is_stale,
-    withdraw_line_samples,
+    LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
+    SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
+    dismiss_live_review, effective_attribution, enrichment_is_stale, forget_line_people,
+    generated_is_stale, mark_generated_stale, meeting_references_person, reapply_utterance_people,
+    relabel_actions, relabel_generated, segment_fingerprint, set_utterance_people,
+    template_is_stale, withdraw_line_samples,
 };
 pub use grouping::{
     AutoGroupOutcome, DuplicateSuggestion, GroupOutcome, GroupingChange, NotSameOutcome,
