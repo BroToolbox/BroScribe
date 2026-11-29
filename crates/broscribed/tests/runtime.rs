@@ -408,15 +408,9 @@ async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
     let data = tmp.path().join("data");
     let mut config = broscribe_core::config::Config::default();
     let model = config.profile.speaker_embedding.clone();
-    config.identity.insert(
-        model.clone(),
-        broscribe_core::config::Thresholds {
-            auto_name: Some(0.90),
-            suggest: Some(0.80),
-            margin: Some(0.10),
-            ..Default::default()
-        },
-    );
+    let naming =
+        broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(80.0), Some(10.0)).unwrap();
+    config.set_speaker_naming(&model, naming).unwrap();
     config.save(&data).unwrap();
     let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
     let meeting = |speakers: u32| {

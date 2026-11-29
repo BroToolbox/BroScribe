@@ -735,7 +735,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                 })?;
             let thresholds = config
                 .thresholds(&config.profile.speaker_embedding)
-                .is_some();
+                .is_some_and(|t| t.auto_name.is_some() || t.suggest.is_some());
             let mut value = json!({
                 "role": role_name(role),
                 "id": id,

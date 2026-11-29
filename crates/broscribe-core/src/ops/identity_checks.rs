@@ -203,6 +203,7 @@ fn compare(
                 ranges: Vec::new(),
                 speaker_id: Some(speaker.id),
                 speaker_namespace: meeting.speaker_namespace.clone(),
+                line: None,
             })
         });
     checks.alerts.push(IdentityAlert {

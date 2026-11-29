@@ -86,6 +86,7 @@ fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 fn speaker_identity(speaker: &Speaker) -> Speaker {
     let mut identity = speaker.clone();
     identity.centroid = None;
+    identity.clean_speech.clear();
     identity
 }
 
@@ -271,6 +272,7 @@ impl MeetingChange {
             }
             identity = desired;
             identity.centroid = speaker.centroid.take();
+            identity.clean_speech = std::mem::take(&mut speaker.clean_speech);
             *speaker = identity;
         }
         replace(&self.groups, &mut meeting.speaker_groups, redo, retry)?;
@@ -577,6 +579,15 @@ impl ReviewCapture {
                                 .cloned()
                         }),
                 );
+                if let Some(lines) = &change.lines {
+                    affected.extend(
+                        lines
+                            .before
+                            .iter()
+                            .chain(&lines.after)
+                            .map(|line| line.person_id.clone()),
+                    );
+                }
                 meetings.insert(id, change);
             }
         }
@@ -872,6 +883,19 @@ impl ReviewEdit {
             if change.affects_identity() {
                 refresh_identity_conflict_notes(&lib, &mut meeting)?;
                 meeting.set_generated_stale();
+            }
+            if change.lines.is_some() && self.merge.is_none() {
+                let before = &originals[&meeting.id].utterance_people;
+                super::attribution::queue_line_confirmations(
+                    tx,
+                    &meeting,
+                    &self.model,
+                    meeting
+                        .utterance_people
+                        .iter()
+                        .filter(|line| !before.contains(line)),
+                )?;
+                super::withdraw_line_samples(tx, before, &meeting)?;
             }
             save_and_index(tx, index, &mut meeting)?;
             // Reindex search windows when the shown speaker or line attribution changed.

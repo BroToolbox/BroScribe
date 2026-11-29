@@ -194,6 +194,7 @@ fn print(person: &PersonId, kind: VoiceprintKind, meeting: Option<&str>, n: u8) 
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: None,
         strength: Strength::Confirmed,

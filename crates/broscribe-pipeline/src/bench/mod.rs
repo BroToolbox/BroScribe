@@ -739,7 +739,7 @@ fn store_calibration(
         model: model.to_owned(),
         written: false,
         reason: cal.reason.clone().or_else(|| cal.error.clone()),
-        thresholds: cal.thresholds,
+        thresholds: None,
         re_resolved_changes: None,
         report: cal.report.clone(),
     };
@@ -750,6 +750,11 @@ fn store_calibration(
         Ok(config.set_calibrated_thresholds(model, thresholds))
     })?;
     out.written = true;
+    out.thresholds = Some(thresholds);
+    if let Some(report) = out.report.as_object_mut() {
+        report.insert("thresholds".into(), serde_json::json!(thresholds));
+    }
+    crate::calibrate::report_retained_naming_preset(env, &config, model);
     // Model selection may have changed while the worker was fitting.
     if model == config.profile.speaker_embedding {
         env.say(format_args!(
@@ -759,7 +764,7 @@ fn store_calibration(
             env.lib,
             model,
             Some(&thresholds),
-            &env.config.live,
+            &config.live,
         )?;
         out.re_resolved_changes = Some(applied.iter().map(|p| p.changes.len()).sum());
     } else {

@@ -61,8 +61,10 @@ use crate::views::templates::TemplatesSettings;
 use crate::views::update::UpdateView;
 
 mod speaker_grouping;
+mod speaker_naming;
 mod uninstall;
 use speaker_grouping::SpeakerGroupingEditor;
+use speaker_naming::SpeakerNamingEditor;
 
 /// Roles shown in the Models section, in this order; other roles a model
 /// declares are listed after them.
@@ -1637,6 +1639,7 @@ pub struct SettingsView {
     seen_retention_days: String,
     retention: RetentionGuard,
     speaker_grouping: SpeakerGroupingEditor,
+    speaker_naming: SpeakerNamingEditor,
     setting_notices: std::collections::BTreeMap<&'static str, Notice>,
     saving: std::collections::BTreeSet<&'static str>,
     window_page: Option<SettingsPage>,
@@ -1700,6 +1703,7 @@ impl SettingsView {
     ) -> Self {
         let config = state.read(cx).config().clone();
         let speaker_grouping = SpeakerGroupingEditor::new(&config, window, cx);
+        let speaker_naming = SpeakerNamingEditor::new(&config, window, cx);
         let seen_language = language_text(&config);
         let language = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1792,7 +1796,10 @@ impl SettingsView {
                 let days = retention_days_text(config);
                 let model = config.profile.speaker_embedding.clone();
                 let grouping = config.speaker_grouping(&model);
-                this.speaker_grouping.sync(model, grouping, window, cx);
+                let naming = config.speaker_naming(&model);
+                this.speaker_grouping
+                    .sync(model.clone(), grouping, window, cx);
+                this.speaker_naming.sync(model, naming, window, cx);
                 if saved != this.seen_instructions {
                     let current = this.summary_instructions.read(cx).value().to_string();
                     if current.trim() == this.seen_instructions {
@@ -1821,6 +1828,7 @@ impl SettingsView {
             }),
         ];
         subscriptions.extend(speaker_grouping.subscribe(window, cx));
+        subscriptions.extend(speaker_naming.subscribe(window, cx));
         let mut retention = RetentionGuard::new(cx);
         retention.bind_days_input(&retention_days, cx);
         let mut this = Self {
@@ -1833,6 +1841,7 @@ impl SettingsView {
             seen_retention_days,
             retention,
             speaker_grouping,
+            speaker_naming,
             setting_notices: std::collections::BTreeMap::new(),
             saving: std::collections::BTreeSet::new(),
             window_page: None,
@@ -2070,8 +2079,7 @@ impl SettingsView {
     pub(crate) fn scroll_to_your_voice(&self, window: &mut Window) {
         let scroll = self.page_scroll.clone();
         window.on_next_frame(move |_, _| {
-            // Title, description, speech models and language precede Your voice.
-            scroll.scroll_to_top_of_item(4);
+            scroll.scroll_to_top_of_item(TranscriptionCard::YourVoice.scroll_index());
         });
     }
 
@@ -2079,9 +2087,9 @@ impl SettingsView {
         let focus = self.words.read(cx).focus_handle(cx);
         let scroll = self.page_scroll.clone();
         window.on_next_frame(move |window, cx| {
-            // Title, description, speech models and language, Your voice, speaker grouping.
-            scroll.scroll_to_top_of_item(5);
+            scroll.scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
             focus.focus(window, cx);
+            window.refresh();
         });
     }
 
@@ -5995,6 +6003,35 @@ fn pin_mic_args(target: Option<&str>) -> Vec<OsString> {
     }
 }
 
+/// The cards shared by Transcription rendering and scroll targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranscriptionCard {
+    SpeechModels,
+    YourVoice,
+    SpeakerNaming,
+    SpeakerGrouping,
+    WordList,
+    SearchModel,
+    AdvancedModels,
+}
+
+impl TranscriptionCard {
+    const ORDER: [Self; 7] = [
+        Self::SpeechModels,
+        Self::YourVoice,
+        Self::SpeakerNaming,
+        Self::SpeakerGrouping,
+        Self::WordList,
+        Self::SearchModel,
+        Self::AdvancedModels,
+    ];
+
+    fn scroll_index(self) -> usize {
+        // The page title and description precede the cards.
+        2 + Self::ORDER.iter().position(|card| *card == self).unwrap()
+    }
+}
+
 /// A settings group: a card on the settings pane's desk.
 fn settings_group(cx: &App) -> Div {
     kit::as_card(div(), cx).flex().flex_col().gap_3().p_4()
@@ -6155,17 +6192,20 @@ impl SettingsView {
                 )
                 .child(group(cx).child(self.render_meeting_apps(cx)))
                 .child(group(cx).child(self.render_system_checks(cx))),
-            SettingsPage::Transcription => content
-                .child(
-                    group(cx)
+            SettingsPage::Transcription => content.children(TranscriptionCard::ORDER.map(|card| {
+                let card_group = group(cx);
+                match card {
+                    TranscriptionCard::SpeechModels => card_group
                         .child(self.render_speech_models(cx))
                         .child(self.render_default_language(cx)),
-                )
-                .child(group(cx).child(self.render_your_voice(cx)))
-                .child(group(cx).child(self.render_speaker_grouping(cx)))
-                .child(group(cx).child(self.render_word_list(cx)))
-                .child(group(cx).child(self.render_search_model(cx)))
-                .child(group(cx).child(self.render_advanced_models(cx))),
+                    TranscriptionCard::YourVoice => card_group.child(self.render_your_voice(cx)),
+                    TranscriptionCard::SpeakerNaming => card_group.child(self.render_speaker_naming(cx)),
+                    TranscriptionCard::SpeakerGrouping => card_group.child(self.render_speaker_grouping(cx)),
+                    TranscriptionCard::WordList => card_group.child(self.render_word_list(cx)),
+                    TranscriptionCard::SearchModel => card_group.child(self.render_search_model(cx)),
+                    TranscriptionCard::AdvancedModels => card_group.child(self.render_advanced_models(cx)),
+                }
+            })),
             SettingsPage::Storage => {
                 let config = self.state.read(cx).config().clone();
                 let handling_status = self.setting_notice("import-handling", cx);
@@ -7253,7 +7293,8 @@ mod tests {
             .update(&mut visual, |view, window, cx| {
                 state.update(cx, |state, cx| state.set_config(seed, cx));
                 view.set_page(SettingsPage::Transcription, window, cx);
-                view.page_scroll.scroll_to_top_of_item(5);
+                view.page_scroll
+                    .scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
                 view.words
                     .update(cx, |input, cx| input.set_value("TEST", window, cx));
             })
@@ -7275,7 +7316,10 @@ mod tests {
         window
             .update(&mut visual, |view, _, cx| {
                 let input = view.words.read(cx);
-                let card = view.page_scroll.bounds_for_item(5).unwrap();
+                let card = view
+                    .page_scroll
+                    .bounds_for_item(TranscriptionCard::WordList.scroll_index())
+                    .unwrap();
                 let editor = input.input_bounds();
                 assert!(editor.size.width > card.size.width * 0.75, "{editor:?}");
                 let first = input.range_to_bounds(&(0..1)).unwrap();
@@ -7295,8 +7339,10 @@ mod tests {
         .unwrap();
         visual.simulate_resize(gpui::size(px(640.), px(900.)));
         window
-            .update(&mut visual, |view, _, _| {
-                view.page_scroll.scroll_to_top_of_item(5)
+            .update(&mut visual, |view, window, _| {
+                view.page_scroll
+                    .scroll_to_top_of_item(TranscriptionCard::WordList.scroll_index());
+                window.refresh();
             })
             .unwrap();
         visual.run_until_parked();

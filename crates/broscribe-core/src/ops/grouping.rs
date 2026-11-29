@@ -763,6 +763,7 @@ pub fn group_speakers(
     meeting.speaker_groups.sort_by_key(|g| g.kept);
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
+    crate::learning::request(tx, model, Some(meeting_id))?;
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
     super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);

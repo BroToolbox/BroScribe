@@ -198,7 +198,7 @@ impl Run<'_> {
                 continues: false,
             });
         }
-        let thresholds = config.thresholds(&input.model).copied();
+        let thresholds = config.thresholds(&input.model);
 
         // 2. A pass for the latest request and thresholds.
         let stale = input

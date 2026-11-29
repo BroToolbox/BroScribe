@@ -98,9 +98,7 @@ impl EvidenceSource for LibraryEvidence {
             Some(dir) => Some(Config::load(dir)?),
             None => None,
         };
-        let thresholds = config
-            .as_ref()
-            .and_then(|c| c.thresholds(&self.model).copied());
+        let thresholds = config.as_ref().and_then(|c| c.thresholds(&self.model));
         let allow_uncalibrated_me = config
             .as_ref()
             .is_some_and(Config::allow_uncalibrated_me_suggestions);

@@ -176,6 +176,11 @@ impl FieldEdit {
                                 return Err(changed());
                             }
                             tx.library().load_person(person)?;
+                            if ops::forgotten_since(tx.library(), person.as_str())?
+                                .is_some_and(|at| overlays.iter().any(|line| line.at <= at))
+                            {
+                                return Err(changed());
+                            }
                         }
                         ops::set_utterance_people(
                             tx,
@@ -183,6 +188,9 @@ impl FieldEdit {
                             id,
                             fingerprints,
                             person.map(PersonId::as_str),
+                            &broscribe_core::config::Config::load(data_dir)?
+                                .profile
+                                .speaker_embedding,
                         )?;
                     }
                     (Scope::Dismiss { speaker, fence }, Value::Dismiss(members)) => {
@@ -346,13 +354,22 @@ impl MeetingView {
                                 }
                             }
                             edit.restore = std::mem::replace(&mut edit.current, current);
-                        } else {
+                        }
+                        let recheck = matches!(
+                            step.operation,
+                            Operation::Identity(_)
+                                | Operation::Fields(FieldEdit {
+                                    scope: Scope::Line { .. },
+                                    ..
+                                })
+                        );
+                        to.push(step);
+                        if recheck {
                             view.state.update(cx, |state, cx| {
                                 state.kick_jobs(cx);
                                 state.refresh_recheck(cx);
                             });
                         }
-                        to.push(step);
                         Notice::Info(if redo { "Redone." } else { "Undone." }.to_owned())
                     }
                     Err(error)

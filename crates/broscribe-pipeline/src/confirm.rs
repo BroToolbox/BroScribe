@@ -8,13 +8,14 @@ use std::path::Path;
 
 use broscribe_core::identity;
 use broscribe_core::ops::ConfirmationSample;
+use broscribe_core::schema::Meeting;
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
 use serde::Serialize;
 
 use crate::analyze::{MIN_CLEAN_S, embed_ranges, stored_clean_turns};
-use crate::audio::{TARGET_RATE, decode_16k, slice_s};
+use crate::audio::{TARGET_RATE, TrackSource, decode_16k, slice_s};
 use crate::ranges::Range;
 
 /// Shortest enrollment chunk embedded.
@@ -49,6 +50,15 @@ pub fn embed_sample_ranges(
     embedder: &dyn SpeakerEmbedder,
     ranges: &[Range],
 ) -> Result<Vec<ConfirmationSample>> {
+    embed_sample_ranges_with_offset(samples, embedder, ranges, 0.0)
+}
+
+fn embed_sample_ranges_with_offset(
+    samples: &[f32],
+    embedder: &dyn SpeakerEmbedder,
+    ranges: &[Range],
+    offset_s: f64,
+) -> Result<Vec<ConfirmationSample>> {
     let ranges: Vec<Range> = ranges
         .iter()
         .copied()
@@ -58,7 +68,10 @@ pub fn embed_sample_ranges(
                 && slice_s(samples, *a, *b).len() >= (MIN_CLEAN_S * f64::from(TARGET_RATE)) as usize
         })
         .collect();
-    Ok(to_samples(embed_ranges(samples, &ranges, embedder)?))
+    Ok(to_samples(
+        embed_ranges(samples, &ranges, embedder)?,
+        offset_s,
+    ))
 }
 
 /// Enrollment chunks from VAD speech ranges: pauses under 1 s are bridged,
@@ -354,28 +367,45 @@ pub(crate) fn confirmation_samples_for(
     }) else {
         return Ok(Vec::new());
     };
-    let path = if source.path.is_absolute() {
-        source.path.clone()
-    } else {
-        lib.meeting_dir(&m.id)?.join(&source.path)
-    };
-    if !path.is_file() {
+    let Some(audio) = decode_confirmation_track(lib, decoders, &m, &source)? else {
         return Ok(Vec::new());
-    }
-    let audio = crate::audio::decode_meeting_track(lib, decoders, &m, &source)?;
-    let local_turns: Vec<_> = turns
-        .iter()
-        .map(|(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
-        .filter(|(a, b)| b > a)
-        .collect();
-    let mut samples = embed_sample_ranges(&audio, embedder, &local_turns)?;
+    };
+    let mut samples = embed_confirmation_turns(&audio, embedder, &turns, source.offset_s)?;
     for sample in &mut samples {
-        sample.start += source.offset_s as f32;
-        sample.end += source.offset_s as f32;
         // `ops::name_speaker` refuses them if the meeting is reanalysed.
         sample.namespace = Some(m.speaker_namespace.clone());
     }
     Ok(samples)
+}
+
+pub(crate) fn decode_confirmation_track(
+    lib: &Library,
+    decoders: &DecoderChain,
+    meeting: &Meeting,
+    source: &TrackSource,
+) -> Result<Option<Vec<f32>>> {
+    let path = if source.path.is_absolute() {
+        source.path.clone()
+    } else {
+        lib.meeting_dir(&meeting.id)?.join(&source.path)
+    };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    crate::audio::decode_meeting_track(lib, decoders, meeting, source).map(Some)
+}
+
+pub(crate) fn embed_confirmation_turns(
+    audio: &[f32],
+    embedder: &dyn SpeakerEmbedder,
+    turns: &[Range],
+    offset_s: f64,
+) -> Result<Vec<ConfirmationSample>> {
+    let local: Vec<_> = turns
+        .iter()
+        .map(|(a, b)| ((a - offset_s).max(0.0), b - offset_s))
+        .collect();
+    embed_sample_ranges_with_offset(audio, embedder, &local, offset_s)
 }
 
 /// One embedding per range of the file at `path` (seconds); ranges shorter
@@ -399,13 +429,14 @@ pub fn embed_file_ranges(
     embed_sample_ranges(&audio.samples, embedder, &ranges)
 }
 
-fn to_samples(embedded: Vec<((f64, f64), Vec<f32>)>) -> Vec<ConfirmationSample> {
+fn to_samples(embedded: Vec<(Range, Vec<f32>)>, offset_s: f64) -> Vec<ConfirmationSample> {
     embedded
         .into_iter()
         .map(|((start, end), vector)| ConfirmationSample {
             vector,
-            start: start as f32,
-            end: end as f32,
+            // Convert to meeting time before rounding to the stored precision.
+            start: (start + offset_s) as f32,
+            end: (end + offset_s) as f32,
             namespace: None,
         })
         .collect()
@@ -417,6 +448,19 @@ mod tests {
     use crate::import::{ImportOptions, import_file};
     use crate::testutil::{Fixture, models};
     use broscribe_core::schema::RecordingState;
+
+    #[test]
+    fn confirmation_turns_round_after_applying_track_offset() {
+        let audio = crate::testutil::conversation(&[(Some(0), 2.0)]);
+        let offset = 4096.256;
+        let end = offset + 1.500125;
+        let samples =
+            embed_confirmation_turns(&audio, models().embedder.as_ref(), &[(offset, end)], offset)
+                .unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].start, offset as f32);
+        assert_eq!(samples[0].end, end as f32);
+    }
 
     #[test]
     fn samples_come_from_stored_turns_with_their_ranges() {

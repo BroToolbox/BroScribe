@@ -452,6 +452,31 @@ fn decision_rows(v: &Value) -> Vec<(String, String)> {
 }
 
 #[test]
+fn speaker_naming_mcp_and_cli_share_the_same_settings() {
+    let f = Fixture::new();
+    let initial = f.cli_ok(&["settings", "speaker-naming"]);
+    let replies = f.mcp(vec![
+        ("get_speaker_naming", json!({})),
+        (
+            "set_speaker_naming",
+            json!({"preset": {"kind": "custom", "name_at": 81, "suggest_at": 72}}),
+        ),
+        ("get_speaker_naming", json!({})),
+    ]);
+    assert_eq!(replies[0], initial);
+    assert!(
+        replies[1]["recheck"]["job_id"].is_string(),
+        "{}",
+        replies[1]
+    );
+    assert_eq!(replies[2], f.cli_ok(&["settings", "speaker-naming"]));
+    assert_eq!(replies[2]["preset"], "custom");
+    assert_eq!(replies[2]["name_at"], 81.0);
+    assert_eq!(replies[2]["suggest_at"], 72.0);
+    assert!(replies[2]["minimum_lead"].is_null());
+}
+
+#[test]
 fn cli_and_mcp_read_the_same_rows() {
     let f = Fixture::new();
     let one = f.ids[3].as_str().to_owned();
@@ -641,7 +666,7 @@ fn speakers_matches_and_speaker_voice_matches_agree() {
     std::fs::create_dir_all(f.data_dir()).unwrap();
     std::fs::write(
         f.data_dir().join("config.toml"),
-        format!("[identity.{model:?}]\nauto_name = 0.8\nsuggest = 0.5\nmargin = 0.1\n"),
+        format!("[identity.{model:?}]\nauto_name = 0.8\nsuggest = 0.5\nmargin = 0.1\n[speaker_naming_presets]\n{model:?} = \"custom\"\n"),
     )
     .unwrap();
     let first = f.ids[0].as_str().to_owned();
@@ -1112,7 +1137,7 @@ fn review_dismissal_reads_the_same_on_cli_and_mcp() {
     std::fs::create_dir_all(f.data_dir()).unwrap();
     std::fs::write(
         f.data_dir().join("config.toml"),
-        format!("[identity.{model:?}]\nauto_name = 0.9\nsuggest = 0.5\nmargin = 0.1\n"),
+        format!("[identity.{model:?}]\nauto_name = 0.9\nsuggest = 0.5\nmargin = 0.1\n[speaker_naming_presets]\n{model:?} = \"custom\"\n"),
     )
     .unwrap();
     let dry = f.cli_ok(&["identity", "re-resolve", "--dry-run"]);

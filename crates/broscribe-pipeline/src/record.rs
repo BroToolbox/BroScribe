@@ -40,6 +40,7 @@ pub use broscribe_ipc::RecordJobInput as RecordInput;
 pub(crate) struct MeEvidence {
     model: String,
     held_out: Vec<MeetingId>,
+    excluded_line_source: Option<MeetingId>,
     person: Option<broscribe_core::PersonId>,
     prints: Vec<schema::Voiceprint>,
 }
@@ -74,16 +75,29 @@ impl MeEvidence {
         Ok(Self {
             model: model.to_owned(),
             held_out: held_out.to_vec(),
+            excluded_line_source: None,
             person,
             prints,
         })
+    }
+
+    /// A line can teach other meetings, but cannot verify Me where it was recorded.
+    pub(crate) fn excluding_line_samples_from(mut self, meeting: &MeetingId) -> Self {
+        self.prints.retain(|print| {
+            print.source.line.is_none() || print.source.meeting_id.as_ref() != Some(meeting)
+        });
+        self.excluded_line_source = Some(meeting.clone());
+        self
     }
 
     /// Whether the self person is still the same one and every print this
     /// evidence holds is still stored, unchanged. Prints added since only
     /// add to what was known, so they keep the evidence current.
     pub(crate) fn still_current(&self, lib: &broscribe_core::Library) -> Result<bool> {
-        let now = Self::load(lib, &self.model, &self.held_out)?;
+        let mut now = Self::load(lib, &self.model, &self.held_out)?;
+        if let Some(meeting) = &self.excluded_line_source {
+            now = now.excluding_line_samples_from(meeting);
+        }
         Ok(now.person == self.person && self.prints.iter().all(|p| now.prints.contains(p)))
     }
 }
@@ -852,7 +866,7 @@ fn publish_pass(
         events[0].apply_to(&mut meeting);
         link_calendar_attendees(&mut meeting, &known_people, &removed);
     }
-    let thresholds = env.thresholds(&model).copied();
+    let thresholds = env.thresholds(&model);
     lease.commit(env.lib, JobState::Running, |tx, job_dir| {
         // The discard fence, under the same lock a discard checks: a session
         // discarded meanwhile (or whose journal is gone) publishes nothing.
@@ -2086,6 +2100,7 @@ mod tests {
                         ranges: Vec::new(),
                         speaker_id: None,
                         speaker_namespace: String::new(),
+                        line: None,
                     },
                     device: None,
                     strength: Strength::Confirmed,
@@ -2286,6 +2301,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: Some(sid(speaker)),
                 speaker_namespace: earlier.speaker_namespace.clone(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -3407,6 +3423,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -3488,6 +3505,7 @@ mod tests {
                         ranges: Vec::new(),
                         speaker_id: None,
                         speaker_namespace: String::new(),
+                        line: None,
                     },
                     device: None,
                     strength: Strength::Confirmed,
@@ -4284,6 +4302,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: Some(named),
                 speaker_namespace: earlier.speaker_namespace.clone(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,

@@ -206,6 +206,11 @@ fn every_consumer_shows_members_as_their_group_and_unmerge_is_exact() {
     assert_eq!(out.group.kept, sid(1));
     assert_eq!(out.group.members, vec![sid(2), sid(3)]);
     assert_eq!(out.group.origin, GroupOrigin::User);
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    let job = queue.get(&crate::learning::job_id(MODEL)).unwrap();
+    let recheck = crate::learning::ReidentifyInput::of(&job).unwrap();
+    assert_eq!(recheck.requested, 1);
+    assert_eq!(recheck.source_meetings, [mid(MA)]);
 
     let after = lib.load_meeting(&mid(MA)).unwrap();
     assert_eq!(effective_speaker(&after, sid(2)), sid(1));

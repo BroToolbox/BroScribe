@@ -538,7 +538,7 @@ fn reprocess_published(
         "{meeting_id}: analyzing stored recording tracks"
     ));
     let model = models.embedder.model_id().to_owned();
-    let thresholds = env.thresholds(&model).copied();
+    let thresholds = env.thresholds(&model);
     let models_used = crate::import::models_used(env, &model, true);
 
     if opts.asr_only {
@@ -580,6 +580,7 @@ fn reprocess_published(
             cur.models.vad = models_used.vad.clone();
             cur.models.asr = models_used.asr.clone();
             let dropped = reapply_utterance_people(&mut cur);
+            ops::withdraw_line_samples(tx, &published.utterance_people, &cur)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
             ops::guard_automatic_names(&mut cur);
@@ -640,7 +641,8 @@ fn reprocess_published(
     let mut pass = 0;
     let finished = loop {
         pass += 1;
-        let me = multitrack::me_evidence(env, &inputs, &model, &[])?;
+        let me = multitrack::me_evidence(env, &inputs, &model, &[])?
+            .map(|evidence| evidence.excluding_line_samples_from(meeting_id));
         let mut analysis = multitrack::analyze_sources_with_evidence(
             env,
             &inputs,
@@ -720,6 +722,7 @@ fn reprocess_published(
             cur.set_review_notes(ReviewSource::Reprocess, plan.review.iter().cloned());
             // Line corrections follow their text to the new segments.
             let dropped = reapply_utterance_people(&mut cur);
+            ops::withdraw_line_samples(tx, &old.utterance_people, &cur)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
 
@@ -2411,6 +2414,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -2789,6 +2793,7 @@ mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -2854,6 +2859,43 @@ mod tests {
             fired: std::sync::Arc::clone(&fired),
         });
         (set, fired)
+    }
+
+    #[test]
+    fn mic_reprocess_cannot_name_me_from_the_same_meetings_line_sample() {
+        let mut fx = Fixture::new();
+        let (id, me) = paired_meeting(
+            &mut fx,
+            "headphones",
+            &level_speech(-8.0, 2),
+            &level_speech(-35.0, 1),
+        );
+        fx.lib
+            .write(|tx| {
+                let mut prints = tx.library().load_voiceprints(&me)?;
+                let own = &mut prints.embeddings[0];
+                own.source.kind = broscribe_core::schema::VoiceprintKind::Confirmation;
+                own.source.meeting_id = Some(id.clone());
+                own.source.line = Some(ops::SegmentFingerprint {
+                    track: "t0".into(),
+                    start: 0.0,
+                    end: 2.0,
+                    text_sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
+                });
+                let mut other = own.clone();
+                other.id = "other-meeting".into();
+                other.source.meeting_id = Some(MeetingId::random());
+                other.vector_b64 = broscribe_core::schema::encode_vector(&[0.0, 1.0]);
+                prints.embeddings.push(other);
+                tx.save_voiceprints(&prints)
+            })
+            .unwrap();
+        let (mut set, _) = level_models(&fx, &me, None);
+        reprocess(&fx.env(), &mut set, &id, ReprocessOptions::default()).unwrap();
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let mic = meeting.speakers.iter().find(|s| s.track == "t0").unwrap();
+        assert_ne!(mic.person_id.as_ref(), Some(&me));
+        assert!(meeting.segments.iter().any(|s| s.track == "t0"));
     }
 
     /// Me's voice (or Me) forgotten while reprocessing analyses a mic +

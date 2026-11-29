@@ -141,7 +141,7 @@ pub fn speaker_reject(
     let mid = MeetingId::parse(meeting)?;
     let sid = SpeakerId::parse(speaker)?;
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     let (outcome, refresh) = ops::with_index(lib, |tx, index| {
         let outcome =
             ops::reject_suggestion(tx, index, &mid, sid, person, &model, thresholds.as_ref())?;

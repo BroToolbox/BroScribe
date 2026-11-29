@@ -94,6 +94,39 @@ impl GroupingPreset {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum NamingPreset {
+    Standard,
+    Conservative,
+    Custom {
+        /// Automatically name at this percentage (0–100). Omit to disable automatic naming.
+        name_at: Option<f32>,
+        /// Suggest at this percentage (0–100). Omit for no suggestion floor.
+        suggest_at: Option<f32>,
+        /// Required lead in percentage points (0–100). Omit for no minimum lead.
+        minimum_lead: Option<f32>,
+    },
+}
+
+impl NamingPreset {
+    pub(super) fn into_cli(self) -> SpeakerNamingCmd {
+        match self {
+            Self::Standard => SpeakerNamingCmd::Standard,
+            Self::Conservative => SpeakerNamingCmd::Conservative,
+            Self::Custom {
+                name_at,
+                suggest_at,
+                minimum_lead,
+            } => SpeakerNamingCmd::Custom {
+                name_at,
+                suggest_at,
+                minimum_lead,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AudioSetup {
     Headphones,
@@ -710,6 +743,13 @@ pub(super) struct ThemeInput {
 pub(super) struct GroupingInput {
     /// Grouping preset, or custom percentages.
     pub(super) preset: GroupingPreset,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NamingInput {
+    /// Naming preset, or custom percentages.
+    pub(super) preset: NamingPreset,
 }
 
 #[derive(Deserialize, JsonSchema)]

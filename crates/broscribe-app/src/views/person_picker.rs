@@ -452,6 +452,12 @@ pub enum PersonPickerEvent {
     Cancelled,
 }
 
+#[derive(PartialEq, Eq)]
+struct ExternalVoiceOptions {
+    proposed: Option<PersonId>,
+    limit: usize,
+}
+
 pub struct PersonPicker {
     state: Entity<AppState>,
     input: Entity<InputState>,
@@ -459,6 +465,8 @@ pub struct PersonPicker {
     label: SharedString,
     cancel_button: bool,
     existing_only: bool,
+    /// A host already renders the proposed person and the closest voice choices.
+    external_voice_options: Option<ExternalVoiceOptions>,
     people: PeopleIndex,
     loaded: bool,
     loading: bool,
@@ -494,7 +502,7 @@ type VoiceSettings = (String, Option<Thresholds>);
 fn voice_settings(state: &AppState) -> VoiceSettings {
     let config = state.config();
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     (model, thresholds)
 }
 
@@ -560,6 +568,7 @@ impl PersonPicker {
             label: label.into(),
             cancel_button: true,
             existing_only: false,
+            external_voice_options: None,
             people: PeopleIndex::default(),
             loaded: false,
             loading: false,
@@ -759,7 +768,7 @@ impl PersonPicker {
     /// while still listed.
     fn recompose(&mut self, kept: Option<PersonId>) {
         let kept_typed = self.highlighted == Some(self.matches.shown.len());
-        self.matches = compose(&self.people, &self.query, &self.voices);
+        self.matches = self.compose_matches();
         self.highlighted = kept.and_then(|id| {
             self.matches
                 .shown
@@ -768,6 +777,57 @@ impl PersonPicker {
         });
         if kept_typed && matches!(self.typed(), TypedName::Offer(_)) {
             self.highlighted = Some(self.matches.shown.len());
+        }
+    }
+
+    fn compose_matches(&self) -> Matches {
+        let Some(external) = &self.external_voice_options else {
+            return compose(&self.people, &self.query, &self.voices);
+        };
+        if !self.query.trim().is_empty() {
+            return search(&self.people, &self.query);
+        }
+        let outside = external
+            .proposed
+            .iter()
+            .filter_map(|p| self.people.position(p));
+        let closest = self
+            .closest_people(external.limit)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| Some(&p.id) != external.proposed.as_ref())
+            .take(
+                external
+                    .limit
+                    .saturating_sub(usize::from(external.proposed.is_some())),
+            )
+            .filter_map(|p| self.people.position(&p.id));
+        let excluded: Vec<_> = outside.chain(closest).collect();
+        let (total, browsable) = ranked(&self.people, "", MAX_RESULTS + excluded.len());
+        Matches {
+            total: total - excluded.len(),
+            shown: browsable
+                .into_iter()
+                .filter(|i| !excluded.contains(i))
+                .take(MAX_RESULTS)
+                .collect(),
+            voice: 0,
+        }
+    }
+
+    /// The host renders up to `limit` number-key choices, starting with `proposed`.
+    /// Keep ranking available while showing only the remaining people when browsing.
+    pub(crate) fn set_external_voice_options(
+        &mut self,
+        proposed: Option<PersonId>,
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let options = Some(ExternalVoiceOptions { proposed, limit });
+        if self.external_voice_options != options {
+            self.external_voice_options = options;
+            self.recompose(self.highlighted_id());
+            cx.notify();
         }
     }
 
@@ -805,7 +865,7 @@ impl PersonPicker {
             return;
         }
         self.query = text;
-        self.matches = compose(&self.people, &self.query, &self.voices);
+        self.matches = self.compose_matches();
         self.highlighted = self.first_query_match();
         self.hint = None;
         cx.notify();
@@ -956,6 +1016,11 @@ impl PersonPicker {
         }
         let shown = self.matches.shown.len();
         match (shown, self.query.trim().is_empty()) {
+            (0, true)
+                if self.external_voice_options.is_some() && self.people.iter().next().is_some() =>
+            {
+                "Search for someone else or type a new name.".to_owned()
+            }
             (0, true) => "No people yet. Type a name to add one.".to_owned(),
             (0, false) => format!("Nobody matches “{}”.", self.query.trim()),
             _ if self.matches.total > shown => {
@@ -1189,7 +1254,16 @@ impl Render for PersonPicker {
             }
             options = groups;
         }
-        if self.voice_target.is_some()
+        if self.external_voice_options.is_some() && self.query.trim().is_empty() {
+            if !options.is_empty() {
+                options = vec![option_group(
+                    "person-picker-others",
+                    "Everyone else",
+                    options,
+                    muted,
+                )];
+            }
+        } else if self.voice_target.is_some()
             && !self.voices_ready
             && !self.voice_failed
             && self.query.trim().is_empty()
@@ -1547,6 +1621,7 @@ pub(crate) mod fixtures {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,
@@ -2320,7 +2395,10 @@ mod tests {
                 let v = picker.option_voice(1, &jose).unwrap();
                 assert_eq!(v.score, "voice 0.80");
                 assert_eq!(v.aria, "voice similarity 0.80, current suggestion");
-                assert!(v.current && !v.likely, "no thresholds: no badge");
+                assert!(
+                    v.current && !v.likely,
+                    "a lower-ranked suggestion is not likely"
+                );
                 assert!(
                     !picker.status().contains("highlighted"),
                     "highlight changes stay out of the live status line: {}",
@@ -2362,16 +2440,10 @@ mod tests {
         // New thresholds: scores clear at once, then Ana gets the badge.
         app.update(cx, |st, cx| {
             let mut config = st.config().clone();
-            config.identity.insert(
-                voice_model(),
-                Thresholds {
-                    auto_name: Some(0.9),
-                    suggest: Some(0.5),
-                    margin: Some(0.1),
-                    merge: None,
-                    auto_merge: None,
-                },
-            );
+            use broscribe_core::config::{SpeakerNaming, SpeakerNamingPreset};
+            let model = voice_model();
+            let naming = SpeakerNaming::named(&model, SpeakerNamingPreset::Conservative).unwrap();
+            config.set_speaker_naming(&model, naming).unwrap();
             st.set_config(config, cx);
         });
         assert!(closest(&window, cx).is_empty());

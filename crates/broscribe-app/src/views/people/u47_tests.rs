@@ -749,6 +749,7 @@ fn sample_control_plays_the_pending_cache_once_and_stop_cancels(cx: &mut TestApp
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             created_at: meeting.started_at,

@@ -75,8 +75,8 @@ impl Env<'_> {
         }
     }
 
-    /// Naming thresholds of the embedding model `model`, if calibrated or set.
-    pub fn thresholds(&self, model: &str) -> Option<&Thresholds> {
+    /// Naming thresholds of the embedding model `model`, including any shipped naming preset.
+    pub fn thresholds(&self, model: &str) -> Option<Thresholds> {
         self.config.thresholds(model)
     }
 }

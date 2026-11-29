@@ -746,6 +746,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
         value["microphone"] = microphone;
     }
     if value["committed"] == true {
+        let _ = super::kick_agent(ctx);
         let current = ctx.config()?;
         super::after_naming(ctx, &lib, &current, Some(&[]));
         if value["enrollment_file"]
@@ -1180,9 +1181,16 @@ fn enroll_passage(
         let (me, _) = upsert_me(tx, index, input.name, input.emails)?;
         let person_dir = tx.library().person_dir(&me.id);
         // Redo: earlier passage enrollments and kept passages go.
-        let mut vps = tx.library().load_voiceprints(&me.id)?;
+        let before = tx.library().load_voiceprints(&me.id)?;
+        let mut vps = before.clone();
+        let mut affected_models = std::collections::BTreeSet::from([model.clone()]);
         vps.embeddings.retain(|e| {
-            !(e.source.kind == VoiceprintKind::Enrollment && e.source.meeting_id.is_none())
+            let replaced =
+                e.source.kind == VoiceprintKind::Enrollment && e.source.meeting_id.is_none();
+            if replaced {
+                affected_models.insert(e.model.clone());
+            }
+            !replaced
         });
         remove_enrollment_files(&person_dir)?;
         let kept =
@@ -1201,7 +1209,13 @@ fn enroll_passage(
                 .map(|s| enrollment_voiceprint(&me.id, &model, &sha, s, input.device.as_deref()))
                 .collect(),
         );
-        tx.save_voiceprints(&vps)?;
+        ops::cap_confirmed_voiceprints(&mut vps, &model)?;
+        for affected in affected_models {
+            broscribe_core::learning::request(tx, &affected, None)?;
+        }
+        if vps != before {
+            tx.save_voiceprints(&vps)?;
+        }
         index.upsert_person(tx, &me)?;
         // A fresh read under the config lock: settings saved meanwhile stay.
         Config::update(&data_dir, |config| {
@@ -1273,6 +1287,7 @@ fn enrollment_voiceprint(
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: device.map(str::to_owned),
         strength: Strength::Confirmed,
@@ -1581,7 +1596,7 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
                         &centroid.vector()?,
                         pool.all(),
                         &[],
-                        config.thresholds(model),
+                        config.thresholds(model).as_ref(),
                         None,
                         None,
                     );

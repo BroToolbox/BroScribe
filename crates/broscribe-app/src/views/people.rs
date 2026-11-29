@@ -2400,7 +2400,7 @@ impl PeopleView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model).copied();
+        let thresholds = app.config().thresholds(&model);
         let task = cx.background_executor().spawn({
             let id = id.clone();
             async move {
@@ -5331,6 +5331,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(
             clip_of(&p.id, &enrollment),
@@ -5352,6 +5353,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(clip_of(&p.id, &hint), None);
         let empty_range = VoiceprintSource {
@@ -5363,6 +5365,7 @@ mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(clip_of(&p.id, &empty_range), None);
     }

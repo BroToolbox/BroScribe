@@ -282,12 +282,19 @@ pub(super) fn attribute(
                         .collect::<Result<Vec<_>>>()?
                 }
             };
-            let updated =
-                ops::set_utterance_people(tx, index, &id, &fingerprints, person.as_deref())?;
+            let updated = ops::set_utterance_people(
+                tx,
+                index,
+                &id,
+                &fingerprints,
+                person.as_deref(),
+                &config.profile.speaker_embedding,
+            )?;
             Ok((updated, fingerprints))
         },
     )?;
     super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&id)));
+    let _ = super::kick_agent(ctx);
     // The segments the fingerprints name now (the same IDs for --segment).
     let ids: Vec<u32> = updated
         .segments
@@ -547,7 +554,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     match action {
         SpeakersCmd::Review {
             limit,
@@ -821,6 +828,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             } else {
                 super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
             }
+            let _ = super::kick_agent(ctx);
             let people = lib.people_lookup()?;
             let mut value = to_value(&outcome)?;
             value["meeting_id"] = json!(mid);
@@ -861,7 +869,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             let fence = read_fence(fence_stdin, "speakers merge")?;
             let model = config.profile.speaker_embedding.clone();
-            let thresholds = config.thresholds(&model).copied();
+            let thresholds = config.thresholds(&model);
             let outcome = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
                 ops::group_speakers(
@@ -877,6 +885,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 )
             })?;
             if outcome.changed {
+                let _ = super::kick_agent(ctx);
                 super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
             }
             let g = &outcome.group;
@@ -1158,7 +1167,7 @@ pub(super) fn re_resolve(ctx: &mut Ctx<'_>, dry_run: bool) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     let plans = if dry_run {
         reresolve::plan_with_live(&lib, &model, thresholds.as_ref(), &config.live)?
     } else {
@@ -1292,7 +1301,7 @@ fn merge_auto(
         _ => return Err(merge_usage()),
     };
     let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model).copied();
+    let thresholds = config.thresholds(&model);
     if thresholds.and_then(|t| t.auto_merge).is_none() {
         ctx.note(format!(
             "note: no auto_merge threshold is set for {model}; nothing is merged automatically"

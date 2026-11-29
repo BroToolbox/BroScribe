@@ -168,7 +168,7 @@ pub fn run_worker(
     let mut models_used = CandidateModels::from(&profile);
     models_used.speaker_embedding.clone_from(&model);
 
-    let mut thresholds = env.config.thresholds(&model).copied();
+    let mut thresholds = env.config.thresholds(&model);
     let mut thresholds_source = if thresholds.is_some() {
         "config"
     } else {
@@ -184,7 +184,7 @@ pub fn run_worker(
         env.say(format_args!("calibrating {model}"));
         let cal = match calibrate_in_temp(env, &mut models, manifest_path) {
             Ok(report) => {
-                let fitted = report.thresholds.filter(|_| report.written);
+                let fitted = report.fitted_thresholds;
                 if let Some(t) = fitted {
                     thresholds = Some(t);
                     thresholds_source = "calibrated";
@@ -270,7 +270,11 @@ fn calibrate_in_temp(
     let lib = isolated_library(env.lib, &tmp.path().join("library"))?;
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).map_err(|e| Error::io_at(&data, e))?;
-    let temp_env = Env { lib: &lib, ..*env };
+    let temp_env = Env {
+        lib: &lib,
+        progress: None,
+        ..*env
+    };
     calibrate(
         &temp_env,
         models,

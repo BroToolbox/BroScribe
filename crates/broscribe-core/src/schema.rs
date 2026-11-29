@@ -578,6 +578,16 @@ pub fn fold_tag(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+/// Identifies one transcript segment independently of its ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SegmentFingerprint {
+    pub track: String,
+    pub start: f64,
+    pub end: f64,
+    /// Lowercase hex SHA-256 of the segment's text.
+    pub text_sha256: String,
+}
+
 /// A user's attribution of one transcript segment to a person, overriding
 /// its speaker's person for that segment only. The segment is identified by
 /// its fingerprint: track, exact start and end, and the SHA-256 of its text.
@@ -1013,6 +1023,10 @@ pub struct Speaker {
     pub track: String,
     #[serde(default)]
     pub talk_s: f64,
+    /// Non-overlapping diarization coverage of this speaker in meeting time.
+    /// Legacy analyses may have no saved coverage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clean_speech: Vec<[f64; 2]>,
     #[serde(default)]
     pub centroid: Option<Centroid>,
     /// Set when `assignment` is `confirmed` or `auto`.
@@ -1113,6 +1127,7 @@ impl Speaker {
             id,
             track: track.into(),
             talk_s: 0.0,
+            clean_speech: Vec::new(),
             centroid: None,
             person_id: None,
             assignment: Assignment::None,
@@ -1407,9 +1422,30 @@ pub struct VoiceprintSource {
     /// [`Meeting::speaker_namespace`] that `speaker_id` belongs to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speaker_namespace: String,
+    /// A saved transcript line that supplied this confirmed voice sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<SegmentFingerprint>,
 }
 
 impl VoiceprintSource {
+    /// The ID for this source, including line provenance when present.
+    pub fn id_for(&self, person: &PersonId, model: &str, origin: VoiceprintOrigin<'_>) -> String {
+        let mut id = voiceprint_id(person, model, origin, self.start, self.end, self.kind);
+        if let Some(line) = &self.line {
+            let key = format!(
+                "{id}\n{:?}\n{:?}\n{}\n{}\n{}",
+                self.meeting_id,
+                line.track,
+                line.start.to_bits(),
+                line.end.to_bits(),
+                line.text_sha256,
+            );
+            id = sha256_hex(key.as_bytes());
+            id.truncate(16);
+        }
+        id
+    }
+
     /// Audio to re-embed. Older samples without exact provenance use their stored envelope.
     pub fn audio_ranges(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
         self.ranges.iter().copied().chain(
@@ -2036,6 +2072,7 @@ pub(crate) mod tests {
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         };
         assert_eq!(VoiceprintOrigin::of_source(&src), Some(rec));
     }
@@ -2057,6 +2094,7 @@ pub(crate) mod tests {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: Strength::Confirmed,

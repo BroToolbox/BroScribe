@@ -15,7 +15,7 @@ use crate::ranges::{self, Range};
 /// The single track of an imported file.
 pub const TRACK_ID: &str = "t0";
 /// Shortest clean turn embedded for a centroid or voiceprint.
-pub const MIN_CLEAN_S: f64 = 1.5;
+pub use broscribe_core::ops::MIN_CLEAN_S;
 /// Most clean source turns selected per speaker; model limits can subdivide them.
 pub const MAX_CLEAN_TURNS: usize = 20;
 /// A word with no overlapping turn goes to the nearest turn within this gap.
@@ -534,17 +534,21 @@ pub fn speaker_ranges(turns: &[Turn], speaker: SpeakerId) -> Vec<Range> {
 /// pieces of at least [`MIN_CLEAN_S`], the [`MAX_CLEAN_TURNS`] longest, in
 /// time order.
 pub fn clean_turns(turns: &[Turn], speaker: SpeakerId) -> Vec<Range> {
+    ranges::longest(
+        single_speaker_ranges(turns, speaker),
+        MIN_CLEAN_S,
+        MAX_CLEAN_TURNS,
+    )
+}
+
+fn single_speaker_ranges(turns: &[Turn], speaker: SpeakerId) -> Vec<Range> {
     let own = speaker_ranges(turns, speaker);
     let others: Vec<Range> = turns
         .iter()
         .filter(|t| t.speaker != speaker)
         .map(|t| (t.start, t.end))
         .collect();
-    ranges::longest(
-        ranges::subtract(&own, &others),
-        MIN_CLEAN_S,
-        MAX_CLEAN_TURNS,
-    )
+    ranges::subtract(&own, &others)
 }
 
 /// Embeds actual decoded ranges, subdividing only when a model declares an input limit.
@@ -638,7 +642,10 @@ pub(crate) fn build_speakers(
     for id in speaker_ids(turns) {
         let mut s = Speaker::new(id, TRACK_ID);
         s.talk_s = ranges::total(&speaker_ranges(turns, id));
-        s.centroid = centroid_of(samples, &clean_turns(turns, id), embedder)?;
+        let clean = single_speaker_ranges(turns, id);
+        s.clean_speech = clean.iter().map(|&(start, end)| [start, end]).collect();
+        let selected = ranges::longest(clean, MIN_CLEAN_S, MAX_CLEAN_TURNS);
+        s.centroid = centroid_of(samples, &selected, embedder)?;
         out.push(s);
     }
     Ok(out)

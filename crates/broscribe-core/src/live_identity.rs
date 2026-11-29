@@ -1053,7 +1053,14 @@ mod tests {
         .unwrap();
         // The user confirms the same person on that line by hand.
         let after = ops::with_index(&lib, |tx, index| {
-            ops::set_utterance_people(tx, index, &id, &[fp], Some(ana.id.as_str()))
+            ops::set_utterance_people(
+                tx,
+                index,
+                &id,
+                &[fp],
+                Some(ana.id.as_str()),
+                &crate::config::Profile::default().speaker_embedding,
+            )
         })
         .unwrap();
         assert_eq!(after.utterance_people.len(), 1);

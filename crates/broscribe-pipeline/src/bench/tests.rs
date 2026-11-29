@@ -390,7 +390,7 @@ fn worker_report_round_trips_as_json() {
     let report = run_worker(&fx.env(), &provider(), &data, &opts, &USAGE).unwrap();
     assert_eq!(report.schema_version, WORKER_SCHEMA_VERSION);
     assert_eq!(report.peak_rss_bytes, Some(123_456_789));
-    assert_eq!(report.thresholds_source, "none");
+    assert_eq!(report.thresholds_source, "config");
     assert_eq!(report.people_with_voiceprints, 0);
     let x = &report.excerpts[0];
     assert!(x.error.is_none(), "{x:?}");
@@ -519,6 +519,7 @@ fn benchmark_naming_excludes_confirmed_and_weak_samples_from_its_meeting() {
                 ranges: Vec::new(),
                 speaker_id: None,
                 speaker_namespace: String::new(),
+                line: None,
             },
             device: None,
             strength: if i == 0 {
@@ -688,6 +689,7 @@ fn enroll(fx: &Fixture, person: &Person, wav: &Path, meeting: Option<&MeetingId>
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: None,
         strength: schema::Strength::Confirmed,
@@ -1156,13 +1158,14 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
             },
             &USAGE,
         )?;
-        report.thresholds = Some(fitted);
+        report.thresholds = Config::load(&data)?.thresholds(&report.models.speaker_embedding);
         // A measuring worker reads the stored thresholds from its config.
         report.thresholds_source = "config".into();
         if req.calibrate_only {
             report.thresholds_source = "calibrated".into();
             report.calibration = Some(worker::WorkerCalibration {
                 thresholds: Some(fitted),
+                report: serde_json::json!({"thresholds": fitted, "fitted_thresholds": fitted}),
                 ..worker::WorkerCalibration::default()
             });
         }
@@ -1187,12 +1190,27 @@ fn calibration_is_stored_per_model_and_only_active_model_is_reresolved() {
         [true, false, true, false, false]
     );
     let config = Config::load(&data).unwrap();
-    assert_eq!(config.thresholds("nemo-titanet-small"), Some(&fitted));
-    assert_eq!(config.thresholds("nemo-titanet-large"), Some(&fitted));
+    assert_eq!(config.thresholds("nemo-titanet-small"), Some(fitted));
+    assert_eq!(
+        config.thresholds("nemo-titanet-large"),
+        Some(Thresholds {
+            auto_name: Some(0.8),
+            ..fitted
+        })
+    );
     assert_eq!(config.profile.speaker_embedding, "nemo-titanet-small");
     let inactive = out.results.candidates[1].calibration.as_ref().unwrap();
     assert!(inactive.written);
     assert_eq!(inactive.re_resolved_changes, None);
+    assert_eq!(inactive.thresholds, config.thresholds("nemo-titanet-large"));
+    assert_eq!(
+        inactive.report["thresholds"],
+        serde_json::json!(inactive.thresholds)
+    );
+    assert_eq!(
+        inactive.report["fitted_thresholds"],
+        serde_json::json!(fitted)
+    );
     let active = out.results.candidates[0].calibration.as_ref().unwrap();
     assert!(active.written);
     assert_eq!(active.re_resolved_changes, Some(0));

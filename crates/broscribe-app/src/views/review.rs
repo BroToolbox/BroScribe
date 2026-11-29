@@ -471,10 +471,7 @@ impl Action {
 
 enum Done {
     Named(Naming, Option<Box<ops::ReviewEdit>>),
-    /// Whether a `refresh-vectors` job was queued.
-    Rejected {
-        queued: bool,
-    },
+    Rejected,
     Dismissed(DismissOutcome),
 }
 
@@ -494,6 +491,7 @@ struct NamingSession {
     generation: u64,
     picker: Entity<PersonPicker>,
     _subscription: Subscription,
+    _voice_observer: Option<Subscription>,
 }
 
 pub struct ReviewView {
@@ -777,7 +775,7 @@ impl ReviewView {
         let app = self.state.read(cx);
         let lib = app.library().clone();
         let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model).copied();
+        let thresholds = app.config().thresholds(&model);
         let task = cx.background_executor().spawn(async move {
             load_review_with_identity(&lib, Some((&model, thresholds.as_ref())))
         });
@@ -872,9 +870,18 @@ impl ReviewView {
                     Some(Some(row)) => {
                         let voice = row.voice.clone();
                         if let Some(naming) = &self.naming {
-                            naming
-                                .picker
-                                .update(cx, |picker, cx| picker.set_voice_target(voice, cx));
+                            let proposed = focus::proposed_person(&row.entry.item).cloned();
+                            let focused = self.focus.is_some();
+                            naming.picker.update(cx, |picker, cx| {
+                                if focused {
+                                    picker.set_external_voice_options(
+                                        proposed,
+                                        focus::OPTION_KEYS,
+                                        cx,
+                                    );
+                                }
+                                picker.set_voice_target(voice, cx);
+                            });
                         }
                     }
                     None => {}
@@ -1193,6 +1200,7 @@ impl ReviewView {
         let key = row.key();
         let label = format!("Name for {}", speaker_label(&row.entry.item));
         let voice = row.voice.clone();
+        let proposed = focus::proposed_person(&row.entry.item).cloned();
         let Some(fence) = row.fence.clone() else {
             self.end_naming(cx);
             self.message_kind = StatusKind::Attention;
@@ -1210,6 +1218,7 @@ impl ReviewView {
             } else {
                 let mut picker = PersonPicker::new_unfocused(state, label, window, cx);
                 picker.set_cancel_button(false);
+                picker.set_external_voice_options(proposed, focus::OPTION_KEYS, cx);
                 picker
             };
             picker.set_voice_target(voice, cx);
@@ -1235,12 +1244,14 @@ impl ReviewView {
         if focus_search {
             self.message = None;
         }
+        let voice_observer = (!focus_search).then(|| cx.observe(&picker, |_, _, cx| cx.notify()));
         self.naming = Some(NamingSession {
             key,
             fence,
             generation,
             picker,
             _subscription: subscription,
+            _voice_observer: voice_observer,
         });
         cx.notify();
     }
@@ -1407,7 +1418,7 @@ impl ReviewView {
         let (lib, model, thresholds, cli) = {
             let s = self.state.read(cx);
             let model = s.config().profile.speaker_embedding.clone();
-            let thresholds = s.config().thresholds(&model).copied();
+            let thresholds = s.config().thresholds(&model);
             (s.library().clone(), model, thresholds, s.cli().clone())
         };
         self.saving = Some((key.clone(), action.decision()));
@@ -1460,7 +1471,7 @@ impl ReviewView {
                     &shown,
                     &cli,
                 )
-                .map(|queued| Done::Rejected { queued }),
+                .map(|_| Done::Rejected),
                 Action::Dismiss(_) | Action::UndoDismiss => set_review_dismissed(
                     &lib,
                     &meeting_id,
@@ -1483,7 +1494,7 @@ impl ReviewView {
                 view.message = Some(match &result {
                     // Saved now; the others are only being checked.
                     Ok(Done::Named(naming, _)) => naming.message(&label),
-                    Ok(Done::Rejected { .. }) => format!("{label}: suggestion rejected."),
+                    Ok(Done::Rejected) => format!("{label}: suggestion rejected."),
                     Ok(Done::Dismissed(outcome)) if outcome.dismissed => {
                         format!("{label}: dismissed.")
                     }
@@ -1530,8 +1541,8 @@ impl ReviewView {
                         view.state
                             .update(cx, |s, cx| s.recheck_requested(request, cx));
                     }
-                    // Runs the queued refresh-vectors job.
-                    Ok(Done::Rejected { queued: true }) => {
+                    // Recheck saved meetings and run any vector refresh.
+                    Ok(Done::Rejected) => {
                         view.state.update(cx, |s, cx| s.kick_jobs(cx));
                     }
                     _ => {}
@@ -4059,7 +4070,7 @@ mod tests {
         use std::ffi::OsString;
         use std::rc::Rc;
 
-        use broscribe_core::config::{Config, Thresholds};
+        use broscribe_core::config::Config;
         use broscribe_core::learning::REIDENTIFY_KIND;
         use broscribe_core::queue::Queue;
         use broscribe_core::schema::{ProcessingStatus, Source, Speaker};
@@ -4073,15 +4084,10 @@ mod tests {
         // recorded, and its exit is reported through the same channel.
         let launches: Rc<RefCell<Vec<Vec<OsString>>>> = Rc::default();
         let mut config = Config::default();
-        config.identity.insert(
-            voice_model(),
-            Thresholds {
-                auto_name: Some(0.90),
-                suggest: Some(0.80),
-                margin: Some(0.10),
-                ..Default::default()
-            },
-        );
+        let naming =
+            broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(80.0), Some(10.0))
+                .unwrap();
+        config.set_speaker_naming(&voice_model(), naming).unwrap();
         // The worker reads the active model and thresholds from the data
         // folder's config, as the agent does, never from the app's copy.
         config.save(&dir.path().join("data")).unwrap();

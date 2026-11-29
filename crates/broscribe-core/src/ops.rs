@@ -54,11 +54,12 @@ pub use identity_checks::{
 };
 
 pub use attribution::{
-    LineLabelRewrite, LiveDismissOutcome, STALE_REVIEW, SegmentAttribution, SegmentFingerprint,
-    attribution_revision, carry_line_labels, dismiss_live_review, effective_attribution,
-    enrichment_is_stale, forget_line_people, generated_is_stale, mark_generated_stale,
-    meeting_references_person, reapply_utterance_people, relabel_actions, relabel_generated,
-    segment_fingerprint, set_utterance_people, template_is_stale,
+    LineConfirmationInput, LineLabelRewrite, LiveDismissOutcome, MIN_CLEAN_S, STALE_REVIEW,
+    SegmentAttribution, SegmentFingerprint, attribution_revision, carry_line_labels,
+    dismiss_live_review, effective_attribution, enrichment_is_stale, forget_line_people,
+    generated_is_stale, line_sample_supported, mark_generated_stale, meeting_references_person,
+    reapply_utterance_people, relabel_actions, relabel_generated, segment_fingerprint,
+    set_utterance_people, template_is_stale, withdraw_line_samples,
 };
 pub use grouping::{
     AutoGroupOutcome, DuplicateSuggestion, GroupOutcome, GroupingChange, NotSameOutcome,
@@ -478,14 +479,19 @@ pub fn set_title(
     Ok(meeting)
 }
 
-/// Every person's stored samples for one embedding model, with the meeting
-/// each automatically learned weak sample came from, preventing self-matches.
+#[derive(Clone, Debug)]
+struct ConfirmedOrigin {
+    meeting: Option<MeetingId>,
+    from_line: bool,
+}
+
+/// Every person's samples for one embedding model and their source meetings.
 #[derive(Clone, Debug, Default)]
 pub struct PeopleSamples {
     people: Vec<PersonSamples>,
     /// Per person, parallel to weak samples: source meeting for Auto/Captions.
     weak_auto_meeting: Vec<Vec<Option<MeetingId>>>,
-    confirmed_meeting: Vec<Vec<Option<MeetingId>>>,
+    confirmed_origin: Vec<Vec<ConfirmedOrigin>>,
     weak_meeting: Vec<Vec<Option<MeetingId>>>,
 }
 
@@ -505,13 +511,13 @@ impl PeopleSamples {
                 confirmed: Vec::new(),
                 weak: Vec::new(),
             };
-            let mut confirmed_meeting = Vec::new();
+            let mut confirmed_origin = Vec::new();
             let mut weak_meeting = Vec::new();
             let mut weak_auto_meeting = Vec::new();
-            for (sample, source) in person.confirmed.iter().zip(&self.confirmed_meeting[i]) {
-                if source.as_ref() != Some(meeting) {
+            for (sample, source) in person.confirmed.iter().zip(&self.confirmed_origin[i]) {
+                if source.meeting.as_ref() != Some(meeting) {
                     samples.confirmed.push(sample.clone());
-                    confirmed_meeting.push(source.clone());
+                    confirmed_origin.push(source.clone());
                 }
             }
             for ((sample, source), automatic) in person
@@ -528,7 +534,7 @@ impl PeopleSamples {
             }
             if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
                 out.people.push(samples);
-                out.confirmed_meeting.push(confirmed_meeting);
+                out.confirmed_origin.push(confirmed_origin);
                 out.weak_meeting.push(weak_meeting);
                 out.weak_auto_meeting.push(weak_auto_meeting);
             }
@@ -536,34 +542,43 @@ impl PeopleSamples {
         out
     }
 
-    /// Samples to resolve speakers of `meeting` against: everyone's samples
-    /// minus the `auto` and `captions` weak samples taken from `meeting` (conservative: any
-    /// speaker of that meeting, not only the one that produced it). Borrows
-    /// when nothing is excluded.
+    /// Samples to resolve speakers of `meeting` against. Exclude its own
+    /// automatic weak evidence and line confirmations: a user who named
+    /// only one line has supplied evidence for other meetings.
     pub fn for_meeting(&self, meeting: &MeetingId) -> std::borrow::Cow<'_, [PersonSamples]> {
-        let excluded = |ms: &[Option<MeetingId>]| ms.iter().any(|m| m.as_ref() == Some(meeting));
-        if !self.weak_auto_meeting.iter().any(|ms| excluded(ms)) {
+        let exclude_weak = |source: &Option<MeetingId>| source.as_ref() == Some(meeting);
+        let exclude_confirmed =
+            |source: &ConfirmedOrigin| source.from_line && source.meeting.as_ref() == Some(meeting);
+        if !self.weak_auto_meeting.iter().flatten().any(exclude_weak)
+            && !self
+                .confirmed_origin
+                .iter()
+                .flatten()
+                .any(exclude_confirmed)
+        {
             return std::borrow::Cow::Borrowed(&self.people);
         }
         let out = self
             .people
             .iter()
+            .zip(&self.confirmed_origin)
             .zip(&self.weak_auto_meeting)
-            .map(|(p, ms)| {
-                if !excluded(ms) {
-                    return p.clone();
-                }
-                PersonSamples {
-                    person_id: p.person_id.clone(),
-                    confirmed: p.confirmed.clone(),
-                    weak: p
-                        .weak
-                        .iter()
-                        .zip(ms)
-                        .filter(|(_, m)| m.as_ref() != Some(meeting))
-                        .map(|(v, _)| v.clone())
-                        .collect(),
-                }
+            .map(|((p, confirmed), weak)| PersonSamples {
+                person_id: p.person_id.clone(),
+                confirmed: p
+                    .confirmed
+                    .iter()
+                    .zip(confirmed)
+                    .filter(|(_, source)| !exclude_confirmed(source))
+                    .map(|(vector, _)| vector.clone())
+                    .collect(),
+                weak: p
+                    .weak
+                    .iter()
+                    .zip(weak)
+                    .filter(|(_, source)| !exclude_weak(source))
+                    .map(|(vector, _)| vector.clone())
+                    .collect(),
             })
             .filter(|p| !p.confirmed.is_empty() || !p.weak.is_empty())
             .collect();
@@ -585,7 +600,7 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
             weak: Vec::new(),
         };
         let mut auto_meeting = Vec::new();
-        let mut confirmed_meeting = Vec::new();
+        let mut confirmed_origin = Vec::new();
         let mut weak_meeting = Vec::new();
         for vp in vps.embeddings.iter().filter(|v| v.model == model) {
             let Some(v) = identity::usable_vector(&vp.vector_b64, vp.dim)? else {
@@ -594,7 +609,10 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
             match vp.strength {
                 Strength::Confirmed => {
                     samples.confirmed.push(v);
-                    confirmed_meeting.push(vp.source.meeting_id.clone());
+                    confirmed_origin.push(ConfirmedOrigin {
+                        meeting: vp.source.meeting_id.clone(),
+                        from_line: vp.source.line.is_some(),
+                    });
                 }
                 Strength::Weak => {
                     samples.weak.push(v);
@@ -613,7 +631,7 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
         if !samples.confirmed.is_empty() || !samples.weak.is_empty() {
             out.people.push(samples);
             out.weak_auto_meeting.push(auto_meeting);
-            out.confirmed_meeting.push(confirmed_meeting);
+            out.confirmed_origin.push(confirmed_origin);
             out.weak_meeting.push(weak_meeting);
         }
     }
@@ -1590,6 +1608,7 @@ pub fn reject_suggestion(
     }
     let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     if changed {
+        crate::learning::request(tx, model, Some(meeting_id))?;
         refresh_identity_conflict_notes(&lib, &mut meeting)?;
         save_and_index(tx, index, &mut meeting)?;
         drop_meeting_samples(tx, &rejected, &meeting, speaker_id, true)?;
@@ -2544,6 +2563,7 @@ fn new_voiceprint(
             ranges: Vec::new(),
             speaker_id: None,
             speaker_namespace: String::new(),
+            line: None,
         },
         device: None,
         strength,
@@ -2551,9 +2571,8 @@ fn new_voiceprint(
     }
 }
 
-/// Keeps at most [`MAX_CONFIRMED`] confirmed (diverse) and [`MAX_WEAK`] weak
-/// (newest) samples of `model`.
-fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
+/// Keeps at most [`MAX_CONFIRMED`] diverse confirmed samples of `model`.
+pub fn cap_confirmed_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
     let mut drop: BTreeSet<usize> = BTreeSet::new();
     let confirmed: Vec<usize> = (0..vps.embeddings.len())
         .filter(|&i| {
@@ -2581,6 +2600,20 @@ fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
                 .map(|(_, &i)| i),
         );
     }
+    if !drop.is_empty() {
+        let mut i = 0;
+        vps.embeddings.retain(|_| {
+            let keep = !drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+    Ok(())
+}
+
+/// Limits both the confirmed and weak samples of this model.
+fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
+    cap_confirmed_voiceprints(vps, model)?;
     let mut weak: Vec<usize> = (0..vps.embeddings.len())
         .filter(|&i| {
             let e = &vps.embeddings[i];
@@ -2589,7 +2622,7 @@ fn cap_voiceprints(vps: &mut Voiceprints, model: &str) -> Result<()> {
         .collect();
     weak.sort_by_key(|&i| vps.embeddings[i].created_at);
     let kept = identity::cap_weak(weak.len(), MAX_WEAK);
-    drop.extend(weak[..kept.start].iter().copied());
+    let drop: BTreeSet<_> = weak[..kept.start].iter().copied().collect();
     if !drop.is_empty() {
         let mut i = 0;
         vps.embeddings.retain(|_| {
@@ -2755,7 +2788,7 @@ fn sample_of_speaker(
     speaker: SpeakerId,
     auto_id: Option<&String>,
 ) -> bool {
-    if e.source.meeting_id.as_ref() != Some(&meeting.id) {
+    if e.source.line.is_some() || e.source.meeting_id.as_ref() != Some(&meeting.id) {
         return false;
     }
     if let Some(recorded) = e.source.speaker_id

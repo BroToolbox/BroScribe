@@ -179,7 +179,7 @@ pub fn fit_thresholds(trials: &[Trial]) -> Option<Thresholds> {
 
     let (auto_name, margin) =
         fit_auto(&tops).map_or((None, None), |c| (Some(c.auto_name), Some(c.margin)));
-    let suggest = fit_suggest(&tops);
+    let suggest = fit_suggest(&tops).map(|floor| auto_name.map_or(floor, |auto| floor.min(auto)));
     Some(Thresholds {
         auto_name,
         suggest,
@@ -737,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn fit_suggest_is_not_capped_at_auto_name() {
+    fn fit_suggest_is_capped_at_auto_name() {
         let (ana, bob) = ("a00001", "b00002");
         let trials = [
             // Correct at 0.7 with a 0.1 lead.
@@ -748,7 +748,7 @@ mod tests {
         let t = fit_thresholds(&trials).unwrap();
         assert_eq!(t.auto_name, Some(0.7));
         assert_eq!(t.margin, Some(0.7 - 0.6));
-        assert!(t.suggest.unwrap() > 0.9, "{:?}", t.suggest);
+        assert_eq!(t.suggest, t.auto_name);
     }
 
     #[test]

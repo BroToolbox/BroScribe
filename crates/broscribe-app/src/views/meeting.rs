@@ -1133,8 +1133,8 @@ fn queue_vector_refresh(
 
 /// Rejects the speaker's current suggestion or auto-name, refused (nothing
 /// changed) when it or the speakers' grouping (`fence`) changed since it was
-/// shown. Returns whether a `refresh-vectors` job was queued (the caller
-/// kicks the worker).
+/// shown. The caller kicks the worker for the recheck and any vector refresh.
+/// Returns whether a `refresh-vectors` job was queued.
 #[allow(clippy::too_many_arguments)]
 pub fn reject_proposal(
     lib: &Library,
@@ -3287,7 +3287,7 @@ impl MeetingView {
     fn model_and_thresholds(&self, cx: &App) -> (String, Option<Thresholds>) {
         let config = self.state.read(cx).config();
         let model = config.profile.speaker_embedding.clone();
-        let thresholds = config.thresholds(&model).copied();
+        let thresholds = config.thresholds(&model);
         (model, thresholds)
     }
 
@@ -3447,10 +3447,8 @@ impl MeetingView {
                 )
             },
             move |view, result, _, cx| match result {
-                Ok(queued) => {
-                    if queued {
-                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
-                    }
+                Ok(_) => {
+                    view.state.update(cx, AppState::kick_jobs);
                     Notice::Info(rejected)
                 }
                 Err(e) => Notice::Error(identity_failure("Couldn't reject the suggestion.", &e)),
@@ -4456,6 +4454,7 @@ impl MeetingView {
             },
             move |view, result, window, cx| match result {
                 Ok(Ok(name)) => {
+                    view.state.update(cx, AppState::kick_jobs);
                     if generation.is_some_and(|g| view.naming_is(g)) {
                         view.dismiss_line_naming(window, cx);
                     }

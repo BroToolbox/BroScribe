@@ -535,6 +535,7 @@ fn profile_evidence(data: &Path) -> Result<bool> {
                 "consent_reminder",
                 "audio_setup_overrides",
                 "speaker_grouping_presets",
+                "speaker_naming_presets",
                 "auto_enrich",
             ]
             .iter()

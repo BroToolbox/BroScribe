@@ -16,7 +16,7 @@ pub(crate) fn snapshot(
         })
         .transpose()?;
     let model = &config.profile.speaker_embedding;
-    ops::identity_checks(lib, id.as_ref(), model, config.thresholds(model))
+    ops::identity_checks(lib, id.as_ref(), model, config.thresholds(model).as_ref())
 }
 
 pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
@@ -55,7 +55,9 @@ pub(super) fn keep(ctx: &mut Ctx<'_>, decision: ops::IdentityCheckDecision) -> R
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let model = &config.profile.speaker_embedding;
-    lib.write(|tx| ops::keep_identification(tx, &decision, model, config.thresholds(model)))?;
+    lib.write(|tx| {
+        ops::keep_identification(tx, &decision, model, config.thresholds(model).as_ref())
+    })?;
     ctx.emit(json!({ "kept": decision }), |out| {
         writeln!(out, "Identification kept.")?;
         Ok(())

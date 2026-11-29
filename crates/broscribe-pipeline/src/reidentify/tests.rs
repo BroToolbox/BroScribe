@@ -419,6 +419,7 @@ fn all_weak_evidence_never_propagates() {
         c.identity.insert(
             MODEL.into(),
             Thresholds {
+                auto_name: Some(0.98),
                 suggest: Some(0.97),
                 ..usual()
             },

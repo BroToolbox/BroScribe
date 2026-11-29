@@ -14,8 +14,8 @@ pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Val
         Err(e) => return Err(e),
     };
     Ok(json!({
-        "identification": ops::identity_groups(lib, &entries, model, thresholds)?,
-        "duplicates": ops::person_duplicates(lib, model, thresholds)?,
+        "identification": ops::identity_groups(lib, &entries, model, thresholds.as_ref())?,
+        "duplicates": ops::person_duplicates(lib, model, thresholds.as_ref())?,
         "pending_merge": ops::pending_person_merge(lib)?,
     }))
 }
@@ -40,7 +40,7 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
     let lib = ctx.library_existing(&config)?;
     let model = &config.profile.speaker_embedding;
     let outcome = ops::with_index(&lib, |tx, index| {
-        ops::identify_batch(tx, index, &batch, model, config.thresholds(model))
+        ops::identify_batch(tx, index, &batch, model, config.thresholds(model).as_ref())
     })?;
     ctx.emit(json!(outcome), |out| {
         writeln!(
@@ -63,7 +63,7 @@ pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
         read_stdin::<ops::MergePeople>("people merge")?
     };
     let outcome = ops::with_index(&lib, |tx, index| {
-        ops::merge_people(tx, index, &spec, model, config.thresholds(model))
+        ops::merge_people(tx, index, &spec, model, config.thresholds(model).as_ref())
     })?;
     ctx.emit(json!(outcome), |out| {
         writeln!(
@@ -330,6 +330,7 @@ fn session_command(
                         &meeting,
                         &fingerprints,
                         person.as_deref(),
+                        model,
                     )?;
                     vectors(tx, &meeting)?;
                     json!({ "meeting_id": meeting, "lines": fingerprints.len() })
@@ -357,10 +358,22 @@ fn session_command(
                     json!(work(tx, index, &meeting, speaker, &fence)?)
                 }
                 SessionCommand::Identify { spec } => {
-                    json!(ops::identify_batch(tx, index, &spec, model, thresholds)?)
+                    json!(ops::identify_batch(
+                        tx,
+                        index,
+                        &spec,
+                        model,
+                        thresholds.as_ref()
+                    )?)
                 }
                 SessionCommand::Merge { spec } => {
-                    json!(ops::merge_people(tx, index, &spec, model, thresholds)?)
+                    json!(ops::merge_people(
+                        tx,
+                        index,
+                        &spec,
+                        model,
+                        thresholds.as_ref()
+                    )?)
                 }
                 SessionCommand::DifferentPeople { pair } => {
                     ops::dismiss_person_duplicate(tx, &pair)?;
@@ -417,7 +430,7 @@ fn session_command(
                         GroupOrigin::User,
                         &fence,
                         model,
-                        thresholds,
+                        thresholds.as_ref(),
                     )?;
                     if outcome.changed {
                         vectors(tx, &meeting)?;

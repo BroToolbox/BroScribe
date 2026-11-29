@@ -594,7 +594,7 @@ fn grouped_promotion_still_requires_enough_lines_on_one_raw_speaker() {
     assert!(before.speakers[0].live_promotion.is_some());
     let line = segment_fingerprint(&before.segments[1]);
     with_index(&lib, |tx, index| {
-        set_utterance_people(tx, index, &m.id, &[line], None)
+        set_utterance_people(tx, index, &m.id, &[line], None, MODEL)
     })
     .unwrap();
     let after = lib.load_meeting(&m.id).unwrap();
@@ -632,7 +632,7 @@ fn the_library_review_list_is_every_meetings_open_live_decisions() {
     assert_eq!(reviews[0].items[0].lines, vec![fp.clone()]);
 
     with_index(&lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None)
+        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None, MODEL)
     })
     .unwrap();
     assert!(
@@ -843,7 +843,7 @@ fn clearing_a_jointly_supported_line_overrides_every_supporting_decision() {
     assert_eq!(items[0].lines, vec![fp.clone()]);
 
     let cleared = with_index(&lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None)
+        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None, MODEL)
     })
     .unwrap();
     assert!(cleared.utterance_people.is_empty());
@@ -861,7 +861,7 @@ fn clearing_a_jointly_supported_line_overrides_every_supporting_decision() {
     assert!(effective_attribution(&after)[0].person_id.is_none());
     // A repeated clear changes nothing.
     let again = with_index(&lib, |tx, idx| {
-        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None)
+        set_utterance_people(tx, idx, &mid(MA), std::slice::from_ref(&fp), None, MODEL)
     })
     .unwrap();
     assert_eq!(again, after);
@@ -943,7 +943,7 @@ fn user_name_writes_refuse_control_characters() {
         assert_eq!(err.code(), "invalid_input", "{bad:?}");
         let fp = segment_fingerprint(&lib.load_meeting(&mid(MA)).unwrap().segments[0]);
         let err = with_index(&lib, |tx, idx| {
-            set_utterance_people(tx, idx, &mid(MA), &[fp], Some(bad))
+            set_utterance_people(tx, idx, &mid(MA), &[fp], Some(bad), MODEL)
         })
         .unwrap_err();
         assert_eq!(err.code(), "invalid_input", "{bad:?}");
