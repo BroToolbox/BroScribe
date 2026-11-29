@@ -55,10 +55,12 @@ When BroScribe detects that a call has ended, you have 10 seconds to choose
 continues until you stop it. BroScribe then transcribes the recording on your computer with local speech
 models and works out who said what. In your first meetings speakers appear as
 *Speaker 1*, *Speaker 2*: name a voice once and BroScribe suggests that person in
-later meetings (or names them automatically once matching is calibrated), and
-anything it is unsure about goes to a review queue where you can confirm or
-correct it. Record your own voice during setup and BroScribe can recognize your
-lines on your microphone track and show them under your name.
+later meetings and can name strong matches automatically. The review queue
+lets you confirm or correct uncertain matches. On 0.3.0 and later, choose how
+strict matching is in **Settings → Transcription → Speaker naming**. Corrections
+with enough clean audio can improve future matches. Record your own voice during
+setup and BroScribe can recognize your lines on your microphone track and show
+them under your name.
 
 ### 4. Summaries, decisions and search
 
@@ -147,9 +149,11 @@ Download the
 open the disk image and drag BroScribe to Applications. On Linux, unpack the
 tar.gz and run its per-user installer. On Windows, extract the ZIP into
 `%LOCALAPPDATA%\Programs`; it is not yet Authenticode-signed, so SmartScreen
-may warn. Later versions arrive through the in-app updater. The
-[installation guide](docs/install.md) explains installing, upgrading and
-removing BroScribe on each system.
+may warn. Starting in 0.3.0, a verified update can send a system notification
+and show a banner once recording ends. Find the update and choose when to
+download and install it in **Settings → Updates**. The
+[installation guide](docs/install.md) covers installing, upgrading and removing
+BroScribe on each system.
 
 ### Build from source
 
