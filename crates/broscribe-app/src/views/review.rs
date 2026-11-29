@@ -494,6 +494,7 @@ struct NamingSession {
     generation: u64,
     picker: Entity<PersonPicker>,
     _subscription: Subscription,
+    _voice_observer: Option<Subscription>,
 }
 
 pub struct ReviewView {
@@ -872,9 +873,18 @@ impl ReviewView {
                     Some(Some(row)) => {
                         let voice = row.voice.clone();
                         if let Some(naming) = &self.naming {
-                            naming
-                                .picker
-                                .update(cx, |picker, cx| picker.set_voice_target(voice, cx));
+                            let proposed = focus::proposed_person(&row.entry.item).cloned();
+                            let focused = self.focus.is_some();
+                            naming.picker.update(cx, |picker, cx| {
+                                if focused {
+                                    picker.set_external_voice_options(
+                                        proposed,
+                                        focus::OPTION_KEYS,
+                                        cx,
+                                    );
+                                }
+                                picker.set_voice_target(voice, cx);
+                            });
                         }
                     }
                     None => {}
@@ -1193,6 +1203,7 @@ impl ReviewView {
         let key = row.key();
         let label = format!("Name for {}", speaker_label(&row.entry.item));
         let voice = row.voice.clone();
+        let proposed = focus::proposed_person(&row.entry.item).cloned();
         let Some(fence) = row.fence.clone() else {
             self.end_naming(cx);
             self.message_kind = StatusKind::Attention;
@@ -1210,6 +1221,7 @@ impl ReviewView {
             } else {
                 let mut picker = PersonPicker::new_unfocused(state, label, window, cx);
                 picker.set_cancel_button(false);
+                picker.set_external_voice_options(proposed, focus::OPTION_KEYS, cx);
                 picker
             };
             picker.set_voice_target(voice, cx);
@@ -1235,12 +1247,14 @@ impl ReviewView {
         if focus_search {
             self.message = None;
         }
+        let voice_observer = (!focus_search).then(|| cx.observe(&picker, |_, _, cx| cx.notify()));
         self.naming = Some(NamingSession {
             key,
             fence,
             generation,
             picker,
             _subscription: subscription,
+            _voice_observer: voice_observer,
         });
         cx.notify();
     }

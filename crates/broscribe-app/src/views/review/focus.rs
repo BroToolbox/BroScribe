@@ -186,26 +186,32 @@ impl FocusMode {
 pub struct FocusOption {
     pub person: PersonId,
     pub name: String,
-    /// "Suggested", "Named automatically", "Close voice".
-    pub why: &'static str,
+    pub why: String,
     pub score: Option<f32>,
     /// The suggestion (or automatic name): choosing it accepts it.
     pub suggested: bool,
 }
 
+pub(super) fn proposed_person(item: &ReviewItem) -> Option<&PersonId> {
+    proposal(item)?;
+    accept_target(item)
+}
+
 /// The one-key choices: the row's suggestion first, then the closest voices
 /// (`closest`, best first), nobody twice, at most [`OPTION_KEYS`].
-pub fn options(item: &ReviewItem, closest: &[(PersonId, String, f32)]) -> Vec<FocusOption> {
+pub fn options(
+    item: &ReviewItem,
+    live_suggestion_lines: Option<usize>,
+    closest: &[(PersonId, String, f32)],
+) -> Vec<FocusOption> {
     let mut out = Vec::new();
     if let (Some(person), Some((kind, name, score))) = (accept_target(item), proposal(item)) {
+        let origin = live_suggestion_lines.map(crate::views::meeting::live_name_source);
+        let score = score.filter(|_| origin.is_none());
         out.push(FocusOption {
             person: person.clone(),
             name: name.to_owned(),
-            why: if kind == "Suggested" {
-                "Suggested"
-            } else {
-                "Named automatically"
-            },
+            why: origin.unwrap_or_else(|| kind.to_owned()),
             score,
             suggested: true,
         });
@@ -220,7 +226,7 @@ pub fn options(item: &ReviewItem, closest: &[(PersonId, String, f32)]) -> Vec<Fo
         out.push(FocusOption {
             person: person.clone(),
             name: name.clone(),
-            why: "Close voice",
+            why: "Close voice".into(),
             score: Some(*score),
             suggested: false,
         });
@@ -403,13 +409,13 @@ impl ReviewView {
             .map(|n| {
                 n.picker
                     .read(cx)
-                    .closest_people(OPTION_KEYS + 1)
+                    .closest_people(OPTION_KEYS)
                     .into_iter()
                     .map(|(p, score)| (p.id.clone(), p.name.clone(), score))
                     .collect()
             })
             .unwrap_or_default();
-        options(&row.entry.item, &closest)
+        options(&row.entry.item, row.entry.live_suggestion_lines, &closest)
     }
 
     /// Chooses the `ix`-th one-key option for the current voice.
@@ -1184,7 +1190,7 @@ mod tests {
             (PersonId::random(), "Cleo Test".to_owned(), 0.5),
             (PersonId::random(), "Dan Mock".to_owned(), 0.4),
         ];
-        let options = options(&suggested, &closest);
+        let options = options(&suggested, None, &closest);
         let names: Vec<_> = options.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Ana Example", "Ben Sample", "Cleo Test"]);
         assert!(options[0].suggested && !options[1].suggested);
@@ -1192,7 +1198,19 @@ mod tests {
 
         let unnamed = item(Assignment::None, None);
         assert_eq!(question(&unnamed), "Who is Speaker 2?");
-        assert!(super::options(&unnamed, &[]).is_empty());
+        assert!(super::options(&unnamed, None, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_recording_line_suggestion_displays_its_origin_without_a_voice_score() {
+        let ana = PersonId::random();
+        let mut suggested = item(Assignment::Suggested, Some((&ana, "Ana Example")));
+        suggested.suggested_score = Some(0.0);
+        let options = options(&suggested, Some(1), &[(ana, "Ana Example".into(), 0.91)]);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].why, crate::views::meeting::live_name_source(1));
+        assert_eq!(options[0].score, None);
+        assert!(options[0].suggested);
     }
 
     #[test]
@@ -1333,14 +1351,27 @@ mod tests {
             assert_eq!(current(&window, cx), sid(1));
             press(&window, cx, "");
             let first = window
-                .update(cx, |view, _, cx| {
+                .update(cx, |view, window, cx| {
                     let row = &view.rows()[view.selected];
-                    view.focus_options(row, cx)
-                        .first()
-                        .map(|o| o.person.clone())
+                    let options = view.focus_options(row, cx);
+                    let picker = view.picker().unwrap();
+                    let browse = picker.read(cx);
+                    assert_eq!(browse.closest_voices().count(), 0);
+                    assert!(
+                        browse
+                            .candidates()
+                            .all(|p| options.iter().all(|o| o.person != p.id))
+                    );
+                    assert!(browse.candidates().any(|p| p.id == s.me));
+                    picker.update(cx, |picker, cx| {
+                        picker.set_query("jose", window, cx);
+                        assert_eq!(picker.candidates().next().unwrap().id, s.jose);
+                        picker.set_query("", window, cx);
+                    });
+                    options.first().map(|o| o.person.clone())
                 })
-                .unwrap();
-            let first = first.expect("the closest voices are offered");
+                .unwrap()
+                .expect("the closest voices are offered");
             assert_eq!(first, s.jose);
             press(&window, cx, "1");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(first)));
