@@ -12,8 +12,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Update notices.** With automatic checks on, BroScribe checks for a signed
   update every 6 hours, counting time the computer was asleep, and retries a
   failed check after an hour. A newer build shows a banner in the main window
-  and one system notification; both wait until recording ends and open
-  Settings › Updates. **Later** hides the banner until a newer build arrives.
+  and one system notification; both wait until recording ends. The banner opens
+  **Settings → Updates**, and so does clicking the notification where the
+  desktop supports it. **Later** hides the banner until a newer build arrives.
   Downloading and installing still wait for your confirmation.
 
 ### Fixed
