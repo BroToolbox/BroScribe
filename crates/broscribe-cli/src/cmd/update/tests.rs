@@ -256,7 +256,6 @@ struct Agent {
 
 impl Agent {
     fn start(data_dir: &Path) -> Self {
-        std::fs::create_dir_all(data_dir).unwrap();
         let model = Arc::new(Mutex::new(AgentModel {
             pid: FIRST_AGENT_PID,
             build: Some(10),
@@ -264,6 +263,12 @@ impl Agent {
             speaks: broscribe_ipc::PROTOCOL_VERSION,
             ..AgentModel::default()
         }));
+
+        Self::start_with_model(data_dir, model)
+    }
+
+    fn start_with_model(data_dir: &Path, model: Arc<Mutex<AgentModel>>) -> Self {
+        std::fs::create_dir_all(data_dir).unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let shared = Arc::clone(&model);
@@ -336,7 +341,8 @@ impl Drop for Agent {
 struct AgentService {
     model: Arc<Mutex<AgentModel>>,
     registered: bool,
-    start_fails: bool,
+    start_error: Option<&'static str>,
+    rebind_at_confirmation: bool,
     job_without_manager: Option<broscribe_platform::LoginJob>,
     platform: Arc<FakeUpdatePlatform>,
     root: PathBuf,
@@ -349,6 +355,9 @@ impl Autostart for AgentService {
     fn set_enabled(&self, _enabled: bool) -> broscribe_core::Result<()> {
         panic!("starting an update must not change the login preference")
     }
+    fn rebind_at_update_confirmation(&self) -> bool {
+        self.rebind_at_confirmation
+    }
     fn login_job(&self, _: &Path) -> broscribe_platform::LoginJob {
         if let Some(job) = self.job_without_manager {
             return job;
@@ -360,9 +369,9 @@ impl Autostart for AgentService {
         Ok(())
     }
     fn start(&self) -> broscribe_core::Result<()> {
-        if self.start_fails {
+        if let Some(code) = self.start_error {
             return Err(broscribe_core::Error::Service {
-                code: "update_agent_unproven",
+                code,
                 message: "synthetic agent restart failed".into(),
             });
         }
@@ -546,7 +555,8 @@ impl World {
             Box::new(AgentService {
                 model,
                 registered,
-                start_fails: false,
+                start_error: None,
+                rebind_at_confirmation: false,
                 job_without_manager: None,
                 platform: self.platform.clone(),
                 root: self.root.clone(),
@@ -1570,7 +1580,8 @@ fn in_place_update_refuses_a_library_the_service_restart_would_not_use() {
         deps.autostart = Box::new(AgentService {
             model: Arc::clone(&world.agent().model),
             registered: job.is_none(),
-            start_fails: false,
+            start_error: None,
+            rebind_at_confirmation: false,
             job_without_manager: job,
             platform: world.platform.clone(),
             root: world.root.clone(),
@@ -2100,7 +2111,8 @@ fn confirmation_waits_for_a_restarted_agent() {
     failed_restart.autostart = Box::new(AgentService {
         model: Arc::clone(&world.agent().model),
         registered: true,
-        start_fails: true,
+        start_error: Some(super::AGENT_UNPROVEN),
+        rebind_at_confirmation: false,
         job_without_manager: None,
         platform: world.platform.clone(),
         root: world.root.clone(),
@@ -2130,6 +2142,216 @@ fn confirmation_waits_for_a_restarted_agent() {
     let (status, value) = world.run_with(&failed_restart, &["update", "confirm"]);
     assert_eq!(status, 0, "{value}");
     assert_eq!(world.agent().hold(), None);
+}
+
+#[test]
+fn confirmation_rebinds_the_previous_build_under_its_existing_admission() {
+    let mut world = World::new();
+    world.enable();
+    world.start_agent();
+    world.stage(11);
+    let (status, value) = world.run(&["update", "install", "--yes"]);
+    assert_eq!(status, 0, "{value}");
+    let fence = value["fence"].as_u64().unwrap();
+    let old_pid = {
+        let mut model = world.agent().model();
+        model.restart(Some(10));
+        model.pid
+    };
+
+    let mut deps = world.deps(true);
+    deps.autostart = Box::new(AgentService {
+        model: Arc::clone(&world.agent().model),
+        registered: true,
+        start_error: None,
+        rebind_at_confirmation: true,
+        job_without_manager: None,
+        platform: world.platform.clone(),
+        root: world.root.clone(),
+    });
+
+    let library = world.agent().model().library.clone();
+    world.agent().model.lock().unwrap().library = world.tmp.path().join("wrong-library");
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), super::AGENT_UNPROVEN);
+    assert_eq!(world.agent().model().pid, old_pid);
+    world.assert_held(fence);
+
+    world.agent().model.lock().unwrap().library = library;
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 0, "{value}");
+    assert_eq!(value["state"], "confirmed");
+    assert_ne!(world.agent().model().pid, old_pid);
+    assert_eq!(world.agent().hold(), None);
+    assert!(!world.staging().exists());
+}
+
+#[test]
+fn confirmation_with_no_install_record_directs_the_owner_to_rollback() {
+    let mut world = World::new();
+    world.enable();
+    world.start_agent();
+    world.stage(11);
+    let (status, value) = world.run(&["update", "install", "--yes"]);
+    assert_eq!(status, 0, "{value}");
+    let fence = value["fence"].as_u64().unwrap();
+    super::InstallRecord::remove(&world.data_dir()).unwrap();
+    let (status, value) = world.run(&["update", "confirm"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), "update_confirm_record_missing");
+    assert!(world.staging().exists());
+    world.assert_held(fence);
+}
+
+#[test]
+fn confirmation_retries_after_the_old_agent_stopped_and_start_failed() {
+    use broscribe_core::Result as CoreResult;
+    use broscribe_ipc::install_admission::Persisted;
+    use broscribe_platform::LoginJob;
+
+    struct RetryService {
+        agent: Mutex<Option<Agent>>,
+        model: Arc<Mutex<AgentModel>>,
+        data_dir: PathBuf,
+        fail_start: AtomicBool,
+        registered: Arc<AtomicBool>,
+    }
+
+    impl Autostart for RetryService {
+        fn is_enabled(&self) -> CoreResult<bool> {
+            Ok(self.registered.load(Ordering::SeqCst))
+        }
+
+        fn set_enabled(&self, _: bool) -> CoreResult<()> {
+            panic!("confirmation must not change login preferences")
+        }
+
+        fn check_update_restart(&self) -> CoreResult<()> {
+            if self.is_enabled()? {
+                Ok(())
+            } else {
+                Err(broscribe_core::Error::Service {
+                    code: super::AGENT_REGISTRATION_REQUIRED,
+                    message: "the login registration is disabled".into(),
+                })
+            }
+        }
+
+        fn rebind_at_update_confirmation(&self) -> bool {
+            true
+        }
+
+        fn login_job(&self, _: &Path) -> LoginJob {
+            self.agent.lock().unwrap().as_ref().map_or(
+                LoginJob::Registered {
+                    serves_profile: Some(true),
+                },
+                |agent| LoginJob::Running(std::num::NonZeroU32::new(agent.model().pid).unwrap()),
+            )
+        }
+
+        fn stop(&self) -> CoreResult<()> {
+            self.agent.lock().unwrap().take();
+            Ok(())
+        }
+
+        fn start(&self) -> CoreResult<()> {
+            if self.fail_start.swap(false, Ordering::SeqCst) {
+                self.registered.store(false, Ordering::SeqCst);
+                return Err(broscribe_core::Error::Service {
+                    code: super::AGENT_REGISTRATION_REQUIRED,
+                    message: "synthetic launch failure".into(),
+                });
+            }
+            self.model.lock().unwrap().restart(Some(11));
+            *self.agent.lock().unwrap() =
+                Some(Agent::start_with_model(&self.data_dir, self.model.clone()));
+            Ok(())
+        }
+    }
+
+    let mut world = World::new();
+    world.enable();
+    world.start_agent();
+    world.stage(11);
+    let (status, value) = world.run(&["update", "install", "--yes"]);
+    assert_eq!(status, 0, "{value}");
+    let fence = value["fence"].as_u64().unwrap();
+    world.agent().model().restart(Some(10));
+    let mut deps = world.deps(true);
+    deps.agents.cli = PathBuf::from("/Applications/User's BroScribe.app/Contents/MacOS/broscribe");
+    let expected_cli = r"'/Applications/User'\''s BroScribe.app/Contents/MacOS/broscribe'";
+    let agent = world.agent.take().unwrap();
+    let model = agent.model.clone();
+    let data = world.data_dir();
+    let registered = Arc::new(AtomicBool::new(true));
+    deps.autostart = Box::new(RetryService {
+        agent: Mutex::new(Some(agent)),
+        model: model.clone(),
+        data_dir: data.clone(),
+        fail_start: AtomicBool::new(true),
+        registered: registered.clone(),
+    });
+
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), super::AGENT_REGISTRATION_REQUIRED);
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{expected_cli} daemon start"))
+    );
+    assert!(super::agent_state(&data).unwrap().is_none());
+    assert!(world.staging().exists());
+
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), super::codes::ADMISSION_LOST);
+    assert!(super::agent_state(&data).unwrap().is_none());
+
+    let path = Persisted::path(&data);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let hold = broscribe_ipc::InstallHold {
+        fence,
+        durable: true,
+    };
+    std::fs::write(
+        path,
+        serde_json::to_vec(&Persisted {
+            last_fence: fence,
+            held: Some(hold),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), super::AGENT_REGISTRATION_REQUIRED);
+    let instruction = value["error"]["message"].as_str().unwrap();
+    assert!(
+        instruction
+            .lines()
+            .any(|line| line == format!("{expected_cli} daemon start")),
+        "{instruction}"
+    );
+    assert!(
+        instruction
+            .lines()
+            .any(|line| line == format!("{expected_cli} update confirm")),
+        "{instruction}"
+    );
+    assert!(super::agent_state(&data).unwrap().is_none());
+    assert!(world.staging().exists());
+
+    // Once the owner restores login registration, retry can start the agent.
+    registered.store(true, Ordering::SeqCst);
+    let (status, value) = world.run_with(&deps, &["update", "confirm"]);
+    assert_eq!(status, 0, "{value}");
+    assert_eq!(value["state"], "confirmed");
+    assert!(model.lock().unwrap().held.is_none());
+    assert!(!world.staging().exists());
 }
 
 #[test]
@@ -2244,6 +2466,52 @@ fn install_runner_refuses_a_handoff_without_home_protection() {
     assert_eq!(runner_failure(&report), "update_location_unsupported");
     assert_eq!(runner.stops.load(Ordering::SeqCst), 0);
     assert_eq!(world.installed(), identity(10));
+}
+
+#[test]
+fn rollback_to_a_legacy_bundle_requires_starting_its_agent_before_recovery() {
+    let mut world = World::new();
+    world.enable();
+    world.start_agent();
+    world.stage(11);
+    let (status, value) = world.run(&["update", "install", "--yes"]);
+    assert_eq!(status, 0, "{value}");
+    let fence = value["fence"].as_u64().unwrap();
+    let mut deps = world.deps(true);
+    deps.agents.cli =
+        PathBuf::from("/Applications/Restored BroScribe.app/Contents/MacOS/broscribe");
+    deps.autostart = Box::new(AgentService {
+        model: world.agent().model.clone(),
+        registered: true,
+        start_error: Some(super::RESTORED_AGENT_START_REQUIRED),
+        rebind_at_confirmation: true,
+        job_without_manager: None,
+        platform: world.platform.clone(),
+        root: world.root.clone(),
+    });
+
+    let (status, value) = world.run_with(&deps, &["update", "rollback", "--yes"]);
+    assert_eq!(status, 1, "{value}");
+    assert_eq!(code(&value), super::RESTORED_AGENT_START_REQUIRED);
+    let message = value["error"]["message"].as_str().unwrap();
+    let cli = "'/Applications/Restored BroScribe.app/Contents/MacOS/broscribe'";
+    assert_eq!(
+        message.lines().skip(1).collect::<Vec<_>>(),
+        [
+            format!("{cli} daemon start"),
+            format!("{cli} update recover")
+        ],
+        "{message}"
+    );
+    assert_eq!(world.installed(), identity(10));
+    world.assert_held(fence);
+
+    // The restored CLI starts its own build and can prove it under the fence.
+    world.agent().model().restart(Some(10));
+    let (status, value) = world.run(&["update", "recover"]);
+    assert_eq!(status, 0, "{value}");
+    assert_eq!(value["admission"]["released"], fence);
+    assert!(world.agent().hold().is_none());
 }
 
 #[test]
@@ -2654,7 +2922,8 @@ fn recovery_stops_an_agent_without_a_manager(job: broscribe_platform::LoginJob) 
     deps.autostart = Box::new(AgentService {
         model: Arc::clone(&world.agent().model),
         registered: !matches!(job, broscribe_platform::LoginJob::Absent),
-        start_fails: false,
+        start_error: None,
+        rebind_at_confirmation: false,
         job_without_manager: Some(job),
         platform: world.platform.clone(),
         root: world.root.clone(),

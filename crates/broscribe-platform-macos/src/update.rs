@@ -468,6 +468,35 @@ fn check_location_in(root: &Path, temporary: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// A moved release remains a valid signed bundle, but cannot manage updates
+/// or register the login agent from inside the updater's staging area.
+pub(crate) fn is_staged_bundle(executable: &Path) -> bool {
+    let Some(root) = bundle_root(executable) else {
+        return false;
+    };
+    let Some((slot, staging)) = root
+        .parent()
+        .and_then(|slot| Some((slot.file_name()?, slot.parent()?.file_name()?)))
+    else {
+        return false;
+    };
+    let mut expected = std::ffi::OsString::from(".");
+    if let Some(name) = root.file_name() {
+        expected.push(name);
+    }
+    expected.push(".update");
+    match slot.to_str() {
+        Some("incoming" | "deleting-incoming") => {
+            let staging = staging.as_bytes();
+            staging.starts_with(b".") && staging.ends_with(b".app.update")
+        }
+        Some("previous" | "discard" | "deleting-previous" | "deleting-discard") => {
+            staging == expected
+        }
+        _ => false,
+    }
+}
+
 fn bundle_root(executable: &Path) -> Option<PathBuf> {
     executable
         .ancestors()
@@ -538,6 +567,11 @@ impl UpdatePlatform for MacUpdatePlatform {
 
     fn installation(&self) -> Result<Installation> {
         let executable = installed_executable(self.executable.as_deref())?;
+        if is_staged_bundle(&executable) {
+            return Err(location(
+                "Open the installed copy of BroScribe to manage updates",
+            ));
+        }
         let root = bundle_root(&executable).ok_or_else(|| {
             Error::NotConfigured("BroScribe is not running from an app bundle".into())
         })?;
@@ -560,6 +594,17 @@ impl UpdatePlatform for MacUpdatePlatform {
                 signer: team,
                 requirement: Some(requirement),
             },
+        })
+    }
+
+    fn is_legacy_rollback_lock(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            // SAFETY: geteuid has no preconditions.
+            meta.is_file()
+                && meta.len() == 0
+                && meta.uid() == unsafe { libc::geteuid() }
+                && meta.nlink() == 1
+                && meta.permissions().mode() & 0o7777 == 0o600
         })
     }
 
@@ -731,6 +776,45 @@ mod tests {
         let agent = helper.join("Contents/MacOS/broscribed");
         assert_eq!(bundle_root(&agent).unwrap(), app);
         assert!(bundle_root(&dir.path().join("broscribe")).is_none());
+    }
+
+    #[test]
+    fn updater_does_not_treat_its_staged_bundles_as_installations() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("BroScribe.app");
+        let executable = synthetic_bundle(&root);
+        assert!(!is_staged_bundle(&executable));
+        let staged = dir
+            .path()
+            .join(".BroScribe.app.update/previous/BroScribe.app");
+        let executable = synthetic_bundle(&staged);
+        assert!(is_staged_bundle(&executable));
+        assert_eq!(
+            MacUpdatePlatform::for_executable(executable)
+                .installation()
+                .unwrap_err()
+                .code(),
+            "update_location_unsupported"
+        );
+        let renamed = dir.path().join(".Custom.app.update/incoming/BroScribe.app");
+        assert!(is_staged_bundle(&synthetic_bundle(&renamed)));
+    }
+
+    #[test]
+    fn legacy_rollback_lock_must_be_an_empty_private_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join(".BroScribe.app.update.lock");
+        let platform = MacUpdatePlatform::new();
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(platform.is_legacy_rollback_lock(&lock));
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&lock, &link).unwrap();
+        assert!(!platform.is_legacy_rollback_lock(&link));
+
+        std::fs::write(&lock, "data").unwrap();
+        assert!(!platform.is_legacy_rollback_lock(&lock));
     }
 
     fn synthetic_bundle(at: &Path) -> PathBuf {

@@ -191,6 +191,12 @@ pub trait UpdatePlatform: Send + Sync {
     /// Whether the installation can be replaced while BroScribe runs from
     /// it. A capability of the platform, never a guess: a platform that
     /// cannot move files in use reports [`Replacement::AfterExit`].
+    /// Whether this exact file is the empty installation lock an old updater
+    /// could leave next to a macOS rollback bundle.
+    fn is_legacy_rollback_lock(&self, _path: &Path) -> bool {
+        false
+    }
+
     fn replacement(&self) -> Replacement;
 
     /// Check the native seal and, when there is no authenticated inventory,

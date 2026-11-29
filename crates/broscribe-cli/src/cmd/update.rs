@@ -74,6 +74,8 @@ use crate::{Ctx, LibrarySource};
 /// Error code: the agent did not prove it is a new process running the
 /// expected build, so the install admission stays held.
 pub(crate) const AGENT_UNPROVEN: &str = "update_agent_unproven";
+const AGENT_REGISTRATION_REQUIRED: &str = "update_agent_registration_required";
+const RESTORED_AGENT_START_REQUIRED: &str = "update_restored_agent_start_required";
 const RESTART_LIBRARY_MISMATCH: &str = "update_restart_library_mismatch";
 /// Error code: the agent speaks another IPC protocol than this command, so
 /// this command can neither hold its admission nor prove which build it
@@ -548,6 +550,11 @@ fn prove<'s>(
 
 fn prove_restart<'s>(state: &'s DaemonState, record: &InstallRecord) -> Result<&'s AgentBuild> {
     let build = prove(state, &record.expected, record.agent_pid, record.fence)?;
+    prove_restart_library(state, record)?;
+    Ok(build)
+}
+
+fn prove_restart_library(state: &DaemonState, record: &InstallRecord) -> Result<()> {
     if record.agent_library.as_deref().is_some_and(|library| {
         let actual = Path::new(&state.library);
         !actual.is_absolute()
@@ -559,7 +566,7 @@ fn prove_restart<'s>(state: &'s DaemonState, record: &InstallRecord) -> Result<&
                 .into(),
         });
     }
-    Ok(build)
+    Ok(())
 }
 
 /// Waits for the agent to [`prove`] itself; a missing admission is final,
@@ -600,9 +607,7 @@ fn update_restart_job(
     live_pid: impl FnOnce() -> Result<Option<u32>>,
 ) -> Result<bool> {
     use broscribe_platform::LoginJob;
-    let autostart = ctx.deps.autostart.as_ref();
-    autostart.check_update_restart()?;
-    let job = autostart.login_job(ctx.data_dir());
+    let job = ctx.deps.autostart.login_job(ctx.data_dir());
     if ctx.deps.updates.platform.replacement() == Replacement::AfterExit
         && matches!(
             job,
@@ -625,6 +630,7 @@ fn prepare_restart(
         .deps
         .autostart
         .lock_login_registration(LoginRegistrationGuard::DEFAULT_WAIT)?;
+    ctx.deps.autostart.check_update_restart()?;
     update_restart_job(ctx, || Ok(Some(before.pid)))?;
     let configured = ctx.config()?.library;
     let library = ctx
@@ -652,6 +658,7 @@ fn restart_agent(ctx: &Ctx<'_>, record: &InstallRecord) -> Result<DaemonState> {
         .deps
         .autostart
         .lock_login_registration(LoginRegistrationGuard::DEFAULT_WAIT)?;
+    ctx.deps.autostart.check_update_restart()?;
     restart_with_registration(ctx, record, registration)
 }
 
@@ -668,11 +675,11 @@ fn restart_with_registration(
         } else {
             stop_admitted_endpoint(ctx, record.fence)?
         };
-    if let Some(library) = &record.agent_library {
-        autostart.start_for_update(&registration, ctx.data_dir(), library)?;
-    } else {
-        autostart.start_with_registration(&registration)?;
-    }
+    autostart.start_after_update(
+        &registration,
+        ctx.data_dir(),
+        record.agent_library.as_deref(),
+    )?;
     drop(registration);
     wait_for_agent(ctx.data_dir(), record, stopped_pid)
 }
@@ -1559,6 +1566,19 @@ fn pause(at: Pause) {
     }
 }
 
+fn confirm_registration_error(error: Error, executable: &Path) -> Error {
+    if error.code() != AGENT_REGISTRATION_REQUIRED {
+        return error;
+    }
+    let cli = super::agents::shell_quote(&executable.to_string_lossy());
+    Error::Service {
+        code: AGENT_REGISTRATION_REQUIRED,
+        message: format!(
+            "Start BroScribe Agent from the installed copy. Approve it in System Settings if macOS asks, then confirm.\n{cli} daemon start\n{cli} update confirm"
+        ),
+    }
+}
+
 fn confirm(ctx: &mut Ctx<'_>) -> Result<()> {
     settle_handoff(ctx)?;
     let config = ctx.config()?;
@@ -1575,13 +1595,11 @@ fn confirm(ctx: &mut Ctx<'_>) -> Result<()> {
     let record = InstallRecord::load(&data_dir)?
         .filter(|record| record.expected == *to)
         .ok_or_else(|| Error::Service {
-            code: AGENT_UNPROVEN,
+            code: "update_confirm_record_missing",
             message: "there is no record of the agent that ran before this install, so the new \
                       agent cannot be proven; run `broscribe update rollback --yes`"
                 .into(),
         })?;
-    let state = agent_state(&data_dir)?.ok_or_else(agent_required)?;
-    prove_restart(&state, &record)?;
     updater.protect_paths(record.agent_library.iter().cloned())?;
     if env!("CARGO_PKG_VERSION") != to.version {
         return Err(Error::Service {
@@ -1593,7 +1611,51 @@ fn confirm(ctx: &mut Ctx<'_>) -> Result<()> {
             ),
         });
     }
-    updater.protect_paths(protected_paths(ctx, &config, Some(&state))?)?;
+    let observed = agent_state(&data_dir)?;
+    updater.protect_paths(protected_paths(ctx, &config, observed.as_ref())?)?;
+    let can_rebind = deps.autostart.rebind_at_update_confirmation();
+    let recovery_error = |error| confirm_registration_error(error, &deps.agents.cli);
+    let state = match observed {
+        Some(state)
+            if can_rebind
+                && runs_build(&state, &record.expected).is_err()
+                && runs_build(&state, &record.unchanged).is_ok() =>
+        {
+            // A legacy macOS updater could re-register the moved bundle.
+            verify_durable_fence(&state, record.fence)?;
+            prove_restart_library(&state, &record)?;
+            updater.prepare_confirmation()?;
+            let registration = prepare_restart(ctx, &state).map_err(recovery_error)?;
+            restart_with_registration(ctx, &record, registration).map_err(recovery_error)?
+        }
+        Some(state) => state,
+        None if can_rebind => {
+            updater.prepare_confirmation()?;
+            let registration = deps.autostart.lock_login_registration(
+                broscribe_platform::LoginRegistrationGuard::DEFAULT_WAIT,
+            )?;
+            let persisted = broscribe_ipc::install_admission::Persisted::load(&data_dir)?;
+            if !persisted.is_some_and(|hold| {
+                hold.last_fence == record.fence
+                    && hold.held
+                        == Some(InstallHold {
+                            fence: record.fence,
+                            durable: true,
+                        })
+            }) {
+                return Err(Error::Service {
+                    code: codes::ADMISSION_LOST,
+                    message: "The pending update's durable install admission is missing".into(),
+                });
+            }
+            deps.autostart
+                .check_update_restart()
+                .map_err(recovery_error)?;
+            restart_with_registration(ctx, &record, registration).map_err(recovery_error)?
+        }
+        None => return Err(agent_required()),
+    };
+    prove_restart(&state, &record)?;
     let confirmed = with_inventory_warnings(ctx, &mut updater, Updater::confirm)?;
     release(&data_dir, record.fence)?;
     InstallRecord::remove(&data_dir)?;
@@ -1691,6 +1753,16 @@ fn finish_restore(
 ) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
     if let Err(e) = restart_with_registration(ctx, record, registration) {
+        if e.code() == RESTORED_AGENT_START_REQUIRED {
+            let cli = super::agents::shell_quote(&ctx.deps.agents.cli.to_string_lossy());
+            return Err(Error::Service {
+                code: RESTORED_AGENT_START_REQUIRED,
+                message: format!(
+                    "BroScribe {} (build {}) is restored. Recording stays off until verification succeeds.\n{cli} daemon start\n{cli} update recover",
+                    restored.version, restored.build
+                ),
+            });
+        }
         // A restored build of another protocol is proven only by its own
         // CLI: this command cannot read its agent, now or later.
         let next = if e.code() == HELPER_OUTDATED {

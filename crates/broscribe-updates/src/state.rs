@@ -681,6 +681,7 @@ pub(crate) fn validate_swap_tree(
 pub(crate) fn check_release_slot(
     slot: &Path,
     name: &std::ffi::OsStr,
+    platform: &dyn UpdatePlatform,
     validate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let invalid = |path: &Path| {
@@ -714,9 +715,26 @@ pub(crate) fn check_release_slot(
             Error::io_at(slot, error)
         }
     };
+    let legacy_lock = if slot
+        .file_name()
+        .is_some_and(|slot| slot == "previous" || slot == "deleting-previous")
+    {
+        let mut lock = std::ffi::OsString::from(".");
+        lock.push(name);
+        lock.push(".update.lock");
+        Some(lock)
+    } else {
+        None
+    };
     for entry in std::fs::read_dir(slot).map_err(enumeration_error)? {
         let entry = entry.map_err(enumeration_error)?;
-        if found || entry.file_name() != name {
+        let entry_name = entry.file_name();
+        if Some(entry_name.as_os_str()) == legacy_lock.as_deref()
+            && platform.is_legacy_rollback_lock(&entry.path())
+        {
+            continue;
+        }
+        if found || entry_name != name {
             return Err(invalid(&entry.path()));
         }
         found = true;
@@ -831,7 +849,7 @@ pub(crate) fn check_cleanup_slots(
                     ),
                 ));
             }
-            check_release_slot(&active, name, &validate)?;
+            check_release_slot(&active, name, platform, &validate)?;
         }
         match (record, retired_id) {
             (Some(expected), Some(actual)) if expected.slot != actual => {
@@ -844,7 +862,7 @@ pub(crate) fn check_cleanup_slots(
                 ));
             }
             (Some(expected), Some(_)) => {
-                check_release_slot(&retired, name, |tree| {
+                check_release_slot(&retired, name, platform, |tree| {
                     if deletion_identity(tree, platform)? != expected.release {
                         return Err(fail(
                             codes::RELEASE_TREE_UNSAFE,
@@ -857,7 +875,7 @@ pub(crate) fn check_cleanup_slots(
                     Ok(())
                 })?;
             }
-            (None, Some(_)) => check_release_slot(&retired, name, &validate)?,
+            (None, Some(_)) => check_release_slot(&retired, name, platform, &validate)?,
             _ => {}
         }
     }
@@ -889,7 +907,7 @@ pub(crate) fn cleanup_release_slots(
         if let Some(id) = deletion_identity(&retired, platform)? {
             let record = deletion_record(slot);
             if read_json::<DeletionRecord>(staging, &record)?.is_none() {
-                check_release_slot(&retired, name, &validate)?;
+                check_release_slot(&retired, name, platform, &validate)?;
                 let release = deletion_identity(&retired.join(name), platform)?;
                 write_json(
                     staging,

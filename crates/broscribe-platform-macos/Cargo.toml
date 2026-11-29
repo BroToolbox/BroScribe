@@ -11,6 +11,7 @@ publish.workspace = true
 broscribe-platform.workspace = true
 libc.workspace = true
 tracing.workspace = true
+serde_json.workspace = true
 # Media decoder: container creation dates (`MediaInfo::created_at`).
 chrono.workspace = true
 # Daemon socket peer check (`PeerCredentials`, getpeereid).

@@ -66,7 +66,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         }
         Command::Maintenance { .. } => true,
         Command::Daemon {
-            action: DaemonCmd::Watch | DaemonCmd::Notice { .. },
+            action: DaemonCmd::Watch | DaemonCmd::Notice { .. } | DaemonCmd::StartUpdatedAgent,
         }
         | Command::Uninstall(_)
         | Command::Diagnostics

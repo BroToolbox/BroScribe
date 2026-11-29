@@ -30,6 +30,7 @@ the update checks run from an installed 0.1.0.
 - [x] Every [CI lane](release.md#continuous-integration) passed on the release commit (`5eed8f1`), and a manual release dry run passed on all four platforms.
 - [x] The release workflow produced and verified every archive, checksum and provenance file and the notarized macOS disk image (build 300000007), and the signed update envelope verified with the compiled release key.
 - [x] The envelope refresh workflow ran once by hand after publication and replaced the envelope with new dates and the same build.
+- The signed 0.1.0 → 0.2.0 update replaced the macOS app, but launchd restarted the 0.1.0 agent from the rollback copy (2026-11-29). Updating the registration from the installed 0.2.0 CLI under the durable admission and moving the empty legacy updater lock out of staging let confirmation complete. The 0.2.0 agent ran from the installed bundle and the recording control was enabled again.
 - [ ] The envelope refresh workflow ran on its schedule.
 - [ ] Each final archive installed and ran on a clean instance of its supported OS.
 - [ ] On macOS, the notarized DMG downloaded in Safari, dragged to Applications in Finder, ejected and opened from Applications as a standard user passed Gatekeeper without translocation, and running directly from the mounted image was refused for agent registration and updates.
@@ -42,5 +43,10 @@ the update checks run from an installed 0.1.0.
 
 The open native checks were not completed before 0.2.0 was published either. They
 carry over to the next release.
+
+## Release 0.3.0 (in preparation)
+
+- On macOS, a separate Developer ID–signed test bundle and launchd label reproduced the old service registration after a bundle move. With the same stop and bundle layout, starting through the CLI at the installation path started the agent from that path.
+- [ ] Update and rollback with the built 0.3.0 release artifacts on isolated prior-release installations.
 
 See [release.md](release.md#publication-checklist) for the publication checklist.
