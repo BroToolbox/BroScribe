@@ -1166,6 +1166,11 @@ fn restart_library(
     .map(Path::new)
     .or(configured)
     .unwrap_or(&default);
+    // systemd can report its default working directory as "!/home/…".
+    // A library that is already absolute does not depend on that property.
+    if library.is_absolute() {
+        return Ok(library.to_path_buf());
+    }
     let cwd = match working_dir {
         None | Some("" | "~") => home.as_path(),
         Some(path) if Path::new(path).is_absolute() => Path::new(path),
@@ -2500,6 +2505,24 @@ mod tests {
         assert_eq!(
             restart_library(&[], &manager, None, Some(config), default).unwrap(),
             Path::new("/synthetic/manager")
+        );
+        assert_eq!(
+            restart_library(
+                &[],
+                &manager,
+                Some("!/synthetic/home"),
+                Some(config),
+                default,
+            )
+            .unwrap(),
+            Path::new("/synthetic/manager")
+        );
+        assert_eq!(
+            restart_library(&[], &manager[..1], Some("!/synthetic/home"), None, default).unwrap(),
+            Path::new("/synthetic/home/BroScribe")
+        );
+        assert!(
+            restart_library(&unit, &manager, Some("!/missing"), Some(config), default).is_err()
         );
         assert_eq!(
             restart_library(&[], &manager[..1], None, Some(config), default).unwrap(),

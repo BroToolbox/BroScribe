@@ -5,7 +5,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-11-29
+## [0.3.0]
 
 ### Added
 
@@ -34,6 +34,8 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   resumes.
 - Opening the Word list from a transcript takes you directly to its card in
   **Settings → Transcription**.
+- On Linux, the updater accepts an absolute library path when systemd reports
+  the default working directory as optional.
 
 ## [0.2.0] - 2026-11-28
 

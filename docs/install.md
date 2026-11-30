@@ -223,6 +223,23 @@ From the extracted archive, run `./BroScribe/uninstall.sh --dry-run`, then `./Br
 
 Use the built-in updater for Linux upgrades from a session with a systemd user manager. Without a user manager, the updater refuses an in-place install, rollback or recovery that would require it to restart BroScribe Agent. Use a clean reinstall for an upgrade on that system.
 
+If 0.2.0 reports **The systemd working directory is unknown** before an
+update, set an explicit working directory for the agent until the upgrade
+finishes. Run these commands from the same user's desktop session:
+
+```sh
+override="${XDG_RUNTIME_DIR:?}/systemd/user/broscribed.service.d/90-broscribe-v020-update.conf"
+mkdir -p -- "$(dirname -- "$override")"
+( set -C; printf '[Service]\nWorkingDirectory=%%h\n' > "$override" )
+systemctl --user daemon-reload
+systemctl --user show broscribed.service --property=WorkingDirectory
+```
+
+The last line should show your absolute home directory. Retry the update and
+keep the new version, or finish rollback. Then remove this specific temporary
+file with `rm -- "$override"` and run `systemctl --user daemon-reload` again.
+The runtime file also expires when the user runtime directory is removed.
+
 For a clean reinstall of the standard per-user installation:
 
 1. Finish recordings and jobs, quit the app, and run `./BroScribe/uninstall.sh --yes` from the extracted release. The default options keep your data and meeting library.
@@ -237,6 +254,12 @@ On Linux, `broscribe daemon stop` applies the same profile and stop-admission ch
 2. Install a Windows x64 FFmpeg build that includes `ffmpeg.exe`, `ffplay.exe` and `ffprobe.exe` from the [FFmpeg download page](https://ffmpeg.org/download.html#build-windows). Extract it and add its `bin` folder to your user `Path`, then start a fresh session to pick up the change. BroScribe also looks for the tools next to its executables. Self-update carries these three regular files forward regardless of filename case. Keep shared FFmpeg builds, including their DLLs, in a separate folder on your `Path`. `ffmpeg.exe` encodes compressed recordings. `ffplay.exe` and `ffprobe.exe` handle playback and track inspection.
 3. Extract the ZIP into `%LOCALAPPDATA%\Programs` using **Extract All**, so `broscribe-app.exe` and its sibling executables are together in `%LOCALAPPDATA%\Programs\BroScribe`. Run `broscribe-app.exe` and complete setup. The app creates the Start-menu shortcut when it sets up notifications. SmartScreen may warn on an unsigned ZIP. Keep the executable folder in the same location after setup so the shortcuts and logon registration keep working.
 4. In PowerShell, run `& "$env:LOCALAPPDATA\Programs\BroScribe\broscribe.exe" doctor` and repeat with `daemon status`. The ZIP installation provides no automatic `Path` entry.
+
+After rolling back an update, check `broscribe update status` from a
+terminal outside the installation folder. If the previous version is back
+and recording is still paused for update recovery, run
+`broscribe update recover` using the restored copy of the CLI. It verifies
+the restored agent before releasing the hold.
 
 ### Remove the Windows installation
 
