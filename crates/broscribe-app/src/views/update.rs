@@ -2694,6 +2694,8 @@ pub(crate) struct UpdateBannerState {
     enabled: bool,
     pending: Option<&'static str>,
     message: Option<(bool, String)>,
+    /// The kept confirmation is all that is left: the person may close it.
+    dismissible: bool,
 }
 
 impl UpdateView {
@@ -2716,13 +2718,24 @@ impl UpdateView {
             Phase::Loading => Some(Step::Status.running_text()),
             _ => None,
         };
+        let dismissible = hold.is_none() && self.kept && self.status_message.is_none();
         Some(UpdateBannerState {
             available,
             hold,
             enabled: self.phase == Phase::Ready && !recording,
             pending,
             message: self.message().cloned(),
+            dismissible,
         })
+    }
+
+    /// Closes the kept confirmation; nothing is left to act on.
+    fn dismiss_kept(&mut self, cx: &mut Context<Self>) {
+        if self.kept {
+            self.kept = false;
+            self.message = None;
+            cx.notify();
+        }
     }
 
     fn available_banner(&self, release: Release, cx: &Context<Self>) -> Div {
@@ -2788,7 +2801,7 @@ impl gpui::RenderOnce for UpdateBanner {
                     el.child(this.hold_banner(&hold, "main-update-hold", cx))
                 })
                 .when_some(state.message, |el, (error, text)| {
-                    el.child(kit::status_line(
+                    let line = kit::status_line(
                         "main-update-message",
                         if error {
                             StatusKind::Failed
@@ -2797,6 +2810,19 @@ impl gpui::RenderOnce for UpdateBanner {
                         },
                         text,
                         cx,
+                    );
+                    el.child(div().flex().items_center().gap_2().child(line).when(
+                        state.dismissible,
+                        |el| {
+                            el.child(
+                                Button::new("main-update-dismiss")
+                                    .debug_selector(|| "main-update-dismiss".into())
+                                    .label("Dismiss")
+                                    .tab_stop(true)
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_kept(cx))),
+                            )
+                        },
                     ))
                 })
                 .when_some(state.pending, |el, words| {
@@ -6409,5 +6435,19 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
         );
         assert!(!cx.update(|_, cx| crate::menu::update_waiting(cx)));
         assert_eq!(ran(dir.path(), "update confirm"), 1);
+
+        // The confirmation does not stay forever: Dismiss closes it.
+        let dismiss = cx.debug_bounds("main-update-dismiss").unwrap();
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let tree = cx.update(draw_and_read);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.contains("is kept. Recording is available again."))
+        );
+        assert!(cx.debug_bounds("main-update-dismiss").is_none());
+        assert!(view.read_with(cx, |this, cx| this.banner_state(cx).is_none()));
     }
 }
