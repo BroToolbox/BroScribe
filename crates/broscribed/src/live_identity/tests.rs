@@ -1030,7 +1030,13 @@ async fn record_live_speakers_terminal_worker_problem_is_unavailable_and_never_r
             );
             let states = identity_states(
                 script_worker(&script, &ps),
-                quick_settings(),
+                // This test exercises terminal `Unavailable` handling rather than
+                // the silence watchdog; allow generous startup headroom for
+                // PowerShell fixtures under Windows CI load.
+                LiveIdentitySettings {
+                    progress_timeout_s: 5.0,
+                    ..quick_settings()
+                },
                 Duration::from_millis(1500),
                 None,
             )
