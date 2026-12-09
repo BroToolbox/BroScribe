@@ -991,7 +991,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "accesskit_atspi_common 0.21.1",
  "broscribe-cli",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-capture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-ipc",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-capture",
  "broscribe-core",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "broscribe-core",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-detect"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-platform",
  "serde",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-dsp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-dsp",
  "rustfft",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-integrations"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "broscribe-core",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-readers",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-models"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-platform",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-pipeline"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-capture",
  "broscribe-core",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "chrono",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform-linux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-io",
  "atspi 0.30.0",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform-macos"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "block2 0.6.2",
  "broscribe-platform",
@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-ipc",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform-unix"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-platform-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-ipc",
  "broscribe-platform",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-readers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-platform",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-update-runner"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-platform",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-updates"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-core",
  "broscribe-platform",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "broscribe-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-capture",
  "broscribe-core",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "broscribed"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "broscribe-capture",
  "broscribe-core",
