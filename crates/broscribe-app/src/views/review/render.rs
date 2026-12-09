@@ -454,6 +454,12 @@ impl ReviewView {
         } else {
             &self.focus_handle
         };
+        // The small inbox shares the page's scroll. Virtual queues reveal
+        // their selection through their own list state.
+        let reveal_row_start = selected
+            && list_focus == &self.focus_handle
+            && self.primary_len < VIRTUAL_QUEUE_MIN
+            && list_focus.is_focused(window);
         let pkey = playback_key(&key);
         let samples = SampleControls {
             key: &pkey,
@@ -558,6 +564,7 @@ impl ReviewView {
             )
             .child(
                 div()
+                    .when(reveal_row_start, kit::reveal_active_row_start)
                     .flex()
                     .items_start()
                     .gap(kit::SPACE_3)
