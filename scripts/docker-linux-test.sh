@@ -6,10 +6,12 @@
 #   scripts/docker-linux-test.sh --amd64          Ubuntu 24.04 x64 baseline
 #   scripts/docker-linux-test.sh -p broscribe-platform-linux   only these packages
 #
-# Steps: install the native build dependencies, fetch and verify the
-# selected sherpa-onnx libraries, reject Metal in the workspace feature
-# tree (except wgpu's own inert "metal" feature, below), then warning-free
-# Clippy, `cargo build --all-targets` and `cargo test`.
+# Steps: install the native build dependencies and fetch/verify the
+# selected sherpa-onnx libraries as root, then drop to an unprivileged
+# user (UID 2000) for the rest so permission-based tests are enforced:
+# reject Metal in the workspace feature tree (except wgpu's own inert
+# "metal" feature, below), then warning-free Clippy, `cargo build
+# --all-targets`, `cargo test` and the third-party licence inventory.
 # Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
@@ -88,8 +90,18 @@ echo "native build packages installed"
 cd /src
 rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN"
 third_party/sherpa-onnx/fetch.sh --target "$ARCHIVE_TARGET"
+# Drop root before Cargo runs so chmod-based failure tests are enforced;
+# UID 2000 avoids Ubuntu 24.04's built-in ubuntu user (UID 1000).
+useradd --create-home --uid 2000 --user-group --shell /bin/bash broscribe
+chown broscribe:broscribe /usr/local/cargo
+rm -f /usr/local/cargo/.package-cache /usr/local/cargo/.package-cache-mutate
+chown -R broscribe:broscribe /target /usr/local/cargo/registry
 export SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET
 export CARGO_TARGET_DIR=/target
+exec setpriv --reuid=broscribe --regid=broscribe --init-groups \
+  env HOME=/home/broscribe USER=broscribe LOGNAME=broscribe \
+  bash -euo pipefail -s <<'USER_EOF'
+cd /src
 cargo --version
 cargo tree --locked -e features --workspace > /target/linux-features.txt
 # gpui-pre-wgpu enables wgpu's "metal" feature on Linux too; it reaches only
@@ -108,6 +120,7 @@ if $full_workspace; then
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
 echo "linux build, clippy, tests and feature check passed"
+USER_EOF
 EOF
 
 exec docker run --rm --platform "$PLATFORM" \

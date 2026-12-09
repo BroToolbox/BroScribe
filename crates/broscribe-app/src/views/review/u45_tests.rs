@@ -271,6 +271,9 @@ fn largest_review_window(
     });
     let main = cx.update(|cx| {
         crate::ui::theme::init(cx);
+        // Steady-state capture layout: don't probe a live tray host (D-Bus on Linux)
+        // or show a one-time tray notice over the Review/Identify view.
+        crate::ui::remember_status_icon_place(broscribe_platform::StatusIconPlace::SystemTray, cx);
         crate::menu::install_app_menu(Some(&state), |_, _| {}, cx);
         crate::ui::open_main_window(
             &state,

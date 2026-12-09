@@ -4422,8 +4422,11 @@ mod tests {
         };
         let cleared = killed_copy("wav");
         let replaced = killed_copy("2.wav");
-        fs::remove_file(&replaced).unwrap();
-        fs::write(&replaced, b"synthetic partial copy").unwrap();
+        // Write to a sibling path before renaming over `replaced` so Linux
+        // cannot immediately reuse the freed inode for the replacement file.
+        let replacement = replaced.with_extension("replacement");
+        fs::write(&replacement, b"synthetic partial copy").unwrap();
+        fs::rename(&replacement, &replaced).unwrap();
         drop(killed);
 
         let kept = std::sync::Mutex::new(Vec::<PathBuf>::new());
