@@ -1693,6 +1693,9 @@ impl Action {
 }
 
 /// What a run decides of one meeting folder.
+// Built once per meeting and consumed at once; Windows paths make it
+// larger than the lint's limit there.
+#[allow(clippy::large_enum_variant)]
 enum Decision {
     Plan(Box<MeetingPlan>),
     Blocked(Removal),
@@ -2123,6 +2126,9 @@ fn save_retention_record(
 }
 
 /// What a decided plan's commit records besides its removal.
+// Built once per meeting and consumed at once; Windows paths make it
+// larger than the lint's limit there.
+#[allow(clippy::large_enum_variant)]
 enum Settle {
     Delete(DeleteReason, RecordingOutcome, bool, u64),
     Leftovers,

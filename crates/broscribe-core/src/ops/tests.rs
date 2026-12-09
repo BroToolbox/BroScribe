@@ -986,6 +986,7 @@ fn forget_reports_hint_files_it_could_not_scrub() {
     let readable = write_hints(&lib);
     let (torn_job, torn) = write_hint_job(&lib, "torn", b"{ torn");
     let (closed_job, closed_path) = write_hint_job(&lib, "closed", &fs::read(readable).unwrap());
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let closed = closed_path.parent().unwrap();
     #[cfg(unix)]
     {

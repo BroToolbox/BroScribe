@@ -24,7 +24,7 @@ use broscribe_core::config::Config;
 use broscribe_core::lifecycle::{self, DeleteOptions, SessionTitleOutcome};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::RetentionTarget;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
     Job, JobId, JobState, MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,

@@ -11290,6 +11290,7 @@ fn r20_probe_a_linked_playback_cache_is_left_in_place_not_followed() {
 
 /// Lists `file` in meeting `id`'s ledger of the fixture's cache, as the
 /// playback writer does.
+#[cfg(unix)]
 fn list_playback_cache(f: &Fixture, id: &MeetingId, file: &Path) {
     use broscribe_core::ledger::{Kind, Owner, Store};
     Store::cache(&f.cache_dir(), f.library().root())

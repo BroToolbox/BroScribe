@@ -1743,7 +1743,9 @@ impl LibraryView {
 
 #[cfg(test)]
 mod tests {
-    use broscribe_core::{index::MetadataMatch, schema::ProcessingStatus};
+    #[cfg(unix)]
+    use broscribe_core::index::MetadataMatch;
+    use broscribe_core::schema::ProcessingStatus;
     use chrono::{DateTime, FixedOffset};
     use gpui::{Render, Role, px, size};
 

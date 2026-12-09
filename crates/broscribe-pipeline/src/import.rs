@@ -1431,6 +1431,7 @@ impl StagedAudio {
             .path
             .with_file_name(format!(".broscribe-out-{}", name.to_string_lossy()));
         lease.reserve_stage(lib, &private)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut folder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

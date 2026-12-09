@@ -1001,7 +1001,7 @@ impl Contents {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn read(parent: &Dir, path: &Path, empty: bool) -> Result<Self> {
         Self::read_for(parent, path, empty, false)
     }
@@ -2576,6 +2576,9 @@ fn is_store_link(metadata: &fs::Metadata) -> bool {
 }
 
 /// How a removal ended.
+// A one-off return value, never stored in bulk; Windows paths make the
+// pending entry larger than the lint's limit there.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Removed {

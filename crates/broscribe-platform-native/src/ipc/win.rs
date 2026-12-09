@@ -165,6 +165,21 @@ pub(super) fn ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn set_stdin_nonblocking(stdin: &ChildStdin) -> io::Result<()> {
+    broscribe_platform_windows::set_pipe_nonblocking(stdin.as_raw_handle())
+}
+
+pub(super) fn write_stdin(stdin: &mut ChildStdin, bytes: &[u8]) -> io::Result<usize> {
+    broscribe_platform_windows::write_nonblocking(stdin.as_raw_handle(), bytes)
+}
+
+/// Anonymous pipes offer no readiness wait: a short pause, then the caller
+/// retries the write (`true` means "try again", not a guarantee).
+pub(super) fn wait_stdin_writable(_stdin: &ChildStdin, timeout: Duration) -> io::Result<bool> {
+    std::thread::sleep(timeout.min(MAX_STDIN_PAUSE));
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,19 +208,4 @@ mod tests {
         ensure_private_dir(&plain).unwrap();
         assert!(plain.is_dir());
     }
-}
-
-pub(super) fn set_stdin_nonblocking(stdin: &ChildStdin) -> io::Result<()> {
-    broscribe_platform_windows::set_pipe_nonblocking(stdin.as_raw_handle())
-}
-
-pub(super) fn write_stdin(stdin: &mut ChildStdin, bytes: &[u8]) -> io::Result<usize> {
-    broscribe_platform_windows::write_nonblocking(stdin.as_raw_handle(), bytes)
-}
-
-/// Anonymous pipes offer no readiness wait: a short pause, then the caller
-/// retries the write (`true` means "try again", not a guarantee).
-pub(super) fn wait_stdin_writable(_stdin: &ChildStdin, timeout: Duration) -> io::Result<bool> {
-    std::thread::sleep(timeout.min(MAX_STDIN_PAUSE));
-    Ok(true)
 }
