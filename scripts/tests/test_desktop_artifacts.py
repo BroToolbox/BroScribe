@@ -478,16 +478,16 @@ class DesktopArtifacts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MSVC tools"):
                 package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
         run.assert_not_called()
-        # An explicit MSVC-compatible linker (such as Rust's bundled lld-link.exe)
+        # An explicit MSVC-compatible linker (such as Rust's bundled rust-lld.exe)
         # is honored once MSVC tools are verified on PATH, and a missing path fails.
-        lld_link = self.root / "rust/bin/gcc-ld/lld-link.exe"
-        lld_link.parent.mkdir(parents=True)
-        lld_link.touch()
-        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(lld_link)}, clear=True), \
+        rust_lld = self.root / "rust/bin/rust-lld.exe"
+        rust_lld.parent.mkdir(parents=True)
+        rust_lld.touch()
+        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(rust_lld)}, clear=True), \
                 patch.object(package.shutil, "which", return_value=str(self.msvc / "link.exe")), \
                 patch.object(package, "run", side_effect=self.read_rustflags):
             package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
-        self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(lld_link))
+        self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(rust_lld))
         with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(self.root / "missing.exe")},
                         clear=True), \
                 patch.object(package.shutil, "which", return_value=str(self.msvc / "link.exe")), \
