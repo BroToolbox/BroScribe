@@ -14,6 +14,29 @@ fn target() -> Target {
 }
 
 #[test]
+fn prepared_file_refuses_a_write_between_publication_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StoreRoot::open(tmp.path()).unwrap().unwrap();
+    let occupied = tmp.path().join("occupied.wav");
+    fs::write(&occupied, b"existing").unwrap();
+    let mut prepared = store
+        .prepare_verified_file(&occupied, |file| {
+            file.write_all(b"original").unwrap();
+            Ok(crate::ledger::bytes_mark(b"original"))
+        })
+        .unwrap();
+    assert_eq!(prepared.publish(&store, &occupied).unwrap(), None);
+
+    let scratch = prepared.scratch.as_ref().unwrap().path();
+    fs::write(scratch, b"modified").unwrap();
+    let free = tmp.path().join("free.wav");
+    let error = prepared.publish(&store, &free).unwrap_err();
+    assert!(error.to_string().contains("changed while copying"));
+    assert!(!free.exists());
+    assert_eq!(fs::read(occupied).unwrap(), b"existing");
+}
+
+#[test]
 fn r65_interrupted_enrollment_copy_can_retry_at_the_same_name() {
     let (_tmp, lib) = library();
     let store = StoreRoot::open(lib.root()).unwrap().unwrap();

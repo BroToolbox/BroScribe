@@ -2091,9 +2091,7 @@ impl PreparedFile {
     /// without replacing an existing file. Returns `Ok(None)` when `path` is
     /// already taken, keeping this scratch file ready for another name.
     pub fn publish(&mut self, dest: &StoreRoot, path: &Path) -> Result<Option<FileIdentity>> {
-        self.publish_with(dest, path, |scratch, target| {
-            scratch.persist_noclobber(target)
-        })
+        self.publish_with(dest, path, bound::persist_noclobber)
     }
 
     #[doc(hidden)]
@@ -2244,9 +2242,7 @@ fn publish_verified_file(
     let mut prepared = prepare_verified_file(dir, folder, path, write_verified)?;
     let mark = prepared.mark.clone();
     prepared
-        .publish_in(None, path, path, |scratch, target| {
-            scratch.persist_noclobber(target)
-        })?
+        .publish_in(None, path, path, bound::persist_noclobber)?
         .ok_or_else(|| Error::AlreadyExists(path.display().to_string()))?;
     Ok(mark)
 }

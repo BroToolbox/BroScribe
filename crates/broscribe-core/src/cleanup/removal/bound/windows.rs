@@ -18,6 +18,25 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
+pub(super) fn rename_noclobber(source: &Path, target: &Path) -> io::Result<()> {
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        path.push(0);
+        Ok(path)
+    };
+    let source = wide(source)?;
+    let target = wide(target)?;
+    // The scratch is already an ordinary file. Changing its attributes before
+    // a failed rename would invalidate its verified change time on retry.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) fn root(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE)

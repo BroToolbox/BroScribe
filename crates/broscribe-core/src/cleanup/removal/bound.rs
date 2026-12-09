@@ -67,6 +67,23 @@ impl Stamp {
 
 pub(super) struct Dir(File);
 
+pub(super) fn persist_noclobber(
+    scratch: tempfile::NamedTempFile,
+    target: &Path,
+) -> Result<File, tempfile::PersistError> {
+    #[cfg(unix)]
+    return scratch.persist_noclobber(target);
+
+    #[cfg(windows)]
+    match windows::rename_noclobber(scratch.path(), target) {
+        Ok(()) => Ok(scratch.into_file()),
+        Err(error) => Err(tempfile::PersistError {
+            error,
+            file: scratch,
+        }),
+    }
+}
+
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut components = path.components().peekable();

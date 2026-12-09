@@ -2130,21 +2130,22 @@ fn playback_job(
     job: &Job,
     emit: EventSink<'_>,
 ) -> Result<String> {
-    playback_job_with_link(env, cache_dir, lease, job, emit, |scratch, target| {
-        scratch.persist_noclobber(target)
+    playback_job_with_publication(env, cache_dir, lease, job, emit, |file, root, target| {
+        file.publish(root, target)
     })
 }
 
-fn playback_job_with_link(
+fn playback_job_with_publication(
     env: &Env<'_>,
     cache_dir: &Path,
     lease: &LeaseHandle,
     job: &Job,
     emit: EventSink<'_>,
-    mut persist: impl FnMut(
-        tempfile::NamedTempFile,
+    mut publish: impl FnMut(
+        &mut broscribe_core::cleanup::PreparedFile,
+        &broscribe_core::cleanup::StoreRoot,
         &Path,
-    ) -> std::result::Result<std::fs::File, tempfile::PersistError>,
+    ) -> Result<Option<broscribe_core::cleanup::FileIdentity>>,
 ) -> Result<String> {
     use broscribe_core::ledger::{Owner, Store, bytes_mark, handle_mark};
 
@@ -2235,10 +2236,7 @@ fn playback_job_with_link(
                     if reserved.contains(&path) {
                         continue;
                     }
-                    if prepared
-                        .publish_with(&root, &path, |scratch, at| persist(scratch, at))?
-                        .is_some()
-                    {
+                    if publish(&mut prepared, &root, &path)?.is_some() {
                         break path;
                     }
                 };
@@ -5550,17 +5548,19 @@ mod follow_up_tests {
             let target = playback_cache_candidate(&cache, meeting.started_at, &sha, 1).unwrap();
             let queue = Queue::open(fx.lib.root()).unwrap();
             let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
-            playback_job_with_link(
+            playback_job_with_publication(
                 &fx.env(),
                 &cache,
                 &lease,
                 lease.claimed_job(),
                 &mut |_| {},
-                |file, path| {
-                    if already_exists && path.file_name() == target.file_name() {
-                        std::fs::write(path, b"concurrent bytes").unwrap();
-                    }
-                    Err(unsupported(file))
+                |prepared, root, path| {
+                    prepared.publish_with(root, path, |file, path| {
+                        if already_exists && path.file_name() == target.file_name() {
+                            std::fs::write(path, b"concurrent bytes").unwrap();
+                        }
+                        Err(unsupported(file))
+                    })
                 },
             )
             .unwrap();
@@ -5603,22 +5603,24 @@ mod follow_up_tests {
             let queue = Queue::open(fx.lib.root()).unwrap();
             let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
             let restored = std::cell::RefCell::new(None);
-            let result = playback_job_with_link(
+            let result = playback_job_with_publication(
                 &fx.env(),
                 &cache,
                 &lease,
                 lease.claimed_job(),
                 &mut |_| {},
-                |file, path| {
-                    let staged = file.path().to_owned();
-                    std::fs::remove_file(&staged).unwrap();
-                    std::fs::write(&staged, b"restored synthetic bytes").unwrap();
-                    *restored.borrow_mut() = Some(staged);
-                    if linked {
-                        file.persist_noclobber(path)
-                    } else {
-                        Err(unsupported(file))
-                    }
+                |prepared, root, path| {
+                    prepared.publish_with(root, path, |file, path| {
+                        let staged = file.path().to_owned();
+                        std::fs::remove_file(&staged).unwrap();
+                        std::fs::write(&staged, b"restored synthetic bytes").unwrap();
+                        *restored.borrow_mut() = Some(staged);
+                        if linked {
+                            file.persist_noclobber(path)
+                        } else {
+                            Err(unsupported(file))
+                        }
+                    })
                 },
             );
             let restored = restored.into_inner().unwrap();
