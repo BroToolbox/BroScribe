@@ -9173,8 +9173,7 @@ mod tests {
                 ("Status", "Import unfinished")
             );
         });
-        let dismiss = job_button(visual, "Dismiss").unwrap();
-        visual.simulate_click(dismiss.center(), Default::default());
+        kit::dialog_gate::click(visual, "library-import-dismiss", Role::Button);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert!(tree.all("library-import-summary").is_empty());

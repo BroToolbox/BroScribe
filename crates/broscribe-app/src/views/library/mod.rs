@@ -3142,7 +3142,7 @@ mod tests {
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    dir.path().join(cli),
+                    crate::test_support::native_cli_path(&dir.path().join(cli)),
                 ),
                 cx,
             )

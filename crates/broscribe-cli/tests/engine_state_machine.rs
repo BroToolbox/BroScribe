@@ -1538,9 +1538,9 @@ fn known_uninstall_discard_unsaved_deletes_replaced_journal_chunk() {
         &["uninstall", "--remove-data", "--discard-unsaved", "--yes"],
     );
     assert!(
-        report
-            .to_string()
-            .contains(&copied_chunk.display().to_string()),
+        report["steps"].as_array().unwrap().iter().any(|step| {
+            step["status"] == "kept" && step["path"].as_str().map(Path::new) == Some(&copied_chunk)
+        }),
         "{report}"
     );
     assert_eq!(

@@ -8430,8 +8430,9 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 log_path.display()
             ),
             &format!(
-                "fx_log_args {}; if ($all -clike '*--confirm-discard*') {{ fx_print '{{\"state\":\"deleted\"}}' }} else {{ fx_print {} }}",
+                "fx_log_args {}; if ($all -clike '*--confirm-discard*') {{ fx_print {} }} else {{ fx_print {} }}",
                 crate::test_support::ps_path(&log_path),
+                crate::test_support::ps_str(r#"{"state":"deleted"}"#),
                 crate::test_support::ps_str(&reply.to_string())
             ),
         );

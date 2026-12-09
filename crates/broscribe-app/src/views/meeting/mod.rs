@@ -6341,7 +6341,7 @@ mod tests {
     /// line per call), then prints `reply.json`. It writes nothing: tests
     /// apply the real command's effect themselves where they need it.
     pub(super) fn synthetic_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, write_cli};
+        use crate::test_support::{ps_path, ps_str, write_cli};
         let d = dir.display();
         let stdin_log = ps_path(&dir.join("stdin.log"));
         write_cli(
@@ -6355,9 +6355,11 @@ mod tests {
                  cat '{d}/reply.json'\n"
             ),
             &format!(
-                "if($all -clike '*providers list*'){{if((fx_exists {reply}) -and (([IO.File]::ReadAllText({reply})).Contains('\"providers\"'))){{fx_cat {reply}}}else{{fx_print '{{\"providers\":[]}}'}};exit 0}};fx_log_args {};fx_append_stdin {stdin_log};fx_append {stdin_log} ([string][char]10);fx_cat {reply}",
+                "if($all -clike '*providers list*'){{if((fx_exists {reply}) -and (([IO.File]::ReadAllText({reply})).Contains({providers}))){{fx_cat {reply}}}else{{fx_print {empty_providers}}};exit 0}};fx_log_args {};fx_append_stdin {stdin_log};fx_append {stdin_log} ([string][char]10);fx_cat {reply}",
                 ps_path(&dir.join("args.log")),
                 reply = ps_path(&dir.join("reply.json")),
+                providers = ps_str(r#""providers""#),
+                empty_providers = ps_str(r#"{"providers":[]}"#),
             ),
         )
     }

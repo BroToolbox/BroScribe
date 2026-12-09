@@ -4871,8 +4871,15 @@ fn assert_windows_allowlist(data: &Path, cache: &Path, unknown: &[PathBuf]) {
         .chain([data_copy.join(broscribe_core::maintenance::LOCK_FILE)])
         .collect();
     assert_eq!(kept, expected);
-    assert_eq!(data_copy.exists(), !unknown.is_empty());
-    assert_eq!(cache_copy.exists(), !unknown.is_empty());
+    assert!(
+        data_copy
+            .join(broscribe_core::maintenance::LOCK_FILE)
+            .is_file()
+    );
+    assert_eq!(
+        cache_copy.exists(),
+        unknown.iter().any(|path| path.starts_with(cache))
+    );
 }
 
 #[cfg(windows)]

@@ -136,9 +136,12 @@ impl gpui::Render for SearchView {
                 page.child(
                     kit::desk_card("search-result-card", cx)
                         .debug_selector(|| "search-result-card".into())
-                        .when(self.results_height.is_none(), |card| {
-                            card.flex_1().min_h(gpui::rems(10.))
-                        })
+                        .when_else(
+                            self.results_height.is_some(),
+                            // Keep the measured list from shrinking below its own rows.
+                            |card| card.flex_none(),
+                            |card| card.flex_1().min_h(gpui::rems(10.)),
+                        )
                         .min_w_0()
                         .overflow_hidden()
                         .child(
@@ -151,7 +154,9 @@ impl gpui::Render for SearchView {
                                 .relative()
                                 .size_full()
                                 .min_h_0()
-                                .when_some(self.results_height, |list, height| list.h(height))
+                                .when_some(self.results_height, |list, height| {
+                                    list.h(height).flex_none()
+                                })
                                 .child(results)
                                 .vertical_scrollbar(&self.list),
                         ),

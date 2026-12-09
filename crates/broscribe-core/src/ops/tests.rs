@@ -986,26 +986,43 @@ fn forget_reports_hint_files_it_could_not_scrub() {
     let readable = write_hints(&lib);
     let (torn_job, torn) = write_hint_job(&lib, "torn", b"{ torn");
     let (closed_job, closed_path) = write_hint_job(&lib, "closed", &fs::read(readable).unwrap());
-    #[cfg_attr(not(unix), allow(unused_variables))]
-    let closed = closed_path.parent().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(
+            closed_path.parent().unwrap(),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
     }
+    #[cfg(windows)]
+    let closed = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&closed_path)
+            .unwrap()
+    };
     let out = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            closed_path.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
     }
+    #[cfg(windows)]
+    drop(closed);
     let out = out.unwrap();
     assert!(!out.voiceprints_deleted, "the forget is still pending");
     assert_eq!(out.hints_removed, 3, "the readable file was scrubbed");
-    let mut expected = vec![format!("hints of job {torn_job}: schema")];
-    if cfg!(unix) {
-        expected.insert(0, format!("hints of job {closed_job}: io"));
-    }
+    let mut expected = [
+        format!("hints of job {torn_job}: schema"),
+        format!("hints of job {closed_job}: io"),
+    ];
     let mut reported = out.hints_unscrubbed.clone();
     reported.sort();
     expected.sort();
@@ -1026,7 +1043,7 @@ fn forget_reports_hint_files_it_could_not_scrub() {
         again.hints_unscrubbed,
         [format!("hints of job {torn_job}: schema")]
     );
-    assert_eq!(again.hints_removed, if cfg!(unix) { 3 } else { 0 });
+    assert_eq!(again.hints_removed, 3);
     fs::remove_file(torn).unwrap();
     let finished = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA)).unwrap();
     assert!(finished.voiceprints_deleted && finished.hints_unscrubbed.is_empty());

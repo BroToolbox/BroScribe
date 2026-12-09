@@ -740,7 +740,7 @@ mod tests {
     #[gpui::test]
     fn unreachable_agent_offers_start_and_refresh(cx: &mut gpui::TestAppContext) {
         use super::super::tests::settings_root_window_with;
-        use crate::test_support::{ps_path, write_cli};
+        use crate::test_support::{ps_path, ps_str, write_cli};
 
         let dir = tempfile::tempdir().unwrap();
         let start = dir.path().join("start.log");
@@ -751,8 +751,9 @@ mod tests {
                 start.display()
             ),
             &format!(
-                "if($all -clike '*daemon start*'){{[IO.File]::WriteAllText({}, '')}};fx_echo '{{\"observation\":\"unreachable\"}}'",
-                ps_path(&start)
+                "if($all -clike '*daemon start*'){{[IO.File]::WriteAllText({}, '')}};fx_echo {}",
+                ps_path(&start),
+                ps_str(r#"{"observation":"unreachable"}"#)
             ),
         );
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);

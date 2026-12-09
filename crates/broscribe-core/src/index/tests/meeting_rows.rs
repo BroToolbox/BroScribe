@@ -156,6 +156,26 @@ fn scale_library() -> (TempDir, Library) {
 
 #[test]
 fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
+    // Other tests can evict this test's partition from the process-wide cache.
+    const ISOLATED: &str = "BROSCRIBE_TEST_REVIEW_CACHE_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "index::tests::meeting_rows::scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild",
+            ])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let (_tmp, lib) = scale_library();
     let index = reader(&lib);
     let rows = index.review_queue(None).unwrap();
