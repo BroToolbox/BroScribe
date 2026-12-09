@@ -1499,7 +1499,7 @@ impl MainWindow {
             .role(Role::Navigation)
             .aria_label("Sections")
             .track_focus(&self.sidebar_focus)
-            .tab_index(1)
+            .tab_index(2)
             .tab_group()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.sidebar_key(event, window, cx)
@@ -1786,7 +1786,7 @@ impl MainWindow {
                 cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
             );
         let label = self.toolbar_title();
-        let search_in_navigation = wrap && width >= 42.;
+        let search_in_navigation = wrap && width >= 28.;
         let search_button = || {
             Button::new("toolbar-show-search")
                 .track_focus(&self.toolbar_search_button)
@@ -1848,8 +1848,8 @@ impl MainWindow {
             )
             .when(compact_search && search_in_navigation, |bar| {
                 bar.child(search_button())
-                    .children(self.main_menu_control(cx))
-            });
+            })
+            .when(wrap, |bar| bar.children(self.main_menu_control(cx)));
         let end = div()
             .id("toolbar-actions")
             .debug_selector(|| "main-toolbar-actions".into())
@@ -1862,19 +1862,7 @@ impl MainWindow {
                 end.child(self.search_field(true, cx))
             })
             .when(compact_search && !search_in_navigation, |end| {
-                let search = search_button();
-                if wrap {
-                    end.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(kit::SPACE_HALF)
-                            .child(search)
-                            .children(self.main_menu_control(cx)),
-                    )
-                } else {
-                    end.child(search)
-                }
+                end.child(search_button())
             })
             .child(self.activity.render_toolbar(window, cx))
             .child(crate::views::library::LibraryToolbar {
@@ -1883,9 +1871,7 @@ impl MainWindow {
                 hide_search: true,
             })
             .child(self.recording_control.clone())
-            .when(!compact_search || !wrap, |end| {
-                end.children(self.main_menu_control(cx))
-            });
+            .when(!wrap, |end| end.children(self.main_menu_control(cx)));
         let (bar, extra) = if wrap {
             (bar, Some(end))
         } else {
@@ -2254,7 +2240,7 @@ impl Render for MainWindow {
             div()
                 .id("content-area")
                 .track_focus(&self.content_focus)
-                .tab_index(2)
+                .tab_index(3)
                 .tab_group()
                 .when(self.meeting.is_some(), |area| {
                     area.role(Role::Main).aria_label("Meeting")
@@ -2646,6 +2632,9 @@ impl Render for MainWindow {
             .min_h_0()
             .child(
                 kit::scroll_y("app-banners")
+                    .tab_index(1)
+                    .tab_stop(false)
+                    .tab_group()
                     .flex()
                     .flex_col()
                     .flex_none()
