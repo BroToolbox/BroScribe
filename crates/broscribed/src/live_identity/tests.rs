@@ -1028,16 +1028,16 @@ async fn record_live_speakers_terminal_worker_problem_is_unavailable_and_never_r
                 unavailable = ps_str(&unavailable),
                 then = if linger { "fx_drain_stdin" } else { "exit 1" },
             );
+            // The watchdog is not under test here: a slow shell start (cold
+            // PowerShell on a loaded runner) must not count as silence.
+            let settings = LiveIdentitySettings {
+                progress_timeout_s: 30.0,
+                ..quick_settings()
+            };
             let states = identity_states(
                 script_worker(&script, &ps),
-                // This test exercises terminal `Unavailable` handling rather than
-                // the silence watchdog; allow generous startup headroom for
-                // PowerShell fixtures under Windows CI load.
-                LiveIdentitySettings {
-                    progress_timeout_s: 5.0,
-                    ..quick_settings()
-                },
-                Duration::from_millis(1500),
+                settings,
+                Duration::from_millis(4000),
                 None,
             )
             .await;
