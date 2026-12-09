@@ -9766,10 +9766,16 @@ mod tests {
         kit::dialog_gate::draw(visual);
         visual.update(|window, cx| window.simulate_next_frame(cx));
         visual.run_until_parked();
+        // Linux waits for the accessibility tree to publish before restoring focus.
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        visual.run_until_parked();
         visual.update(|window, cx| {
             let main = main.read(cx);
             assert!(!main.activity.opener(cx).is_focused(window));
             assert!(main.toolbar_focus.contains_focused(window, cx));
+            assert!(main.recording_control.read(cx).focus.is_focused(window));
         });
         assert!(state.read_with(visual, |state, _| state.shown_job_failure().is_none()));
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
