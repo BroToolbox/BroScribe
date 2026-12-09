@@ -8,7 +8,7 @@
 #
 # Steps: install the native build dependencies and fetch/verify the
 # selected sherpa-onnx libraries as root, then drop to an unprivileged
-# user (UID 2000) for the rest so permission-based tests are enforced:
+# user (the checkout owner's UID) for the rest so permission-based tests are enforced:
 # reject Metal in the workspace feature tree (except wgpu's own inert
 # "metal" feature, below), then warning-free Clippy, `cargo build
 # --all-targets`, `cargo test` and the third-party licence inventory.
@@ -90,9 +90,13 @@ echo "native build packages installed"
 cd /src
 rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN"
 third_party/sherpa-onnx/fetch.sh --target "$ARCHIVE_TARGET"
-# Drop root before Cargo runs so chmod-based failure tests are enforced;
-# UID 2000 avoids Ubuntu 24.04's built-in ubuntu user (UID 1000).
-useradd --create-home --uid 2000 --user-group --shell /bin/bash broscribe
+# Drop root before Cargo runs so chmod-based failure tests are enforced.
+# Take the checkout owner's UID so tests that keep fixtures beside their
+# crate can write there (CI checkouts belong to the runner user); a
+# root-owned checkout falls back to 2000. --non-unique allows an image user's UID.
+src_uid="\$(stat -c %u /src)"
+[[ "\$src_uid" != 0 ]] || src_uid=2000
+useradd --create-home --non-unique --uid "\$src_uid" --user-group --shell /bin/bash broscribe
 chown broscribe:broscribe /usr/local/cargo
 rm -f /usr/local/cargo/.package-cache /usr/local/cargo/.package-cache-mutate
 chown -R broscribe:broscribe /target /usr/local/cargo/registry
