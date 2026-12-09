@@ -1659,6 +1659,7 @@ pub(super) mod tests {
         assert_eq!(code, 0, "{err}");
         assert!(!primary.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), b"synthetic backup");
+        let backup = broscribe_platform::plain_verbatim(&backup.canonicalize().unwrap());
         assert!(words.contains(backup.to_str().unwrap()), "{words}");
     }
 
