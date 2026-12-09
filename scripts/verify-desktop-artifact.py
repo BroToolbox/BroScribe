@@ -21,9 +21,21 @@ from desktop_artifacts import (
 
 ROOT = "BroScribe/"
 NATIVE_IMPORT = re.compile(rb"(?:sherpa[-_]onnx|onnxruntime)", re.IGNORECASE)
+WINDOWS_UNSHIPPED_DLL = re.compile(
+    rb"^(?:sherpa[-_]onnx|onnxruntime|vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt)[^\x00]*\.dll$",
+    re.IGNORECASE,
+)
+GLIBC_SYMBOL = re.compile(rb"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?")
 
 
-def elf_runpath(data: bytes, machine: int) -> None:
+def parse_glibc(text: str) -> tuple[int, ...]:
+    parts = [int(p) for p in text.split(".")]
+    if not parts or len(parts) > 3:
+        raise ValueError(f"invalid glibc version {text!r}")
+    return tuple(parts)
+
+
+def elf_runpath(data: bytes, machine: int, max_glibc: tuple[int, ...] | None = None) -> None:
     # Inspect the ELF64 program headers so stripped executables work, without
     # running the target program or requiring Linux tools on the verifying host.
     if (data[:6] != b"\x7fELF\x02\x01"
@@ -75,16 +87,70 @@ def elf_runpath(data: bytes, machine: int) -> None:
         name = string_at(index)
         if b"/" in name or NATIVE_IMPORT.search(name):
             raise ValueError("ELF links a path or an unshipped sherpa/ONNX shared library")
+    if max_glibc is not None:
+        versions = [
+            tuple(int(part) for part in match.groups() if part is not None)
+            for match in GLIBC_SYMBOL.finditer(strings)
+        ]
+        if versions and max(versions) > max_glibc:
+            highest = ".".join(map(str, max(versions)))
+            limit = ".".join(map(str, max_glibc))
+            raise ValueError(f"ELF requires GLIBC_{highest}, exceeding --max-glibc {limit}")
+
+
+def _pe_rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]]) -> int | None:
+    for vaddr, vsize, raw_ptr, raw_size in sections:
+        span = max(vsize, raw_size)
+        if vaddr <= rva < vaddr + span:
+            offset = raw_ptr + (rva - vaddr)
+            if offset < raw_ptr + raw_size:
+                return offset
+    return None
 
 
 def check_pe(data: bytes) -> None:
     if data[:2] != b"MZ":
         raise ValueError("missing PE header")
     header = struct.unpack_from("<I", data, 60)[0]
-    signature, machine, _, _, _, _, size, flags = struct.unpack_from("<4sHHIIIHH", data, header)
-    if (signature != b"PE\0\0" or machine != 0x8664 or size < 2 or not flags & 2 or flags & 0x2000
+    signature, machine, num_sections, _, _, _, opt_size, flags = struct.unpack_from("<4sHHIIIHH", data, header)
+    if (signature != b"PE\0\0" or machine != 0x8664 or opt_size < 2 or not flags & 2 or flags & 0x2000
             or struct.unpack_from("<H", data, header + 24)[0] != 0x20B):
         raise ValueError("expected a Windows x64 PE32+ executable")
+    # Inspect the PE32+ Import Directory when full optional header + data
+    # directories are present (synthetic minimal headers in tests may omit them).
+    opt_start = header + 24
+    if opt_size < 128 or opt_start + opt_size > len(data):
+        return
+    num_rva = struct.unpack_from("<I", data, opt_start + 108)[0]
+    if num_rva < 2:
+        return
+    import_rva, import_size = struct.unpack_from("<II", data, opt_start + 112 + 8)
+    if import_rva == 0 or import_size == 0:
+        return
+    sect_start = opt_start + opt_size
+    if sect_start + num_sections * 40 > len(data):
+        raise ValueError("truncated PE section headers")
+    sections = []
+    for i in range(num_sections):
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, sect_start + i * 40 + 8)
+        sections.append((vaddr, vsize, raw_ptr, raw_size))
+    offset = _pe_rva_to_offset(import_rva, sections)
+    if offset is None:
+        raise ValueError("PE import directory RVA does not map into any section")
+    while offset + 20 <= len(data):
+        orig_first, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, offset)
+        if orig_first == 0 and name_rva == 0 and first_thunk == 0:
+            break
+        name_off = _pe_rva_to_offset(name_rva, sections)
+        if name_off is None:
+            raise ValueError("PE import DLL name RVA does not map into any section")
+        end = data.find(b"\0", name_off)
+        if end < 0:
+            raise ValueError("unterminated PE import DLL name")
+        dll = data[name_off:end]
+        if WINDOWS_UNSHIPPED_DLL.match(dll):
+            raise ValueError(f"PE links an unshipped runtime DLL: {dll.decode('ascii', errors='replace')}")
+        offset += 20
 
 
 def archive_members(archive):
@@ -105,7 +171,7 @@ def archive_members(archive):
 
 
 def inspect(artifact: Path, suffix: str, target: str, machine: int, forbid: list[str], *,
-            allow_legacy_layout: bool = False):
+            allow_legacy_layout: bool = False, max_glibc: tuple[int, ...] | None = None):
     linux = suffix.startswith("linux-")
     binaries = {name if linux else name + ".exe" for name in BINARIES}
     scripts = {"install.sh", "uninstall.sh"} if linux else set()
@@ -164,7 +230,7 @@ def inspect(artifact: Path, suffix: str, target: str, machine: int, forbid: list
                 raise ValueError(f"{relative} contains a forbidden builder or home path: {shown}")
             if relative in binaries:
                 try:
-                    elf_runpath(data, machine) if linux else check_pe(data)
+                    elf_runpath(data, machine, max_glibc=max_glibc) if linux else check_pe(data)
                 except (ValueError, struct.error) as error:
                     raise ValueError(f"{relative}: {error}") from None
             elif relative == "LICENSE" and b"Apache License" not in data:
@@ -210,7 +276,8 @@ def inspect(artifact: Path, suffix: str, target: str, machine: int, forbid: list
 
 
 def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (),
-           target_dir: Path | None = None, *, allow_legacy_layout: bool = False) -> None:
+           target_dir: Path | None = None, *, allow_legacy_layout: bool = False,
+           max_glibc: tuple[int, ...] | None = None) -> None:
     match = re.fullmatch(r"BroScribe-(\d+\.\d+\.\d+)-([1-9]\d{0,8})-(linux-(?:x86_64|aarch64)\.tar\.gz|windows-x64\.zip)",
                          artifact.name, re.ASCII)
     if not match:
@@ -220,20 +287,28 @@ def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (
     target, machine = next((target, machine) for target, (_, label, machine) in TARGETS.items() if label == suffix)
     forbid = [*builder_paths(TARGETS[target][0], build_roots(target_dir)), *forbid]
     checksum = sha256_file(artifact)
-    if artifact.with_name(artifact.name + ".sha256").read_text().split() != [checksum, artifact.name]:
+    if artifact.with_name(artifact.name + ".sha256").read_text(encoding="utf-8").split() != [checksum, artifact.name]:
         raise ValueError("SHA-256 sidecar does not match archive")
     build, inventory, entries, installed = inspect(
-        artifact, suffix, target, machine, forbid, allow_legacy_layout=allow_legacy_layout)
+        artifact, suffix, target, machine, forbid, allow_legacy_layout=allow_legacy_layout,
+        max_glibc=max_glibc)
     if (build.get("schema"), build.get("product"), build.get("version"), build.get("build"),
             build.get("target"), build.get("profile")) != (1, "BroScribe", version, int(number), target, "release"):
         raise ValueError("build-info.json disagrees with release name")
-    expected = artifact_record(artifact, build, inventory, entries, installed)
     if provenance is None:
         provenance = artifact.with_name(artifact.name.removesuffix(".zip").removesuffix(".tar.gz") + ".provenance.json")
     raw = provenance.read_bytes()
     if forbidden_paths(forbid)(raw):
         raise ValueError("provenance contains a forbidden builder or home path")
-    if json_object(raw) != expected:
+    actual = json_object(raw)
+    signing = actual.get("signing")
+    if signing is not None:
+        if not suffix.startswith("windows-") or not isinstance(signing, dict):
+            raise ValueError("unexpected signing metadata in desktop provenance")
+        if signing.get("status") not in ("unsigned", "authenticode-untimestamped", "authenticode-timestamped"):
+            raise ValueError("invalid Windows signing status in provenance")
+    expected = artifact_record(artifact, build, inventory, entries, installed, signing=signing)
+    if actual != expected:
         raise ValueError("provenance disagrees with archive or build information")
 
 
@@ -242,9 +317,11 @@ def main() -> int:
     parser.add_argument("artifact", type=Path)
     parser.add_argument("--provenance", type=Path)
     parser.add_argument("--forbid", action="append", default=[])
+    parser.add_argument("--max-glibc", help="fail if a Linux binary requires a newer GLIBC_X.Y symbol")
     args = parser.parse_args()
     try:
-        verify(args.artifact, args.provenance, args.forbid)
+        max_glibc = parse_glibc(args.max_glibc) if args.max_glibc else None
+        verify(args.artifact, args.provenance, args.forbid, max_glibc=max_glibc)
     except (OSError, EOFError, ValueError, KeyError, AttributeError, TypeError, struct.error,
             zipfile.BadZipFile, tarfile.TarError) as error:
         print(f"verify-desktop-artifact: {error}", file=sys.stderr)

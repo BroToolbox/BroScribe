@@ -394,7 +394,7 @@ def macos_update_artifact(artifact: Path, record: dict, url: str) -> dict:
 
 
 def manifest_document(record: dict, artifacts: list[dict], channel: str, expires_days: int,
-                      now: datetime) -> dict:
+                      now: datetime, release_notes: str | None = None) -> dict:
     version, build = record.get("version"), record.get("build")
     if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
         raise MetadataError(f"version {version!r} is not MAJOR.MINOR.PATCH")
@@ -413,17 +413,21 @@ def manifest_document(record: dict, artifacts: list[dict], channel: str, expires
     if not 1 <= expires_days <= MAX_EXPIRY_DAYS:
         raise MetadataError(f"the manifest must expire within 1-{MAX_EXPIRY_DAYS} days")
     published = now.replace(microsecond=0)
-    return {
+    doc = {
         "format": MANIFEST_FORMAT, "schema": 1, "product": product, "channel": channel,
         "version": version, "build": build, "published_at": rfc3339(published),
         "expires_at": rfc3339(published + timedelta(days=expires_days)), "artifacts": artifacts,
     }
+    if release_notes:
+        doc["release_notes"] = release_notes
+    return doc
 
 
 def release_manifest(artifact: Path, record: dict, url: str, channel: str, expires_days: int,
-                     now: datetime) -> dict:
+                     now: datetime, release_notes: str | None = None) -> dict:
     check_artifact_url(url, artifact.name)
-    return manifest_document(record, [macos_update_artifact(artifact, record, url)], channel, expires_days, now)
+    return manifest_document(record, [macos_update_artifact(artifact, record, url)], channel, expires_days, now,
+                             release_notes=release_notes)
 
 
 MACOS_TEAM = "3CHB92P2NM"
@@ -523,7 +527,7 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool) -> list[str]
 
 
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
-                      allow_legacy_layout: bool = False) -> dict:
+                      allow_legacy_layout: bool = False, release_notes: str | None = None) -> dict:
     """Build the stable feed from the four separately verified CI packages."""
     if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
         raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
@@ -578,20 +582,22 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
     identity = lambda record: (record["build"], record["git"]["commit"], record["cargo_lock_sha256"])
     if any(identity(record) != identity(first) for record in records[1:]):
         raise MetadataError("verified packages are from different builds, commits or lockfiles")
-    return manifest_document(first, artifacts, "stable", expires_days, now)
+    return manifest_document(first, artifacts, "stable", expires_days, now, release_notes=release_notes)
 
 
 def write_manifest(args) -> None:
     now = datetime.now(timezone.utc)
+    notes = getattr(args, "release_notes", None) or None
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel != "stable":
             raise MetadataError("--packages requires --tag and the stable channel")
-        manifest = combined_manifest(args.packages, args.tag, now, args.expires_days)
+        manifest = combined_manifest(args.packages, args.tag, now, args.expires_days, release_notes=notes)
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
             raise MetadataError("--artifact requires --provenance and --url")
-        record = json.loads(args.provenance.read_text())
-        manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now)
+        record = json.loads(args.provenance.read_text(encoding="utf-8"))
+        manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
+                                    release_notes=notes)
     args.out.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
 
 
@@ -694,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--url")
     manifest.add_argument("--channel", default="stable")
     manifest.add_argument("--expires-days", type=int, default=90)
+    manifest.add_argument("--release-notes")
     manifest.add_argument("--out", type=Path, required=True)
 
     envelope = sub.add_parser("envelope")

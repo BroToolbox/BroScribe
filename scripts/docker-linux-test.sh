@@ -10,9 +10,9 @@
 # selected sherpa-onnx libraries as root, then drop to an unprivileged
 # user (the checkout owner's UID) for the rest so permission-based tests are enforced:
 # reject Metal in the workspace feature tree (except wgpu's own inert
-# "metal" feature, below), then warning-free Clippy, `cargo build
-# --all-targets`, `cargo test` and the third-party licence inventory.
-# Linux builds the portable CPU baseline.
+# "metal" feature, below), then warning-free Clippy, `cargo test` (which builds
+# and links every workspace crate, example and test with lld) and the
+# third-party licence inventory. Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
@@ -27,6 +27,7 @@ IMAGE="docker.io/library/rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa988
 PLATFORM="linux/arm64"
 ARCHIVE_TARGET="linux-aarch64"
 TRIPLE="aarch64-unknown-linux-gnu"
+TRIPLE_UPPER="AARCH64_UNKNOWN_LINUX_GNU"
 VOLUME_NAME=broscribe-linux
 ubuntu_baseline=false
 if [[ "${1:-}" == --amd64 ]]; then
@@ -34,6 +35,7 @@ if [[ "${1:-}" == --amd64 ]]; then
   PLATFORM="linux/amd64"
   ARCHIVE_TARGET="linux-x64"
   TRIPLE="x86_64-unknown-linux-gnu"
+  TRIPLE_UPPER="X86_64_UNKNOWN_LINUX_GNU"
   VOLUME_NAME=broscribe-linux-x64
   ubuntu_baseline=true
 fi
@@ -80,11 +82,11 @@ printf 'force-unsafe-io\n' >/etc/dpkg/dpkg.cfg.d/broscribe-unsafe-io
 printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
   'path-exclude=/usr/share/locale/*' >/etc/dpkg/dpkg.cfg.d/broscribe-no-docs
 echo "installing the native build packages"
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
-  libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang pkg-config cmake \
+apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y -qq --no-install-recommends \
+  libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-  libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev \
+  libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
   build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
 echo "native build packages installed"
 cd /src
@@ -102,6 +104,7 @@ rm -f /usr/local/cargo/.package-cache /usr/local/cargo/.package-cache-mutate
 chown -R broscribe:broscribe /target /usr/local/cargo/registry
 export SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET
 export CARGO_TARGET_DIR=/target
+export CARGO_TARGET_${TRIPLE_UPPER}_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 exec setpriv --reuid=broscribe --regid=broscribe --init-groups \
   env HOME=/home/broscribe USER=broscribe LOGNAME=broscribe \
   bash -euo pipefail -s <<'USER_EOF'
@@ -118,7 +121,6 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
   exit 1
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
-cargo build --locked --all-targets ${packages}
 cargo test --locked --no-fail-fast ${packages}
 if $full_workspace; then
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
@@ -131,6 +133,7 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
   -e CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
   -e CARGO_PROFILE_DEV_DEBUG \
+  -e CARGO_TERM_COLOR \
   -v "${root}:/src" \
   -v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry" \
   -v "${VOLUME_NAME}-target:/target" \

@@ -104,6 +104,7 @@ if [[ ! -f "$ARCHIVE" ]]; then
   part="$(mktemp "${ARCHIVE}.part.XXXXXX")"
   curl --fail --location --silent --show-error \
     --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --retry 3 --retry-delay 2 --retry-max-time 60 --retry-connrefused \
     --connect-timeout 30 --max-time "$max_seconds" --max-filesize "$SIZE" \
     --output "$part" "$URL"
   if ! archive_matches "$part"; then

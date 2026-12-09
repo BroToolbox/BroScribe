@@ -34,15 +34,20 @@ from __future__ import annotations
 
 import argparse
 import glob
+import http.client
 import json
+import os
 import re
+import ssl
 import sys
-import urllib.error
-import urllib.request
+import tempfile
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     import tomllib
@@ -50,6 +55,9 @@ except ModuleNotFoundError:  # Python < 3.11
     sys.exit("check-publish-age needs Python 3.11 or newer (tomllib)")
 
 INDEX = "https://index.crates.io"
+USER_AGENT = "broscribe-check-publish-age"
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+MAX_ATTEMPTS = 4
 CRATES_IO_SOURCES = (
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
@@ -205,38 +213,103 @@ def index_path(name: str) -> str:
 
 
 class Index:
-    """Sparse-index reader: the network (optionally saving files) or a local copy."""
+    """Sparse-index reader: persistent keep-alive HTTPS pool or a local copy."""
 
     def __init__(self, directory: Path | None, offline: bool):
         if offline and directory is None:
             raise CheckError("--offline needs --index-dir")
         self.directory = directory
         self.offline = offline
+        parsed = urlparse(INDEX)
+        self._host = parsed.netloc
+        self._base_path = parsed.path.rstrip("/")
+        self._ssl_context = ssl.create_default_context()
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._conns: list[http.client.HTTPSConnection] = []
+
+    def _connection(self) -> http.client.HTTPSConnection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = http.client.HTTPSConnection(self._host, timeout=30, context=self._ssl_context)
+            self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
+        return conn
+
+    def _reset_connection(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._local.conn = None
+
+    def close(self) -> None:
+        with self._conns_lock:
+            for conn in self._conns:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            self._conns.clear()
 
     def _download(self, name: str) -> str:
-        request = urllib.request.Request(
-            f"{INDEX}/{index_path(name)}", headers={"User-Agent": "broscribe-check-publish-age"})
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return response.read().decode()
-        except urllib.error.HTTPError as error:
-            if error.code == 404:
+        path = f"{self._base_path}/{index_path(name)}"
+        headers = {"User-Agent": USER_AGENT, "Connection": "keep-alive"}
+        last_error: str | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                conn = self._connection()
+                conn.request("GET", path, headers=headers)
+                response = conn.getresponse()
+                body = response.read()
+                status = response.status
+                retry_after = response.getheader("Retry-After")
+            except (http.client.HTTPException, TimeoutError, OSError) as error:
+                self._reset_connection()
+                last_error = f"cannot read the crates.io index for {name}: {error}"
+                if attempt + 1 < MAX_ATTEMPTS:
+                    time.sleep(min(2.0 ** attempt, 8.0))
+                    continue
+                raise CheckError(last_error) from None
+            if status == 404:
                 return ""
-            raise CheckError(f"index.crates.io returned HTTP {error.code} for {name}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise CheckError(f"cannot read the crates.io index for {name}: {error}") from None
+            if status == 200:
+                return body.decode("utf-8")
+            if status in RETRYABLE_STATUSES and attempt + 1 < MAX_ATTEMPTS:
+                delay = min(2.0 ** attempt, 8.0)
+                if retry_after and retry_after.isdigit():
+                    delay = min(float(retry_after), 30.0)
+                if status >= 500:
+                    self._reset_connection()
+                time.sleep(delay)
+                continue
+            raise CheckError(f"index.crates.io returned HTTP {status} for {name}")
+        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
 
     def versions(self, name: str) -> list[dict]:
         local = self.directory / index_path(name) if self.directory else None
         if self.offline:
             if not local.is_file():
                 raise CheckError(f"offline: no index file for {name} at {local}")
-            text = local.read_text()
+            text = local.read_text(encoding="utf-8")
         else:
             text = self._download(name)
             if local is not None:
                 local.parent.mkdir(parents=True, exist_ok=True)
-                local.write_text(text)
+                fd, tmp_name = tempfile.mkstemp(prefix=".index.", dir=local.parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(text)
+                    os.replace(tmp_name, local)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
         try:
             return [json.loads(line) for line in text.splitlines() if line.strip()]
         except json.JSONDecodeError as error:
@@ -262,20 +335,65 @@ def lock_dependency_target(spec: str, versions_by_name: dict) -> tuple[str, str]
     return (name, versions[0]) if len(versions) == 1 else None
 
 
+def workspace_manifests(root: Path, workspace_toml: dict) -> list[Path]:
+    workspace = workspace_toml.get("workspace", {})
+    excluded = {
+        Path(p).resolve()
+        for pattern in workspace.get("exclude", [])
+        for p in glob.glob(str(root / pattern))
+    }
+    manifests = [root / "Cargo.toml"] if "package" in workspace_toml else []
+    for pattern in workspace.get("members", []):
+        for match in sorted(glob.glob(str(root / pattern))):
+            member_dir = Path(match).resolve()
+            if member_dir not in excluded:
+                manifests.append(member_dir / "Cargo.toml")
+    return manifests
+
+
+def allowed_local_packages(root: Path) -> set[str] | None:
+    """Package names permitted to appear with `source = None` in Cargo.lock."""
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file():
+        return None
+    try:
+        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise CheckError(f"{manifest}: {error}") from None
+    allowed: set[str] = set()
+    for path in workspace_manifests(root, workspace_toml):
+        if not path.is_file():
+            continue
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise CheckError(f"{path}: {error}") from None
+        if name := data.get("package", {}).get("name"):
+            allowed.add(name)
+    for key, spec in workspace_toml.get("patch", {}).get("crates-io", {}).items():
+        if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+            patch_dir = (root / spec["path"]).resolve()
+            if (patch_dir / "UPSTREAM.toml").is_file() and (patch_dir / "Cargo.toml").is_file():
+                try:
+                    data = tomllib.loads((patch_dir / "Cargo.toml").read_text(encoding="utf-8"))
+                except (OSError, tomllib.TOMLDecodeError) as error:
+                    raise CheckError(f"{patch_dir / 'Cargo.toml'}: {error}") from None
+                allowed.add(data.get("package", {}).get("name", key))
+    return allowed
+
+
 def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
     """Requirements the workspace manifests place on each crate: name -> [(member, req)]."""
     manifest = root / "Cargo.toml"
     if not manifest.is_file():
         return {}
     try:
-        workspace_toml = tomllib.loads(manifest.read_text())
-    except tomllib.TOMLDecodeError as error:
+        workspace_toml = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
         raise CheckError(f"{manifest}: {error}") from None
     workspace = workspace_toml.get("workspace", {})
     shared = workspace.get("dependencies", {})
-    manifests = [manifest] if "package" in workspace_toml else []
-    for pattern in workspace.get("members", []):
-        manifests += sorted(Path(p) / "Cargo.toml" for p in glob.glob(str(root / pattern)))
+    manifests = workspace_manifests(root, workspace_toml)
     out: dict[str, list[tuple[str, str]]] = {}
 
     def add(member: str, key: str, spec) -> None:
@@ -290,7 +408,10 @@ def member_requirements(root: Path) -> dict[str, list[tuple[str, str]]]:
     for path in manifests:
         if not path.is_file():
             continue
-        data = tomllib.loads(path.read_text())
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise CheckError(f"{path}: {error}") from None
         member = data.get("package", {}).get("name", str(path.parent))
         tables = [data] + list(data.get("target", {}).values())
         for table in tables:
@@ -387,11 +508,13 @@ def read_age_exceptions() -> dict[tuple[str, str], datetime]:
 
 def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> tuple[list[str], int, list[str]]:
     try:
-        lock = tomllib.loads(lockfile.read_text())
+        lock = tomllib.loads(lockfile.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise CheckError(f"cannot read {lockfile}: {error}") from None
     packages = lock.get("package", [])
     cutoff = now - timedelta(days=min_age_days)
+    root = lockfile.resolve().parent
+    local_allowed = allowed_local_packages(root)
 
     problems: list[str] = []
     applied: list[str] = []
@@ -407,7 +530,11 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
     for pkg in packages:
         source = pkg.get("source")
         if source is None:
-            continue  # workspace member or path dependency
+            if local_allowed is not None and pkg["name"] not in local_allowed:
+                problems.append(
+                    f"{pkg['name']} {pkg['version']}: unreviewed local/path dependency "
+                    f"(neither a workspace member nor a third_party patch with UPSTREAM.toml)")
+            continue
         if source.startswith("git+"):
             problems.append(f"{pkg['name']} {pkg['version']}: git dependency ({source}); not allowed")
         elif source.startswith(CRATES_IO_SOURCES):
@@ -416,13 +543,16 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
             problems.append(f"{pkg['name']} {pkg['version']}: unknown source {source}")
 
     names = sorted({pkg["name"] for pkg in registry})
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        index_entries = dict(zip(names, pool.map(index.versions, names)))
+    try:
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            index_entries = dict(zip(names, pool.map(index.versions, names)))
+    finally:
+        index.close()
 
     versions_by_name: dict[str, list[str]] = {}
     for pkg in packages:
         versions_by_name.setdefault(pkg["name"], []).append(pkg["version"])
-    members = member_requirements(lockfile.resolve().parent)
+    members = member_requirements(root)
 
     for pkg in registry:
         name, version = pkg["name"], pkg["version"]
@@ -430,6 +560,13 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
         entry = entries.get(version)
         if entry is None:
             problems.append(f"{name} {version}: not found in the crates.io index")
+            continue
+        locked_checksum = pkg.get("checksum")
+        index_checksum = entry.get("cksum")
+        if locked_checksum and index_checksum and locked_checksum != index_checksum:
+            problems.append(
+                f"{name} {version}: Cargo.lock checksum ({locked_checksum[:12]}…) "
+                f"differs from crates.io index ({index_checksum[:12]}…)")
             continue
         when = published(entry)
         too_new = when is not None and when > cutoff

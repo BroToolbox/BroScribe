@@ -190,6 +190,49 @@ class PublishAgeTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(age.main(["Cargo.lock", "--offline"]), 2)
 
+    def test_checksum_mismatch_against_sparse_index_fails(self):
+        fx = Fixture(
+            self,
+            {"widget": "1"},
+            [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
+            {"widget": [entry("1.2.3")]},
+        )
+        text = fx.lock.read_text(encoding="utf-8") + 'checksum = "' + "f" * 64 + '"\n'
+        fx.lock.write_text(text, encoding="utf-8")
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Cargo.lock checksum", out)
+
+    def test_unreviewed_local_path_dependency_is_rejected(self):
+        fx = Fixture(
+            self,
+            {},
+            [app_on(), {"name": "rogue-local", "version": "0.1.0", "source": None}],
+            {},
+        )
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("unreviewed local/path dependency", out)
+
+    def test_repo_hygiene_rejects_private_env_and_key_files(self):
+        hygiene = load_script("check-repo-hygiene.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notes.private.md").write_text("secret", encoding="utf-8")
+            (root / ".env").write_text("TOKEN=1", encoding="utf-8")
+            (root / ".env.example").write_text("TOKEN=", encoding="utf-8")
+            (root / "cert.p12").write_bytes(b"der")
+            (root / "leak.txt").write_text("-----BEGIN PRIVATE KEY-----\nabc\n", encoding="utf-8")
+            problems = hygiene.check_files(
+                root,
+                ["notes.private.md", ".env", ".env.example", "cert.p12", "leak.txt"],
+            )
+            self.assertEqual(len(problems), 4, problems)
+            self.assertTrue(any("notes.private.md" in p for p in problems))
+            self.assertTrue(any(".env:" in p for p in problems))
+            self.assertTrue(any("cert.p12" in p for p in problems))
+            self.assertTrue(any("leak.txt" in p for p in problems))
+
 
 class RequirementTests(unittest.TestCase):
     def matches(self, req, version):

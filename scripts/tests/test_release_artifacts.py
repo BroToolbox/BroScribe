@@ -450,6 +450,7 @@ class VerifierTests(unittest.TestCase):
         deep = "BroScribe.app/" + "/".join(["d"] * 64) + "/f"
         cases = {
             "AppleDouble file": ("BroScribe.app/Contents/._Info.plist", "unsafe path component"),
+            "DS_Store file": ("BroScribe.app/Contents/.DS_Store", "unsafe path component"),
             "AppleDouble folder": ("BroScribe.app/__MACOSX/x", "unsafe path component"),
             "top-level __MACOSX": ("__MACOSX/BroScribe.app/._x", "outside the archive root"),
             "other root": ("Other.app/x", "outside the archive root"),

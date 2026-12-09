@@ -129,10 +129,25 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def check_bundle(bundle: Bundle, forbid: list[str], require_complete: bool) -> list[str]:
+def check_bundle(bundle: Bundle, forbid: list[str], require_complete: bool, *,
+                 strict_layout: bool = False) -> list[str]:
     problems = [f"missing {name}" for name in REQUIRED if name not in bundle.files]
     problems += [f"{name} must not ship: the daemon runs only from the login-item helper"
                  for name in FORBIDDEN if name in bundle.files]
+    for name in sorted(bundle.files):
+        parts = name.split("/")
+        if any(part == ".DS_Store" or part.startswith("._") or part == "__MACOSX" for part in parts):
+            problems.append(f"{name} contains macOS Finder/AppleDouble metadata")
+        if ".private." in name.casefold():
+            problems.append(f"{name} matches forbidden *.private.* pattern")
+    if strict_layout:
+        history = json.loads((Path(__file__).resolve().parents[1] /
+                              "crates/broscribe-platform/src/release_layouts.json").read_text(encoding="utf-8"))
+        allowed = set().union(*(set(layout) for layout in history["macos"]))
+        allowed.add("Contents/CodeResources")
+        extra = sorted(set(bundle.files) - allowed)
+        if extra:
+            problems.append("unexpected files outside release_layouts.json: " + ", ".join(extra[:10]))
     if problems:
         return problems
 
@@ -231,7 +246,7 @@ FORBIDDEN_NAME_BYTES = set(b'\\:*?"<>|')
 
 def valid_component(part: str) -> bool:
     """archive.rs `valid_component` for an ASCII path component."""
-    return (part not in ("", ".", "..", "__MACOSX")
+    return (part not in ("", ".", "..", "__MACOSX", ".DS_Store")
             and not part.startswith("._")
             and not part.endswith((".", " "))
             and not any(b < 0x20 or b == 0x7F or b in FORBIDDEN_NAME_BYTES for b in part.encode("ascii")))
@@ -366,24 +381,28 @@ def archive_layout(archive: zipfile.ZipFile) -> tuple[list[str], int, int]:
     return problems, len(infos), installed
 
 
-def check_checksum(artifact: Path, provenance: Path | None) -> list[str]:
+def check_checksum(artifact: Path, provenance: Path | None,
+                   counts: tuple[int, int] | None = None) -> list[str]:
     problems = []
     actual = sha256_file(artifact)
     sidecar = artifact.with_name(artifact.name + ".sha256")
     if sidecar.is_file():
-        expected = sidecar.read_text().split()
+        expected = sidecar.read_text(encoding="utf-8").split()
         if expected != [actual, artifact.name]:
             problems.append(f"{sidecar.name} does not match {artifact.name}")
     elif provenance is None:
         problems.append(f"no {sidecar.name} or --provenance to check {artifact.name} against")
     if provenance is not None:
-        record = json.loads(provenance.read_text())
+        record = json.loads(provenance.read_text(encoding="utf-8"))
         if record.get("artifact", {}).get("sha256") != actual:
             problems.append("provenance artifact SHA-256 does not match")
         if record.get("artifact", {}).get("size") != artifact.stat().st_size:
             problems.append("provenance artifact size does not match")
-        with zipfile.ZipFile(artifact) as archive:
-            _, entries, installed = archive_layout(archive)
+        if counts is None:
+            with zipfile.ZipFile(artifact) as archive:
+                _, entries, installed = archive_layout(archive)
+        else:
+            entries, installed = counts
         if (record.get("artifact", {}).get("entries"), record.get("artifact", {}).get("installed_size")) \
                 != (entries, installed):
             problems.append("provenance entry count or installed size does not match the archive")
@@ -810,6 +829,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--forbid", action="append", default=[])
     parser.add_argument("--codesign", action="store_true")
     parser.add_argument("--require-stapled", action="store_true")
+    parser.add_argument("--strict-layout", action="store_true",
+                        help="reject bundle files not listed in release_layouts.json")
     parser.add_argument("--symbols", action="store_true",
                         help="check a symbols folder/ZIP, including non-DWARF files")
     args = parser.parse_args(argv)
@@ -833,19 +854,35 @@ def main(argv: list[str] | None = None) -> int:
             problems = check_symbols(args.artifact, forbid)
         else:
             bundle = Bundle(args.artifact)
-            problems = check_bundle(bundle, forbid, args.require_complete_licences)
+            problems = check_bundle(bundle, forbid, args.require_complete_licences,
+                                    strict_layout=args.strict_layout)
             if bundle.zip is not None:
-                problems += archive_layout(bundle.zip)[0]
-                problems += check_checksum(args.artifact, args.provenance)
+                layout_problems, entries, installed = archive_layout(bundle.zip)
+                problems += layout_problems
+                problems += check_checksum(args.artifact, args.provenance, counts=(entries, installed))
                 if args.provenance is not None:
                     raw = args.provenance.read_bytes()
                     if forbidden_paths(forbid)(raw):
                         problems.append("provenance embeds a forbidden builder or home path")
                     record = json.loads(raw)
                     info = plistlib.loads(bundle.read("Contents/Info.plist"))
+                    build = json.loads(bundle.read("Contents/Resources/build-info.json"))
                     if (record.get("version"), str(record.get("build"))) != (
                             info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")):
                         problems.append("provenance version/build does not match Info.plist")
+                    if record.get("target") != build.get("target"):
+                        problems.append("provenance target does not match build-info.json")
+                    if record.get("bundle_identifier") != info.get("CFBundleIdentifier"):
+                        problems.append("provenance bundle_identifier does not match Info.plist")
+                    inv_sha = hashlib.sha256(bundle.read("Contents/Resources/third-party-inventory.json")).hexdigest()
+                    if record.get("third_party_inventory_sha256") != inv_sha:
+                        problems.append("provenance third_party_inventory_sha256 does not match the bundle")
+                    if record.get("git", {}).get("dirty") is not False:
+                        problems.append("provenance git.dirty must be false")
+                    if args.require_stapled:
+                        notary = record.get("notarization") or {}
+                        if notary.get("status") != "Accepted" or notary.get("stapled") is not True:
+                            problems.append("provenance notarization must be Accepted and stapled")
             problems += check_native(args.artifact, args.codesign, args.require_stapled)
     except (ValueError, OSError, KeyError, json.JSONDecodeError, plistlib.InvalidFileException,
             zipfile.BadZipFile, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -64,9 +65,12 @@ def find_bash(windows: bool) -> str:
     return str(Path(bash).resolve())
 
 
-def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: str) -> None:
+def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: str, *,
+                 source_date_epoch: str | None = None) -> None:
     windows = "windows" in target
     env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir), "CARGO_PROFILE_RELEASE_STRIP": "debuginfo"}
+    if source_date_epoch and "SOURCE_DATE_EPOCH" not in env:
+        env["SOURCE_DATE_EPOCH"] = source_date_epoch
     target_key = target.replace("-", "_")
     for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", f"CARGO_TARGET_{target_key.upper()}_RUSTFLAGS"):
         if name in env:
@@ -85,7 +89,7 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         flags = list(dict.fromkeys(
             f"--remap-path-prefix={path}=/{label}" for label, source in spellings
             for path in (str(source), source.as_posix())))
-        flags += ["-Clink-arg=/PDBALTPATH:%_PDB%"]
+        flags += ["-Clink-arg=/PDBALTPATH:%_PDB%", "-Clink-arg=/Brepro"]
         if any(re.search(r"""[\s'"%;]""", str(path)) for _, path in spellings):
             raise ValueError("Windows C/C++ path trimming requires build paths without whitespace, quotes, percent signs or semicolons")
         trim_flags = [f"/d1trimfile:{path}" for _, source in spellings
@@ -96,12 +100,32 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         maps = shlex.join(trim_flags) if shell_escaped else " ".join(trim_flags)
     else:
         flags += ["-Clink-arg=-Wl,-rpath,$ORIGIN"]
+        if shutil.which("ld.lld"):
+            flags += ["-Clink-arg=-fuse-ld=lld"]
         if any(not re.fullmatch(r"/[A-Za-z0-9._/+@,-]+", str(path)) for _, path in spellings):
             raise ValueError("Linux build paths must allow unquoted C/C++ prefix-map flags")
         maps = " ".join(f"-ffile-prefix-map={source}=/{label}" for label, source in spellings)
     for language in ("CFLAGS", "CXXFLAGS"):
         name = f"{language}_{target_key}"
         env[name] = " ".join(value for value in (env.get(name), maps) if value)
+    # Invalidate stale whisper-rs-sys CMake outputs whenever native compiler
+    # prefix-map flags change (mirrors bundle-macos.sh).
+    stamp_payload = json.dumps({
+        "target": target,
+        "cflags": env.get(f"CFLAGS_{target_key}", ""),
+        "cxxflags": env.get(f"CXXFLAGS_{target_key}", ""),
+        "source_date_epoch": env.get("SOURCE_DATE_EPOCH", ""),
+    }, sort_keys=True).encode("utf-8")
+    native_stamp = hashlib.sha256(stamp_payload).hexdigest()
+    stamp_file = None
+    if isinstance(target_dir, Path):
+        release_dir = target_dir / target / "release"
+        stamp_file = release_dir / ".broscribe-native-build-flags"
+        if not stamp_file.is_file() or stamp_file.read_text(encoding="utf-8").strip() != native_stamp:
+            build_dir = release_dir / "build"
+            if build_dir.is_dir():
+                for child in build_dir.glob("whisper-rs-sys*"):
+                    shutil.rmtree(child, ignore_errors=True)
     # --config appends these to the repository's MSVC +crt-static rustflags.
     # RUSTFLAGS would discard that required target policy. The flags go in a
     # file: Git Bash's argument parser turns the escaped backslashes of an
@@ -116,6 +140,9 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         run(bash, "scripts/build-target.sh", target, "build", "--locked", "--release",
             "--config", config.as_posix(),
             *(arg for package in packages for arg in ("-p", package)), env=env)
+    if stamp_file is not None:
+        stamp_file.parent.mkdir(parents=True, exist_ok=True)
+        stamp_file.write_text(native_stamp + "\n", encoding="utf-8")
 
 
 def check_windows_imports(release_dir: Path) -> None:
@@ -199,7 +226,8 @@ def write_archive(artifact: Path, files: dict, linux: bool) -> tuple[int, int]:
     return len(files), installed
 
 
-def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list[str]) -> Path:
+def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list[str],
+                  signing: dict | None = None, max_glibc: tuple[int, ...] | None = None) -> Path:
     suffix = TARGETS[build["target"]][1]
     linux = suffix.startswith("linux-")
     stem = f"BroScribe-{build['version']}-{build['build']}-{suffix}"
@@ -211,13 +239,50 @@ def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list
         if record["git"]["commit"] != build["git"]["commit"] and record["build"] >= build["build"]:
             raise ValueError(f"build number must increase over {previous.name}")
     entries, installed = write_archive(artifact, files, linux)
-    record = artifact_record(artifact, build, files["third-party-inventory.json"][0], entries, installed)
+    record = artifact_record(artifact, build, files["third-party-inventory.json"][0], entries, installed,
+                             signing=signing)
     provenance.write_bytes(json_bytes(record))
     sidecar.write_bytes(f"{record['artifact']['sha256']}  {artifact.name}\n".encode())
-    verifier.verify(artifact, provenance, forbid, target_dir=dist.parent)
+    verifier.verify(artifact, provenance, forbid, target_dir=dist.parent, max_glibc=max_glibc)
     for path in (sidecar, provenance, artifact):
         path.replace(dist / path.name)
     return dist / artifact.name
+
+
+def resolve_build_number() -> str:
+    if explicit := os.environ.get("BROSCRIBE_BUILD_NUMBER"):
+        return explicit
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    if output("git", "rev-parse", "--is-shallow-repository", env=env) == "true":
+        raise ValueError("shallow clone cannot compute a monotonic build number; set BROSCRIBE_BUILD_NUMBER")
+    return output("git", "rev-list", "--count", "HEAD", env=env)
+
+
+def archive_debug_symbols(release_dir: Path, dist: Path, build: dict) -> Path | None:
+    """Archive split debug symbols (.pdb on Windows, .dwp on Linux) if present."""
+    suffix = TARGETS[build["target"]][1]
+    ext = ".dwp" if suffix.startswith("linux-") else ".pdb"
+    found = []
+    for name in BINARIES:
+        candidates = [release_dir / f"{name}{ext}", release_dir / f"{name.replace('-', '_')}{ext}"]
+        for path in candidates:
+            if path.is_file():
+                found.append(path)
+                break
+    if not found:
+        return None
+    symbols_dir = dist / "symbols"
+    symbols_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = symbols_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}.zip"
+    with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(found, key=lambda p: p.name):
+            info = zipfile.ZipInfo(path.name)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | 0o644) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with path.open("rb") as handle, archive.open(info, "w") as member:
+                shutil.copyfileobj(handle, member, length=1 << 20)
+    return archive_path
 
 
 def package(args) -> None:
@@ -234,17 +299,19 @@ def package(args) -> None:
     lib_dir, archive, sha256 = pinned_library(args.target, bash)
     build = metadata.build_info(SimpleNamespace(
         version=tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"],
-        build=os.environ.get("BROSCRIBE_BUILD_NUMBER") or output("git", "rev-list", "--count", "HEAD"),
+        build=resolve_build_number(),
         target=args.target, profile="release", git_commit=commit, git_dirty="false",
         rustc=output("rustc", "--version"), cargo=output("cargo", "--version"), cargo_lock=cwd_lock,
         sherpa_archive=archive, sherpa_sha256=sha256,
-        copyright=next(line for line in (REPO / "NOTICE").read_text().splitlines() if line.startswith("Copyright ")),
+        copyright=next(line for line in (REPO / "NOTICE").read_text(encoding="utf-8").splitlines() if line.startswith("Copyright ")),
     ))
     release_dir = target_dir / args.target / "release"
     receipt = release_dir / ".broscribe-release-build.json"
     if not args.package_only:
         receipt.unlink(missing_ok=True)
-        build_native(args.target, target_dir, remaps, bash)
+        epoch = output("git", "show", "-s", "--format=%ct", "HEAD",
+                       env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+        build_native(args.target, target_dir, remaps, bash, source_date_epoch=epoch)
     if clean_commit() != commit:
         raise ValueError("checkout changed during the release build")
     if args.package_only:
@@ -256,16 +323,26 @@ def package(args) -> None:
         return
     if args.target.endswith("-windows-msvc"):
         check_windows_imports(release_dir)
+    signing = json_object(args.signing_json.read_bytes()) if args.signing_json else None
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".broscribe-package-", dir=dist) as tmp:
         work = Path(tmp)
-        run(sys.executable, "scripts/third-party-notices.py", "--target", args.target, "--out-dir", str(work),
-            "--native-lib-dir", str(lib_dir), env={**os.environ, "PYTHONUTF8": "1"})
+        notices_cmd = [
+            sys.executable, "scripts/third-party-notices.py", "--target", args.target,
+            "--out-dir", str(work), "--native-lib-dir", str(lib_dir),
+        ]
+        if args.sbom_out:
+            notices_cmd += ["--sbom-spdx", str(args.sbom_out)]
+        run(*notices_cmd, env={**os.environ, "PYTHONUTF8": "1"})
         files = payload(release_dir, work, build, args.target.endswith("-linux-gnu"))
         if clean_commit() != commit:
             raise ValueError("checkout changed during licence generation")
-        print(write_release(dist, work, build, files,
-                            [*builder_paths(TARGETS[args.target][0], remaps), *args.forbid]))
+        max_glibc = verifier.parse_glibc(args.max_glibc) if args.max_glibc else None
+        artifact = write_release(dist, work, build, files,
+                                 [*builder_paths(TARGETS[args.target][0], remaps), *args.forbid],
+                                 signing=signing, max_glibc=max_glibc)
+        archive_debug_symbols(release_dir, dist, build)
+        print(artifact)
 
 
 def main() -> int:
@@ -273,6 +350,9 @@ def main() -> int:
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--forbid", action="append", default=[])
+    parser.add_argument("--signing-json", type=Path, help="optional Authenticode signing metadata for provenance")
+    parser.add_argument("--sbom-out", type=Path, help="optional path to write an SPDX 2.3 JSON SBOM")
+    parser.add_argument("--max-glibc", help="fail if a Linux binary requires a newer GLIBC_X.Y symbol")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--build-only", action="store_true", help="build first for optional Authenticode signing")
     mode.add_argument("--package-only", action="store_true", help="package outputs from --build-only")

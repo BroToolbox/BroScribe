@@ -327,6 +327,39 @@ class GenerateTests(unittest.TestCase):
                                      "--metadata", str(metadata)])
             self.assertEqual(code, 2)
 
+    def test_spdx_sbom_output_and_stale_reviewed_text_rejection(self):
+        ws = Workspace(self)
+        alpha = ws.crate("alpha", "MIT", {"LICENSE": MIT_TEXT}, version="1.0.0")
+        ws.depend(ws.app, alpha)
+        with tempfile.TemporaryDirectory() as out_dir:
+            out = Path(out_dir)
+            sbom_path = out / "broscribe.spdx.json"
+            code, messages = notices.generate(
+                ws.metadata(), "aarch64-apple-darwin", out,
+                notices.Policy.load(ws.policy), ws.native, None, True, APACHE,
+                sbom_spdx=sbom_path,
+            )
+            self.assertEqual(code, 0, messages)
+            sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+            self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
+            self.assertTrue(any(p["name"] == "alpha" and p["versionInfo"] == "1.0.0" for p in sbom["packages"]))
+            # Add a stale [[text]] entry for alpha 0.9.0 when only alpha 1.0.0 is present.
+            review = ws.root / "alpha.txt"
+            review.write_text(MIT_TEXT, encoding="utf-8")
+            sha = hashlib.sha256(MIT_TEXT.encode("utf-8")).hexdigest()
+            ws.policy.write_text(
+                ws.policy.read_text(encoding="utf-8")
+                + f'\n[[text]]\nname = "alpha"\nversion = "0.9.0"\nlicense = "MIT"\n'
+                  f'file = "{review.name}"\nsha256 = "{sha}"\nevidence = "stale"\n',
+                encoding="utf-8",
+            )
+            code, messages = notices.generate(
+                ws.metadata(), "aarch64-apple-darwin", out,
+                notices.Policy.load(ws.policy), ws.native, None, True, APACHE,
+            )
+            self.assertEqual(code, 1)
+            self.assertTrue(any("stale reviewed [[text]]" in m for m in messages), messages)
+
 
 if __name__ == "__main__":
     unittest.main()

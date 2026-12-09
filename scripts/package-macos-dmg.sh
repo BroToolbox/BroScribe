@@ -99,7 +99,7 @@ mkdir "$out"
 if [[ "$unsigned" == true ]]; then
     name="$name-unsigned"
     zip="$out/$name.zip"
-    ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$zip"
+    ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent "$app" "$zip"
 else
     zip="$dist/$name.zip"
     if [[ ! -f "$zip" ]]; then echo "Missing $zip; scripts/notarize-macos.sh writes it first." >&2; exit 1; fi
@@ -141,14 +141,15 @@ if [[ "$unsigned" == true ]]; then
     exit 0
 fi
 
-codesign --force --sign "$identity" --timestamp "$dmg"
+retry_cmd "${BROSCRIBE_CODESIGN_ATTEMPTS:-3}" "${BROSCRIBE_CODESIGN_BACKOFF:-5}" \
+    codesign --force --sign "$identity" --timestamp "$dmg"
 codesign --verify --strict --verbose=2 "$dmg"
 
 notarize_and_log "$dmg" "disk image notarization" notarization-dmg \
     "$work" "$dist" "$repo" "$target_dir" "$notary_wall" "$notary_timeout" "${notary_auth[@]}"
 submission="$NOTARY_SUBMISSION"
 
-xcrun stapler staple "$dmg"
+staple_with_retry "$dmg"
 xcrun stapler validate "$dmg"
 # Checksummed only once stapled: stapling changes the file.
 (cd "$out" && shasum -a 256 "$name.dmg" >"$name.dmg.sha256")

@@ -465,7 +465,7 @@ class DesktopArtifacts(unittest.TestCase):
                 rustflags = tomllib.loads(self.rustflags_config)["target"][WINDOWS]["rustflags"]
                 for _, root in build_root_spellings(roots):
                     self.assertIn(f"--remap-path-prefix={root}=/{_}", rustflags)
-                self.assertEqual(rustflags[-1], "-Clink-arg=/PDBALTPATH:%_PDB%")
+                self.assertEqual(rustflags[-2:], ["-Clink-arg=/PDBALTPATH:%_PDB%", "-Clink-arg=/Brepro"])
                 linker = tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"]
                 self.assertEqual(linker, str(self.msvc / "link.exe"))
                 forwarded = run.call_args.kwargs["env"]
@@ -702,3 +702,35 @@ class DesktopArtifacts(unittest.TestCase):
         obsolete = subprocess.run([*command, "--upgrade"], env=env, capture_output=True, text=True)
         self.assertEqual(2, obsolete.returncode)
         self.assertIn("Usage: install.sh", obsolete.stderr)
+
+    def test_pe_import_directory_rejects_unshipped_runtime_dlls(self):
+        def make_pe_with_dll(dll_name: bytes) -> bytes:
+            buf = bytearray(0x400)
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 60, 0x80)
+            opt_size = 240
+            struct.pack_into("<4sHHIIIHH", buf, 0x80, b"PE\0\0", 0x8664, 1, 0, 0, 0, opt_size, 2)
+            opt = 0x80 + 24
+            struct.pack_into("<H", buf, opt, 0x20B)
+            struct.pack_into("<I", buf, opt + 108, 16)
+            # Import directory at RVA 0x2000, size 40
+            struct.pack_into("<II", buf, opt + 112 + 8, 0x2000, 40)
+            sect = opt + opt_size
+            # Section: vaddr=0x2000, vsize=0x200, raw_size=0x200, raw_ptr=0x200
+            struct.pack_into("<8sIIII", buf, sect, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x200)
+            # Import descriptor at raw 0x200 -> DLL name at RVA 0x2040 (raw 0x240)
+            struct.pack_into("<IIIII", buf, 0x200, 0x2080, 0, 0, 0x2040, 0x2090)
+            buf[0x240:0x240 + len(dll_name) + 1] = dll_name + b"\0"
+            return bytes(buf)
+
+        verify.check_pe(make_pe_with_dll(b"KERNEL32.dll"))
+        for bad in (b"VCRUNTIME140.dll", b"sherpa-onnx-c-api.dll", b"onnxruntime.dll", b"ucrtbase.dll"):
+            with self.subTest(dll=bad):
+                with self.assertRaisesRegex(ValueError, "unshipped runtime DLL"):
+                    verify.check_pe(make_pe_with_dll(bad))
+
+    def test_elf_max_glibc_rejects_newer_symbol_versions(self):
+        binary = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39\0GLIBC_2.40")
+        verify.elf_runpath(binary, 62, max_glibc=(2, 40))
+        with self.assertRaisesRegex(ValueError, "GLIBC_2.40"):
+            verify.elf_runpath(binary, 62, max_glibc=(2, 39))

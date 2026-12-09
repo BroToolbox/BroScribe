@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Helpers sourced by the build scripts; never executed directly.
 
 # Fails unless the active Cargo is at least 1.100, the first release that
@@ -72,6 +73,31 @@ except subprocess.TimeoutExpired:
     sys.exit(124)' "$@"
 }
 
+# Runs a command up to $1 times with $2*attempt second pause between transient failures.
+retry_cmd() {
+  local max_attempts="$1" base_delay="$2"
+  shift 2
+  local attempt=1
+  while true; do
+    if "$@"; then
+      return 0
+    fi
+    local status=$?
+    if (( attempt >= max_attempts )); then
+      return "$status"
+    fi
+    local wait_s=$((base_delay * attempt))
+    echo "command failed (exit $status); retrying ($attempt/$max_attempts) in ${wait_s}s: $1" >&2
+    sleep "$wait_s"
+    attempt=$((attempt + 1))
+  done
+}
+
+# Retries `xcrun stapler staple` to absorb Apple CloudKit ticket propagation lag.
+staple_with_retry() {
+  retry_cmd "${BROSCRIBE_STAPLE_ATTEMPTS:-5}" "${BROSCRIBE_STAPLE_BACKOFF:-10}" xcrun stapler staple "$1"
+}
+
 # Accepts a Developer ID Application name or a 40-hex certificate SHA-1
 # selector (matching codesign and sign-macos.sh).
 is_distribution_sign_identity() {
@@ -86,34 +112,65 @@ notarize_and_log() {
   local artifact="$1" label="$2" log_prefix="$3" work="$4" dist="$5" repo="$6" target_dir="$7" wall="$8" timeout="$9"
   shift 9
   local notary_auth=("$@")
-  local submit_status submission status
-  set +e
-  bounded "$wall" xcrun notarytool submit "$artifact" "${notary_auth[@]}" --wait --timeout "$timeout" \
-    --output-format json >"$work/submit.json"
-  submit_status=$?
-  set -e
-  submission="$(python3 -c 'import json, sys
+  local max_attempts="${BROSCRIBE_NOTARY_SUBMIT_ATTEMPTS:-3}"
+  local retry_delay="${BROSCRIBE_NOTARY_RETRY_DELAY:-15}"
+  local attempt=1 submit_status=1 submission="" status=""
+  while true; do
+    rm -f "$work/submit.json"
+    set +e
+    bounded "$wall" xcrun notarytool submit "$artifact" "${notary_auth[@]}" --wait --timeout "$timeout" \
+      --output-format json >"$work/submit.json"
+    submit_status=$?
+    set -e
+    submission="$(python3 -c 'import json, sys
 try:
     print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
 except (OSError, ValueError):
     print("")' "$work/submit.json" id)"
-  status="$(python3 -c 'import json, sys
+    status="$(python3 -c 'import json, sys
 try:
     print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
 except (OSError, ValueError):
     print("")' "$work/submit.json" status)"
+    if [[ "$status" == Accepted ]]; then
+      break
+    fi
+    # Retry only transient transport errors (non-timeout, no submission id or Apple status).
+    if [[ $submit_status -ne 124 && -z "$submission" && -z "$status" && $attempt -lt $max_attempts ]]; then
+      local wait_s=$((retry_delay * attempt))
+      echo "${label} transport failure (exit ${submit_status}); retrying (${attempt}/${max_attempts}) in ${wait_s}s" >&2
+      sleep "$wait_s"
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
   if [[ "$status" != Accepted ]]; then
     echo "${label} ${status:-failed} (notarytool exit ${submit_status})" >&2
     if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
       if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
         local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
         if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
+        if [[ -n "${RUNNER_TEMP:-}" ]]; then redact+=(--redact "$RUNNER_TEMP"); fi
+        while IFS= read -r extra; do
+          [[ -n "$extra" ]] && redact+=(--redact "$extra")
+        done < <(python3 - "$repo" "$target_dir" <<'PY' 2>/dev/null || true
+import sys
+from pathlib import Path
+repo, target = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(repo / "scripts"))
+from desktop_artifacts import build_roots, build_root_spellings
+for _, p in build_root_spellings(build_roots(target_dir=target, repo_dir=repo)):
+    print(p)
+PY
+        )
         mkdir -p "$dist"
         chmod 700 "$dist"
         local log="$dist/${log_prefix}-${submission}.log"
         python3 "$repo/scripts/release-metadata.py" notary-log \
           --in "$work/notary-log.json" --out "$log" "${redact[@]}"
         echo "sanitized notarization log: $log" >&2
+        cat "$log" >&2
       else
         echo "could not retrieve the notarization log for submission $submission" >&2
       fi
@@ -122,6 +179,8 @@ except (OSError, ValueError):
     fi
     return 1
   fi
+  # shellcheck disable=SC2034
   NOTARY_SUBMISSION="$submission"
+  # shellcheck disable=SC2034
   NOTARY_STATUS="$status"
 }
