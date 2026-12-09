@@ -21,7 +21,9 @@ This builds as above, starts the screenshot desktop in a fresh, uniquely named
 container and removes it afterwards. The output folder gets exactly
 `library.png`, `meeting.png`, `meeting-dark.png`, `recording.png` (1280×800
 each, no PNG metadata) and `manifest.json` with the source commit and each
-image's file and pixel SHA-256. Logs and AT-SPI dumps go to
+image's file and pixel SHA-256. The images show Today, a saved meeting with
+its summary and transcript in light and dark mode, and the recording controls.
+Logs and AT-SPI dumps go to
 `/tmp/broscribe-shots.diagnostics` (or a second argument) and are never
 published; in CI they are uploaded as a separate short-lived
 `screenshots-diagnostics` artifact only when the capture fails.

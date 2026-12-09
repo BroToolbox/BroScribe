@@ -91,7 +91,10 @@ while True:
                 print(json.dumps(describe(node, depth)))
                 sys.exit(0)
     except GLib.Error as error:
-        if "Unknown object" not in str(error):
+        # A redraw can retire a node between walking the tree and reading it.
+        if not any(message in str(error) for message in (
+            "Unknown object", "The application no longer exists",
+        )):
             raise
     if time.monotonic() >= deadline:
         sys.exit(f"{args.action}: no matching node for PID {args.pid} ({args.name!r})")

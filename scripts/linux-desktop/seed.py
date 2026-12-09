@@ -150,11 +150,12 @@ def showcase():
         '[setup]\ncompleted_steps = ["assistant"]\n'
         '[updates]\nenabled = false\n'
     )
-    for person_id, name in show.PEOPLE.values():
+    for key, (person_id, name) in show.PEOPLE.items():
         person = library / "people" / person_id
         person.mkdir(parents=True)
         (person / "person.md").write_text(
             f'---\nid: {person_id}\nname: {name}\n'
+            f'is_self: {json.dumps(key == show.SELF)}\n'
             f'created_at: "2026-10-01T09:00:00+00:00"\n---\n\nInvented volunteer.\n'
         )
 

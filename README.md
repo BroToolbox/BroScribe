@@ -16,7 +16,7 @@ Transcription runs on your computer, and BroScribe never uploads your audio.
 > published but not yet verified on real desktops. You can also
 > [build it from source](#build-from-source).
 
-![The BroScribe library: recent meetings beside the selected meeting's speakers, talking time and AI summary](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/library.png)
+![BroScribe's Today view with recording controls, action items and recent meetings](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/library.png)
 
 ## How it works
 
@@ -48,7 +48,7 @@ reminder helps you tell people they are being recorded.
 
 ### 3. The call ends — BroScribe saves and transcribes it
 
-![A meeting transcript with each line attributed to a named speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
+![A meeting page with an AI summary beside the transcript, attributed by speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
 
 When BroScribe detects that a call has ended, you have 10 seconds to choose
 **Keep recording** before it saves. By default, a recording you start yourself
@@ -99,7 +99,7 @@ text or JSON.
   system's increased-contrast setting, labels for screen readers, a menu bar or
   tray icon and notifications.
 
-![The same transcript in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
+![The same meeting page in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
 
 *Screenshots: current development build on Linux (XFCE/X11) with invented data,
 updated by CI when the interface changes on `main`.*
