@@ -444,7 +444,7 @@ jobs:
           fi
 
       - name: Verify the Windows third-party licence inventory
-        if: matrix.lane == 'release build'
+        if: matrix.lane == 'clippy and tests'
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged

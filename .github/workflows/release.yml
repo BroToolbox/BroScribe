@@ -300,6 +300,10 @@ jobs:
           fi
           command -v cmake
           third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
+          # Pre-fetch all locked crates for this target (including workspace
+          # dev-dependencies) so offline `cargo metadata` in third-party-notices.py
+          # succeeds even though `build` runs in parallel with `verify`.
+          cargo fetch --locked --target "$RELEASE_TARGET"
 
       - name: Build unsigned macOS bundle
         if: runner.os == 'macOS'
