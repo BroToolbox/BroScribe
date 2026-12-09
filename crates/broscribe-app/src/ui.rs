@@ -587,7 +587,11 @@ impl MainWindow {
             people: None,
             review: None,
             actions: crate::views::actions::Surface::new(&state, window, cx),
-            activity: crate::views::activity::Surface::new(&state, window, cx),
+            activity: crate::views::activity::Surface::new(
+                &state,
+                recording_control.read(cx).focus.clone(),
+                cx,
+            ),
             search: crate::views::search::Surface::new(&state, window, cx),
             today: crate::views::today::Surface::new(&state, window, cx),
             last_route: None,
@@ -2624,6 +2628,15 @@ impl Render for MainWindow {
                     window.prevent_default();
                 }
             }));
+        // On a short desk, reserve the height of one large action and its
+        // focus ring for notices, and give the rest to the page below them.
+        let height = window.viewport_size().height;
+        let rem = window.rem_size();
+        let banner_height = if height < rem * 30. {
+            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
+        } else {
+            height / 3.
+        };
         let body = self
             .activity
             .track_content(div(), cx)
@@ -2636,7 +2649,7 @@ impl Render for MainWindow {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .max_h(window.viewport_size().height / 3.)
+                    .max_h(banner_height)
                     .when_some(
                         self.recording_confirmation_results.front().cloned(),
                         |shell, (title, result)| {
@@ -9496,7 +9509,7 @@ mod tests {
         }
     }
 
-    /// Round 13: the banner stack scrolls in a third of the window. With
+    /// Round 13: the banner stack has its own scroll area. With
     /// several banners at Largest in a short window, Tab and Shift+Tab reveal
     /// every banner action; the sidebar does the same for its sections.
     #[gpui::test]

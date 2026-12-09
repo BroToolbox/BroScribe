@@ -60,6 +60,7 @@ impl gpui::Render for ActionsView {
         // below its edge with no way to reach them (round 16; found when
         // the Tab-through tests moved into the real shell). The lists keep
         // a usable height and take the room the page leaves.
+        let short = window.viewport_size().height < window.rem_size() * 20.;
         let page = div()
             .id("actions-page")
             .role(Role::Group)
@@ -70,7 +71,9 @@ impl gpui::Render for ActionsView {
             .flex()
             .flex_col()
             .gap(kit::SPACE_4)
-            .p(kit::DESK_PADDING)
+            .px(kit::DESK_PADDING)
+            // Padding counts toward the scroll area's minimum height.
+            .py(if short { kit::SPACE_2 } else { kit::DESK_PADDING })
             .child(self.filters_bar(cx))
             .child(self.feedback(cx))
             .when(no_items, |page| {

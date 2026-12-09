@@ -29,10 +29,10 @@ pub struct Surface(Entity<ActivityToolbar>);
 impl Surface {
     pub fn new(
         state: &Entity<AppState>,
-        _window: &mut Window,
+        toolbar_fallback: FocusHandle,
         cx: &mut Context<MainWindow>,
     ) -> Self {
-        Self(cx.new(|cx| ActivityToolbar::new(state.clone(), cx)))
+        Self(cx.new(|cx| ActivityToolbar::new(state.clone(), toolbar_fallback, cx)))
     }
 
     pub fn sync(&mut self, route: &Route, window: &mut Window, cx: &mut Context<MainWindow>) {
@@ -93,6 +93,7 @@ struct ActivityToolbar {
     route: Route,
     events: model::JobEvents,
     opener: FocusHandle,
+    toolbar_fallback: FocusHandle,
     close_focus: FocusHandle,
     dismissal_focus: BTreeMap<String, FocusHandle>,
     discard_review_focus: BTreeMap<String, FocusHandle>,
@@ -105,7 +106,7 @@ struct ActivityToolbar {
 }
 
 impl ActivityToolbar {
-    fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    fn new(state: Entity<AppState>, toolbar_fallback: FocusHandle, cx: &mut Context<Self>) -> Self {
         let imports = ImportRuns::global(cx);
         let app = state.read(cx);
         let route = app.route().clone();
@@ -136,6 +137,7 @@ impl ActivityToolbar {
                 .within_content(content_bounds.clone()),
             content_bounds,
             opener,
+            toolbar_fallback,
             close_focus: cx.focus_handle(),
             dismissal_focus: BTreeMap::new(),
             discard_review_focus: BTreeMap::new(),
@@ -154,17 +156,8 @@ impl ActivityToolbar {
     }
 
     fn hide(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.popover.is_open(cx);
-        if open || self.opener.is_focused(window) {
-            self.popover.dismiss(window, cx);
-            let opener = self.opener.clone();
-            window.on_next_frame(move |window, cx| {
-                if opener.is_focused(window) || window.focused(cx).is_none() {
-                    // The opener has left the toolbar. GPUI advances from
-                    // a missing focus handle to the first installed tab stop.
-                    window.focus_next(cx);
-                }
-            });
+        if self.popover.is_open(cx) || self.opener.is_focused(window) {
+            self.popover.dismiss_to(&self.toolbar_fallback, window, cx);
         }
     }
 }

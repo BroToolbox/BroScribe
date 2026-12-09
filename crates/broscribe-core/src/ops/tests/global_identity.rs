@@ -291,11 +291,11 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
         fs::read(lib.person_dir(&pid(BIA)).join("enrollment").join(&sample)).unwrap(),
         b"synthetic"
     );
+    let canonical_dest = dest.canonicalize().unwrap();
+    let message = result.unwrap_err().to_string();
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains(&dest.display().to_string())
+        message.contains(&canonical_dest.display().to_string()),
+        "{message}"
     );
     fs::remove_file(&dest).unwrap();
     let out = with_index(&lib, |tx, index| {

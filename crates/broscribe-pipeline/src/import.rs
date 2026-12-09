@@ -2343,7 +2343,9 @@ fn stage_move(
                     })
                 })?
             } else {
-                prepared.publish(&store, &staged)?
+                // A Move may copy the source's read-only attribute. Keep this
+                // one-shot stage writable so it can be removed after commit.
+                prepared.publish_with(&store, &staged, |file, path| file.persist_noclobber(path))?
             }
         };
         let Some(identity) = published else {

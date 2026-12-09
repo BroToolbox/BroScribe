@@ -368,7 +368,7 @@ pub const RECORDING_LOCATIONS: &[ListedLocation] = &[
             ("broscribe-pipeline/src/worker.rs", "fn playback_job("),
             (
                 "broscribe-pipeline/src/worker.rs",
-                "fn playback_job_with_link(",
+                "fn playback_job_with_publication(",
             ),
             // Found for a removal through the ledgers that list them.
             ("broscribe-core/src/ledger/plan.rs", "pub fn plan_owner("),
@@ -2180,7 +2180,7 @@ mod tests {
             ),
             (
                 "broscribe-pipeline/src/worker.rs",
-                "fn playback_job_with_link(",
+                "fn playback_job_with_publication(",
             ),
             ("broscribe-platform/src/ffmpeg_encoder.rs", "fn encode("),
             (

@@ -56,7 +56,7 @@ pub(crate) use focus_harness::{
 pub(crate) use focus_ring::{control_focus_ring, focus_ring};
 pub(crate) use focus_scroll::{
     LIST_OVERDRAW, RING_OUTSET, ScrollArea, focus_context, focus_list_item, focus_target,
-    list_state, scroll_y, show_list_item, virtual_list, virtual_rows,
+    list_state, reveal_active_row_start, scroll_y, show_list_item, virtual_list, virtual_rows,
 };
 pub use layers::*;
 pub use layout::*;

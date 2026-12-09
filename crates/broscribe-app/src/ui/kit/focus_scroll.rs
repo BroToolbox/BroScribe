@@ -26,6 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::list_tab::{self, KitList, ListItem, ListTab, TabItems};
+use gpui::base::ElementExt as _;
 use gpui::{
     AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     InteractiveElement, Interactivity, IntoElement, LayoutId, ListState, ParentElement, Pixels,
@@ -173,6 +174,16 @@ pub(crate) fn focus_context(child: impl IntoElement) -> FocusScroll {
         },
         item: None,
     }
+}
+
+/// A list box that holds focus reveals the start of its active row.
+pub(crate) fn reveal_active_row_start(heading: Div) -> Div {
+    heading.on_prepaint(|bounds, _, _| {
+        let target = bounds.dilate(RING_OUTSET);
+        #[cfg(test)]
+        trace::target(target);
+        offer_target(target, None);
+    })
 }
 
 /// Reveal a nested focus target in a virtual list after the current frame.

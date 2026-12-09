@@ -7,7 +7,7 @@ use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, Styled as _, Subscription, Task, Window, div,
 };
 
@@ -202,6 +202,7 @@ impl Render for SidebarRecording {
 
 pub(super) struct RecordControl {
     state: Entity<AppState>,
+    pub(super) focus: FocusHandle,
     daemon: Option<Entity<DaemonClient>>,
     agent: Option<Entity<AgentStarter>>,
     agent_status: AgentStartStatus,
@@ -257,6 +258,7 @@ impl RecordControl {
         clock.update(cx, |clock, cx| clock.sync(&snapshot, cx));
         Self {
             state,
+            focus: cx.focus_handle(),
             daemon,
             agent,
             agent_status,
@@ -485,6 +487,7 @@ impl Render for RecordControl {
                     .gap_1()
                     .child(open_controls(
                         Button::new("toolbar-recording")
+                            .track_focus(&self.focus)
                             .ghost()
                             .accessibility_label(format!(
                                 "{label} · {elapsed} · show recording controls"
@@ -548,6 +551,7 @@ impl Render for RecordControl {
             // rather than the label (which the button draws first).
             layout = layout.child(
                 Button::new("toolbar-start")
+                    .track_focus(&self.focus)
                     .accessibility_label(words)
                     .child(kit::record_dot(false, held, cx))
                     .child(words)
