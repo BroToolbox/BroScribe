@@ -117,8 +117,42 @@ fi
 
 # Unpack beside the destination: the final mv is then a rename on the same
 # volume, not a copy of about 1 GB from the system temp drive (Windows CI).
+# Prefer parallel bzip2 decompressors when available (on Windows, the 123 MB
+# win-x64 archive takes ~3 minutes with single-threaded MSYS2 bzip2 vs ~25 s
+# with native 7-Zip + Win32 tar.exe).
+unpack_bz2_tar() {
+  local archive="$1" dest_dir="$2"
+  if command -v lbzip2 >/dev/null 2>&1; then
+    lbzip2 -dc "$archive" | tar -xf - -C "$dest_dir"
+    return
+  fi
+  if command -v pbzip2 >/dev/null 2>&1; then
+    pbzip2 -dc "$archive" | tar -xf - -C "$dest_dir"
+    return
+  fi
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      local seven_zip=""
+      if command -v 7z >/dev/null 2>&1; then
+        seven_zip="7z"
+      elif [[ -x "/c/Program Files/7-Zip/7z.exe" ]]; then
+        seven_zip="/c/Program Files/7-Zip/7z.exe"
+      fi
+      if [[ -n "$seven_zip" ]]; then
+        if [[ -x "/c/Windows/System32/tar.exe" ]] && command -v cygpath >/dev/null 2>&1; then
+          "$seven_zip" x -so -bd -tbzip2 "$archive" | /c/Windows/System32/tar.exe -xf - -C "$(cygpath -w "$dest_dir")"
+        else
+          "$seven_zip" x -so -bd -tbzip2 "$archive" | tar -xf - -C "$dest_dir"
+        fi
+        return
+      fi
+      ;;
+  esac
+  tar -xjf "$archive" -C "$dest_dir"
+}
+
 work="$(mktemp -d "${here}/unpack.XXXXXX")"
-tar -xjf "$ARCHIVE" -C "$work"
+unpack_bz2_tar "$ARCHIVE" "$work"
 src="$(find "$work" -mindepth 1 -maxdepth 2 -type d -name lib | head -n 1)"
 [[ -n "$src" ]] || { echo "no lib/ folder in ${ARCHIVE}" >&2; exit 1; }
 

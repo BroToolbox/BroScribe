@@ -268,15 +268,17 @@ jobs:
           scripts/docker-linux-test.sh "${args[@]}"
           git diff --exit-code -- Cargo.lock
 
-  # Two parallel lanes on separate runners, balanced by duration: the debug
-  # tests (compile and run) alone, and Clippy followed by the release build.
+  # Two parallel lanes on separate runners, balanced by duration without
+  # repeating dev-profile C/C++ builds (whisper.cpp, SQLite, onig, esaxx):
+  # - clippy and tests: Clippy + workspace tests sharing one dev target dir.
+  # - release build: PowerShell matcher tests + clean release workspace build.
   windows:
     name: Windows x86-64 MSVC (${{ matrix.lane }})
     needs: supply-chain
     strategy:
       fail-fast: false
       matrix:
-        lane: [tests, clippy and release build]
+        lane: [clippy and tests, release build]
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
@@ -317,12 +319,12 @@ jobs:
           command -v powershell.exe >/dev/null
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'release build'
         shell: powershell
         run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
       - name: Cleanup matcher (PowerShell 7)
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'release build'
         shell: pwsh
         run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
@@ -350,6 +352,15 @@ jobs:
           if (!$vc) { throw 'MSVC tool path is missing.' }
           Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
           "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
+          # (faster parallel C++ compilation and avoids orphan vctip processes).
+          $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+          if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
+            $ninjaDir | Add-Content $env:GITHUB_PATH
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          } elseif (Get-Command ninja.exe -ErrorAction SilentlyContinue) {
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          }
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
           # Dev/test builds keep line tables only: readable backtraces, much smaller
           # objects and PDBs, faster MSVC links. The release profile is unchanged.
@@ -370,6 +381,13 @@ jobs:
           done
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx 'host: x86_64-pc-windows-msvc'
+          # Use the pinned Rust toolchain's bundled lld-link.exe for much faster
+          # Windows MSVC linking (still /MT via .cargo/config.toml).
+          sysroot="$(cygpath -u "$(rustc --print sysroot)")"
+          lld_link="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe"
+          if [[ -f "$lld_link" ]]; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$lld_link")" >> "$GITHUB_ENV"
+          fi
 
       # The prebuilt Windows libraries are MSVC /MT objects; they do not link with
       # the GNU target (docs/design.md §13).
@@ -377,7 +395,7 @@ jobs:
         run: third_party/sherpa-onnx/fetch.sh --target win-x64
 
       - name: Clippy (warnings are errors)
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'clippy and tests'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -389,7 +407,7 @@ jobs:
       # Linking and fake/synthetic tests are distinct from Windows hardware,
       # permissions, UI Automation, credentials, tray and GUI acceptance.
       - name: Workspace tests (fakes and synthetic fixtures)
-        if: matrix.lane == 'tests'
+        if: matrix.lane == 'clippy and tests'
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -398,8 +416,11 @@ jobs:
 
       # The shipped libraries and executables link with the release profile.
       # Test and example targets are already built and run in the tests lane.
+      # Skip PDB generation in CI (release.yml keeps line tables and archives PDBs).
       - name: Workspace release build (libraries and executables)
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'release build'
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"
@@ -407,7 +428,7 @@ jobs:
           scripts/build-target.sh x86_64-pc-windows-msvc build --locked --workspace --release
 
       - name: Verify shipping binaries exclude dev-only features
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'release build'
         run: |
           set -euo pipefail
           tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
@@ -418,7 +439,7 @@ jobs:
           fi
 
       - name: Verify the Windows third-party licence inventory
-        if: matrix.lane == 'clippy and release build'
+        if: matrix.lane == 'release build'
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged

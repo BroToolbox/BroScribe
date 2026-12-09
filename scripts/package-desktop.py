@@ -81,10 +81,19 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
     if windows:
         env["MSYS2_ARG_CONV_EXCL"] = "*"
         # Git Bash puts its usr/bin first, where coreutils `link` shadows the
-        # MSVC linker rustc would find on PATH. Name MSVC's linker explicitly.
-        linker = shutil.which("link.exe")
-        if not linker or not (Path(linker).parent / "cl.exe").is_file():
+        # MSVC linker rustc would find on PATH. Verify MSVC's tools are first on
+        # PATH (required for cl.exe and dumpbin.exe), then honor an explicit
+        # MSVC-compatible linker such as Rust's bundled lld-link.exe.
+        msvc_linker = shutil.which("link.exe")
+        if not msvc_linker or not (Path(msvc_linker).parent / "cl.exe").is_file():
             raise ValueError("put the MSVC tools (link.exe beside cl.exe) first on PATH")
+        override_linker = env.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+        if override_linker:
+            if not Path(override_linker).is_file():
+                raise ValueError(f"configured Windows linker does not exist: {override_linker}")
+            linker = override_linker
+        else:
+            linker = msvc_linker
         # rustc and CMake can spell a Windows path with either separator.
         flags = list(dict.fromkeys(
             f"--remap-path-prefix={path}=/{label}" for label, source in spellings
@@ -114,6 +123,7 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         "target": target,
         "cflags": env.get(f"CFLAGS_{target_key}", ""),
         "cxxflags": env.get(f"CXXFLAGS_{target_key}", ""),
+        "cmake_generator": env.get("CMAKE_GENERATOR", ""),
         "source_date_epoch": env.get("SOURCE_DATE_EPOCH", ""),
     }, sort_keys=True).encode("utf-8")
     native_stamp = hashlib.sha256(stamp_payload).hexdigest()

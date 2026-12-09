@@ -227,9 +227,10 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
+            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg
+          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
       - name: Native Windows prerequisites
         if: runner.os == 'Windows'
@@ -256,6 +257,15 @@ jobs:
           if (!$vc) { throw 'MSVC tool path is missing.' }
           Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
           "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
+          # (faster parallel C++ compilation and avoids orphan vctip processes).
+          $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+          if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
+            $ninjaDir | Add-Content $env:GITHUB_PATH
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          } elseif (Get-Command ninja.exe -ErrorAction SilentlyContinue) {
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          }
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
           # Dev/test builds keep line tables only: readable backtraces, much smaller
           # objects and PDBs, faster MSVC links. The release profile is unchanged.
@@ -276,6 +286,13 @@ jobs:
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx "host: $RELEASE_TARGET"
           cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sysroot="$(cygpath -u "$(rustc --print sysroot)")"
+            lld_link="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe"
+            if [[ -f "$lld_link" ]]; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$lld_link")" >> "$GITHUB_ENV"
+            fi
+          fi
           command -v cmake
           third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
 
@@ -608,9 +625,10 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
+            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg
+          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
@@ -647,6 +665,15 @@ jobs:
           if (!$vc) { throw 'MSVC tool path is missing.' }
           Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
           "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
+          # (faster parallel C++ compilation and avoids orphan vctip processes).
+          $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+          if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
+            $ninjaDir | Add-Content $env:GITHUB_PATH
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          } elseif (Get-Command ninja.exe -ErrorAction SilentlyContinue) {
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          }
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
           # Dev/test builds keep line tables only: readable backtraces, much smaller
           # objects and PDBs, faster MSVC links. The release profile is unchanged.
@@ -667,6 +694,13 @@ jobs:
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx "host: $RELEASE_TARGET"
           cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sysroot="$(cygpath -u "$(rustc --print sysroot)")"
+            lld_link="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/gcc-ld/lld-link.exe"
+            if [[ -f "$lld_link" ]]; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$lld_link")" >> "$GITHUB_ENV"
+            fi
+          fi
           command -v cmake
           third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
 

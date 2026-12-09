@@ -206,6 +206,10 @@ class ReleaseWorkflow(unittest.TestCase):
         # Release lane: the shipped libraries and executables only.
         self.assertEqual(builds, ["clippy", "test", "build"])
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", ci)
+        self.assertIn("CMAKE_GENERATOR=Ninja", ci_setup)
+        self.assertIn("gcc-ld/lld-link.exe", ci)
+        self.assertIn("gcc-ld/lld-link.exe", self.jobs["build"])
+        self.assertIn("gcc-ld/lld-link.exe", self.jobs["verify"])
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])
 
     def test_windows_timestamp_is_optional_and_a_missing_requested_timestamp_fails(self):
