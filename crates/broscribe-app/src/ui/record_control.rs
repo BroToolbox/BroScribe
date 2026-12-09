@@ -352,13 +352,16 @@ impl RecordControl {
                 ));
             }
             if let Some(text) = self.snapshot.disk_alert {
-                banners = banners.child(kit::banner(
-                    "main-disk-warning",
-                    kit::StatusKind::Attention,
-                    Role::Alert,
-                    text,
-                    cx,
-                ));
+                banners = banners.child(
+                    kit::banner(
+                        "main-disk-warning",
+                        kit::StatusKind::Attention,
+                        Role::Alert,
+                        text,
+                        cx,
+                    )
+                    .debug_selector(|| "main-disk-warning".into()),
+                );
             }
         }
         banners
@@ -615,6 +618,25 @@ impl RecordBanners {
         Self {
             control,
             _status: status,
+        }
+    }
+
+    /// `(any_banner, has_focusable_control)` for the banners `RecordBanners` renders.
+    pub(super) fn banner_presence(&self, cx: &App) -> (bool, bool) {
+        let control = self.control.read(cx);
+        if !control.snapshot.connected {
+            let status = control.unavailable_status(cx);
+            let any = status.message().is_some();
+            let controls = any
+                && ((status.recovery().is_some() && control.agent.is_some())
+                    || status.copy_details().is_some());
+            (any, controls)
+        } else {
+            let access = control.snapshot.active.is_none()
+                && [broscribe_ipc::Track::Mic, broscribe_ipc::Track::System]
+                    .into_iter()
+                    .any(|track| control.snapshot.access.denied(track));
+            (access || control.snapshot.disk_alert.is_some(), access)
         }
     }
 

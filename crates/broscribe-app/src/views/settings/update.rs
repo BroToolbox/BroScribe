@@ -2737,6 +2737,19 @@ pub(crate) struct UpdateBannerState {
     dismissible: bool,
 }
 
+impl UpdateBannerState {
+    pub(crate) fn has_controls(&self) -> bool {
+        self.available.is_some()
+            || matches!(self.hold, Some(UpdateHold::Waiting(_)))
+            || (self.enabled
+                && matches!(
+                    self.hold,
+                    Some(UpdateHold::Interrupted(_) | UpdateHold::Held { handed_off: false })
+                ))
+            || (self.message.is_some() && self.dismissible)
+    }
+}
+
 impl UpdateView {
     pub(crate) fn banner_state(&self, cx: &App) -> Option<UpdateBannerState> {
         let notices = self.notices.read(cx);

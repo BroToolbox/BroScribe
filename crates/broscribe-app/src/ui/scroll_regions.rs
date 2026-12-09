@@ -49,7 +49,7 @@ const REGIONS: &[(&str, &str, &str, Cover)] = &[
     ("ui.rs", "render", "startup-error", Tab("r13_launch_windows_tab_reveal_their_actions")),
     ("ui.rs", "render", "maintenance", Tab("r13_launch_windows_tab_reveal_their_actions")),
     ("ui.rs", "render", "already-running", Tab("r13_launch_windows_tab_reveal_their_actions")),
-    ("ui.rs", "render", "app-banners", Tab("r13_banner_stack_and_sidebar_tab_reveal_their_controls")),
+    ("ui.rs", "render", "app-banners", TextOnly("r101_low_disk_banner_scrolls_by_keyboard_at_largest", "Notices")),
     ("ui.rs", "sidebar", "sidebar", Tab("r13_banner_stack_and_sidebar_tab_reveal_their_controls")),
     ("ui.rs", "sync_import_dialog", "import-dialog-body", Tab("r13_import_dialog_tab_reveals_the_form_through_both_scroll_areas")),
     ("ui/kit.rs", "confirm_dialog", "confirm-dialog-body", TextOnly("confirm_dialog_body_tab_reveals_its_recovery_action", "Explanation")),

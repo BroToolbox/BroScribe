@@ -379,6 +379,7 @@ impl MainWindow {
                     cx.notify();
                 }
             }),
+            cx.observe(&recording_banners, |_, _, cx| cx.notify()),
             cx.observe(&updates, move |_, updates, cx| {
                 let next = updates.read(cx).banner_state(cx);
                 if next != *update_banner.borrow() {
@@ -2623,6 +2624,27 @@ impl Render for MainWindow {
         } else {
             height / 3.
         };
+        let (recording_banner, recording_controls) =
+            self.recording_banners.read(cx).banner_presence(cx);
+        let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
+            .read(cx)
+            .banner_state(cx);
+        // Per the scroll-region rules, an area with controls never becomes a
+        // stop itself; when banners are text-only, it is a named text region.
+        let banner_controls = !self.recording_confirmation_results.is_empty()
+            || self.command_notice.is_some()
+            || recording_controls
+            || self.shown.setup_progress.is_some()
+            || update_banner
+                .as_ref()
+                .is_some_and(crate::views::update::UpdateBannerState::has_controls)
+            || self.library_index_banner.has_controls()
+            || self.shown.worker_notice.is_some()
+            || self.tray_notice.is_some();
+        let has_banners = banner_controls
+            || recording_banner
+            || update_banner.is_some()
+            || self.library_index_banner.is_shown();
         let body = self
             .activity
             .track_content(div(), cx)
@@ -2632,9 +2654,10 @@ impl Render for MainWindow {
             .min_h_0()
             .child(
                 kit::scroll_y("app-banners")
-                    .tab_index(1)
-                    .tab_stop(false)
-                    .tab_group()
+                    .debug_selector(|| "app-banners".into())
+                    .when(!banner_controls, |el| el.text_region("Notices"))
+                    // Room for the focus ring the text region paints outside its edge.
+                    .when(!banner_controls && has_banners, |el| el.m(kit::RING_OUTSET))
                     .flex()
                     .flex_col()
                     .flex_none()
@@ -2739,6 +2762,16 @@ impl Render for MainWindow {
                                     })),
                             ),
                         )
+                    })
+                    .map(|banners| {
+                        div()
+                            .tab_index(1)
+                            .tab_stop(false)
+                            .tab_group()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .child(banners)
                     }),
             )
             .child(shell);
@@ -9546,6 +9579,122 @@ mod tests {
             );
             visual.simulate_resize(size(px(900.), px(560.)));
         }
+    }
+
+    #[gpui::test]
+    fn r101_low_disk_banner_scrolls_by_keyboard_at_largest(cx: &mut TestAppContext) {
+        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use broscribe_ipc::{Call, DiskHealth, DiskLevel, IpcError, RecordingState};
+        use broscribe_platform::fakes::FakeStatusIconPlace;
+        use serde_json::{Value, json};
+
+        struct DetachedAgent;
+        impl Transport for DetachedAgent {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached test agent")
+            }
+
+            fn call(&self, _: Call) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+        }
+
+        let _place = FakeStatusIconPlace::new(StatusIconPlace::MenuBar);
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        split_meeting(&state, "Synthetic planning", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(DetachedAgent), cx));
+        daemon.update(cx, |daemon, cx| {
+            let mut recording = serde_json::from_value::<RecordingState>(json!({
+                "session_id": "synthetic-disk",
+                "status": "recording",
+                "elapsed_s": 63.,
+                "started_at": "2026-11-23T00:00:00Z",
+                "health": broscribe_ipc::CaptureHealth::starting(),
+            }))
+            .unwrap();
+            recording.health.disk = Some(DiskHealth {
+                free_bytes: 1000,
+                headroom_s: 5.,
+                level: DiskLevel::Warning,
+            });
+            daemon.connected = true;
+            daemon.panel.recording = Some(recording);
+            cx.notify();
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(600.), px(560.)));
+        let saved = save_reading_size(&data, ReadingSize::Largest);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        kit::use_text_size(visual, ReadingSize::Largest);
+
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let (role, label) = tree.read(tree.find("main-disk-warning"));
+            assert_eq!(role, "Alert");
+            assert!(
+                label.ends_with("free some space to keep going."),
+                "unexpected warning text: {label:?}"
+            );
+            assert!(tree.all("setup-banner").is_empty());
+            assert!(tree.all("no-tray").is_empty());
+        });
+
+        // At 600 × 560 and Largest the compact banner cap clips the third line,
+        // so the text-only banner stack becomes a named keyboard scroll target.
+        assert!(
+            kit::assert_text_region(
+                visual,
+                "Low-disk banner at 600 × 560 Largest",
+                "app-banners",
+                "Notices",
+            ),
+            "expected the low-disk alert to overflow at 600 × 560 Largest"
+        );
+
+        // Keyboard scrolling reveals the clipped end of the warning, then Tab
+        // leaves Notices and continues into the page.
+        assert!(kit::tab_to(visual, "Notices"));
+        visual.simulate_keystrokes("home");
+        kit::dialog_gate::draw(visual);
+        let viewport = visual.debug_bounds("app-banners").unwrap();
+        let before = visual.debug_bounds("main-disk-warning").unwrap();
+        assert!(
+            before.bottom() > viewport.bottom(),
+            "last line should start clipped below {viewport:?}, got {before:?}"
+        );
+        visual.simulate_keystrokes("end");
+        kit::dialog_gate::draw(visual);
+        let after = visual.debug_bounds("main-disk-warning").unwrap();
+        assert!(
+            after.bottom() <= viewport.bottom() + px(0.5),
+            "End must reveal the last line inside {viewport:?}, got {after:?}"
+        );
+        visual.simulate_keystrokes("tab");
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| {
+            assert!(
+                main.read(cx).content_focus.contains_focused(window, cx),
+                "Tab after Notices should continue into the page"
+            );
+        });
+
+        // At Standard text size the alert fits, so the stack adds no Tab stop.
+        let saved = save_reading_size(&data, ReadingSize::Standard);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        kit::use_text_size(visual, ReadingSize::Standard);
+        assert!(
+            !kit::assert_text_region(
+                visual,
+                "Low-disk banner at 600 × 560 Standard",
+                "app-banners",
+                "Notices",
+            ),
+            "fitting alert should not add a Tab stop at Standard"
+        );
     }
 
     #[gpui::test]

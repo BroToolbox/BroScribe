@@ -584,6 +584,20 @@ pub(crate) struct IndexBannerState {
     status: Option<(kit::StatusKind, String)>,
 }
 
+impl IndexBannerState {
+    pub(crate) fn is_shown(&self) -> bool {
+        self.missing || self.needs_repair || self.status.is_some()
+    }
+
+    pub(crate) fn has_controls(&self) -> bool {
+        (self.missing || self.needs_repair)
+            && !self
+                .status
+                .as_ref()
+                .is_some_and(|(kind, _)| *kind == kit::StatusKind::Pending)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LibraryPlace {
     filters: LibraryFilters,
