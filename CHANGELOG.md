@@ -5,7 +5,45 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.3.0]
+## [0.4.0] - 2026-12-09
+
+A redesigned desktop app.
+
+### Added
+
+- **New interface.** The app opens on **Today**, with **Meetings**, **People**,
+  **Review**, **Search**, **Actions** and **Identify** beside it. The meeting
+  page, **Settings**, **Setup**, the recording controls and the new **Activity**
+  popover are rebuilt on one colour system, in light and dark at every reading
+  size from Standard to Largest.
+- **Keyboard and screen reader.** Scroll regions are named, Tab order follows
+  the layout, focus returns where it came from, and state is described in
+  words.
+- **Keep this recording** protects a meeting's audio from your Storage rule.
+- **Delete recording** removes a meeting's audio right after you confirm. It is
+  refused while a job is using the recording; delete it after the job finishes.
+- The CLI and MCP server offer the same operations as the app. Confirm and
+  recovery commands they print carry the library they came from
+  (`--expect-library`) and are refused on any other library.
+
+### Changed
+
+- Deleting a meeting, discarding a recording, Storage retention, **Delete
+  recording**, and forgetting a person or voice remove only files BroScribe
+  created for that item. Anything else stays where it is and is listed in
+  **Activity**.
+- Your Storage rule applies to recordings made after this update. A one-time
+  notice lists older recordings; BroScribe never removes them, so delete them
+  yourself if you no longer need them.
+- A removal that was interrupted or failed can be finished from **Activity**
+  with **Try again**, or set aside with **Dismiss**.
+
+### Fixed
+
+- After you keep an update, the confirmation in the main window and in
+  **Settings → Updates** can be dismissed.
+
+## [0.3.0] - 2026-11-30
 
 ### Added
 
@@ -85,7 +123,8 @@ envelope.
 
 See the [verification page](docs/acceptance.md) for current platform evidence.
 
-[Unreleased]: https://github.com/BroToolbox/BroScribe/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/BroToolbox/BroScribe/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/BroToolbox/BroScribe/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/BroToolbox/BroScribe/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/BroToolbox/BroScribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BroToolbox/BroScribe/releases/tag/v0.1.0

@@ -44,7 +44,7 @@ the update checks run from an installed 0.1.0.
 The open native checks were not completed before 0.2.0 was published either. They
 carry over to the next release.
 
-## Release 0.3.0 (in preparation)
+## Release 0.3.0 (published 2026-11-30)
 
 - The full [hosted CI matrix](https://github.com/BroToolbox/BroScribe/actions/runs/46285106678)
   passed on `dbae380`, which includes the macOS updater fix, speaker naming
@@ -58,9 +58,14 @@ carry over to the next release.
   at `8396c55` (build 300000009) passed update, rollback and a second update
   followed by confirmation. In each step the systemd agent reported the
   installed version and the synthetic library marker was preserved.
-- [ ] The final release commit passes every CI lane and the release workflow
-  builds and verifies all four packages, the macOS disk image and the signed
-  update envelope for the same version, build and source revision.
+- [x] Every [CI lane](release.md#continuous-integration) passed on the release
+  commit (`b82c4dd`), and a manual release dry run passed on all four platforms.
+- [x] The release workflow produced and verified every archive, checksum and
+  provenance file and the notarized macOS disk image (build 300000011), and the
+  signed update envelope verified with the compiled release key.
+- [x] The envelope refresh workflow ran once by hand after publication and
+  replaced the envelope with new dates and the same build. Its scheduled run
+  on 2026-12-02 succeeded too.
 - On macOS, a separate Developer ID–signed test bundle and launchd label reproduced the old service registration after a bundle move. With the same stop and bundle layout, starting through the CLI at the installation path started the agent from that path.
 - On Windows x64, the 300000009 candidate completed two installs in an
   isolated desktop session. The first rolled back to 0.2.0 and released the
@@ -72,5 +77,19 @@ carry over to the next release.
   This check stopped before replacing the bundle or changing the launchd job.
 - [ ] Update and rollback with the built 0.3.0 release artifacts on isolated prior-release installations.
 - [ ] Update notices on each platform: a due check after sleep and wake, the system notification (and, where the desktop supports clicks, opening **Settings → Updates** from it; on Xfce only that it appears), the main-window banner with **Update** and **Later**, and the screen-reader text.
+
+## Release 0.4.0 (in preparation)
+
+The redesigned desktop app, with removals limited to files BroScribe created,
+**Keep this recording** and **Delete recording**.
+
+- [ ] The final release commit passes every CI lane and the release workflow
+  builds and verifies all four packages, the macOS disk image and the signed
+  update envelope for the same version, build and source revision.
+- [ ] Update from an installed 0.3.0 on each platform, including the one-time
+  older-recordings notice.
+- [ ] Native checks for the redesign on Windows (handle-based delete on NTFS,
+  FAT32 and exFAT, junction guards, the named-pipe QoS, the updater
+  and the uninstall script) and Linux (native playback and file-watcher events).
 
 See [release.md](release.md#publication-checklist) for the publication checklist.
