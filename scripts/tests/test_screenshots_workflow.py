@@ -414,6 +414,17 @@ class Workflow(unittest.TestCase):
                       capture.split("      - name:", 1)[0])
         self.assertNotIn("screenshots-diagnostics", self.jobs["publish"])
 
+    def test_build_script_extracts_image_and_packages_from_docker_linux_test(self):
+        script = REPO / "scripts/docker-linux-test.sh"
+        build = (HARNESS / "build.sh").read_text(encoding="utf-8")
+        sed_expr = re.search(r"packages=\"\$\(sed -n '([^']+)'", build).group(1)
+        packages = subprocess.run(
+            ["sed", "-n", sed_expr, str(script)],
+            check=True, capture_output=True, text=True,
+        ).stdout.split()
+        for needed in ("libpipewire-0.3-dev", "clang", "lld", "cmake", "ffmpeg"):
+            self.assertIn(needed, packages)
+
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
 class PublishStep(unittest.TestCase):

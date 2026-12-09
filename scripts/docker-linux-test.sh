@@ -81,9 +81,10 @@ export DEBIAN_FRONTEND=noninteractive
 printf 'force-unsafe-io\n' >/etc/dpkg/dpkg.cfg.d/broscribe-unsafe-io
 printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
   'path-exclude=/usr/share/locale/*' >/etc/dpkg/dpkg.cfg.d/broscribe-no-docs
+printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\n' >/etc/apt/apt.conf.d/80-broscribe-retries
 echo "installing the native build packages"
-apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y -qq --no-install-recommends \
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
   libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
   libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
