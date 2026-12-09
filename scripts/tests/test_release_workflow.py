@@ -24,25 +24,45 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_only_artifact_actions_pinned_by_full_sha(self):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
-        self.assertEqual(2, len(actions))
-        for action, name in zip(actions, ("upload-artifact", "download-artifact"), strict=True):
-            self.assertRegex(action, rf"^actions/{name}@[0-9a-f]{{40}}$")
+        self.assertGreaterEqual(len(actions), 3)
+        allowed = {"upload-artifact", "download-artifact", "attest-build-provenance"}
+        seen = set()
+        for action in actions:
+            match = re.fullmatch(r"actions/([a-z-]+)@[0-9a-f]{40}", action)
+            self.assertIsNotNone(match, f"unpinned or non-GitHub action: {action}")
+            self.assertIn(match.group(1), allowed)
+            seen.add(match.group(1))
+        self.assertEqual(allowed, seen)
         self.assertIn('RUST_TOOLCHAIN: "1.100.0"', self.header)
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["preflight"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
         self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["build"])
-        self.assertIn('--locked --workspace --all-targets -- -D warnings', self.jobs["build"])
-        self.assertEqual({"macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"},
-                         set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["build"])))
+        self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["verify"])
+        self.assertIn('--locked --workspace --all-targets -- -D warnings', self.jobs["verify"])
+        expected_runners = {"macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"}
+        self.assertEqual(expected_runners, set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["build"])))
+        self.assertEqual(expected_runners, set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["verify"])))
 
     def test_build_is_read_only_and_publishing_is_tag_only_and_draft(self):
         self.assertIn("permissions: {}", self.header)
         self.assertIn("tags: ['v*']", self.header)
         self.assertIn("workflow_dispatch:", self.header)
         self.assertEqual(["draft"], [name for name, body in self.jobs.items() if "contents: write" in body])
+        self.assertIn("contents: read", self.jobs["preflight"])
         self.assertIn("contents: read", self.jobs["build"])
+        self.assertIn("contents: read", self.jobs["verify"])
+        self.assertIn("needs: preflight", self.jobs["build"])
+        self.assertIn("needs: preflight", self.jobs["verify"])
         self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')", self.jobs["draft"])
-        self.assertIn("needs: build", self.jobs["draft"])
+        self.assertIn("needs: [preflight, build, verify]", self.jobs["draft"])
+        self.assertIn("runs-on: ubuntu-24.04", self.jobs["draft"])
+        self.assertIn("timeout-minutes: 20", self.jobs["draft"])
+        self.assertIn("environment: update-signing", self.jobs["draft"])
+        self.assertIn("'release-signing'", self.jobs["build"])
         self.assertIn("--verify-tag --draft", self.jobs["draft"])
+        self.assertNotIn("secrets.", self.jobs["preflight"])
+        self.assertNotIn("secrets.", self.jobs["verify"])
         self.assertNotIn("secrets.UPDATE_SIGNING_KEY", self.jobs["build"])
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", self.jobs["draft"]), ["UPDATE_SIGNING_KEY"])
 
@@ -51,12 +71,13 @@ class ReleaseWorkflow(unittest.TestCase):
         preparation, signing = draft.split("      - name: Sign and verify the update envelope", 1)
         signing, publication = signing.split("      - name: Stage draft for owner review", 1)
         self.assertIn("actions/download-artifact@", preparation)
-        self.assertIn("manifest --packages artifacts --tag", preparation)
+        self.assertIn("--packages artifacts --tag", preparation)
         self.assertIn("umask 077", signing)
         self.assertIn('UPDATE_SIGNING_KEY is absent', signing)
         self.assertIn('rm -f -- "$work/seed"', signing)
         self.assertIn('update sign-manifest --key-file "$work/seed"', signing)
         self.assertIn('update verify-manifest --envelope-stdin', signing)
+        self.assertIn("actions/attest-build-provenance@", signing)
         self.assertLess(signing.index("verify-manifest"), signing.index("broscribe-update.json"))
         # Both gates name the exact asset set instead of counting files.
         gate = 'python3 scripts/release-metadata.py assets --tag "$GITHUB_REF_NAME"'
@@ -136,8 +157,30 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("scripts/bundle-macos.sh --build-unsigned", unsigned)
         self.assertNotRegex(unsigned, r"secrets\.(MACOS|NOTARY)_")
         self.assertNotIn("scripts/bundle-macos.sh", signing)
-        self.assertIn('BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY" scripts/sign-macos.sh', signing)
+        self.assertIn('BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY"', signing)
+        self.assertIn('scripts/sign-macos.sh', signing)
         self.assertLess(signing.index("security import"), signing.index("scripts/notarize-macos.sh"))
+
+    def test_ci_workflow_invariants_and_merge_gate(self):
+        ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual([], re.findall(r"(?m)^\s+uses:\s*\S+", ci))
+        self.assertNotIn("paths-ignore:", ci)
+        self.assertIn("permissions: {}", ci)
+        self.assertIn("PYTHONUTF8: \"1\"", ci)
+        self.assertIn("python3 scripts/check-repo-hygiene.py", ci)
+        self.assertIn("shellcheck -x -P SCRIPTDIR", ci)
+        self.assertIn("name: BroScribe CI", ci)
+        self.assertIn("needs: [supply-chain, macos, linux, windows]", ci)
+        self.assertEqual(3, ci.count("    needs: supply-chain\n"))
+        self.assertIn('feature "(test-no-fsync|test-support)"', ci)
+
+    def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
+        refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
+        self.assertIn("environment: update-signing", refresh)
+        self.assertIn("scripts/check-publish-age.py Cargo.lock", refresh)
+        self.assertIn("-p broscribe-updates --bin broscribe-update-sign", refresh)
+        self.assertNotIn("third_party/sherpa-onnx/fetch.sh", refresh)
+        self.assertIn("--retries 3", refresh)
 
     def test_only_macos_secret_setup_uses_a_private_umask(self):
         signing = self.jobs["build"].split("      - name: Sign, optionally notarize, and verify macOS", 1)[1]
@@ -211,6 +254,16 @@ class RefreshUpdate(unittest.TestCase):
                 self.assertEqual(42, refresh.authenticate_baseline(baseline, CLI)["build"])
                 run.assert_called_once_with(command, input=baseline.read_bytes(),
                                             stdout=subprocess.DEVNULL, check=True)
+
+    def test_refresh_preserves_release_notes_across_refreshes(self):
+        old = {"format": "broscribe-release-manifest", "schema": 1, "build": 42,
+               "published_at": "2026-11-01T00:00:00Z", "expires_at": "2027-01-30T00:00:00Z",
+               "release_notes": "## Added\n- Feature X"}
+        fresh = {**old, "published_at": "2026-12-01T00:00:00Z", "expires_at": "2027-03-01T00:00:00Z"}
+        refresh.check_previous(old, fresh)
+        changed = {**fresh, "release_notes": "tampered"}
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old, changed)
 
     def test_failed_upload_or_changed_download_restores_the_backup_and_fails(self):
         for failure in ("upload", "download", None):

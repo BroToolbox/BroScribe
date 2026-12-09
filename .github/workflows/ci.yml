@@ -11,7 +11,7 @@
 #   which checks them against SHA256SUMS. Nothing is installed from unpinned
 #   package managers on the macOS and Windows runners; missing prerequisites fail.
 # - The Linux job runs scripts/docker-linux-test.sh: the digest-pinned Rust 1.100.0
-#   image, a workspace feature tree with no Metal, then build and tests.
+#   image, a workspace feature tree with no Metal, then Clippy and tests with lld.
 #
 # A green run is compile/unit-test evidence on hosted runners with fakes and
 # synthetic fixtures. It is not hardware, permission, meeting-app, sign-in,
@@ -25,8 +25,7 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
@@ -37,6 +36,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   RUSTUP_AUTO_INSTALL: "0"
+  PYTHONUTF8: "1"
 
 defaults:
   run:
@@ -47,6 +47,8 @@ jobs:
     name: Lock age, script tests and formatting
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - name: Check out the exact commit
         env:
@@ -58,12 +60,30 @@ jobs:
           git init --quiet .
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
+
+      - name: Repository privacy and secret hygiene
+        run: python3 scripts/check-repo-hygiene.py
+
+      - name: ShellCheck on shipping and CI scripts
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null || { echo "shellcheck is required" >&2; exit 1; }
+          shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
+
+      - name: Shipping-script unit tests (offline fixtures)
+        run: python3 -m unittest discover -s scripts/tests
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -73,26 +93,32 @@ jobs:
             echo "rust-toolchain.toml pins ${channel}; the workflow expects ${RUST_TOOLCHAIN}" >&2
             exit 1
           fi
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
 
-      - name: Lock-file publish age, yanked versions and sources
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Lock-file publish age, yanked versions, checksums and sources
         run: |
           set -euo pipefail
           python3 --version
           python3 scripts/check-publish-age.py Cargo.lock
 
-      - name: Shipping-script unit tests (offline fixtures)
-        run: python3 -m unittest discover -s scripts/tests
-
-      - name: Formatting
-        run: cargo fmt --all --check
-
   macos:
     name: macOS arm64 (clippy, tests)
+    needs: supply-chain
     runs-on: macos-15
     timeout-minutes: 120
+    permissions:
+      contents: read
     env:
       # Dev/test builds keep line tables only, as on Windows and Linux.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -107,10 +133,16 @@ jobs:
           git init --quiet .
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
@@ -132,7 +164,13 @@ jobs:
           set -euo pipefail
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           [[ "$channel" == "$RUST_TOOLCHAIN" ]] || { echo "rust-toolchain.toml pins ${channel}" >&2; exit 1; }
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
 
@@ -142,11 +180,21 @@ jobs:
       - name: Clippy (warnings are errors)
         run: scripts/build-target.sh aarch64-apple-darwin clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Verify shipping binaries exclude dev-only features
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked --offline --target aarch64-apple-darwin --edges normal -e features \
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
+            echo "error: shipping dependency graph activates a dev-only test feature" >&2
+            exit 1
+          fi
+
       - name: Tests
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
       - name: Native menu separator paint
-        run: scripts/build-target.sh aarch64-apple-darwin test --locked -p broscribe-app --lib native_renderer_paints_the_menu_separator -- --ignored
+        run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
 
       - name: Verify the macOS third-party licence inventory
         run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
@@ -156,6 +204,7 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }} container (no Metal, build, tests)
+    needs: supply-chain
     strategy:
       fail-fast: false
       matrix:
@@ -170,6 +219,8 @@ jobs:
             args: --amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
+    permissions:
+      contents: read
     steps:
       - name: Check out the exact commit
         env:
@@ -181,10 +232,16 @@ jobs:
           git init --quiet .
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
@@ -215,12 +272,15 @@ jobs:
   # tests (compile and run) alone, and Clippy followed by the release build.
   windows:
     name: Windows x86-64 MSVC (${{ matrix.lane }})
+    needs: supply-chain
     strategy:
       fail-fast: false
       matrix:
         lane: [tests, clippy and release build]
     runs-on: windows-2025
     timeout-minutes: 120
+    permissions:
+      contents: read
     env:
       MSBUILDDISABLENODEREUSE: "1"
     steps:
@@ -235,10 +295,16 @@ jobs:
           # Shell scripts must keep LF endings for Git Bash.
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
@@ -249,6 +315,16 @@ jobs:
           cmake --version | head -n 1
           command -v bzip2 >/dev/null
           command -v powershell.exe >/dev/null
+
+      - name: Cleanup matcher (Windows PowerShell 5.1)
+        if: matrix.lane == 'clippy and release build'
+        shell: powershell
+        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
+
+      - name: Cleanup matcher (PowerShell 7)
+        if: matrix.lane == 'clippy and release build'
+        shell: pwsh
+        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
 
       - name: Native Windows prerequisites
         shell: pwsh
@@ -285,7 +361,13 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           [[ "$channel" == "$RUST_TOOLCHAIN" ]] || { echo "rust-toolchain.toml pins ${channel}" >&2; exit 1; }
           # rust-toolchain.toml lists both components; install them so no implicit install runs.
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx 'host: x86_64-pc-windows-msvc'
 
@@ -314,16 +396,6 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc test --locked --workspace --no-fail-fast
 
-      - name: Cleanup matcher (Windows PowerShell 5.1)
-        if: matrix.lane == 'clippy and release build'
-        shell: powershell
-        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
-      - name: Cleanup matcher (PowerShell 7)
-        if: matrix.lane == 'clippy and release build'
-        shell: pwsh
-        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
-
       # The shipped libraries and executables link with the release profile.
       # Test and example targets are already built and run in the tests lane.
       - name: Workspace release build (libraries and executables)
@@ -334,11 +406,19 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc build --locked --workspace --release
 
+      - name: Verify shipping binaries exclude dev-only features
+        if: matrix.lane == 'clippy and release build'
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal -e features \
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$tree"; then
+            echo "error: shipping dependency graph activates a dev-only test feature" >&2
+            exit 1
+          fi
+
       - name: Verify the Windows third-party licence inventory
         if: matrix.lane == 'clippy and release build'
-        env:
-          # cargo metadata is UTF-8; Windows Python otherwise decodes it as cp1252.
-          PYTHONUTF8: "1"
         run: python scripts/third-party-notices.py --target x86_64-pc-windows-msvc --native-lib-dir third_party/sherpa-onnx/lib-win-x64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 
       - name: Lock file unchanged
