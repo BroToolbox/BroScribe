@@ -1,8 +1,11 @@
+use std::collections::HashSet;
+
 use broscribe_core::config::{
     AutoEnrich, Config, ReadingSize, SpeakerGrouping, SpeakerNaming, SpeakerNamingPreset,
 };
 use broscribe_core::schema::Handling;
 use broscribe_core::{Error, Result, learning};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Ctx;
@@ -57,6 +60,21 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             expected_model,
             preset,
         } => speaker_naming(ctx, expected_model.as_deref(), preset),
+        SettingsCmd::ReviewMinSpeechS { value } => {
+            let config = if let Some(seconds) = value {
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.set_review_min_speech_s(seconds)
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let seconds = config.review_min_speech_s();
+            ctx.emit(json!({"review_min_speech_s": seconds}), |out| {
+                writeln!(out, "Review minimum talk time: {seconds} s")
+            })
+        }
         SettingsCmd::LibraryFolder { path } => {
             let path = if let Some(path) = path {
                 if ctx.paths.library_from_env.is_some() {
@@ -122,6 +140,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 Ok(())
             })
         }
+        SettingsCmd::ReplaceWords { .. } => replace_words(ctx),
         SettingsCmd::RemoveWord { word } => {
             let (_, removed) = Config::update(ctx.data_dir(), |config| {
                 ctx.check_request_cancelled()?;
@@ -214,6 +233,57 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
             )
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordListEdit {
+    baseline: Vec<String>,
+    words: Vec<String>,
+}
+
+fn replace_words(ctx: &mut Ctx<'_>) -> Result<()> {
+    let WordListEdit { baseline, words } =
+        ctx.input_json("settings replace-words")
+            .map_err(|error| match error {
+                Error::InvalidInput(_) => Error::InvalidInput(
+                    "Supply JSON with baseline and words arrays of strings.".into(),
+                ),
+                other => other,
+            })?;
+    let mut seen = HashSet::new();
+    let mut replacement = Vec::new();
+    for word in &words {
+        if word
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        {
+            return Err(Error::InvalidInput(
+                "Supply one line per word or phrase, without control characters.".into(),
+            ));
+        }
+        let word = word.trim();
+        if !word.is_empty() && seen.insert(word) {
+            replacement.push(word.to_owned());
+        }
+    }
+    let (saved, changed) = Config::update(ctx.data_dir(), |config| {
+        ctx.check_request_cancelled()?;
+        if config.hotwords != baseline {
+            return Err(Error::Service {
+                code: "word_list_changed",
+                message: "The saved word list changed. Read it again before saving your edits."
+                    .into(),
+            });
+        }
+        let changed = config.hotwords != replacement;
+        config.hotwords = replacement;
+        Ok(changed)
+    })?;
+    ctx.emit(
+        json!({ "words": saved.hotwords, "changed": changed }),
+        |out| writeln!(out, "{} words saved.", saved.hotwords.len()),
+    )
 }
 
 fn speaker_naming(
@@ -392,13 +462,13 @@ pub(super) fn switch_library(
     let wait_error = || {
         Error::LibraryBusy("the app or agent did not become idle before the switch timeout".into())
     };
-    let (mut held, had_app, startup) = loop {
+    let (mut held, app_lock, startup) = loop {
         ctx.check_request_cancelled()?;
         if remaining().is_zero() {
             return Err(wait_error());
         }
-        let app_active = AppInstanceLock::try_acquire(data)?.is_none();
-        if app_active {
+        let app_lock = AppInstanceLock::try_acquire(data)?;
+        if app_lock.is_none() {
             match channel
                 .request(
                     HandoffRequest::LibrarySwitchStatus,
@@ -495,7 +565,7 @@ pub(super) fn switch_library(
             std::thread::sleep(interval);
             continue;
         }
-        break (held, app_active, startup);
+        break (held, app_lock, startup);
     };
     let new = Library::open(std::path::absolute(path).map_err(|e| Error::io_at(path, e))?)?;
     let new_path = new
@@ -513,6 +583,8 @@ pub(super) fn switch_library(
         Ok(())
     })?;
     drop(startup);
+    let had_app = app_lock.is_none();
+    drop(app_lock);
 
     let had_agent = held.is_some();
     if let Some(client) = &mut held {

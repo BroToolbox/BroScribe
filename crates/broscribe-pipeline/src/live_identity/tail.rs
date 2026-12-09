@@ -124,6 +124,9 @@ impl TrackTail {
                 frames: Some(p.frames),
                 after_gap: false,
                 recovered: false,
+                owned: false,
+                file_id: None,
+                mark: None,
             };
             let samples = match read_chunk(dir, self.track, &entry) {
                 Ok(s) => s,
@@ -322,6 +325,9 @@ mod tests {
                 frames: Some(p.frames),
                 after_gap: false,
                 recovered: false,
+                owned: false,
+                file_id: None,
+                mark: None,
             };
             let device = read_chunk(&dir, track, &entry).unwrap();
             let fresh = resample(&device, f64::from(p.rate), f64::from(RATE));

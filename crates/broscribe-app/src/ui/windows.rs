@@ -15,17 +15,77 @@
 //! policy, and nothing here runs for an automatic presentation. The policy
 //! only has an effect on macOS (GPUI ignores it elsewhere).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
 use broscribe_ipc::{Call, IpcError};
 use broscribe_platform::{ActivationPolicy, AppActivation, HostPlatform};
 use futures::future::{Either, select};
-use gpui::{App, Global, Pixels, Size, Task, WindowId, px, size};
+use gpui::component::{Root, WindowExt as _, dialog::Cancel};
+use gpui::{AnyWindowHandle, App, Global, Pixels, Size, Task, Window, WindowId, px, size};
+
+/// GPUI's app-level active handle can be the main window on macOS, even
+/// while a nonactivating recording panel receives the keyboard.
+pub(crate) fn key_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    cx.windows().into_iter().find(|handle| {
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    })
+}
+
+type CloseGuard = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
+#[derive(Default)]
+struct CloseGuards(HashMap<WindowId, CloseGuard>);
+
+impl Global for CloseGuards {}
+
+/// Registers the close decision used by both the OS and BroScribe's controls.
+pub(crate) fn register_close_guard(
+    window: &Window,
+    cx: &mut App,
+    guard: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) {
+    if !cx.has_global::<CloseGuards>() {
+        cx.on_window_closed(|cx, id| {
+            cx.global_mut::<CloseGuards>().0.remove(&id);
+        })
+        .detach();
+    }
+    cx.default_global::<CloseGuards>()
+        .0
+        .insert(window.window_handle().window_id(), Rc::new(guard));
+    install_close_handler(window, cx);
+}
+
+/// Route native Close through dialog cancellation and any window-specific guard.
+pub(crate) fn install_close_handler(window: &Window, cx: &App) {
+    window.on_window_should_close(cx, should_close_window);
+}
+
+fn should_close_window(window: &mut Window, cx: &mut App) -> bool {
+    if window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx) {
+        // Dispatch the cancel action directly because a text field can own
+        // the Escape key. The dialog still decides whether it can close.
+        window.dispatch_action(Box::new(Cancel), cx);
+        return false;
+    }
+    let guard = cx
+        .try_global::<CloseGuards>()
+        .and_then(|guards| guards.0.get(&window.window_handle().window_id()).cloned());
+    guard.is_none_or(|guard| guard(window, cx))
+}
+
+pub fn close_window_checked(window: &mut Window, cx: &mut App) {
+    if should_close_window(window, cx) {
+        window.remove_window();
+    }
+}
 
 /// The main window's default size, before the display caps it.
-pub const MAIN_DEFAULT: (f32, f32) = (1120., 720.);
+pub const MAIN_DEFAULT: (f32, f32) = (1280., 800.);
 /// The share of the primary display's visible area the main window's
 /// default never exceeds.
 pub const MAIN_DISPLAY_SHARE: f32 = 0.9;
@@ -66,19 +126,20 @@ pub(crate) fn maintenance_title(host: HostPlatform) -> &'static str {
     }
 }
 
-pub fn confirm_recording_quit(
-    main: gpui::WindowHandle<gpui::component::Root>,
-    recording: broscribe_ipc::RecordingState,
+pub fn confirm_quit(
+    main: gpui::WindowHandle<Root>,
+    library_switch: Option<super::settings_window::LibrarySwitchQuit>,
     daemon: gpui::Entity<crate::daemon::DaemonClient>,
     pending: Rc<std::cell::Cell<bool>>,
-    quit: impl FnOnce(&mut App) + 'static,
+    finish: impl FnOnce(bool, &mut App) -> bool + 'static,
     cx: &mut App,
 ) {
-    confirm_recording_quit_with(
+    confirm_quit_with(
         main,
-        recording,
+        library_switch,
+        daemon.clone(),
         pending,
-        quit,
+        finish,
         move |session_id, cx| daemon.read(cx).request(Call::RecordStop { session_id }, cx),
         cx,
     );
@@ -86,41 +147,101 @@ pub fn confirm_recording_quit(
 
 const QUIT_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn confirm_recording_quit_with(
-    main: gpui::WindowHandle<gpui::component::Root>,
-    recording: broscribe_ipc::RecordingState,
+fn quit_dialog(
+    heading: &'static str,
+    detail: String,
+    primary: &'static str,
+    extra: &[&'static str],
+    window: &mut Window,
+    cx: &mut App,
+) -> futures::channel::oneshot::Receiver<usize> {
+    use super::kit::{ConfirmSpec, confirm_dialog, confirm_line};
+
+    let (send, reply) = futures::channel::oneshot::channel();
+    let send = std::cell::Cell::new(Some(send));
+    let answer = Rc::new(move |index| {
+        if let Some(send) = send.take() {
+            let _ = send.send(index);
+        }
+        true
+    });
+    let mut spec = ConfirmSpec::new(
+        confirm_line("quit-title", heading),
+        "quit-body",
+        "quit-actions",
+        "quit-dismiss",
+        confirm_line("quit-confirm", primary),
+    );
+    spec.irreversible = false;
+    spec.primary_action = true;
+    spec.caveat = Some(confirm_line("quit-detail", detail));
+    for (index, label) in extra.iter().enumerate() {
+        let answer = answer.clone();
+        spec.recovery.push((
+            confirm_line(("quit-option", index), *label),
+            Rc::new(move |window, cx| {
+                window.close_dialog(cx);
+                answer(index + 1);
+            }),
+        ));
+    }
+    let dismiss = answer.clone();
+    confirm_dialog(
+        window.focused(cx).unwrap_or_else(|| cx.focus_handle()),
+        window,
+        cx,
+        move |_| Some(spec.clone()),
+        move |_, _| dismiss(usize::MAX),
+        move |_, _| answer(0),
+    );
+    reply
+}
+
+fn confirm_quit_with(
+    main: gpui::WindowHandle<Root>,
+    mut library_switch: Option<super::settings_window::LibrarySwitchQuit>,
+    daemon: gpui::Entity<crate::daemon::DaemonClient>,
     pending: Rc<std::cell::Cell<bool>>,
-    quit: impl FnOnce(&mut App) + 'static,
+    finish: impl FnOnce(bool, &mut App) -> bool + 'static,
     stop: impl FnOnce(String, &App) -> Task<Result<serde_json::Value, IpcError>> + 'static,
     cx: &mut App,
 ) {
     if pending.replace(true) {
         return;
     }
+    let mut recording = daemon.read(cx).panel.recording.clone();
     cx.defer(move |cx| {
-        let title = recording.title.as_deref().filter(|title| !title.trim().is_empty())
-            .unwrap_or("Untitled meeting");
-        let state = if recording.status == broscribe_ipc::RecordingStatus::Paused {
-            "is paused"
-        } else {
-            "is still recording"
-        };
-        let detail = format!("“{title}” {state}. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again.");
-        let reply = main.update(cx, |_, window, cx| {
-            super::kit::native_confirm_dialog(
-                "Keep recording after BroScribe quits?",
-                &detail,
-                ["Stop and save, then quit", "Quit and keep recording"],
-                window, cx,
-            )
-        });
-        let Ok(reply) = reply else {
-            pending.set(false);
-            return;
-        };
         cx.spawn(async move |cx| {
-            let outcome = match reply.await {
-                Ok(0) => {
+            let answer = loop {
+                let reply = cx.update(|cx| {
+                    AnyWindowHandle::from(main).update(cx, |_, window, cx| {
+                        show_quit_prompt(recording.as_ref(), library_switch.is_some(), window, cx)
+                    })
+                });
+                let answer = match reply {
+                    Ok(reply) => reply.await.ok(),
+                    Err(_) => None,
+                };
+                if matches!((answer, &recording), (Some(0), _) | (Some(1), Some(_))) {
+                    let current = cx.update(|cx| daemon.read(cx).panel.recording.clone());
+                    match current {
+                        Some(current)
+                            if recording.as_ref().is_none_or(|shown| {
+                                shown.session_id != current.session_id
+                                    || shown.status != current.status
+                            }) =>
+                        {
+                            recording = Some(current);
+                            continue;
+                        }
+                        None if answer == Some(0) => recording = None,
+                        _ => {}
+                    }
+                }
+                break answer;
+            };
+            let outcome = match (answer, recording) {
+                (Some(0), Some(recording)) => {
                     let (stop, timeout) = cx.update(|cx| {
                         (
                             stop(recording.session_id, cx),
@@ -129,50 +250,124 @@ fn confirm_recording_quit_with(
                     });
                     match select(stop, Box::pin(timeout)).await {
                         Either::Left((Ok(_), _)) => Ok(true),
+                        Either::Left((Err(error), _))
+                            if error.code == "stale_session"
+                                && cx.update(|cx| daemon.read(cx).panel.recording.is_none()) =>
+                        {
+                            Ok(true)
+                        }
                         Either::Left((Err(error), _)) => {
                             Err(crate::daemon::agent_error_text(&error))
                         }
                         Either::Right(_) => {
-                            tracing::warn!(method = "record.stop", code = "timeout", "quit stop wait expired");
-                            Err("BroScribe Agent didn't confirm whether the recording stopped.".into())
+                            tracing::warn!(
+                                method = "record.stop",
+                                code = "timeout",
+                                "quit stop wait expired"
+                            );
+                            Err(
+                                "BroScribe Agent didn't confirm whether the recording stopped."
+                                    .into(),
+                            )
                         }
                     }
                 }
-                Ok(1) => Ok(true),
+                (Some(0), None) | (Some(1), Some(_)) => Ok(true),
+                (Some(1), None) | (Some(2), Some(_)) if library_switch.is_some() => {
+                    if let Some(switch) = library_switch.take() {
+                        cx.update(|cx| switch.cancel(cx));
+                    }
+                    Ok(false)
+                }
                 _ => Ok(false),
             };
+            pending.set(false);
+            // Native quit may be asynchronous. Keep the restart paused until exit.
+            if cx.update(|cx| finish(matches!(outcome, Ok(true)), cx)) {
+                return;
+            }
             match outcome {
-                Ok(exit) => {
-                    pending.set(false);
-                    if exit {
-                        cx.update(quit);
-                    }
-                }
+                Ok(_) => {}
                 Err(cause) => {
                     let detail = crate::jobs::failure_text(
                         "",
                         &cause,
                         "Check Recording controls before trying again.",
                     );
-                    let notice = cx.update(|cx| {
-                        main.update(cx, |_, window, cx| {
-                            window.prompt(
-                                gpui::PromptLevel::Warning,
+                    cx.update(|cx| {
+                        let _ = main.update(cx, |root, _, cx| {
+                            super::MainWindow::show_command_notice(
+                                root.view().clone(),
                                 "Couldn't stop and save the recording.",
-                                Some(&detail),
-                                &[gpui::PromptButton::cancel("OK")],
+                                detail,
                                 cx,
-                            )
-                        })
+                            );
+                        });
                     });
-                    if let Ok(notice) = notice {
-                        let _ = notice.await;
-                    }
-                    pending.set(false);
                 }
             }
-        }).detach();
+            if let Some(switch) = library_switch {
+                cx.update(|cx| switch.resume(cx));
+            }
+        })
+        .detach();
     });
+}
+
+fn show_quit_prompt(
+    recording: Option<&broscribe_ipc::RecordingState>,
+    library_switch: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> futures::channel::oneshot::Receiver<usize> {
+    const STOP: &str = "Stop and save, then quit";
+    const KEEP: &str = "Quit and keep recording";
+    const CANCEL_SWITCH: &str = "Cancel switch and keep working";
+    const SWITCH_HEADING: &str = "A library switch is pending";
+    const SWITCH_DETAIL: &str =
+        "If you quit, the selected library will be used the next time BroScribe opens.";
+    let Some(recording) = recording else {
+        return quit_dialog(
+            SWITCH_HEADING,
+            SWITCH_DETAIL.into(),
+            "Quit now",
+            &[CANCEL_SWITCH],
+            window,
+            cx,
+        );
+    };
+    let title = recording
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Untitled meeting");
+    let (heading, keep, detail) = if recording.status == broscribe_ipc::RecordingStatus::Paused {
+        (
+            "Leave recording paused after BroScribe quits?",
+            "Quit and leave paused",
+            format!("“{title}” will stay paused. No audio will be captured until you resume."),
+        )
+    } else {
+        (
+            "Keep recording after BroScribe quits?",
+            KEEP,
+            format!(
+                "“{title}” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again."
+            ),
+        )
+    };
+    if library_switch {
+        quit_dialog(
+            SWITCH_HEADING,
+            format!("{SWITCH_DETAIL}\n\n{detail}"),
+            STOP,
+            &[keep, CANCEL_SWITCH],
+            window,
+            cx,
+        )
+    } else {
+        quit_dialog(heading, detail, STOP, &[keep], window, cx)
+    }
 }
 
 /// `MAIN_DEFAULT`, capped at 90 % of `visible` (the primary display's
@@ -335,8 +530,122 @@ pub fn settle_presence(cx: &mut App) {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_native_close_cancels_dialog(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::TestAppContext,
+) {
+    let allow_cancel = Rc::new(std::cell::Cell::new(false));
+    let cancel_calls = Rc::new(std::cell::Cell::new(0));
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual.update(|window, cx| {
+        window.activate_window();
+        let allow_cancel = allow_cancel.clone();
+        let cancel_calls = cancel_calls.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let allow_cancel = allow_cancel.clone();
+            let cancel_calls = cancel_calls.clone();
+            dialog
+                .title("Synthetic confirmation")
+                .on_cancel(move |_, _, _| {
+                    cancel_calls.set(cancel_calls.get() + 1);
+                    allow_cancel.get()
+                })
+        });
+    });
+    visual.run_until_parked();
+    super::kit::dialog_gate::draw(&mut visual);
+    assert!(!visual.simulate_close());
+    assert_eq!(cancel_calls.get(), 1, "native Close must dispatch Cancel");
+    assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+
+    cx.update(crate::menu::select_file_close);
+    assert_eq!(
+        cancel_calls.get(),
+        2,
+        "File Close must dispatch the same Cancel"
+    );
+    assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+
+    allow_cancel.set(true);
+    assert!(!visual.simulate_close());
+    assert_eq!(cancel_calls.get(), 3);
+    assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+    assert!(
+        visual.simulate_close(),
+        "Close can proceed after the dialog is gone"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::VisualTestContext;
+
+    fn assert_recording_quit_dialog(
+        visual: &mut VisualTestContext,
+        heading: &str,
+        detail: &str,
+        keep: &str,
+    ) {
+        let tree = visual.update(super::super::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes.iter().any(|node| {
+                node.role == "AlertDialog" && node.name == heading && node.description == detail
+            }),
+            "expected an in-window alert dialog named {heading:?} with the full explanation"
+        );
+        assert!(tree.nodes.iter().any(|node| node.name == detail));
+        for label in ["Cancel", "Stop and save, then quit", keep] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|node| node.role == "Button" && node.name == label),
+                "missing Quit dialog button {label:?}"
+            );
+        }
+        let detail = visual
+            .debug_bounds("quit-detail")
+            .expect("Quit explanation has layout bounds");
+        visual.update(|window, _| {
+            assert!(
+                detail.size.height > window.rem_size(),
+                "Quit explanation should wrap: {detail:?}"
+            );
+            assert!(detail.right() <= window.viewport_size().width);
+        });
+    }
+
+    fn click_quit_choice(visual: &mut VisualTestContext, label: &str) {
+        let point = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("missing Quit dialog button {label:?}"))
+                .bounds()
+                .center()
+        });
+        visual.simulate_click(point, Default::default());
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn r24_native_close_cancels_main_dialog(cx: &mut gpui::TestAppContext) {
+        use broscribe_platform::fakes::{FakeMicCapture, FakeSystemInfo};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::shell_state(cx, dir.path());
+        let deps = crate::views::setup::SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        let main = cx.update(|cx| {
+            gpui::init(cx);
+            super::super::open_main_window(&state, &deps, cx).unwrap()
+        });
+        assert_native_close_cancels_dialog(main.into(), cx);
+    }
 
     #[gpui::test]
     fn quit_confirmation_keeps_capture_unless_the_shown_session_is_explicitly_stopped(
@@ -344,7 +653,6 @@ mod tests {
     ) {
         use crate::daemon::{DaemonClient, EventStream, Transport};
         use broscribe_ipc::{Call, IpcError, RecordingStatus};
-        use gpui::VisualTestContext;
         use std::cell::Cell;
         use std::sync::{Arc, Mutex};
 
@@ -377,6 +685,7 @@ mod tests {
         let agent = Arc::new(Agent::default());
         let (main, daemon) = cx.update(|cx| {
             gpui::init(cx);
+            super::super::apply_reading_size(broscribe_core::config::ReadingSize::Largest, cx);
             (
                 super::super::open_main_window(&state, &deps, cx).unwrap(),
                 DaemonClient::detached(agent.clone(), cx),
@@ -394,17 +703,22 @@ mod tests {
                     if command != crate::menu::AppCommand::Quit {
                         return;
                     }
-                    let Some(recording) = daemon.read(cx).panel.recording.clone() else {
+                    if daemon.read(cx).panel.recording.is_none() {
                         exits.set(exits.get() + 1);
                         return;
-                    };
+                    }
                     let exits = exits.clone();
-                    confirm_recording_quit(
+                    confirm_quit(
                         main,
-                        recording,
+                        None,
                         daemon.clone(),
                         pending.clone(),
-                        move |_| exits.set(exits.get() + 1),
+                        move |accepted, _| {
+                            if accepted {
+                                exits.set(exits.get() + 1);
+                            }
+                            accepted
+                        },
                         cx,
                     );
                 },
@@ -412,6 +726,7 @@ mod tests {
             );
         });
         let mut visual = VisualTestContext::from_window(main.into(), cx);
+        visual.simulate_resize(px_size((600., 650.)));
         let shortcut =
             if broscribe_platform_native::NativePlatform::host_platform() == HostPlatform::MacOs {
                 "cmd-q"
@@ -430,27 +745,42 @@ mod tests {
         visual.update(|_, cx| set_recording(cx, recording.clone()));
         visual.simulate_keystrokes(&format!("{shortcut} {shortcut}"));
         assert!(pending.get());
-        assert_eq!(
-            visual.pending_prompt().unwrap(),
-            ("Keep recording after BroScribe quits?".into(),
-             "“Synthetic orbit review” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again.".into())
+        assert_recording_quit_dialog(
+            &mut visual,
+            "Keep recording after BroScribe quits?",
+            "“Synthetic orbit review” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again.",
+            "Quit and keep recording",
         );
-        visual.simulate_prompt_answer("Cancel");
+        visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        assert!(!visual.has_pending_prompt());
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!pending.get());
         assert_eq!(exits.get(), 1);
         assert!(agent.calls.lock().unwrap().is_empty());
 
         let mut paused = recording.clone();
         paused.status = RecordingStatus::Paused;
-        visual.update(|_, cx| {
-            set_recording(cx, paused.clone());
-            cx.dispatch_action(&crate::menu::QuitApp);
-        });
+        visual.update(|_, cx| cx.dispatch_action(&crate::menu::QuitApp));
         visual.run_until_parked();
-        assert!(visual.pending_prompt().unwrap().1.contains("is paused"));
-        visual.simulate_prompt_answer("Quit and keep recording");
+        visual.update(|_, cx| set_recording(cx, paused));
+        click_quit_choice(&mut visual, "Quit and keep recording");
+        assert_eq!(exits.get(), 1);
+        assert_recording_quit_dialog(
+            &mut visual,
+            "Leave recording paused after BroScribe quits?",
+            "“Synthetic orbit review” will stay paused. No audio will be captured until you resume.",
+            "Quit and leave paused",
+        );
+        visual.simulate_keystrokes("escape");
         visual.run_until_parked();
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!pending.get());
+        assert_eq!(exits.get(), 1);
+        assert!(agent.calls.lock().unwrap().is_empty());
+
+        visual.update(|_, cx| cx.dispatch_action(&crate::menu::QuitApp));
+        visual.run_until_parked();
+        click_quit_choice(&mut visual, "Quit and leave paused");
         assert_eq!(exits.get(), 2);
         assert!(agent.calls.lock().unwrap().is_empty());
 
@@ -458,19 +788,28 @@ mod tests {
         visual.run_until_parked();
         let mut replacement = recording;
         replacement.session_id = "s-synthetic-two".into();
+        replacement.title = Some("Synthetic follow-up".into());
         visual.update(|_, cx| set_recording(cx, replacement));
-        visual.simulate_prompt_answer("Stop and save, then quit");
-        visual.run_until_parked();
+        click_quit_choice(&mut visual, "Stop and save, then quit");
+        assert_eq!(exits.get(), 2);
+        assert!(agent.calls.lock().unwrap().is_empty());
+        assert_recording_quit_dialog(
+            &mut visual,
+            "Keep recording after BroScribe quits?",
+            "“Synthetic follow-up” is still recording. If you quit, recording continues, but BroScribe won't show it until you open BroScribe again.",
+            "Quit and keep recording",
+        );
+        click_quit_choice(&mut visual, "Stop and save, then quit");
         assert_eq!(exits.get(), 2);
         assert!(
-            matches!(agent.calls.lock().unwrap().as_slice(), [Call::RecordStop { session_id }] if session_id == "s-synthetic-one")
+            matches!(agent.calls.lock().unwrap().as_slice(), [Call::RecordStop { session_id }] if session_id == "s-synthetic-two")
         );
-        let (heading, detail) = visual.pending_prompt().unwrap();
-        assert_eq!(heading, "Couldn't stop and save the recording.");
-        assert!(detail.contains("A different recording is active."));
-        assert!(!detail.contains("stale_session"));
-        visual.simulate_prompt_answer("OK");
-        visual.run_until_parked();
+        let tree = visual.update(super::super::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.nodes[tree.find("command-notice")].name,
+            "Couldn't stop and save the recording. A different recording is active. Check Recording controls before trying again."
+        );
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!pending.get());
 
         agent
@@ -478,11 +817,17 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         visual.update(|_, cx| cx.dispatch_action(&crate::menu::QuitApp));
         visual.run_until_parked();
-        visual.simulate_prompt_answer("Stop and save, then quit");
-        visual.run_until_parked();
+        click_quit_choice(&mut visual, "Stop and save, then quit");
         assert_eq!(exits.get(), 3);
-        assert!(!visual.has_pending_prompt());
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!pending.get());
+
+        visual.update(|_, cx| cx.dispatch_action(&crate::menu::QuitApp));
+        visual.run_until_parked();
+        visual.update(|_, cx| daemon.update(cx, |daemon, _| daemon.panel.recording = None));
+        click_quit_choice(&mut visual, "Stop and save, then quit");
+        assert_eq!(exits.get(), 4);
+        assert_eq!(agent.calls.lock().unwrap().len(), 2);
     }
 
     fn fake_recording() -> broscribe_ipc::RecordingState {
@@ -496,7 +841,6 @@ mod tests {
 
     #[gpui::test]
     fn silence_from_the_agent_keeps_the_app_open(cx: &mut gpui::TestAppContext) {
-        use gpui::VisualTestContext;
         use std::cell::Cell;
         use std::sync::Arc;
 
@@ -513,11 +857,22 @@ mod tests {
         let pending = Rc::new(Cell::new(false));
         let mut visual = VisualTestContext::from_window(main.into(), cx);
         visual.update(|_, cx| {
-            confirm_recording_quit_with(
+            let daemon = crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(dir.path().into())),
+                cx,
+            );
+            daemon.update(cx, |daemon, _| {
+                daemon.panel.recording = Some(fake_recording())
+            });
+            confirm_quit_with(
                 main,
-                fake_recording(),
+                None,
+                daemon,
                 pending.clone(),
-                |_| panic!("the app quit without a stop acknowledgement"),
+                |accepted, _| {
+                    assert!(!accepted, "the app quit without a stop acknowledgement");
+                    false
+                },
                 |session, cx| {
                     assert_eq!(session, "s-synthetic-one");
                     cx.foreground_executor().spawn(std::future::pending())
@@ -526,31 +881,31 @@ mod tests {
             );
         });
         visual.run_until_parked();
-        visual.simulate_prompt_answer("Stop and save, then quit");
-        visual.run_until_parked();
+        click_quit_choice(&mut visual, "Stop and save, then quit");
         assert!(pending.get());
-        assert!(!visual.has_pending_prompt());
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         visual.executor().advance_clock(QUIT_STOP_TIMEOUT);
         visual.run_until_parked();
-        let (heading, detail) = visual.pending_prompt().unwrap();
-        assert_eq!(heading, "Couldn't stop and save the recording.");
-        assert!(detail.contains("BroScribe Agent didn't confirm whether the recording stopped."));
-        visual.simulate_prompt_answer("OK");
-        visual.run_until_parked();
+        let tree = visual.update(super::super::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.nodes[tree.find("command-notice")].name,
+            "Couldn't stop and save the recording. BroScribe Agent didn't confirm whether the recording stopped. Check Recording controls before trying again."
+        );
+        assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
         assert!(!pending.get());
     }
 
     #[test]
     fn the_main_window_default_fits_the_display() {
-        assert_eq!(main_default_size(None), size(px(1120.), px(720.)));
+        assert_eq!(main_default_size(None), size(px(1280.), px(800.)));
         assert_eq!(
             main_default_size(Some(size(px(2560.), px(1415.)))),
-            size(px(1120.), px(720.))
+            size(px(1280.), px(800.))
         );
         // A 1280×800 display with a 25 px menu bar and a 75 px Dock.
         assert_eq!(
             main_default_size(Some(size(px(1280.), px(700.)))),
-            size(px(1120.), px(630.))
+            size(px(1152.), px(630.))
         );
         assert_eq!(
             main_default_size(Some(size(px(1000.), px(600.)))),

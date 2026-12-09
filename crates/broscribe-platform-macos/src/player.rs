@@ -14,6 +14,8 @@
 //! timers or observers: the app polls while something plays, and
 //! [`AudioPlayer::poll`] enforces `end_s`.
 
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -25,10 +27,10 @@ use broscribe_platform::player::{
 use broscribe_platform::{AudioPlayer, Error, MediaDecoder, PlayerState, Result};
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker};
-use objc2_av_foundation::{AVPlayer, AVPlayerStatus, AVPlayerTimeControlStatus};
+use objc2_av_foundation::{AVFileTypeWAVE, AVPlayer, AVPlayerStatus, AVPlayerTimeControlStatus};
 use objc2_avf_audio::AVAudioPlayer;
 use objc2_core_media::{CMTime, kCMTimeZero};
-use objc2_foundation::{NSError, NSURL};
+use objc2_foundation::{NSError, NSString, NSURL};
 
 use crate::decoder::MacMediaDecoder;
 
@@ -181,6 +183,8 @@ struct Current {
     anchor_s: f64,
     /// When `poll` first saw the current loading wait.
     loading_since: Option<Instant>,
+    // Keep the descriptor valid while the native player can access its URL.
+    _cache: Option<File>,
 }
 
 impl Current {
@@ -226,18 +230,34 @@ impl MacAudioPlayer {
 
     /// Opens the file on the caller's thread (`AVAudioPlayer` reads its
     /// header; the file was checked and probed off the UI loop).
-    fn open_single(url: &NSURL, start_s: f64) -> Result<Engine> {
+    fn open_single(url: &NSURL, hint: Option<&NSString>, start_s: f64) -> Result<Engine> {
         // SAFETY: `url` is a valid file URL; the error out-parameter is
         // handled by the binding.
-        let player =
-            unsafe { AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), url) }
-                .map_err(|e| ns_error("opening audio", &e))?;
+        let player = unsafe {
+            AVAudioPlayer::initWithContentsOfURL_fileTypeHint_error(
+                AVAudioPlayer::alloc(),
+                url,
+                hint,
+            )
+        }
+        .map_err(|e| ns_error("opening audio", &e))?;
         // SAFETY: property writes / preparation on a freshly created player.
         unsafe {
             player.setCurrentTime(start_s);
             player.prepareToPlay();
         }
         Ok(Engine::Single(player))
+    }
+
+    fn open_cache(file: &File, start_s: f64) -> Result<Engine> {
+        // On Darwin, opening /dev/fd/N duplicates N. AVFoundation receives
+        // the verified file even if its cache name changes during this open.
+        let path = format!("/dev/fd/{}", file.as_raw_fd());
+        let url = NSURL::from_file_path(Path::new(&path))
+            .ok_or_else(|| Error::Internal("creating a URL for the playback descriptor".into()))?;
+        // SAFETY: immutable AVFoundation constant. The descriptor URL has no
+        // extension to identify the generated single-track WAV.
+        Self::open_single(&url, unsafe { AVFileTypeWAVE }, start_s)
     }
 
     fn open_mixed(url: &NSURL, start_s: f64) -> Result<Engine> {
@@ -283,18 +303,23 @@ impl AudioPlayer for MacAudioPlayer {
     /// which needs the main thread (`unsupported` elsewhere).
     fn play_prepared(
         &mut self,
-        prepared: PreparedPlayback,
+        mut prepared: PreparedPlayback,
         start_s: f64,
         end_s: Option<f64>,
     ) -> Result<()> {
         check_range(start_s, end_s)?;
         self.requests.accept(&prepared)?;
-        let path = prepared.path();
-        let url = NSURL::from_file_path(path)
-            .ok_or_else(|| Error::InvalidInput(format!("file URL for {}", path.display())))?;
-        let engine = match prepared.tracks() {
-            [_] => Self::open_single(&url, start_s)?,
-            _ => Self::open_mixed(&url, start_s)?,
+        let cache = prepared.take_open_cache()?;
+        let engine = if let Some(file) = &cache {
+            Self::open_cache(file, start_s)?
+        } else {
+            let path = prepared.path();
+            let url = NSURL::from_file_path(path)
+                .ok_or_else(|| Error::InvalidInput(format!("file URL for {}", path.display())))?;
+            match prepared.tracks() {
+                [_] => Self::open_single(&url, None, start_s)?,
+                _ => Self::open_mixed(&url, start_s)?,
+            }
         };
         self.stop_current();
         engine.play(if end_s.is_some() { 1.0 } else { self.rate })?;
@@ -304,6 +329,7 @@ impl AudioPlayer for MacAudioPlayer {
             paused: false,
             anchor_s: start_s,
             loading_since: None,
+            _cache: cache,
         });
         Ok(())
     }
@@ -481,6 +507,22 @@ mod tests {
         assert!(!player.can_play_natively(Path::new("x.ogg")));
         assert!(!player.can_play_natively(Path::new("x.mp4")));
         assert!(!player.can_play_natively(Path::new("noext")));
+    }
+
+    #[test]
+    fn native_cache_open_uses_the_retained_file_after_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tone(dir.path());
+        let file = File::open(&path).unwrap();
+        let replacement = dir.path().join("replacement.wav");
+        write_tone_wav(&replacement, 2.0, 16_000);
+        std::fs::rename(replacement, &path).unwrap();
+
+        let Engine::Single(player) = MacAudioPlayer::open_cache(&file, 0.0).unwrap() else {
+            panic!("a generated cache is a single WAV track");
+        };
+        // SAFETY: duration is a read-only property of this live player.
+        assert_eq!(unsafe { player.duration() }, 1.0);
     }
 
     #[test]

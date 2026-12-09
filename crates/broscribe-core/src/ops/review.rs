@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use super::grouping::writable_meeting;
 use super::{
-    REVIEW_SAMPLE_SEGMENTS, SpeakerFence, check_speaker_fence, effective_attribution,
+    REVIEW_SAMPLE_SEGMENTS, ReviewFiles, SpeakerFence, check_speaker_fence, effective_attribution,
     effective_speaker, effective_speakers, effective_talk_s, group_of, save_and_index,
     speaker_not_found,
 };
@@ -177,7 +177,7 @@ fn covered(ranges: &[(f64, f64)], a: f64, b: f64) -> f64 {
 // ---- "Can't tell" ----
 
 /// Every speaker of the group shown as `shown` (kept first), or `shown`.
-fn shown_group(meeting: &Meeting, shown: SpeakerId) -> Vec<SpeakerId> {
+pub(super) fn shown_group(meeting: &Meeting, shown: SpeakerId) -> Vec<SpeakerId> {
     group_of(meeting, shown).map_or_else(|| vec![shown], |g| g.speakers().collect())
 }
 
@@ -328,39 +328,68 @@ pub fn dismissed_speakers(lib: &Library) -> Result<Vec<DismissedRow>> {
         let Ok(meeting) = lib.load_meeting_at(&dir) else {
             continue;
         };
-        for s in effective_speakers(&meeting) {
-            let Some(dismissed_at) = review_dismissed_at(&meeting, s.id) else {
-                continue;
-            };
-            out.push(DismissedRow {
-                meeting_id: meeting.id.clone(),
-                meeting_title: meeting.title.clone(),
-                started_at: meeting.started_at,
-                speaker_id: s.id,
-                talk_s: effective_talk_s(&meeting, s.id),
-                assignment: s.assignment,
-                person_id: s
-                    .named_person()
-                    .or(s.suggestion.as_ref().map(|g| &g.person_id))
-                    .cloned(),
-                dismissed_at,
-                sample_text: meeting
-                    .segments
-                    .iter()
-                    .filter(|g| g.speaker.map(|id| effective_speaker(&meeting, id)) == Some(s.id))
-                    .take(REVIEW_SAMPLE_SEGMENTS)
-                    .map(|g| g.text.clone())
-                    .collect(),
-            });
+        collect_dismissed(&meeting, &mut out);
+    }
+    sort_dismissed(&mut out);
+    Ok(out)
+}
+
+/// The dismissed section of a detailed Review snapshot.
+pub fn dismissed_speakers_using(
+    lib: &Library,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<DismissedRow>> {
+    let index = match Index::open_unmigrated(lib.root()) {
+        Ok(index) if index.review_evidence_ready()? => index,
+        _ => return dismissed_speakers(lib),
+    };
+    let mut rows = Vec::new();
+    let mut candidates = Index::pending_review_meetings(lib.root())?;
+    candidates.extend(index.dismissed_meeting_ids()?);
+    for id in candidates {
+        if let Ok((_, meeting)) = files.find(&id) {
+            collect_dismissed(meeting, &mut rows);
         }
     }
+    sort_dismissed(&mut rows);
+    Ok(rows)
+}
+
+fn collect_dismissed(meeting: &Meeting, out: &mut Vec<DismissedRow>) {
+    for s in effective_speakers(meeting) {
+        let Some(dismissed_at) = review_dismissed_at(meeting, s.id) else {
+            continue;
+        };
+        out.push(DismissedRow {
+            meeting_id: meeting.id.clone(),
+            meeting_title: meeting.title.clone(),
+            started_at: meeting.started_at,
+            speaker_id: s.id,
+            talk_s: effective_talk_s(meeting, s.id),
+            assignment: s.assignment,
+            person_id: s
+                .named_person()
+                .or(s.suggestion.as_ref().map(|g| &g.person_id))
+                .cloned(),
+            dismissed_at,
+            sample_text: meeting
+                .segments
+                .iter()
+                .filter(|g| g.speaker.map(|id| effective_speaker(meeting, id)) == Some(s.id))
+                .take(REVIEW_SAMPLE_SEGMENTS)
+                .map(|g| g.text.clone())
+                .collect(),
+        });
+    }
+}
+
+fn sort_dismissed(out: &mut [DismissedRow]) {
     out.sort_by(|a, b| {
         b.started_at
             .cmp(&a.started_at)
             .then_with(|| a.meeting_id.cmp(&b.meeting_id))
             .then(a.speaker_id.cmp(&b.speaker_id))
     });
-    Ok(out)
 }
 
 /// How many shown speakers are dismissed from review ([`dismissed_speakers`]).

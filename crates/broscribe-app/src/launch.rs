@@ -425,7 +425,8 @@ fn prepare_with_cli(
     paths: &dyn AppPaths,
     located: std::io::Result<PathBuf>,
 ) -> std::result::Result<Prepared, StartupFailure> {
-    let paths = resolve_paths_from(paths, |key| {
+    let claims = paths.profile_claims();
+    let mut paths = resolve_paths_from(paths, |key| {
         if key == ENV_DATA_DIR
             && let Some(profile) = &args.dock_data_dir
         {
@@ -435,13 +436,17 @@ fn prepare_with_cli(
     })
     .map_err(|_| StartupFailure::new(StartupStage::Paths, None))?;
     let admission = Arc::new(
-        ModeLease::acquire(&paths.data_dir, ModeLease::DEFAULT_WAIT).map_err(|_| {
-            StartupFailure::new(StartupStage::Admission, Some(paths.data_dir.clone()))
-        })?,
+        ModeLease::acquire_with_claims(&paths.data_dir, ModeLease::DEFAULT_WAIT, Some(&claims))
+            .map_err(|error| {
+                tracing::warn!(code = error.code(), "could not admit the BroScribe profile");
+                StartupFailure::new(StartupStage::Admission, Some(paths.data_dir.clone()))
+            })?,
     );
     if admission.mode() == Mode::Maintenance {
         return Ok(Prepared::Maintenance { paths, admission });
     }
+    paths.cache_dir =
+        broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
     match claim_instance(&admission, args.handoff()) {
         Startup::Run(instance) => Ok(Prepared::Normal(NormalStartup {
             paths,
@@ -1004,7 +1009,12 @@ mod tests {
         ) else {
             panic!("the first launch runs");
         };
-        let args = Args::try_parse_from(["broscribe-app", "--dock-action", "record-stop"]).unwrap();
+        let args = Args::try_parse_from([
+            "broscribe-app",
+            "--dock-action",
+            "record-stop:000000000000002a",
+        ])
+        .unwrap();
         let mut requests = running.take_handoffs().unwrap();
         let app = std::thread::spawn(move || {
             let handoff = next_handoff_blocking(&mut requests).unwrap();
@@ -1021,7 +1031,7 @@ mod tests {
         assert!(matches!(second, Startup::Exit(code) if code == ExitCode::SUCCESS));
         assert_eq!(
             app.join().unwrap(),
-            HandoffRequest::Dock(DockCommand::StopRecording)
+            HandoffRequest::Dock(DockCommand::StopRecording(42))
         );
         assert!(Args::try_parse_from(["broscribe-app", "--dock-action", "0"]).is_err());
     }

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import runpy
 import shutil
 import struct
 import subprocess
@@ -14,6 +15,8 @@ import textwrap
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from support import REPO
 
@@ -22,6 +25,37 @@ spec = importlib.util.spec_from_file_location("linux_desktop_shots", HARNESS / "
 shots = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = shots
 spec.loader.exec_module(shots)
+
+
+class AccessibilityLookupTests(unittest.TestCase):
+    def test_find_refreshes_the_tree_when_a_node_disappears(self):
+        class GLibError(Exception):
+            pass
+
+        app = mock.MagicMock()
+        app.get_process_id.return_value = 42
+        app.getRoleName.side_effect = [
+            GLibError("atspi_error: The application no longer exists (0)"),
+            "button", "button",
+        ]
+        app.name = "Open Observatory Night"
+        app.description = ""
+        app.getState().contains.return_value = False
+        app.getAttributes.return_value = []
+        registry = mock.Mock()
+        registry.getDesktop.return_value = [app]
+        modules = {
+            "pyatspi": SimpleNamespace(Registry=registry, STATE_FOCUSED=1),
+            "gi.repository": SimpleNamespace(GLib=SimpleNamespace(Error=GLibError)),
+        }
+        script = str(HARNESS / "a11y.py")
+        argv = [script, "42", "find", "Open Observatory Night", "--role", "button"]
+        with (mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "argv", argv),
+              mock.patch("builtins.print") as output, self.assertRaises(SystemExit) as result):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(registry.getDesktop.call_count, 2)
+        self.assertEqual(json.loads(output.call_args.args[0])["name"], app.name)
 
 
 def chunk(kind: bytes, body: bytes) -> bytes:

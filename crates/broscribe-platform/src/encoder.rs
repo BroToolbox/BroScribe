@@ -1,7 +1,7 @@
 //! Final-audio encoding (plan M4 §3, §12.5): one file holding one track per
 //! recorded source (`mic`, `system`), never mixed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -90,6 +90,11 @@ pub trait AudioEncoder: Send + Sync {
     fn name(&self) -> &str;
     /// Extension of the files it writes, without the dot (`m4a`).
     fn extension(&self) -> &str;
+    /// An auxiliary directory the encoder will create exclusively beside
+    /// `out`. Queue workers reserve the name before invoking the encoder.
+    fn scratch_dir(&self, _out: &Path) -> Option<PathBuf> {
+        None
+    }
     /// Writes every track into `out` (which must not exist yet) as a separate
     /// enabled track, in order, without alternate groups, so players play
     /// them together and decoders can read each one on its own. Partial

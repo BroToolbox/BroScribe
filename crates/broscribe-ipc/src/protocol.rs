@@ -434,6 +434,18 @@ pub enum Call {
     DetectStatus,
     #[serde(rename = "detect.reload")]
     DetectReload,
+    /// Local agenda and occurrence policies, validated by the calendar helper.
+    #[serde(rename = "calendar.upcoming")]
+    CalendarUpcoming {
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library: Option<std::path::PathBuf>,
+    },
+    #[serde(rename = "calendar.policy")]
+    CalendarPolicy {
+        event_id: String,
+        policy: broscribe_core::calendar::EventRecordingPolicy,
+    },
     #[serde(rename = "audio_check")]
     AudioCheck { seconds: f64 },
     /// A bounded helper-owned setup capture; result is a private WAV path.
@@ -474,7 +486,7 @@ pub enum Call {
     /// client.
     #[serde(rename = "integrations.google_calendar_authority")]
     GoogleCalendarAuthority,
-    /// Enqueues a job; result `{"job_id"}`.
+    /// Retired raw job submission. Parsed for v8 compatibility and refused with `invalid_request`.
     #[serde(rename = "queue.enqueue")]
     QueueEnqueue {
         kind: String,
@@ -594,6 +606,8 @@ impl Call {
             Call::KickQueue => "queue.kick",
             Call::DetectStatus => "detect.status",
             Call::DetectReload => "detect.reload",
+            Call::CalendarUpcoming { .. } => "calendar.upcoming",
+            Call::CalendarPolicy { .. } => "calendar.policy",
             Call::AudioCheck { .. } => "audio_check",
             Call::CaptureSample { .. } => "capture_sample",
             Call::CaptureSampleStop { .. } => "capture_sample_stop",
@@ -632,6 +646,7 @@ impl Call {
                 | Call::RecordStatus
                 | Call::RecordLive { .. }
                 | Call::DetectStatus
+                | Call::CalendarUpcoming { .. }
                 | Call::PermissionsStatus
                 | Call::SystemCalendar {
                     action: SystemCalendarAction::Status
@@ -884,6 +899,9 @@ pub struct RecordingState {
     /// The session's current tags (journaled).
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Recent acknowledged marks, in journal order, for the live transcript.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<RecordingMark>,
     /// Automatic stop of this recording (plan H).
     #[serde(default)]
     pub auto_stop: Option<AutoStopStatus>,
@@ -900,6 +918,32 @@ pub struct RecordingState {
     /// whenever a new incarnation is issued. Never call evidence.
     #[serde(default)]
     pub reader_health: Option<broscribe_readers::ReaderHealth>,
+}
+
+/// A note or bookmark accepted by the active capture journal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordingMark {
+    /// Monotonic within this recording, including marks at the same timestamp.
+    pub number: u64,
+    pub at_s: f64,
+    pub kind: RecordingMarkKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingMarkKind {
+    Note,
+    Bookmark,
+}
+
+impl RecordingMarkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Bookmark => "Bookmark",
+        }
+    }
 }
 
 /// What a recording's meeting reader is doing, apart from the live
@@ -1028,13 +1072,24 @@ pub enum StoppedRecordingState {
         error: Option<String>,
     },
     /// Discarded; its files are being removed.
-    Discarding,
+    Discarding {
+        /// The last cleanup pass refused to act on an unreadable record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspection_error: Option<String>,
+    },
 }
 
 impl StoppedRecordingState {
     /// Still renamable, discardable and retryable: not being discarded.
     pub fn is_pending_save(&self) -> bool {
-        !matches!(self, Self::Discarding)
+        !matches!(self, Self::Discarding { .. })
+    }
+
+    pub fn discard_inspection_error(&self) -> Option<&str> {
+        match self {
+            Self::Discarding { inspection_error } => inspection_error.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -1049,6 +1104,9 @@ pub struct StoppedRecording {
     pub stopped_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// An older capture whose audio a discard will leave on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_journal_folder: Option<std::path::PathBuf>,
     pub state: StoppedRecordingState,
 }
 
@@ -1073,6 +1131,9 @@ pub struct JobProgress {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_id: Option<broscribe_core::MeetingId>,
+    /// Queue attempt named by a failure event. Older agents may omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_attempt: Option<String>,
     /// `started`, `progress`, `done`, `failed`, `crashed`, `gave_up` or
     /// `waiting` (left unfinished on purpose: offered again later, no
     /// attempt spent). `message` is the worker's text: counts and phases,
@@ -1240,6 +1301,17 @@ impl CaptureAccess {
     }
 }
 
+/// A completed discard that retained files. Completion time belongs to
+/// the agent so reconnecting does not renew the receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardReceipt {
+    pub title: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: DateTime<FixedOffset>,
+    #[serde(default)]
+    pub recording_remains: bool,
+}
+
 /// Result of `status` and payload of the `state` event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonState {
@@ -1265,6 +1337,13 @@ pub struct DaemonState {
     /// Recordings saved during this daemon run, newest first.
     #[serde(default)]
     pub saved: Vec<SavedRecording>,
+    /// Recent completed discards that left files in place, by session ID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub discard_left_in_place:
+        std::collections::BTreeMap<String, Vec<broscribe_core::cleanup::LeftItem>>,
+    /// The same discards with their display identity and actual completion time.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub discard_receipts: std::collections::BTreeMap<String, DiscardReceipt>,
     /// Journals the last recovery sweep could not recover (IDs and codes
     /// only), oldest session first.
     #[serde(default)]
@@ -1307,6 +1386,20 @@ pub struct NotificationRequest {
 }
 
 impl NotificationRequest {
+    /// Includes the origin so a desktop notification can outlive its posting app.
+    pub fn final_transcript_id(
+        data: &std::path::Path,
+        library: &std::path::Path,
+        meeting: &broscribe_core::MeetingId,
+    ) -> String {
+        use broscribe_core::ledger::library_key;
+        format!(
+            "final-{}-{}-{meeting}",
+            library_key(data),
+            library_key(library)
+        )
+    }
+
     /// A detected meeting waits for a Record or Ignore answer. Other
     /// notifications may have actions but do not ask to start capture.
     pub fn is_recording_prompt(&self) -> bool {
@@ -1734,6 +1827,7 @@ mod tests {
                 meeting_id: Some(broscribe_core::MeetingId::parse("m-012345").unwrap()),
                 phase: "progress".into(),
                 fraction: Some(0.5),
+                failure_attempt: None,
                 message: None,
             }),
             Event::Preview {
@@ -2013,6 +2107,7 @@ mod extension_tests {
             tags: Vec::new(),
             stopped_at: "2026-11-17T10:00:00Z".parse().unwrap(),
             stop_reason: None,
+            frozen_journal_folder: None,
             state: StoppedRecordingState::Failed {
                 error: Some("worker crashed".into()),
             },
@@ -2027,7 +2122,12 @@ mod extension_tests {
             failed
         );
         assert!(failed.state.is_pending_save());
-        assert!(!StoppedRecordingState::Discarding.is_pending_save());
+        assert!(
+            !StoppedRecordingState::Discarding {
+                inspection_error: None
+            }
+            .is_pending_save()
+        );
         let loading = PreviewState::Loading {
             model: Some("synthetic".into()),
             elapsed_ms: 1_500,

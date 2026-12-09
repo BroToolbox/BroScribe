@@ -1,0 +1,667 @@
+//! Serve the agenda from authority-checked local copies and cap new detections.
+
+use std::{cell::OnceCell, collections::BTreeMap, path::Path};
+
+use broscribe_core::calendar::EventRecordingPolicy as EventPolicy;
+use broscribe_detect::{Detector, OpenDetection, Policy};
+use broscribe_integrations::{
+    CalendarCache, CalendarEvent, IntegrationError,
+    upcoming::{
+        AttendeeMatcher, UPCOMING_MAX, UpcomingAttendee, UpcomingCalendar, UpcomingEvent,
+        event_policy, set_event_policy,
+    },
+};
+use broscribe_ipc::IpcError;
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+
+use crate::{
+    daemon::{Shared, lock},
+    integrations::{CalendarRead, cached_calendars},
+};
+
+pub(crate) fn upcoming(
+    shared: &Shared,
+    limit: usize,
+    library: Option<&Path>,
+) -> Result<Value, IpcError> {
+    if !(1..=UPCOMING_MAX).contains(&limit) {
+        return Err(IpcError::from(broscribe_core::Error::InvalidInput(
+            format!("calendar limit must be between 1 and {UPCOMING_MAX}"),
+        )));
+    }
+    if let Some(library) = library
+        && !broscribe_platform::same_path(library, shared.lib.root())
+    {
+        return Err(IpcError::new(
+            "library_changed",
+            "BroScribe Agent uses another library. Reconnect to the matching library.",
+        ));
+    }
+    let (CalendarRead { cache, incomplete }, sources) = cached_calendars(shared, true)?;
+    let now = Utc::now();
+    let rows = cache.upcoming(now, limit);
+    let people = if rows.is_empty() {
+        Vec::new()
+    } else {
+        shared.lib.list_people()?
+    };
+    let matcher = AttendeeMatcher::new(&people);
+    let (apps, open) = {
+        let detector = lock(&shared.detector);
+        (
+            app_policies(detector.as_ref()),
+            detector
+                .as_ref()
+                .map(Detector::open_detections)
+                .unwrap_or_default(),
+        )
+    };
+
+    let events = rows
+        .into_iter()
+        .map(|event| {
+            let event_id = event.recording_policy_id();
+            let choice = event_id
+                .as_deref()
+                .map_or(Ok(None), |id| read_policy(shared, id));
+            let chosen = choice.as_ref().ok().copied().flatten();
+            let app_policy = event
+                .app
+                .as_deref()
+                .and_then(|app| apps.get(app))
+                .map(|facts| from_detection(facts.configured));
+            let (mut policy, mut effective_policy, mut detected) =
+                describe_policy(&apps, &cache, event, event_id.as_deref(), chosen);
+            if incomplete {
+                effective_policy = None;
+                detected = false;
+            }
+            if choice.is_err() {
+                policy = None;
+                effective_policy = None;
+            }
+            if let Some(id) = event_id.as_deref()
+                && let Some(detection) = pending_for(&open, event, id)
+            {
+                detected = detection.sample.as_ref().is_some_and(|sample| {
+                    sample.occurrence_id.as_deref() == Some(id)
+                        || (!incomplete
+                            && cache
+                                .detection_event_id(&detection.app_id, sample.detected_at.into())
+                                .as_deref()
+                                == Some(id))
+                });
+                effective_policy = detected.then(|| from_detection(detection.policy));
+            }
+            UpcomingEvent {
+                event_id,
+                title: event.title.clone(),
+                start: event.start,
+                end: event.end,
+                join_links: event.join_links.clone(),
+                app: event.app.clone(),
+                meeting_app_detected: detected,
+                attendees: event
+                    .attendees
+                    .iter()
+                    .map(|attendee| UpcomingAttendee {
+                        attendee: attendee.clone(),
+                        person_id: matcher.person_id(attendee),
+                    })
+                    .collect(),
+                policy,
+                app_policy,
+                policy_overridden: chosen.is_some(),
+                policy_applies: effective_policy.is_some(),
+                effective_policy,
+                policy_label: policy_label(effective_policy).into(),
+            }
+        })
+        .collect();
+
+    serde_json::to_value(UpcomingCalendar {
+        read_at: now,
+        sources,
+        events,
+    })
+    .map_err(|_| IpcError::new("internal", "could not encode upcoming calendar events"))
+}
+
+fn pending_for<'a>(
+    open: &'a [OpenDetection],
+    event: &CalendarEvent,
+    id: &str,
+) -> Option<&'a OpenDetection> {
+    open.iter()
+        .find(|detection| {
+            detection
+                .sample
+                .as_ref()
+                .is_some_and(|sample| sample.occurrence_id.as_deref() == Some(id))
+        })
+        .or_else(|| {
+            open.iter().find(|detection| {
+                detection.sample.as_ref().is_some_and(|sample| {
+                    sample.occurrence_id.is_none()
+                        && event
+                            .is_detection_candidate(&detection.app_id, sample.detected_at.into())
+                })
+            })
+        })
+}
+
+struct AppPolicy {
+    configured: Policy,
+    without_title: Policy,
+    detected_at: Option<DateTime<Utc>>,
+}
+
+fn app_policies(detector: Option<&Detector>) -> BTreeMap<String, AppPolicy> {
+    let Some(detector) = detector else {
+        return BTreeMap::new();
+    };
+    let now = detector.reading().wall;
+    let observed = detector.last_observation().filter(|last| {
+        now.duration_since(last.at.wall)
+            .is_ok_and(|age| age <= Detector::POLL_INTERVAL * 3)
+    });
+    detector
+        .rules()
+        .apps()
+        .iter()
+        .filter_map(|rule| {
+            let configured = detector.configured_policy(&rule.id)?;
+            let without_title = if rule.needs_title() {
+                rule.policy_without_titles.unwrap_or(configured)
+            } else {
+                configured
+            };
+            let detected_at = observed
+                .filter(|last| {
+                    last.sightings
+                        .get(&rule.id)
+                        .is_some_and(|sighting| sighting.should_start())
+                })
+                .map(|last| last.at.wall.into());
+            Some((
+                rule.id.clone(),
+                AppPolicy {
+                    configured,
+                    without_title,
+                    detected_at,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn describe_policy(
+    apps: &BTreeMap<String, AppPolicy>,
+    cache: &CalendarCache,
+    event: &CalendarEvent,
+    event_id: Option<&str>,
+    chosen: Option<EventPolicy>,
+) -> (Option<EventPolicy>, Option<EventPolicy>, bool) {
+    let Some((app, facts)) = event
+        .app
+        .as_deref()
+        .and_then(|app| apps.get(app).map(|facts| (app, facts)))
+    else {
+        return (chosen, None, false);
+    };
+    let desired = chosen.unwrap_or_else(|| from_detection(facts.configured));
+    let matching =
+        |at| event_id.is_some() && cache.detection_event_id(app, at).as_deref() == event_id;
+    let detected = facts.detected_at.is_some_and(matching);
+
+    let maximum = facts.configured.min(to_detection(desired));
+    let minimum = maximum.min(facts.without_title);
+    let effective = (minimum == maximum && matching(event.start)).then(|| from_detection(maximum));
+    (Some(desired), effective, detected)
+}
+
+/// Sample only once per poll, lazily, if an app actually enters detection.
+/// The machine keeps the resulting cap until this detection ends.
+pub(crate) fn detection_cap(
+    shared: &Shared,
+    cached: &OnceCell<Option<CalendarRead>>,
+    app: &str,
+    at: DateTime<Utc>,
+) -> (Policy, Option<String>) {
+    let cache = cached.get_or_init(|| match cached_calendars(shared, false) {
+        Ok((read, _)) => Some(read),
+        Err(error) => {
+            tracing::warn!(code = %error.code, "could not check the cached calendar recording policy");
+            None
+        }
+    });
+    let Some(CalendarRead {
+        cache,
+        incomplete: false,
+    }) = cache
+    else {
+        return (Policy::Ask, None);
+    };
+    let Some(id) = cache.detection_event_id(app, at) else {
+        return (Policy::Auto, None);
+    };
+    let cap = match read_policy(shared, &id) {
+        Ok(choice) => choice.map_or(Policy::Auto, to_detection),
+        Err(_) => Policy::Off,
+    };
+    (cap, Some(id))
+}
+
+fn read_policy(shared: &Shared, id: &str) -> Result<Option<EventPolicy>, IntegrationError> {
+    event_policy(&shared.cfg.data_dir, id).inspect_err(|error| {
+        tracing::warn!(
+            code = error.code(),
+            "could not read a calendar recording policy"
+        );
+    })
+}
+
+pub(crate) fn set_policy(
+    shared: &Shared,
+    event_id: &str,
+    policy: EventPolicy,
+) -> Result<Value, IpcError> {
+    let (CalendarRead { cache, incomplete }, _) = cached_calendars(shared, false)?;
+    let now = Utc::now();
+    let Some(event) = cache.events.iter().find(|event| {
+        event.is_upcoming(now) && event.recording_policy_id().as_deref() == Some(event_id)
+    }) else {
+        return Err(IpcError::new(
+            "not_found",
+            "no upcoming calendar occurrence has that ID",
+        ));
+    };
+    // Polls sample the saved cap under the same lock. Either the write
+    // wins and the next detection reads it, or the detection wins and the
+    // caller is told that this change cannot govern that call.
+    let detector = lock(&shared.detector);
+    if let Some(detector) = detector.as_ref() {
+        let open = detector.open_detections();
+        if !open.is_empty()
+            && cache.events.iter().any(|event| {
+                event.recording_policy_id().as_deref() == Some(event_id)
+                    && pending_for(&open, event, event_id).is_some()
+            })
+        {
+            return Err(IpcError::new(
+                "already_detected",
+                "BroScribe already detected this call. Its recording policy could not be changed.",
+            ));
+        }
+    }
+    set_event_policy(&shared.cfg.data_dir, event_id, policy).map_err(|error| {
+        let public = error.public();
+        IpcError::new(public.code, public.message)
+    })?;
+    let effective_policy = if incomplete {
+        None
+    } else {
+        let apps = app_policies(detector.as_ref());
+        describe_policy(&apps, &cache, event, Some(event_id), Some(policy)).1
+    };
+    drop(detector);
+    Ok(json!({
+        "event_id": event_id,
+        "policy": policy,
+        "effective_policy": effective_policy,
+        "policy_label": policy_label(effective_policy),
+    }))
+}
+
+fn policy_label(effective: Option<EventPolicy>) -> &'static str {
+    match effective {
+        Some(EventPolicy::Auto) => "Will record automatically",
+        Some(EventPolicy::Ask) => "Will ask before recording",
+        Some(EventPolicy::Never) => "Won’t record automatically",
+        None => "Recording policy unconfirmed",
+    }
+}
+
+fn to_detection(policy: EventPolicy) -> Policy {
+    match policy {
+        EventPolicy::Auto => Policy::Auto,
+        EventPolicy::Ask => Policy::Ask,
+        EventPolicy::Never => Policy::Off,
+    }
+}
+
+fn from_detection(policy: Policy) -> EventPolicy {
+    match policy {
+        Policy::Auto => EventPolicy::Auto,
+        Policy::Ask => EventPolicy::Ask,
+        Policy::Off => EventPolicy::Never,
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use broscribe_detect::{Clock as _, DetectEvent, DetectRules, FakeClock, PolicyOverrides};
+    use broscribe_integrations::IntegrationId;
+    use broscribe_platform::{
+        MicUser, WindowInfo,
+        fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+    };
+    use chrono::TimeDelta;
+    use proptest::prelude::*;
+
+    fn prop_config(long_cases: u32) -> ProptestConfig {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
+                    .ok()
+                    .is_some_and(|v| !v.is_empty() && v != "0");
+                if long { long_cases } else { 64 }
+            });
+        ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn policy_strategy() -> impl Strategy<Value = Policy> {
+        prop_oneof![Just(Policy::Off), Just(Policy::Ask), Just(Policy::Auto)]
+    }
+
+    fn event_policy_strategy() -> impl Strategy<Value = EventPolicy> {
+        prop_oneof![
+            Just(EventPolicy::Never),
+            Just(EventPolicy::Ask),
+            Just(EventPolicy::Auto),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CacheReadOutcome {
+        OkComplete,
+        Incomplete,
+        ReadError,
+    }
+
+    fn cache_outcome_strategy() -> impl Strategy<Value = CacheReadOutcome> {
+        prop_oneof![
+            Just(CacheReadOutcome::OkComplete),
+            Just(CacheReadOutcome::Incomplete),
+            Just(CacheReadOutcome::ReadError),
+        ]
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum StoredEventChoice {
+        None,
+        Choice(EventPolicy),
+        Corrupt,
+    }
+
+    fn stored_choice_strategy() -> impl Strategy<Value = StoredEventChoice> {
+        prop_oneof![
+            Just(StoredEventChoice::None),
+            event_policy_strategy().prop_map(StoredEventChoice::Choice),
+            Just(StoredEventChoice::Corrupt),
+        ]
+    }
+
+    fn make_event(
+        id: &str,
+        app: Option<&str>,
+        start: DateTime<Utc>,
+        duration_mins: i64,
+        uid: Option<&str>,
+        occ: Option<DateTime<Utc>>,
+    ) -> CalendarEvent {
+        CalendarEvent {
+            id: id.into(),
+            integration: IntegrationId::Google,
+            title: Some("Synthetic Call".into()),
+            start,
+            end: start + TimeDelta::minutes(duration_mins),
+            join_links: Vec::new(),
+            app: app.map(str::to_owned),
+            attendees: Vec::new(),
+            account_generation: None,
+            remote: None,
+            google: None,
+            ical_uid: uid.map(str::to_owned),
+            occurrence_id: occ.map(|t| t.to_rfc3339()),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(2000))]
+
+        #[test]
+        fn prop_policy_round_trips_and_labels_match_design_table(
+            policy in policy_strategy(),
+            effective in proptest::option::of(event_policy_strategy()),
+        ) {
+            prop_assert_eq!(to_detection(from_detection(policy)), policy);
+            let label = policy_label(effective);
+            match effective {
+                Some(EventPolicy::Auto) => prop_assert_eq!(label, "Will record automatically"),
+                Some(EventPolicy::Ask) => prop_assert_eq!(label, "Will ask before recording"),
+                Some(EventPolicy::Never) => prop_assert_eq!(label, "Won’t record automatically"),
+                None => prop_assert_eq!(label, "Recording policy unconfirmed"),
+            }
+        }
+
+        #[test]
+        fn prop_describe_policy_respects_app_cap_and_title_dependence(
+            configured in policy_strategy(),
+            without_title in policy_strategy(),
+            chosen in proptest::option::of(event_policy_strategy()),
+            has_conflict_copy in any::<bool>(),
+            has_stable_id in any::<bool>(),
+            app_known in any::<bool>(),
+        ) {
+            let start = "2026-11-25T15:00:00Z".parse::<DateTime<Utc>>().unwrap();
+            let event = make_event(
+                "ev-1",
+                app_known.then_some("teams"),
+                start,
+                30,
+                has_stable_id.then_some("uid-1"),
+                has_stable_id.then_some(start),
+            );
+            let mut events = vec![event.clone()];
+            if has_conflict_copy {
+                events.push(make_event(
+                    "ev-2",
+                    Some("teams"),
+                    start,
+                    30,
+                    Some("uid-2"),
+                    Some(start),
+                ));
+            }
+            let cache = CalendarCache { events };
+            let mut apps = BTreeMap::new();
+            apps.insert(
+                "teams".to_owned(),
+                AppPolicy {
+                    configured,
+                    without_title,
+                    detected_at: None,
+                },
+            );
+            let event_id = event.recording_policy_id();
+            let (policy, effective, _detected) =
+                describe_policy(&apps, &cache, &event, event_id.as_deref(), chosen);
+
+            if !app_known {
+                prop_assert_eq!(policy, chosen);
+                prop_assert_eq!(effective, None);
+            } else {
+                let desired = chosen.unwrap_or_else(|| from_detection(configured));
+                prop_assert_eq!(policy, Some(desired));
+                let capped = configured.min(to_detection(desired));
+                let min_without = capped.min(without_title);
+                let uniquely_matched = has_stable_id && !has_conflict_copy;
+                if uniquely_matched && min_without == capped {
+                    prop_assert_eq!(effective, Some(from_detection(capped)));
+                    // Configured Off must never yield Auto or Ask.
+                    if configured == Policy::Off {
+                        prop_assert_eq!(effective, Some(EventPolicy::Never));
+                    }
+                    // Effective policy never exceeds configured app policy.
+                    prop_assert!(to_detection(effective.unwrap()) <= configured);
+                } else {
+                    prop_assert_eq!(effective, None);
+                }
+            }
+        }
+
+        #[test]
+        fn prop_auto_start_decision_matches_calendar_and_failure_rules(
+            app_policy in policy_strategy(),
+            cache_outcome in cache_outcome_strategy(),
+            event_matches in any::<bool>(),
+            stored_choice in stored_choice_strategy(),
+            reload_to in policy_strategy(),
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let clock = FakeClock::new();
+            let now: DateTime<Utc> = clock.wall().into();
+            let event = make_event(
+                "ev-main",
+                Some("zoom"),
+                now + TimeDelta::minutes(2),
+                30,
+                Some("uid-main"),
+                Some(now + TimeDelta::minutes(2)),
+            );
+            let id = event.recording_policy_id().unwrap();
+            let cache = if event_matches {
+                CalendarCache { events: vec![event] }
+            } else {
+                CalendarCache { events: Vec::new() }
+            };
+
+            match stored_choice {
+                StoredEventChoice::None => {}
+                StoredEventChoice::Choice(choice) => {
+                    set_event_policy(tmp.path(), &id, choice).unwrap();
+                }
+                StoredEventChoice::Corrupt => {
+                    let dir = tmp.path().join("calendar-policies");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(format!("{id}.json")), b"{not-json").unwrap();
+                }
+            }
+
+            let mic = FakeMicUsageMonitor::default();
+            mic.set(vec![MicUser {
+                pid: 42,
+                bundle_id: Some("us.zoom.xos".into()),
+                ..Default::default()
+            }]);
+            let windows = FakeWindowInspector {
+                windows: vec![WindowInfo {
+                    pid: 42,
+                    app: "Zoom".into(),
+                    bundle_id: Some("us.zoom.xos".into()),
+                    title: Some("Zoom Meeting".into()),
+                }],
+            };
+
+            let rules = DetectRules::builtin().unwrap();
+            let mut detector = Detector::new(rules, Box::new(mic), Box::new(windows), Box::new(clock));
+            let mut overrides = PolicyOverrides::new();
+            overrides.insert("zoom".into(), app_policy);
+            let _ = detector.set_policies(overrides, None);
+
+            // Mirror `calendar::detection_cap` decision logic directly on the generated cache outcome.
+            let compute_cap = |app: &str, at: DateTime<Utc>| -> (Policy, Option<String>) {
+                match cache_outcome {
+                    CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => (Policy::Ask, None),
+                    CacheReadOutcome::OkComplete => {
+                        let Some(matched_id) = cache.detection_event_id(app, at) else {
+                            return (Policy::Auto, None);
+                        };
+                        let cap = match event_policy(tmp.path(), &matched_id) {
+                            Ok(choice) => choice.map_or(Policy::Auto, to_detection),
+                            Err(_) => Policy::Off,
+                        };
+                        (cap, Some(matched_id))
+                    }
+                }
+            };
+
+            let events = detector
+                .poll_with_policy_cap(|app, at| compute_cap(app, at.wall.into()))
+                .unwrap();
+
+            let expected_cap = match cache_outcome {
+                CacheReadOutcome::ReadError | CacheReadOutcome::Incomplete => Policy::Ask,
+                CacheReadOutcome::OkComplete if !event_matches => Policy::Auto,
+                CacheReadOutcome::OkComplete => match stored_choice {
+                    StoredEventChoice::None => Policy::Auto,
+                    StoredEventChoice::Choice(c) => to_detection(c),
+                    StoredEventChoice::Corrupt => Policy::Off,
+                },
+            };
+            let expected_effective = app_policy.min(expected_cap);
+
+            match expected_effective {
+                Policy::Off => {
+                    // Off is ALWAYS silent: never auto-start, never prompt.
+                    prop_assert!(
+                        events.is_empty(),
+                        "Policy::Off must stay silent, got: {:?}",
+                        events
+                    );
+                }
+                Policy::Ask => {
+                    // Authority/cache failure or Ask policy MUST show normal Record/Ignore prompt,
+                    // NEVER automatic start.
+                    prop_assert_eq!(events.len(), 1);
+                    prop_assert!(
+                        matches!(&events[0], DetectEvent::AskUser { app_id, .. } if app_id == "zoom"),
+                        "expected AskUser, got: {:?}",
+                        events
+                    );
+                }
+                Policy::Auto => {
+                    // Only reachable when cache read succeeded cleanly and neither app nor event restricted it.
+                    prop_assert!(matches!(cache_outcome, CacheReadOutcome::OkComplete));
+                    prop_assert_eq!(events.len(), 1);
+                    prop_assert!(
+                        matches!(
+                            &events[0],
+                            DetectEvent::MeetingDetected {
+                                app_id,
+                                policy: Policy::Auto,
+                                ..
+                            } if app_id == "zoom"
+                        ),
+                        "expected MeetingDetected(Auto), got: {:?}",
+                        events
+                    );
+                }
+            }
+
+            // Reloading app policy afterwards must never raise an open detection above its sampled cap.
+            let mut next_overrides = PolicyOverrides::new();
+            next_overrides.insert("zoom".into(), reload_to);
+            let reclassified = detector.set_policies(next_overrides, None);
+            for ev in &reclassified {
+                if let DetectEvent::MeetingDetected { .. } = ev {
+                    prop_assert!(
+                        expected_cap == Policy::Auto && reload_to == Policy::Auto,
+                        "reclassify raised open detection above sampled cap {:?}: {:?}",
+                        expected_cap,
+                        ev
+                    );
+                }
+            }
+        }
+    }
+}

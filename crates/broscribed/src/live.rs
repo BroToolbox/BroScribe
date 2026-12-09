@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use broscribe_ipc::{Event, LiveEvent, LiveFrame, LiveSink, PreviewState, Track, 
 use broscribe_platform_native::ipc::NonBlockingStdin;
 
 use crate::bus::EventBus;
+use crate::daemon::lock;
 use crate::shutdown::Shutdown;
 use crate::worker_cmd::WorkerCommand;
 
@@ -73,10 +74,6 @@ impl Default for LiveSettings {
             identity: LiveIdentitySettings::default(),
         }
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 // ---- queue ----

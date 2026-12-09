@@ -19,8 +19,8 @@ use crate::{
     to_value,
 };
 use broscribe_core::calendar::{AccountId, AccountRef, GoogleCalendarStamp, RemoteIntegration};
-use broscribe_core::config::Config;
 use broscribe_core::{Error, Result};
+use broscribe_integrations::config::save_client_id;
 use broscribe_integrations::{
     IntegrationId, IntegrationSettings, IntegrationStatus, Integrations, IntegrationsConfig,
     InvalidTables, LoginAttemptId, PublicError, RevocationOutcome, SyncRow, SystemCalendarStatus,
@@ -29,6 +29,7 @@ use broscribe_ipc::{Call, SystemCalendarAction};
 use broscribe_platform::CalendarProvider;
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::io::{IsTerminal as _, Read};
 use std::sync::Arc;
 
 pub(super) fn qualified_account(value: &str) -> Result<AccountRef> {
@@ -276,7 +277,8 @@ fn signing_in<T>(
     sign_in: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     ctx.note(format!(
-        "Sign-in attempt {attempt}; cancel it with `broscribe integrations cancel-login {id} --attempt {attempt}` or Ctrl-C."
+        "Sign-in attempt {attempt}; cancel it with `{} integrations cancel-login {id} --attempt {attempt}` or Ctrl-C.",
+        ctx.cli_hint(None)
     ));
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
     let _guard = CancelGuard(Some(done));
@@ -415,28 +417,13 @@ fn require_spec(spec_stdin: bool) -> Result<()> {
     }
 }
 
-/// Saves the client ID and returns the settings it replaced, read under the
-/// same config lock (a malformed previous table counts as unconfigured, so a
-/// sign-in it issued is retired rather than kept).
-fn save_client_id(
-    data_dir: &std::path::Path,
-    id: IntegrationId,
-    client_id: String,
-) -> Result<IntegrationSettings> {
-    Config::update(data_dir, |config| {
-        let table = config
-            .integration
-            .entry(id.as_str().to_owned())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| Error::InvalidInput(format!("[integration.{id}] must be a table")))?;
-        let previous = toml::Value::Table(table.clone())
-            .try_into::<IntegrationSettings>()
-            .unwrap_or_default();
-        table.insert("client_id".into(), toml::Value::String(client_id));
-        Ok(previous)
-    })
-    .map(|(_, previous)| previous)
+fn read_client_secret(input: &mut dyn Read, terminal: bool) -> Result<String> {
+    super::providers::read_secret(
+        input,
+        terminal,
+        "Google client secret",
+        "broscribe integrations setup google --client-secret-stdin < secret.txt",
+    )
 }
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
@@ -736,33 +723,34 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
                     "only Google uses --clear-client-secret".into(),
                 ));
             }
-            // Before the client ID is saved: refused while signed in, so nothing changes then.
-            let client_secret_removed = if clear_client_secret {
-                Some(service(ctx)?.clear_client_secret(id).map_err(core)?)
-            } else {
-                None
-            };
-            if client_secret_stdin {
+            let secret = if client_secret_stdin {
                 if id != IntegrationId::Google {
                     return Err(Error::InvalidInput(
                         "only Google uses --client-secret-stdin".into(),
                     ));
                 }
-                let mut secret = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut secret)
-                    .map_err(|e| Error::io("reading client secret from stdin", e))?;
-                let secret = secret.trim();
-                if secret.is_empty() {
-                    return Err(Error::InvalidInput(
-                        "client secret must not be empty".into(),
-                    ));
-                }
-                service(ctx)?.set_client_secret(id, secret).map_err(core)?;
-            }
+                let stdin = std::io::stdin();
+                let terminal = stdin.is_terminal();
+                Some(read_client_secret(&mut stdin.lock(), terminal)?)
+            } else {
+                None
+            };
             // The effective client before this edit decides whether the sign-in is retired.
-            let previous = match client_id {
-                Some(client_id) => Some(save_client_id(ctx.data_dir(), id, client_id)?),
-                None => None,
+            let (previous, client_secret_removed) = if id == IntegrationId::Google
+                && (client_id.is_some() || secret.is_some() || clear_client_secret)
+            {
+                service(ctx)?
+                    .configure_google_client(client_id, secret.as_deref(), clear_client_secret)
+                    .map_err(core)?
+            } else {
+                (
+                    client_id
+                        .map(|client_id| {
+                            save_client_id(ctx.data_dir(), id, client_id).map_err(core)
+                        })
+                        .transpose()?,
+                    None,
+                )
             };
             // Saved from here on: later failures are reported beside the saved
             // settings, never undone.
@@ -1026,4 +1014,59 @@ fn remote_status(status: &IntegrationStatus, invalid: &InvalidTables) -> Result<
         value["config_error"] = json!(message);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use broscribe_core::config::{CONFIG_LOCK_FILE, Config};
+    use broscribe_integrations::client_secret_key;
+    use broscribe_platform::{
+        SecretStore,
+        fakes::{FakeBrowserLauncher, FakeSecretStore},
+    };
+
+    #[test]
+    fn google_client_secret_refuses_terminal_before_reading() {
+        let mut input = "synthetic-secret".as_bytes();
+        let error = read_client_secret(&mut input, true).unwrap_err();
+        assert_eq!(error.code(), "invalid_input");
+        assert_eq!(input, b"synthetic-secret");
+        assert_eq!(
+            read_client_secret(&mut "  synthetic-secret\r\n".as_bytes(), false).unwrap(),
+            "synthetic-secret"
+        );
+        assert!(read_client_secret(&mut "first\nsecond".as_bytes(), false).is_err());
+    }
+
+    #[test]
+    fn rejected_google_client_id_write_keeps_previous_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Config::path(dir.path());
+        let old_config = "[integration.google]\nclient_id='synthetic-old'\n";
+        std::fs::write(&path, old_config).unwrap();
+        std::fs::create_dir(dir.path().join(CONFIG_LOCK_FILE)).unwrap();
+        let secrets = Arc::new(FakeSecretStore::default());
+        let key = client_secret_key(IntegrationId::Google);
+        secrets.set(&key, "synthetic-old-secret").unwrap();
+        let service = Integrations::new(
+            dir.path(),
+            IntegrationsConfig::default(),
+            secrets.clone(),
+            Arc::new(FakeBrowserLauncher::default()),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        for (replacement, clear) in [(Some("synthetic-new-secret"), false), (None, true)] {
+            let error = service
+                .configure_google_client(Some("synthetic-new".into()), replacement, clear)
+                .unwrap_err();
+            assert_eq!(error.code(), "io");
+            assert_eq!(
+                secrets.get(&key).unwrap().as_deref(),
+                Some("synthetic-old-secret")
+            );
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old_config);
+    }
 }

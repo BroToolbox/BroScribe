@@ -1,0 +1,603 @@
+use super::*;
+
+impl ReviewView {
+    pub(in crate::views::review) fn render_history_controls(&self, cx: &Context<Self>) -> Div {
+        let button_for = |redo: bool, id, label: &'static str, entry: Option<&HistoryEntry>| {
+            let target = self.replay_target(redo);
+            let live = !redo && entry.is_none() && self.latest_live_naming.is_some();
+            let enabled = self.saving.is_none()
+                && !self.identity.saving
+                && (self.identity.can_replay(redo) || live);
+            let action = if live {
+                "Undo name given while recording".to_owned()
+            } else {
+                entry.map_or_else(
+                    || label.to_owned(),
+                    |entry| format!("{label} {}", entry.label),
+                )
+            };
+            let hint = if entry.is_some() || live {
+                action.clone()
+            } else if redo {
+                "No decisions to redo".to_owned()
+            } else {
+                "No decisions to undo".to_owned()
+            };
+            button(id, label, enabled, cx, move |this: &mut Self, _, cx| {
+                if let Some(target) = &target {
+                    this.replay_shown(redo, target, cx);
+                }
+            })
+            .small()
+            .ghost()
+            .accessibility_label(action)
+            .tooltip(hint)
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .child(button_for(
+                false,
+                "review-identity-undo",
+                "Undo",
+                self.identity.undo_edits.last(),
+            ))
+            .child(button_for(
+                true,
+                "review-identity-redo",
+                "Redo",
+                self.identity.redo_edits.last(),
+            ))
+    }
+
+    pub(in crate::views::review) fn render_identity_history(&self, cx: &Context<Self>) -> Div {
+        let done = self
+            .identity
+            .undo_edits
+            .iter()
+            .rev()
+            .map(|edit| (edit, false));
+        let undone = self.identity.redo_edits.iter().map(|edit| (edit, true));
+        div()
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_2)
+            .p(kit::SPACE_3)
+            .child(kit::card_header(
+                "review-history-heading",
+                "Recent decisions",
+                None,
+                [],
+                cx,
+            ))
+            .child(
+                crate::ui::text_line(
+                    "review-history-note",
+                    Role::Label,
+                    "This list clears when BroScribe quits.",
+                )
+                .text_role(TextRole::Caption),
+            )
+            .child(
+                div()
+                    .id("review-history-list")
+                    .role(Role::List)
+                    .aria_label("Recent decisions")
+                    .children(undone.chain(done).take(20).enumerate().map(
+                        |(ix, (entry, undone))| {
+                            let label = if undone {
+                                format!("Undone · {}", entry.outcome)
+                            } else {
+                                entry.outcome.clone()
+                            };
+                            crate::ui::text_line(
+                                ("review-history-decision", ix),
+                                Role::ListItem,
+                                label,
+                            )
+                            .text_role(TextRole::Body)
+                            .py(kit::SPACE_2)
+                        },
+                    )),
+            )
+    }
+
+    pub(in crate::views::review) fn render_identity_preview(
+        &self,
+        key: &RowKey,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let preview = self.identification_for(key)?;
+        let snapshot = self.displayed_snapshot();
+        let enabled = self.saving.is_none() && !self.identity.saving;
+        let meetings = preview.selected_meeting_count();
+        let count = crate::ui::format::count(meetings as u64, "meeting", "meetings");
+        let confirm = if preview.label.is_empty() {
+            format!("Link in {count}")
+        } else {
+            format!("Link {} in {count}", preview.label)
+        };
+        Some(
+            crate::ui::kit::as_inset(div(), cx)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(crate::ui::text_line(
+                    "identify-preview-heading",
+                    Role::Heading,
+                    "Confirm matching voices",
+                ))
+                .children(
+                    preview
+                        .group
+                        .members
+                        .iter()
+                        .zip(&preview.chosen)
+                        .enumerate()
+                        .filter(|_| self.focus.is_none())
+                        .map(|(ix, ((o, clip), chosen))| {
+                            let allowed = preview.eligible(ix);
+                            let title = meeting_title(o.meeting_title.as_deref());
+                            let meeting = o.meeting_id.clone();
+                            let label = format!("{} · {title}", speaker_name(o.speaker_id));
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new(("identify-include", ix))
+                                        .label(label)
+                                        .checked(*chosen)
+                                        .disabled(!enabled || !allowed)
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                if this.require_displayed_snapshot(snapshot, cx)
+                                                    && let Some(preview) =
+                                                        this.identity.identify.as_mut()
+                                                    && let Some(chosen) = preview.chosen.get_mut(ix)
+                                                {
+                                                    *chosen = *checked;
+                                                    this.snapshot_generation += 1;
+                                                    cx.notify();
+                                                }
+                                            },
+                                        )),
+                                )
+                                .children((!allowed).then(|| {
+                                    crate::ui::text_line(
+                                        ("identify-rejected", ix),
+                                        Role::Label,
+                                        "Person was rejected for this speaker",
+                                    )
+                                }))
+                                .child(
+                                    button(
+                                        ("identify-meeting", ix),
+                                        "Open meeting",
+                                        enabled,
+                                        cx,
+                                        move |this: &mut Self, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.navigate(Route::meeting(meeting.clone()), cx)
+                                            })
+                                        },
+                                    )
+                                    .small()
+                                    .link(),
+                                )
+                                .children(clip.clone().map(|clip| {
+                                    self.identity_play(
+                                        ("identify-sample", ix),
+                                        format!("identify/{}/{}", o.meeting_id, o.speaker_id)
+                                            .into(),
+                                        clip,
+                                        cx,
+                                    )
+                                }))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::primary(
+                            button(
+                                "identify-confirm",
+                                confirm,
+                                enabled && meetings > 0,
+                                cx,
+                                move |this: &mut Self, _, cx| {
+                                    if this.require_displayed_snapshot(snapshot, cx) {
+                                        this.save_identification(cx);
+                                    }
+                                },
+                            ),
+                            !enabled || meetings == 0,
+                            cx,
+                        ))
+                        .child(
+                            button(
+                                "identify-cancel",
+                                "Cancel",
+                                enabled,
+                                cx,
+                                Self::cancel_identification,
+                            )
+                            .outline(),
+                        ),
+                ),
+        )
+    }
+}
+
+impl ReviewView {
+    pub(in crate::views::review) fn render_pending_merge(&self, cx: &Context<Self>) -> Option<Div> {
+        let enabled = !self.identity.saving && self.saving.is_none();
+        self.identity.snapshot.pending.clone().map(|pending| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::ui::text_line(
+                        "resume-profile-merge-status",
+                        Role::Status,
+                        "A profile merge was interrupted. Finish it to continue naming voices and editing profiles.",
+                    ))
+                    .child(
+                        button(
+                            "resume-profile-merge",
+                            "Resume merge",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                this.write_identity(Write::ResumeMerge(pending.clone()), cx)
+                            },
+                        )
+                        .outline(),
+                    )
+        })
+    }
+
+    pub(in crate::views::review) fn render_duplicates(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let enabled = !self.identity.saving
+            && self.saving.is_none()
+            && self.identity.snapshot.pending.is_none();
+        let manual = self.identity.manual_merge.as_ref();
+        let hidden = manual.and_then(|preview| {
+            self.identity
+                .snapshot
+                .duplicates
+                .iter()
+                .position(|duplicate| duplicate.pair == preview.pair)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py(kit::SPACE_2)
+            .child(kit::card_header(
+                "review-duplicates-heading",
+                "Possible duplicates",
+                Some(self.identity.snapshot.duplicates.len()),
+                [],
+                cx,
+            ))
+            .children(
+                self.identity
+                    .snapshot
+                    .duplicate_error
+                    .as_ref()
+                    .map(|error| {
+                        kit::retry_line(
+                            "review-duplicates-error",
+                            failure_text("Couldn't compare people.", error, ""),
+                            cx,
+                            |this: &mut Self, _, cx| this.reload(cx),
+                        )
+                    }),
+            )
+            .children(manual.map(|preview| self.render_profile_pair(0, preview, None, enabled, cx)))
+            .on_key_down(cx.listener(|this, event, _, cx| {
+                let list = this.duplicate_list.clone();
+                this.secondary_list_keys(&list, event, cx);
+            }))
+            .children(self.list_rows(
+                &self.duplicate_list,
+                (
+                    self.identity.snapshot.duplicates.len() - usize::from(hidden.is_some()),
+                    super::super::render::RowStops::Every,
+                ),
+                window,
+                cx,
+                move |this, ix, _, cx| {
+                    let source = ix + usize::from(hidden.is_some_and(|hidden| ix >= hidden));
+                    let duplicate = &this.identity.snapshot.duplicates[source];
+                    this.render_duplicate(source + 1, duplicate, enabled, cx)
+                        .into_any_element()
+                },
+            ))
+    }
+
+    pub(in crate::views::review) fn render_duplicate(
+        &self,
+        ix: usize,
+        duplicate: &PersonDuplicate,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let current = PersonMergePreview::from(duplicate);
+        let shown = self
+            .identity
+            .merge
+            .as_ref()
+            .filter(|selection| selection.preview.pair == duplicate.pair)
+            .map_or(&current, |selection| &selection.preview);
+        self.render_profile_pair(
+            ix,
+            shown,
+            Some((duplicate.score, duplicate.meeting_count)),
+            enabled,
+            cx,
+        )
+    }
+
+    fn render_profile_pair(
+        &self,
+        ix: usize,
+        duplicate: &PersonMergePreview,
+        similarity: Option<(f32, usize)>,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let pair = duplicate.pair.clone();
+        let chosen = self
+            .identity
+            .merge
+            .as_ref()
+            .filter(|selection| selection.preview.pair == pair)
+            .map(|selection| &selection.keep);
+        let suggested = duplicate.keep.clone();
+        let separate = pair.clone();
+        let separate_revision = duplicate.revision.clone();
+        let comparison = duplicate.clone();
+        let names = format!("{} and {}", duplicate.names[0], duplicate.names[1]);
+        let profile_name = |side: usize, person: &PersonId| {
+            if duplicate.names[0].eq_ignore_ascii_case(&duplicate.names[1]) {
+                format!("{} · {person}", duplicate.names[side])
+            } else {
+                duplicate.names[side].clone()
+            }
+        };
+        div()
+            .id(("duplicate-profile-pair", ix))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(crate::ui::text_line(
+                ("duplicate-names", ix),
+                Role::Heading,
+                names,
+            ))
+            .children(similarity.map(|(score, count)| {
+                let meetings = crate::ui::format::count(count as u64, "meeting", "meetings");
+                crate::ui::text_line(
+                    ("duplicate-voice", ix),
+                    Role::Label,
+                    format!("Voice similarity {score:.2} · {meetings}"),
+                )
+                .text_role(TextRole::Caption)
+            }))
+            .children(
+                [&pair.0, &pair.1]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(side, person)| {
+                        let at = ix * 2 + side;
+                        let name = profile_name(side, person);
+                        let clip = duplicate.samples[side]
+                            .as_ref()
+                            .and_then(|sample| people::clip_of(person, sample));
+                        let about = person.clone();
+                        let select = person.clone();
+                        let playback = format!("duplicate/{}/{}/{}", pair.0, pair.1, side);
+                        crate::ui::kit::as_inset(div(), cx)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .child(
+                                button(
+                                    ("duplicate-profile", at),
+                                    name.clone(),
+                                    enabled,
+                                    cx,
+                                    move |this: &mut Self, _, cx| {
+                                        this.state.update(cx, |state, cx| {
+                                            state.navigate(
+                                                Route::People {
+                                                    person: Some(about.clone()),
+                                                },
+                                                cx,
+                                            )
+                                        })
+                                    },
+                                )
+                                .link()
+                                .small(),
+                            )
+                            .children(clip.map(|clip| {
+                                self.identity_play(
+                                    ("duplicate-sample", at),
+                                    playback.into(),
+                                    clip,
+                                    cx,
+                                )
+                            }))
+                            .children(chosen.map(|chosen| {
+                                let preview = duplicate.clone();
+                                let label = if chosen == person {
+                                    "Keep this profile ✓".into()
+                                } else {
+                                    format!("Keep {name}")
+                                };
+                                button(
+                                    ("duplicate-keep", at),
+                                    label,
+                                    enabled && !duplicate.keep_locked,
+                                    cx,
+                                    move |this: &mut Self, _, cx| {
+                                        this.identity.merge = Some(MergeSelection {
+                                            preview: preview.clone(),
+                                            keep: select.clone(),
+                                        });
+                                        cx.notify();
+                                    },
+                                )
+                                .small()
+                                .outline()
+                            }))
+                    }),
+            )
+            .child(div().flex().flex_wrap().items_center().gap_2().map(|el| {
+                if let Some(keep) = chosen {
+                    let keep_side = usize::from(keep == &pair.1);
+                    let source = if keep_side == 0 {
+                        pair.1.clone()
+                    } else {
+                        pair.0.clone()
+                    };
+                    let kept = profile_name(keep_side, keep);
+                    let removed = profile_name(1 - keep_side, &source);
+                    let spec = MergePeople {
+                        keep: keep.clone(),
+                        source,
+                        revision: duplicate.revision.clone(),
+                    };
+                    el.child(
+                        button(
+                            ("duplicate-confirm", ix),
+                            "Merge profiles",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, window, cx| {
+                                this.confirm_merge(spec.clone(), &kept, &removed, window, cx)
+                            },
+                        )
+                        .outline()
+                        .track_focus(&self.duplicate_merge_focus),
+                    )
+                    .child(
+                        button(
+                            ("duplicate-cancel", ix),
+                            "Cancel review",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                if similarity.is_none() {
+                                    this.clear_identity_preview();
+                                } else {
+                                    this.identity.merge = None;
+                                }
+                                this.playback.stop(&this.state, cx);
+                                cx.notify();
+                            },
+                        )
+                        .outline(),
+                    )
+                } else {
+                    el.child(
+                        button(
+                            ("duplicate-review", ix),
+                            "Review merge…",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                this.identity.merge = Some(MergeSelection {
+                                    preview: comparison.clone(),
+                                    keep: suggested.clone(),
+                                });
+                                cx.notify();
+                            },
+                        )
+                        .outline(),
+                    )
+                    .children(similarity.map(|_| {
+                        button(
+                            ("duplicate-separate", ix),
+                            "Different people",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                this.write_identity(
+                                    Write::Separate(separate.clone(), separate_revision.clone()),
+                                    cx,
+                                )
+                            },
+                        )
+                        .outline()
+                    }))
+                }
+            }))
+    }
+}
+
+impl ReviewView {
+    pub(in crate::views::review) fn identity_play(
+        &self,
+        id: (&'static str, usize),
+        key: SharedString,
+        clip: Clip,
+        cx: &Context<Self>,
+    ) -> Div {
+        let label = if self.playback.is_playing(&key) {
+            "Stop sample"
+        } else {
+            "Play sample"
+        };
+        let playing_key = key.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                button(
+                    id,
+                    label,
+                    !self.identity.saving,
+                    cx,
+                    move |this: &mut Self, _, cx| {
+                        this.playback.toggle(
+                            playing_key.clone(),
+                            clip.clone(),
+                            &this.state,
+                            cx,
+                            playback_of,
+                        );
+                    },
+                )
+                .small()
+                .outline(),
+            )
+            .children(
+                self.playback
+                    .status_of(&key)
+                    .map(|status| div().child(status.to_owned())),
+            )
+    }
+}

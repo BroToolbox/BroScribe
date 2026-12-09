@@ -1,0 +1,77 @@
+use super::*;
+use broscribe_core::{ops, schema::Person};
+
+#[test]
+fn retry_recovers_name_keys_after_a_tombstone_write_fails() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let id = lib.new_person_id();
+    let name = "Fixture Person";
+    let person = Person::new(id.clone(), name);
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+
+    let hints = owned_hints(
+        &lib,
+        "tombstone",
+        serde_json::json!([{"person_key":"fixture person"}]),
+    );
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(b"fixture person");
+    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let tombstone = lib.root().join(ops::FORGOTTEN_DIR).join(key);
+    std::fs::create_dir_all(&tombstone).unwrap();
+
+    let (rc, fail) = json_fail(&f, &["people", "forget", id.as_str(), "--yes"]);
+    assert_eq!(rc, 1, "{fail}");
+    assert_eq!(fail["error"]["code"], "cleanup_pending", "{fail}");
+    assert!(lib.person_dir(&id).join("person.md").is_file());
+    let listed = f.json(&["cleanup", "list"]);
+    assert_eq!(
+        listed["pending"][0]["items"][0]["path"],
+        tombstone.to_str().unwrap(),
+        "{listed}"
+    );
+    std::fs::rename(&tombstone, f.data_dir().join("blocked-tombstone")).unwrap();
+
+    let retry = f.json(&["cleanup", "retry", &format!("person:{id}")]);
+    assert_eq!(retry["state"], "deleted", "{retry}");
+    let hints: Value = serde_json::from_slice(&std::fs::read(hints).unwrap()).unwrap();
+    assert_eq!(hints["people"], serde_json::json!([]));
+    assert!(ops::name_forgotten_since(&lib, name).unwrap().is_some());
+    assert!(!lib.person_dir(&id).exists());
+}
+
+#[test]
+fn retry_removes_cached_photos_after_an_unreadable_meeting() {
+    let f = Fixture::new();
+    let meeting = copied_meeting(&f);
+    let lib = f.library();
+    let id = lib.new_person_id();
+    let person = Person::new(id.clone(), "Fixture Person");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+
+    let photos = [
+        "integrations/google/photos",
+        "integrations/google/photos/2",
+        "integrations/microsoft-graph/accounts/synthetic/photos/5",
+    ]
+    .map(|dir| f.data_dir().join(dir).join(format!("{id}.img")));
+    for photo in &photos {
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        std::fs::write(photo, b"synthetic photo").unwrap();
+    }
+
+    let meeting_file = lib.meeting_dir(&meeting).unwrap().join("meeting.json");
+    let original = std::fs::read(&meeting_file).unwrap();
+    std::fs::write(&meeting_file, b"malformed").unwrap();
+    let (rc, fail) = json_fail(&f, &["people", "forget", id.as_str(), "--yes"]);
+    assert_eq!(rc, 1, "{fail}");
+    assert_eq!(fail["error"]["code"], "cleanup_pending", "{fail}");
+    assert!(photos.iter().all(|photo| photo.is_file()));
+
+    std::fs::write(meeting_file, original).unwrap();
+    let retry = f.json(&["cleanup", "retry", &format!("person:{id}")]);
+    assert_eq!(retry["state"], "deleted", "{retry}");
+    assert!(photos.iter().all(|photo| !photo.exists()));
+    assert!(!lib.person_dir(&id).exists());
+}

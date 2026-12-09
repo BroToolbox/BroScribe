@@ -166,7 +166,7 @@ fn upgraded_indexes_refuse_person_relations_until_rebuilt() {
     assert!(pending(&lib).rebuild);
 
     // The repair rebuilds and every relation is back.
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert!(report.rebuilt.is_some());
     assert!(pending(&lib).is_current());
     assert_eq!(relations(&reader(&lib), ANA).len(), 2);

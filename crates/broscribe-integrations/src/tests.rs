@@ -1184,7 +1184,7 @@ fn graph_pagination_and_directory_photos_only_for_existing_people() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(&photo).unwrap(), b"synthetic-photo");
-    forget_person_photos(tmp.path(), "p-a1b2c3").unwrap();
+    crate::forget::forget_test_photos(tmp.path(), "p-a1b2c3").unwrap();
     assert!(!photo.exists());
     let photo = i
         .cache_account_photo(
@@ -2046,7 +2046,7 @@ fn google_calendar_denial_is_fenced_before_the_copy_and_stale_reads_never_publis
     );
 }
 
-/// A secret store whose versioned Google writes can be made to fail.
+/// A secret store whose Google writes can be made to fail.
 #[derive(Default)]
 struct FlakyVersions {
     inner: FakeSecretStore,
@@ -2057,7 +2057,7 @@ impl SecretStore for FlakyVersions {
         self.inner.get(key)
     }
     fn set(&self, key: &str, value: &str) -> broscribe_platform::Result<()> {
-        if self.fail.load(Ordering::SeqCst) && key.starts_with("integration/google/tokens/") {
+        if self.fail.load(Ordering::SeqCst) && key.starts_with("integration/google/") {
             return Err(broscribe_core::Error::Internal(
                 "synthetic keychain failure".into(),
             ));
@@ -2067,6 +2067,40 @@ impl SecretStore for FlakyVersions {
     fn delete(&self, key: &str) -> broscribe_platform::Result<()> {
         self.inner.delete(key)
     }
+}
+
+#[test]
+fn rejected_google_client_secret_write_restores_previous_id() {
+    let id = IntegrationId::Google;
+    let tmp = tempfile::tempdir().unwrap();
+    crate::config::save_client_id(tmp.path(), id, "synthetic-old".into()).unwrap();
+    let config = IntegrationsConfig::load_isolated(tmp.path()).unwrap().0;
+    let secrets = Arc::new(FlakyVersions::default());
+    let key = client_secret_key(id);
+    secrets.set(&key, "synthetic-old-secret").unwrap();
+    let i = Integrations::new(
+        tmp.path(),
+        config,
+        secrets.clone(),
+        Arc::new(FakeBrowserLauncher::default()),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    secrets.fail.store(true, Ordering::SeqCst);
+    assert!(
+        i.configure_google_client(
+            Some("synthetic-new".into()),
+            Some("synthetic-new-secret"),
+            false
+        )
+        .is_err()
+    );
+    let saved = IntegrationsConfig::load_settings(tmp.path(), id).unwrap();
+    assert_eq!(saved.effective_client_id(id), Some("synthetic-old"));
+    assert_eq!(
+        secrets.get(&key).unwrap().as_deref(),
+        Some("synthetic-old-secret")
+    );
 }
 
 #[test]

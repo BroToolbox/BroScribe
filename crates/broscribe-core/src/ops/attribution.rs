@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 use super::{EditBusy, editable_meeting, person_names, resolve_or_new_person, save_and_index};
 use crate::index::{Index, meeting_window_revision};
 use crate::live_identity::{self, LiveAction};
-use crate::queue::{CONFIRM_KIND, Queue};
+use crate::publication::TranscriptRevision;
+use crate::queue::Queue;
 use crate::render::{format_hms, is_line_label, map_placeholders};
 use crate::schema::{
     self, Action, GeneratedContent, Meeting, Segment, Speaker, TemplateResult, UtterancePerson,
@@ -347,6 +348,12 @@ pub fn set_utterance_people(
     });
     let changed = kept != before || overrides_changed;
     meeting.utterance_people = kept;
+    if changed {
+        if overrides_changed {
+            live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
+        }
+        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    }
     // An explicit repeat can supply evidence for a line saved before this
     // feature, or retry an extraction whose audio was unavailable.
     if let Some(person) = &person {
@@ -364,11 +371,8 @@ pub fn set_utterance_people(
     if !changed {
         return Ok(meeting);
     }
-    withdraw_line_samples(tx, &before, &meeting)?;
-    if overrides_changed {
-        live_identity::refresh_review_notes(&mut meeting, &person_names(&lib)?);
-    }
-    super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    let revision = TranscriptRevision::capture(&meeting)?;
+    withdraw_line_samples(tx, &before, &meeting, Some(&revision))?;
     mark_generated_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(meeting)
@@ -486,6 +490,11 @@ pub(super) fn queue_line_confirmations<'a>(
             .or_default()
             .push(line.clone());
     }
+    if by_owner.is_empty() {
+        return Ok(());
+    }
+    let revision = TranscriptRevision::capture(meeting)?;
+    let queue = Queue::open(tx.root())?;
     for ((person_id, track), lines) in by_owner {
         let input = LineConfirmationInput {
             meeting_id: meeting.id.clone(),
@@ -499,7 +508,7 @@ pub(super) fn queue_line_confirmations<'a>(
         let value = serde_json::to_value(&input)
             .map_err(|e| Error::Internal(format!("line confirmation input: {e}")))?;
         let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
-        Queue::open(tx.root())?.enqueue(tx, CONFIRM_KIND, &key, value)?;
+        queue.enqueue_confirmation(tx, &key, value, &revision)?;
     }
     Ok(())
 }
@@ -532,6 +541,7 @@ pub fn withdraw_line_samples(
     tx: &mut WriteTx<'_>,
     before: &[UtterancePerson],
     meeting: &Meeting,
+    publication: Option<&TranscriptRevision>,
 ) -> Result<()> {
     let people: BTreeSet<_> = before
         .iter()
@@ -552,7 +562,13 @@ pub fn withdraw_line_samples(
         });
         if !affected_models.is_empty() {
             for model in affected_models {
-                learning::request(tx, &model, Some(&meeting.id))?;
+                if let Some(revision) = publication {
+                    learning::request_for_publication(tx, &model, revision)?;
+                } else {
+                    // Reprocessing can still change this transcript before
+                    // publication. The withdrawn evidence warrants a sweep.
+                    learning::request(tx, &model, None)?;
+                }
             }
             tx.save_voiceprints(&prints)?;
         }

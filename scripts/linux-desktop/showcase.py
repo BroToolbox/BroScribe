@@ -10,6 +10,8 @@ NOW = "2026-11-24 10:30:00"
 # Seeding and enrichment run a little earlier on the same pinned clock.
 SEED_CLOCK = "2026-11-24 10:00:00"
 FEATURED = "m-5b0001"
+# Today shows open action items assigned to the person using the app.
+SELF = "felix"
 
 PEOPLE = {
     "ana": ("p-5a0001", "Ana Lindqvist"),

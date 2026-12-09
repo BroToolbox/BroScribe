@@ -1,8 +1,9 @@
 //! LLM providers (design §8.4, plan M2 §2, §9.7): agent CLIs under the user's
 //! own login and OpenAI-compatible HTTP servers, all from `[[provider]]`
 //! registry entries. Providers are off until enabled with consent; the
-//! pipeline checks consent first and the constructors check it again.
-//! Nothing here may run while the library lock is held.
+//! pipeline prepares the request and its source. The shared dispatch gate
+//! reads approval under the library lock before handing off to the transport.
+//! Inference and response handling stay outside that lock.
 
 pub mod agent_cli;
 pub mod chain;
@@ -18,7 +19,10 @@ pub mod reply;
 use std::time::Duration;
 
 use broscribe_core::Result;
-use broscribe_core::config::ProviderConfig;
+use broscribe_core::config::Config;
+use std::path::Path;
+
+use crate::outbound::{OutboundProvider, RequestScope, Selection};
 use serde_json::Value;
 
 use crate::execution::ExecutionContext;
@@ -28,7 +32,7 @@ pub use chain::{Attempt, ChainOutput, Verdict, complete_with_fallback};
 pub use detect::{Availability, Detection, SearchPaths, detect};
 pub use fake::FakeLlm;
 pub use http::{OpenAiHttpProvider, api_key_secret, http_endpoint_is_local, normalized_origin};
-pub use models::{ListedModel, ModelList, ModelSource, list_models};
+pub use models::{ListedModel, ModelList, ModelSource, list_models_scoped};
 pub use registry::{
     ModelListFormat, ModelListing, ProviderEntry, ProviderPurpose, ProviderRegistry,
     ProviderRuntime, ReportedModel, StderrHeader,
@@ -61,45 +65,49 @@ pub trait LlmProvider: Send + Sync {
     /// with the model the vendor reported. Errors never contain prompt or
     /// reply text, nor reported model text.
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion>;
+
+    fn complete_scoped(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<Completion> {
+        scope.check_cancelled()?;
+        self.complete_json(prompt, schema, timeout)
+    }
 }
 
-/// Builds the provider for `entry` with its configured model; see
-/// [`open_provider_with_model`].
+/// Opens a transport bound to the profile, destination and model used to build it.
+#[allow(clippy::too_many_arguments)]
 pub fn open_provider(
     entry: &ProviderEntry,
-    config: &ProviderConfig,
-    search: &SearchPaths,
-    api_key: Option<String>,
-    execution: &ExecutionContext,
-) -> Result<Box<dyn LlmProvider>> {
-    open_provider_with_model(entry, config, search, api_key, None, execution)
-}
-
-/// Builds the provider for `entry`. `api_key` is the `SecretStore` value under
-/// [`api_key_secret`] (HTTP providers only). `model` is chosen for this run
-/// only (never written to config) and replaces the configured one; it must
-/// pass `validate_model_name`, and an agent CLI whose model flag was not
-/// detected refuses it. Refuses providers that are not enabled with
-/// consent, not for the `llm` role, unverified or missing a required or
-/// safety flag. Agent-CLI processes run as trees contained by `execution`;
-/// HTTPS servers need its OS trust roots (`trust_store_unavailable`
-/// otherwise, before connecting).
-pub fn open_provider_with_model(
-    entry: &ProviderEntry,
-    config: &ProviderConfig,
+    config: &Config,
     search: &SearchPaths,
     api_key: Option<String>,
     model: Option<&str>,
     execution: &ExecutionContext,
+    data_dir: &Path,
+    selection: Selection,
 ) -> Result<Box<dyn LlmProvider>> {
-    check_consent(entry, config)?;
+    let pc = config.provider(&entry.id).ok_or_else(|| {
+        broscribe_core::Error::ConsentRequired("provider is not configured".into())
+    })?;
+    let bind = |requested: Option<&str>| {
+        OutboundProvider::capture(data_dir, config, entry, selection, requested)
+    };
+    check_consent(entry, pc)?;
     entry.require_llm()?;
     Ok(match entry.runtime {
-        ProviderRuntime::AgentCli => Box::new(AgentCliProvider::new(
-            entry, config, search, model, execution,
-        )?),
-        ProviderRuntime::OpenaiCompatibleHttp => Box::new(OpenAiHttpProvider::new(
-            entry, config, api_key, model, execution,
-        )?),
+        ProviderRuntime::AgentCli => {
+            let provider = AgentCliProvider::new(entry, pc, search, model, execution)?;
+            let binding = bind(provider.model())?;
+            Box::new(provider.with_outbound(binding))
+        }
+        ProviderRuntime::OpenaiCompatibleHttp => {
+            let provider = OpenAiHttpProvider::new(entry, pc, api_key, model, execution)?;
+            let binding = bind(provider.model())?;
+            Box::new(provider.with_outbound(binding))
+        }
     })
 }

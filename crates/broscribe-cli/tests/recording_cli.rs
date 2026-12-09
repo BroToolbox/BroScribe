@@ -462,6 +462,54 @@ fn fake_daemon(deps: &Deps, replies: Vec<(&'static str, Value)>) -> std::thread:
 }
 
 #[test]
+fn r27_discard_cli_retry_notifies_agent_after_commit() {
+    use broscribe_core::{Library, lifecycle};
+    use broscribe_ipc::{Call, Response};
+    use serde_json::json;
+
+    let home = temp_home();
+    let deps = fixture(home.path());
+    let paths = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+    let root = lifecycle::journal_root(&paths.data_dir);
+    lifecycle::write_discard_intent(&root, ACTIVE).unwrap();
+    let lib = Library::open(paths.default_library_dir)
+        .unwrap()
+        .with_cleanup_profile(&paths.data_dir);
+    let report = lifecycle::discard_session(
+        &lib,
+        deps.process.as_ref(),
+        &lifecycle::DeleteOptions {
+            journal_root: root.clone(),
+            cache_dir: None,
+        },
+        ACTIVE,
+        lifecycle::CaptureOwnership::Agent { live: true },
+    )
+    .unwrap();
+    assert!(report.pending.is_some());
+    let intent = lifecycle::discard_intent_path(&root, ACTIVE).unwrap();
+    let agent = spawn_agent(&deps, move |mut listener| async move {
+        let (_, mut writer, request) = next_request(&mut listener).await;
+        assert_eq!(request.call, Call::KickQueue);
+        assert!(!intent.exists());
+        writer
+            .write_line(
+                Response::ok(request.id, json!({ "job_ids": [] }))
+                    .to_line()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let (code, answer) = command(&deps, &["cleanup", "retry", "session:s-synthetic"]);
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["state"], "deleted", "{answer}");
+    assert!(!lifecycle::has_discard_intent(&root, ACTIVE));
+    agent.join().unwrap();
+}
+
+#[test]
 fn setup_try_consumes_and_removes_the_running_daemons_sample() {
     use std::sync::{Arc, mpsc};
 
@@ -2383,6 +2431,220 @@ fn uninstall_leaves_an_empty_discard_directory_with_retained_profile_data() {
 }
 
 #[test]
+fn uninstall_blocks_while_another_process_holds_profile_admission() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    const CHILD: &str = "BROSCRIBE_TEST_UNINSTALL_SHARED_PROFILE";
+    if let Some(data) = std::env::var_os(CHILD) {
+        let _lease = broscribe_core::maintenance::ModeLease::acquire(
+            std::path::Path::new(&data),
+            Duration::ZERO,
+        )
+        .unwrap();
+        println!("holding profile admission");
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        return;
+    }
+
+    let fixture = RemovalFixture::new();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, &fixture.data)
+        .args([
+            "--exact",
+            "uninstall_blocks_while_another_process_holds_profile_admission",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    assert!(
+        (&mut output)
+            .lines()
+            .any(|line| line.unwrap() == "holding profile admission")
+    );
+    let (code, result) = command(
+        &fixture.deps,
+        &["uninstall", "--remove-data", "--remove-library", "--yes"],
+    );
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(code, 1, "{result}");
+    assert!(fixture.data.join("config.toml").is_file() && fixture.library.is_dir());
+}
+
+#[test]
+#[cfg(unix)]
+fn settings_uninstall_rejects_retargeted_library_alias() {
+    let fixture = RemovalFixture::new();
+    let alias = fixture._home.path().join("alias");
+    let other = fixture._home.path().join("other-library");
+    broscribe_core::Library::open(&other).unwrap();
+    std::os::unix::fs::symlink(&fixture.library, &alias).unwrap();
+    let mut args = vec![
+        "--library",
+        alias.to_str().unwrap(),
+        "uninstall",
+        "--from-settings",
+        "--remove-library",
+    ];
+    args.push("--dry-run");
+    let (code, preview) = command(&fixture.deps, &args);
+    assert_eq!(code, 0, "{preview}");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    args.pop();
+    args.push("--yes");
+    if let Some(token) = preview["confirmation"].as_str() {
+        args.extend(["--confirmation", token]);
+    }
+    let (code, result) = command(&fixture.deps, &args);
+    assert_eq!(code, 1, "{result}");
+    assert!(fixture.library.is_dir() && other.is_dir() && fixture.install.is_dir());
+}
+
+#[test]
+fn r47_uninstall_removes_owned_claims_and_repair_obligations() {
+    let fixture = RemovalFixture::new();
+    broscribe_core::index::Index::open(&fixture.library).unwrap();
+    let claims = fixture.deps.paths.profile_claims();
+    let lease = broscribe_core::maintenance::ModeLease::acquire_with_claims(
+        &fixture.data,
+        Duration::ZERO,
+        Some(&claims),
+    )
+    .unwrap();
+    drop(lease);
+    let id = broscribe_core::maintenance::profile_id(&fixture.data)
+        .unwrap()
+        .unwrap();
+    let claim = claims.join(id);
+    assert!(claim.is_file());
+
+    let admit = |path| {
+        broscribe_core::maintenance::ModeLease::acquire_with_claims(
+            path,
+            Duration::ZERO,
+            Some(&claims),
+        )
+        .unwrap();
+    };
+    let original = fixture._home.path().join("original");
+    let moved = fixture._home.path().join("moved");
+    let backup = fixture._home.path().join("backup");
+    admit(&original);
+    let id = broscribe_core::maintenance::profile_id(&original).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    for file in [".broscribe-profile", ".broscribe-profile-location"] {
+        std::fs::copy(original.join(file), backup.join(file)).unwrap();
+    }
+    std::fs::rename(&original, &moved).unwrap();
+    admit(&moved);
+
+    let key = "a".repeat(16);
+    let library = fixture.library.join(".ledger");
+    let cache = fixture.cache.join("ledger").join(&key);
+    let journal = fixture.data.join("journal/.ledger").join(&key);
+    let names = [
+        "meeting-m-000001.repair",
+        ".meeting-m-000001.repair.tmp-123-1234abcd",
+        "session-s-synthetic.repair",
+    ];
+    for folder in [&claims, &library, &cache, &journal] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("personal.repair"), b"keep me").unwrap();
+    }
+    for folder in [&library, &cache, &journal] {
+        for name in names {
+            std::fs::write(folder.join(name), b"synthetic").unwrap();
+        }
+    }
+
+    let (code, result) = command(&fixture.deps, &["uninstall", "--remove-data", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    admit(&backup);
+    assert_ne!(
+        broscribe_core::maintenance::profile_id(&backup).unwrap(),
+        id
+    );
+    assert!(names.iter().all(|name| library.join(name).is_file()));
+    let (code, result) = command(&fixture.deps, &["uninstall", "--remove-library", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    let leftover: Vec<_> = [&library, &cache, &journal]
+        .into_iter()
+        .flat_map(|folder| names.map(|name| folder.join(name)))
+        .chain([claim])
+        .filter(|path| path.exists())
+        .collect();
+    assert!(leftover.is_empty(), "{leftover:?}");
+    for folder in [&claims, &library, &cache, &journal] {
+        assert_eq!(
+            std::fs::read(folder.join("personal.repair")).unwrap(),
+            b"keep me"
+        );
+    }
+}
+
+#[test]
+fn r57_remove_data_removes_only_the_selected_profiles_cleanup_receipts() {
+    use broscribe_core::{Library, activity::CleanupReceipt};
+
+    let fixture = RemovalFixture::new();
+    let other = fixture._home.path().join("other-profile");
+    claim_profile(&other);
+    let old = fixture._home.path().join("old-library");
+    let library = Library::open(&old).unwrap();
+    let receipt = |data: &std::path::Path| {
+        CleanupReceipt::ScheduledStorage
+            .publish(
+                &library.clone().with_cleanup_profile(data),
+                "Synthetic result".into(),
+                &[],
+            )
+            .unwrap();
+        std::fs::read_dir(data.join("activity"))
+            .unwrap()
+            .flatten()
+            .find(|file| {
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with(CleanupReceipt::FILE_PREFIX)
+            })
+            .expect("profile receipt")
+            .path()
+    };
+    let selected = receipt(&fixture.data);
+    let foreign = receipt(&other);
+    let profile = broscribe_core::maintenance::profile_id(&fixture.data)
+        .unwrap()
+        .unwrap();
+    let profile_hash = broscribe_core::schema::sha256_hex(profile.as_bytes());
+    let legacy = old.join(format!(
+        ".index/cleanup-receipt-scheduled-storage-{profile_hash}.json"
+    ));
+    std::fs::rename(&selected, &legacy).unwrap();
+    let bound = library.with_cleanup_profile(&fixture.data);
+    let feed = broscribe_core::activity::snapshot(
+        &bound,
+        fixture.deps.process.as_ref(),
+        broscribe_core::schema::now(),
+    )
+    .unwrap();
+    assert!(feed.items.iter().any(|item| item.id == "scheduled-storage"));
+    assert!(!legacy.exists());
+    let (code, result) = command(&fixture.deps, &["uninstall", "--remove-data", "--dry-run"]);
+    assert_eq!(code, 0, "{result}");
+    assert!(selected.is_file() && foreign.is_file());
+
+    let (code, result) = command(&fixture.deps, &["uninstall", "--remove-data", "--yes"]);
+    assert_eq!(code, 0, "{result}");
+    assert!(!selected.exists());
+    assert!(foreign.is_file());
+}
+
+#[test]
 fn uninstall_requires_both_flags_to_discard_journals_and_keeps_library() {
     let fixture = RemovalFixture::new();
     let journal = broscribe_core::lifecycle::journal_root(&fixture.data).join("s-synthetic");
@@ -2416,7 +2678,8 @@ fn uninstall_requires_both_flags_to_discard_journals_and_keeps_library() {
         ],
     );
     assert_eq!(code, 0, "{result}");
-    assert!(!fixture.data.exists());
+    assert!(fixture.data.join("maintenance.lock").is_file());
+    assert!(!fixture.data.join("config.toml").exists());
     assert!(fixture.install.is_dir() && fixture.library.is_dir());
 }
 
@@ -3294,8 +3557,6 @@ fn windows_settings_uninstall_defers_the_open_profile_files_and_can_schedule_app
         broscribe_platform_native::ipc::ensure_private_dir(&fixture.data.join("run")).unwrap();
         let app_lock = std::fs::File::create(fixture.data.join("run/app.lock")).unwrap();
         app_lock.try_lock().unwrap();
-        let maintenance = std::fs::File::create(fixture.data.join("maintenance.lock")).unwrap();
-        maintenance.try_lock_shared().unwrap();
         let runner = fixture.data.join("update-runner");
         std::fs::create_dir(&runner).unwrap();
         let runner_file = runner.join("broscribe-update-runner.exe");
@@ -3691,7 +3952,7 @@ fn stopping_a_one_shot_login_agent_leaves_its_registration_in_place() {
 }
 
 #[test]
-fn legacy_journal_cli_previews_and_requires_confirmation() {
+fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
     use broscribe_ipc::{Call, JournalResolution, Response};
 
     let tmp = temp_home();
@@ -3712,6 +3973,7 @@ fn legacy_journal_cli_previews_and_requires_confirmation() {
             (Call::Status, None),
             (Call::Status, None),
             (Call::Status, Some(JournalResolution::Adopt)),
+            (Call::Status, Some(JournalResolution::Discard)),
             (Call::Status, Some(JournalResolution::Discard)),
         ] {
             let (_, mut writer, request) = next_request(&mut listener).await;
@@ -3739,17 +4001,14 @@ fn legacy_journal_cli_previews_and_requires_confirmation() {
                         ..
                     } if session_id == legacy && requested == resolution && library_root == root
                 ));
-                let status = if resolution == JournalResolution::Adopt {
-                    "adopted"
-                } else {
-                    "discarded"
+                let value = match resolution {
+                    JournalResolution::Adopt => serde_json::json!({"status": "adopted"}),
+                    JournalResolution::Discard => serde_json::json!({
+                        "status": "left_in_place", "folder": root.join("journal/s-legacy")
+                    }),
                 };
                 writer
-                    .write_line(
-                        Response::ok(request.id, serde_json::json!({ "status": status }))
-                            .to_line()
-                            .unwrap(),
-                    )
+                    .write_line(Response::ok(request.id, value).to_line().unwrap())
                     .await
                     .unwrap();
             }
@@ -3800,7 +4059,7 @@ fn legacy_journal_cli_previews_and_requires_confirmation() {
     );
     assert_eq!(code, 1, "{value}");
     assert_eq!(value["error"]["code"], "library_changed");
-    for (action, status) in [("adopt", "adopted"), ("discard", "discarded")] {
+    for (action, status) in [("adopt", "adopted"), ("discard", "left_in_place")] {
         let (code, value) = command(
             &deps,
             &[
@@ -3815,7 +4074,24 @@ fn legacy_journal_cli_previews_and_requires_confirmation() {
         assert_eq!(code, 0, "{value}");
         assert_eq!(value["status"], status);
     }
+    let args = "broscribe record resolve-journal discard --session s-legacy --yes";
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(
+            args.split_whitespace().map(OsString::from).collect(),
+            &deps,
+            &mut out,
+            &mut err
+        ),
+        0
+    );
     server.join().unwrap();
+    let words = String::from_utf8(out).unwrap();
+    assert!(words.contains("left in place"), "{words}");
+    assert!(
+        words.contains(tmp.path().join("journal/s-legacy").to_str().unwrap()),
+        "{words}"
+    );
 }
 
 #[test]
@@ -4770,6 +5046,68 @@ fn checking_agent(deps: &Deps, script: AgentScript) -> std::thread::JoinHandle<(
 }
 
 #[test]
+fn af_library_discard_refuses_an_explicit_library_other_than_the_agents() {
+    use broscribe_ipc::{Call, PROTOCOL_VERSION, Response};
+
+    let tmp = temp_home();
+    let deps = fixture(tmp.path());
+    let agent_library = tmp.path().join("agent-library");
+    let requested = tmp.path().join("requested-library");
+    std::fs::create_dir(&agent_library).unwrap();
+    std::fs::create_dir(&requested).unwrap();
+    let audio = agent_library.join("synthetic.wav");
+    std::fs::write(&audio, b"synthetic recording").unwrap();
+    let server = spawn_agent(&deps, {
+        let audio = audio.clone();
+        move |mut listener| async move {
+            let (mut reader, mut writer, request) = next_request(&mut listener).await;
+            let value = match &request.call {
+                Call::Status => serde_json::json!({
+                    "pid": 123, "version": "synthetic", "protocol": PROTOCOL_VERSION,
+                    "library": agent_library, "recording": null,
+                    "jobs": {"running": null, "waiting": 0, "deferred": 0},
+                    "preview": {"state": "off"},
+                }),
+                Call::RecordDiscard { session_id, .. } if session_id == "s-synthetic" => {
+                    std::fs::remove_file(audio).unwrap();
+                    serde_json::json!({"status": "discarded"})
+                }
+                other => panic!("unexpected call: {other:?}"),
+            };
+            writer
+                .write_line(Response::ok(request.id, value).to_line().unwrap())
+                .await
+                .unwrap();
+            if matches!(request.call, Call::Status) {
+                assert!(
+                    tokio::time::timeout(AGENT_WAIT, reader.read_line())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    });
+    let (code, value) = command(
+        &deps,
+        &[
+            "--library",
+            requested.to_str().unwrap(),
+            "record",
+            "discard",
+            "--session",
+            "s-synthetic",
+            "--yes",
+        ],
+    );
+    server.join().unwrap();
+    assert_eq!(std::fs::read(audio).unwrap(), b"synthetic recording");
+    assert_eq!(code, 1, "{value}");
+    assert_eq!(value["error"]["code"], "library_changed");
+}
+
+#[test]
 fn record_title_tag_and_discard_name_their_session_and_keep_stale_session() {
     use broscribe_ipc::Call;
     let tmp = temp_home();
@@ -5445,6 +5783,7 @@ fn parity_watch_streams_state_meters_and_job_progress() {
             kind: "record-final".into(),
             fraction: Some(0.7),
             phase: "progress".into(),
+            failure_attempt: None,
             message: None,
         }),
         Event::Notification(NotificationRequest {
@@ -5535,10 +5874,7 @@ fn parity_app_permissions_are_queried_from_the_running_app() {
 
 #[test]
 fn parity_queue_reports_live_progress_from_its_library() {
-    use broscribe_core::{
-        Library, MeetingId,
-        queue::{Queue, VECTORS_KIND},
-    };
+    use broscribe_core::{Library, MeetingId, queue::VECTORS_KIND};
     use broscribe_ipc::{Call, Response};
     use serde_json::json;
     let tmp = temp_home();
@@ -5549,14 +5885,7 @@ fn parity_queue_reports_live_progress_from_its_library() {
     let lib = Library::open(&root).unwrap();
     let mid = MeetingId::parse("m-000001").unwrap();
     let job = lib
-        .write(|tx| {
-            Queue::open(tx.root())?.enqueue(
-                tx,
-                VECTORS_KIND,
-                mid.as_str(),
-                json!({"meeting_id":mid}),
-            )
-        })
+        .write(|tx| broscribe_core::queue::request_vectors(tx, &mid, None))
         .unwrap();
     let expected = job.clone();
     let server = spawn_agent(&deps, |mut listener| async move {
@@ -5857,7 +6186,7 @@ fn uninstall_warns_about_unusable_secondary_inventory_and_keeps_its_recovery_fil
     });
     let (code, result) = command(&fixture.deps, &["uninstall", "--yes", "--remove-data"]);
     assert_eq!(code, 0, "{result}");
-    assert!(!fixture.install.exists() && !fixture.data.exists());
+    assert!(!fixture.install.exists() && !fixture.data.join("config.toml").exists());
     assert!(inventory.exists());
     let steps = result["steps"].as_array().unwrap();
     assert!(steps.iter().any(|step| {

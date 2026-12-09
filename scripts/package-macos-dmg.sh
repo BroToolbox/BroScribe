@@ -75,7 +75,7 @@ else
         notary_auth+=(--keychain "$BROSCRIBE_NOTARY_KEYCHAIN")
     fi
     identity="${BROSCRIBE_SIGN_IDENTITY:-}"
-    if [[ "$identity" != 'Developer ID Application:'* ]]; then
+    if ! is_distribution_sign_identity "$identity"; then
         echo 'A distributable disk image needs BROSCRIBE_SIGN_IDENTITY set to a Developer ID Application identity; use --unsigned for a local test image.' >&2
         exit 1
     fi
@@ -144,39 +144,9 @@ fi
 codesign --force --sign "$identity" --timestamp "$dmg"
 codesign --verify --strict --verbose=2 "$dmg"
 
-set +e
-bounded "$notary_wall" xcrun notarytool submit "$dmg" "${notary_auth[@]}" --wait --timeout "$notary_timeout" \
-    --output-format json >"$work/submit.json"
-submit_status=$?
-set -e
-read_field() {
-    python3 -c 'import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
-except (OSError, ValueError):
-    print("")' "$work/submit.json" "$1"
-}
-submission="$(read_field id)"
-status="$(read_field status)"
-if [[ "$status" != Accepted ]]; then
-    echo "disk image notarization ${status:-failed} (notarytool exit ${submit_status})" >&2
-    if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
-        if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
-            redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
-            if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
-            mkdir -p "$dist"
-            log="$dist/notarization-dmg-${submission}.log"
-            python3 "$repo/scripts/release-metadata.py" notary-log \
-                --in "$work/notary-log.json" --out "$log" "${redact[@]}"
-            echo "sanitized notarization log: $log" >&2
-        else
-            echo "could not retrieve the notarization log for submission $submission" >&2
-        fi
-    else
-        echo "notarytool returned no submission id; nothing was accepted" >&2
-    fi
-    exit 1
-fi
+notarize_and_log "$dmg" "disk image notarization" notarization-dmg \
+    "$work" "$dist" "$repo" "$target_dir" "$notary_wall" "$notary_timeout" "${notary_auth[@]}"
+submission="$NOTARY_SUBMISSION"
 
 xcrun stapler staple "$dmg"
 xcrun stapler validate "$dmg"

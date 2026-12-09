@@ -46,6 +46,7 @@ const DISPLAY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// window then follows appearance changes through [`follow_appearance`].
 pub fn init(cx: &mut App) {
     gpui::init(cx);
+    super::kit::bind_text_keys(cx);
     // States swap instantly: every gpui-component transition (a Switch's
     // thumb, a Checkbox's mark, a TabBar's indicator) jumps to its end state
     // instead of requesting frames. gpui-kit otherwise follows the system's
@@ -106,12 +107,18 @@ fn sync_appearance(window: &mut Window, cx: &mut App) {
 fn apply_mode(mode: ThemeMode, cx: &mut App) {
     let theme = Theme::global(cx);
     if theme.mode != mode {
-        let config = if mode.is_dark() {
-            theme.dark_theme.clone()
-        } else {
-            theme.light_theme.clone()
-        };
-        Theme::update(cx, |theme| apply_palette(theme, &config));
+        let (font_size, mono_font_size) = (theme.font_size, theme.mono_font_size);
+        // A mode change reloads the registered config after Theme::update's
+        // edit. Restore the scale synchronously before Root reads it for
+        // the first frame, even when only the window reported dark mode.
+        Theme::change(mode, None, cx);
+        let theme = Theme::global(cx);
+        if (theme.font_size, theme.mono_font_size) != (font_size, mono_font_size) {
+            Theme::update(cx, |theme| {
+                theme.font_size = font_size;
+                theme.mono_font_size = mono_font_size;
+            });
+        }
     }
 }
 
@@ -143,7 +150,7 @@ fn chosen_mode(choice: ThemeChoice) -> Option<ThemeMode> {
 /// General › Appearance). On macOS the choice also sets the application's
 /// appearance, so window chrome matches; elsewhere GPUI has no such
 /// override and only BroScribe's own colours change. The same choice again
-/// costs nothing; a change updates the theme at most once.
+/// costs nothing.
 pub fn apply_theme_choice(choice: ThemeChoice, cx: &mut App) {
     if cx.has_global::<ChoiceState>() && theme_choice(cx) == choice {
         return;

@@ -61,7 +61,15 @@ impl PidFile {
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "agent pid file is not a regular file",
+            )
+            .into());
+        }
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -144,7 +152,11 @@ impl Instance {
             ));
         }
         match file.try_lock() {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                // A fork can briefly keep the open file description alive.
+                file.unlock()?;
+                Ok(false)
+            }
             Err(TryLockError::WouldBlock) => Ok(true),
             Err(TryLockError::Error(e)) => Err(e),
         }
@@ -254,6 +266,26 @@ mod tests {
 
     fn location(dir: &Path) -> SocketLocation {
         SocketLocation::in_dir(dir.join(RUN_DIR), SOCKET_NAME, false).unwrap()
+    }
+
+    #[test]
+    fn pid_acquire_refuses_symlinks_and_fifos_without_changing_them() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let path = tmp.path().join(PID_NAME);
+        fs::write(&target, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(PidFile::acquire(&path).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep me");
+        fs::remove_file(&path).unwrap();
+
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // The C string stays alive until mkfifo returns.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(PidFile::acquire(&path).is_err());
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
     }
 
     #[test]

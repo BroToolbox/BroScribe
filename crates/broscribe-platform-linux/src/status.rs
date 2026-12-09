@@ -424,14 +424,16 @@ impl MenuService {
         if event_id != "clicked" {
             return;
         }
-        if let Some(item) = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = state
             .menu_item(id)
             .filter(|i| i.enabled && !i.is_separator())
         {
             let _ = self.clicks.unbounded_send(item.id.clone());
+        } else if (1..=state.menu_offset).contains(&id) {
+            let _ = self
+                .clicks
+                .unbounded_send(broscribe_platform::ui::STATUS_MENU_CHANGED.into());
         }
     }
     fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
@@ -685,6 +687,7 @@ mod tests {
         };
         let data = || OwnedValue::from(0u32);
         service.event(old, "clicked", data(), 0);
+        assert_eq!(received.try_recv().unwrap(), "status-menu-changed");
         assert!(received.try_recv().is_err());
         service.event(current, "clicked", data(), 0);
         assert_eq!(

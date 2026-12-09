@@ -20,10 +20,12 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::{Library, MeetingId, Result};
 use broscribe_pipeline::Env;
 use broscribe_pipeline::reprocess::{
-    InteractiveReprocess, enqueue_reprocess_request, run_reprocess_interactive,
+    InteractiveReprocess, SpeechProfile, enqueue_reprocess_request, profile_named,
+    run_reprocess_interactive,
 };
 use serde_json::json;
 
@@ -43,9 +45,11 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
     // (the config is not saved).
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
+    let cli = ctx.cli_hint(Some(&config));
     if a.queue {
-        return queue(ctx, &lib, &id, &a);
+        return queue(ctx, &lib, &id, &a, &cli);
     }
+    let search = broscribe_pipeline::vectors::search_confirmation(&config, ctx.data_dir())?;
     let env = Env {
         lib: &lib,
         config: &config,
@@ -63,6 +67,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
         a.asr_only,
         deps.models.as_ref(),
         &cancelled,
+        Some(&search),
     )?;
     let out = match ran {
         InteractiveReprocess::Ran(out) => out,
@@ -78,16 +83,22 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
         }
     };
     let mut enrichment = serde_json::Value::Null;
-    if out.skipped.is_none() {
-        super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&id)));
-        if out.enrichment_stale || lib.load_meeting(&id)?.enrichment.is_none() {
-            enrichment = super::enrich::queue_after_import(
-                ctx,
-                &lib,
-                &config,
-                std::slice::from_ref(&id),
-                false,
-            );
+    if let Some(publication) = &out.publication {
+        if let Err(e) = broscribe_pipeline::vectors::refresh_reprocessed(
+            &lib,
+            publication,
+            &search,
+            ctx.data_dir(),
+            ctx.deps.secrets.as_ref(),
+            &ctx.deps.execution,
+        ) {
+            ctx.note(format!("note: search vectors not updated: {e}"));
+        }
+        let publications = std::slice::from_ref(publication);
+        super::retain_publications(ctx, &lib, publications);
+        if out.needs_enrichment {
+            enrichment =
+                super::enrich::queue_after_import(ctx, &lib, &config, publications, None, false);
         }
     }
     let mut value = to_value(&out)?;
@@ -102,7 +113,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
             out.segments, out.speakers, out.confirmed_kept, out.auto, out.suggested
         )?;
         if out.enrichment_stale {
-            writeln!(out_w, "The summary predates reprocessing (run `broscribe enrich {id}`).")?;
+            writeln!(out_w, "The summary predates reprocessing (run `{cli} enrich {id}`).")?;
         }
         if !out.needs_review.is_empty() {
             writeln!(out_w, "Needs review:")?;
@@ -119,20 +130,62 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ReprocessArgs) -> Result<()> {
 /// wakes the agent. A queued or running reprocessing (synchronous or not)
 /// is `library_busy`. A completed or failed transcription can be queued.
 /// A meeting being deleted, an unfinished transcription, missing audio, an
-/// unknown profile or ASR-only on a microphone + system pair is refused. `{"queued": true, "job_id",
-/// "meeting_id", "agent_notified"}`.
-fn queue(ctx: &mut Ctx<'_>, lib: &Library, id: &MeetingId, a: &ReprocessArgs) -> Result<()> {
-    let job = lib.write_checked(
-        || ctx.check_request_cancelled(),
-        |tx| enqueue_reprocess_request(tx, id, a.profile.as_deref(), a.asr_only),
+/// unknown profile or ASR-only on a microphone + system pair is refused.
+fn queue(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    id: &MeetingId,
+    a: &ReprocessArgs,
+    cli: &str,
+) -> Result<()> {
+    use broscribe_core::retention::reprocess_preview;
+    use broscribe_pipeline::vectors;
+
+    let (job, speech_profile) = lib.write_admitted(
+        || {
+            ctx.check_request_cancelled()?;
+            let config = ctx.config()?;
+            let speech = confirmation::admit(a.expect_speech_profile.as_deref(), || {
+                let speech =
+                    SpeechProfile::from(&profile_named(&config.profile, a.profile.as_deref())?);
+                Preview::from_resolved(&speech, Clone::clone, |speech| Ok(speech.fingerprint()))
+            })?;
+            if let Some(expected) = &a.expect_retention {
+                confirmation::admit(Some(expected.as_str()), || {
+                    reprocess_preview(
+                        lib,
+                        &lib.load_meeting(id)?,
+                        &config,
+                        broscribe_core::schema::now(),
+                    )
+                })?;
+            }
+            // An empty token on an inline retry intentionally allows only local follow-ups.
+            let search = match a.expect_search.as_deref() {
+                Some("") => String::new(),
+                expected => vectors::admit_search(&config, ctx.data_dir(), expected)?,
+            };
+            Ok((speech.label, search))
+        },
+        |tx, (speech_profile, search)| {
+            let job = enqueue_reprocess_request(
+                tx,
+                id,
+                a.profile.as_deref(),
+                &speech_profile,
+                a.asr_only,
+                Some(&search),
+            )?;
+            Ok((job, speech_profile))
+        },
     )?;
     let notified = match super::kick_agent(ctx) {
         Ok(true) => true,
         Ok(false) => {
-            ctx.note(
-                "note: no agent is running; run `broscribe queue work` (or open the app) to \
+            ctx.note(format!(
+                "note: no agent is running; run `{cli} queue work` (or open the app) to \
                  reprocess now",
-            );
+            ));
             false
         }
         Err(e) => {
@@ -143,7 +196,10 @@ fn queue(ctx: &mut Ctx<'_>, lib: &Library, id: &MeetingId, a: &ReprocessArgs) ->
         }
     };
     ctx.emit(
-        json!({ "queued": true, "job_id": job, "meeting_id": id, "agent_notified": notified }),
+        json!({
+            "queued": true, "job_id": job, "meeting_id": id, "agent_notified": notified,
+            "speech_profile": speech_profile,
+        }),
         |out| writeln!(out, "Queued the reprocessing of {id}: job {job}"),
     )
 }

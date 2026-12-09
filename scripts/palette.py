@@ -492,6 +492,7 @@ def theme_json():
 
 # Roles with no gpui-component key, in the order of the Rust struct. Each is a light and a dark value.
 BRAND_ROLES = [
+    ('background', 'Field background, distinct from the desk'),
     ('card', 'Every block of content on the desk'),
     ('surface_inset', 'A box inside a card: the desk colour'),
     ('sidebar_selected', 'The selected item of a sidebar: a card-coloured pill'),

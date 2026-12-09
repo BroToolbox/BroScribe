@@ -769,6 +769,20 @@ pub(super) struct WordsInput {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ReplaceWordsInput {
+    /// The exact words array returned by get_word_list, in the same order.
+    #[schemars(length(max = 1000))]
+    pub(super) baseline: Vec<String>,
+    /// The complete edited list. Use an empty array to clear the list.
+    #[schemars(length(max = 1000))]
+    pub(super) words: Vec<String>,
+    /// Confirm replacement of the saved list, including any omitted terms.
+    #[serde(default)]
+    pub(super) confirm: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RemoveWordInput {
     /// The exact saved word or phrase from get_word_list.
     pub(super) word: String,
@@ -1039,6 +1053,10 @@ pub(super) struct LibraryMeetingsInput {
     pub(super) app: Option<String>,
     /// Limit to imported or recorded meetings.
     pub(super) source: Option<MeetingSourceArg>,
+    /// Match meetings with (true) or without (false) unresolved voices.
+    pub(super) needs_names: Option<bool>,
+    /// Match meetings with (true) or without (false) a saved summary.
+    pub(super) has_summary: Option<bool>,
     /// Date order for unranked results.
     pub(super) order: Option<MeetingOrderArg>,
     /// Start of the date range, e.g. 30d or an RFC 3339 timestamp.
@@ -1093,4 +1111,10 @@ pub(super) struct ExportFileInput {
     pub(super) no_timestamps: bool,
     /// New destination outside the library.
     pub(super) out: PathBuf,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct UpcomingCalendarArgs {
+    /// Maximum events to return (1–100, defaults to 10).
+    pub(super) limit: Option<usize>,
 }

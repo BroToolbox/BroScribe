@@ -17,8 +17,10 @@ use broscribe_core::{Error, Result, SpeakerId, schema};
 use broscribe_models::llm::detect::detect;
 use broscribe_models::llm::{
     ModelSource, ProviderEntry, ProviderPurpose, ProviderRegistry, ProviderRuntime, ReplyContext,
-    Verdict, api_key_secret, check_enrichment, enrichment_schema, list_models, open_provider,
+    Verdict, api_key_secret, check_enrichment, enrichment_schema, list_models_scoped,
+    open_provider,
 };
+use broscribe_models::outbound::{OutboundProvider, RequestScope, Selection};
 use broscribe_models::text_embedding::HttpEmbedder;
 use serde_json::{Value, json};
 
@@ -87,12 +89,21 @@ pub(super) fn list(ctx: &mut Ctx<'_>) -> Result<()> {
                 .and_then(|url| broscribe_models::llm::http_endpoint_is_local(url).ok())
                 .map_or("unknown", |local| if local { "local" } else { "cloud" }),
         };
+        let origin = pc
+            .and_then(|p| p.base_url.as_deref())
+            .and_then(|url| broscribe_models::llm::normalized_origin(url).ok());
+        let provider_confirmation = (e.purpose == ProviderPurpose::Llm)
+            .then(|| broscribe_pipeline::enrich::llm_confirmation(&config, &reg, Some(&e.id)).ok())
+            .flatten()
+            .map(|(_, confirmation)| confirmation);
         rows.push(json!({
             "id": e.id,
             "name": e.name,
             "vendor": e.vendor,
             "runtime": runtime_str(e.runtime),
             "location": location,
+            "origin": origin,
+            "provider_confirmation": provider_confirmation,
             "purpose": purpose_str(e.purpose),
             "enabled": pc.is_some_and(ProviderConfig::is_consented),
             "consented_at": pc.and_then(|p| p.consented_at),
@@ -206,7 +217,7 @@ fn grant_consent(config: &mut Config, id: &str) -> bool {
     let pc = config.providers.entry(id.to_owned()).or_default();
     let changed = !pc.is_consented();
     pc.enabled = true;
-    if pc.consented_at.is_none() {
+    if changed {
         pc.consented_at = Some(schema::now());
     }
     changed
@@ -227,7 +238,12 @@ fn withdraw_consent(config: &mut Config, id: &str) -> bool {
 
 /// Enabling and disabling only edit the data directory's config, under its
 /// lock ([`Config::update`]): no library is opened or created.
-pub(super) fn enable(ctx: &mut Ctx<'_>, id: &str, accept: bool) -> Result<()> {
+pub(super) fn enable(
+    ctx: &mut Ctx<'_>,
+    id: &str,
+    accept: bool,
+    expected_origin: Option<&str>,
+) -> Result<()> {
     let reg = registry(ctx)?;
     let entry = reg.require(id)?;
     let consent_origin = if entry.runtime == ProviderRuntime::OpenaiCompatibleHttp {
@@ -235,7 +251,17 @@ pub(super) fn enable(ctx: &mut Ctx<'_>, id: &str, accept: bool) -> Result<()> {
     } else {
         None
     };
-    let consent = entry.consent_text();
+    if let Some(expected) = expected_origin
+        && consent_origin.as_deref() != Some(expected)
+    {
+        return Err(Error::ConsentRequired(
+            "the provider server changed; review its consent again".into(),
+        ));
+    }
+    let mut consent = entry.consent_text();
+    if let Some(origin) = &consent_origin {
+        consent.push_str(&format!(" Server: {origin}."));
+    }
     if accept {
         ctx.note(consent.as_str());
     }
@@ -326,29 +352,35 @@ fn check_http_origin(config: &Config, id: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads an API key from piped stdin: the whole input, trimmed, one line.
-/// A terminal is refused rather than echoing the key on screen.
-fn read_key(id: &str, input: &mut dyn Read, terminal: bool) -> Result<String> {
+/// Reads one secret from redirected stdin without letting a terminal echo it.
+pub(super) fn read_secret(
+    input: &mut dyn Read,
+    terminal: bool,
+    label: &str,
+    command: &str,
+) -> Result<String> {
     if terminal {
         return Err(Error::InvalidInput(format!(
-            "the API key is read from stdin so it never appears on screen, in argv or in shell \
-             history; pipe or redirect it, e.g. `broscribe providers set-key {id} < key.txt`"
+            "the {label} is read from stdin so it never appears on screen, in argv or in shell \
+             history; pipe or redirect it, e.g. `{command}`"
         )));
     }
     let mut raw = String::new();
     input
         .read_to_string(&mut raw)
-        .map_err(|e| Error::io("reading the API key from stdin", e))?;
-    let key = raw.trim();
-    if key.is_empty() {
-        return Err(Error::InvalidInput("the API key on stdin is empty".into()));
+        .map_err(|error| Error::io(format!("reading the {label} from stdin"), error))?;
+    let secret = raw.trim();
+    if secret.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "the {label} on stdin is empty"
+        )));
     }
-    if key.contains(['\r', '\n']) {
-        return Err(Error::InvalidInput(
-            "the API key on stdin must be a single line".into(),
-        ));
+    if secret.contains(['\r', '\n']) {
+        return Err(Error::InvalidInput(format!(
+            "the {label} on stdin must be a single line"
+        )));
     }
-    Ok(key.to_owned())
+    Ok(secret.to_owned())
 }
 
 pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
@@ -362,7 +394,12 @@ pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
 fn set_key_from(ctx: &mut Ctx<'_>, id: &str, input: &mut dyn Read, terminal: bool) -> Result<()> {
     http_provider(&registry(ctx)?, id)?;
     let origin = http_origin(&ctx.config()?, id)?;
-    let key = read_key(id, input, terminal)?;
+    let key = read_secret(
+        input,
+        terminal,
+        "API key",
+        &format!("broscribe providers set-key {id} < key.txt"),
+    )?;
     // Serialize key storage with configure. A concurrent change while
     // reading stdin must not bind the key to a different server.
     Config::update(ctx.data_dir(), |current| {
@@ -418,9 +455,22 @@ pub(super) fn test(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     // given the configured one); `reported`: the one it said answered.
     let (ok, detail, requested, reported) = match entry.purpose {
         ProviderPurpose::Llm => {
-            let provider =
-                open_provider(entry, pc, &ctx.deps.agents.search, key, &ctx.deps.execution)?;
-            let reply = provider.complete_json(TEST_PROMPT, &enrichment_schema(), TEST_TIMEOUT)?;
+            let provider = open_provider(
+                entry,
+                &config,
+                &ctx.deps.agents.search,
+                key,
+                None,
+                &ctx.deps.execution,
+                ctx.data_dir(),
+                Selection::Explicit,
+            )?;
+            let reply = provider.complete_scoped(
+                TEST_PROMPT,
+                &enrichment_schema(),
+                TEST_TIMEOUT,
+                &RequestScope::Direct,
+            )?;
             let speakers = [SpeakerId::new(1)?, SpeakerId::new(2)?];
             let verdict = check_enrichment(
                 &reply.value,
@@ -441,13 +491,22 @@ pub(super) fn test(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
             (ok, detail, requested, reply.reported_model)
         }
         ProviderPurpose::TextEmbedding => {
-            let embedder = HttpEmbedder::new(entry, pc, key, &ctx.deps.execution)?;
+            let embedder = HttpEmbedder::open(
+                entry,
+                &config,
+                ctx.data_dir(),
+                Selection::Explicit,
+                key,
+                &ctx.deps.execution,
+            )?;
             // The server may answer with another model than the one asked
             // for (an alias resolving to a version): its reply's `model`.
-            let (vectors, reported) =
-                embedder.embed_reporting_model(&["team picnic on Saturday".to_owned()])?;
+            let (vectors, reported) = embedder.embed_reporting_model_scoped(
+                &["team picnic on Saturday".to_owned()],
+                &RequestScope::Direct,
+            )?;
             let dim = vectors.first().map_or(0, Vec::len);
-            // `HttpEmbedder::new` refuses a provider without a configured
+            // `HttpEmbedder::open` refuses a provider without a configured
             // model and names that model, as configured, in every request.
             let requested = pc.model.clone();
             (
@@ -509,7 +568,16 @@ pub(super) fn models(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
         }
         _ => None,
     };
-    let list = list_models(entry, pc, &ctx.deps.agents.search, key, &ctx.deps.execution)?;
+    let binding =
+        OutboundProvider::capture(ctx.data_dir(), &config, entry, Selection::Explicit, None)?;
+    let list = list_models_scoped(
+        entry,
+        pc,
+        &ctx.deps.agents.search,
+        key,
+        &ctx.deps.execution,
+        &binding,
+    )?;
     let configured = pc.model.clone().filter(|m| !m.trim().is_empty());
     let mut resolved = resolved_hints(ctx, &config, id);
     let default_resolved = resolved.remove(&None);

@@ -17,5 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+
 [lints]
 workspace = true

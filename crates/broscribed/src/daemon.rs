@@ -10,7 +10,7 @@
 //! first and the session mutex inside it, so Stop (session mutex only) can
 //! never end a session halfway through their short metadata writes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -19,14 +19,22 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use broscribe_capture::journal;
+use broscribe_core::activity::{FINAL_SAVE_FAILED, final_save_recovery};
 use broscribe_core::config::Config;
 use broscribe_core::lifecycle::{self, DeleteOptions, SessionTitleOutcome};
 use broscribe_core::process::ProcessProbe;
-use broscribe_core::queue::{JobId, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND};
+use broscribe_core::publication::RetentionTarget;
+#[cfg(all(test, unix))]
+use broscribe_core::publication::TranscriptRevision;
+use broscribe_core::queue::{
+    Job, JobId, JobState, MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
+};
 use broscribe_core::schema;
-use broscribe_core::{Error, Library};
+use broscribe_core::{Error, Library, MeetingId};
+use broscribe_ipc::protocol::{DiscardReceipt, RecordingMark, RecordingMarkKind};
 use broscribe_ipc::recording_words::{
-    interrupted_stop, meeting_title, stop_reason_text, transcription_cause,
+    RECORDING_SAVE_FAILED, interrupted_stop, meeting_title, recording_save_conflict,
+    stop_reason_text, transcription_cause,
 };
 use broscribe_ipc::{
     AgentBuild, AgentPing, AutoStopApp, Call, CaptureAccess, CaptureEngine, CaptureEvents,
@@ -40,7 +48,7 @@ use broscribe_ipc::{
 use broscribe_platform::CalendarProvider;
 use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedMutexGuard};
 
 use crate::admission::{Admission, ConnectionId};
 use crate::bus::{self, EventBus, Subscriber};
@@ -117,7 +125,7 @@ impl DaemonConfig {
             max_attempts: 3,
             retry_backoff: Duration::from_secs(10),
             poll_every: Duration::from_secs(30),
-            retention_every: Duration::from_secs(6 * 60 * 60),
+            retention_every: broscribe_core::retention::SWEEP_INTERVAL,
             journal_retry: Duration::from_secs(30),
             integrations_every: Duration::from_secs(60),
             live: LiveSettings::default(),
@@ -128,7 +136,7 @@ impl DaemonConfig {
     }
 
     pub fn journal_root(&self) -> PathBuf {
-        self.data_dir.join(JOURNAL_DIR)
+        lifecycle::journal_root(&self.data_dir)
     }
 }
 
@@ -170,11 +178,16 @@ pub(crate) struct Active {
     pub handle: Box<dyn SessionHandle>,
     pub(crate) started_at: DateTime<FixedOffset>,
     title: Option<String>,
+    marks: VecDeque<RecordingMark>,
     pub app: Option<String>,
     pub reader: Option<(String, u32)>,
     pub observed_roster: Vec<broscribe_readers::RosterMember>,
     /// The matching calendar event's invitees (`RecordingState.expected_roster`).
     pub expected_roster: Vec<broscribe_readers::RosterMember>,
+    /// Last full-content marks written by this recording session for its live sidecars.
+    pub roster_mark: Option<broscribe_core::ledger::Mark>,
+    pub captions_mark: Option<broscribe_core::ledger::Mark>,
+    pub calendar_mark: Option<broscribe_core::ledger::Mark>,
     live_queue: Arc<LiveQueue>,
     live_stop: Arc<Shutdown>,
     /// Live speaker preview of this session (plan D).
@@ -209,6 +222,37 @@ pub(crate) struct Active {
     pub(crate) reader_shown: Option<broscribe_ipc::ReaderStatus>,
 }
 
+impl Active {
+    fn remember_mark(&mut self, at_s: f64, kind: RecordingMarkKind, text: &str) {
+        // Keep room for the rest of the state in the IPC line, even with
+        // JSON escaping. A long mark stays whole in the capture journal.
+        const MAX_TEXT_BYTES: usize = 32 * 1024;
+        const MAX_MARKS: usize = 200;
+
+        let mut text = text.to_owned();
+        if text.len() > MAX_TEXT_BYTES {
+            text.truncate(text.floor_char_boundary(MAX_TEXT_BYTES - '…'.len_utf8()));
+            text.push('…');
+        }
+        let number = self.marks.back().map_or(1, |mark| mark.number + 1);
+        let mut bytes = self.marks.iter().map(|mark| mark.text.len()).sum::<usize>() + text.len();
+        while self.marks.len() >= MAX_MARKS || bytes > MAX_TEXT_BYTES {
+            bytes -= self
+                .marks
+                .pop_front()
+                .expect("older mark exceeds the budget")
+                .text
+                .len();
+        }
+        self.marks.push_back(RecordingMark {
+            number,
+            at_s,
+            kind,
+            text,
+        });
+    }
+}
+
 /// A start admitted under the session mutex whose devices are opening
 /// outside it ([`start_recording`]). It holds the capture slot
 /// (`checking_audio`) meanwhile; a shutdown, an end of its detected meeting
@@ -235,9 +279,14 @@ enum Pending {
         notification: NotificationRequest,
         created: Instant,
     },
-    OpenMeeting(NotificationRequest),
+    OpenMeeting(NotificationRequest, Instant),
     OpenIntegration(NotificationRequest, String),
     FailedRecording(NotificationRequest, String),
+}
+
+struct DiscardResult {
+    receipt: DiscardReceipt,
+    items: Vec<broscribe_core::cleanup::LeftItem>,
 }
 
 pub(crate) struct Shared {
@@ -277,10 +326,13 @@ pub(crate) struct Shared {
     accessory_attempt: Mutex<Option<Instant>>,
     stopping: AtomicBool,
     pub shutdown: Shutdown,
+    /// Held until the retention child exits. Its start is checked under the session mutex.
+    retention: Arc<tokio::sync::Mutex<()>>,
     /// Stopped recordings not saved yet (`DaemonState.stopped`), oldest first.
     stopped: Mutex<Vec<StoppedRecording>>,
     /// Recordings saved during this run, newest first (`DaemonState.saved`).
     saved: Mutex<VecDeque<SavedRecording>>,
+    discard_results: Mutex<BTreeMap<String, DiscardResult>>,
     /// Sessions taken out of `session` whose capture is still stopping (the
     /// journal writer may still write): never cleaned up meanwhile.
     stopping_sessions: Mutex<HashSet<String>>,
@@ -315,9 +367,15 @@ pub(crate) struct Shared {
     /// The queue scheduler task; [`Daemon::finish`] awaits it, so a worker
     /// killed by a planned shutdown is handed back without an attempt.
     scheduler_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Jobs a worker left unfinished on purpose, with when to offer them again
+    /// (manifest entry not yet reached or analyzed batch entry waiting); they
+    /// spend no attempt.
+    pub(crate) waiting: Mutex<HashMap<JobId, Instant>>,
     /// When the next journal recovery sweep is due, while one is planned
     /// (`retry_in_s` of a stopped recording whose journal awaits recovery).
     journal_sweep_at: Mutex<Option<Instant>>,
+    /// `None` when idle, otherwise whether another sweep was requested.
+    journal_retry_running: Mutex<Option<bool>>,
     /// Holds a stop between its capture closing and its handover to the
     /// pending-save row.
     #[cfg(test)]
@@ -384,12 +442,22 @@ impl Shared {
                 observed_roster: a.observed_roster.clone(),
                 expected_roster: a.expected_roster.clone(),
                 tags: st.tags,
+                marks: a.marks.iter().cloned().collect(),
                 auto_stop: Some(a.auto_stop.status(&lock(&self.auto_stop_candidates))),
                 health: a.handle.health(),
                 reader: crate::readers::status(a, st.status),
                 reader_health: a.reader_health.clone(),
             }
         });
+        let (discard_left_in_place, discard_receipts) = lock(&self.discard_results)
+            .iter()
+            .map(|(id, result)| {
+                (
+                    (id.clone(), result.items.clone()),
+                    (id.clone(), result.receipt.clone()),
+                )
+            })
+            .unzip();
         DaemonState {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -416,7 +484,7 @@ impl Shared {
                         Pending::AskRecord {
                             notification: n, ..
                         }
-                        | Pending::OpenMeeting(n)
+                        | Pending::OpenMeeting(n, _)
                         | Pending::OpenIntegration(n, _)
                         | Pending::FailedRecording(n, _) => n.clone(),
                     })
@@ -424,6 +492,8 @@ impl Shared {
             },
             stopped: self.stopped_shown(),
             saved: lock(&self.saved).iter().cloned().collect(),
+            discard_left_in_place,
+            discard_receipts,
             journal_issues: lock(&self.journal_issues).clone(),
             index: lock(&self.index).clone(),
             install: lock(&self.install).hold(),
@@ -482,6 +552,7 @@ impl Shared {
             ));
         }
         lock(&self.install).refuse_capture()?;
+        self.lib.require_confirmed_profile_location()?;
         if self.startup_pending.load(Ordering::Acquire) {
             return Err(IpcError::new(
                 IpcError::BUSY,
@@ -633,6 +704,40 @@ impl Shared {
         });
     }
 
+    fn reconcile_meeting_notices(&self) {
+        let meetings: Vec<_> = {
+            let pending = lock(&self.pending);
+            pending
+                .values()
+                .filter_map(|notice| match notice {
+                    Pending::OpenMeeting(n, at) => Some((n.clone(), *at)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if meetings.is_empty() {
+            return;
+        }
+        let Ok(lookup) = self.lib.meeting_lookup() else {
+            return;
+        };
+        for (n, at) in meetings {
+            if let Some(id) = n
+                .meeting_id
+                .as_deref()
+                .and_then(|id| MeetingId::parse(id).ok())
+                && matches!(lookup.load(&id), Err(Error::NotFound(_)))
+            {
+                let mut pending = lock(&self.pending);
+                if matches!(pending.get(&n.id), Some(Pending::OpenMeeting(_, created)) if *created == at)
+                {
+                    pending.remove(&n.id);
+                    self.bus.publish(Event::NotificationDismissed { id: n.id });
+                }
+            }
+        }
+    }
+
     /// Publishes a notification. Only actionable ones (meeting opens,
     /// integration re-auth; asks are kept by `ask_to_record`) stay in
     /// `pending_notifications`; action-less notices with no meeting
@@ -661,7 +766,24 @@ impl Shared {
             return;
         }
         if n.meeting_id.is_some() {
-            lock(&self.pending).insert(n.id.clone(), Pending::OpenMeeting(n.clone()));
+            let mut pending = lock(&self.pending);
+            pending.insert(
+                n.id.clone(),
+                Pending::OpenMeeting(n.clone(), Instant::now()),
+            );
+            let mut meetings = pending
+                .iter()
+                .filter_map(|(id, notice)| match notice {
+                    Pending::OpenMeeting(_, at) => Some((*at, id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if meetings.len() > SAVED_RECORDINGS_MAX {
+                meetings.sort_unstable();
+                let id = meetings[0].1.clone();
+                pending.remove(&id);
+                self.bus.publish(Event::NotificationDismissed { id });
+            }
         }
         if let Some(id) = n.id.strip_prefix("integration-reauth-") {
             let target = broscribe_integrations::IntegrationId::parse(id)
@@ -718,12 +840,15 @@ impl Daemon {
                 "daemon admission names another data directory".into(),
             ));
         }
+        cfg.cache_dir = broscribe_core::maintenance::profile_storage(&cfg.data_dir, &cfg.cache_dir);
         Library::open(&cfg.library)?;
         let root = cfg
             .library
             .canonicalize()
             .map_err(|e| Error::io_at(&cfg.library, e))?;
-        let lib = Library::open_existing(root)?.with_mode_lease(Arc::clone(&admission))?;
+        let lib = Library::open_existing(root)?
+            .with_mode_lease(Arc::clone(&admission))?
+            .with_playback_cache(&broscribe_platform::stable_path(&cfg.cache_dir));
         // A confirmed install admission outlives the restart its replacement
         // caused: no capture opens until the updater releases it.
         let install_state = Admission::load(&cfg.data_dir);
@@ -768,8 +893,10 @@ impl Daemon {
                 accessory_attempt: Mutex::new(None),
                 stopping: AtomicBool::new(false),
                 shutdown: Shutdown::new(),
+                retention: Arc::default(),
                 stopped: Mutex::new(Vec::new()),
                 saved: Mutex::new(VecDeque::new()),
+                discard_results: Mutex::default(),
                 stopping_sessions: Mutex::new(HashSet::new()),
                 reader_generations: AtomicU64::new(0),
                 auto_stop_candidates: Mutex::new(Vec::new()),
@@ -784,7 +911,9 @@ impl Daemon {
                 index: Mutex::new(IndexState::Checking),
                 connections: AtomicU64::new(0),
                 scheduler_task: Mutex::new(None),
+                waiting: Mutex::new(HashMap::new()),
                 journal_sweep_at: Mutex::new(None),
+                journal_retry_running: Mutex::new(None),
                 #[cfg(test)]
                 stop_handover: Gate::default(),
                 #[cfg(test)]
@@ -795,22 +924,29 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Startup maintenance, off the accept loop: finishes interrupted
-    /// deletions and discards (a discarded journal must never be queued
-    /// again), recovers crashed journals and queues their final jobs,
-    /// rebuilds the stopped list, reclaims setup samples and repairs the
-    /// index's pending marks under the library lock. No capture is admitted
-    /// until it is done, so recovery never mistakes a just-started recording
-    /// for an orphan. Blocking; [`Self::start_background`] runs it on a
+    /// Startup maintenance, off the accept loop: lists interrupted
+    /// deletions and discards for manual retry, recovers crashed journals
+    /// and queues their final jobs, rebuilds the stopped list, reclaims
+    /// setup samples and repairs the index's pending marks under the library
+    /// lock. Capture waits for this pass so recovery never mistakes a
+    /// just-started recording for an orphan. [`Self::start_background`] runs it on a
     /// blocking thread. It runs once (startup assumes no capture is live);
     /// later calls wait for that run.
     pub fn finish_startup(&self) {
         let s = &self.shared;
         s.startup.call_once(|| {
-            maintain_lifecycle(s, true);
-            recover_sessions(s);
-            rebuild_stopped(s);
-            crate::sample::reclaim_after_restart(s);
+            if s.lib.profile_location_confirmed() {
+                broscribe_integrations::sweep_profile_caches(
+                    &s.lib,
+                    &s.cfg.data_dir,
+                    &s.cfg.cache_dir,
+                );
+                maintain_lifecycle(s);
+                recover_sessions(s);
+                rebuild_stopped(s);
+                scheduler::restore_stopped(s);
+                crate::sample::reclaim_after_restart(s);
+            }
             s.startup_pending.store(false, Ordering::Release);
             repair_index(s);
             s.publish_state();
@@ -902,6 +1038,7 @@ impl Daemon {
     /// interrupted job without spending an attempt, and closes event
     /// streams; called once the accept loop stopped.
     pub async fn finish(&self) {
+        self.shared.shutdown.trigger();
         cancel_start(&self.shared, "BroScribe Agent is stopping");
         if self.shared.is_recording()
             && let Err(e) = stop_recording(Arc::clone(&self.shared), None).await
@@ -910,9 +1047,10 @@ impl Daemon {
         }
         let scheduler = lock(&self.shared.scheduler_task).take();
         if let Some(scheduler) = scheduler {
-            self.shared.shutdown.trigger();
             let _ = scheduler.await;
         }
+        // Let the retention worker finish its file changes and exit.
+        let _retention = self.shared.retention.lock().await;
         self.shared.bus.close();
     }
 
@@ -921,7 +1059,7 @@ impl Daemon {
         pending.retain(|id, p| {
             let retain = match p {
                 Pending::AskRecord { params, .. } => params.app.as_deref() != Some(app),
-                Pending::OpenMeeting(_)
+                Pending::OpenMeeting(..)
                 | Pending::OpenIntegration(..)
                 | Pending::FailedRecording(..) => true,
             };
@@ -939,6 +1077,7 @@ impl Daemon {
     /// reader already running it.
     pub fn subscription_snapshot(&self) -> Vec<Event> {
         self.shared.reconcile_integration_prompts();
+        self.shared.reconcile_meeting_notices();
         let state = self.state();
         let notifications = state.pending_notifications.clone();
         let mut events = vec![Event::State(Box::new(state))];
@@ -1105,7 +1244,12 @@ impl Daemon {
             Call::RecordStop { session_id } => stop_recording(s, Some(session_id)).await,
             Call::RecordStatus => {
                 let state = s.state();
-                Ok(json!({ "recording": state.recording }))
+                let mut reply = json!({ "recording": state.recording });
+                if !state.discard_left_in_place.is_empty() {
+                    reply["discard_left_in_place"] = json!(state.discard_left_in_place);
+                    reply["discard_receipts"] = json!(state.discard_receipts);
+                }
+                Ok(reply)
             }
             Call::RecordPause { session_id } => {
                 blocking(move || {
@@ -1146,9 +1290,14 @@ impl Daemon {
             }
             Call::RecordBookmark { session_id, label } => {
                 blocking(move || {
-                    with_session_id(&s, &session_id, |h| {
-                        let at_s = h.bookmark(label.as_deref())?;
-                        Ok(json!({ "session_id": h.session_id(), "at_s": at_s, "label": label }))
+                    with_active_session(&s, &session_id, |active| {
+                        let at_s = active.handle.bookmark(label.as_deref())?;
+                        active.remember_mark(
+                            at_s,
+                            RecordingMarkKind::Bookmark,
+                            label.as_deref().unwrap_or_default(),
+                        );
+                        Ok(json!({ "session_id": session_id, "at_s": at_s, "label": label }))
                     })
                 })
                 .await
@@ -1160,9 +1309,10 @@ impl Daemon {
                     )));
                 }
                 blocking(move || {
-                    with_session_id(&s, &session_id, |h| {
-                        let at_s = h.note(&text)?;
-                        Ok(json!({ "session_id": h.session_id(), "at_s": at_s }))
+                    with_active_session(&s, &session_id, |active| {
+                        let at_s = active.handle.note(&text)?;
+                        active.remember_mark(at_s, RecordingMarkKind::Note, &text);
+                        Ok(json!({ "session_id": session_id, "at_s": at_s }))
                     })
                 })
                 .await
@@ -1246,10 +1396,19 @@ impl Daemon {
                 ..
             } => blocking(move || record_participant(&s, &session_id, &person_ref, action)).await,
             Call::RecordLive { session_id } => {
-                let preview = lock(&s.session)
+                let active = lock(&s.session)
                     .as_ref()
-                    .map(|a| Arc::clone(&a.live_preview));
-                crate::live_identity::snapshot_for(preview.as_deref(), &session_id)
+                    .map(|a| (Arc::clone(&a.live_preview), a.handle.health().track_pauses));
+                let mut snapshot = crate::live_identity::snapshot_for(
+                    active.as_ref().map(|(preview, _)| preview.as_ref()),
+                    &session_id,
+                )?;
+                if let Some((_, pauses)) = active {
+                    snapshot.track_pauses = pauses;
+                }
+                serde_json::to_value(snapshot).map_err(|e| {
+                    IpcError::new("internal", format!("serializing live preview: {e}"))
+                })
             }
             Call::RecordLiveAttribute(params) => {
                 blocking(move || record_live_attribute(&s, params)).await
@@ -1257,6 +1416,7 @@ impl Daemon {
             Call::RecordAutoStop(params) => blocking(move || record_auto_stop(&s, params)).await,
             Call::KickQueue => {
                 blocking(move || {
+                    refresh_stopped(&s);
                     let ids = scheduler::pending(&s).map_err(IpcError::from)?;
                     s.kick.notify_one();
                     Ok(json!({ "job_ids": ids }))
@@ -1265,6 +1425,12 @@ impl Daemon {
             }
             Call::DetectStatus => crate::detection::status(&s),
             Call::DetectReload => self.reload_detection().await,
+            Call::CalendarUpcoming { limit, library } => {
+                blocking(move || crate::calendar::upcoming(&s, limit, library.as_deref())).await
+            }
+            Call::CalendarPolicy { event_id, policy } => {
+                blocking(move || crate::calendar::set_policy(&s, &event_id, policy)).await
+            }
             Call::AudioCheck { seconds } => {
                 blocking(move || crate::audio_check::run(&s, seconds)).await
             }
@@ -1333,34 +1499,10 @@ impl Daemon {
                 })
                 .await
             }
-            Call::QueueEnqueue { kind, key, input } => {
-                let out = blocking({
-                    let s = Arc::clone(&s);
-                    move || {
-                        // Record jobs go through the discard fence like every
-                        // other route that queues them.
-                        if kind == RECORD_FINAL_KIND || kind == RECORD_PROVISIONAL_KIND {
-                            let record: RecordJobInput = serde_json::from_value(input)
-                                .map_err(|e| IpcError::new("invalid_input", e.to_string()))?;
-                            return match enqueue_record(&s, &kind, &key, &record)
-                                .map_err(IpcError::from)?
-                            {
-                                Some(id) => Ok(json!({ "job_id": id })),
-                                None => Err(IpcError::new(
-                                    lifecycle::RECORDING_DISCARDED,
-                                    "the recording was discarded",
-                                )),
-                            };
-                        }
-                        writes::enqueue(&s.lib, &kind, &key, input)
-                            .map(|id| json!({ "job_id": id }))
-                            .map_err(IpcError::from)
-                    }
-                })
-                .await;
-                s.kick.notify_one();
-                out
-            }
+            Call::QueueEnqueue { .. } => Err(IpcError::new(
+                IpcError::INVALID_REQUEST,
+                "queue.enqueue is retired. Use the command for the specific job.",
+            )),
             Call::MeetingTag {
                 meeting_id,
                 add,
@@ -1399,8 +1541,22 @@ impl Daemon {
                 .await
             }
             Call::RetentionApply { meetings } => {
-                let s2 = Arc::clone(&s);
-                tokio::spawn(async move { run_retention(&s2, meetings).await });
+                let meetings = meetings
+                    .map(|ids| {
+                        if ids.is_empty() {
+                            return Err(Error::InvalidInput(
+                                "retention meeting list is empty".into(),
+                            ));
+                        }
+                        ids.into_iter().map(|id| MeetingId::parse(&id)).collect()
+                    })
+                    .transpose()
+                    .map_err(IpcError::from)?;
+                drop(start_retention(
+                    &s,
+                    RetentionScope::Current(meetings),
+                    None,
+                )?);
                 Ok(json!({ "started": true }))
             }
             Call::NotificationAction {
@@ -1412,7 +1568,7 @@ impl Daemon {
                     (None, _) => Err(IpcError::from_core(&Error::NotFound(format!(
                         "notification {notification_id}"
                     )))),
-                    (Some(Pending::OpenMeeting(notification)), "open") => {
+                    (Some(Pending::OpenMeeting(notification, _)), "open") => {
                         blocking(move || {
                             let id = notification.meeting_id.ok_or_else(|| {
                                 IpcError::new("invalid_input", "notification has no meeting")
@@ -1431,7 +1587,7 @@ impl Daemon {
                         })
                         .await
                     }
-                    (Some(Pending::OpenMeeting(_)), "dismiss") => {
+                    (Some(Pending::OpenMeeting(..)), "dismiss") => {
                         s.bus.publish(Event::NotificationDismissed {
                             id: notification_id,
                         });
@@ -1525,7 +1681,7 @@ where
         .unwrap_or_else(|e| Err(IpcError::new("internal", format!("task failed: {e}"))))
 }
 
-/// A library write on a blocking thread, then retention for the meetings it
+/// A library write on a blocking thread, then retention for the revisions it
 /// touched (a child process, not awaited) and a queue re-scan.
 async fn write<F>(s: Arc<Shared>, f: F) -> Result<Value, IpcError>
 where
@@ -1539,10 +1695,11 @@ where
     .await
     .map_err(|e| IpcError::new("internal", format!("task failed: {e}")))?
     .map_err(IpcError::from)?;
-    if !out.touched.is_empty() {
-        let ids = out.touched.iter().map(ToString::to_string).collect();
+    if !out.publications.is_empty() {
         let s3 = Arc::clone(&s);
-        tokio::spawn(async move { run_retention(&s3, Some(ids)).await });
+        tokio::spawn(async move {
+            run_retention(&s3, RetentionScope::Published(out.publications)).await
+        });
     }
     s.kick.notify_one();
     Ok(out.value)
@@ -1911,40 +2068,33 @@ fn record_title(s: &Arc<Shared>, session_id: &str, title: &str) -> Result<Value,
     to_value(&outcome)
 }
 
-/// Shows the session's latest title from its sidecar, the authoritative
-/// latest edit. Read under the session mutex, so concurrent edits leave the
-/// shown title at the newest one whatever order their refreshes run in.
+/// Read under the title writer's library lock, then update the live state.
 fn refresh_session_title(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
     let dir = lifecycle::session_dir(&s.cfg.journal_root(), session_id).map_err(IpcError::from)?;
-    let title = {
+    let refresh = || {
         let mut session = lock(&s.session);
-        let latest = lifecycle::read_session_title(&dir)
-            .map_err(IpcError::from)?
-            .map(|t| t.title);
+        let latest = lifecycle::display_recording_title(&s.lib, &dir, session_id);
         let mut known = false;
         if let Some(active) = session
             .as_mut()
             .filter(|a| a.handle.session_id() == session_id)
         {
-            if latest.is_some() {
-                active.title.clone_from(&latest);
-            }
+            active.title.clone_from(&latest);
             known = true;
         }
         if let Some(stopped) = lock(&s.stopped)
             .iter_mut()
             .find(|r| r.session_id == session_id)
         {
-            if latest.is_some() {
-                stopped.title.clone_from(&latest);
-            }
+            stopped.title.clone_from(&latest);
             known = true;
         }
         if !known {
-            return Err(IpcError::from(lifecycle::stale_session(session_id)));
+            return Err(lifecycle::stale_session(session_id));
         }
-        latest
+        Ok(latest)
     };
+    let title = s.lib.admit(refresh).map_err(IpcError::from)?;
     s.publish_state();
     Ok(json!({ "session_id": session_id, "title": title }))
 }
@@ -1967,7 +2117,8 @@ fn discard_recording(s: &Arc<Shared>, session_id: &str) -> Result<Value, IpcErro
             .as_ref()
             .is_some_and(|a| a.handle.session_id() == session_id);
         if active {
-            lifecycle::write_discard_intent(&root, session_id).map_err(IpcError::from)?;
+            lifecycle::write_active_discard_intent(&s.lib, &root, session_id)
+                .map_err(IpcError::from)?;
         }
         active
     };
@@ -1989,22 +2140,37 @@ fn discard_recording(s: &Arc<Shared>, session_id: &str) -> Result<Value, IpcErro
             {
                 return Ok(Some(saved.id));
             }
-            if lifecycle::has_discard_intent(&root, session_id) {
+            // Admission, not a fence: an intent that cannot be looked at is
+            // an error here, never "already discarding" (that would answer
+            // discarded without writing one).
+            if lifecycle::discard_requested(tx.root(), &root, session_id)? {
                 return Ok(None);
             }
             let known = lock(&s.stopped).iter().any(|r| r.session_id == session_id);
-            if !known || lifecycle::publication_blocked(&journal, session_id) {
+            if !known || lifecycle::publication_blocked(tx.root(), &journal, session_id) {
                 return Err(lifecycle::stale_session(session_id));
             }
-            lifecycle::write_discard_intent(&root, session_id)?;
+            lifecycle::replace_discard_intent(tx, &root, session_id, false)?;
             Ok(None)
         })
         .map_err(IpcError::from)?;
     if let Some(meeting_id) = saved {
         return Ok(json!({ "status": "already_saved", "meeting_id": meeting_id }));
     }
+    let legacy_journal =
+        lifecycle::journal_is_frozen_legacy(&s.lib, &root, session_id).unwrap_or(false);
     mark_discarding(s, session_id, None);
     spawn_discard_cleanup(s, session_id.to_owned());
+    if legacy_journal {
+        return Ok(json!({
+            "status": "left_in_place",
+            "session_id": session_id,
+            "cleanup": "left_in_place",
+            "folder": journal,
+            "left_in_place": [{ "path": journal, "reason": "legacy_audio" }],
+            "message": broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE,
+        }));
+    }
     Ok(discarded())
 }
 
@@ -2054,7 +2220,7 @@ fn resolve_legacy_journal(
         }
         match resolution {
             JournalResolution::Adopt => {
-                if lifecycle::has_discard_intent(&root, session_id) {
+                if lifecycle::discard_requested(tx.root(), &root, session_id)? {
                     return Err(Error::Service {
                         code: lifecycle::RECORDING_DISCARDED,
                         message: "This recording already has a discard request. Choose Discard recording to finish it.".into(),
@@ -2066,7 +2232,7 @@ fn resolve_legacy_journal(
                 Ok(Some(manifest))
             }
             JournalResolution::Discard => {
-                lifecycle::write_legacy_discard_intent(&root, session_id)?;
+                lifecycle::replace_discard_intent(tx, &root, session_id, true)?;
                 Ok(None)
             }
         }
@@ -2082,7 +2248,7 @@ fn resolve_legacy_journal(
     };
     lock(&s.journal_issues).retain(|issue| issue.session_id != session_id);
     if let Some(manifest) = adopted {
-        lock(&s.stopped).push(stopped_journal(&dir, &manifest, false));
+        lock(&s.stopped).push(stopped_journal(s, &dir, &manifest, false));
         let issues = queue_recovered(
             s,
             vec![StoppedSession {
@@ -2102,10 +2268,23 @@ fn resolve_legacy_journal(
         s.kick.notify_one();
         Ok(json!({ "status": "adopted", "session_id": session_id }))
     } else {
+        let legacy_journal =
+            lifecycle::journal_is_frozen_legacy(&s.lib, &root, session_id).unwrap_or(true);
         mark_discarding(s, session_id, None);
         drop(journal_ops);
         spawn_discard_cleanup(s, session_id.to_owned());
-        Ok(json!({ "status": "discarded", "session_id": session_id, "cleanup": "pending" }))
+        if legacy_journal {
+            Ok(json!({
+                "status": "left_in_place",
+                "session_id": session_id,
+                "cleanup": "left_in_place",
+                "folder": dir,
+                "left_in_place": [{ "path": dir, "reason": "legacy_audio" }],
+                "message": broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE,
+            }))
+        } else {
+            Ok(json!({ "status": "discarded", "session_id": session_id, "cleanup": "pending" }))
+        }
     }
 }
 
@@ -2122,16 +2301,45 @@ fn mark_discarding(s: &Shared, session_id: &str, entry: Option<StoppedRecording>
 fn set_discarding(s: &Shared, session_id: &str, entry: Option<StoppedRecording>) {
     let mut stopped = lock(&s.stopped);
     match stopped.iter_mut().find(|r| r.session_id == session_id) {
-        Some(r) => r.state = StoppedRecordingState::Discarding,
-        None => stopped.push(entry.unwrap_or_else(|| StoppedRecording {
-            session_id: session_id.to_owned(),
-            title: None,
-            tags: Vec::new(),
-            stopped_at: chrono::Utc::now(),
-            stop_reason: None,
-            state: StoppedRecordingState::Discarding,
-        })),
+        Some(r) if r.state.is_pending_save() => {
+            r.state = StoppedRecordingState::Discarding {
+                inspection_error: None,
+            };
+        }
+        Some(_) => {}
+        None => stopped.push(entry.unwrap_or_else(|| new_discarding(session_id, None))),
     }
+}
+
+fn new_discarding(session_id: &str, inspection_error: Option<String>) -> StoppedRecording {
+    StoppedRecording {
+        session_id: session_id.to_owned(),
+        title: None,
+        tags: Vec::new(),
+        stopped_at: chrono::Utc::now(),
+        stop_reason: None,
+        frozen_journal_folder: None,
+        state: StoppedRecordingState::Discarding { inspection_error },
+    }
+}
+
+fn update_discard_inspection(s: &Shared, session_id: &str, problem: Option<String>) {
+    let mut stopped = lock(&s.stopped);
+    match stopped.iter_mut().find(|r| r.session_id == session_id) {
+        Some(r)
+            if !r.state.is_pending_save()
+                && r.state.discard_inspection_error() != problem.as_deref() =>
+        {
+            r.state = StoppedRecordingState::Discarding {
+                inspection_error: problem,
+            };
+        }
+        // Startup can discover a blocked discard before rebuilding the list.
+        None if problem.is_some() => stopped.push(new_discarding(session_id, problem)),
+        _ => return,
+    }
+    drop(stopped);
+    s.publish_state();
 }
 
 fn delete_options(s: &Shared) -> DeleteOptions {
@@ -2141,41 +2349,146 @@ fn delete_options(s: &Shared) -> DeleteOptions {
     }
 }
 
-/// One cleanup attempt of a discarded session; `true` once it is complete.
-/// At startup (`at_startup`, under the agent's instance lock, before any
-/// capture is admitted) no capture runs, so a journal left `recording` by a
-/// crash is an orphan. Later the session counts as live while it is the
-/// active one or still stopping; core also refuses a journal another live
-/// process owns.
-fn discard_cleanup(s: &Shared, session_id: &str, at_startup: bool) -> broscribe_core::Result<bool> {
+/// Run one explicit discard attempt, or register an interrupted attempt
+/// for the person to retry.
+fn discard_cleanup(s: &Shared, session_id: &str, defer: bool) -> broscribe_core::Result<bool> {
     let _journal_ops = lock(&s.journal_ops);
     let root = s.cfg.journal_root();
-    let ownership = if at_startup {
-        lifecycle::CaptureOwnership::NoneRunning
-    } else {
-        let active = lock(&s.session)
-            .as_ref()
-            .is_some_and(|a| a.handle.session_id() == session_id);
-        let stopping = lock(&s.stopping_sessions).contains(session_id);
-        lifecycle::CaptureOwnership::Agent {
-            live: active || stopping,
-        }
-    };
     let dir = lifecycle::session_dir(&root, session_id)?;
-    if !lifecycle::is_legacy_discard(&root, session_id)?
-        && dir.join(journal::MANIFEST_FILE).try_exists()?
+    if !lifecycle::discard_requested(s.lib.root(), &root, session_id)? {
+        return Ok(false);
+    }
+    let legacy = lifecycle::is_legacy_discard(&root, session_id)?;
+    let bound_library = lifecycle::discard_library(&root, session_id)?;
+    let manifest = if !legacy
+        && bound_library.is_none()
+        && broscribe_core::cleanup::present(&dir.join(journal::MANIFEST_FILE))?
     {
         let manifest = journal::load_manifest(&dir)?;
         journal::check_library(&manifest, s.lib.root())?;
+        Some(manifest)
+    } else {
+        if bound_library
+            .as_deref()
+            .is_some_and(|library| library != s.lib.root())
+        {
+            return Err(Error::Service {
+                code: journal::LIBRARY_MISMATCH,
+                message: "the discard request belongs to another library".into(),
+            });
+        }
+        journal::load_manifest(&dir).ok()
+    };
+    if defer {
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+        s.lib.write(|tx| {
+            let target = Target::Session(session_id.to_owned());
+            let intent = lifecycle::discard_intent_path(&root, session_id)?;
+            // Recheck under the writer lock: a manual retry may have just
+            // cleared the intent, or an older meeting deletion may own it.
+            if lifecycle::discard_requested(tx.root(), &root, session_id)?
+                && !cleanup::pending_entries(tx.root())?.iter().any(|entry| {
+                    entry.target == target
+                        || (matches!(entry.target, Target::Meeting(_))
+                            && entry.items.iter().any(|item| item.path == intent))
+                })
+            {
+                let frozen_legacy = cleanup::present(&dir)?
+                    && lifecycle::journal_is_frozen_legacy(tx.library(), &root, session_id)?;
+                let review = !frozen_legacy
+                    && lifecycle::unbound_legacy_discard(&root, session_id).unwrap_or(false)
+                    && cleanup::present(&dir)?;
+                cleanup::put_pending(
+                    tx,
+                    &PendingEntry {
+                        target,
+                        title: lifecycle::display_recording_title(tx.library(), &dir, session_id),
+                        items: vec![PendingItem {
+                            path: dir,
+                            reason: if frozen_legacy {
+                                Doubt::LegacyCapture
+                            } else if review {
+                                Doubt::ConfirmDiscard
+                            } else {
+                                Doubt::Waiting
+                            },
+                        }],
+                        advice: if frozen_legacy {
+                            "Delete it yourself if you no longer need it, or choose Keep recording to save it as a meeting."
+                        } else if review {
+                            cleanup::DISCARD_CONFIRM_ADVICE
+                        } else {
+                            "Choose Try again to finish discarding this recording."
+                        }
+                        .into(),
+                        at: schema::now(),
+                        profile: None,
+                        origin_profile: None,
+                        dismissed_at: None,
+                        identity: Default::default(),
+                        capture_files: None,
+                        delete_now: false,
+                        untouched: false,
+                        preview_only: false,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
+        return Ok(false);
     }
+    let active = lock(&s.session)
+        .as_ref()
+        .is_some_and(|a| a.handle.session_id() == session_id);
+    let stopping = lock(&s.stopping_sessions).contains(session_id);
+    let title = lifecycle::display_recording_title(&s.lib, &dir, session_id);
     let report = lifecycle::discard_session(
         &s.lib,
         s.probe.as_ref(),
         &delete_options(s),
         session_id,
-        ownership,
-    )?;
+        lifecycle::CaptureOwnership::Agent {
+            live: active || stopping,
+        },
+    );
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            update_discard_inspection(s, session_id, None);
+            return Err(error);
+        }
+    };
     if report.complete {
+        let recording_remains = report.saved_meeting.is_none() && !journal_gone(&dir);
+        if !report.left_in_place.is_empty() {
+            let mut retained = lock(&s.discard_results);
+            retained.insert(
+                session_id.to_owned(),
+                DiscardResult {
+                    receipt: DiscardReceipt {
+                        title,
+                        started_at: manifest.map(|manifest| manifest.started_at),
+                        completed_at: schema::now(),
+                        recording_remains,
+                    },
+                    items: report.left_in_place,
+                },
+            );
+            if retained.len() > SAVED_RECORDINGS_MAX {
+                let oldest = retained
+                    .iter()
+                    .min_by_key(|(_, result)| result.receipt.completed_at)
+                    .map(|(id, _)| id.clone())
+                    .unwrap();
+                retained.remove(&oldest);
+            }
+        }
+        if recording_remains {
+            s.publish_state();
+            drop(_journal_ops);
+            refresh_stopped(s);
+            return Ok(false);
+        }
         lock(&s.stopped).retain(|r| r.session_id != session_id);
         lock(&s.journal_issues).retain(|issue| issue.session_id != session_id);
         if let Some(meeting) = report.saved_meeting {
@@ -2183,75 +2496,83 @@ fn discard_cleanup(s: &Shared, session_id: &str, at_startup: bool) -> broscribe_
         }
         s.publish_state();
     } else {
-        tracing::warn!(
-            failures = report.failures.len(),
-            "discarded recording cleanup pending; retrying"
-        );
+        // What keeps it pending, in plain words with the one instruction;
+        // Activity lists it too, with Try again.
+        let problem = report
+            .pending
+            .as_ref()
+            .filter(|entry| entry.wait_message().is_none())
+            .map(|entry| entry.message());
+        if problem.is_some() {
+            tracing::warn!(
+                failures = report.failures.len(),
+                "discarded recording cleanup needs attention"
+            );
+        }
+        update_discard_inspection(s, session_id, problem);
     }
     Ok(report.complete)
 }
 
-/// Retries [`discard_cleanup`] now and after `journal_retry`, doubling up
-/// to hourly, until it completes; maintenance also retries every intent.
+/// Run the first discard attempt off the capture path.
 fn spawn_discard_cleanup(s: &Arc<Shared>, session_id: String) {
-    const LONGEST: Duration = Duration::from_secs(60 * 60);
-    let Ok(rt) = tokio::runtime::Handle::try_current() else {
-        if let Err(error) = discard_cleanup(s, &session_id, false) {
+    let s = Arc::clone(s);
+    let attempt = move || {
+        if let Err(error) = discard_cleanup(&s, &session_id, false) {
             tracing::warn!(code = error.code(), "cleaning up a discarded recording");
         }
-        return;
     };
-    let s = Arc::clone(s);
-    rt.spawn(async move {
-        let mut delay = s.cfg.journal_retry;
-        loop {
-            let attempt = Arc::clone(&s);
-            let id = session_id.clone();
-            match tokio::task::spawn_blocking(move || discard_cleanup(&attempt, &id, false)).await {
-                Ok(Ok(true)) | Err(_) => return,
-                Ok(Ok(false)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(code = error.code(), "cleaning up a discarded recording")
-                }
-            }
-            tokio::select! {
-                () = s.shutdown.wait() => return,
-                () = tokio::time::sleep(delay) => {}
-            }
-            delay = (delay * 2).min(LONGEST);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(attempt);
         }
-    });
+        Err(_) => attempt(),
+    }
 }
 
-/// Finishes interrupted meeting deletions and discarded recordings (startup
-/// and periodic maintenance), and drops stopped entries whose journal is
-/// gone. Failures are logged and retried next time; capture never waits.
-fn maintain_lifecycle(s: &Shared, at_startup: bool) {
-    if let Err(error) = lifecycle::finish_pending_deletions(&s.lib, s.probe.as_ref()) {
-        tracing::warn!(code = error.code(), "finishing meeting deletions");
+fn maintain_lifecycle(s: &Shared) {
+    if !s.lib.profile_location_confirmed() {
+        return;
     }
+    if let Err(error) =
+        lifecycle::register_legacy_removals(&s.lib, s.probe.as_ref(), &delete_options(s))
+    {
+        tracing::warn!(code = error.code(), "listing earlier removals");
+    }
+    retire_absent_discards(s);
+    register_interrupted_discards(s);
     // Atomic-write temps of writers that died long ago (never a live one).
     if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
         tracing::warn!(code = error.code(), "removing abandoned temporary files");
     }
+    refresh_stopped(s);
+}
+
+fn register_interrupted_discards(s: &Shared) {
     match lifecycle::discard_intents(&s.cfg.journal_root()) {
         Ok(sessions) => {
             for session in sessions {
-                if let Err(error) = discard_cleanup(s, &session, at_startup) {
-                    tracing::warn!(code = error.code(), "cleaning up a discarded recording");
+                if let Err(error) = discard_cleanup(s, &session, true) {
+                    tracing::warn!(code = error.code(), "listing an interrupted discard");
                 }
             }
         }
         Err(error) => tracing::warn!(code = error.code(), "listing discarded recordings"),
     }
-    refresh_stopped(s);
 }
 
 /// The stopped list after a restart: every stopped journal not saved yet,
-/// discarding ones included.
+/// discarding ones included. A journal kept after its recording was saved
+/// (its completion marker names its capture) stays out of the list even
+/// with a discard intent. An unreadable intent for an unfinished recording
+/// stays listed (discarding; [`intent_issues`] reports it as needing attention)
+/// rather than being dropped, and a folder that cannot be listed is logged.
 fn rebuild_stopped(s: &Shared) {
     let root = s.cfg.journal_root();
-    let sessions = journal::list_sessions(&root).unwrap_or_default();
+    let sessions = journal::list_sessions(&root).unwrap_or_else(|error| {
+        tracing::warn!(code = error.code(), "listing stopped recordings");
+        Vec::new()
+    });
     let blocked: HashSet<_> = sessions
         .iter()
         .filter(|session| journal::check_library(&session.manifest, s.lib.root()).is_err())
@@ -2259,31 +2580,45 @@ fn rebuild_stopped(s: &Shared) {
         .collect();
     let mut stopped = Vec::new();
     for journal in sessions {
-        if blocked.contains(&journal.manifest.session_id) {
+        if blocked.contains(&journal.manifest.session_id)
+            || final_save_finished(s, &journal.manifest.session_id, &journal.dir)
+        {
             continue;
         }
+        let discarding =
+            lifecycle::discard_fenced(s.lib.root(), &root, &journal.manifest.session_id);
         stopped.push(stopped_journal(
+            s,
             &journal.dir,
             &journal.manifest,
-            lifecycle::has_discard_intent(&root, &journal.manifest.session_id),
+            discarding,
         ));
     }
-    for id in lifecycle::discard_intents(&root).unwrap_or_default() {
-        if (!blocked.contains(&id) || lifecycle::is_legacy_discard(&root, &id).unwrap_or(false))
+    let intents = lifecycle::discard_intents(&root).unwrap_or_else(|error| {
+        tracing::warn!(code = error.code(), "listing discarded recordings");
+        Vec::new()
+    });
+    for id in intents {
+        // An intent that cannot be read may be a legacy discard: listed.
+        if lifecycle::discard_requested(s.lib.root(), &root, &id).unwrap_or(true)
+            && (!blocked.contains(&id) || lifecycle::is_legacy_discard(&root, &id).unwrap_or(true))
             && !stopped.iter().any(|r| r.session_id == id)
+            && !retained_saved(&root.join(&id))
         {
-            stopped.push(StoppedRecording {
-                session_id: id,
-                title: None,
-                tags: Vec::new(),
-                stopped_at: chrono::Utc::now(),
-                stop_reason: None,
-                state: StoppedRecordingState::Discarding,
-            });
+            stopped.push(new_discarding(&id, None));
         }
     }
     {
         let mut entries = lock(&s.stopped);
+        for entry in &mut stopped {
+            if let StoppedRecordingState::Discarding { inspection_error } = &mut entry.state {
+                *inspection_error = entries
+                    .iter()
+                    .find(|previous| previous.session_id == entry.session_id)
+                    .and_then(|previous| previous.state.discard_inspection_error())
+                    .map(str::to_owned);
+            }
+        }
         *lock(&s.rebuilt_stopped) = stopped
             .iter()
             .map(|entry| entry.session_id.clone())
@@ -2294,18 +2629,24 @@ fn rebuild_stopped(s: &Shared) {
 }
 
 fn stopped_journal(
+    s: &Shared,
     dir: &std::path::Path,
     manifest: &journal::SessionManifest,
     discarding: bool,
 ) -> StoppedRecording {
-    let title = lifecycle::read_session_title(dir)
-        .ok()
-        .flatten()
+    let title = lifecycle::recording_title(&s.lib, dir, &manifest.session_id)
+        .0
         .map(|title| title.title)
         .or_else(|| manifest.meta.title.clone());
+    let frozen = !discarding
+        && lifecycle::journal_is_frozen_legacy(&s.lib, &s.cfg.journal_root(), &manifest.session_id)
+            .unwrap_or(false);
     StoppedRecording {
+        frozen_journal_folder: frozen.then(|| dir.to_owned()),
         state: if discarding {
-            StoppedRecordingState::Discarding
+            StoppedRecordingState::Discarding {
+                inspection_error: None,
+            }
         } else {
             StoppedRecordingState::Queued { ahead: 0 }
         },
@@ -2317,72 +2658,148 @@ fn stopped_journal(
     }
 }
 
-/// Moves stopped entries whose journal is gone to `saved` (when their final
-/// meeting exists) or drops them; discarding ones leave once cleaned up.
-/// One pass over the meetings for all of them.
+/// Whether the journal in `dir` was kept after its recording was saved; one
+/// whose marker cannot be read is not.
+fn retained_saved(dir: &std::path::Path) -> bool {
+    matches!(lifecycle::retained_journal_is_finished(dir), Ok(true))
+}
+
+/// Whether the journal in `dir` is proven gone (its manifest is not
+/// there); one that cannot be looked at is not.
+fn journal_gone(dir: &std::path::Path) -> bool {
+    matches!(lifecycle::journal_manifest_present(dir), Ok(false))
+}
+
+/// Whether capture `session` (journal `dir`) is proven finished: its journal
+/// is gone or kept with its proven completion, and this journal's final job,
+/// if any, is done. The one check before a session shows as Saved.
+fn final_save_finished(s: &Shared, session: &str, dir: &std::path::Path) -> bool {
+    (journal_gone(dir) || retained_saved(dir)) && !unfinished_final_job(s, session, dir)
+}
+
+/// Moves stopped entries whose final save has finished to `saved` or drops
+/// them; discarding ones leave once cleaned up.
+/// A journal that cannot be looked at keeps its row.
 fn refresh_stopped(s: &Shared) {
     let root = s.cfg.journal_root();
-    let gone: Vec<String> = lock(&s.stopped)
+    let gone: Vec<_> = lock(&s.stopped)
         .iter()
-        .filter(|r| {
-            r.state.is_pending_save()
-                && !root
-                    .join(&r.session_id)
-                    .join(lifecycle::SESSION_MANIFEST)
-                    .is_file()
+        .filter_map(|r| {
+            let id = &r.session_id;
+            let recovering = matches!(
+                r.state,
+                StoppedRecordingState::Retrying {
+                    attempts: 0,
+                    error: None,
+                    ..
+                }
+            ) && lifecycle::has_discard_intent(&root, id);
+            let discarding = !r.state.is_pending_save() || recovering;
+            let resolved = if discarding {
+                matches!(
+                    lifecycle::discard_requested(s.lib.root(), &root, id),
+                    Ok(false)
+                )
+            } else {
+                final_save_finished(s, id, &root.join(id))
+            };
+            resolved.then(|| (id.clone(), discarding))
         })
-        .map(|r| r.session_id.clone())
         .collect();
     if gone.is_empty() {
         return;
     }
-    let mut saved = saved_meetings(s, &gone);
-    for id in gone {
-        let meeting = saved.remove(&id);
-        recording_saved_as(s, &id, meeting);
+    if gone
+        .iter()
+        .any(|(id, discarded)| *discarded && !journal_gone(&root.join(id)))
+    {
+        match sweep_orphans(s) {
+            Ok(Some(_)) => s.kick.notify_one(),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                code = error.code(),
+                "recovering a recording after dismissal"
+            ),
+        }
     }
-    s.publish_state();
+    let mut saved = saved_meetings(
+        s,
+        &gone.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+    );
+    let mut changed = false;
+    for (id, discarding) in gone {
+        let meeting = saved.remove(&id);
+        if discarding {
+            let dir = root.join(&id);
+            if meeting.is_none() && !journal_gone(&dir) && !retained_saved(&dir) {
+                // inspected: an unreadable journal keeps its current row.
+                if let Ok(manifest) = journal::load_manifest(&dir)
+                    && journal::check_library(&manifest, s.lib.root()).is_ok()
+                    && matches!(
+                        lifecycle::discard_requested(s.lib.root(), &root, &id),
+                        Ok(false)
+                    )
+                    && let Some(entry) = lock(&s.stopped).iter_mut().find(|r| r.session_id == id)
+                {
+                    *entry = stopped_journal(s, &dir, &manifest, false);
+                    let job = JobId::for_key(RECORD_FINAL_KIND, &id);
+                    if !Queue::open_existing(s.lib.root())
+                        .is_ok_and(|queue| queue.is_some_and(|queue| queue.get(&job).is_ok()))
+                    {
+                        entry.state = StoppedRecordingState::Retrying {
+                            attempts: 0,
+                            retry_in_s: s.cfg.poll_every.as_secs(),
+                            error: None,
+                        };
+                    }
+                    changed = true;
+                }
+                continue;
+            }
+            lock(&s.journal_issues).retain(|issue| issue.session_id != id);
+        }
+        recording_saved_as(s, &id, meeting);
+        changed = true;
+    }
+    if changed {
+        s.publish_state();
+    }
 }
 
-/// The saved (Done) meeting of each of `sessions`, `(meeting ID, title)`,
-/// in one pass over the library's meetings. An unreadable meeting is
-/// skipped and never hides another.
-fn saved_meetings(s: &Shared, sessions: &[String]) -> HashMap<String, (String, Option<String>)> {
-    let mut found = HashMap::new();
-    let dirs = match s.lib.list_meeting_dirs() {
-        Ok(dirs) => dirs,
-        Err(error) => {
-            tracing::warn!(code = error.code(), "listing meetings for saved recordings");
-            return found;
-        }
-    };
-    for dir in dirs {
-        let Ok(meeting) = s.lib.load_meeting_at(&dir) else {
-            continue;
-        };
-        if meeting.processing.status != schema::ProcessingStatus::Done {
-            continue;
-        }
-        let Some(session) = meeting
-            .source_id
-            .as_deref()
-            .and_then(|id| id.strip_prefix("recording:"))
-            .filter(|id| sessions.iter().any(|s| s == id))
-        else {
-            continue;
-        };
-        found.insert(
-            session.to_owned(),
-            (meeting.id.to_string(), meeting.title.clone()),
-        );
+fn unfinished_final_job(s: &Shared, session: &str, dir: &std::path::Path) -> bool {
+    match Queue::open_existing(s.lib.root()) {
+        Ok(Some(queue)) => match queue.get(&JobId::for_key(RECORD_FINAL_KIND, session)) {
+            Ok(job) => {
+                job.state != JobState::Done
+                    && s.lib.matches_recording_job_journal(&job, session, dir)
+            }
+            Err(Error::NotFound(_)) => false,
+            Err(_) => true,
+        },
+        Ok(None) => false,
+        Err(_) => true,
     }
-    found
+}
+
+/// The saved meeting of each of this profile’s captures.
+fn saved_meetings(s: &Shared, sessions: &[String]) -> HashMap<String, (String, Option<String>)> {
+    let root = s.cfg.journal_root();
+    sessions
+        .iter()
+        .filter_map(|session| {
+            lifecycle::session_meetings(&s.lib, &root, session)
+                .ok()?
+                .into_iter()
+                .find(|meeting| meeting.processing.status == schema::ProcessingStatus::Done)
+                .map(|meeting| (session.clone(), (meeting.id.to_string(), meeting.title)))
+        })
+        .collect()
 }
 
 /// After a final job or a cleanup: the session leaves the stopped list and,
 /// when its meeting was saved (`saved`: meeting ID and title), joins
-/// `saved`. Without a saved meeting it leaves only once its journal is
-/// gone. Publishes nothing; the caller does.
+/// `saved`. Without a saved meeting it leaves once its journal is gone
+/// or its retained capture has finished. Publishes nothing; the caller does.
 pub(crate) fn recording_saved_as(
     s: &Shared,
     session_id: &str,
@@ -2394,12 +2811,100 @@ pub(crate) fn recording_saved_as(
             push_saved(s, session_id, meeting_id, title);
         }
         None => {
+            // Gone only when proven gone: a manifest that cannot be looked
+            // at keeps its row.
             let journal = s.cfg.journal_root().join(session_id);
-            if !journal.join(lifecycle::SESSION_MANIFEST).is_file() {
+            if final_save_finished(s, session_id, &journal) {
                 lock(&s.stopped).retain(|r| r.session_id != session_id);
             }
         }
     }
+}
+
+/// Proof for retrying final verification when the journal's manifest is gone
+/// (the folder too, or a folder an interrupted cleanup or a restore left).
+/// Call under the library write lock. The worker verifies the published files.
+fn verification_meeting(
+    lib: &Library,
+    job: &Job,
+    dir: &std::path::Path,
+) -> broscribe_core::Result<Option<schema::Meeting>> {
+    let session = &job.key;
+    let root = dir.parent().expect("journal has a parent");
+    if job.state == JobState::Done
+        || !lib.can_run_job(job)
+        || !lib.matches_recording_job_journal(job, session, dir)
+        || lifecycle::journal_manifest_present(dir)?
+        || lifecycle::discard_requested(lib.root(), root, session)?
+    {
+        return Ok(None);
+    }
+    lifecycle::published_session_meeting(lib, dir, session)
+}
+
+fn verification_stopped(
+    job: &Job,
+    meeting: schema::Meeting,
+    state: StoppedRecordingState,
+) -> StoppedRecording {
+    StoppedRecording {
+        session_id: job.key.clone(),
+        title: meeting.title,
+        tags: meeting.tags,
+        stopped_at: job.created_at.to_utc(),
+        state,
+        stop_reason: None,
+        frozen_journal_folder: None,
+    }
+}
+
+/// Rebuilds journal-less rows from the scheduler's states, with the same
+/// recording proof as Retry. Rebuilt failures are quiet, like journal rows.
+pub(crate) fn restore_final_verifications(
+    s: &Shared,
+    states: &HashMap<String, StoppedRecordingState>,
+) -> bool {
+    let root = s.cfg.journal_root();
+    let missing: Vec<_> = {
+        let entries = lock(&s.stopped);
+        states
+            .iter()
+            .filter_map(|(id, state)| {
+                let dir = lifecycle::session_dir(&root, id).ok()?;
+                (!entries.iter().any(|entry| entry.session_id == *id) && journal_gone(&dir))
+                    .then_some((id, dir, state))
+            })
+            .collect()
+    };
+    if missing.is_empty() {
+        return false;
+    }
+    s.lib
+        .admit(|| {
+            let Some(queue) = Queue::open_existing(s.lib.root())? else {
+                return Ok(false);
+            };
+            let mut changed = false;
+            for (id, dir, state) in missing {
+                let Ok(job) = queue.get(&JobId::for_key(RECORD_FINAL_KIND, id)) else {
+                    continue;
+                };
+                let Ok(Some(meeting)) = verification_meeting(&s.lib, &job, &dir) else {
+                    continue;
+                };
+                let mut entries = lock(&s.stopped);
+                if !entries.iter().any(|entry| entry.session_id == *id) {
+                    lock(&s.saved).retain(|entry| entry.session_id != *id);
+                    entries.push(verification_stopped(&job, meeting, state.clone()));
+                    changed = true;
+                }
+            }
+            Ok(changed)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(code = error.code(), "restoring final verification state");
+            false
+        })
 }
 
 /// The scheduler's view of each stopped recording's final job (by
@@ -2423,24 +2928,11 @@ pub(crate) fn set_stopped_states(
                 && let StoppedRecordingState::Failed { error } = state
                 && !matches!(entry.state, StoppedRecordingState::Failed { .. })
             {
-                let title = meeting_title(entry.title.as_deref());
-                let cause = transcription_cause(error.as_deref())
-                    .map_or(String::new(), |cause| format!(" {cause}"));
-                failures.push(NotificationRequest {
-                    id: format!("failed-{}", entry.session_id),
-                    title: if broscribe_platform_native::NativePlatform::host_platform()
-                        == broscribe_platform::HostPlatform::MacOs
-                    {
-                        "Couldn't Transcribe".into()
-                    } else {
-                        "Couldn't transcribe".into()
-                    },
-                    body: format!(
-                        "BroScribe couldn't transcribe “{title}”.{cause} The recording is kept."
-                    ),
-                    actions: Vec::new(),
-                    meeting_id: None,
-                });
+                failures.push((
+                    entry.session_id.clone(),
+                    entry.title.clone(),
+                    error.as_deref(),
+                ));
             }
             entry.state = state.clone();
             changed = true;
@@ -2448,8 +2940,50 @@ pub(crate) fn set_stopped_states(
     }
     drop(rebuilt);
     drop(entries);
-    for notification in failures {
-        s.notify(notification);
+    for (session, capture_title, error) in failures {
+        let journal = s.cfg.journal_root().join(&session);
+        let published = s
+            .lib
+            .admit(|| lifecycle::published_session_meeting(&s.lib, &journal, &session))
+            .ok()
+            .flatten();
+        let title = meeting_title(
+            published
+                .as_ref()
+                .map_or(capture_title.as_deref(), |meeting| meeting.title.as_deref()),
+        );
+        let (heading, body) = if let Some((prefix, instruction)) = final_save_recovery(error) {
+            (
+                FINAL_SAVE_FAILED,
+                format!("“{title}” · {prefix} {instruction}"),
+            )
+        } else if let Some(cause) = recording_save_conflict(error) {
+            (
+                RECORDING_SAVE_FAILED,
+                format!("BroScribe couldn't save “{title}”. {cause} The recording is kept."),
+            )
+        } else {
+            let heading = if broscribe_platform_native::NativePlatform::host_platform()
+                == broscribe_platform::HostPlatform::MacOs
+            {
+                "Couldn't Transcribe"
+            } else {
+                "Couldn't transcribe"
+            };
+            let cause =
+                transcription_cause(error).map_or(String::new(), |cause| format!(" {cause}"));
+            (
+                heading,
+                format!("BroScribe couldn't transcribe “{title}”.{cause} The recording is kept."),
+            )
+        };
+        s.notify(NotificationRequest {
+            id: format!("failed-{session}"),
+            title: heading.into(),
+            body,
+            actions: Vec::new(),
+            meeting_id: None,
+        });
     }
     changed
 }
@@ -2478,21 +3012,11 @@ fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
             },
         ));
     }
-    let failed = lock(&s.stopped)
-        .iter()
-        .find(|r| r.session_id == session_id)
-        .map(|r| matches!(r.state, StoppedRecordingState::Failed { .. }));
-    match failed {
-        None => return Err(IpcError::from(lifecycle::stale_session(session_id))),
-        Some(false) => {
-            return Err(IpcError::new(
-                IpcError::NOT_RETRYABLE,
-                "this recording's processing has not failed",
-            ));
-        }
-        Some(true) => {}
-    }
-    let input = serde_json::to_value(RecordJobInput {
+    let not_retryable = || Error::Service {
+        code: IpcError::NOT_RETRYABLE,
+        message: "this recording's processing has not failed".into(),
+    };
+    let mut input = serde_json::to_value(RecordJobInput {
         session_id: session_id.to_owned(),
         journal_dir: journal_dir.clone(),
         cutoff: None,
@@ -2501,38 +3025,70 @@ fn retry_recording(s: &Shared, session_id: &str) -> Result<Value, IpcError> {
     let job = s
         .lib
         .write(|tx| {
-            if lifecycle::publication_blocked(&journal_dir, session_id) {
-                return Err(lifecycle::stale_session(session_id));
+            let missing = !lifecycle::journal_manifest_present(&journal_dir)?;
+            if !missing {
+                match lock(&s.stopped).iter().find(|r| r.session_id == session_id) {
+                    None => return Err(lifecycle::stale_session(session_id)),
+                    Some(r) if !matches!(r.state, StoppedRecordingState::Failed { .. }) => {
+                        return Err(not_retryable());
+                    }
+                    Some(_) => {}
+                }
+                if lifecycle::publication_blocked(tx.root(), &journal_dir, session_id) {
+                    return Err(lifecycle::stale_session(session_id));
+                }
+                journal::check_library(&journal::load_manifest(&journal_dir)?, tx.root())?;
             }
-            journal::check_library(&journal::load_manifest(&journal_dir)?, tx.root())?;
             let queue = Queue::open(tx.root())?;
             let id = JobId::for_key(RECORD_FINAL_KIND, session_id);
+            let mut verify = None;
             // Fenced on the record as stored now: only a job failed for good
             // restarts (a retrying or running one is left alone).
             match queue.get(&id) {
-                Ok(job)
-                    if job.state == broscribe_core::queue::JobState::Failed
-                        && (job.attempts
-                            >= s.cfg.max_attempts.min(broscribe_core::queue::MAX_ATTEMPTS)
-                            || job.is_interactive()) => {}
-                Ok(_) => {
-                    return Err(Error::Service {
-                        code: IpcError::NOT_RETRYABLE,
-                        message: "this recording's processing has not failed".into(),
-                    });
+                Ok(job) => {
+                    if missing {
+                        let meeting = verification_meeting(tx.library(), &job, &journal_dir)?
+                            .ok_or_else(|| lifecycle::stale_session(session_id))?;
+                        verify = Some(verification_stopped(
+                            &job,
+                            meeting,
+                            StoppedRecordingState::Queued { ahead: 0 },
+                        ));
+                    }
+                    if !tx
+                        .library()
+                        .matches_recording_job_journal(&job, session_id, &journal_dir)
+                        || job.state != JobState::Failed
+                        || (job.attempts < s.cfg.max_attempts.min(MAX_ATTEMPTS)
+                            && !job.is_interactive())
+                    {
+                        return Err(not_retryable());
+                    }
+                    input["journal_dir"] = job.input["journal_dir"].clone();
+                }
+                Err(Error::NotFound(_)) if missing => {
+                    return Err(lifecycle::stale_session(session_id));
                 }
                 Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            queue.enqueue(tx, RECORD_FINAL_KIND, session_id, input)
+            let job = queue.enqueue(tx, RECORD_FINAL_KIND, session_id, input)?;
+            let mut stopped = lock(&s.stopped);
+            if verify.is_some() {
+                lock(&s.saved).retain(|saved| saved.session_id != session_id);
+            }
+            if let Some(entry) = stopped.iter_mut().find(|r| r.session_id == session_id) {
+                if let Some(verified) = verify {
+                    *entry = verified;
+                } else {
+                    entry.state = StoppedRecordingState::Queued { ahead: 0 };
+                }
+            } else if let Some(entry) = verify {
+                stopped.push(entry);
+            }
+            Ok(job)
         })
         .map_err(IpcError::from)?;
-    {
-        let mut stopped = lock(&s.stopped);
-        if let Some(entry) = stopped.iter_mut().find(|r| r.session_id == session_id) {
-            entry.state = StoppedRecordingState::Queued { ahead: 0 };
-        }
-    }
     withdraw_failed_recording(s, session_id);
     s.publish_state();
     Ok(json!({ "session_id": session_id, "job_id": job }))
@@ -2567,16 +3123,29 @@ fn enqueue_record(
     key: &str,
     input: &RecordJobInput,
 ) -> broscribe_core::Result<Option<JobId>> {
-    let value = serde_json::to_value(input).map_err(|e| Error::Internal(e.to_string()))?;
+    let mut value = serde_json::to_value(input).map_err(|e| Error::Internal(e.to_string()))?;
     s.lib.write(|tx| {
-        if lifecycle::publication_blocked(&input.journal_dir, &input.session_id) {
+        if lifecycle::publication_blocked(tx.root(), &input.journal_dir, &input.session_id) {
             return Ok(None);
         }
         let manifest = journal::load_manifest(&input.journal_dir)?;
         journal::check_library(&manifest, tx.root())?;
-        Queue::open(tx.root())?
-            .enqueue(tx, kind, key, value)
-            .map(Some)
+        let queue = Queue::open(tx.root())?;
+        match queue.get(&JobId::for_key(kind, key)) {
+            Ok(job)
+                if tx.library().matches_recording_job_journal(
+                    &job,
+                    &input.session_id,
+                    &input.journal_dir,
+                ) =>
+            {
+                value["journal_dir"] = job.input["journal_dir"].clone();
+            }
+            Ok(_) => return Err(recording_job_conflict()),
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        queue.enqueue(tx, kind, key, value).map(Some)
     })
 }
 
@@ -2584,10 +3153,17 @@ fn enqueue_record(
 
 fn new_session_id(at: &DateTime<FixedOffset>) -> String {
     format!(
-        "s-{}-{:04x}",
+        "s-{}-{:016x}",
         at.format("%Y%m%d-%H%M%S"),
-        rand::random::<u16>()
+        rand::random::<u64>()
     )
+}
+
+fn recording_job_conflict() -> Error {
+    Error::Service {
+        code: IpcError::NOT_RETRYABLE,
+        message: "the queued recording belongs to a different capture".into(),
+    }
 }
 
 /// Capture notices → events. Never blocks: meters are throttled and only
@@ -2928,10 +3504,14 @@ fn start_recording(
         handle,
         started_at,
         title: params.title,
+        marks: VecDeque::new(),
         reader: crate::readers::resolve_for(s, params.app.as_deref()),
         app: params.app,
         observed_roster: Vec::new(),
         expected_roster: Vec::new(),
+        roster_mark: None,
+        captions_mark: None,
+        calendar_mark: None,
         live_queue,
         live_stop,
         live_preview,
@@ -3383,6 +3963,7 @@ fn stop_selected(
             Select::Interrupted(_, reason) => interrupted_stop(Some(reason)).map(str::to_owned),
             _ => None,
         },
+        frozen_journal_folder: None,
         state: StoppedRecordingState::Queued { ahead: 0 },
     };
     active.live_stop.trigger();
@@ -3418,7 +3999,9 @@ fn stop_selected(
                 s,
                 &session_id,
                 Some(StoppedRecording {
-                    state: StoppedRecordingState::Discarding,
+                    state: StoppedRecordingState::Discarding {
+                        inspection_error: None,
+                    },
                     ..entry
                 }),
             );
@@ -3553,6 +4136,9 @@ struct Swept {
 /// `DaemonState.journal_issues` until a sweep gets past them, corrupt
 /// journals are left untouched.
 fn sweep_orphans(s: &Shared) -> broscribe_core::Result<Option<Swept>> {
+    if !s.lib.profile_location_confirmed() {
+        return Ok(None);
+    }
     let _journal_ops = lock(&s.journal_ops);
     {
         let session = lock(&s.session);
@@ -3573,6 +4159,7 @@ fn sweep_orphans(s: &Shared) -> broscribe_core::Result<Option<Swept>> {
         .iter()
         .filter(|failure| {
             !lifecycle::is_legacy_discard(&root, &failure.session_id).unwrap_or(false)
+                || !lifecycle::discard_fenced(s.lib.root(), &root, &failure.session_id)
         })
         .map(|f| JournalIssue {
             session_id: f.session_id.clone(),
@@ -3581,11 +4168,44 @@ fn sweep_orphans(s: &Shared) -> broscribe_core::Result<Option<Swept>> {
         })
         .collect();
     issues.extend(queue_recovered(s, recovered));
+    for issue in intent_issues(s.lib.root(), &root) {
+        if !issues.iter().any(|i| i.session_id == issue.session_id) {
+            issues.push(issue);
+        }
+    }
     let retry = issues
         .iter()
         .any(|i| !i.corrupt && !journal::library_blocked(&i.code));
     record_journal_issues(s, issues);
     Ok(Some(Swept { retry }))
+}
+
+/// Discard intents that cannot be read (IDs and codes only): their
+/// recordings stay listed as discarding, and their cleanup cannot go on
+/// until they read again, so each needs attention. A damaged one
+/// (`schema`) is corrupt; one that cannot be reached is retried.
+fn intent_issues(library: &std::path::Path, root: &std::path::Path) -> Vec<JournalIssue> {
+    let intents = match lifecycle::discard_intents(root) {
+        Ok(intents) => intents,
+        Err(error) => {
+            tracing::warn!(code = error.code(), "listing discarded recordings");
+            return Vec::new();
+        }
+    };
+    intents
+        .into_iter()
+        .filter(|id| lifecycle::discard_requested(library, root, id).unwrap_or(true))
+        .filter_map(
+            |session_id| match lifecycle::is_legacy_discard(root, &session_id) {
+                Ok(_) | Err(Error::NotFound(_)) => None,
+                Err(error) => Some(JournalIssue {
+                    session_id,
+                    code: error.code().to_owned(),
+                    corrupt: matches!(error, Error::Schema(_)),
+                }),
+            },
+        )
+        .collect()
 }
 
 /// Keeps the sweep's failures for diagnosis (IDs and codes only), in place
@@ -3636,6 +4256,9 @@ fn note_unqueued(s: &Shared, session_id: &str, code: &str) {
 /// the periodic sweep.
 fn retry_journal_recovery(s: &Arc<Shared>) {
     const LONGEST: Duration = Duration::from_secs(60 * 60);
+    if s.shutdown.is_triggered() {
+        return;
+    }
     let s = Arc::clone(s);
     let mut delay = s.cfg.journal_retry;
     let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -3644,11 +4267,27 @@ fn retry_journal_recovery(s: &Arc<Shared>) {
         }
         return;
     };
+    {
+        let mut running = lock(&s.journal_retry_running);
+        if let Some(requested) = running.as_mut() {
+            *requested = true;
+            return;
+        }
+        *running = Some(false);
+    }
     rt.spawn(async move {
-        loop {
+        while !s.shutdown.is_triggered() {
+            *lock(&s.journal_retry_running) = Some(false);
             let swept = Arc::clone(&s);
             match tokio::task::spawn_blocking(move || sweep_orphans(&swept)).await {
-                Ok(Ok(Some(Swept { retry: false, .. }))) | Err(_) => return,
+                Ok(Ok(Some(Swept { retry: false, .. }))) | Err(_) => {
+                    let mut running = lock(&s.journal_retry_running);
+                    if *running == Some(true) {
+                        continue;
+                    }
+                    *running = None;
+                    return;
+                }
                 // A capture runs or is being admitted, or something is left
                 // to retry: try again later.
                 Ok(Ok(Some(_) | None)) => {}
@@ -3658,11 +4297,12 @@ fn retry_journal_recovery(s: &Arc<Shared>) {
             }
             sweep_due_within(&s, delay);
             tokio::select! {
-                () = s.shutdown.wait() => return,
+                () = s.shutdown.wait() => break,
                 () = tokio::time::sleep(delay) => {}
             }
             delay = (delay * 2).min(LONGEST);
         }
+        *lock(&s.journal_retry_running) = None;
     });
 }
 
@@ -3734,7 +4374,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> Vec<JournalIssue
     let mut failed = Vec::new();
     for o in orphans {
         // A discarded journal (or one already gone) is never queued again.
-        if lifecycle::publication_blocked(&o.journal_dir, &o.session_id) {
+        if lifecycle::publication_blocked(s.lib.root(), &o.journal_dir, &o.session_id) {
             continue;
         }
         let input = RecordJobInput {
@@ -3749,14 +4389,34 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> Vec<JournalIssue
                 s.lib.write(|tx| {
                     // Checked again under the lock a discard writes its
                     // intent under.
-                    if lifecycle::publication_blocked(&o.journal_dir, &o.session_id) {
+                    if lifecycle::publication_blocked(tx.root(), &o.journal_dir, &o.session_id) {
                         return Ok(false);
                     }
                     let manifest = journal::load_manifest(&o.journal_dir)?;
                     journal::check_library(&manifest, tx.root())?;
+                    if lifecycle::retained_journal_is_finished(&o.journal_dir)? {
+                        return Ok(false);
+                    }
                     let queue = Queue::open(tx.root())?;
                     match queue.get(&id) {
-                        Ok(_) => Ok(false),
+                        Ok(job)
+                            if tx.library().matches_recording_job_journal(
+                                &job,
+                                &o.session_id,
+                                &o.journal_dir,
+                            ) =>
+                        {
+                            // A done job never serves this unfinished capture
+                            // (a restored journal): run it again so it verifies
+                            // the saved meeting and finishes the capture.
+                            if job.state != JobState::Done {
+                                return Ok(false);
+                            }
+                            queue
+                                .restart_finished(tx, RECORD_FINAL_KIND, &o.session_id, input)
+                                .map(|_| true)
+                        }
+                        Ok(_) => Err(recording_job_conflict()),
                         Err(Error::NotFound(_)) => queue
                             .enqueue(tx, RECORD_FINAL_KIND, &o.session_id, input)
                             .map(|_| true),
@@ -3784,10 +4444,7 @@ fn queue_recovered(s: &Shared, orphans: Vec<StoppedSession>) -> Vec<JournalIssue
 /// for that) under the library lock, and only then reports it current; files
 /// it could not read stay listed and are reported, never as current.
 fn repair_index(s: &Shared) {
-    let state = match s
-        .lib
-        .write(|tx| broscribe_core::index::Index::repair_pending(tx))
-    {
+    let state = match s.lib.write(broscribe_core::index::Index::repair_pending) {
         Ok(report) => {
             let skipped =
                 report.skipped.len() + report.rebuilt.as_ref().map_or(0, |r| r.skipped.len());
@@ -3808,6 +4465,14 @@ fn repair_index(s: &Shared) {
     *lock(&s.index) = state;
 }
 
+fn retire_absent_discards(s: &Shared) {
+    match lifecycle::retire_absent_legacy_discards(&s.lib) {
+        Ok(true) => refresh_stopped(s),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(code = error.code(), "retiring a removed recording folder"),
+    }
+}
+
 /// The periodic index pass: repairs the index unless the on-disk verdict
 /// (marks, database presence and completeness, read without a lock and
 /// never creating anything) says it is current and this agent already
@@ -3817,8 +4482,9 @@ fn repair_index(s: &Shared) {
 /// disk, never only from what this agent last saw. Publishes a changed
 /// state.
 fn maintain_index(s: &Shared) {
+    retire_absent_discards(s);
     let current =
-        broscribe_core::index::Index::health(s.lib.root()).is_ok_and(|health| health.is_current());
+        broscribe_core::index::Index::health_for(&s.lib).is_ok_and(|health| health.is_current());
     let before = lock(&s.index).clone();
     if current && before == IndexState::Current {
         return;
@@ -3894,6 +4560,7 @@ fn check_idle_shutdown(
     if s.startup_pending.load(Ordering::Acquire)
         || s.checking_audio.load(Ordering::Acquire)
         || jobs.running.is_some()
+        || s.retention.try_lock().is_err()
     {
         return Err(IpcError::new(
             IpcError::BUSY,
@@ -3988,6 +4655,9 @@ fn install_locked(
                     "another audio capture is in progress",
                 ));
             }
+            if s.retention.try_lock().is_err() {
+                return Err(IpcError::new(IpcError::BUSY, "retention is in progress"));
+            }
             if matches!(call, Call::LibrarySwitchAcquire) {
                 let jobs = lock(&s.jobs);
                 let queue = Queue::open(s.lib.root()).map_err(IpcError::from)?;
@@ -4056,7 +4726,10 @@ fn install_locked(
 /// left to the next pass rather than repaired at every poll.
 async fn retention_loop(s: Arc<Shared>) {
     loop {
-        run_retention(&s, None).await;
+        run_retention(&s, RetentionScope::Current(None)).await;
+        if s.shutdown.is_triggered() {
+            return;
+        }
         let swept = s.clone();
         let _ = tokio::task::spawn_blocking(move || {
             crate::sample::reclaim_abandoned(&swept);
@@ -4064,8 +4737,8 @@ async fn retention_loop(s: Arc<Shared>) {
             if let Err(error) = sweep_orphans(&swept) {
                 tracing::warn!(code = error.code(), "recovering recording journals");
             }
-            // Deletions and discards a failure or crash left unfinished.
-            maintain_lifecycle(&swept, false);
+            // Report legacy markers and sweep abandoned atomic-write temporaries.
+            maintain_lifecycle(&swept);
             maintain_index(&swept);
         })
         .await;
@@ -4088,6 +4761,10 @@ async fn retention_loop(s: Arc<Shared>) {
             // repaired again at the next pass, never every poll.
             let checked = s.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                // A repaired pending list can be read again before the
+                // next retention pass. Only restore requests here.
+                register_interrupted_discards(&checked);
+                refresh_stopped(&checked);
                 if *lock(&checked.index) == IndexState::Current {
                     maintain_index(&checked);
                 }
@@ -4097,23 +4774,83 @@ async fn retention_loop(s: Arc<Shared>) {
     }
 }
 
-/// `broscribe-worker retention [--meeting <id>]…` as a child process.
-async fn run_retention(s: &Shared, meetings: Option<Vec<String>>) {
-    let mut args: Vec<OsString> = vec!["retention".into()];
-    for m in meetings.into_iter().flatten() {
-        args.push("--meeting".into());
-        args.push(m.into());
+enum RetentionScope {
+    Current(Option<Vec<MeetingId>>),
+    Published(Vec<RetentionTarget>),
+}
+
+/// Background work waits its turn; an explicit request gets a busy response.
+async fn run_retention(s: &Shared, scope: RetentionScope) {
+    let reservation = tokio::select! {
+        () = s.shutdown.wait() => return,
+        reservation = Arc::clone(&s.retention).lock_owned() => reservation,
+    };
+    match start_retention(s, scope, Some(reservation)) {
+        Ok(task) => {
+            let _ = task.await;
+        }
+        Err(error) => tracing::debug!(code = error.code, "retention did not start"),
     }
+}
+
+fn start_retention(
+    s: &Shared,
+    scope: RetentionScope,
+    reservation: Option<OwnedMutexGuard<()>>,
+) -> Result<tokio::task::JoinHandle<()>, IpcError> {
+    let args: Vec<OsString> = match scope {
+        RetentionScope::Current(meetings) => {
+            let mut args = vec!["retention".into()];
+            for meeting in meetings.into_iter().flatten() {
+                args.extend(["--meeting".into(), meeting.as_str().into()]);
+            }
+            args
+        }
+        RetentionScope::Published(publications) => {
+            let mut args = vec!["retention-publications".into()];
+            for publication in publications {
+                args.push(
+                    serde_json::to_string(&publication)
+                        .map_err(|error| IpcError::new("internal", error.to_string()))?
+                        .into(),
+                );
+            }
+            args
+        }
+    };
+    let _session = lock(&s.session);
+    if s.stopping.load(Ordering::Acquire) || s.shutdown.is_triggered() {
+        return Err(IpcError::new(
+            IpcError::SHUTTING_DOWN,
+            "the daemon is stopping",
+        ));
+    }
+    lock(&s.install).refuse_capture()?;
+    let reservation = match reservation {
+        Some(reservation) => reservation,
+        None => Arc::clone(&s.retention)
+            .try_lock_owned()
+            .map_err(|_| IpcError::new(IpcError::BUSY, "retention is in progress"))?,
+    };
     let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let mut cmd = s.cfg.worker.tokio_command(s.lib.root(), &refs);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    match cmd.status().await {
-        Ok(st) if st.success() => {}
-        Ok(st) => tracing::warn!("retention run ended with {st}"),
-        Err(e) => tracing::warn!("retention run did not start: {e}"),
-    }
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let child = cmd.spawn().map_err(|error| {
+        tracing::warn!(%error, "retention worker did not start");
+        IpcError::new("internal", "could not start the retention worker")
+    })?;
+    Ok(tokio::spawn(async move {
+        let _reservation = reservation;
+        let mut child = child;
+        match child.wait().await {
+            Ok(st) if st.success() => {}
+            Ok(st) => tracing::warn!("retention run ended with {st}"),
+            Err(e) => tracing::warn!("waiting for the retention worker: {e}"),
+        }
+    }))
 }
 
 fn ask_notification(
@@ -4155,11 +4892,161 @@ fn ask_notification(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use broscribe_core::queue::JobState;
     use broscribe_ipc::{ChunkCutoff, RecordingStatus, SessionStatus, StoppedSession};
     use broscribe_platform::{DeviceDetails, DeviceInfo};
+
+    #[tokio::test]
+    async fn afipc_legacy_queue_enqueue_refuses_raw_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let meeting = d.shared.lib.new_meeting_id().unwrap();
+        let response = d
+            .handle(call(Call::QueueEnqueue {
+                kind: "playback-cache".into(),
+                key: meeting.to_string(),
+                input: json!({ "meeting_id": meeting }),
+            }))
+            .await;
+        assert_eq!(
+            response.outcome.unwrap_err().code,
+            IpcError::INVALID_REQUEST
+        );
+        assert!(
+            Queue::open(d.shared.lib.root())
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .jobs
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn afipc_meeting_notification_replay_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let _subscriber = d.subscribe();
+        let mut folders = Vec::new();
+        for i in 0..=SAVED_RECORDINGS_MAX {
+            let lib = &d.shared.lib;
+            let meeting = schema::Meeting::new(
+                lib.new_meeting_id().unwrap(),
+                schema::Source::Import,
+                schema::now(),
+            );
+            folders.push(
+                lib.write(|tx| {
+                    let path = tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)?;
+                    Ok(path)
+                })
+                .unwrap(),
+            );
+            d.shared.notify(NotificationRequest {
+                id: format!("synthetic-saved-{i}"),
+                title: "Recording saved".into(),
+                body: "Synthetic meeting".into(),
+                actions: Vec::new(),
+                meeting_id: Some(meeting.id.to_string()),
+            });
+        }
+        let replay = || {
+            d.subscription_snapshot()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Notification(n) => Some(n.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let replayed = replay();
+        assert_eq!(replayed.len(), SAVED_RECORDINGS_MAX);
+        assert!(!replayed.iter().any(|id| id == "synthetic-saved-0"));
+        std::fs::remove_dir_all(&folders[1]).unwrap();
+        let replayed = replay();
+        assert_eq!(replayed.len(), SAVED_RECORDINGS_MAX - 1);
+        assert!(!replayed.iter().any(|id| id == "synthetic-saved-1"));
+        // Remaining notices for existing meetings stay available until answered or evicted.
+        assert_eq!(replay().len(), SAVED_RECORDINGS_MAX - 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn afipc_retention_shares_idle_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("retention-started");
+        let release = tmp.path().join("retention-release");
+        let worker = WorkerCommand {
+            program: "/bin/sh".into(),
+            prefix: vec![
+                "-c".into(),
+                "touch \"$0\"; for i in $(seq 200); do [ -f \"$1\" ] && exit 0; sleep 0.05; done"
+                    .into(),
+                marker.as_os_str().to_owned(),
+                release.as_os_str().to_owned(),
+            ],
+            data_dir_override: None,
+        };
+        let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
+        let client = d.connect();
+        let apply = || call(Call::RetentionApply { meetings: None });
+        client.handle(apply()).await.outcome.unwrap();
+        until("retention worker", || marker.is_file()).await;
+        let switched = client
+            .handle(call(Call::LibrarySwitchAcquire))
+            .await
+            .outcome;
+        assert_eq!(switched.unwrap_err().code, IpcError::BUSY);
+        for request in [
+            call(Call::ShutdownIfIdle),
+            call(Call::ShutdownAcquire),
+            call(Call::InstallAcquire),
+            apply(),
+        ] {
+            assert_eq!(
+                client.handle(request).await.outcome.unwrap_err().code,
+                IpcError::BUSY
+            );
+        }
+        let finish = d.finish();
+        tokio::pin!(finish);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut finish)
+                .await
+                .is_err()
+        );
+        std::fs::write(&release, "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn afipc_retention_refuses_empty_scope_and_respects_a_switch_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let client = d.connect();
+        for meetings in [Vec::new(), vec![String::new()]] {
+            let response = client
+                .handle(call(Call::RetentionApply {
+                    meetings: Some(meetings),
+                }))
+                .await;
+            assert_eq!(response.outcome.unwrap_err().code, "invalid_input");
+        }
+        client
+            .handle(call(Call::LibrarySwitchAcquire))
+            .await
+            .outcome
+            .unwrap();
+        let response = client
+            .handle(call(Call::RetentionApply { meetings: None }))
+            .await;
+        assert_eq!(response.outcome.unwrap_err().code, IpcError::INSTALLING);
+    }
 
     #[test]
     fn recording_notices_keep_event_titles_and_plain_bodies() {
@@ -4330,6 +5217,11 @@ mod tests {
             let dir = cfg.journal_root.join(&id);
             let mut writer = create_journal(&cfg.journal_root, &id, cfg.library_root.clone())?;
             writer.set_started_at(cfg.started_at.to_utc())?;
+            broscribe_core::ledger::Store::journal(&cfg.journal_root, &cfg.library_root).record(
+                &broscribe_core::ledger::Owner::Session(id.clone()),
+                writer.dir(),
+                broscribe_core::ledger::Kind::Journal,
+            )?;
             let tags = cfg.tags.clone();
             lock(&self.started).push(cfg);
             if let Some(reason) = lock(&self.stop_while_starting).take() {
@@ -4474,16 +5366,22 @@ mod tests {
         session: &str,
         library_root: PathBuf,
     ) -> broscribe_core::Result<journal::JournalWriter> {
-        journal::JournalWriter::create(
+        let writer = journal::JournalWriter::create(
             root,
             session,
             journal::SessionMeta {
-                library_root: Some(library_root),
+                library_root: Some(library_root.clone()),
                 ..Default::default()
             },
             5.0,
             std::process::id(),
-        )
+        )?;
+        broscribe_core::ledger::Store::journal(root, &library_root).record(
+            &broscribe_core::ledger::Owner::Session(session.to_owned()),
+            writer.dir(),
+            broscribe_core::ledger::Kind::Journal,
+        )?;
+        Ok(writer)
     }
 
     /// A permission prompt the "user" answers when the test says so.
@@ -4500,6 +5398,125 @@ mod tests {
 
     fn daemon(tmp: &std::path::Path, engine: Arc<Engine>) -> Daemon {
         daemon_with_worker(tmp, engine, WorkerCommand::new("/bin/false"))
+    }
+
+    pub(crate) fn fake_recording_daemon(tmp: &std::path::Path) -> Daemon {
+        daemon(tmp, Arc::new(Engine::default()))
+    }
+
+    #[test]
+    fn r35_caches_startup_sweeps_only_listed_copies_whose_owner_is_gone() {
+        use broscribe_core::ops::playback_cache_path;
+        use broscribe_core::schema::{Handling, Meeting, Person, Recording, RecordingState};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lib = Library::open(root.join("library")).unwrap();
+        let person = Person::new(lib.new_person_id(), "Fixture Person");
+        let kept_sha = schema::sha256_hex(b"kept");
+        let deleted_sha = schema::sha256_hex(b"deleted");
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            for (state, sha) in [
+                (RecordingState::Available, &kept_sha),
+                (RecordingState::Deleted, &deleted_sha),
+            ] {
+                let mut meeting =
+                    Meeting::new(lib.new_meeting_id()?, schema::Source::Import, schema::now());
+                meeting.recording = Some(Recording {
+                    state,
+                    handling: Handling::Copy,
+                    path: "audio.m4a".into(),
+                    original_path: None,
+                    sha256: sha.clone(),
+                    source_sha256: None,
+                    sources: vec![],
+                    bytes: 10,
+                    retention_override: None,
+                    delete_after: None,
+                });
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let cache = root.join("cache");
+        let kept_audio = playback_cache_path(&cache, &kept_sha);
+        let deleted_audio = playback_cache_path(&cache, &deleted_sha);
+        let missing_audio = playback_cache_path(&cache, &schema::sha256_hex(b"missing"));
+        let photos = root.join("data/integrations/google/photos/2");
+        let kept_photo = photos.join(format!("{}.img", person.id));
+        let photo_name = format!("{}.img", lib.new_person_id());
+        // The sweep removes readable-named playback copies whose ledger owner
+        // is gone, and leaves legacy 64-hex WAVs and unlisted files in place.
+        let gone_sha = schema::sha256_hex(b"gone");
+        let gone_audio =
+            broscribe_core::ops::playback_cache_candidate(&cache, schema::now(), &gone_sha, 1)
+                .unwrap();
+        let gone_legacy = playback_cache_path(&cache, &gone_sha);
+        let paths = [
+            (kept_audio.clone(), true),
+            (deleted_audio, true),
+            (missing_audio, true),
+            (gone_audio.clone(), false),
+            (gone_legacy.clone(), true),
+            (kept_photo, true),
+            (photos.join(&photo_name), false),
+            (photos.with_file_name("notes").join(&photo_name), true),
+        ];
+        for (path, _) in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"synthetic cache").unwrap();
+        }
+        let ledgers = broscribe_core::ledger::Store::cache(&cache, lib.root());
+        let kept_meeting = lib.list_meeting_ids().unwrap()[0].clone();
+        for (owner, file) in [
+            (kept_meeting, &kept_audio),
+            (
+                broscribe_core::MeetingId::parse("m-00dead").unwrap(),
+                &gone_audio,
+            ),
+            (
+                broscribe_core::MeetingId::parse("m-00dead").unwrap(),
+                &gone_legacy,
+            ),
+        ] {
+            ledgers
+                .record(
+                    &broscribe_core::ledger::Owner::Meeting(owner),
+                    file,
+                    broscribe_core::ledger::Kind::PlaybackCache,
+                )
+                .unwrap();
+        }
+
+        let gone_owner = broscribe_core::ledger::Owner::Meeting(
+            broscribe_core::MeetingId::parse("m-00dead").unwrap(),
+        );
+        // First startup sees the missing folder and starts the 24-hour grace
+        // clock without deleting the playback copy yet.
+        let _d = daemon(root, Arc::new(Engine::default()));
+        assert!(gone_audio.is_file());
+        let first_ledger = ledgers.read(&gone_owner).unwrap().unwrap();
+        assert!(first_ledger.orphan_since.is_some());
+        assert!(gone_legacy.is_file());
+        assert!(!photos.join(&photo_name).exists());
+
+        // Once the grace period has elapsed and the folder is still gone, the
+        // next startup removes the readable-named copy while keeping legacy
+        // 64-hex WAVs and unlisted files in place.
+        let mut aged = first_ledger;
+        aged.orphan_since = Some(schema::now() - chrono::Duration::hours(25));
+        std::fs::write(
+            ledgers.file(&gone_owner),
+            serde_json::to_vec(&aged).unwrap(),
+        )
+        .unwrap();
+        let _d2 = daemon(root, Arc::new(Engine::default()));
+        for (path, kept) in &paths {
+            assert_eq!(path.is_file(), *kept, "{}", path.display());
+        }
     }
 
     fn daemon_with_worker(
@@ -4546,6 +5563,128 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speaker_ipc_retention_keeps_audio_after_a_later_transcript_edit() {
+        use broscribe_core::SpeakerId;
+        use broscribe_core::ops;
+        use broscribe_core::schema::{
+            Assignment, Handling, Meeting, Person, ProcessingStatus, Recording, RecordingState,
+            RetentionOverride, Segment, Source, Speaker,
+        };
+        use broscribe_pipeline::retention::{self, RetentionOptions};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let args = tmp.path().join("worker-args");
+        let worker = WorkerCommand {
+            program: "/bin/sh".into(),
+            prefix: vec![
+                "-c".into(),
+                "shift 2; printf '%s\\n' \"$@\" > \"$0.tmp\" && mv \"$0.tmp\" \"$0\"".into(),
+                args.as_os_str().to_owned(),
+            ],
+            data_dir_override: None,
+        };
+        let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
+        let s = &d.shared;
+        let lib = &s.lib;
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.processing.status = ProcessingStatus::Done;
+        let person = Person::new(lib.new_person_id(), "Synthetic Alex");
+        let speaker = SpeakerId::new(1).unwrap();
+        let mut voice = Speaker::new(speaker, "t0");
+        voice.assignment = Assignment::Auto;
+        voice.person_id = Some(person.id.clone());
+        meeting.speakers.push(voice);
+        meeting.segments.push(Segment {
+            id: 1,
+            track: "t0".into(),
+            speaker: Some(speaker),
+            start: 0.0,
+            end: 3.0,
+            text: "Synthetic original transcript.".into(),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: "audio.m4a".into(),
+            original_path: None,
+            sha256: schema::sha256_hex(b"synthetic audio"),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 15,
+            retention_override: Some(RetentionOverride::DeleteNow),
+            delete_after: None,
+        });
+        ops::with_index(lib, |tx, index| {
+            tx.save_person(&person)?;
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let audio = lib.meeting_dir(&meeting.id).unwrap().join("audio.m4a");
+        std::fs::write(&audio, b"synthetic audio").unwrap();
+
+        d.handle(Request::new(Call::SpeakerReject {
+            meeting_id: meeting.id.to_string(),
+            speaker_id: speaker.to_string(),
+            person: Some(person.id.to_string()),
+        }))
+        .await
+        .outcome
+        .unwrap();
+        until("retention worker request", || args.is_file()).await;
+        let published = lib.load_meeting(&meeting.id).unwrap();
+        assert!(
+            published.speakers[0]
+                .rejected_person_ids
+                .contains(&person.id)
+        );
+        ops::with_index(lib, |tx, index| {
+            let mut newer = tx.load_meeting(&meeting.id)?;
+            newer.segments[0].text.push_str(" A later transcript edit.");
+            tx.save_meeting(&newer)?;
+            index.upsert_meeting(tx, &newer)
+        })
+        .unwrap();
+
+        // Replay the actual handoff after the newer write, as the worker does.
+        let args = std::fs::read_to_string(args).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        match args.as_slice() {
+            ["retention", "--meeting", id] => retention::apply_current(
+                lib,
+                &s.cfg.data_dir,
+                s.probe.as_ref(),
+                &RetentionOptions {
+                    meetings: Some(vec![id.parse().unwrap()]),
+                    ..Default::default()
+                },
+            ),
+            ["retention-publications", revision] => {
+                let revision = serde_json::from_str::<TranscriptRevision>(revision).unwrap();
+                assert_eq!(revision, TranscriptRevision::capture(&published).unwrap());
+                retention::apply_publications(
+                    lib,
+                    &s.cfg.data_dir,
+                    s.probe.as_ref(),
+                    &[revision],
+                    &s.cfg.cache_dir,
+                )
+            }
+            _ => panic!("unexpected worker command: {args:?}"),
+        }
+        .unwrap();
+        assert!(
+            audio.is_file(),
+            "the superseded IPC edit deleted the recording"
+        );
     }
 
     fn detected() -> RecordStartParams {
@@ -5865,6 +7004,46 @@ mod tests {
             .len()
     }
 
+    #[tokio::test]
+    async fn damaged_cleanup_list_does_not_discard_stop_and_save() {
+        use broscribe_core::activity::{UNREADABLE_CLEANUP_LIST_ROW, snapshot};
+        use broscribe_core::cleanup::PENDING_FILE;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = fake_recording_daemon(tmp.path());
+        let session = start(&d).await;
+        let list = d.shared.lib.root().join(PENDING_FILE);
+        std::fs::write(&list, b"{").unwrap();
+
+        let out = d.handle(stop_active(&d)).await.outcome.unwrap();
+        let job = JobId::for_key(RECORD_FINAL_KIND, &session);
+        assert_eq!(out, json!({ "session_id": session, "job_id": job }));
+        assert_eq!(final_jobs(tmp.path()), 1);
+        let activity = || snapshot(&d.shared.lib, d.shared.probe.as_ref(), schema::now()).unwrap();
+        let items = activity().items;
+        assert!(items.iter().any(|item| item.id == job.as_str()));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.id == UNREADABLE_CLEANUP_LIST_ROW)
+        );
+
+        std::fs::write(&list, b"[]").unwrap();
+        maintain_lifecycle(&d.shared);
+        assert!(
+            activity()
+                .items
+                .iter()
+                .all(|item| item.id != UNREADABLE_CLEANUP_LIST_ROW)
+        );
+        assert_eq!(final_jobs(tmp.path()), 1);
+        let stopped = d.state().stopped;
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].session_id, session);
+        assert!(stopped[0].state.is_pending_save());
+        d.finish().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn record_participant_creates_a_name_only_person_and_shows_it_confirmed() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6074,6 +7253,47 @@ mod tests {
     /// UI01: a command meant for an earlier recording A (a panel or menu
     /// still showing it, a CLI that resolved it before A ended) never acts on
     /// the newer recording B: each is `stale_session` and B is untouched.
+    #[tokio::test]
+    async fn recording_marks_are_published_after_the_journal_accepts_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session_id = start(&d).await;
+        let sub = d.subscribe();
+        let note = Request::new(Call::RecordNote {
+            session_id: session_id.clone(),
+            text: "Synthetic journal note".into(),
+        });
+        d.handle(note.clone()).await.outcome.unwrap();
+        d.handle(note).await.outcome.unwrap();
+        d.handle(Request::new(Call::RecordBookmark {
+            session_id: session_id.clone(),
+            label: Some("Synthetic bookmark".into()),
+        }))
+        .await
+        .outcome
+        .unwrap();
+        let status = d
+            .handle(Request::new(Call::RecordStatus))
+            .await
+            .outcome
+            .unwrap();
+        let recording: RecordingState =
+            serde_json::from_value(status["recording"].clone()).unwrap();
+        assert_eq!(recording.session_id, session_id);
+        assert!(matches!(recording.marks.as_slice(), [note, mark]
+            if note.number == 1 && note.kind == RecordingMarkKind::Note
+                && note.text == "Synthetic journal note"
+                && mark.number == 2 && mark.kind == RecordingMarkKind::Bookmark
+                && mark.text == "Synthetic bookmark" && mark.at_s == note.at_s));
+        assert!(
+            std::iter::from_fn(|| sub.try_next()).any(|event| matches!(event,
+                Event::State(state) if state.recording.as_ref().is_some_and(|r|
+                    r.session_id == session_id && r.marks == recording.marks)
+            ))
+        );
+        d.finish().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn record_stale_session_commands_never_touch_the_next_recording() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6248,6 +7468,11 @@ mod tests {
         meeting.processing.status = schema::ProcessingStatus::Done;
         lib.write(|tx| {
             tx.create_meeting_dir(&meeting)?;
+            let queue = Queue::open(tx.root())?;
+            let reservation = queue
+                .job_dir(&JobId::for_key(RECORD_FINAL_KIND, session))
+                .join(lifecycle::RECORD_MEETING_ID_FILE);
+            broscribe_core::fsutil::write_atomic(&reservation, meeting.id.as_str().as_bytes())?;
             tx.save_meeting(&meeting)
         })
         .unwrap();
@@ -6303,6 +7528,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn r14_record_discard_reports_the_unreadable_queue_record_until_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = start(&d).await;
+        d.handle(stop_active(&d)).await.outcome.unwrap();
+
+        let queue = Queue::open(d.shared.lib.root()).unwrap();
+        let id = JobId::for_key(RECORD_FINAL_KIND, &session);
+        let path = queue.job_dir(&id).join("job.json");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+
+        let root = d.shared.cfg.journal_root();
+        lifecycle::write_discard_intent(&root, &session).unwrap();
+        mark_discarding(&d.shared, &session, None);
+        // Pending on its own unreadable record: not complete, the intent
+        // kept, and the stopped entry says why in plain words with the one
+        // instruction (the items are in `cleanup list` and Activity).
+        assert!(!discard_cleanup(&d.shared, &session, false).unwrap());
+        let state = d.state().stopped.remove(0).state;
+        let words = serde_json::to_value(state).unwrap()["inspection_error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(words.contains("couldn't be read"), "{words}");
+        assert!(words.contains(broscribe_core::cleanup::ADVICE), "{words}");
+        assert!(!words.contains(".queue"), "{words}");
+        assert!(lifecycle::has_discard_intent(&root, &session));
+
+        rebuild_stopped(&d.shared);
+        let rebuilt = serde_json::to_value(&d.state().stopped[0].state).unwrap();
+        assert_eq!(rebuilt["inspection_error"], words);
+
+        std::fs::write(&path, original).unwrap();
+        assert!(discard_cleanup(&d.shared, &session, false).unwrap());
+        assert!(d.state().stopped.is_empty());
+        d.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn record_discard_of_a_stopped_session_revokes_its_final_job() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
@@ -6345,14 +7610,18 @@ mod tests {
     }
 
     /// A crash after the intent but before capture closed the journal (still
-    /// `recording`, naming a live PID): the restarted daemon finishes the
-    /// discard before recovery, so the journal is never queued or published.
+    /// `recording`, naming a live PID): startup keeps the journal and
+    /// exposes the manual retry while the intent still fences publication.
     #[test]
-    fn record_discard_interrupted_by_a_crash_finishes_at_startup() {
+    fn r33_discard_interrupted_by_a_crash_keeps_its_title_for_retry() {
         let tmp = tempfile::tempdir().unwrap();
         let session = "s-20260101-000000-abcd";
         let dir = journal(tmp.path(), session);
         let root = tmp.path().join("data/journal");
+        let manifest = dir.join(lifecycle::SESSION_MANIFEST);
+        let mut recording = journal::load_manifest(&dir).unwrap();
+        recording.meta.title = Some("Lunar planning".into());
+        std::fs::write(manifest, serde_json::to_vec(&recording).unwrap()).unwrap();
         lifecycle::write_discard_intent(&root, session).unwrap();
         let engine = Arc::new(Engine {
             orphans: Mutex::new(vec![StoppedSession {
@@ -6362,10 +7631,145 @@ mod tests {
             ..Default::default()
         });
         let d = daemon(tmp.path(), engine);
+        assert!(dir.is_dir());
+        assert!(lifecycle::has_discard_intent(&root, session));
+        let target = broscribe_core::cleanup::Target::Session(session.into());
+        let pending = broscribe_core::cleanup::pending_entry(d.shared.lib.root(), &target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.title.as_deref(), Some("Lunar planning"));
+        assert_eq!(final_jobs(tmp.path()), 0);
+        assert!(discard_cleanup(&d.shared, session, false).unwrap());
         assert!(!dir.exists());
         assert!(!lifecycle::has_discard_intent(&root, session));
         assert_eq!(final_jobs(tmp.path()), 0);
         assert!(d.state().stopped.is_empty());
+    }
+
+    #[test]
+    fn r41_retained_discard_stays_fenced_during_recovery() {
+        use broscribe_core::cleanup;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000000-abcd";
+        let dir = journal(tmp.path(), session);
+        let root = dir.parent().unwrap();
+        lifecycle::write_discard_intent(root, session).unwrap();
+        let engine = Arc::new(Engine {
+            orphans: Mutex::new(vec![StoppedSession {
+                session_id: session.into(),
+                journal_dir: dir.clone(),
+            }]),
+            ..Default::default()
+        });
+        let d = daemon(tmp.path(), engine);
+        let lib = &d.shared.lib;
+        let store = broscribe_core::ledger::Store::journal(root, lib.root());
+        lib.write(|tx| Ok(lifecycle::stores(tx.library(), None, Some(root))))
+            .unwrap();
+        let ledger = store.file(&broscribe_core::ledger::Owner::Session(session.into()));
+        std::fs::rename(ledger, tmp.path().join("set-aside-ledger")).unwrap();
+        assert_eq!(final_jobs(tmp.path()), 0);
+
+        assert!(!discard_cleanup(&d.shared, session, false).unwrap());
+        maintain_lifecycle(&d.shared);
+        assert!(dir.is_dir());
+        assert_eq!(final_jobs(tmp.path()), 0);
+        assert!(lifecycle::publication_blocked(lib.root(), &dir, session));
+        let target = cleanup::Target::Session(session.into());
+        let request = cleanup::pending_entry(lib.root(), &target)
+            .unwrap()
+            .unwrap();
+        assert!(request.can_keep_discard());
+        lib.write(|tx| cleanup::dismiss(tx, &request)).unwrap();
+        maintain_lifecycle(&d.shared);
+        assert_eq!(final_jobs(tmp.path()), 1);
+    }
+
+    #[test]
+    fn r33_dismissed_discard_recovers_a_stopped_recording_on_maintenance() {
+        use broscribe_core::cleanup;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000000-abcd";
+        let dir = journal(tmp.path(), session);
+        lifecycle::write_discard_intent(dir.parent().unwrap(), session).unwrap();
+        let d = daemon(
+            tmp.path(),
+            Arc::new(Engine {
+                orphans: Mutex::new(vec![StoppedSession {
+                    session_id: session.into(),
+                    journal_dir: dir,
+                }]),
+                ..Default::default()
+            }),
+        );
+        let lib = d
+            .shared
+            .lib
+            .clone()
+            .with_cleanup_profile(&tmp.path().join("other"));
+        let target = cleanup::Target::Session(session.into());
+        lib.write(|tx| {
+            let entry = cleanup::pending_entry(tx.root(), &target)?.unwrap();
+            cleanup::dismiss_foreign(tx, &entry)
+        })
+        .unwrap();
+        maintain_lifecycle(&d.shared);
+        assert_eq!(final_jobs(tmp.path()), 1, "{:?}", d.state().stopped);
+    }
+
+    #[tokio::test]
+    async fn r27_discard_manual_retry_updates_running_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000000-abcd";
+        let dir = journal(tmp.path(), session);
+        let root = tmp.path().join("data/journal");
+        lifecycle::write_discard_intent(&root, session).unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert_eq!(d.state().stopped[0].session_id, session);
+
+        // The CLI commits the manual retry under the library lock.
+        let report = lifecycle::discard_session(
+            &d.shared.lib,
+            d.shared.probe.as_ref(),
+            &delete_options(&d.shared),
+            session,
+            lifecycle::CaptureOwnership::Agent { live: false },
+        )
+        .unwrap();
+        assert!(report.complete && !dir.exists());
+        assert!(!lifecycle::has_discard_intent(&root, session));
+        let events = d.subscribe();
+        d.handle(Request::new(Call::KickQueue))
+            .await
+            .outcome
+            .unwrap();
+        assert!(d.state().stopped.is_empty(), "{:?}", d.state().stopped);
+        assert!(matches!(events.try_next(), Some(Event::State(state)) if state.stopped.is_empty()));
+    }
+
+    #[test]
+    fn r27_discard_restored_pending_list_recovers_missing_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000000-abcd";
+        let dir = journal(tmp.path(), session);
+        let root = tmp.path().join("data/journal");
+        lifecycle::write_discard_intent(&root, session).unwrap();
+        let list = tmp
+            .path()
+            .join("library")
+            .join(broscribe_core::cleanup::PENDING_FILE);
+        std::fs::write(&list, b"{").unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert_eq!(d.state().stopped[0].session_id, session);
+
+        std::fs::write(&list, b"[]").unwrap();
+        maintain_lifecycle(&d.shared);
+        let target = broscribe_core::cleanup::Target::Session(session.into());
+        let entry = broscribe_core::cleanup::pending_entry(d.shared.lib.root(), &target)
+            .unwrap()
+            .expect("the intent has a request the user can retry");
+        assert!(entry.check_profile(&d.shared.lib).is_ok());
+        assert!(dir.is_dir() && lifecycle::has_discard_intent(&root, session));
     }
 
     /// A live capture is never erased under it: cleanup waits while the
@@ -6397,6 +7801,52 @@ mod tests {
         assert!(discard_cleanup(&d.shared, &session, false).unwrap());
         assert!(!root.join(&session).exists());
         assert_eq!(final_jobs(tmp.path()), 0);
+        d.finish().await;
+    }
+
+    /// A retained journal whose recording was saved (its completion marker
+    /// names its capture) is never listed again after a restart, and never
+    /// blocks an update or a library switch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r61_a_saved_retained_journal_stays_saved_after_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data/journal");
+        let library = Library::open(tmp.path().join("library")).unwrap();
+        let session = "s-20261206-100000-abcd";
+        let mut writer = broscribe_capture::journal::JournalWriter::create(
+            &root,
+            session,
+            broscribe_capture::journal::SessionMeta {
+                library_root: Some(library.root().canonicalize().unwrap()),
+                ..Default::default()
+            },
+            5.0,
+            std::process::id(),
+        )
+        .unwrap();
+        writer.set_started_at(chrono::Utc::now()).unwrap();
+        let dir = writer.dir().to_owned();
+        writer.finish(0, "user").unwrap();
+        // As a save that had to keep the journal under the freeze records it.
+        let mark = broscribe_core::ledger::capture_mark(&dir).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(&dir.join(".broscribe-saved.json"), &mark)
+            .unwrap();
+        assert!(lifecycle::retained_journal_is_finished(&dir).unwrap());
+
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert!(d.state().stopped.is_empty(), "{:?}", d.state().stopped);
+        // A row a running agent still shows leaves at its next refresh.
+        lock(&d.shared.stopped).push(StoppedRecording {
+            state: StoppedRecordingState::Queued { ahead: 0 },
+            ..new_discarding(session, None)
+        });
+        refresh_stopped(&d.shared);
+        assert!(d.state().stopped.is_empty(), "{:?}", d.state().stopped);
+        for admission in [Call::InstallAcquire, Call::LibrarySwitchAcquire] {
+            let out = d.connect().handle(call(admission)).await;
+            assert!(out.outcome.is_ok(), "{:?}", out.outcome);
+        }
+        assert!(dir.join(lifecycle::SESSION_MANIFEST).is_file(), "kept");
         d.finish().await;
     }
 
@@ -6432,6 +7882,68 @@ mod tests {
         assert_eq!(stopped[0].title.as_deref(), Some("Synthetic sync"));
         assert_eq!(stopped[0].tags, ["alpha"]);
         assert_eq!(stopped[0].state, StoppedRecordingState::Queued { ahead: 0 });
+    }
+
+    /// Cleanup class (stopped list): a discard intent that cannot be read
+    /// is not dropped from the list after a restart. Its recording (here a
+    /// journal of another library, listed only for a legacy discard) stays
+    /// listed as discarding, and the state reports the intent as an issue
+    /// with its code until it reads again.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_discard_intent_stays_listed_and_needs_attention() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000003-abcd";
+        let root = tmp.path().join("data/journal");
+        let elsewhere = tmp.path().join("other-library");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut writer = create_journal(&root, session, elsewhere.canonicalize().unwrap()).unwrap();
+        writer.set_started_at(chrono::Utc::now()).unwrap();
+        writer.finish(0, "user").unwrap();
+        lifecycle::write_legacy_discard_intent(&root, session).unwrap();
+        let intent = lifecycle::discard_intent_path(&root, session).unwrap();
+        std::fs::set_permissions(&intent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let state = d.state();
+        std::fs::set_permissions(&intent, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let row = state.stopped.iter().find(|r| r.session_id == session);
+        assert_eq!(
+            row.map(|r| &r.state),
+            Some(&StoppedRecordingState::Discarding {
+                inspection_error: None
+            }),
+            "{:?}",
+            state.stopped
+        );
+        assert!(
+            state.journal_issues.contains(&JournalIssue {
+                session_id: session.into(),
+                code: "io".into(),
+                corrupt: false,
+            }),
+            "{:?}",
+            state.journal_issues
+        );
+    }
+
+    /// The source check of `broscribe_core::cleanup` on the stopped list:
+    /// what it drops or reports never rests on a question that answers "no"
+    /// when it could not look.
+    #[test]
+    fn the_stopped_list_asks_only_through_the_cleanup_helpers() {
+        let found = broscribe_core::cleanup::unchecked_inspections(
+            "daemon.rs",
+            include_str!("daemon.rs"),
+            &[
+                "fn rebuild_stopped(",
+                "fn journal_gone(",
+                "fn refresh_stopped(",
+                "fn intent_issues(",
+                "pub(crate) fn recording_saved_as(",
+            ],
+        );
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     #[test]
@@ -7934,6 +9446,12 @@ mod tests {
         }
         lib.write(|tx| {
             tx.create_meeting_dir(&meeting)?;
+            let queue = Queue::open(tx.root())?;
+            let id = queue.enqueue(tx, RECORD_PROVISIONAL_KIND, &format!("{session}@mic0"),
+                json!({"session_id": session, "journal_dir": d.shared.cfg.journal_root().join(session)}))?;
+            let reservation = queue.job_dir(&id).join(lifecycle::RECORD_MEETING_ID_FILE);
+            broscribe_core::fsutil::write_atomic(&reservation, meeting.id.as_str().as_bytes())?;
+            broscribe_core::ledger::Store::library(tx.root()).adopt(session, &meeting.id)?;
             tx.save_meeting(&meeting)
         })
         .unwrap();
@@ -8111,6 +9629,7 @@ mod tests {
             meeting_id: None,
             phase: "started".into(),
             fraction: None,
+            failure_attempt: None,
             message: None,
         };
         assert!(d.shared.reserve_job(progress.clone()));
@@ -8154,6 +9673,7 @@ mod tests {
             meeting_id: None,
             phase: "started".into(),
             fraction: None,
+            failure_attempt: None,
             message: None,
         };
         let client = restarted.connect();
@@ -8282,6 +9802,7 @@ mod tests {
             meeting_id: None,
             phase: "started".into(),
             fraction: Some(0.0),
+            failure_attempt: None,
             message: None,
         };
         let client = d.connect();
@@ -8493,10 +10014,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let engine = Arc::new(Engine::default());
         let d = daemon(tmp.path(), engine.clone());
-        start(&d).await;
+        let session_id = start(&d).await;
         let mut sub = d.subscribe();
         let events = lock(&engine.events).clone().unwrap();
         let mut lossy = CaptureHealth::starting();
+        let pause = broscribe_core::schema::TrackPause {
+            track: broscribe_core::schema::TrackRole::System,
+            from_s: 7.0,
+            to_s: None,
+        };
+        lossy.track_pauses.push(pause);
         lossy.tracks[0].dropped_frames = 480;
         lossy.disk = Some(DiskHealth {
             free_bytes: 900 << 20,
@@ -8507,6 +10034,10 @@ mod tests {
         events.notice(CaptureNotice::HealthChanged);
         health_shown(&mut sub, &lossy).await;
         let freed = CaptureHealth {
+            track_pauses: vec![broscribe_core::schema::TrackPause {
+                to_s: Some(9.5),
+                ..pause
+            }],
             disk: Some(DiskHealth {
                 free_bytes: 50 << 30,
                 headroom_s: 90_000.0,
@@ -8517,6 +10048,13 @@ mod tests {
         *lock(&engine.health) = Some(freed.clone());
         events.notice(CaptureNotice::HealthChanged);
         health_shown(&mut sub, &freed).await;
+        let result = d
+            .handle(Request::new(Call::RecordLive { session_id }))
+            .await;
+        assert_eq!(
+            result.outcome.unwrap()["track_pauses"],
+            json!(freed.track_pauses)
+        );
         d.finish().await;
     }
 
@@ -8843,6 +10381,255 @@ mod tests {
         restarted.finish().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r76_record_retry_without_journal_follows_the_final_job() {
+        use broscribe_core::queue::JobState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        let session = start(&d).await;
+        d.handle(stop_active(&d)).await.outcome.unwrap();
+        let meeting = saved_meeting(&d, &session);
+        std::fs::rename(
+            d.shared.cfg.journal_root().join(&session),
+            tmp.path().join("offline-journal"),
+        )
+        .unwrap();
+        let queue = Queue::open(d.shared.lib.root()).unwrap();
+        let id = JobId::for_key(RECORD_FINAL_KIND, &session);
+        let fail = format!(
+            "{} {}",
+            broscribe_core::activity::FINAL_SAVE_MISSING_CAPTURE,
+            broscribe_core::activity::FINAL_SAVE_AUDIO_MISSING,
+        );
+        for _ in 0..d.shared.cfg.max_attempts {
+            let lease = queue
+                .claim(&d.shared.lib, &id, d.shared.probe.as_ref())
+                .unwrap()
+                .unwrap();
+            lease.fail(&d.shared.lib, &fail).unwrap();
+            lease.release(&d.shared.lib).unwrap();
+        }
+        let failed = StoppedRecordingState::Failed { error: Some(fail) };
+        assert!(set_stopped_states(
+            &d.shared,
+            &HashMap::from([(session.clone(), failed.clone())])
+        ));
+        refresh_stopped(&d.shared);
+        assert!(d.state().saved.is_empty());
+        assert_eq!(d.state().stopped[0].state, failed);
+        d.finish().await;
+
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        assert_eq!(d.state().stopped[0].state, failed);
+        assert!(d.state().saved.is_empty());
+        let activity = broscribe_core::activity::snapshot_with_recording_retries(
+            &d.shared.lib,
+            d.shared.probe.as_ref(),
+            schema::now(),
+            |id| {
+                d.state().stopped.iter().any(|entry| {
+                    entry.session_id == id
+                        && matches!(entry.state, StoppedRecordingState::Failed { .. })
+                })
+            },
+        )
+        .unwrap();
+        assert!(activity.items.iter().any(|item| {
+            item.id == id.as_str()
+                && item
+                    .actions
+                    .iter()
+                    .any(|action| action.verb == broscribe_core::activity::ActivityVerb::Retry)
+        }));
+        let retry = || {
+            call(Call::RecordRetry {
+                session_id: session.clone(),
+                request_id: broscribe_ipc::RequestId::random(),
+            })
+        };
+        let reservation = queue.job_dir(&id).join(lifecycle::RECORD_MEETING_ID_FILE);
+        let original = std::fs::read(&reservation).unwrap();
+        std::fs::remove_file(&reservation).unwrap();
+        assert_eq!(
+            d.handle(retry()).await.outcome.unwrap_err().code,
+            lifecycle::STALE_SESSION
+        );
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Failed);
+        std::fs::write(&reservation, original).unwrap();
+        let out = d.handle(retry()).await.outcome.unwrap();
+        assert_eq!(out["job_id"], json!(id));
+        let job = queue.get(&id).unwrap();
+        assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
+        refresh_stopped(&d.shared);
+        assert!(d.state().saved.is_empty());
+        assert_eq!(
+            d.state().stopped[0].state,
+            StoppedRecordingState::Queued { ahead: 0 }
+        );
+        assert_eq!(
+            d.handle(retry()).await.outcome.unwrap_err().code,
+            IpcError::NOT_RETRYABLE
+        );
+
+        let lease = queue
+            .claim(&d.shared.lib, &id, d.shared.probe.as_ref())
+            .unwrap()
+            .unwrap();
+        lease
+            .commit(&d.shared.lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        lease.release(&d.shared.lib).unwrap();
+        refresh_stopped(&d.shared);
+        assert!(d.state().stopped.is_empty());
+        assert_eq!(d.state().saved[0].meeting_id, meeting.to_string());
+        d.finish().await;
+    }
+
+    /// A50-1/A50-2: a journal folder left without its manifest, or a kept
+    /// journal with its saved marker, follows the final job like an absent
+    /// one: the failed row stays (also after a restart), Retry queues the
+    /// job, and Saved shows only once the job is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r77_record_retry_with_leftover_journal_follows_the_final_job() {
+        use broscribe_core::queue::JobState;
+
+        for marked in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = daemon(tmp.path(), Arc::new(Engine::default()));
+            let session = start(&d).await;
+            d.handle(stop_active(&d)).await.outcome.unwrap();
+            let meeting = saved_meeting(&d, &session);
+            let dir = d.shared.cfg.journal_root().join(&session);
+            if marked {
+                std::fs::write(dir.join("restore-note.txt"), b"note").unwrap();
+                let held = d
+                    .shared
+                    .lib
+                    .write(|tx| lifecycle::finish_saved_journal(tx, &dir, &session, Some(&meeting)))
+                    .unwrap();
+                assert!(!held.is_empty());
+                assert!(retained_saved(&dir));
+            } else {
+                std::fs::rename(&dir, tmp.path().join("offline-journal")).unwrap();
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("restore-note.txt"), b"note").unwrap();
+            }
+            let queue = Queue::open(d.shared.lib.root()).unwrap();
+            let id = JobId::for_key(RECORD_FINAL_KIND, &session);
+            let fail = format!(
+                "{} {}",
+                broscribe_core::activity::FINAL_SAVE_MISSING_CAPTURE,
+                broscribe_core::activity::FINAL_SAVE_AUDIO_MISSING,
+            );
+            for _ in 0..d.shared.cfg.max_attempts {
+                let lease = queue
+                    .claim(&d.shared.lib, &id, d.shared.probe.as_ref())
+                    .unwrap()
+                    .unwrap();
+                lease.fail(&d.shared.lib, &fail).unwrap();
+                lease.release(&d.shared.lib).unwrap();
+            }
+            let failed = StoppedRecordingState::Failed { error: Some(fail) };
+            set_stopped_states(
+                &d.shared,
+                &HashMap::from([(session.clone(), failed.clone())]),
+            );
+            refresh_stopped(&d.shared);
+            assert!(d.state().saved.is_empty(), "{marked}");
+            assert_eq!(d.state().stopped[0].state, failed, "{marked}");
+            d.finish().await;
+
+            let d = daemon(tmp.path(), Arc::new(Engine::default()));
+            assert!(d.state().saved.is_empty(), "{marked}");
+            assert_eq!(d.state().stopped[0].state, failed, "{marked}");
+            let out = d
+                .handle(call(Call::RecordRetry {
+                    session_id: session.clone(),
+                    request_id: broscribe_ipc::RequestId::random(),
+                }))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(out["job_id"], json!(id), "{marked}");
+            let job = queue.get(&id).unwrap();
+            assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
+            refresh_stopped(&d.shared);
+            assert!(d.state().saved.is_empty(), "{marked}");
+
+            let lease = queue
+                .claim(&d.shared.lib, &id, d.shared.probe.as_ref())
+                .unwrap()
+                .unwrap();
+            lease
+                .commit(&d.shared.lib, JobState::Done, |_, _| Ok(()))
+                .unwrap();
+            lease.release(&d.shared.lib).unwrap();
+            refresh_stopped(&d.shared);
+            assert!(d.state().stopped.is_empty(), "{marked}");
+            assert_eq!(d.state().saved[0].meeting_id, meeting.to_string());
+            assert_eq!(
+                std::fs::read(dir.join("restore-note.txt")).unwrap(),
+                b"note"
+            );
+            d.finish().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn r77_save_conflict_notification_names_the_published_meeting_when_available() {
+        use broscribe_ipc::recording_words::{
+            RECORDING_FOLDER_CONFLICT, RECORDING_REFERENCE_UNMATCHED,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        for (cause, published_title) in [
+            (RECORDING_FOLDER_CONFLICT, None),
+            (RECORDING_REFERENCE_UNMATCHED, Some("Published title")),
+        ] {
+            let session = start(&d).await;
+            d.handle(title(&session, "Capture title"))
+                .await
+                .outcome
+                .unwrap();
+            d.handle(stop_active(&d)).await.outcome.unwrap();
+            if let Some(title) = published_title {
+                let id = saved_meeting(&d, &session);
+                d.shared
+                    .lib
+                    .write(|tx| {
+                        let mut meeting = tx.load_meeting(&id)?;
+                        meeting.title = Some(title.into());
+                        tx.save_meeting(&meeting)
+                    })
+                    .unwrap();
+            }
+            let failed = StoppedRecordingState::Failed {
+                error: Some(format!("{cause}\n/synthetic/private/path")),
+            };
+            assert!(set_stopped_states(
+                &d.shared,
+                &HashMap::from([(session.clone(), failed)])
+            ));
+            let state = d.state();
+            let notice = state
+                .pending_notifications
+                .iter()
+                .find(|notice| notice.id == format!("failed-{session}"))
+                .unwrap();
+            let expected_title = published_title.unwrap_or("Capture title");
+            assert_eq!(notice.title, "Couldn't save recording");
+            assert_eq!(
+                notice.body,
+                format!(
+                    "BroScribe couldn't save “{expected_title}”. {cause} The recording is kept."
+                )
+            );
+        }
+        d.finish().await;
+    }
+
     /// RT24: a stopped recording whose processing failed for good is never
     /// retried on its own; `record.retry` restarts its final job with fresh
     /// attempts, and only then.
@@ -8922,7 +10709,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn legacy_journal_resolution_requires_confirmation_and_the_open_library() {
+    async fn r58_legacy_journal_resolution_and_manual_folder_retirement() {
         let tmp = tempfile::tempdir().unwrap();
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         let root = d.shared.cfg.journal_root();
@@ -9005,6 +10792,10 @@ mod tests {
         assert_eq!(manifest.meta.library_root.as_deref(), Some(library));
         assert_eq!(manifest.state, journal::SessionState::Stopped);
         assert_eq!(d.state().stopped[0].session_id, legacy);
+        assert_eq!(
+            d.state().stopped[0].frozen_journal_folder.as_deref(),
+            Some(legacy_dir.as_path())
+        );
         assert_eq!(final_jobs(tmp.path()), 1);
 
         let discarded = "s-20260101-000002-abcd";
@@ -9027,15 +10818,106 @@ mod tests {
             .await
             .outcome
             .unwrap();
-        assert_eq!(result["status"], "discarded");
-        until("the confirmed legacy discard", || {
-            !discarded_dir.exists() && !lifecycle::has_discard_intent(&root, discarded)
+        assert_eq!(result["status"], "left_in_place");
+        assert_eq!(
+            result["message"],
+            broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+        );
+        assert_eq!(result["folder"], discarded_dir.to_string_lossy().as_ref());
+        until("the retained unlisted legacy journal", || {
+            let target = broscribe_core::cleanup::Target::Session(discarded.into());
+            broscribe_core::cleanup::pending_entry(library, &target)
+                .unwrap()
+                .is_some()
         })
         .await;
+        let target = broscribe_core::cleanup::Target::Session(discarded.into());
+        let pending = broscribe_core::cleanup::pending_entry(library, &target)
+            .unwrap()
+            .unwrap();
+        assert!(pending.is_legacy_capture());
+        assert!(pending.can_keep_discard());
+        assert_eq!(
+            pending.legacy_capture_folder(),
+            Some(discarded_dir.as_path())
+        );
+        let activity = broscribe_core::activity::snapshot(
+            &d.shared.lib,
+            d.shared.probe.as_ref(),
+            schema::now(),
+        )
+        .unwrap();
+        let row = activity
+            .items
+            .iter()
+            .find(|item| item.id == format!("cleanup-session:{discarded}"))
+            .expect("legacy journal activity row");
+        assert!(
+            !row.actions
+                .iter()
+                .any(|action| action.verb == broscribe_core::activity::ActivityVerb::Retry),
+            "legacy journal must not offer Retry/Review discard: {:?}",
+            row.actions
+        );
+        assert!(
+            row.actions
+                .iter()
+                .any(broscribe_core::activity::ActivityAction::keeps_discard),
+            "legacy journal should still offer Keep recording: {:?}",
+            row.actions
+        );
+        assert_eq!(
+            activity
+                .cleanup_details
+                .get(&row.id)
+                .and_then(|c| c.folder.as_deref()),
+            Some(discarded_dir.as_path())
+        );
+        assert!(discarded_dir.is_dir() && lifecycle::has_discard_intent(&root, discarded));
         let queue = Queue::open(library).unwrap();
         assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
         assert!(foreign_dir.is_dir());
+        std::fs::remove_dir_all(&discarded_dir).unwrap();
+        assert!(!pending.can_keep_discard());
+        for _ in 0..2 {
+            maintain_index(&d.shared);
+            assert!(
+                broscribe_core::cleanup::pending_entry(library, &target)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!lifecycle::has_discard_intent(&root, discarded));
+            let activity = broscribe_core::activity::snapshot(
+                &d.shared.lib,
+                d.shared.probe.as_ref(),
+                schema::now(),
+            )
+            .unwrap();
+            assert_eq!(
+                activity
+                    .items
+                    .iter()
+                    .filter(|row| row.id == "manual-journal")
+                    .count(),
+                1
+            );
+        }
         d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_recovery_requests_share_one_retry_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = daemon(tmp.path(), Arc::new(Engine::default()));
+        // On this current-thread runtime, neither request's task can run
+        // until the test yields. Count the tasks before they are polled.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        retry_journal_recovery(&daemon.shared);
+        assert_eq!(metrics.num_alive_tasks(), before + 1);
+        retry_journal_recovery(&daemon.shared);
+        assert_eq!(metrics.num_alive_tasks(), before + 1);
+        daemon.finish().await;
     }
 
     /// RT04: a journal recovery could not bring back is reported by ID and
@@ -9070,6 +10952,39 @@ mod tests {
             }]
         );
         assert_eq!(d.state().index, IndexState::Current);
+    }
+
+    #[test]
+    fn damaged_cleanup_list_does_not_block_recovery_or_override_a_discard_intent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = "s-20260101-000000-abcd";
+        let discard = "s-20260101-000001-abcd";
+        let orphans = [keep, discard]
+            .into_iter()
+            .map(|session| StoppedSession {
+                session_id: session.into(),
+                journal_dir: journal(tmp.path(), session),
+            })
+            .collect();
+        lifecycle::write_discard_intent(&tmp.path().join("data/journal"), discard).unwrap();
+        let list = tmp
+            .path()
+            .join("library")
+            .join(broscribe_core::cleanup::PENDING_FILE);
+        std::fs::write(&list, b"{").unwrap();
+        let d = daemon(
+            tmp.path(),
+            Arc::new(Engine {
+                orphans: Mutex::new(orphans),
+                ..Default::default()
+            }),
+        );
+        let jobs = Queue::open(d.shared.lib.root())
+            .unwrap()
+            .list(RECORD_FINAL_KIND)
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].key, keep);
     }
 
     /// RT04/RT24: a stopped journal whose recovery failed for a reason that
@@ -9134,6 +11049,52 @@ mod tests {
             d.state().stopped[0].state,
             StoppedRecordingState::Queued { ahead: 0 }
         );
+    }
+
+    /// A51-6: a restored stopped journal beside its Done final job is not
+    /// left Queued forever: the sweep runs the job again (no attempt spent)
+    /// so the save verifies and finishes the capture.
+    #[test]
+    fn r78_a_done_job_runs_again_for_its_restored_unfinished_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = "s-20260101-000003-abcd";
+        let root = tmp.path().join("data/journal");
+        let mut writer = broscribe_capture::journal::JournalWriter::create(
+            &root,
+            session,
+            journal::SessionMeta {
+                library_root: Some(
+                    Library::open(tmp.path().join("library"))
+                        .unwrap()
+                        .root()
+                        .canonicalize()
+                        .unwrap(),
+                ),
+                ..Default::default()
+            },
+            5.0,
+            std::process::id(),
+        )
+        .unwrap();
+        writer.set_started_at(chrono::Utc::now()).unwrap();
+        writer.finish(0, "user").unwrap();
+        let engine = Arc::new(Engine::default());
+        *lock(&engine.orphans) = vec![StoppedSession {
+            session_id: session.into(),
+            journal_dir: root.join(session),
+        }];
+        let d = daemon(tmp.path(), engine);
+        sweep_orphans(&d.shared).unwrap();
+        let queue = Queue::open(tmp.path().join("library")).unwrap();
+        let id = JobId::for_key(RECORD_FINAL_KIND, session);
+        d.shared
+            .lib
+            .write(|tx| queue.set_state(tx, &id, JobState::Done, None))
+            .unwrap();
+
+        sweep_orphans(&d.shared).unwrap();
+        let job = queue.get(&id).unwrap();
+        assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
     }
 
     /// RT24/N1: a stopped recording whose final job cannot be queued (a
@@ -9325,5 +11286,148 @@ mod tests {
         let d = daemon(tmp.path(), Arc::new(Engine::default()));
         assert_eq!(d.state().build, None);
         assert_eq!(ping_build(&d).await.1, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn r66_live_roster_and_captions_preserve_unlisted_and_changed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path(), Arc::new(Engine::default()));
+        d.handle(call(Call::RecordStart(Default::default())))
+            .await
+            .outcome
+            .unwrap();
+        let (session, generation) = {
+            let mut guard = lock(&d.shared.session);
+            let active = guard.as_mut().unwrap();
+            active.reader = Some(("zoom".into(), 4242));
+            (
+                active.handle.session_id().to_owned(),
+                active.auto_stop.reader_generation(),
+            )
+        };
+        let dir = d.shared.cfg.journal_root().join(&session);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_batch = |seq, events| broscribe_readers::ReaderBatch {
+            session_id: session.clone(),
+            app: "zoom".into(),
+            pid: 4242,
+            reader_generation: generation,
+            call_observation: broscribe_readers::CallObservation {
+                sequence: seq,
+                snapshot_started_at_ms: seq * 1000,
+                state: broscribe_readers::CallState::Active,
+                complete: true,
+            },
+            events,
+            health: Default::default(),
+        };
+        let roster_event = |name: &str| {
+            broscribe_readers::ReaderEvent::Roster(broscribe_readers::RosterEvent {
+                observed_s: 1.0,
+                members: vec![broscribe_readers::RosterMember {
+                    name: name.into(),
+                    email: None,
+                    is_self: false,
+                }],
+            })
+        };
+        let caption_event = |text: &str| {
+            broscribe_readers::ReaderEvent::Caption(broscribe_readers::CaptionEvent {
+                caption_id: "c1".into(),
+                revision: 1,
+                speaker_name: "Synthetic Speaker".into(),
+                is_self: false,
+                text: text.into(),
+                observed_s: 1.0,
+                start_s: 0.0,
+                end_s: 1.0,
+            })
+        };
+
+        // Unlisted roster.json and restored roster+proof before first write stay untouched.
+        let roster_path = dir.join("roster.json");
+        let roster_proof = broscribe_core::cleanup::journal_proof_path(&roster_path);
+        let restored_roster = br#"{"restored":true}"#;
+        std::fs::write(&roster_path, restored_roster).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session,
+                make_batch(1, vec![roster_event("Synthetic One")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&roster_path).unwrap(), restored_roster);
+        assert!(!roster_proof.exists());
+        let restored_mark = broscribe_core::ledger::full_bytes_mark(restored_roster);
+        broscribe_core::fsutil::write_json_atomic(&roster_proof, &restored_mark).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session,
+                make_batch(2, vec![roster_event("Synthetic One")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&roster_path).unwrap(), restored_roster);
+        std::fs::remove_file(&roster_proof).unwrap();
+
+        // Unlisted captions.jsonl must not be appended to or claimed.
+        let captions_path = dir.join("captions.jsonl");
+        let restored_captions = b"restored caption line\n";
+        std::fs::write(&captions_path, restored_captions).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session,
+                make_batch(3, vec![caption_event("live caption")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), restored_captions);
+        assert!(!broscribe_core::cleanup::journal_proof_path(&captions_path).exists());
+
+        // Clear foreign files -> first writes succeed, then external edits are preserved.
+        std::fs::remove_file(&roster_path).unwrap();
+        std::fs::remove_file(&captions_path).unwrap();
+        crate::readers::append(
+            &d.shared,
+            &session,
+            make_batch(
+                4,
+                vec![roster_event("Synthetic One"), caption_event("first")],
+            ),
+        )
+        .unwrap();
+
+        let edited_roster = br#"{"edited":"by user"}"#;
+        std::fs::write(&roster_path, edited_roster).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session,
+                make_batch(5, vec![roster_event("Synthetic Two")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&roster_path).unwrap(), edited_roster);
+
+        let edited_captions = b"edited captions\n";
+        std::fs::write(&captions_path, edited_captions).unwrap();
+        assert!(
+            crate::readers::append(
+                &d.shared,
+                &session,
+                make_batch(6, vec![caption_event("second")])
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&captions_path).unwrap(), edited_captions);
+        assert!(
+            d.shared.is_recording(),
+            "recording continues on sidecar conflict"
+        );
+        d.finish().await;
     }
 }

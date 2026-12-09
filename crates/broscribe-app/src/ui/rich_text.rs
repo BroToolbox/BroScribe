@@ -462,7 +462,7 @@ fn link_elements(
                     .id(SharedString::from(format!("{}-{i}-row-{k}", links.id)))
                     .debug_selector(move || format!("{id}-{i}-row-{k}"))
             };
-            let mut el = el
+            let el = el
                 .w(row.size.width)
                 .h(row.size.height)
                 .cursor_pointer()
@@ -478,6 +478,17 @@ fn link_elements(
                     }
                 })
                 .into_any_element();
+            // The link's first row is its Tab stop: ringed while it holds
+            // keyboard focus, never filled (a fill over text reads as a
+            // selection).
+            let mut el = if k == 0 {
+                crate::ui::kit::control_focus_ring(el)
+                    .rounded(px(2.))
+                    .colour(links.ring)
+                    .into_any_element()
+            } else {
+                el
+            };
             el.prepaint_as_root(
                 row.origin,
                 row.size.map(AvailableSpace::Definite),

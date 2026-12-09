@@ -6,10 +6,38 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use broscribe_platform::CalendarProvider;
+use broscribe_core::config::Config;
+use broscribe_platform::{CalendarProvider, Error};
 use serde::{Deserialize, Serialize};
 
 use crate::{IntegrationError, Result};
+
+/// Saves the client ID and returns the previous settings under the config lock.
+pub fn save_client_id(
+    data_dir: &Path,
+    id: IntegrationId,
+    client_id: String,
+) -> Result<IntegrationSettings> {
+    Ok(Config::update(data_dir, |config| edit_client_id(config, id, client_id))?.1)
+}
+
+pub(crate) fn edit_client_id(
+    config: &mut Config,
+    id: IntegrationId,
+    client_id: String,
+) -> broscribe_core::Result<IntegrationSettings> {
+    let table = config
+        .integration
+        .entry(id.to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| Error::InvalidInput(format!("[integration.{id}] must be a table")))?;
+    let previous = toml::Value::Table(table.clone())
+        .try_into::<IntegrationSettings>()
+        .unwrap_or_default();
+    table.insert("client_id".into(), toml::Value::String(client_id));
+    Ok(previous)
+}
 
 /// The built-in integrations (design §10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

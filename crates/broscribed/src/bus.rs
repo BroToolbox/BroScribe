@@ -5,7 +5,9 @@
 //! event.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
+
+use crate::daemon::lock;
 
 use broscribe_ipc::Event;
 use tokio::sync::Notify;
@@ -39,11 +41,6 @@ struct QueueState {
     events: VecDeque<Event>,
     dropped: u64,
     closed: bool,
-}
-
-/// Lock that survives a panicked holder: the protected data stays usable.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl EventBus {

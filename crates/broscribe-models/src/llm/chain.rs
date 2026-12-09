@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::LlmProvider;
+use crate::outbound::RequestScope;
 
 /// The caller's judgement of a schema-valid reply.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +52,7 @@ pub fn complete_with_fallback<T>(
     prompt: &str,
     schema: &Value,
     timeout: Duration,
+    scope: &RequestScope<'_>,
     check: impl Fn(&Value) -> Verdict<T>,
 ) -> Result<ChainOutput<T>> {
     if providers.is_empty() {
@@ -62,7 +64,18 @@ pub fn complete_with_fallback<T>(
     for provider in providers {
         let mut flawed: Option<(T, Vec<String>, Option<String>)> = None;
         for _ in 0..2 {
-            let outcome = match provider.complete_json(prompt, schema, timeout) {
+            let outcome = match provider.complete_scoped(prompt, schema, timeout, scope) {
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        "interrupted"
+                            | "lease_lost"
+                            | "consent_required"
+                            | broscribe_core::publication::STALE_TRANSCRIPT
+                    ) =>
+                {
+                    return Err(e);
+                }
                 Err(e) => e.to_string(),
                 Ok(reply) => match check(&reply.value) {
                     Verdict::Accept(value) => {
@@ -140,8 +153,15 @@ mod tests {
         let a = FakeLlm::new("a");
         a.push_reply(json!({"n": 10}));
         let b = FakeLlm::new("b");
-        let out = complete_with_fallback(&[&a, &b], "p", &schema(), Duration::from_secs(1), check)
-            .unwrap();
+        let out = complete_with_fallback(
+            &[&a, &b],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!((out.value, out.provider.as_str()), (10, "a"));
         assert_eq!(b.calls(), 0);
     }
@@ -153,11 +173,51 @@ mod tests {
         a.push_reply(json!({"wrong": 1}));
         let b = FakeLlm::new("b");
         b.push_reply(json!({"n": 11}));
-        let out = complete_with_fallback(&[&a, &b], "p", &schema(), Duration::from_secs(1), check)
-            .unwrap();
+        let out = complete_with_fallback(
+            &[&a, &b],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!(a.calls(), 2);
         assert_eq!((out.value, out.provider.as_str()), (11, "b"));
         assert_eq!(out.attempts.len(), 3);
+    }
+
+    #[test]
+    fn gate_denial_or_interruption_stops_fallback_even_after_a_flawed_reply() {
+        for error in [
+            Error::ConsentRequired("Provider approval changed.".into()),
+            broscribe_core::publication::stale_transcript(),
+            Error::Service {
+                code: "interrupted",
+                message: "generation was interrupted; nothing was saved".into(),
+            },
+        ] {
+            let code = error.code();
+            let message = error.to_string();
+            let a = FakeLlm::new("a");
+            a.push_reply(json!({"n": 3}));
+            a.push_error(error);
+            let b = FakeLlm::new("b");
+            b.push_reply(json!({"n": 50}));
+            let error = complete_with_fallback(
+                &[&a, &b],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check,
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(a.calls(), 2);
+            assert_eq!(b.calls(), 0);
+        }
     }
 
     #[test]
@@ -165,8 +225,15 @@ mod tests {
         let a = FakeLlm::new("a");
         a.push_reply(json!({"n": -1}));
         a.push_reply(json!({"n": 12}));
-        let out =
-            complete_with_fallback(&[&a], "p", &schema(), Duration::from_secs(1), check).unwrap();
+        let out = complete_with_fallback(
+            &[&a],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!(out.value, 12);
         assert_eq!(a.calls(), 2);
     }
@@ -178,8 +245,15 @@ mod tests {
         a.push_reply(json!({"n": 4}));
         let b = FakeLlm::new("b");
         b.push_reply(json!({"n": 50}));
-        let out = complete_with_fallback(&[&a, &b], "p", &schema(), Duration::from_secs(1), check)
-            .unwrap();
+        let out = complete_with_fallback(
+            &[&a, &b],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!((out.value, out.provider.as_str()), (4, "a"));
         assert_eq!(out.issues, vec!["small"]);
         assert_eq!(b.calls(), 0, "a flawed reply does not fall back");
@@ -189,12 +263,27 @@ mod tests {
     fn all_fail() {
         let a = FakeLlm::new("a");
         a.push_error(Error::Inference("a timed out".into()));
-        let err = complete_with_fallback(&[&a], "p", &schema(), Duration::from_secs(1), check)
-            .unwrap_err();
+        let err = complete_with_fallback(
+            &[&a],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("a timed out"), "{err}");
         assert_eq!(a.calls(), 2, "unscripted second call also fails");
         assert!(
-            complete_with_fallback(&[], "p", &schema(), Duration::from_secs(1), check).is_err()
+            complete_with_fallback(
+                &[],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check
+            )
+            .is_err()
         );
     }
 
@@ -204,8 +293,15 @@ mod tests {
             .with_model("alias")
             .with_reported_model("alias-v5");
         a.push_reply(json!({"n": 10}));
-        let out =
-            complete_with_fallback(&[&a], "p", &schema(), Duration::from_secs(1), check).unwrap();
+        let out = complete_with_fallback(
+            &[&a],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!(out.requested_model.as_deref(), Some("alias"));
         assert_eq!(out.reported_model.as_deref(), Some("alias-v5"));
 
@@ -213,8 +309,15 @@ mod tests {
         let b = FakeLlm::new("b");
         b.push_reply(json!({"n": 3}));
         b.push_reply(json!({"n": 4}));
-        let out =
-            complete_with_fallback(&[&b], "p", &schema(), Duration::from_secs(1), check).unwrap();
+        let out = complete_with_fallback(
+            &[&b],
+            "p",
+            &schema(),
+            Duration::from_secs(1),
+            &RequestScope::Direct,
+            check,
+        )
+        .unwrap();
         assert_eq!((out.requested_model, out.reported_model), (None, None));
     }
 }

@@ -115,7 +115,11 @@ fn check_command(command: &Command) -> Result<()> {
                     | SpeakersCmd::NotSame { .. }
             }
             | Command::Identity {
-                action: IdentityCmd::ReResolve { dry_run: false } | IdentityCmd::Calibrate { .. }
+                action: IdentityCmd::ReResolve { dry_run: false, .. }
+                    | IdentityCmd::Calibrate { .. }
+            }
+            | Command::Calendar {
+                action: CalendarCmd::Policy { .. }
             }
             | Command::Detect {
                 action: DetectCmd::Policy { .. }
@@ -169,7 +173,7 @@ fn check_command(command: &Command) -> Result<()> {
                 } | ModelsCmd::Use {
                     allow_unverified_license: true,
                     ..
-                },
+                } | ModelsCmd::Remove { .. },
             }
     ) || match command {
         Command::Import(args) => {
@@ -342,6 +346,7 @@ mod tests {
             &["integrations", "setup", "google", "--client-secret-stdin"],
             &["integrations", "setup", "google", "--clear-client-secret"],
             &["detect", "policy", "zoom", "auto"],
+            &["calendar", "policy", "synthetic", "ask"],
             &["setup", "voice", "--delete-enrollment"],
             &[
                 "setup",
@@ -369,6 +374,7 @@ mod tests {
             &["settings", "import-handling", "move"],
             &["settings", "consent-reminder", "off"],
             &["models", "pull", "synthetic", "--allow-unverified-license"],
+            &["models", "remove", "synthetic", "--yes"],
         ] {
             let crate::cli::Parsed::Run(cli) = crate::cli::parse(
                 ["broscribe"]

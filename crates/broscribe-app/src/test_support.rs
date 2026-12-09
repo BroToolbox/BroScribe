@@ -51,6 +51,16 @@ pub(crate) fn app_init(
     crate::state::AppStateInit::new(paths, config, library, cli, admission).unwrap()
 }
 
+/// Enter Meetings explicitly in fixtures that exercise that route.
+pub(crate) fn open_meetings(
+    state: &gpui::Entity<crate::state::AppState>,
+    cx: &mut gpui::TestAppContext,
+) {
+    state.update(cx, |state, cx| {
+        state.navigate(crate::state::Route::Meetings, cx)
+    });
+}
+
 pub(crate) fn runner(cli: PathBuf, library: PathBuf) -> crate::jobs::CliRunner {
     let mut paths =
         broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(&library))

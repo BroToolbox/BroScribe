@@ -1032,7 +1032,7 @@ mod unpaired_finish_tests {
                 .join("meeting.md"),
         )
         .unwrap();
-        assert!(!md.contains("Speaker 1"), "{md}");
+        assert!(!md.contains("Voice 1"), "{md}");
 
         // Without `auto_merge` nothing is grouped.
         let plain = analyzed(fixture.lib.new_meeting_id().unwrap());

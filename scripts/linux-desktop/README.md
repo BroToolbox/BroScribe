@@ -21,7 +21,9 @@ This builds as above, starts the screenshot desktop in a fresh, uniquely named
 container and removes it afterwards. The output folder gets exactly
 `library.png`, `meeting.png`, `meeting-dark.png`, `recording.png` (1280×800
 each, no PNG metadata) and `manifest.json` with the source commit and each
-image's file and pixel SHA-256. Logs and AT-SPI dumps go to
+image's file and pixel SHA-256. The images show Today, a saved meeting with
+its summary and transcript in light and dark mode, and the recording controls.
+Logs and AT-SPI dumps go to
 `/tmp/broscribe-shots.diagnostics` (or a second argument) and are never
 published; in CI they are uploaded as a separate short-lived
 `screenshots-diagnostics` artifact only when the capture fails.
@@ -31,7 +33,8 @@ The host needs Docker and GNU `timeout` (coreutils). The cargo build runs with
 so rustup downloads nothing.
 
 Everything shown is invented (`showcase.py`). `seed.py --showcase` writes the
-meetings and people, then uses the CLI for the rest: `speakers name`
+people and saves the meetings and their file ledgers through the core
+library writer, then uses the CLI: `speakers name`
 confirms every speaker, and `enrich` runs a synthetic local agent CLI,
 `showcase-notes` (shown as "Local notes model"), the only enabled provider,
 which answers with the invented notes. Updates are off and the text size is

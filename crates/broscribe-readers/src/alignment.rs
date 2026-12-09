@@ -100,7 +100,7 @@ impl CaptionAligner {
             let Some((span, time, overlap)) = candidates.first().copied() else {
                 continue;
             };
-            if candidates.get(1).is_some_and(|(other, t, o)| {
+            if candidates[1..].iter().any(|(other, t, o)| {
                 other.speaker_id != span.speaker_id && *t == time && *o == overlap
             }) {
                 continue;
@@ -492,6 +492,20 @@ mod tests {
             end_s: at,
         }
     }
+    #[test]
+    fn third_tied_span_with_another_speaker_blocks_caption_vote() {
+        let mut aligner = CaptionAligner::default();
+        let words = "purple rockets deliver fresh parcels";
+        aligner.ingest(cap("caption", 1, "Niko", words, 3.0));
+        let spans = [
+            span("a", 1, Track::System, words, 3.0),
+            span("b", 1, Track::System, words, 3.0),
+            span("c", 2, Track::System, words, 3.0),
+        ];
+        assert_eq!(aligner.names(&spans[..2], Setup::Headphones).len(), 1);
+        assert!(aligner.names(&spans, Setup::Headphones).is_empty());
+    }
+
     #[test]
     fn one_good_alignment_and_hybrid_routing_include_local_and_remote() {
         let mut a = CaptionAligner::default();

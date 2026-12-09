@@ -71,3 +71,57 @@ except subprocess.TimeoutExpired:
     print(f"{sys.argv[2]} did not finish within {sys.argv[1]} s", file=sys.stderr)
     sys.exit(124)' "$@"
 }
+
+# Accepts a Developer ID Application name or a 40-hex certificate SHA-1
+# selector (matching codesign and sign-macos.sh).
+is_distribution_sign_identity() {
+  local identity="${1:-}"
+  [[ "$identity" == 'Developer ID Application:'* || "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]
+}
+
+# Submits $1 to notarytool with timeout $9 (wall-clock $8), saving any failure
+# log to $5/${3}-<id>.log inside a mode-0700 $5. Remaining arguments are the
+# notarytool auth flags. Sets NOTARY_SUBMISSION and NOTARY_STATUS on success.
+notarize_and_log() {
+  local artifact="$1" label="$2" log_prefix="$3" work="$4" dist="$5" repo="$6" target_dir="$7" wall="$8" timeout="$9"
+  shift 9
+  local notary_auth=("$@")
+  local submit_status submission status
+  set +e
+  bounded "$wall" xcrun notarytool submit "$artifact" "${notary_auth[@]}" --wait --timeout "$timeout" \
+    --output-format json >"$work/submit.json"
+  submit_status=$?
+  set -e
+  submission="$(python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
+except (OSError, ValueError):
+    print("")' "$work/submit.json" id)"
+  status="$(python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
+except (OSError, ValueError):
+    print("")' "$work/submit.json" status)"
+  if [[ "$status" != Accepted ]]; then
+    echo "${label} ${status:-failed} (notarytool exit ${submit_status})" >&2
+    if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
+        local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
+        if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
+        mkdir -p "$dist"
+        chmod 700 "$dist"
+        local log="$dist/${log_prefix}-${submission}.log"
+        python3 "$repo/scripts/release-metadata.py" notary-log \
+          --in "$work/notary-log.json" --out "$log" "${redact[@]}"
+        echo "sanitized notarization log: $log" >&2
+      else
+        echo "could not retrieve the notarization log for submission $submission" >&2
+      fi
+    else
+      echo "notarytool returned no submission id; nothing was accepted" >&2
+    fi
+    return 1
+  fi
+  NOTARY_SUBMISSION="$submission"
+  NOTARY_STATUS="$status"
+}

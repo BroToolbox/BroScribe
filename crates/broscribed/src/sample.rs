@@ -176,10 +176,20 @@ fn sample_dirs(root: &Path, now: SystemTime) -> Vec<SampleDir> {
         }
     };
     entries
-        .flatten()
         .filter_map(|entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::warn!("listing setup samples in {}: {e}", root.display());
+                    return None;
+                }
+            };
             let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with(HELPER_SAMPLE_PREFIX) {
+            // Only the agent's own sample folders: never a file or a link
+            // someone put there, nor anything whose type cannot be read.
+            if !name.starts_with(HELPER_SAMPLE_PREFIX)
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
                 return None;
             }
             let age = entry
@@ -435,8 +445,7 @@ fn publish(shared: &Shared, control: &Arc<Control>, samples: &[f32]) -> Result<V
     let mut file = tempfile::NamedTempFile::new_in(dir.path())
         .map_err(|e| IpcError::from(Error::io_at(dir.path(), e)))?;
     crate::audio_check::write_wav(file.as_file_mut(), samples, 16000).map_err(IpcError::from)?;
-    file.as_file()
-        .sync_all()
+    broscribe_core::fsutil::sync_file(file.as_file())
         .map_err(|e| IpcError::from(Error::io_at(&path, e)))?;
     let mut active = lock(&shared.sample);
     if control.discard.load(Ordering::Acquire) {

@@ -361,6 +361,8 @@ pub struct FakeAudioPlayer {
     pub duration_s: f64,
     /// Every playback started: `(path, start_s, end_s)`.
     pub played: Vec<(PathBuf, f64, Option<f64>)>,
+    /// Simulates a change immediately before the backend opens the source.
+    pub before_open: Option<Box<dyn FnOnce()>>,
     /// Real time each preparation's probe takes (cancellation ends it early).
     pub probe_delay: Duration,
     /// Seconds of [`advance`](Self::advance) a started playback spends
@@ -386,6 +388,7 @@ impl FakeAudioPlayer {
                 .to_vec(),
             duration_s,
             played: Vec::new(),
+            before_open: None,
             probe_delay: Duration::ZERO,
             loading_s: 0.0,
             needs_cache: Vec::new(),
@@ -464,12 +467,16 @@ impl AudioPlayer for FakeAudioPlayer {
 
     fn play_prepared(
         &mut self,
-        prepared: PreparedPlayback,
+        mut prepared: PreparedPlayback,
         start_s: f64,
         end_s: Option<f64>,
     ) -> Result<()> {
         check_range(start_s, end_s)?;
         self.requests.accept(&prepared)?;
+        if let Some(before_open) = self.before_open.take() {
+            before_open();
+        }
+        let _cache = prepared.take_open_cache()?;
         self.played
             .push((prepared.path().to_path_buf(), start_s, end_s));
         self.loaded = true;
@@ -1603,7 +1610,7 @@ impl crate::InstanceChannel for FakeInstanceChannel {
         };
         let sender =
             sender.ok_or_else(|| Error::NotFound("no running BroScribe listens".into()))?;
-        Ok(crate::shell::answer_request(request.word(), &sender, timeout).to_owned())
+        Ok(crate::shell::answer_request(&request.word(), &sender, timeout).to_owned())
     }
 }
 

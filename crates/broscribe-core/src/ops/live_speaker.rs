@@ -252,7 +252,7 @@ pub fn sync_live_promotions(
     if let Some(before) = before {
         retract_live_samples(tx, before, meeting)?;
     }
-    let mut queued = false;
+    let mut publication = None;
     for new in live_identity::speaker_namings(meeting) {
         let previous = before
             .filter(|before| before.speaker_namespace == meeting.speaker_namespace)
@@ -271,14 +271,16 @@ pub fn sync_live_promotions(
         let speaker = new.speaker_id;
         let stamp = new.promotion.at.to_rfc3339();
         let queue = Queue::open(tx.root())?;
-        queue.enqueue(tx, CONFIRM_KIND, &format!("{}/{speaker}/{person}/{model}/live/{}/{stamp}", meeting.id, meeting.speaker_namespace), serde_json::json!({
+        if publication.is_none() {
+            publication = Some(crate::publication::TranscriptRevision::capture(meeting)?);
+        }
+        queue.enqueue_confirmation(tx, &format!("{}/{speaker}/{person}/{model}/live/{}/{stamp}", meeting.id, meeting.speaker_namespace), serde_json::json!({
             "meeting_id": meeting.id, "speaker_id": speaker, "person_id": person, "model": model,
             "live_promotion_at": new.promotion.at, "live_speaker_namespace": meeting.speaker_namespace,
-        }))?;
-        queued = true;
+        }), publication.as_ref().expect("promotion publication captured"))?;
     }
-    if queued {
-        crate::learning::request(tx, model, Some(&meeting.id))?;
+    if let Some(publication) = publication {
+        crate::learning::request_for_publication(tx, model, &publication)?;
     }
     Ok(())
 }
@@ -296,7 +298,7 @@ pub fn retract_live_samples(
             .iter()
             .any(|new| same_promotion(&new.promotion, &old.promotion))
         {
-            remove_samples(tx, before, &old)?;
+            remove_samples(tx, before, meeting, &old)?;
         }
     }
     Ok(())
@@ -305,6 +307,7 @@ pub fn retract_live_samples(
 fn remove_samples(
     tx: &mut WriteTx<'_>,
     meeting: &Meeting,
+    published: &Meeting,
     naming: &LiveSpeakerNaming,
 ) -> Result<()> {
     let person = &naming.promotion.person_id;
@@ -322,7 +325,11 @@ fn remove_samples(
     });
     if !models.is_empty() {
         for model in models {
-            crate::learning::request(tx, &model, Some(&meeting.id))?;
+            crate::learning::request_for_publication(
+                tx,
+                &model,
+                &crate::publication::TranscriptRevision::capture(published)?,
+            )?;
         }
         tx.save_voiceprints(&prints)?;
     }
@@ -349,15 +356,11 @@ pub fn undo_live_promotion(
     speaker.live_speaker_override = true;
     clear_name(speaker);
     mark_group_override(&mut meeting, naming.speaker_id);
-    remove_samples(tx, &meeting, naming)?;
+    remove_samples(tx, &meeting, &meeting, naming)?;
     super::mark_generated_stale(&mut meeting);
-    Queue::open(tx.root())?.enqueue(
-        tx,
-        VECTORS_KIND,
-        id.as_str(),
-        serde_json::json!({"meeting_id": id}),
-    )?;
-    save_and_index(tx, index, &mut meeting)
+    save_and_index(tx, index, &mut meeting)?;
+    crate::queue::request_vectors(tx, id, None)?;
+    Ok(())
 }
 
 pub(super) fn mark_group_override(meeting: &mut Meeting, id: crate::SpeakerId) {
@@ -396,6 +399,7 @@ pub(super) fn forget_live_promotion(meeting: &mut Meeting, id: &PersonId) {
 /// recording-time name, but doesn't turn any pending suggestion into a name.
 pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
     let evidence = UserSpeakerEvidence::of(meeting);
+    let mut retracted = Vec::new();
     for naming in live_identity::speaker_namings(meeting) {
         if super::is_grouped_member(meeting, naming.speaker_id) {
             continue;
@@ -416,23 +420,30 @@ pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting)
             .map(|group| group.speakers().map(live_count).max().unwrap_or_default())
             .unwrap_or_else(|| live_count(naming.speaker_id));
         if conflict.is_some() || most_on_one_speaker < naming.promotion.required_lines {
-            remove_samples(tx, meeting, &naming)?;
             let speaker = meeting
                 .speaker_mut(naming.speaker_id)
                 .expect("existing speaker");
             speaker.live_promotion = None;
             speaker.identity_conflict = conflict;
             clear_name(speaker);
+            retracted.push(naming);
         }
     }
     let changes = super::guard_automatic_names(meeting);
+    for naming in retracted {
+        remove_samples(tx, meeting, meeting, &naming)?;
+    }
     for change in &changes {
         if let Some(model) = meeting
             .speaker(change.speaker_id)
             .and_then(|s| s.centroid.as_ref())
             .map(|c| &c.model)
         {
-            crate::learning::request(tx, model, Some(&meeting.id))?;
+            crate::learning::request_for_publication(
+                tx,
+                model,
+                &crate::publication::TranscriptRevision::capture(meeting)?,
+            )?;
         }
     }
     if !changes.is_empty() {

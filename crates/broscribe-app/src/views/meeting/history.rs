@@ -2,8 +2,9 @@
 
 use super::*;
 use broscribe_core::lifecycle::{MeetingTitle, journal_root, restore_meeting_title_checked};
-use broscribe_core::schema::{Action, UtterancePerson};
+use broscribe_core::schema::{Action, Recording, RetentionOverride, UtterancePerson};
 use chrono::{DateTime, FixedOffset};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Stamp = Option<DateTime<FixedOffset>>;
 
@@ -35,17 +36,38 @@ pub(super) enum Value {
 pub(super) struct Step {
     pub(super) target: EditTarget,
     pub(super) name: &'static str,
+    id: u64,
     operation: Operation,
+}
+
+impl Step {
+    fn new(target: EditTarget, name: &'static str, operation: Operation) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            target,
+            name,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            operation,
+        }
+    }
+
+    pub(super) fn menu_step(&self) -> MeetingEditMenuStep {
+        MeetingEditMenuStep {
+            id: self.id,
+            name: self.name,
+        }
+    }
 }
 
 #[derive(Clone)]
 enum Operation {
     Fields(FieldEdit),
     Identity(Box<ops::ReviewEdit>),
+    RecordingKeep(Box<Recording>),
 }
 
 #[derive(Clone)]
-struct FieldEdit {
+pub(super) struct FieldEdit {
     scope: Scope,
     current: Value,
     restore: Value,
@@ -132,6 +154,25 @@ impl Scope {
 
     pub(super) fn load(&self, lib: &Library, id: &MeetingId) -> Result<Value> {
         self.read(&lib.load_meeting(id)?)
+    }
+
+    pub(super) fn record<T>(
+        self,
+        lib: &Library,
+        id: &MeetingId,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Option<FieldEdit>)> {
+        let before = self.load(lib, id).ok();
+        let result = work()?;
+        let edit = before.and_then(|restore| {
+            let current = self.load(lib, id).ok()?;
+            (current != restore).then_some(FieldEdit {
+                scope: self,
+                current,
+                restore,
+            })
+        });
+        Ok((result, edit))
     }
 }
 
@@ -220,40 +261,27 @@ impl MeetingView {
         wait: &'static str,
         window: &Window,
         cx: &mut Context<Self>,
-        work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&Library, Scope) -> Result<(T, Option<FieldEdit>)> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Notice + 'static,
     ) {
-        let id = self.meeting_id.clone();
         let history_target = target.clone();
         self.run_write_then(
             target,
             wait,
             window,
             cx,
-            move |lib| {
-                let before = scope.load(lib, &id).ok();
-                let result = work(lib)?;
-                let step = before.and_then(|restore| {
-                    let current = scope.load(lib, &id).ok()?;
-                    (current != restore).then_some(Step {
-                        target: history_target,
-                        name,
-                        operation: Operation::Fields(FieldEdit {
-                            scope,
-                            current,
-                            restore,
-                        }),
-                    })
-                });
-                Ok((result, step))
-            },
+            move |lib| work(lib, scope),
             move |view, result, window, cx| match result {
-                Ok((result, step)) => {
+                Ok((result, edit)) => {
                     let notice = finish(view, Ok(result), window, cx);
                     if matches!(notice, Notice::Info(_))
-                        && let Some(step) = step
+                        && let Some(edit) = edit
                     {
-                        view.undo_edits.push(step);
+                        view.undo_edits.push(Step::new(
+                            history_target,
+                            name,
+                            Operation::Fields(edit),
+                        ));
                         view.redo_edits.clear();
                     }
                     notice
@@ -270,13 +298,19 @@ impl MeetingView {
         edit: Option<ops::ReviewEdit>,
     ) {
         if let Some(edit) = edit {
-            self.undo_edits.push(Step {
-                target,
-                name,
-                operation: Operation::Identity(Box::new(edit)),
-            });
+            self.undo_edits
+                .push(Step::new(target, name, Operation::Identity(Box::new(edit))));
             self.redo_edits.clear();
         }
+    }
+
+    pub(super) fn remember_recording_keep(&mut self, name: &'static str, recording: Recording) {
+        self.undo_edits.push(Step::new(
+            EditTarget::Recording,
+            name,
+            Operation::RecordingKeep(Box::new(recording)),
+        ));
+        self.redo_edits.clear();
     }
 
     pub(super) fn replay_edit(&mut self, redo: bool, window: &Window, cx: &mut Context<Self>) {
@@ -314,6 +348,11 @@ impl MeetingView {
             cx.propagate();
             return;
         };
+        if let Operation::RecordingKeep(expected) = &step.operation {
+            let keep = expected.retention_override != Some(RetentionOverride::Keep);
+            self.run_recording_keep(keep, (**expected).clone(), Some(redo), window, cx);
+            return;
+        }
         let id = self.meeting_id.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
         self.run_write_then(
@@ -325,6 +364,9 @@ impl MeetingView {
                 let result = match &mut step.operation {
                     Operation::Fields(edit) => edit.apply(lib, &data_dir, &id).map(Some),
                     Operation::Identity(edit) => edit.replay(lib, redo).map(|()| None),
+                    Operation::RecordingKeep(_) => {
+                        unreachable!("recording history uses its checked write")
+                    }
                 };
                 Ok((step, result))
             },
@@ -404,6 +446,46 @@ impl MeetingView {
         );
     }
 
+    pub(super) fn finish_recording_keep_replay(
+        &mut self,
+        redo: bool,
+        result: Result<Recording>,
+    ) -> Notice {
+        let (from, to) = if redo {
+            (&mut self.redo_edits, &mut self.undo_edits)
+        } else {
+            (&mut self.undo_edits, &mut self.redo_edits)
+        };
+        match result {
+            Ok(recording) => {
+                let mut step = from.pop().expect("recording edit being replayed");
+                step.operation = Operation::RecordingKeep(Box::new(recording));
+                to.push(step);
+                Notice::Info(if redo { "Redone." } else { "Undone." }.into())
+            }
+            Err(error) if error.code() == "meeting_edit_changed" => {
+                from.pop();
+                Notice::Error(
+                    if redo {
+                        "This changed since. Nothing was redone."
+                    } else {
+                        "This changed since. Nothing was undone."
+                    }
+                    .into(),
+                )
+            }
+            Err(error) => Notice::Error(failure_text(
+                if redo {
+                    "Couldn't redo the edit."
+                } else {
+                    "Couldn't undo the edit."
+                },
+                &meeting_user_text(&error),
+                "",
+            )),
+        }
+    }
+
     fn latest_live_naming(&self) -> Option<broscribe_core::live_identity::LiveSpeakerNaming> {
         broscribe_core::live_identity::speaker_namings(&self.data.as_ref()?.meeting)
             .into_iter()
@@ -433,7 +515,12 @@ impl MeetingView {
                 move |this: &mut Self, window, cx| this.replay_edit(redo, window, cx),
             )
             .small()
-            .outline()
+            .ghost()
+            .icon(if redo {
+                gpui::assets::IconName::Redo
+            } else {
+                gpui::assets::IconName::Undo
+            })
             .accessibility_label(action)
             .tooltip(hint)
         };
@@ -460,8 +547,10 @@ impl MeetingView {
 mod tests {
     use super::*;
     use broscribe_core::lifecycle::{
-        SESSION_MANIFEST, read_session_title, session_dir, set_meeting_title,
+        RECORD_MEETING_ID_FILE, SESSION_MANIFEST, SESSION_MANIFEST_VERSION, read_session_title,
+        session_dir, set_meeting_title,
     };
+    use broscribe_core::queue::{Queue, RECORD_PROVISIONAL_KIND};
     use broscribe_core::schema::{ProcessingStatus, Source, TitleSource};
 
     #[test]
@@ -486,12 +575,21 @@ mod tests {
             let session = "s-synthetic";
             let journal = session_dir(&journal_root, session).unwrap();
             std::fs::create_dir_all(&journal).unwrap();
-            std::fs::write(journal.join(SESSION_MANIFEST), "{}").unwrap();
             let mut meeting = Meeting::new(
                 MeetingId::random(),
                 Source::Recording,
                 broscribe_core::schema::now(),
             );
+            std::fs::write(
+                journal.join(SESSION_MANIFEST),
+                serde_json::json!({
+                    "version": SESSION_MANIFEST_VERSION,
+                    "session_id": session, "started_at": meeting.started_at,
+                    "meta": {"library_root": lib.root().canonicalize().unwrap()},
+                })
+                .to_string(),
+            )
+            .unwrap();
             meeting.source_id = Some(format!("recording:{session}"));
             meeting.processing.status = ProcessingStatus::Provisional;
             meeting.title = title;
@@ -499,6 +597,14 @@ mod tests {
             meeting.title_set_at = stamp;
             lib.write(|tx| {
                 tx.create_meeting_dir(&meeting)?;
+                let queue = Queue::open(tx.root())?;
+                let input = serde_json::json!({"session_id": session, "journal_dir": journal});
+                let job = queue.enqueue(tx, RECORD_PROVISIONAL_KIND, "s-synthetic@mic0", input)?;
+                broscribe_core::fsutil::write_atomic(
+                    &queue.job_dir(&job).join(RECORD_MEETING_ID_FILE),
+                    meeting.id.as_str().as_bytes(),
+                )?;
+                broscribe_core::ledger::Store::library(tx.root()).adopt(session, &meeting.id)?;
                 tx.save_meeting(&meeting)
             })
             .unwrap();

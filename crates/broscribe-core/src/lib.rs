@@ -2,8 +2,11 @@
 //! single-writer lock, configuration, retention policy, the `meeting.md`
 //! renderer and the one transcript projection every front end reads.
 
+pub mod activity;
 pub mod calendar;
+pub mod cleanup;
 pub mod config;
+pub mod confirmation;
 pub mod detected_apps;
 pub mod display_units;
 pub mod error;
@@ -14,6 +17,7 @@ pub mod ids;
 pub mod import_files;
 pub mod index;
 pub mod learning;
+pub mod ledger;
 pub mod library;
 pub mod lifecycle;
 pub mod live_identity;
@@ -24,6 +28,7 @@ pub mod ops;
 pub mod paths;
 pub mod process;
 pub mod provider_address;
+pub mod publication;
 pub mod queue;
 pub mod render;
 pub mod retention;

@@ -8,6 +8,19 @@ pub const MIN_HEADROOM_SECONDS: u64 = 15 * 60;
 pub const JOURNAL_LIBRARY_UNKNOWN: &str = "journal_library_unknown";
 pub const JOURNAL_LIBRARY_MISMATCH: &str = "journal_library_mismatch";
 
+pub const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
+pub const RECORDING_REFERENCE_UNMATCHED: &str =
+    "Restore the older recording job's original meeting reference, then try saving again.";
+pub const RECORDING_SAVE_FAILED: &str = "Couldn't save recording";
+
+/// A save conflict's public guidance, without any appended paths.
+pub fn recording_save_conflict(error: Option<&str>) -> Option<&'static str> {
+    let error = error?.trim();
+    [RECORDING_FOLDER_CONFLICT, RECORDING_REFERENCE_UNMATCHED]
+        .into_iter()
+        .find(|cause| error.starts_with(cause))
+}
+
 /// Guidance for recording journals kept outside the open library's queue.
 pub fn journal_library_issue(code: &str) -> Option<&'static str> {
     match code {
@@ -76,7 +89,11 @@ pub fn transcription_cause(error: Option<&str>) -> Option<&'static str> {
         "lease_lost" => "Another BroScribe process took over this work.",
         "not_found" => "Part of the recording is missing.",
         "worker exhausted its attempts" => "Every attempt stopped unexpectedly.",
-        _ => return None,
+        _ => {
+            return recording_save_conflict(Some(error)).or_else(|| {
+                broscribe_core::activity::final_save_recovery(Some(error)).map(|(_, cause)| cause)
+            });
+        }
     })
 }
 
@@ -221,6 +238,44 @@ mod tests {
     }
 
     #[test]
+    fn r75_final_save_provides_safe_recovery_words() {
+        let cause = broscribe_core::activity::FINAL_SAVE_AUDIO_MISSING;
+        let message = format!(
+            "{} {cause}",
+            broscribe_core::activity::FINAL_SAVE_KEPT_CAPTURE
+        );
+        assert_eq!(transcription_cause(Some(&message)), Some(cause));
+        assert!(
+            transcription_cause(Some(&format!("{message} /synthetic/private")))
+                .is_none_or(|words| !words.contains("/synthetic/private"))
+        );
+    }
+
+    #[test]
+    fn r75_final_save_without_capture_provides_safe_recovery_words() {
+        let cause = broscribe_core::activity::FINAL_SAVE_AUDIO_MISSING;
+        assert!(
+            cause.contains(
+                "after the final save finishes or BroScribe stops retrying, choose Delete recording"
+            ),
+            "{cause}"
+        );
+        let old = "The original capture is not present. The published audio is missing or could not be verified. Move any replacement file aside first. Restore the saved audio and try again, or choose Delete recording in the meeting while the recording is still missing to keep only the transcript.";
+        assert_eq!(transcription_cause(Some(old)), Some(cause));
+        let message = format!(
+            "{} {cause}",
+            broscribe_core::activity::FINAL_SAVE_MISSING_CAPTURE
+        );
+        assert_eq!(transcription_cause(Some(&message)), Some(cause));
+        assert_eq!(
+            transcription_cause(Some(&format!("{message} /synthetic/private"))),
+            Some(
+                "The saved recording could not be verified. Check the meeting folder and try again."
+            )
+        );
+    }
+
+    #[test]
     fn one_display_title_and_no_raw_transcription_cause() {
         assert_eq!(meeting_title(None), "Untitled meeting");
         assert_eq!(meeting_title(Some("   ")), "Untitled meeting");
@@ -230,5 +285,9 @@ mod tests {
             Some("Its saved data couldn't be read.")
         );
         assert!(transcription_cause(Some("/synthetic/private")).is_none());
+        for guidance in [RECORDING_FOLDER_CONFLICT, RECORDING_REFERENCE_UNMATCHED] {
+            let stored = format!("{guidance} The recording audio was kept.\n/synthetic/private");
+            assert_eq!(transcription_cause(Some(&stored)), Some(guidance));
+        }
     }
 }

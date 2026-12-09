@@ -13,12 +13,14 @@
 //! deleted.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Seek as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use broscribe_core::index::Index;
+use broscribe_core::ledger::{self, Mark, RecordingReferences, ReferenceProtection};
 use broscribe_core::process::ProcessProbe;
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
     self, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MAX_ATTEMPTS, Queue,
 };
@@ -26,14 +28,14 @@ use broscribe_core::schema::{
     Handling, LanguageSpan, Meeting, ModelsUsed, Participant, Processing, ProcessingStatus,
     Recording, RecordingState, Source, TitleSource, Track, TrackRole,
 };
-use broscribe_core::{Error, Library, MeetingId, Result, fsutil, paths};
+use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, cleanup, fsutil, paths};
 use broscribe_models::ModelSet;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
 use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages};
-use crate::audio::{decode_16k, file_sha256};
+use crate::audio::{decode_16k, file_sha256, hash_audio};
 use crate::finish::{audio_ext, file_mtime, find_meeting_by_sha, finish_meeting, title_from_path};
 
 pub use broscribe_core::import_files::MEDIA_EXTENSIONS;
@@ -61,9 +63,15 @@ pub struct ImportOptions {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ImportOutcome {
     pub meeting_id: MeetingId,
+    #[serde(skip)]
+    pub publication: Option<TranscriptRevision>,
+    #[serde(skip)]
+    pub enrichment_allowed: bool,
     pub source_path: PathBuf,
     /// The file was already in the library (same SHA-256): nothing changed.
     pub already_exists: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copied_from_managed_storage: bool,
     /// An interrupted `move` import of this file was published by this
     /// call's recovery: the meeting is new to the caller, who still owes it
     /// the follow-ups the interrupted import never reached (vectors,
@@ -78,14 +86,19 @@ pub struct ImportOutcome {
     pub auto_named: usize,
     pub suggested: usize,
     pub processing_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_job_folders: Vec<broscribe_core::queue::KeptJobFolder>,
 }
 
 impl ImportOutcome {
     fn existing(meeting: &Meeting, path: &Path) -> Self {
         Self {
             meeting_id: meeting.id.clone(),
+            publication: None,
+            enrichment_allowed: false,
             source_path: path.to_owned(),
             already_exists: true,
+            copied_from_managed_storage: false,
             recovered: false,
             title: meeting.title.clone(),
             started_at: meeting.started_at,
@@ -95,6 +108,7 @@ impl ImportOutcome {
             auto_named: count(meeting, broscribe_core::schema::Assignment::Auto),
             suggested: count(meeting, broscribe_core::schema::Assignment::Suggested),
             processing_ms: meeting.processing.duration_ms,
+            kept_job_folders: Vec::new(),
         }
     }
 }
@@ -280,6 +294,15 @@ enum Request<'a> {
 }
 
 impl Request<'_> {
+    fn is_copy(&self, default: Handling) -> bool {
+        match self {
+            Self::Direct(opts, _) => opts.handling.unwrap_or(default) == Handling::Copy,
+            Self::Resume(job) => job.input["handling"]
+                .as_str()
+                .map_or(default == Handling::Copy, |handling| handling == "copy"),
+        }
+    }
+
     fn folder(&self) -> bool {
         match self {
             Request::Direct(_, folder) => *folder,
@@ -306,10 +329,21 @@ fn import(
             ));
         }
     }
-    refuse_library_source(env, path)?;
-    for id in discard_abandoned_setup_imports(env.lib, env.probe)? {
+    if request.is_copy(env.config.import_handling) {
+        refuse_library_source(env, path)?;
+    }
+    let source = fsutil::stable_path(path);
+    let setup =
+        discard_setup_imports_where(env.lib, env.probe, &[&source], setup_import_abandoned)?;
+    for id in setup.discarded {
         env.say(format_args!(
             "discarded an abandoned setup recording import (job {id})"
+        ));
+    }
+    for (id, code) in setup.unchecked {
+        env.say(format_args!(
+            "kept a setup recording import (job {id}): whether it was abandoned could not be \
+             checked ({code})"
         ));
     }
     if let Request::Resume(job) = &request
@@ -328,7 +362,7 @@ fn import(
     let start = completed.len();
     if recover_interrupted_moves {
         completed.extend(
-            recover_moves(env)?
+            recover_moves_preserving(env, Some(&source))?
                 .into_iter()
                 .filter(|r| r.outcome == MoveOutcome::Completed),
         );
@@ -363,6 +397,8 @@ fn import(
         return Ok(ImportOutcome {
             already_exists: false,
             recovered: true,
+            publication: r.publication,
+            enrichment_allowed: r.enrichment_allowed,
             ..ImportOutcome::existing(&m, &r.source)
         });
     }
@@ -383,6 +419,12 @@ fn import(
             "{} changed since it was queued; import it again",
             path.display()
         )));
+    }
+    if recover_interrupted_moves
+        && let Some(queue) = Queue::open_existing(env.lib.root())?
+        && let Some(error) = pending_move_recovery(&queue, &JobId::for_key(IMPORT_KIND, &sha))?
+    {
+        return Err(error);
     }
     if let Some(m) = find_meeting_by_sha(env.lib, &sha, bytes)? {
         if is_unfinished(env, &m)? {
@@ -431,15 +473,21 @@ fn import(
         }
     };
     let result = run_import(env, models, &lease, &path, &sha, bytes, handling, &resolved);
-    let result = if recover_interrupted_moves {
+    let mut result = if recover_interrupted_moves {
         result
     } else {
         result.map_err(redact_decode_error)
     };
-    match &result {
-        Ok(_) => {
+    let sources: Vec<_> = std::iter::once(path.as_path())
+        .chain(completed.iter().map(|r| r.source.as_path()))
+        .collect();
+    match &mut result {
+        Ok(outcome) => {
             lease.release(env.lib)?;
-            env.lib.write(|tx| queue.remove_finished(tx, IMPORT_KIND))?;
+            let cleaned = env.lib.write(|tx| {
+                queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &sources)
+            })?;
+            report_kept_job_folders(env, outcome, cleaned.kept);
         }
         Err(e)
             if resolved.setup_session.is_some()
@@ -448,28 +496,38 @@ fn import(
         {
             // A setup Try-it recording is temporary: its import is never
             // retried, so its job and staged copy go now.
-            discard_setup_import(env.lib, &queue, lease)?;
+            discard_setup_import(env.lib, &queue, lease, env.probe, &sources)?;
         }
         Err(e) => {
             let mut message = e.to_string();
+            let mut verification_blocked = e.code() == cleanup::CANNOT_INSPECT;
             // Put a moved file back (or finish a published move) now, still
-            // under this attempt's lease; a simulated crash leaves that to
-            // the next recovery.
-            if handling == Handling::Move
-                && !is_move_failpoint(e)
-                && let Ok(Some(r)) = settle_move(env, &lease, is_folder_import(&stored))
-                && let Some(note) = r.conflict_note()
-            {
-                message = format!("{message}; {note}");
+            // under this attempt's lease. A crash leaves this to recovery.
+            if handling == Handling::Move && !is_move_failpoint(e) {
+                match settle_move(env, &lease, is_folder_import(&stored)) {
+                    Ok(Some(r)) => {
+                        if let Some(note) = r.conflict_note() {
+                            message = format!("{message}; {note}");
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.code() == cleanup::CANNOT_INSPECT => {
+                        verification_blocked = true;
+                        message = error.to_string();
+                    }
+                    Err(_) => {}
+                }
             }
-            let _ = match kept_conflict(env.lib.root(), &lease.job_dir()) {
-                Some(kept) => lease.fail_keeping(env.lib, message, kept),
-                None => lease.fail(env.lib, message),
-            };
             let id = lease.id().clone();
+            let _ = if handling == Handling::Move && verification_blocked {
+                lease.defer_move_recovery(env.lib, message)
+            } else {
+                fail_move(env, &queue, &lease, message, false)
+            };
             let _ = lease.release(env.lib);
-            // That failure may have been its last attempt.
-            let _ = note_stranded_move(env, &queue, &id);
+            if !verification_blocked {
+                let _ = note_stranded_move(env, &queue, &id);
+            }
         }
     }
     result
@@ -543,65 +601,124 @@ fn setup_session_of(input: &serde_json::Value) -> Option<(PathBuf, String)> {
     .flatten()
 }
 
-/// Whether a setup Try-it import can no longer publish: its session was
-/// cancelled or replaced, or its temporary recording is gone. An unreadable
-/// config proves nothing.
-fn setup_import_abandoned(input: &serde_json::Value) -> bool {
+/// Whether a setup Try-it import can no longer publish: `Ok(true)` when it
+/// is proven that its session was cancelled or replaced, or that its
+/// temporary recording is gone; `Ok(false)` when it may still publish (or
+/// is no setup import). When neither is proven and the recording or the
+/// config could not be read, whether it was abandoned is unknown: an
+/// error, and the job and its staged copy stay (design.md, "Deletion and
+/// cleanup invariants" 2).
+fn setup_import_abandoned(input: &serde_json::Value) -> Result<bool> {
     let Some((data_dir, session)) = setup_session_of(input) else {
-        return false;
+        return Ok(false);
     };
-    let gone = input
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(|p| !Path::new(p).is_file());
-    gone || broscribe_core::config::Config::load(&data_dir)
-        .is_ok_and(|c| c.setup.voice_session.as_ref() != Some(&session))
+    let gone = match input.get("path").and_then(serde_json::Value::as_str) {
+        None => Ok(true),
+        Some(p) => cleanup::is_file(Path::new(p)).map(|file| !file),
+    };
+    if matches!(gone, Ok(true)) {
+        return Ok(true);
+    }
+    let ended = broscribe_core::config::Config::load(&data_dir)
+        .map(|c| c.setup.voice_session.as_ref() != Some(&session));
+    match (gone, ended) {
+        (_, Ok(true)) => Ok(true),
+        (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+        (Ok(_), Ok(false)) => Ok(false),
+    }
 }
 
 /// Whether queued `job` was a setup Try-it import that has been discarded
 /// because its session ended or its recording is gone (not a failure).
+/// Only when that is proven: an import whose recording could not be
+/// checked failed and says why.
 pub(crate) fn setup_import_discarded(queue: &Queue, job: &Job) -> bool {
     is_setup_import(&job.input)
-        && setup_import_abandoned(&job.input)
+        && matches!(setup_import_abandoned(&job.input), Ok(true))
         && matches!(queue.get(&job.id), Err(Error::NotFound(_)))
+}
+
+/// What a sweep of setup Try-it imports did: identifiers and error codes
+/// only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupDiscards {
+    /// Discarded jobs (record and staged copy gone).
+    pub discarded: Vec<JobId>,
+    /// Jobs kept, with their staged copies, because whether their session
+    /// ended or their recording is gone could not be checked (the error
+    /// code); a later sweep decides again.
+    pub unchecked: Vec<(JobId, &'static str)>,
 }
 
 /// Removes a setup import's job folder (input, staged copy) through its
 /// lease: marked done, then removed with the other finished imports.
-fn discard_setup_import(lib: &Library, queue: &Queue, lease: LeaseHandle) -> Result<()> {
+fn discard_setup_import(
+    lib: &Library,
+    queue: &Queue,
+    lease: LeaseHandle,
+    probe: &dyn ProcessProbe,
+    sources: &[&Path],
+) -> Result<()> {
     let committed = lease.commit(lib, JobState::Done, |_, _| Ok(()));
     let released = lease.release(lib);
     committed?;
     released?;
-    lib.write(|tx| queue.remove_finished(tx, IMPORT_KIND))
+    lib.write(|tx| queue.remove_finished_preserving(tx, IMPORT_KIND, probe, sources))
         .map(|_| ())
 }
 
 /// Discards the setup imports `select` picks (job and staged audio) unless
-/// a live process holds them. A job no claim will run again (failed with
-/// no attempts left) is closed and removed under the library lock.
+/// a live process may still write into their folder: the one holder rule
+/// ([`broscribe_core::cleanup::Holder::live`]: the holder runs, or it is
+/// alive and renewed within the grace), decided under the queue lock by
+/// the claim that takes the job over ([`Queue::claim_for_cleanup`]), since
+/// the takeover replaces the earlier holder's lease (a killed child's
+/// fresh lease is taken over, as any claim takes it over, which fences its
+/// commits). A job no claim will run again (failed with no attempts left)
+/// is closed and removed under the library lock once no holder may still
+/// write into it ([`Queue::holder_may_write`]). A job left now is decided
+/// again by the next sweep (before every import, at worker and app start).
+/// A job `select` cannot decide on stays and is reported.
 fn discard_setup_imports_where(
     lib: &Library,
     probe: &dyn ProcessProbe,
-    select: impl Fn(&serde_json::Value) -> bool,
-) -> Result<Vec<JobId>> {
+    sources: &[&Path],
+    select: impl Fn(&serde_json::Value) -> Result<bool>,
+) -> Result<SetupDiscards> {
     let queue = Queue::open(lib.root())?;
-    let mut discarded = Vec::new();
+    let mut out = SetupDiscards::default();
     for job in queue.list(IMPORT_KIND)? {
-        if job.state == JobState::Done || !is_setup_import(&job.input) || !select(&job.input) {
+        if !lib.can_run_job(&job) || job.state == JobState::Done || !is_setup_import(&job.input) {
             continue;
         }
-        match queue.claim(lib, &job.id, probe)? {
-            Some(lease) => discard_setup_import(lib, &queue, lease)?,
+        match select(&job.input) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    job = %job.id,
+                    code = e.code(),
+                    "setup recording import kept: whether it was abandoned could not be checked"
+                );
+                out.unchecked.push((job.id, e.code()));
+                continue;
+            }
+        }
+        match queue.claim_for_cleanup(lib, &job.id, probe)? {
+            Some(lease) => discard_setup_import(lib, &queue, lease, probe, sources)?,
             None => {
                 let closed = lib.write(|tx| match queue.get(&job.id) {
                     Ok(j)
                         if j.state == JobState::Failed
                             && j.attempts >= MAX_ATTEMPTS
-                            && j.lease.is_none() =>
+                            && !queue.holder_may_write(
+                                &j,
+                                probe,
+                                broscribe_core::schema::now(),
+                            ) =>
                     {
                         queue.set_state(tx, &job.id, JobState::Done, j.error)?;
-                        queue.remove_finished(tx, IMPORT_KIND)?;
+                        queue.remove_finished_preserving(tx, IMPORT_KIND, probe, sources)?;
                         Ok(true)
                     }
                     Ok(_) | Err(Error::NotFound(_)) => Ok(false),
@@ -612,9 +729,9 @@ fn discard_setup_imports_where(
                 }
             }
         }
-        discarded.push(job.id);
+        out.discarded.push(job.id);
     }
-    Ok(discarded)
+    Ok(out)
 }
 
 /// Discards the setup Try-it imports of setup session `session` (job and
@@ -626,20 +743,22 @@ pub fn discard_session_imports(
     probe: &dyn ProcessProbe,
     session: &str,
 ) -> Result<Vec<JobId>> {
-    discard_setup_imports_where(lib, probe, |input| {
-        setup_session_of(input).is_some_and(|(_, s)| s == session)
+    discard_setup_imports_where(lib, probe, &[], |input| {
+        Ok(setup_session_of(input).is_some_and(|(_, s)| s == session))
     })
+    .map(|out| out.discarded)
 }
 
 /// Discards setup Try-it imports a cancelled or killed setup step left
 /// behind (job and staged audio), unless a live process still holds them.
 /// Ordinary imports keep their recovery data. Runs before every import and
-/// at worker and app start. Returns the discarded jobs.
+/// at worker and app start. Returns the discarded jobs, and the ones kept
+/// because whether they were abandoned could not be checked.
 pub fn discard_abandoned_setup_imports(
     lib: &Library,
     probe: &dyn ProcessProbe,
-) -> Result<Vec<JobId>> {
-    discard_setup_imports_where(lib, probe, setup_import_abandoned)
+) -> Result<SetupDiscards> {
+    discard_setup_imports_where(lib, probe, &[], setup_import_abandoned)
 }
 
 /// Whether `path` (which may no longer exist) names the canonical `source`.
@@ -817,11 +936,15 @@ fn finish_unfinished(
             claim_direct(env, &queue, path, sha, &input, recover_interrupted_moves)?
         }
     };
-    let result = resume_import(env, &lease, path, id);
-    match &result {
-        Ok(_) => {
+    let mut result = resume_import(env, &lease, path, id, false);
+    match &mut result {
+        Ok(outcome) => {
             lease.release(env.lib)?;
-            env.lib.write(|tx| queue.remove_finished(tx, IMPORT_KIND))?;
+            let source = fsutil::stable_path(path);
+            let cleaned = env.lib.write(|tx| {
+                queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &[&source])
+            })?;
+            report_kept_job_folders(env, outcome, cleaned.kept);
         }
         Err(e) => {
             let _ = lease.fail(env.lib, e.to_string());
@@ -829,6 +952,19 @@ fn finish_unfinished(
         }
     }
     result
+}
+
+fn report_kept_job_folders(
+    env: &Env<'_>,
+    outcome: &mut ImportOutcome,
+    kept: Vec<broscribe_core::queue::KeptJobFolder>,
+) {
+    for item in &kept {
+        if let Some(progress) = env.progress {
+            progress.kept_audio(&item.path, &item.reason);
+        }
+    }
+    outcome.kept_job_folders.extend(kept);
 }
 
 /// Finishes a meeting an earlier import saved but did not finalize: merge
@@ -840,21 +976,40 @@ fn resume_import(
     lease: &LeaseHandle,
     path: &Path,
     id: &MeetingId,
+    published_move: bool,
 ) -> Result<ImportOutcome> {
     env.say(format_args!(
         "{}: finishing the earlier import",
         path.display()
     ));
-    lease.commit(env.lib, JobState::Done, |tx, _| {
+    let (publication, enrichment_allowed) = lease.commit(env.lib, JobState::Done, |tx, _| {
         let model = env.config.profile.speaker_embedding.clone();
         let thresholds = env.thresholds(&model);
         let mut index = Index::open(tx.root())?;
-        finish_meeting(tx, &mut index, id, &model, thresholds.as_ref()).map(|_| ())
+        let current = tx.load_meeting(id)?;
+        let finalized = current.processing.status == ProcessingStatus::Done;
+        if finalized && published_move {
+            // The journal proves this move already finished identity and sample work.
+            index.upsert_meeting(tx, &current)?;
+        } else {
+            finish_meeting(tx, &mut index, id, &model, thresholds.as_ref())?;
+        }
+        let publication = crate::vectors::indexed_publication(tx, &index, id)?;
+        // A recovery that found an already-final transcript can repair the
+        // index. Retention needs the original publication from its journal.
+        let publication = if finalized {
+            publication.map(TranscriptRevision::search_only)
+        } else {
+            publication
+        };
+        Ok((publication, !finalized))
     })?;
     let saved = env.lib.load_meeting(id)?;
     env.say(format_args!("{}: imported as {}", path.display(), saved.id));
     Ok(ImportOutcome {
         already_exists: false,
+        publication,
+        enrichment_allowed,
         ..ImportOutcome::existing(&saved, path)
     })
 }
@@ -931,21 +1086,43 @@ fn run_import(
     let ext = audio_ext(path);
     let job_dir = lease.job_dir();
     let mut journal = match handling {
-        Handling::Move => Some(stage_move(env, lease, path, sha, bytes, &ext)?),
+        Handling::Move => stage_move(env, lease, path, sha, bytes, &ext)?,
         Handling::Copy | Handling::Reference => None,
     };
-    let staged = match &journal {
-        Some(j) => Some(j.staged.clone()),
-        None => stage_audio(lease, path, handling, &ext)?,
+    let copied_from_managed_storage = match handling {
+        Handling::Move => journal.is_none(),
+        Handling::Reference => env.lib.is_managed_media(path)?,
+        Handling::Copy => false,
+    };
+    let handling = if copied_from_managed_storage {
+        Handling::Copy
+    } else {
+        handling
+    };
+    let copied = match &journal {
+        Some(_) => None,
+        None => stage_audio(env.lib, lease, path, handling, &ext)?,
     };
     // A copy (this attempt's own file) must hold exactly the analysed content.
-    if journal.is_none()
-        && let Some(copy) = &staged
-    {
-        verify_staged_copy(copy, path, sha, bytes)?;
+    if let Some(copy) = &copied {
+        copy.verify(path, sha, bytes)?;
     }
-    meeting.recording = Some(recording(path, sha, bytes, handling, &ext));
+    let mut saved_recording = recording(path, sha, bytes, handling, &ext);
+    if copied_from_managed_storage {
+        saved_recording.original_path = None;
+    }
+    meeting.recording = Some(saved_recording);
 
+    let mut prepared_move = journal
+        .as_ref()
+        .map(|j| {
+            let identity = j.staged_identity.expect("verified move identity");
+            let mark = j.source_mark.as_ref().expect("verified move mark");
+            let file = open_named_audio(&j.staged, identity)?;
+            prepare_audio(&job_dir, &j.staged, identity, file, (sha, bytes), mark)
+        })
+        .transpose()?;
+    let mut prepared_copy = copied.as_ref().map(StagedAudio::prepare).transpose()?;
     let thresholds = env.thresholds(&model);
     let id = meeting.id.clone();
     // A move stays unfinished in the queue until the original is gone.
@@ -968,38 +1145,53 @@ fn run_import(
         if let Some(m) = find_meeting_by_sha(tx.library(), sha, bytes)? {
             return Ok(Err(m));
         }
+        tx.clear_missing_participant_links(&mut meeting.participants)?;
         let dir = tx.create_meeting_dir(&meeting)?;
+        let dest = dir.join(format!("audio.{ext}"));
         if let Some(j) = journal.as_mut() {
-            j.dest = Some(dir.join(format!("audio.{ext}")));
+            j.dest = Some(dest.clone());
             j.write(env.lib.root(), &job_dir)?;
+            let prepared = prepared_move.as_mut().expect("prepared move audio");
+            if !prepared.publish(&dest)? {
+                return Err(Error::AlreadyExists(dest.display().to_string()));
+            }
         }
-        place_audio(staged.as_deref(), &dir, &ext)?;
-        if journal.is_some() {
+        if let (Some(copy), Some(prepared)) = (&copied, prepared_copy.as_mut()) {
+            copy.place_prepared(prepared, &dir, &ext)?;
+        }
+        list_import(
+            tx.root(),
+            &id,
+            &job_dir,
+            (journal.is_some() || copied.is_some()).then_some(dest),
+            copied
+                .as_ref()
+                .and_then(StagedAudio::mark)
+                .or_else(|| journal.as_ref().and_then(|j| j.source_mark.as_ref())),
+        )?;
+        if let Some(j) = &journal {
+            remove_owned_staging(tx.root(), &job_dir, j);
             move_failpoint(MoveStep::Placed)?;
         }
         tx.save_meeting(&meeting)?;
         crate::batch::failpoint(crate::batch::FailPoint::ImportAfterSave)?;
         let mut index = Index::open(tx.root())?;
-        let f = finish_meeting(tx, &mut index, &id, &model, thresholds.as_ref())?;
+        finish_meeting(tx, &mut index, &id, &model, thresholds.as_ref())?;
+        let publication = crate::vectors::indexed_publication(tx, &index, &id)?;
         if let Some(j) = journal.as_mut() {
             j.state = MoveState::Committed;
+            j.publication = publication.clone();
             j.write(env.lib.root(), &job_dir)?;
         }
-        Ok(Ok(f))
+        Ok(Ok(publication))
     });
-    let finished = match finished {
-        Ok(finished) => finished,
-        Err(error) => {
-            // This attempt's own copy goes; a moved file is the user's only
-            // copy and is left to the move's settlement.
-            if journal.is_none()
-                && let Some(copy) = &staged
-            {
-                let _ = remove_if_exists(copy);
-            }
-            return Err(error);
-        }
-    };
+    // Release any unconsumed scratch before rollback or kept-stage reporting.
+    drop(prepared_move);
+    drop(prepared_copy);
+    // On an error this attempt's own copy goes (dropping it removes only its
+    // sealed file); a moved file is the user's only copy and is left to the
+    // move's settlement.
+    let finished = finished?;
     let saved = env.lib.load_meeting(match &finished {
         Ok(_) => &id,
         Err(existing) => &existing.id,
@@ -1009,7 +1201,7 @@ fn run_import(
         match &journal {
             Some(j) => {
                 let kept = lease.commit(env.lib, JobState::Running, |_, _| {
-                    rollback_move(j, &job_dir)
+                    rollback_move(env, j, &job_dir)
                 })?;
                 if let Some(kept) = kept {
                     return Err(Error::AlreadyExists(duplicate_conflict_message(
@@ -1017,24 +1209,30 @@ fn run_import(
                     )));
                 }
             }
-            None => {
-                if let Some(p) = staged {
-                    let _ = remove_if_exists(&p);
-                }
-            }
+            // Dropping this attempt's copy removes only its sealed file.
+            None => drop(copied),
         }
+        report_kept_stages(env, lease, "Finished importing a recording.")?;
         return Ok(ImportOutcome::existing(&saved, path));
     }
-    if let Some(j) = journal.as_mut() {
+    let source_kept = if let Some(j) = journal.as_mut() {
         move_failpoint(MoveStep::Committed)?;
-        // The original goes only while this attempt still holds the job.
+        let verified = verify_finish_inputs(env, j)?;
+        // Only this attempt may settle its original.
         lease.commit(env.lib, JobState::Done, |_, _| {
-            finish_source(env, j, &job_dir)
-        })?;
-    }
+            finish_source(env, j, &job_dir, Some(&verified))
+        })?
+    } else {
+        false
+    };
+    drop(copied);
+    report_kept_stages(env, lease, "Finished importing a recording.")?;
     env.say(format_args!("{}: imported as {}", path.display(), saved.id));
     Ok(ImportOutcome {
         already_exists: false,
+        publication: finished.ok().flatten(),
+        enrichment_allowed: true,
+        copied_from_managed_storage: copied_from_managed_storage || source_kept,
         ..ImportOutcome::existing(&saved, path)
     })
 }
@@ -1079,58 +1277,426 @@ pub(crate) fn recording(
 /// that lost the job can never overwrite or remove the file of the attempt
 /// that took it over (or the other way round).
 pub(crate) fn staged_audio_path(lease: &LeaseHandle, ext: &str) -> PathBuf {
-    lease
-        .job_dir()
-        .join(format!("audio.{}.{ext}", lease.token()))
+    cleanup::JobArtifact::audio_path(&lease.job_dir(), lease.token(), ext)
 }
 
-/// For `copy`: copies the file into this attempt's staging path
-/// ([`staged_audio_path`]) outside the lock, through `<staged>.part`, so the
-/// commit only renames it into the meeting folder. A failed copy leaves
-/// nothing of this attempt behind.
+/// Copies into this attempt's staging path without replacing a restored
+/// file. The stage is sealed with what its own handle holds and keeps that
+/// handle, so verification, publication and removal all act on the file
+/// this call created, never on whatever the path names later.
 pub(crate) fn stage_audio(
+    lib: &Library,
     lease: &LeaseHandle,
     path: &Path,
     handling: Handling,
     ext: &str,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<StagedAudio>> {
     if handling != Handling::Copy {
         return Ok(None);
     }
-    let staged = staged_audio_path(lease, ext);
-    let part = part_path(&staged);
-    let copied = fs::copy(path, &part)
-        .map_err(|e| Error::io_at(&part, e))
-        .and_then(|_| fs::rename(&part, &staged).map_err(|e| Error::io_at(&staged, e)));
-    if let Err(error) = copied {
-        let _ = remove_if_exists(&part);
-        return Err(error);
+    lease.clear_killed_stages(lib)?;
+    let stage = StagedAudio::reserve(lib, lease, ext)?;
+    let mut source = File::open(path).map_err(|e| Error::io_at(path, e))?;
+    let mut dest = stage.create(lib, lease)?;
+    let mut copy = || -> std::io::Result<()> {
+        std::io::copy(&mut source, &mut dest)?;
+        broscribe_core::fsutil::sync_file(&dest)
+    };
+    if let Err(error) = copy() {
+        // A partial copy this call created goes again, matched by the
+        // mark of what its own handle holds; anything else stays.
+        stage.discard(lib, lease, dest);
+        return Err(Error::io_at(&stage.path, error));
     }
-    Ok(Some(staged))
+    stage.seal(lib, lease, dest)?;
+    Ok(Some(stage))
 }
 
-/// Checks that this attempt's staged copy holds `sha`/`bytes` (what was
-/// analysed); otherwise removes that copy and fails, never publishing audio
-/// that differs from the transcript.
-pub(crate) fn verify_staged_copy(copy: &Path, source: &Path, sha: &str, bytes: u64) -> Result<()> {
-    let verified = file_sha256(copy).is_ok_and(|(got, n)| got == sha && n == bytes);
-    if verified {
-        return Ok(());
+/// One attempt's scratch output. A crash before sealing leaves a reservation
+/// (with the created file's identity once it exists) for a later attempt to
+/// clear or report. After sealing, removal must match both the identity and
+/// the content mark taken through the writer's own handle.
+#[derive(Debug)]
+pub(crate) struct StagedAudio {
+    pub(crate) path: PathBuf,
+    sealed: std::cell::OnceCell<Sealed>,
+}
+
+#[derive(Debug)]
+struct Sealed {
+    file: File,
+    identity: cleanup::FileIdentity,
+    mark: Mark,
+    digest: (String, u64),
+}
+
+impl StagedAudio {
+    pub(crate) fn reserve(lib: &Library, lease: &LeaseHandle, ext: &str) -> Result<Self> {
+        let path = staged_audio_path(lease, ext);
+        lease.reserve_stage(lib, &path)?;
+        Ok(Self {
+            path,
+            sealed: std::cell::OnceCell::new(),
+        })
     }
-    remove_if_exists(copy)?;
-    Err(Error::Internal(format!(
-        "the copy of {} does not match what was analysed; import it again",
-        source.display()
+
+    pub(crate) fn for_encoder(
+        lib: &Library,
+        lease: &LeaseHandle,
+        encoder: &dyn broscribe_platform::AudioEncoder,
+    ) -> Result<Self> {
+        lease.clear_killed_stages(lib)?;
+        let extension = encoder.extension();
+        for slot in 1.. {
+            let ext = if slot == 1 {
+                extension.to_owned()
+            } else {
+                format!("{slot}.{extension}")
+            };
+            let reserved = Self::reserve(lib, lease, &ext);
+            if !matches!(reserved, Err(Error::AlreadyExists(_))) {
+                return reserved;
+            }
+        }
+        unreachable!()
+    }
+
+    /// Creates the reserved stage exclusively, owner-only, and records its
+    /// identity with the reservation before anything is written into it.
+    fn create(&self, lib: &Library, lease: &LeaseHandle) -> Result<File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&self.path)
+            .map_err(|e| Error::io_at(&self.path, e))?;
+        let recorded = cleanup::FileIdentity::from_file(&file)
+            .map_err(|e| Error::io_at(&self.path, e))
+            .and_then(|identity| lease.created_stage(lib, &self.path, identity));
+        if let Err(error) = recorded {
+            self.discard(lib, lease, file);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    /// Removes an unsealed file this attempt created, by the mark of what
+    /// `file` (its creating handle) holds; then forgets the reservation.
+    fn discard(&self, lib: &Library, lease: &LeaseHandle, mut file: File) {
+        if let Ok(mark) = ledger::handle_mark(&self.path, &mut file)
+            && let Ok(identity) = cleanup::FileIdentity::from_file(&file)
+            && let Some(dir) = self.path.parent()
+            && let Ok(Some(store)) = cleanup::StoreRoot::open(dir)
+            && store.remove_owned_file(&self.path, &mark, identity).is_ok()
+        {
+            let _ = lease.drop_stage(lib, &self.path);
+        }
+    }
+
+    /// Binds the stage to `file`, the handle that wrote it: its identity and
+    /// the mark of what it holds.
+    pub(crate) fn seal(&self, lib: &Library, lease: &LeaseHandle, mut file: File) -> Result<()> {
+        let identity =
+            cleanup::FileIdentity::from_file(&file).map_err(|e| Error::io_at(&self.path, e))?;
+        let mark = ledger::handle_mark(&self.path, &mut file)?;
+        file.rewind().map_err(|e| Error::io_at(&self.path, e))?;
+        let digest = hash_audio(&mut file, &self.path)?;
+        let sealed = self.sealed.get_or_init(|| Sealed {
+            file,
+            identity,
+            mark,
+            digest,
+        });
+        fsutil::sync_dir(self.path.parent().expect("stage parent"))?;
+        lease.finish_stage(lib, &self.path, sealed.mark.clone())
+    }
+
+    /// Lets `encode` write this attempt's output into a fresh private folder
+    /// beside the stage (reserved first, created exclusively, owner-only), so
+    /// an encoder that refuses an existing file still writes where nothing
+    /// else does. The output is then opened once; its identity and mark come
+    /// from that handle, and that very file becomes the stage.
+    pub(crate) fn encode<R>(
+        &self,
+        lib: &Library,
+        lease: &LeaseHandle,
+        encode: impl FnOnce(&Path) -> Result<R>,
+    ) -> Result<R> {
+        let name = self.path.file_name().expect("stage name");
+        let private = self
+            .path
+            .with_file_name(format!(".broscribe-out-{}", name.to_string_lossy()));
+        lease.reserve_stage(lib, &private)?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut folder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            folder.mode(0o700);
+        }
+        folder
+            .create(&private)
+            .map_err(|e| Error::io_at(&private, e))?;
+        let out = private.join(name);
+        let result = encode(&out).and_then(|value| self.adopt(lib, lease, &out).map(|()| value));
+        // The folder goes only once empty: `remove_dir` never takes a child.
+        if fs::remove_dir(&private).is_ok() {
+            let _ = lease.drop_stage(lib, &private);
+        }
+        result
+    }
+
+    /// Makes the encoder's output at `out` this stage, through one handle.
+    /// The output's own name goes afterwards (by that identity and mark),
+    /// whether or not it became the stage.
+    fn adopt(&self, lib: &Library, lease: &LeaseHandle, out: &Path) -> Result<()> {
+        let io = |e| Error::io_at(out, e);
+        let mut opened = File::open(out).map_err(io)?;
+        if !opened.metadata().map_err(io)?.is_file() {
+            return Err(Error::InvalidInput(format!(
+                "{} is not a file",
+                out.display()
+            )));
+        }
+        let identity = cleanup::FileIdentity::from_file(&opened).map_err(io)?;
+        let mark = ledger::handle_mark(out, &mut opened)?;
+        let staged = self.stage_from(lib, lease, out, opened, identity);
+        let private = out.parent().expect("private output folder");
+        if let Some(store) = cleanup::StoreRoot::open(private)? {
+            store.remove_owned_file(out, &mark, identity)?;
+        }
+        staged
+    }
+
+    fn stage_from(
+        &self,
+        lib: &Library,
+        lease: &LeaseHandle,
+        out: &Path,
+        mut opened: File,
+        identity: cleanup::FileIdentity,
+    ) -> Result<()> {
+        lease.created_stage(lib, &self.path, identity)?;
+        match fs::hard_link(out, &self.path) {
+            Ok(()) => {
+                let linked = File::open(&self.path)
+                    .and_then(|f| cleanup::FileIdentity::from_file(&f))
+                    .ok();
+                if linked != Some(identity) {
+                    return Err(Error::InvalidInput(format!(
+                        "{} changed before it was staged; it stays in place",
+                        out.display()
+                    )));
+                }
+                self.seal(lib, lease, opened)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                Err(Error::AlreadyExists(self.path.display().to_string()))
+            }
+            // No hard links here: copy from the output's own handle.
+            Err(_) => {
+                let mut dest = self.create(lib, lease)?;
+                let copied = opened
+                    .rewind()
+                    .and_then(|()| std::io::copy(&mut opened, &mut dest))
+                    .and_then(|_| broscribe_core::fsutil::sync_file(&dest));
+                if let Err(error) = copied {
+                    self.discard(lib, lease, dest);
+                    return Err(Error::io_at(&self.path, error));
+                }
+                self.seal(lib, lease, dest)
+            }
+        }
+    }
+
+    fn sealed(&self) -> Result<&Sealed> {
+        self.sealed
+            .get()
+            .ok_or_else(|| Error::Internal(format!("{} is not sealed", self.path.display())))
+    }
+
+    pub(crate) fn mark(&self) -> Option<&Mark> {
+        self.sealed.get().map(|sealed| &sealed.mark)
+    }
+
+    /// SHA-256 and length of the bytes sealed through the stage's own handle.
+    pub(crate) fn sha256(&self) -> Result<(String, u64)> {
+        Ok(self.sealed()?.digest.clone())
+    }
+
+    /// Checks that the stage holds `sha`/`bytes` (what was analysed); a
+    /// stage that differs is never published (dropping it removes it).
+    pub(crate) fn verify(&self, source: &Path, sha: &str, bytes: u64) -> Result<()> {
+        if self.sha256().is_ok_and(|(got, n)| got == sha && n == bytes) {
+            return Ok(());
+        }
+        Err(Error::Internal(format!(
+            "the copy of {} does not match what was analysed; import it again",
+            source.display()
+        )))
+    }
+
+    /// Copies and verifies the sealed handle into exclusive scratch outside the library lock.
+    pub(crate) fn prepare(&self) -> Result<PreparedAudio> {
+        let sealed = self.sealed()?;
+        let from = sealed
+            .file
+            .try_clone()
+            .map_err(|e| Error::io_at(&self.path, e))?;
+        let dir = self.path.parent().expect("stage parent");
+        prepare_audio(
+            dir,
+            &self.path,
+            sealed.identity,
+            from,
+            (&sealed.digest.0, sealed.digest.1),
+            &sealed.mark,
+        )
+    }
+
+    /// Publishes verified bytes from the sealed handle. `false` when `dst` is taken.
+    #[cfg(test)]
+    pub(crate) fn publish(&self, dst: &Path) -> Result<bool> {
+        self.prepare()?.publish(dst)
+    }
+
+    /// Publishes a previously prepared copy as `audio.<ext>` in `dir`, then removes the stage.
+    pub(crate) fn place_prepared(
+        &self,
+        prepared: &mut PreparedAudio,
+        dir: &Path,
+        ext: &str,
+    ) -> Result<()> {
+        let dst = dir.join(format!("audio.{ext}"));
+        if !prepared.publish(&dst)? {
+            return Err(Error::AlreadyExists(dst.display().to_string()));
+        }
+        self.remove();
+        Ok(())
+    }
+
+    /// Publishes the stage as `audio.<ext>` in `dir`, then removes the
+    /// stage's own name.
+    #[cfg(test)]
+    pub(crate) fn place(&self, dir: &Path, ext: &str) -> Result<()> {
+        let mut prepared = self.prepare()?;
+        self.place_prepared(&mut prepared, dir, ext)
+    }
+
+    /// Removes the stage's name only while it still names the sealed file
+    /// and holds its mark; anything else stays.
+    fn remove(&self) {
+        if let Some(sealed) = self.sealed.get()
+            && let Some(dir) = self.path.parent()
+            && let Ok(Some(store)) = cleanup::StoreRoot::open(dir)
+        {
+            let _ = store.remove_owned_file(&self.path, &sealed.mark, sealed.identity);
+        }
+    }
+}
+
+impl Drop for StagedAudio {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// Lists what an import created for meeting `id` in its ledger: its job
+/// folder and the audio it placed in the meeting folder.
+pub(crate) fn list_import(
+    root: &Path,
+    id: &MeetingId,
+    job_dir: &Path,
+    audio: Option<PathBuf>,
+    staged: Option<&Mark>,
+) -> Result<()> {
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    let store = Store::library(root);
+    let owner = Owner::Meeting(id.clone());
+    // Published from a sealed stage: listed with the mark its handle took.
+    match (audio, staged) {
+        (Some(audio), Some(mark)) => {
+            store.record_mark(&owner, &audio, Kind::Recording, mark.clone())?;
+        }
+        (Some(audio), None) => store.record(&owner, &audio, Kind::Recording)?,
+        (None, _) => {}
+    }
+    store.record(&owner, job_dir, Kind::Job)
+}
+
+fn open_named_audio(path: &Path, identity: cleanup::FileIdentity) -> Result<File> {
+    if cleanup::regular_file(path)?
+        && let Ok(file) = File::open(path)
+        && cleanup::FileIdentity::from_file(&file).ok() == Some(identity)
+    {
+        return Ok(file);
+    }
+    Err(Error::InvalidInput(format!(
+        "{} changed before it was saved; it stays in place",
+        path.display()
     )))
 }
 
-/// Moves staged audio into the meeting folder (inside the commit).
-pub(crate) fn place_audio(staged: Option<&Path>, dir: &Path, ext: &str) -> Result<()> {
-    if let Some(src) = staged {
-        let dst = dir.join(format!("audio.{ext}"));
-        std::fs::rename(src, &dst).map_err(|e| Error::io_at(&dst, e))?;
+/// Verified audio scratch prepared outside the library write lock.
+pub(crate) struct PreparedAudio {
+    source_path: PathBuf,
+    source_identity: cleanup::FileIdentity,
+    file: cleanup::PreparedFile,
+}
+
+impl PreparedAudio {
+    /// Re-checks source identity and scratch identity+mark, then publishes at `dst`.
+    pub(crate) fn publish(&mut self, dst: &Path) -> Result<bool> {
+        open_named_audio(&self.source_path, self.source_identity)?;
+        if cleanup::present(dst)? {
+            return Ok(false);
+        }
+        let dir = dst.parent().expect("audio destination directory");
+        let store = cleanup::StoreRoot::open(dir)?
+            .ok_or_else(|| Error::NotFound(dir.display().to_string()))?;
+        Ok(self.file.publish(&store, dst)?.is_some())
     }
-    Ok(())
+}
+
+/// Copies and verifies a sealed handle into exclusive scratch outside the library lock.
+fn prepare_audio(
+    scratch_dir: &Path,
+    source_path: &Path,
+    source_identity: cleanup::FileIdentity,
+    mut from: File,
+    (sha, bytes): (&str, u64),
+    expected_mark: &Mark,
+) -> Result<PreparedAudio> {
+    assert_library_lock_free()?;
+    open_named_audio(source_path, source_identity)?;
+    let store = cleanup::StoreRoot::open(scratch_dir)?
+        .ok_or_else(|| Error::NotFound(scratch_dir.display().to_string()))?;
+    let io = |e| Error::io_at(source_path, e);
+    let file = store.prepare_verified_file(source_path, |file| {
+        from.rewind().map_err(io)?;
+        std::io::copy(&mut from, file).map_err(io)?;
+        file.set_modified(from.metadata().and_then(|m| m.modified()).map_err(io)?)
+            .map_err(io)?;
+        file.rewind().map_err(io)?;
+        let (got, n) = hash_audio(file, source_path)?;
+        let mark = ledger::handle_mark(source_path, file)?;
+        if got != sha || n != bytes || &mark != expected_mark {
+            return Err(Error::InvalidInput(format!(
+                "the audio for {} changed before it was saved",
+                source_path.display()
+            )));
+        }
+        Ok(mark)
+    })?;
+    Ok(PreparedAudio {
+        source_path: source_path.to_owned(),
+        source_identity,
+        file,
+    })
 }
 
 /// Move journal files of an import job's folder; defined in core so the
@@ -1153,6 +1719,40 @@ pub enum MoveState {
     SourceRemoved,
 }
 
+/// Physical file identity of a Move's original when the Move started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    pub len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<std::time::SystemTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+}
+
+impl SourceIdentity {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = fs::symlink_metadata(path).map_err(|e| Error::io_at(path, e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Error::Schema("expected a regular file".into()));
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (Some(meta.dev()), Some(meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (None, None);
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev,
+            ino,
+        })
+    }
+}
+
 /// `move.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MoveJournal {
@@ -1173,10 +1773,25 @@ pub struct MoveJournal {
     #[serde(default)]
     pub renamed: bool,
     pub state: MoveState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<TranscriptRevision>,
     /// The original's modification time, restored if the move is undone by
     /// copying (a forward copy does not keep it on every platform).
     #[serde(default)]
     pub modified: Option<std::time::SystemTime>,
+    /// Identity of the original when this version started the Move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<SourceIdentity>,
+    /// File mark of the original when this version started the Move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mark: Option<broscribe_core::ledger::Mark>,
+    /// Identity captured from the handle that supplied the staged bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_identity: Option<cleanup::FileIdentity>,
+    /// The attempt that started this Move ([`Job::move_attempt`]); absent
+    /// in journals of earlier builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 impl MoveJournal {
@@ -1204,13 +1819,43 @@ impl MoveJournal {
     }
 }
 
+/// A manifest/direct caller or worker must not attempt ordinary processing
+/// over an interrupted move that recovery could not settle.
+pub(crate) fn pending_move_recovery(queue: &Queue, id: &JobId) -> Result<Option<Error>> {
+    let path = queue.job_dir(id).join(MOVE_JOURNAL);
+    if !cleanup::present(&path).map_err(|e| move_inspection_failed(&path, e))? {
+        return Ok(None);
+    }
+    let message = match queue.get(id) {
+        Ok(job) => job.error,
+        Err(Error::NotFound(_)) => None,
+        Err(e) => return Err(move_inspection_failed(&path, e)),
+    };
+    Ok(Some(Error::Service {
+        code: cleanup::CANNOT_INSPECT,
+        message: message.unwrap_or_else(|| {
+            format!(
+                "The move recorded at {} is still pending. Try again after it has settled.",
+                path.display()
+            )
+        }),
+    }))
+}
+
 /// An interrupted move found by [`recover_moves`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MoveRecovery {
     pub source: PathBuf,
-    /// The meeting that owns the file when the move was completed.
+    /// The meeting that owns the imported audio after recovery.
     pub meeting_id: Option<MeetingId>,
+    #[serde(skip)]
+    pub publication: Option<TranscriptRevision>,
+    #[serde(skip)]
+    pub enrichment_allowed: bool,
     pub outcome: MoveOutcome,
+    /// Recovery finished the import and left the original in managed storage.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub source_kept_in_managed_storage: bool,
     /// Where the moved audio was kept ([`MoveOutcome::Conflict`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept: Option<PathBuf>,
@@ -1250,11 +1895,78 @@ fn duplicate_conflict_message(source: &Path, kept: &Path, id: &MeetingId) -> Str
 
 const MOVE_IT_OUT: &str = "move that file out of the library folder before importing it again";
 
-/// The audio a conflicted move kept in `job_dir` ([`MOVE_CONFLICT`]), while
-/// it is there.
-fn kept_conflict(root: &Path, job_dir: &Path) -> Option<PathBuf> {
-    let j = MoveJournal::load(root, job_dir, MOVE_CONFLICT).ok()?;
-    j.staged.is_file().then_some(j.staged)
+/// Reads a conflict receipt only when it describes the Move admitted by this job.
+fn conflict_receipt(root: &Path, job_dir: &Path, job: &Job) -> Result<Option<MoveJournal>> {
+    let path = job_dir.join(MOVE_CONFLICT);
+    if !cleanup::present(&path)? {
+        return Ok(None);
+    }
+    if !cleanup::regular_file(&path)? {
+        return Err(Error::AlreadyExists(format!(
+            "{} could not be verified for this Move",
+            path.display()
+        )));
+    }
+    let j = MoveJournal::load(root, job_dir, MOVE_CONFLICT)?;
+    check_job_move(job, job_dir, &j, &path)?;
+    Ok(Some(j))
+}
+
+/// Invariant: recovery settles or retires a Move journal or receipt only when
+/// it is this job's own Move: stamped by the attempt the job recorded as
+/// moving, for the job's audio, staged in its folder. Anything else (restored
+/// from another job or an earlier attempt) stays in place and is reported.
+/// Journals of earlier builds carry no stamp; on a job that never recorded a
+/// Move they fall back to the job's stored source (its stored handling may
+/// be missing in jobs of earlier builds).
+fn check_job_move(job: &Job, job_dir: &Path, j: &MoveJournal, path: &Path) -> Result<()> {
+    let same_attempt = match (&j.attempt, &job.move_attempt) {
+        (Some(journal), Some(job)) => journal == job,
+        (None, None) => job.input["path"].as_str().map(Path::new) == Some(j.source.as_path()),
+        _ => false,
+    };
+    let matches = same_attempt
+        && j.sha256 == job.key
+        && j.staged.strip_prefix(job_dir).is_ok_and(|rel| {
+            rel.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+        && job.keeps.as_ref().is_none_or(|kept| kept == &j.staged);
+    if matches {
+        return Ok(());
+    }
+    Err(Error::Service {
+        code: cleanup::CANNOT_INSPECT,
+        message: format!(
+            "{} records a different Move than this import's, so it was left in place and \
+             nothing was moved; move it out of the library folder to import this file again",
+            path.display()
+        ),
+    })
+}
+
+/// Fails `lease` after a move, keeping the conflicted audio on the job when
+/// there is one. A conflict that cannot be inspected fails without naming
+/// the file: its journal stays in the folder and keeps protecting it.
+fn fail_move(
+    env: &Env<'_>,
+    queue: &Queue,
+    lease: &LeaseHandle,
+    message: String,
+    preserve_attempts: bool,
+) -> Result<()> {
+    let kept = queue
+        .get(lease.id())
+        .and_then(|job| conflict_receipt(env.lib.root(), &lease.job_dir(), &job))
+        .and_then(|receipt| match receipt {
+            Some(j) if cleanup::regular_file(&j.staged)? => Ok(Some(j.staged)),
+            _ => Ok(None),
+        });
+    match kept {
+        Ok(Some(kept)) => lease.fail_keeping(env.lib, message, kept),
+        Ok(None) if !preserve_attempts => lease.fail(env.lib, message),
+        Ok(None) | Err(_) => lease.defer_move_recovery(env.lib, message),
+    }
 }
 
 /// Why an import source the library owns is refused ([`refuse_library_source`]):
@@ -1295,7 +2007,7 @@ fn refuse_library_source(env: &Env<'_>, path: &Path) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveOutcome {
-    /// The meeting was published: the original was removed.
+    /// The meeting was published and recovery settled the original.
     Completed,
     /// The meeting was not published: the file is back at its original
     /// place (or the extra copy is gone) and the job is marked failed.
@@ -1331,6 +2043,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Treat every move as cross-volume (copy, verify, delete).
     pub(crate) static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MOVE_LINK_DENIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MOVE_STAGE_PERSIST_UNSUPPORTED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static ASSERT_LOCK_FREE_ROOT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once just before a Move's original is unlinked.
+    static BEFORE_SOURCE_UNLINK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn assert_library_lock_free() -> Result<()> {
+    #[cfg(test)]
+    if let Some(root) = ASSERT_LOCK_FREE_ROOT.with(|cell| cell.borrow().clone()) {
+        broscribe_core::lock::LibraryLock::acquire(&root, std::time::Duration::ZERO).map_err(
+            |_| Error::Internal("library lock held during large-file hash or copy".into()),
+        )?;
+    }
+    Ok(())
 }
 
 fn move_failpoint(step: MoveStep) -> Result<()> {
@@ -1365,6 +2095,71 @@ fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+fn remove_owned_staging(root: &Path, job_dir: &Path, j: &MoveJournal) -> bool {
+    let (Some(mark), Some(identity)) = (&j.source_mark, j.staged_identity) else {
+        return false;
+    };
+    j.staged.parent() == Some(job_dir)
+        && cleanup::StoreRoot::open(root)
+            .ok()
+            .flatten()
+            .is_some_and(|store| {
+                store
+                    .remove_owned_file(&j.staged, mark, identity)
+                    .unwrap_or(false)
+            })
+}
+
+/// Reports what earlier attempts of this job left in its folder that this
+/// version cannot prove its own (a copy killed before its identity was
+/// recorded, or replaced since), as record jobs and move recovery do.
+pub(crate) fn report_kept_stages(env: &Env<'_>, lease: &LeaseHandle, words: &str) -> Result<()> {
+    let job = Queue::open(env.lib.root())?.get(lease.id())?;
+    let left = queue::unverified_staging(&job, &lease.job_dir())?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    if let Some(progress) = env.progress {
+        for item in &left {
+            progress.kept_audio(&item.path, &item.reason.words());
+        }
+    }
+    broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
+        env.lib,
+        words.into(),
+        &left,
+    )
+}
+
+fn report_move_left(
+    env: &Env<'_>,
+    j: &MoveJournal,
+    mut left: Vec<cleanup::LeftItem>,
+) -> Result<()> {
+    // Current copies use exclusive scratch. A derived .part name is never
+    // evidence that recovery owns the file that happens to be there.
+    let path = part_path(&j.staged);
+    if cleanup::present_or_unknown(&path) {
+        left.push(cleanup::LeftItem {
+            path,
+            reason: cleanup::Left::Unlisted,
+        });
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    if let Some(progress) = env.progress {
+        for item in &left {
+            progress.kept_audio(&item.path, &item.reason.words());
+        }
+    }
+    broscribe_core::activity::CleanupReceipt::RecordingRecovery.publish(
+        env.lib,
+        "Recovered an interrupted move.".into(),
+        &left,
+    )
+}
+
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1373,52 +2168,17 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Copies `from` to `to` through `<to>.part`, synced, then renamed. A failed
-/// copy removes its own `.part`.
-fn copy_synced(from: &Path, to: &Path) -> Result<()> {
-    let part = part_path(to);
-    let copied = (|| -> std::io::Result<()> {
-        let mut source = File::open(from)?;
-        let permissions = source.metadata()?.permissions();
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-            // Restrict access at creation: a reader opened before chmod
-            // would retain access to the private audio written afterward.
-            options.mode(permissions.mode());
-        }
-        let mut dest = options.open(&part)?;
-        // Keep the writable handle for sync_all: Windows cannot flush a
-        // read-only handle. Set the copied permissions before writing any
-        // content; even a read-only source remains flushable through dest.
-        dest.set_permissions(permissions)?;
-        std::io::copy(&mut source, &mut dest)?;
-        dest.sync_all()
-    })()
-    .map_err(|e| Error::io_at(&part, e))
-    .and_then(|()| fs::rename(&part, to).map_err(|e| Error::io_at(to, e)));
-    if let Err(error) = copied {
-        let _ = remove_if_exists(&part);
-        return Err(error);
-    }
-    if let Some(dir) = to.parent() {
-        fsutil::sync_dir(dir)?;
-    }
-    Ok(())
-}
-
 /// Journals the move, then brings the file into this attempt's staging path
-/// ([`staged_audio_path`]): a rename on the same volume, else a synced copy
-/// verified against `sha`. The original stays in place in the copy case.
+/// ([`staged_audio_path`]): a verified transfer on the same volume, else a
+/// synced copy verified against `sha`. The original stays in place in the
+/// copy case.
 ///
 /// Every journal write and the rename run under the library lock with the
 /// lease checked ([`LeaseHandle::commit`]): a holder that lost the job never
 /// journals over, nor moves the original away from, the attempt that took it
 /// over. A journal (or conflict) another attempt left is never overwritten:
-/// it is settled by recovery first. Only the cross-volume copy runs outside
-/// the lock, into this attempt's own file, which a failed verification removes.
+/// it is settled by recovery first. Full-file hashing and cross-volume copies
+/// run outside the lock; under the lock we re-check identity and mark.
 fn stage_move(
     env: &Env<'_>,
     lease: &LeaseHandle,
@@ -1426,9 +2186,27 @@ fn stage_move(
     sha: &str,
     bytes: u64,
     ext: &str,
-) -> Result<MoveJournal> {
+) -> Result<Option<MoveJournal>> {
     let root = env.lib.root();
     let job_dir = lease.job_dir();
+    let source_identity = SourceIdentity::read(source)?;
+    let mut opened = File::open(source).map_err(|e| Error::io_at(source, e))?;
+    let opened_identity = cleanup::FileIdentity::from_file(&opened).ok();
+    assert_library_lock_free()?;
+    let (got, n) = hash_audio(&mut opened, source)?;
+    if got != sha || n != bytes {
+        return Err(Error::InvalidInput(format!(
+            "{} changed during analysis; it stays in place",
+            source.display()
+        )));
+    }
+    let source_mark = ledger::handle_mark(source, &mut opened)?;
+    if SourceIdentity::read(source)? != source_identity {
+        return Err(Error::InvalidInput(format!(
+            "{} changed during analysis; it stays in place",
+            source.display()
+        )));
+    }
     let mut j = MoveJournal {
         source: source.to_owned(),
         staged: staged_audio_path(lease, ext),
@@ -1437,41 +2215,151 @@ fn stage_move(
         bytes,
         renamed: false,
         state: MoveState::Planned,
-        modified: fs::metadata(source).and_then(|m| m.modified()).ok(),
+        publication: None,
+        modified: source_identity.modified,
+        source_identity: Some(source_identity),
+        source_mark: Some(source_mark),
+        staged_identity: None,
+        attempt: Some(lease.token().to_owned()),
     };
-    lease.commit(env.lib, JobState::Running, |_, _| {
-        if [MOVE_JOURNAL, MOVE_CONFLICT]
-            .iter()
-            .any(|name| job_dir.join(name).exists())
+    lease.begin_move(env.lib)?;
+    let renamed = lease.commit(env.lib, JobState::Running, |_, _| {
+        // Check under the lease before writing a journal or placing into staging.
+        if env.lib.is_managed_media(source)? {
+            return Ok(None);
+        }
+        if cleanup::present_or_unknown(&j.staged) {
+            return Err(Error::AlreadyExists(j.staged.display().to_string()));
+        }
+        let mut current = File::open(source).map_err(|e| Error::io_at(source, e))?;
+        let current_identity = cleanup::FileIdentity::from_file(&current).ok();
+        let current_mark = ledger::handle_mark(source, &mut current)?;
+        if SourceIdentity::read(source).ok() != j.source_identity
+            || current_identity != opened_identity
+            || Some(&current_mark) != j.source_mark.as_ref()
         {
-            return Err(Error::AlreadyExists(format!(
-                "job {} holds an unsettled move; it is recovered before another starts",
-                lease.id()
+            return Err(Error::InvalidInput(format!(
+                "{} changed during analysis; it stays in place",
+                source.display()
             )));
         }
-        j.write(root, &job_dir)
+        j.write(root, &job_dir)?;
+        move_failpoint(MoveStep::Planned)?;
+        if force_copy() {
+            return Ok(Some(false));
+        }
+        let Some(identity) = current_identity else {
+            return Ok(Some(false));
+        };
+        let link = || {
+            #[cfg(test)]
+            if MOVE_LINK_DENIED.replace(false) {
+                return Err(if cfg!(unix) {
+                    std::io::Error::from_raw_os_error(1) // EPERM
+                } else {
+                    ErrorKind::PermissionDenied.into()
+                });
+            }
+            fs::hard_link(source, &j.staged)
+        };
+        match link() {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = remove_if_exists(&job_dir.join(MOVE_JOURNAL));
+                return Err(Error::AlreadyExists(j.staged.display().to_string()));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::CrossesDevices
+                        | ErrorKind::Unsupported
+                        | ErrorKind::InvalidInput
+                        | ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(Some(false));
+            }
+            Err(e) => return Err(Error::io_at(source, e)),
+        }
+        j.staged_identity = Some(identity);
+        fsutil::sync_dir(&job_dir)?;
+        j.write(root, &job_dir)?;
+        let parent = source.parent().expect("move source parent");
+        let store = cleanup::StoreRoot::open(parent)?
+            .ok_or_else(|| Error::NotFound(parent.display().to_string()))?;
+        if open_named_audio(&j.staged, identity).is_err()
+            || SourceIdentity::read(source).ok() != j.source_identity
+            || !store.remove_owned_file(
+                source,
+                j.source_mark.as_ref().expect("move source mark"),
+                identity,
+            )?
+        {
+            return Err(Error::Internal(format!(
+                "{} changed during move staging; left in place",
+                source.display()
+            )));
+        }
+        fsutil::sync_dir(parent)?;
+        move_failpoint(MoveStep::Transferred)?;
+        j.renamed = true;
+        j.state = MoveState::Verified;
+        j.write(root, &job_dir)?;
+        Ok(Some(true))
     })?;
-    move_failpoint(MoveStep::Planned)?;
-    let renamed = !force_copy()
-        && lease.commit(env.lib, JobState::Running, |_, _| {
-            match fs::rename(source, &j.staged) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::CrossesDevices => return Ok(false),
-                Err(e) => return Err(Error::io_at(source, e)),
-            }
-            fsutil::sync_dir(&job_dir)?;
-            if let Some(dir) = source.parent() {
-                fsutil::sync_dir(dir)?;
-            }
-            move_failpoint(MoveStep::Transferred)?;
-            // A rename keeps the content.
-            j.renamed = true;
-            j.state = MoveState::Verified;
-            j.write(root, &job_dir)?;
-            Ok(true)
-        })?;
+    let Some(renamed) = renamed else {
+        return Ok(None);
+    };
     if !renamed {
-        copy_synced(source, &j.staged)?;
+        let staged = j.staged.clone();
+        let store = cleanup::StoreRoot::open(&job_dir)?
+            .ok_or_else(|| Error::NotFound(job_dir.display().to_string()))?;
+        assert_library_lock_free()?;
+        let mut prepared = store.prepare_verified_file(&staged, |file| {
+            let io = |e| Error::io_at(&staged, e);
+            let mut from = File::open(source).map_err(|e| Error::io_at(source, e))?;
+            let meta = from.metadata().map_err(|e| Error::io_at(source, e))?;
+            file.set_permissions(meta.permissions()).map_err(io)?;
+            std::io::copy(&mut from, file).map_err(io)?;
+            if let Ok(modified) = meta.modified() {
+                file.set_modified(modified).map_err(io)?;
+            }
+            file.rewind().map_err(io)?;
+            let mark = ledger::handle_mark(&staged, file)?;
+            j.staged_identity = Some(cleanup::FileIdentity::from_file(file).map_err(io)?);
+            lease.commit(env.lib, JobState::Running, |_, _| j.write(root, &job_dir))?;
+            Ok(mark)
+        })?;
+        let published = {
+            #[cfg(test)]
+            let unsupported = MOVE_STAGE_PERSIST_UNSUPPORTED.replace(false);
+            #[cfg(not(test))]
+            let unsupported = false;
+            if unsupported {
+                prepared.publish_with(&store, &staged, |file, _| {
+                    Err(tempfile::PersistError {
+                        error: ErrorKind::Unsupported.into(),
+                        file,
+                    })
+                })?
+            } else {
+                // A Move may copy the source's read-only attribute. Keep this
+                // one-shot stage writable so it can be removed after commit.
+                prepared.publish_with(&store, &staged, |file, path| file.persist_noclobber(path))?
+            }
+        };
+        let Some(identity) = published else {
+            return Err(Error::AlreadyExists(staged.display().to_string()));
+        };
+        if j.staged_identity != Some(identity) {
+            j.staged_identity = Some(identity);
+            if let Err(error) =
+                lease.commit(env.lib, JobState::Running, |_, _| j.write(root, &job_dir))
+            {
+                remove_owned_staging(root, &job_dir, &j);
+                return Err(error);
+            }
+        }
         move_failpoint(MoveStep::Transferred)?;
         let journaled = lease.commit(env.lib, JobState::Running, |_, _| {
             j.state = MoveState::Copied;
@@ -1479,19 +2367,21 @@ fn stage_move(
         });
         if let Err(error) = journaled {
             // This attempt's own copy; the original is still in place.
-            let _ = remove_if_exists(&j.staged);
+            remove_owned_staging(root, &job_dir, &j);
             return Err(error);
         }
         move_failpoint(MoveStep::Copied)?;
+        assert_library_lock_free()?;
         let verified = file_sha256(&j.staged).is_ok_and(|(got, n)| got == sha && n == bytes);
         if !verified {
-            remove_if_exists(&j.staged)?;
             // Its journal goes too, while this attempt still holds the job
             // and the journal is still the one naming its copy.
             let staged = j.staged.clone();
             let _ = lease.commit(env.lib, JobState::Running, |_, _| {
                 match MoveJournal::load(root, &job_dir, MOVE_JOURNAL) {
-                    Ok(current) if current.staged == staged => {
+                    Ok(current)
+                        if current.staged == staged && remove_owned_staging(root, &job_dir, &j) =>
+                    {
                         remove_if_exists(&job_dir.join(MOVE_JOURNAL))
                     }
                     _ => Ok(()),
@@ -1508,103 +2398,398 @@ fn stage_move(
         })?;
     }
     move_failpoint(MoveStep::Verified)?;
-    Ok(j)
+    Ok(Some(j))
 }
 
-/// Whether `path` holds exactly this content (SHA-256 and size).
-fn holds_content(path: &Path, sha: &str, bytes: u64) -> bool {
-    file_sha256(path).is_ok_and(|(got, n)| got == sha && n == bytes)
+/// Whether `path` holds exactly this content (SHA-256 and size). An
+/// inspection failure leaves the move journal pending.
+fn holds_content(path: &Path, sha: &str, bytes: u64) -> Result<bool> {
+    assert_library_lock_free()?;
+    if !cleanup::regular_file(path).map_err(|e| move_inspection_failed(path, e))? {
+        return Err(move_inspection_failed(
+            path,
+            Error::Schema("expected a regular file".into()),
+        ));
+    }
+    let (got, n) = file_sha256(path).map_err(|e| move_inspection_failed(path, e))?;
+    Ok(got == sha && n == bytes)
 }
 
-/// After publishing: deletes the original of a copied move only when the
-/// meeting's file hashes to the imported content (a same-size but damaged
-/// copy never counts) and the original still has it; otherwise keeps it.
-/// Then the move is settled: once its audio has left the job folder nothing
-/// there is anyone's only copy, so the journal goes and the finished job's
-/// folder can be removed. Audio still in the job folder keeps its journal
-/// (`source_removed`), which protects it. Run it under the move's lease.
-fn finish_source(env: &Env<'_>, j: &mut MoveJournal, job_dir: &Path) -> Result<()> {
-    if j.state != MoveState::SourceRemoved && !j.renamed && j.source.exists() {
-        let placed = j
-            .dest
-            .as_deref()
-            .is_some_and(|d| holds_content(d, &j.sha256, j.bytes));
-        if !placed {
-            env.say(format_args!(
-                "{}: left in place (the library's copy could not be verified)",
-                j.source.display()
-            ));
-        } else if holds_content(&j.source, &j.sha256, j.bytes) {
-            fs::remove_file(&j.source).map_err(|e| Error::io_at(&j.source, e))?;
-            if let Some(dir) = j.source.parent() {
-                fsutil::sync_dir(dir)?;
+fn move_inspection_failed(path: &Path, cause: Error) -> Error {
+    Error::Service {
+        code: cleanup::CANNOT_INSPECT,
+        message: format!(
+            "{} could not be checked ({cause}); the move is not finished. Fix access to it \
+                    and retry at the next import or worker start.",
+            path.display()
+        ),
+    }
+}
+
+struct VerifiedFinish {
+    dest: PathBuf,
+    dest_version: cleanup::FileVersion,
+    source_matches: bool,
+}
+
+/// The version of the regular file at `path` now.
+fn current_version(path: &Path) -> Result<(File, cleanup::FileVersion)> {
+    let fail = |e| move_inspection_failed(path, e);
+    if !cleanup::regular_file(path).map_err(fail)? {
+        return Err(fail(Error::Schema("expected a regular file".into())));
+    }
+    let f = File::open(path).map_err(|e| fail(Error::io_at(path, e)))?;
+    let version = cleanup::FileVersion::from_file(&f).map_err(|e| fail(Error::io_at(path, e)))?;
+    Ok((f, version))
+}
+
+fn dest_changed(dest: &Path) -> Error {
+    move_inspection_failed(
+        dest,
+        Error::Schema("published move destination does not match the moved audio".into()),
+    )
+}
+
+/// The version `dest` kept across a full read that matched the moved audio.
+fn verified_dest_version(dest: &Path, sha: &str, bytes: u64) -> Result<cleanup::FileVersion> {
+    for _ in 0..2 {
+        let (mut f, version) = current_version(dest)?;
+        let (got, n) = hash_audio(&mut f, dest).map_err(|e| move_inspection_failed(dest, e))?;
+        let after = cleanup::FileVersion::from_file(&f)
+            .map_err(|e| move_inspection_failed(dest, e.into()))?;
+        if got != sha || n != bytes {
+            break;
+        }
+        if after == version {
+            return Ok(version);
+        }
+    }
+    Err(dest_changed(dest))
+}
+
+fn verify_finish_inputs(env: &Env<'_>, j: &MoveJournal) -> Result<VerifiedFinish> {
+    assert_library_lock_free()?;
+    let dest = j.dest.as_deref().ok_or_else(|| {
+        move_inspection_failed(
+            &j.source,
+            Error::Schema("published move has no destination".into()),
+        )
+    })?;
+    let dest_version = verified_dest_version(dest, &j.sha256, j.bytes)?;
+    let check_src = j.state != MoveState::SourceRemoved
+        && !j.renamed
+        && cleanup::present(&j.source).map_err(|e| move_inspection_failed(&j.source, e))?
+        && !env
+            .lib
+            .is_managed_media(&j.source)
+            .map_err(|e| move_inspection_failed(&j.source, e))?;
+    Ok(VerifiedFinish {
+        dest: dest.to_owned(),
+        dest_version,
+        source_matches: check_src && holds_content(&j.source, &j.sha256, j.bytes)?,
+    })
+}
+
+/// After publishing a move, verifies the destination recording against the
+/// saved digest before clearing the journal. For copied moves, keeps managed
+/// sources and verifies other originals before removing them. The original
+/// goes only while the destination still has the version its full digest
+/// matched; any later write leaves the original and the journal for retry.
+fn finish_source(
+    env: &Env<'_>,
+    j: &mut MoveJournal,
+    job_dir: &Path,
+    verified: Option<&VerifiedFinish>,
+) -> Result<bool> {
+    let dest = j.dest.as_deref().ok_or_else(|| {
+        move_inspection_failed(
+            &j.source,
+            Error::Schema("published move has no destination".into()),
+        )
+    })?;
+    let mut version = match verified {
+        Some(v) if v.dest == dest => v.dest_version,
+        _ => verified_dest_version(dest, &j.sha256, j.bytes)?,
+    };
+    let mut still_placed = || -> Result<()> {
+        if current_version(dest)?.1 != version {
+            // Sync clients can change the version by touching metadata alone.
+            version = verified_dest_version(dest, &j.sha256, j.bytes)?;
+            if current_version(dest)?.1 != version {
+                return Err(dest_changed(dest));
             }
-        } else {
+        }
+        Ok(())
+    };
+    still_placed()?;
+    let due = j.state != MoveState::SourceRemoved && !j.renamed;
+    let present =
+        due && cleanup::present(&j.source).map_err(|e| move_inspection_failed(&j.source, e))?;
+    let source_kept = present
+        && env
+            .lib
+            .is_managed_media(&j.source)
+            .map_err(|e| move_inspection_failed(&j.source, e))?;
+    if source_kept {
+        if let Some(progress) = env.progress {
+            progress.kept_audio(&j.source, "The original stayed in BroScribe storage.");
+        }
+    } else if present {
+        let original_matches = match verified {
+            Some(v) => v.source_matches,
+            None => holds_content(&j.source, &j.sha256, j.bytes)?,
+        };
+        let verified_unlink = (|| -> Result<bool> {
+            let (Some(expected_id), Some(expected_mark)) = (&j.source_identity, &j.source_mark)
+            else {
+                return Ok(false);
+            };
+            if !original_matches {
+                return Ok(false);
+            }
+            let matches_identity = || -> Result<bool> {
+                match SourceIdentity::read(&j.source) {
+                    Ok(current) => Ok(&current == expected_id),
+                    Err(Error::Schema(_)) => Ok(false),
+                    Err(e) => Err(move_inspection_failed(&j.source, e)),
+                }
+            };
+            if !matches_identity()? {
+                return Ok(false);
+            }
+            let Some(parent) = j.source.parent() else {
+                return Ok(false);
+            };
+            let Some(store) = cleanup::StoreRoot::open(parent)? else {
+                return Ok(false);
+            };
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_SOURCE_UNLINK.with_borrow_mut(Option::take) {
+                hook();
+            }
+            // Re-verify both files immediately before the bound marked unlink.
+            still_placed()?;
+            if !matches_identity()? {
+                return Ok(false);
+            }
+            match store.remove_file(&j.source, expected_mark) {
+                Ok(true) => {
+                    fsutil::sync_dir(parent)?;
+                    Ok(true)
+                }
+                Ok(false) | Err(_) => Ok(false),
+            }
+        })()?;
+        if !verified_unlink {
+            let reason =
+                "The original changed or lacked a current identity mark, so it was left in place.";
+            if let Some(progress) = env.progress {
+                progress.kept_audio(&j.source, reason);
+            }
             env.say(format_args!(
-                "{}: left in place (it differs from the library's copy)",
+                "{}: left in place ({reason})",
                 j.source.display()
             ));
         }
     }
     move_failpoint(MoveStep::SourceDeleted)?;
     j.state = MoveState::SourceRemoved;
-    if j.staged.exists() {
-        return j.write(env.lib.root(), job_dir);
+    let mut left = Vec::new();
+    // Audio still in the job folder (or a folder that cannot be looked at)
+    // keeps its journal.
+    if cleanup::present(&j.staged).map_err(|e| move_inspection_failed(&j.staged, e))? {
+        left.push(cleanup::LeftItem {
+            path: j.staged.clone(),
+            reason: cleanup::Left::Unlisted,
+        });
+        j.write(env.lib.root(), job_dir)?;
+    } else {
+        remove_if_exists(&job_dir.join(MOVE_JOURNAL))?;
+        fsutil::sync_dir(job_dir)?;
     }
-    remove_if_exists(&part_path(&j.staged))?;
-    remove_if_exists(&job_dir.join(MOVE_JOURNAL))?;
-    fsutil::sync_dir(job_dir)?;
-    Ok(())
+    report_move_left(env, j, left)?;
+    Ok(source_kept)
 }
 
-/// Undoes an unpublished move: a file already placed in a meeting folder
-/// without `meeting.json` goes back to the job folder (and the empty folder
-/// is removed); a renamed original goes back to its place; a copy is
-/// deleted. Removes the journal. When another file now holds the original
-/// path, nothing is overwritten: the staged audio stays, the journal becomes
-/// [`MOVE_CONFLICT`] and the staged path is returned.
-fn rollback_move(j: &MoveJournal, job_dir: &Path) -> Result<Option<PathBuf>> {
-    if let Some(dest) = &j.dest
-        && !j.staged.exists()
-        && dest.is_file()
-        && let Some(meeting_dir) = dest.parent()
-        && !meeting_dir.join(paths::MEETING_JSON).exists()
-    {
-        fs::rename(dest, &j.staged).map_err(|e| Error::io_at(dest, e))?;
-        let _ = fs::remove_dir(meeting_dir);
+fn protected_move_audio(path: &Path, reason: ReferenceProtection) -> Error {
+    Error::Service {
+        code: cleanup::CANNOT_INSPECT,
+        message: format!("{} stays in place. {}", path.display(), reason.message()),
     }
-    if j.staged.exists() {
-        // The original (still there after a copy, or already linked back by
-        // an interrupted restore) makes the staged file redundant.
-        let source_matches = j.source.is_file() && holds_content(&j.source, &j.sha256, j.bytes);
-        if source_matches {
-            remove_if_exists(&j.staged)?;
-        } else if !restore_staged(j)? {
-            let conflict = job_dir.join(MOVE_CONFLICT);
-            fs::rename(job_dir.join(MOVE_JOURNAL), &conflict)
-                .map_err(|e| Error::io_at(&conflict, e))?;
-            fsutil::sync_dir(job_dir)?;
-            return Ok(Some(j.staged.clone()));
+}
+
+/// Undoes an unpublished move. Placed audio restores the original by copy
+/// and is removed only with this version's matching meeting ledger mark.
+/// Removes the journal. If the original path
+/// now holds a different file, the staged audio stays, the journal becomes
+/// [`MOVE_CONFLICT`] and the staged path is returned.
+fn rollback_move(env: &Env<'_>, j: &MoveJournal, job_dir: &Path) -> Result<Option<PathBuf>> {
+    let legacy_job = match fsutil::read_json::<broscribe_core::queue::Job>(
+        &job_dir.join(broscribe_core::queue::JOB_JSON),
+    ) {
+        Ok(job) => !job.owned_staging,
+        Err(Error::NotFound(_)) => true,
+        Err(error) => return Err(move_inspection_failed(job_dir, error)),
+    };
+    let references = RecordingReferences::read(env.lib.root());
+    let keep = |path: &Path| {
+        if legacy_job {
+            if let Some(progress) = env.progress {
+                progress.kept_audio(path, broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE);
+            }
+            return Ok(true);
+        }
+        match references.protection(path, false) {
+            Some(ReferenceProtection::Shared) => {
+                if let Some(progress) = env.progress {
+                    progress.kept_audio(path, ReferenceProtection::Shared.message());
+                }
+                Ok(true)
+            }
+            Some(reason) => Err(protected_move_audio(path, reason)),
+            None => Ok(false),
+        }
+    };
+    let mut left = Vec::new();
+    let staged_present =
+        cleanup::present(&j.staged).map_err(|e| move_inspection_failed(&j.staged, e))?;
+    let source_matches = || -> Result<bool> {
+        Ok(
+            cleanup::regular_file(&j.source).map_err(|e| move_inspection_failed(&j.source, e))?
+                && holds_content(&j.source, &j.sha256, j.bytes)?,
+        )
+    };
+    if !staged_present && !source_matches()? {
+        let dest = match &j.dest {
+            Some(dest)
+                if cleanup::regular_file(dest).map_err(|e| move_inspection_failed(dest, e))? =>
+            {
+                dest
+            }
+            _ => {
+                return Err(move_inspection_failed(
+                    &j.source,
+                    Error::NotFound("no verified copy is available to put back".into()),
+                ));
+            }
+        };
+        let restore = MoveJournal {
+            staged: dest.clone(),
+            ..j.clone()
+        };
+        if !restore_staged(&restore, true)? {
+            return Err(Error::AlreadyExists(conflict_message(&j.source, dest)));
         }
     }
-    remove_if_exists(&part_path(&j.staged))?;
+    if let Some(dest) = &j.dest
+        && cleanup::regular_file(dest).map_err(|e| move_inspection_failed(dest, e))?
+        && let Some(meeting_dir) = dest.parent()
+        && !cleanup::present(&meeting_dir.join(paths::MEETING_JSON))
+            .map_err(|e| move_inspection_failed(meeting_dir, e))?
+    {
+        use broscribe_core::ledger::{Kind, Owner, Store};
+        let mark = (!legacy_job && references.protection(dest, false).is_none())
+            .then(|| broscribe_core::lifecycle::meeting_id_of_folder(meeting_dir))
+            .flatten()
+            .and_then(|id| {
+                Store::library(env.lib.root()).current_mark(
+                    &Owner::Meeting(id),
+                    dest,
+                    Kind::Recording,
+                )
+            });
+        if let Some(mark) = &mark
+            && (!staged_present || holds_content(&j.staged, &j.sha256, j.bytes).unwrap_or(false))
+            && holds_content(dest, &j.sha256, j.bytes)?
+            && let Some(root) = cleanup::StoreRoot::open(env.lib.root())?
+            && root.remove_file(dest, mark).unwrap_or(false)
+        {
+            let _ = fs::remove_dir(meeting_dir);
+        } else {
+            left.push(cleanup::LeftItem {
+                path: dest.clone(),
+                reason: if legacy_job {
+                    cleanup::Left::LegacyAudio
+                } else if mark.is_some() {
+                    cleanup::Left::Changed
+                } else {
+                    cleanup::Left::Unlisted
+                },
+            });
+        }
+    }
+    if staged_present {
+        let keep_staged = keep(&j.staged)?;
+        // The original (still there after a copy, or already linked back by
+        // an interrupted restore) makes the staged file redundant.
+        if !source_matches()? && !restore_staged(j, keep_staged)? {
+            if keep_staged {
+                return Err(protected_move_audio(&j.staged, ReferenceProtection::Shared));
+            }
+            publish_conflict_receipt(job_dir)?;
+            report_move_left(env, j, left)?;
+            return Ok(Some(j.staged.clone()));
+        }
+        if !keep_staged && !remove_owned_staging(env.lib.root(), job_dir, j) {
+            left.push(cleanup::LeftItem {
+                path: j.staged.clone(),
+                reason: if j.staged_identity.is_some() {
+                    cleanup::Left::Changed
+                } else {
+                    cleanup::Left::Unlisted
+                },
+            });
+        }
+    }
+    report_move_left(env, j, left)?;
     remove_if_exists(&job_dir.join(MOVE_JOURNAL))?;
     Ok(None)
+}
+
+/// Turns the active journal into [`MOVE_CONFLICT`] without ever replacing a
+/// receipt already there (the journal then stays retryable), unless that
+/// receipt is this journal's own copy from an interrupted attempt.
+fn publish_conflict_receipt(job_dir: &Path) -> Result<()> {
+    let conflict = job_dir.join(MOVE_CONFLICT);
+    let journal = job_dir.join(MOVE_JOURNAL);
+    let bytes = fs::read(&journal).map_err(|e| Error::io_at(&journal, e))?;
+    match fsutil::write_atomic_checked(&conflict, &bytes, || {
+        ledger::check_file_write(&conflict, None)
+    }) {
+        Err(Error::AlreadyExists(_))
+            if cleanup::regular_file(&conflict)?
+                && fs::read(&conflict).is_ok_and(|c| c == bytes) => {}
+        result => result?,
+    }
+    remove_if_exists(&journal)?;
+    fsutil::sync_dir(job_dir)
 }
 
 /// Puts the staged file back at the original path without ever replacing
 /// a file there; `false` when one is there. On the same volume a hard link
 /// (atomic, keeps the file's metadata); otherwise a verified copy with the
-/// original modification time, linked into place. The staged file is
-/// removed once the original is back.
-fn restore_staged(j: &MoveJournal) -> Result<bool> {
-    if j.renamed {
+/// original modification time, published without replacing a file. A shared stage gets a
+/// separate copy so later edits of the restored original cannot change it.
+fn restore_staged(j: &MoveJournal, keep_staged: bool) -> Result<bool> {
+    if j.renamed
+        && !keep_staged
+        && j.staged_identity.is_some_and(|expected| {
+            File::open(&j.staged)
+                .and_then(|file| cleanup::FileIdentity::from_file(&file))
+                .is_ok_and(|current| current == expected)
+        })
+    {
+        if !holds_content(&j.staged, &j.sha256, j.bytes)? {
+            return Err(Error::Schema(format!(
+                "{} differs from the original recording. The staged file stays in place.",
+                j.staged.display()
+            )));
+        }
         match fs::hard_link(&j.staged, &j.source) {
             Ok(()) => {
                 if let Some(dir) = j.source.parent() {
                     fsutil::sync_dir(dir)?;
                 }
-                remove_if_exists(&j.staged)?;
                 return Ok(true);
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
@@ -1612,59 +2797,59 @@ fn restore_staged(j: &MoveJournal) -> Result<bool> {
             Err(_) => {}
         }
     }
-    let part = restore_part_path(&j.source)?;
-    let restored = copy_back(j, &part);
-    let _ = fs::remove_file(&part);
-    if restored? {
-        if let Some(dir) = j.source.parent() {
-            fsutil::sync_dir(dir)?;
-        }
-        remove_if_exists(&j.staged)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// `<dir>/.<name>.broscribe-restore`, beside the original.
-fn restore_part_path(source: &Path) -> Result<PathBuf> {
-    let (Some(dir), Some(name)) = (source.parent(), source.file_name()) else {
+    let Some(dir) = j.source.parent().filter(|_| j.source.file_name().is_some()) else {
         return Err(Error::InvalidInput(format!(
             "cannot restore to {}",
-            source.display()
+            j.source.display()
         )));
     };
-    let mut part = std::ffi::OsString::from(".");
-    part.push(name);
-    part.push(".broscribe-restore");
-    Ok(dir.join(part))
+    let part = tempfile::Builder::new()
+        .prefix(".broscribe-restore-")
+        .rand_bytes(16)
+        .tempfile_in(dir)
+        // The temporary name changes on every retry. Report the folder the
+        // user can restore, keeping the recovery error stable.
+        .map_err(|e| Error::io_at(dir, e.kind().into()))?;
+    let restored = copy_back(j, part)?;
+    if restored {
+        fsutil::sync_dir(dir)?;
+    }
+    Ok(restored)
 }
 
-/// Copies the staged file to `part` (synced, verified, original mtime) and
-/// links it to the original path; `false` when a file is already there.
-fn copy_back(j: &MoveJournal, part: &Path) -> Result<bool> {
-    let mut from = File::open(&j.staged).map_err(|e| Error::io_at(&j.staged, e))?;
+/// Copies and verifies the staged audio through the exclusive scratch handle.
+/// Restores it at the original path if the path is still free.
+fn copy_back(j: &MoveJournal, mut scratch: tempfile::NamedTempFile) -> Result<bool> {
+    let mut from = File::open(&j.staged)
+        .map_err(|e| move_inspection_failed(&j.staged, Error::io_at(&j.staged, e)))?;
     let modified = j
         .modified
         .or_else(|| from.metadata().and_then(|m| m.modified()).ok());
-    let mut to = File::create(part).map_err(|e| Error::io_at(part, e))?;
-    std::io::copy(&mut from, &mut to).map_err(|e| Error::io_at(part, e))?;
+    let source = &j.source;
+    let to = scratch.as_file_mut();
+    std::io::copy(&mut from, to)
+        .map_err(|e| move_inspection_failed(source, Error::io_at(source, e)))?;
     if let Some(t) = modified {
-        to.set_modified(t).map_err(|e| Error::io_at(part, e))?;
+        to.set_modified(t).map_err(|e| Error::io_at(source, e))?;
     }
-    to.sync_all().map_err(|e| Error::io_at(part, e))?;
-    drop(to);
-    if file_sha256(part)? != (j.sha256.clone(), j.bytes) {
+    broscribe_core::fsutil::sync_file(to).map_err(|e| Error::io_at(source, e))?;
+    to.rewind().map_err(|e| Error::io_at(source, e))?;
+    let (hash, bytes) = hash_audio(to, source).map_err(|e| move_inspection_failed(source, e))?;
+    if hash != j.sha256 || bytes != j.bytes {
         return Err(Error::Internal(format!(
-            "the restored copy of {} failed verification; it stays in the job folder",
-            j.source.display()
+            "the restored copy of {} failed verification. The file at {} stays in place.",
+            j.source.display(),
+            j.staged.display()
         )));
     }
-    match fs::hard_link(part, &j.source) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => {
-            // No hard links on this volume: create the original anew, never
-            // over an existing file.
+    match scratch.persist_noclobber(&j.source) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(mut e) => {
+            // Exclusive publication is unavailable here. Copy from the
+            // verified handle into a newly created original.
+            let from = e.file.as_file_mut();
+            from.rewind().map_err(|e| Error::io_at(source, e))?;
             let mut out = match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1674,13 +2859,12 @@ fn copy_back(j: &MoveJournal, part: &Path) -> Result<bool> {
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
                 Err(e) => return Err(Error::io_at(&j.source, e)),
             };
-            let mut from = File::open(part).map_err(|e| Error::io_at(part, e))?;
-            std::io::copy(&mut from, &mut out).map_err(|e| Error::io_at(&j.source, e))?;
+            std::io::copy(from, &mut out).map_err(|e| Error::io_at(&j.source, e))?;
             if let Some(t) = modified {
                 out.set_modified(t)
                     .map_err(|e| Error::io_at(&j.source, e))?;
             }
-            out.sync_all().map_err(|e| Error::io_at(&j.source, e))?;
+            broscribe_core::fsutil::sync_file(&out).map_err(|e| Error::io_at(&j.source, e))?;
             Ok(true)
         }
     }
@@ -1694,43 +2878,84 @@ fn copy_back(j: &MoveJournal, part: &Path) -> Result<bool> {
 /// the job never settles (or races) the move of the attempt that took it
 /// over, and no takeover can start while this one settles.
 fn settle_move(env: &Env<'_>, lease: &LeaseHandle, folder: bool) -> Result<Option<MoveRecovery>> {
-    lease.commit(env.lib, JobState::Running, |_, job_dir| {
-        settle_held_move(env, job_dir, folder)
+    lease.commit(env.lib, JobState::Running, |tx, job_dir| {
+        // As stored now: this attempt may have stamped its own Move since its claim.
+        let job = Queue::open(env.lib.root())?.get(lease.id())?;
+        settle_held_move(env, tx, &job, job_dir, folder)
     })
 }
 
-fn settle_held_move(env: &Env<'_>, job_dir: &Path, folder: bool) -> Result<Option<MoveRecovery>> {
+fn settle_held_move(
+    env: &Env<'_>,
+    tx: &WriteTx<'_>,
+    job: &Job,
+    job_dir: &Path,
+    folder: bool,
+) -> Result<Option<MoveRecovery>> {
+    let path = job_dir.join(MOVE_JOURNAL);
     let mut j = match MoveJournal::load(env.lib.root(), job_dir, MOVE_JOURNAL) {
         Ok(j) => j,
         Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(e) => return Err(move_inspection_failed(&path, e)),
     };
-    let published = find_meeting_by_sha(env.lib, &j.sha256, j.bytes)?.filter(|m| {
-        m.recording.as_ref().is_some_and(|r| {
-            r.handling == Handling::Move && r.original_path.as_deref() == Some(j.source.as_path())
-        })
-    });
+    check_job_move(job, job_dir, &j, &path)?;
+    let published = find_meeting_by_sha(env.lib, &j.sha256, j.bytes)
+        .map_err(|e| move_inspection_failed(env.lib.root(), e))?
+        .filter(|m| {
+            m.recording.as_ref().is_some_and(|r| {
+                r.handling == Handling::Move
+                    && r.original_path.as_deref() == Some(j.source.as_path())
+            })
+        });
     match published {
         Some(m) => {
-            finish_source(env, &mut j, job_dir)?;
+            // Keep the move journal retryable if finalization would refuse the folder.
+            let dir = tx.meeting_dir(&m.id)?;
+            let dest = m
+                .recording
+                .as_ref()
+                .filter(|r| {
+                    r.state == RecordingState::Available
+                        && r.path.components().count() == 1
+                        && matches!(
+                            r.path.components().next(),
+                            Some(std::path::Component::Normal(_))
+                        )
+                })
+                .map(|r| dir.join(&r.path))
+                .ok_or_else(|| {
+                    move_inspection_failed(
+                        &dir,
+                        Error::Schema("published move has no destination recording".into()),
+                    )
+                })?;
+            j.dest = Some(dest);
+            let publication = j.publication.clone();
+            let source_kept_in_managed_storage = finish_source(env, &mut j, job_dir, None)?;
             Ok(Some(MoveRecovery {
                 source: j.source,
+                enrichment_allowed: publication.is_some(),
+                publication,
                 meeting_id: Some(m.id),
                 outcome: MoveOutcome::Completed,
+                source_kept_in_managed_storage,
                 kept: None,
                 folder,
             }))
         }
         None => {
-            let kept = rollback_move(&j, job_dir)?;
+            let kept = rollback_move(env, &j, job_dir)?;
             Ok(Some(MoveRecovery {
                 source: j.source,
                 meeting_id: None,
+                publication: None,
+                enrichment_allowed: false,
                 outcome: if kept.is_some() {
                     MoveOutcome::Conflict
                 } else {
                     MoveOutcome::RolledBack
                 },
+                source_kept_in_managed_storage: false,
                 kept,
                 folder,
             }))
@@ -1747,56 +2972,107 @@ fn settle_held_move(env: &Env<'_>, job_dir: &Path, folder: bool) -> Result<Optio
 /// ([`broscribe_core::queue::Job::keeps`]), also when a crash (or an older
 /// build) left that unrecorded.
 pub fn recover_moves(env: &Env<'_>) -> Result<Vec<MoveRecovery>> {
+    recover_moves_preserving(env, None)
+}
+
+fn recover_moves_preserving(env: &Env<'_>, source: Option<&Path>) -> Result<Vec<MoveRecovery>> {
     let queue = Queue::open(env.lib.root())?;
     let mut out = Vec::new();
     for job in queue.list(IMPORT_KIND)? {
+        if !env.lib.can_run_job(&job) {
+            continue;
+        }
         let dir = queue.job_dir(&job.id);
-        match kept_conflict(env.lib.root(), &dir) {
-            Some(kept) if job.keeps.is_none() => {
-                if let Ok(j) = MoveJournal::load(env.lib.root(), &dir, MOVE_CONFLICT) {
-                    let message = conflict_message(&j.source, &kept);
+        let conflict = conflict_receipt(env.lib.root(), &dir, &job).and_then(|receipt| {
+            receipt
+                .map(|j| cleanup::present(&j.staged).map(|present| (j, present)))
+                .transpose()
+        });
+        // A crash between publishing this Move's receipt and retiring its
+        // journal leaves both: an identical journal finishes retiring, a
+        // differing one stays (and keeps the job pending).
+        if let Ok(Some(_)) = &conflict
+            && cleanup::present_or_unknown(&dir.join(MOVE_JOURNAL))
+            && let Err(error) = env.lib.write(|_| publish_conflict_receipt(&dir))
+        {
+            env.say(format_args!(
+                "job {}: left the Move journal in place ({error})",
+                job.id
+            ));
+        }
+        match conflict {
+            Err(error) => {
+                tracing::warn!(job = %job.id, code = error.code(), "unverified Move conflict receipt left in place");
+                env.say(format_args!(
+                    "job {}: left the Move conflict receipt in place ({error})",
+                    job.id
+                ));
+                continue;
+            }
+            Ok(Some((j, true))) => {
+                if job.keeps.is_none() && cleanup::regular_file(&j.staged)? {
+                    let message = conflict_message(&j.source, &j.staged);
                     if env.lib.write(|tx| {
-                        queue.keep_file(tx, &job.id, kept.clone(), message.clone(), env.probe)
+                        queue.keep_file(tx, &job.id, j.staged, message.clone(), env.probe)
                     })? {
                         env.say(format_args!("job {}: {message}", job.id));
                     }
                 }
                 continue;
             }
-            Some(_) => continue,
-            None => {
-                // The user moved the kept audio away: the conflict is over,
-                // and its job has nothing left to protect or retry.
-                remove_if_exists(&dir.join(MOVE_CONFLICT))?;
+            Ok(receipt) => {
+                // The user's kept audio has gone. Only retire this job's own receipt.
+                if receipt.is_some() {
+                    remove_if_exists(&dir.join(MOVE_CONFLICT))?;
+                }
                 if job.keeps.is_some() && !job.keeps_file() {
-                    if env
+                    let cleaned = env
                         .lib
-                        .write(|tx| queue.remove_released(tx, &job.id, env.probe))?
-                    {
+                        .write(|tx| queue.remove_released_report(tx, &job.id, env.probe))?;
+                    if cleaned.removed_dir {
                         env.say(format_args!(
                             "job {}: its kept audio was moved away; job removed",
                             job.id
                         ));
+                    } else if !cleaned.left.is_empty() {
+                        let reason = broscribe_core::queue::unlisted_files_reason(&cleaned.left);
+                        if let Some(progress) = env.progress {
+                            for path in &cleaned.left {
+                                progress.kept_audio(path, &reason);
+                            }
+                        }
+                        env.say(format_args!("job {}: stays in place ({reason})", job.id));
                     }
                     continue;
                 }
             }
         }
-        if job.state == JobState::Done || !dir.join(MOVE_JOURNAL).is_file() {
+        if !cleanup::present_or_unknown(&dir.join(MOVE_JOURNAL)) {
             continue;
         }
-        let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
-            note_stranded_move(env, &queue, &job.id)?;
-            continue;
+        let lease = match queue.claim_move_recovery(env.lib, &job.id, env.probe) {
+            Ok(Some(lease)) => lease,
+            Ok(None) | Err(Error::NotFound(_)) => continue,
+            Err(e @ (Error::Io { .. } | Error::Schema(_))) => {
+                tracing::warn!(job = %job.id, code = e.code(), "move journal could not be inspected");
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        let failure = match settle_move(env, &lease, is_folder_import(&job.input)) {
-            Ok(Some(r)) => {
+        let mut verification_blocked = false;
+        let failure = match settle_move(env, &lease, is_folder_import(&lease.claimed_job().input)) {
+            Ok(Some(mut r)) => {
                 let failure = match r.outcome {
                     MoveOutcome::Completed => {
                         let id = r.meeting_id.as_ref().expect("completed move has a meeting");
-                        match resume_import(env, &lease, &r.source, id) {
-                            Ok(_) => {
-                                env.say(format_args!("{}: finished moving", r.source.display()));
+                        let published_move = r.publication.is_some();
+                        match resume_import(env, &lease, &r.source, id, published_move) {
+                            Ok(finished) => {
+                                if r.publication.is_none() {
+                                    r.publication = finished.publication;
+                                    r.enrichment_allowed = finished.enrichment_allowed;
+                                }
+                                env.say(format_args!("{}: import recovered", r.source.display()));
                                 None
                             }
                             Err(e) => Some(format!(
@@ -1823,7 +3099,10 @@ pub fn recover_moves(env: &Env<'_>) -> Result<Vec<MoveRecovery>> {
                 failure
             }
             Ok(None) => None,
-            Err(e) => Some(format!("recovering an interrupted move failed: {e}")),
+            Err(e) => {
+                verification_blocked = e.code() == cleanup::CANNOT_INSPECT;
+                Some(format!("recovering an interrupted move failed: {e}"))
+            }
         };
         let failed = failure.is_some();
         if let Some(message) = failure {
@@ -1831,41 +3110,49 @@ pub fn recover_moves(env: &Env<'_>) -> Result<Vec<MoveRecovery>> {
             if !message.starts_with("move interrupted") {
                 env.say(format_args!("job {}: {message}", job.id));
             }
-            let _ = match kept_conflict(env.lib.root(), &lease.job_dir()) {
-                Some(kept) => lease.fail_keeping(env.lib, message, kept),
-                None => lease.fail(env.lib, message),
-            };
+            let preserve_attempts =
+                verification_blocked || lease.claimed_job().attempts >= MAX_ATTEMPTS;
+            let _ = fail_move(env, &queue, &lease, message, preserve_attempts);
         }
         lease.release(env.lib)?;
-        if failed {
-            // That failure may have been its last attempt.
+        if failed && !verification_blocked {
             note_stranded_move(env, &queue, &job.id)?;
         }
     }
     if out.iter().any(|r| r.outcome == MoveOutcome::Completed) {
-        env.lib.write(|tx| queue.remove_finished(tx, IMPORT_KIND))?;
+        let sources: Vec<_> = source
+            .into_iter()
+            .chain(out.iter().map(|r| r.source.as_path()))
+            .collect();
+        env.lib
+            .write(|tx| queue.remove_finished_preserving(tx, IMPORT_KIND, env.probe, &sources))?;
     }
     Ok(out)
 }
 
-/// A journaled move whose job no claim will run again (failed with no
-/// attempts left, by its last settlement or just now by the refused claim):
-/// its error names where the audio is, so the user can put it back by hand.
+/// Names the staged copy when move settlement reaches the processing
+/// attempt limit. The durable journal stays eligible for recovery.
 fn note_stranded_move(env: &Env<'_>, queue: &Queue, id: &JobId) -> Result<()> {
     let dir = queue.job_dir(id);
     let Ok(j) = MoveJournal::load(env.lib.root(), &dir, MOVE_JOURNAL) else {
         return Ok(());
     };
-    let Some(at) = [Some(&j.staged), j.dest.as_ref()]
+    // A file a published meeting owns is never "where its audio is": the
+    // move only failed to remove the original.
+    let published = |p: &Path| {
+        p.parent()
+            .is_some_and(|folder| folder.join(paths::MEETING_JSON).is_file())
+    };
+    let staged = [Some(&j.staged), j.dest.as_ref()]
         .into_iter()
         .flatten()
-        .find(|p| p.is_file())
-    else {
+        .find(|p| p.is_file() && !published(p));
+    let Some(at) = staged else {
         return Ok(());
     };
     let note = format!(
         "the move of {} was left unfinished and its audio is at {}; move it back or out of \
-         the library folder",
+          the library folder",
         j.source.display(),
         at.display()
     );
@@ -2114,6 +3401,95 @@ mod tests {
     }
 
     #[test]
+    fn move_rollback_keeps_staged_audio_used_by_other_meetings() {
+        use broscribe_core::schema;
+
+        for (copy, unreadable) in [(true, true), (true, false), (false, false)] {
+            let fx = Fixture::new();
+            let source = fx.wav("rollback.wav", &[(Some(0), 3.0)]);
+            FORCE_COPY.set(copy);
+            MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+            let result = import_file(&fx.env(), &mut models(), &source, &move_opts());
+            FORCE_COPY.set(false);
+            MOVE_FAIL_AT.set(None);
+            assert!(is_move_failpoint(&result.unwrap_err()));
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+            let dir = queue.job_dir(&job.id);
+            let mut journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+            let nested = dir.join("nested");
+            fs::create_dir(&nested).unwrap();
+            let staged = nested.join("audio.wav");
+            fs::rename(&journal.staged, &staged).unwrap();
+            journal.staged = staged.clone();
+            journal.write(fx.lib.root(), &dir).unwrap();
+
+            let mut other = Meeting::new(
+                fx.lib.new_meeting_id().unwrap(),
+                Source::Import,
+                schema::now(),
+            );
+            let primary = if copy { &source } else { &staged };
+            let mut recording = recording(primary, &"0".repeat(64), 1, Handling::Reference, "wav");
+            if copy {
+                recording.sources.push(schema::RecordingSource {
+                    path: staged.clone(),
+                    track_index: 0,
+                    offset_s: 0.0,
+                    sha256: journal.sha256.clone(),
+                });
+            }
+            other.recording = Some(recording);
+            let record = fx
+                .lib
+                .write(|tx| {
+                    let folder = tx.create_meeting_dir(&other)?;
+                    tx.save_meeting(&other)?;
+                    Ok(folder.join(paths::MEETING_JSON))
+                })
+                .unwrap();
+            let canonical_record = fs::read(&record).unwrap();
+            if unreadable {
+                fs::write(&record, b"{").unwrap();
+            }
+
+            let neighbor = source.with_file_name(".rollback.wav.broscribe-restore");
+            fs::write(&neighbor, b"unrelated synthetic file").unwrap();
+            let recovered = recover_moves(&fx.env()).unwrap();
+            assert_eq!(
+                file_sha256(&staged).unwrap(),
+                (journal.sha256.clone(), journal.bytes)
+            );
+            if unreadable {
+                assert!(recovered.is_empty());
+                assert!(dir.join(MOVE_JOURNAL).exists());
+                assert!(
+                    queue
+                        .get(&job.id)
+                        .unwrap()
+                        .error
+                        .unwrap()
+                        .contains("Restore access")
+                );
+                fs::write(&record, canonical_record).unwrap();
+                assert_eq!(
+                    recover_moves(&fx.env()).unwrap()[0].outcome,
+                    MoveOutcome::RolledBack
+                );
+                assert!(staged.exists());
+            } else {
+                assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+            }
+            assert!(!dir.join(MOVE_JOURNAL).exists());
+            assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated synthetic file");
+            let expected = (journal.sha256, journal.bytes);
+            assert_eq!(file_sha256(&source).unwrap(), expected);
+            fs::write(&source, b"edited original").unwrap();
+            assert_eq!(file_sha256(&staged).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn rollback_conflict_fails_only_its_job_and_keeps_the_audio() {
         for copy in [false, true] {
             let fx = Fixture::new();
@@ -2172,6 +3548,160 @@ mod tests {
         let job = queue.list(IMPORT_KIND).unwrap().remove(0);
         assert!(job.keeps_file());
         (job.id, recovered[0].kept.clone().unwrap())
+    }
+
+    /// r42 A42-5: rollback never replaces a receipt already at the conflict
+    /// name; the active journal stays retryable and finishes once it moves.
+    #[test]
+    fn r67_rollback_keeps_a_preexisting_conflict_receipt() {
+        let fx = Fixture::new();
+        let file = fx.wav("conflict.wav", &[(Some(0), 3.0)]);
+        MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+        import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+        let dir = queue.job_dir(&job.id);
+        let lease = queue
+            .claim_move_recovery(&fx.lib, &job.id, &fx.probe)
+            .unwrap()
+            .unwrap();
+        // Both arrive after admission, before settlement.
+        fs::write(&file, b"replacement").unwrap();
+        let receipt = dir.join(MOVE_CONFLICT);
+        fs::write(&receipt, b"restored receipt").unwrap();
+
+        assert!(settle_move(&fx.env(), &lease, false).is_err());
+        lease.release(&fx.lib).unwrap();
+        assert_eq!(fs::read(&receipt).unwrap(), b"restored receipt");
+        assert!(dir.join(MOVE_JOURNAL).is_file(), "still retryable");
+        assert_eq!(fs::read(&file).unwrap(), b"replacement");
+
+        fs::rename(&receipt, fx._tmp.path().join("receipt")).unwrap();
+        // As an attempt interrupted between publishing and unlinking leaves it.
+        fs::copy(dir.join(MOVE_JOURNAL), &receipt).unwrap();
+        let lease = queue
+            .claim_move_recovery(&fx.lib, &job.id, &fx.probe)
+            .unwrap()
+            .unwrap();
+        let settled = settle_move(&fx.env(), &lease, false).unwrap().unwrap();
+        assert_eq!(settled.outcome, MoveOutcome::Conflict);
+        assert!(receipt.is_file() && !dir.join(MOVE_JOURNAL).exists());
+    }
+
+    #[test]
+    fn r68_recovery_keeps_restored_foreign_move_receipts() {
+        let fx = Fixture::new();
+        let (id, kept) = conflicted_move(&fx);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let dir = queue.job_dir(&id);
+        let receipt = dir.join(MOVE_CONFLICT);
+        let original = fs::read(&receipt).unwrap();
+        fs::remove_file(kept).unwrap();
+        // r70: a receipt binds to its Move's attempt, not the stored request.
+        for (field, value) in [("attempt", "another attempt"), ("sha256", "other digest")] {
+            let mut restored: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            restored[field] = value.into();
+            let bytes = serde_json::to_vec(&restored).unwrap();
+            fs::write(&receipt, &bytes).unwrap();
+            assert!(recover_moves(&fx.env()).unwrap().is_empty());
+            assert_eq!(fs::read(&receipt).unwrap(), bytes, "{field}");
+            assert!(queue.get(&id).is_ok());
+        }
+        fs::write(&receipt, original).unwrap();
+        assert!(recover_moves(&fx.env()).unwrap().is_empty());
+        assert!(!dir.exists());
+    }
+
+    /// r70 A44-3: a crash between publishing a Move's conflict receipt and
+    /// retiring its journal. Recovery finishes the retirement, so following
+    /// the rescue instructions lets the audio import again.
+    #[test]
+    fn r70_rescue_after_interrupted_conflict_publication_imports_again() {
+        let fx = Fixture::new();
+        let (id, kept) = conflicted_move(&fx);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let dir = queue.job_dir(&id);
+        fs::copy(dir.join(MOVE_CONFLICT), dir.join(MOVE_JOURNAL)).unwrap();
+        assert!(recover_moves(&fx.env()).unwrap().is_empty());
+        assert!(!dir.join(MOVE_JOURNAL).exists());
+        let rescued = fx._tmp.path().join("rescued.wav");
+        fs::rename(&kept, &rescued).unwrap();
+        assert!(recover_moves(&fx.env()).unwrap().is_empty());
+        assert!(!dir.exists());
+        import_file(
+            &fx.env(),
+            &mut models(),
+            &rescued,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+    }
+
+    /// r70 A44-4/B44-2/C44-2: a journal restored at rest from an earlier
+    /// Move attempt (of the same audio at another path, or at the same
+    /// path) is never settled for the current job: it stays, the files
+    /// stay, no attempt is charged.
+    #[test]
+    fn r70_recovery_keeps_a_restored_journal_of_another_attempt() {
+        let fx = Fixture::new();
+        let first = fx.wav("first.wav", &[(Some(0), 3.0)]);
+        let second = first.with_file_name("second.wav");
+        fs::copy(&first, &second).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let interrupted = |file: &Path| {
+            MOVE_FAIL_AT.set(Some(MoveStep::Planned));
+            import_file(&fx.env(), &mut models(), file, &move_opts()).unwrap_err();
+            MOVE_FAIL_AT.set(None);
+            let id = queue.list(IMPORT_KIND).unwrap().remove(0).id;
+            let journal = queue.job_dir(&id).join(MOVE_JOURNAL);
+            let bytes = fs::read(&journal).unwrap();
+            assert_eq!(
+                recover_moves(&fx.env()).unwrap()[0].source,
+                file.canonicalize().unwrap()
+            );
+            (id, journal, bytes)
+        };
+        let (_, _, of_first) = interrupted(&first);
+        let (_, _, of_second) = interrupted(&second);
+        let (id, journal, _) = interrupted(&second);
+        let attempts = queue.get(&id).unwrap().attempts;
+
+        for restored in [of_first, of_second] {
+            fs::write(&journal, &restored).unwrap();
+            assert!(recover_moves(&fx.env()).unwrap().is_empty());
+            assert_eq!(fs::read(&journal).unwrap(), restored);
+            let job = queue.get(&id).unwrap();
+            assert_eq!(job.attempts, attempts);
+            assert!(job.error.unwrap().contains("different Move"));
+            assert!(first.is_file() && second.is_file());
+            fs::remove_file(&journal).unwrap();
+        }
+    }
+
+    /// r70 Fable: a direct Move that takes over a job queued by Copy still
+    /// recognises its own conflict receipt and keeps the audio on the job
+    /// (the direct import stores its own request when it takes the job).
+    #[test]
+    fn r70_move_over_a_queued_copy_request_keeps_its_conflict() {
+        let fx = Fixture::new();
+        let file = fx.wav("conflict.wav", &[(Some(0), 3.0)]);
+        let (sha, _) = file_sha256(&file).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let input = serde_json::json!({"handling": "copy", "path": file});
+        fx.lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
+            .unwrap();
+        MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+        import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        fs::write(&file, b"replacement").unwrap();
+        assert_eq!(
+            recover_moves(&fx.env()).unwrap()[0].outcome,
+            MoveOutcome::Conflict
+        );
+        let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+        assert!(job.keeps_file());
     }
 
     #[test]
@@ -2233,6 +3763,65 @@ mod tests {
     }
 
     #[test]
+    fn r58_rollback_copies_preupgrade_placed_move_without_relocating_it() {
+        let fx = Fixture::new();
+        let source = fx.wav("placed.wav", &[(Some(0), 3.0)]);
+        let contents = fs::read(&source).unwrap();
+        MOVE_FAIL_AT.set(Some(MoveStep::Placed));
+        import_file(&fx.env(), &mut models(), &source, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let dir = queue.job_dir(&queue.list(IMPORT_KIND).unwrap().remove(0).id);
+        let job_path = dir.join(broscribe_core::queue::JOB_JSON);
+        let mut job: serde_json::Value = fsutil::read_json(&job_path).unwrap();
+        job.as_object_mut().unwrap().remove("owned_staging");
+        fsutil::write_json_atomic(&job_path, &job).unwrap();
+        let dest = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL)
+            .unwrap()
+            .dest
+            .unwrap();
+        let recovery = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovery[0].outcome, MoveOutcome::RolledBack);
+        assert!(fs::read(&source).unwrap() == contents);
+        assert!(fs::read(&dest).unwrap() == contents);
+    }
+
+    #[test]
+    fn rollback_with_missing_audio_reports_failure_and_can_retry() {
+        let fx = Fixture::new();
+        let file = fx.wav("placed.wav", &[(Some(0), 3.0)]);
+        let original = file_sha256(&file).unwrap();
+        MOVE_FAIL_AT.set(Some(MoveStep::Placed));
+        let error = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        assert!(is_move_failpoint(&error));
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+        let dir = queue.job_dir(&job.id);
+        let journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+        let dest = journal.dest.unwrap();
+        let backup = fx.input.join("backup.wav");
+        fs::rename(&dest, &backup).unwrap();
+        assert!(!journal.staged.exists() && !file.exists());
+
+        assert!(recover_moves(&fx.env()).unwrap().is_empty());
+        assert!(dir.join(MOVE_JOURNAL).is_file());
+        assert!(
+            queue
+                .get(&job.id)
+                .unwrap()
+                .error
+                .unwrap()
+                .contains("no verified copy is available to put back")
+        );
+
+        fs::rename(&backup, &dest).unwrap();
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack);
+        assert_eq!(file_sha256(&file).unwrap(), original);
+        assert!(!dir.join(MOVE_JOURNAL).exists());
+    }
+
+    #[test]
     fn a_placed_move_rolls_back_after_the_library_folder_moves() {
         let mut fx = Fixture::new();
         let file = fx.wav("placed.wav", &[(Some(0), 3.0)]);
@@ -2286,6 +3875,7 @@ mod tests {
         fs::remove_dir(&gone).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let id = queue.list(IMPORT_KIND).unwrap().remove(0).id;
+        crate::testutil::assert_job_artifacts_listed(&queue.job_dir(&id));
         let staged = MoveJournal::load(fx.lib.root(), &queue.job_dir(&id), MOVE_JOURNAL)
             .unwrap()
             .staged;
@@ -2339,9 +3929,12 @@ mod tests {
             } else {
                 assert!(!file.exists());
             }
+            let neighbor = file.with_file_name(".restore.wav.broscribe-restore");
+            fs::write(&neighbor, b"unrelated synthetic file").unwrap();
             let recovered = recover_moves(&fx.env()).unwrap();
             assert_eq!(recovered[0].outcome, MoveOutcome::RolledBack, "copy={copy}");
             assert_eq!(fs::read(&file).unwrap(), content);
+            assert_eq!(fs::read(&neighbor).unwrap(), b"unrelated synthetic file");
             assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), old);
             let queue = Queue::open(fx.lib.root()).unwrap();
             let job = queue.list(IMPORT_KIND).unwrap().remove(0);
@@ -2354,7 +3947,7 @@ mod tests {
                     .filter(|e| e
                         .file_name()
                         .to_string_lossy()
-                        .contains("broscribe-restore"))
+                        .starts_with(".broscribe-restore-"))
                     .count(),
                 0
             );
@@ -2408,8 +4001,8 @@ mod tests {
         let md = std::fs::read_to_string(dir.join(paths::MEETING_MD)).unwrap();
         // The fake ASR spreads "hello world" over the speech: "hello" falls
         // in the first voice's turn, "world" mostly in the second's.
-        assert!(md.contains("Speaker 1: hello"), "{md}");
-        assert!(md.contains("Speaker 2: world"), "{md}");
+        assert!(md.contains("Voice 1: hello"), "{md}");
+        assert!(md.contains("Voice 2: world"), "{md}");
         let index = Index::open_readonly(fx.lib.root()).unwrap();
         let hits = index
             .search(&SearchQuery {
@@ -2474,6 +4067,70 @@ mod tests {
         }
     }
 
+    fn assert_managed_move_copies(force_copy: bool) {
+        let target = Fixture::new();
+        let source = Fixture::new();
+        let file = source.wav("managed.wav", &[(Some(0), 3.0)]);
+        let imported = import_file(
+            &source.env(),
+            &mut models(),
+            &file,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        let dir = source.lib.meeting_dir(&imported.meeting_id).unwrap();
+        let audio = dir.join("audio.wav");
+        for dir in [paths::PEOPLE_DIR, paths::QUEUE_DIR, paths::INDEX_DIR] {
+            fs::remove_dir_all(source.lib.root().join(dir)).unwrap();
+        }
+        let before = file_sha256(&audio).unwrap();
+        FORCE_COPY.set(force_copy);
+        let result = import_file(&target.env(), &mut models(), &audio, &move_opts());
+        FORCE_COPY.set(false);
+        let out = result.unwrap();
+        assert_eq!(file_sha256(&audio).unwrap(), before);
+        assert!(out.copied_from_managed_storage);
+        let meeting = target.lib.load_meeting(&out.meeting_id).unwrap();
+        let recording = meeting.recording.unwrap();
+        assert_eq!(recording.handling, Handling::Copy);
+        assert!(recording.original_path.is_none());
+    }
+
+    #[test]
+    fn managed_move_copies_instead_of_renaming() {
+        assert_managed_move_copies(false);
+    }
+
+    #[test]
+    fn managed_move_copies_without_deleting_across_volumes() {
+        assert_managed_move_copies(true);
+    }
+
+    #[test]
+    fn legacy_copied_move_recovery_keeps_managed_source() {
+        let fx = Fixture::new();
+        let file = fx.wav("legacy.wav", &[(Some(0), 3.0)]);
+        let before = file_sha256(&file).unwrap();
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let result = import_file(&fx.env(), &mut models(), &file, &move_opts());
+        FORCE_COPY.set(false);
+        MOVE_FAIL_AT.set(None);
+        assert!(is_move_failpoint(&result.unwrap_err()));
+
+        // Simulate an older journal that was written without knowing this cache.
+        let lib = fx.lib.clone().with_managed_media_roots([fx.input.clone()]);
+        let env = Env {
+            lib: &lib,
+            ..fx.env()
+        };
+        let recovered = recover_moves(&env).unwrap();
+        assert_eq!(recovered[0].outcome, MoveOutcome::Completed);
+        assert_eq!(file_sha256(&file).unwrap(), before);
+        assert!(recovered[0].source_kept_in_managed_storage);
+        assert!(recover_moves(&env).unwrap().is_empty());
+    }
+
     /// Files named `name` anywhere below `dir` (hidden folders included).
     fn count_named(dir: &Path, name: &str) -> usize {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -2530,26 +4187,295 @@ mod tests {
     }
 
     #[test]
+    fn staged_audio_keeps_owner_only_permissions_for_read_only_source() {
+        let fx = Fixture::new();
+        let file = fx.wav("read-only-source.wav", &[(Some(0), 3.0)]);
+        let original = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&file, read_only).unwrap();
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let staged = stage_audio(&fx.lib, &lease, &file, Handling::Copy, "wav");
+        fs::set_permissions(&file, original).unwrap();
+        let permissions = fs::metadata(&staged.unwrap().unwrap().path)
+            .unwrap()
+            .permissions();
+        assert!(!permissions.readonly());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn r61_import_staging_has_a_durable_mark_before_meeting_commit() {
+        let fx = Fixture::new();
+        let file = fx.wav("interrupted-copy.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let staged = stage_audio(&fx.lib, &lease, &file, Handling::Copy, "wav")
+            .unwrap()
+            .unwrap();
+        let partial = lease.job_dir().join("audio.interrupted.wav");
+        lease.reserve_stage(&fx.lib, &partial).unwrap();
+        fs::write(&partial, b"synthetic partial copy").unwrap();
+        let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
+        let mark = broscribe_core::ledger::file_mark(&staged.path).unwrap();
+        assert_eq!(
+            job.owned_files
+                .get(staged.path.file_name().unwrap().to_str().unwrap()),
+            Some(&mark)
+        );
+        let cleaned = broscribe_core::queue::clean_job_dir(&job, &lease.job_dir(), true).unwrap();
+        assert_eq!(cleaned.left.as_slice(), std::slice::from_ref(&partial));
+        assert!(!staged.path.exists() && partial.is_file());
+    }
+
+    /// Fable r39: a Copy import whose copy fails after creating its stage
+    /// (here: the source cannot be read) leaves no partial file behind.
+    #[test]
+    #[cfg(unix)]
+    fn r62_failed_copy_leaves_no_partial_stage() {
+        let fx = Fixture::new();
+        let file = fx.wav("unreadable-copy.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let unreadable = fx.input.join("a-folder-not-audio");
+        fs::create_dir(&unreadable).unwrap();
+        stage_audio(&fx.lib, &lease, &unreadable, Handling::Copy, "wav").unwrap_err();
+        let staged = staged_audio_path(&lease, "wav");
+        assert!(!staged.exists(), "a failed copy left {}", staged.display());
+        let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
+        let cleaned = broscribe_core::queue::clean_job_dir(&job, &lease.job_dir(), true).unwrap();
+        assert!(cleaned.left.is_empty(), "{:?}", cleaned.left);
+    }
+
+    /// Astra A r39-5: a stage replaced after sealing is never published,
+    /// and dropping the stage never removes the replacement.
+    #[test]
+    fn r63_a_stage_replaced_before_commit_is_never_published_or_removed() {
+        let fx = Fixture::new();
+        let file = fx.wav("replaced-stage.wav", &[(Some(0), 3.0)]);
+        let (sha, bytes) = file_sha256(&file).unwrap();
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let staged = stage_audio(&fx.lib, &lease, &file, Handling::Copy, "wav")
+            .unwrap()
+            .unwrap();
+        // Restored over the stage with identical bytes: another file.
+        let restored = staged.path.clone();
+        fs::remove_file(&restored).unwrap();
+        fs::copy(&file, &restored).unwrap();
+        // Verification reads the stage's own handle, not the name.
+        staged.verify(&file, &sha, bytes).unwrap();
+        let dir = fx.lib.root().join("r63-synthetic-meeting");
+        fs::create_dir(&dir).unwrap();
+        let error = staged.place(&dir, "wav").unwrap_err();
+        assert!(
+            error.to_string().contains("changed before it was saved"),
+            "{error}"
+        );
+        assert!(!dir.join("audio.wav").exists());
+        drop(staged);
+        assert_eq!(file_sha256(&restored).unwrap(), (sha, bytes));
+        let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
+        let cleaned = broscribe_core::queue::clean_job_dir(&job, &lease.job_dir(), true).unwrap();
+        assert!(cleaned.left.contains(&restored), "{:?}", cleaned.left);
+        assert!(restored.is_file());
+    }
+
+    #[test]
+    fn r65_stage_publish_refuses_an_edit_outside_the_sampled_mark() {
+        use std::io::{SeekFrom, Write as _};
+
+        let fx = Fixture::new();
+        let file = fx.wav("edited-stage.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let stage = StagedAudio::reserve(&fx.lib, &lease, "m4a").unwrap();
+        stage
+            .encode(&fx.lib, &lease, |out| {
+                fs::write(out, vec![0; 3 << 20]).map_err(|e| Error::io_at(out, e))
+            })
+            .unwrap();
+        let mut edited = fs::OpenOptions::new()
+            .write(true)
+            .open(&stage.path)
+            .unwrap();
+        edited.seek(SeekFrom::Start(3 << 19)).unwrap();
+        edited.write_all(b"edited").unwrap();
+        assert_eq!(ledger::file_mark(&stage.path).ok().as_ref(), stage.mark());
+        let dest = fx.input.join("final.m4a");
+        assert!(stage.publish(&dest).is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn r65_move_keeps_source_saved_during_analysis() {
+        struct SaveDuringAnalysis(PathBuf);
+        impl crate::ProgressSink for SaveDuringAnalysis {
+            fn say(&self, line: std::fmt::Arguments<'_>) {
+                if line.to_string().contains(": analyzing ") {
+                    fs::write(&self.0, b"synthetic replacement").unwrap();
+                }
+            }
+        }
+        let fx = Fixture::new();
+        let source = fx.wav("edited-source.wav", &[(Some(0), 3.0)]);
+        let progress = SaveDuringAnalysis(source.clone());
+        let mut env = fx.env();
+        env.progress = Some(&progress);
+        assert!(import_file(&env, &mut models(), &source, &move_opts()).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"synthetic replacement");
+        assert_eq!(count_audio(fx.lib.root()), 0);
+    }
+
+    /// Astra A r39-6: the encoder writes in a fresh private folder; the
+    /// stage is that very output (identity recorded, mark from its handle)
+    /// and the folder is gone afterwards.
+    #[test]
+    fn r63_encoder_output_becomes_the_stage_through_its_own_handle() {
+        let fx = Fixture::new();
+        let file = fx.wav("encoded.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let stage = StagedAudio::reserve(&fx.lib, &lease, "m4a").unwrap();
+        let mut private = None;
+        stage
+            .encode(&fx.lib, &lease, |out| {
+                let folder = out.parent().unwrap().to_owned();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = fs::metadata(&folder).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o700);
+                }
+                assert_ne!(folder, lease.job_dir());
+                private = Some(folder);
+                fs::write(out, b"synthetic encoded audio").unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let private = private.unwrap();
+        assert!(!private.exists(), "the private folder stays");
+        assert_eq!(fs::read(&stage.path).unwrap(), b"synthetic encoded audio");
+        let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
+        let name = stage.path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            job.owned_files.get(name),
+            Some(&ledger::bytes_mark(b"synthetic encoded audio"))
+        );
+        let opened = File::open(&stage.path).unwrap();
+        assert_eq!(
+            job.stage_ids.get(name).copied(),
+            Some(cleanup::FileIdentity::from_file(&opened).unwrap())
+        );
+        assert_eq!(job.owned_files.len(), 1, "{:?}", job.owned_files);
+    }
+
+    /// Astra A r39-6: a file restored at the stage name while the encoder
+    /// runs is never adopted, marked or removed; the encoder's own output
+    /// and private folder go.
+    #[test]
+    fn r63_a_file_restored_at_the_stage_name_during_encoding_is_never_adopted() {
+        let fx = Fixture::new();
+        let file = fx.wav("encoded-restored.wav", &[(Some(0), 3.0)]);
+        let (_stale, lease) = overlapping_leases(&fx, &file);
+        let stage = StagedAudio::reserve(&fx.lib, &lease, "m4a").unwrap();
+        let restored = stage.path.clone();
+        let mut private = None;
+        let error = stage
+            .encode(&fx.lib, &lease, |out| {
+                private = Some(out.parent().unwrap().to_owned());
+                fs::write(out, b"synthetic encoded audio").unwrap();
+                fs::write(&restored, b"synthetic restored file").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::AlreadyExists(_)), "{error}");
+        assert!(stage.mark().is_none());
+        drop(stage);
+        assert_eq!(fs::read(&restored).unwrap(), b"synthetic restored file");
+        assert!(!private.unwrap().exists());
+        let job = Queue::open(fx.lib.root()).unwrap().get(lease.id()).unwrap();
+        let cleaned = broscribe_core::queue::clean_job_dir(&job, &lease.job_dir(), true).unwrap();
+        assert_eq!(cleaned.left, vec![restored.clone()]);
+        assert!(restored.is_file());
+    }
+
+    /// Fable r39 (b)+(c): a copy killed part-way (agent shutdown) is
+    /// removed by the next attempt while its name still holds the file that
+    /// attempt created; a leftover it cannot prove its own stays and is
+    /// reported in Activity.
+    #[test]
+    fn r63_retry_clears_a_killed_copy_and_reports_an_unverifiable_one() {
+        use std::io::Write as _;
+        let fx = Fixture::new();
+        let file = fx.wav("killed-copy.wav", &[(Some(0), 3.0)]);
+        let (sha, _) = file_sha256(&file).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let id = fx
+            .lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, serde_json::json!({})))
+            .unwrap();
+        let gone = broscribe_platform::fakes::FakeProcessProbe::new(4242);
+        let killed = queue.claim(&fx.lib, &id, &gone).unwrap().unwrap();
+        let killed_copy = |ext: &str| {
+            let stage = StagedAudio::reserve(&fx.lib, &killed, ext).unwrap();
+            let mut partial = stage.create(&fx.lib, &killed).unwrap();
+            partial.write_all(b"synthetic partial copy").unwrap();
+            stage.path.clone()
+        };
+        let cleared = killed_copy("wav");
+        let replaced = killed_copy("2.wav");
+        // Write to a sibling path before renaming over `replaced` so Linux
+        // cannot immediately reuse the freed inode for the replacement file.
+        let replacement = replaced.with_extension("replacement");
+        fs::write(&replacement, b"synthetic partial copy").unwrap();
+        fs::rename(&replacement, &replaced).unwrap();
+        drop(killed);
+
+        let kept = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        struct Capture<'a>(&'a std::sync::Mutex<Vec<PathBuf>>);
+        impl crate::ProgressSink for Capture<'_> {
+            fn say(&self, _line: std::fmt::Arguments<'_>) {}
+            fn kept_audio(&self, path: &Path, _reason: &str) {
+                self.0.lock().unwrap().push(path.to_owned());
+            }
+        }
+        let progress = Capture(&kept);
+        let mut env = fx.env();
+        env.progress = Some(&progress);
+        let opts = ImportOptions {
+            handling: Some(Handling::Copy),
+            ..ImportOptions::default()
+        };
+        import_file(&env, &mut models(), &file, &opts).unwrap();
+        assert!(!cleared.exists(), "the killed copy stays");
+        assert_eq!(fs::read(&replaced).unwrap(), b"synthetic partial copy");
+        assert!(kept.lock().unwrap().contains(&replaced));
+        let activity =
+            broscribe_core::activity::snapshot(&fx.lib, &fx.probe, broscribe_core::schema::now())
+                .unwrap();
+        let details = &activity.cleanup_details["recording-recovery"].text;
+        assert!(details.contains("audio."), "{details}");
+        let job = queue.get(&id).unwrap();
+        let name = cleared.file_name().unwrap().to_str().unwrap();
+        assert!(!job.owned_files.contains_key(name) && !job.stage_ids.contains_key(name));
+    }
+
+    #[test]
     fn overlapping_copy_attempts_stage_and_clean_only_their_own_audio() {
         let fx = Fixture::new();
         let file = fx.wav("overlap.wav", &[(Some(0), 3.0)]);
         let (sha, bytes) = file_sha256(&file).unwrap();
         let (stale, current) = overlapping_leases(&fx, &file);
-        let mine = stage_audio(&current, &file, Handling::Copy, "wav")
+        let mine = stage_audio(&fx.lib, &current, &file, Handling::Copy, "wav")
             .unwrap()
             .unwrap();
-        // The holder that lost the job stages beside it, never over it.
-        let theirs = stage_audio(&stale, &file, Handling::Copy, "wav")
-            .unwrap()
-            .unwrap();
-        assert_ne!(mine, theirs);
-        assert_eq!(file_sha256(&mine).unwrap(), (sha.clone(), bytes));
-        // A failed verification of the stale attempt removes only its file.
-        verify_staged_copy(&theirs, &file, &"0".repeat(64), bytes).unwrap_err();
-        assert!(!theirs.exists());
-        assert_eq!(file_sha256(&mine).unwrap(), (sha.clone(), bytes));
-        verify_staged_copy(&mine, &file, &sha, bytes).unwrap();
-        assert!(mine.exists());
+        // A holder that lost its lease before reserving scratch creates no file.
+        let error = stage_audio(&fx.lib, &stale, &file, Handling::Copy, "wav").unwrap_err();
+        assert!(matches!(error, Error::LeaseLost(_)));
+        assert!(!staged_audio_path(&stale, "wav").exists());
+        assert_eq!(mine.sha256().unwrap(), (sha.clone(), bytes));
+        mine.verify(&file, &sha, bytes).unwrap();
+        assert!(mine.path.exists());
         drop(stale);
         current.release(&fx.lib).unwrap();
     }
@@ -2568,7 +4494,9 @@ mod tests {
         assert!(matches!(lost, Error::LeaseLost(_)), "{lost}");
         assert_eq!(fs::read(&source).unwrap(), content);
         assert!(!job_dir.join(MOVE_JOURNAL).exists());
-        let journal = stage_move(&fx.env(), &current, &source, &sha, bytes, "wav").unwrap();
+        let journal = stage_move(&fx.env(), &current, &source, &sha, bytes, "wav")
+            .unwrap()
+            .unwrap();
         assert_eq!(journal.staged, staged_audio_path(&current, "wav"));
         // A second move never journals over the one in flight.
         stage_move(&fx.env(), &current, &source, &sha, bytes, "wav").unwrap_err();
@@ -2610,7 +4538,11 @@ mod tests {
         fs::write(&placed, &damaged).unwrap();
         assert_eq!(fs::metadata(&placed).unwrap().len(), content.len() as u64);
         let recovered = recover_moves(&fx.env()).unwrap();
-        assert_eq!(recovered[0].outcome, MoveOutcome::Completed);
+        assert!(
+            recovered.is_empty(),
+            "damaged library copy must not settle as Completed: {recovered:?}"
+        );
+        assert_eq!(count_named(fx.lib.root(), MOVE_JOURNAL), 1);
         assert_eq!(fs::read(&source).unwrap(), content, "original deleted");
     }
 
@@ -2748,6 +4680,127 @@ mod tests {
         assert_eq!(count_audio(fx.lib.root()), 1);
     }
 
+    /// r42 A42-1, C42-1: a same-length edit to the middle of the saved copy
+    /// after its full digest (past the sampled mark) keeps the original and
+    /// the journal, in a copied Move and in an interrupted one's recovery.
+    #[cfg(unix)]
+    #[test]
+    fn r68_move_reverifies_destination_after_permissions_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("metadata.wav", &[(Some(0), 3.0)]);
+        let lib = fx.lib.clone();
+        FORCE_COPY.set(true);
+        BEFORE_SOURCE_UNLINK.set(Some(Box::new(move || {
+            let audio = lib.list_meeting_dirs().unwrap()[0].join("audio.wav");
+            let mode = fs::metadata(&audio).unwrap().permissions().mode();
+            fs::set_permissions(audio, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+        })));
+        let result = import_file(&fx.env(), &mut models(), &file, &move_opts());
+        FORCE_COPY.set(false);
+        BEFORE_SOURCE_UNLINK.set(None);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!file.exists());
+        assert_eq!(count_named(fx.lib.root(), MOVE_JOURNAL), 0);
+    }
+
+    #[test]
+    fn r67_move_keeps_original_when_destination_middle_changes_before_unlink() {
+        for interrupted in [false, true] {
+            let fx = Fixture::new();
+            // Over 2 MiB, so the sampled mark never sees the middle.
+            let file = fx.wav("long.wav", &[(Some(1), 40.0), (Some(2), 40.0)]);
+            let source = absolute(&file).unwrap();
+            let original = fs::read(&source).unwrap();
+            let lib = fx.lib.clone();
+            let edit_middle = move || {
+                use std::io::{Seek as _, Write as _};
+                let audio = lib.list_meeting_dirs().unwrap()[0]
+                    .read_dir()
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|x| x == "wav"))
+                    .unwrap();
+                let mut f = fs::OpenOptions::new().write(true).open(&audio).unwrap();
+                let len = f.metadata().unwrap().len();
+                f.seek(std::io::SeekFrom::Start(len / 2)).unwrap();
+                f.write_all(b"edited in the middle").unwrap();
+            };
+            FORCE_COPY.set(true);
+            let result = if interrupted {
+                MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+                let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+                MOVE_FAIL_AT.set(None);
+                assert!(is_move_failpoint(&err));
+                BEFORE_SOURCE_UNLINK.set(Some(Box::new(edit_middle)));
+                recover_moves(&fx.env()).map(|done| done.is_empty())
+            } else {
+                BEFORE_SOURCE_UNLINK.set(Some(Box::new(edit_middle)));
+                import_file(&fx.env(), &mut models(), &file, &move_opts()).map(|_| false)
+            };
+            FORCE_COPY.set(false);
+            BEFORE_SOURCE_UNLINK.set(None);
+            assert!(
+                result.as_ref().is_err() || result.as_ref().is_ok_and(|none| *none),
+                "interrupted={interrupted}: {result:?}"
+            );
+            assert_eq!(fs::read(&source).unwrap(), original, "the original stays");
+            assert_eq!(
+                count_named(fx.lib.root(), MOVE_JOURNAL),
+                1,
+                "still unfinished"
+            );
+            // A retry sees the changed copy and still keeps the original.
+            let _ = recover_moves(&fx.env());
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(count_named(fx.lib.root(), MOVE_JOURNAL), 1);
+        }
+    }
+
+    #[test]
+    fn r61_move_recovers_without_unlinking_replaced_staging_or_unlisted_parts() {
+        for step in [MoveStep::Verified, MoveStep::Committed] {
+            let fx = Fixture::new();
+            let source = fx.wav("interrupted.wav", &[(Some(0), 2.0)]);
+            FORCE_COPY.set(true);
+            MOVE_FAIL_AT.set(Some(step));
+            let result = import_file(&fx.env(), &mut models(), &source, &move_opts());
+            FORCE_COPY.set(false);
+            assert!(is_move_failpoint(&result.unwrap_err()));
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let dir = queue.job_dir(&queue.list(IMPORT_KIND).unwrap()[0].id);
+            let journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+            if step == MoveStep::Verified {
+                let replacement = dir.join("replacement");
+                fs::copy(&source, &replacement).unwrap();
+                fs::rename(replacement, &journal.staged).unwrap();
+            }
+            let part = part_path(&journal.staged);
+            fs::write(&part, b"restored audio").unwrap();
+
+            let recovered = recover_moves(&fx.env()).unwrap();
+            assert_eq!(recovered.len(), 1);
+            if step == MoveStep::Verified {
+                assert_eq!(
+                    fs::read(&journal.staged).unwrap(),
+                    fs::read(&source).unwrap()
+                );
+            }
+            assert_eq!(fs::read(&part).unwrap(), b"restored audio");
+        }
+    }
+
+    #[test]
+    fn r61_move_link_permission_denied_falls_back_to_copy() {
+        let fx = Fixture::new();
+        let file = fx.wav("link-denied.wav", &[(Some(0), 2.0)]);
+        let source = absolute(&file).unwrap();
+        let (sha, _) = file_sha256(&file).unwrap();
+        MOVE_LINK_DENIED.set(true);
+        let out = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap();
+        assert_moved(&fx, &out.meeting_id, &source, &sha);
+    }
+
     #[test]
     fn move_on_the_same_volume_and_across_volumes() {
         for copy in [false, true] {
@@ -2814,6 +4867,216 @@ mod tests {
                 // Recovery is idempotent.
                 assert!(recover_moves(&fx.env()).unwrap().is_empty());
             }
+        }
+    }
+
+    /// Fable (rounds 14–15): a copied move whose original cannot be checked
+    /// once the meeting is published keeps its journal as it was and fails
+    /// its job, so a later recovery finishes it once access returns (it
+    /// used to settle the journal, say "left in place" once, and never
+    /// retry: the user's original stayed forever beside the library's copy).
+    #[test]
+    #[cfg(unix)]
+    fn a_move_whose_original_cannot_be_checked_stays_unfinished_until_it_can() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
+        let source = absolute(&file).unwrap();
+        let (sha, _) = file_sha256(&file).unwrap();
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&err));
+        let set_mode = |mode| {
+            fs::set_permissions(&fx.input, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o000);
+        let blocked = recover_moves(&fx.env());
+        set_mode(0o700);
+        assert!(blocked.unwrap().is_empty(), "nothing finished");
+        assert!(source.is_file(), "the original stays");
+        assert_eq!(
+            count_named(fx.lib.root(), MOVE_JOURNAL),
+            1,
+            "still unfinished"
+        );
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
+        assert_eq!(job.state, JobState::Failed, "{job:?}");
+        assert!(
+            job.error
+                .as_deref()
+                .unwrap()
+                .contains("could not be checked"),
+            "{job:?}"
+        );
+
+        let done = recover_moves(&fx.env()).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].outcome, MoveOutcome::Completed);
+        assert_moved(&fx, done[0].meeting_id.as_ref().unwrap(), &source, &sha);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r16a7_move_recovery_waits_until_it_can_read_the_original_for_hashing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
+        let source = absolute(&file).unwrap();
+        let (sha, _) = file_sha256(&file).unwrap();
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&err));
+        let set_mode = |mode| {
+            fs::set_permissions(&source, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o000);
+        assert!(fs::metadata(&source).is_ok() && fs::File::open(&source).is_err());
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let initial = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
+        for _ in 0..=MAX_ATTEMPTS {
+            assert!(
+                recover_moves(&fx.env()).unwrap().is_empty(),
+                "nothing finished"
+            );
+            assert_eq!(queue.get(&initial.id).unwrap().attempts, initial.attempts);
+        }
+        set_mode(0o600);
+        assert!(source.is_file(), "the original stays");
+        assert_eq!(
+            count_named(fx.lib.root(), MOVE_JOURNAL),
+            1,
+            "still unfinished"
+        );
+        let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
+        assert_eq!(job.state, JobState::Failed, "{job:?}");
+        assert!(
+            job.error
+                .as_deref()
+                .unwrap()
+                .contains("could not be checked"),
+            "{job:?}"
+        );
+
+        let done = recover_moves(&fx.env()).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].outcome, MoveOutcome::Completed);
+        assert_moved(&fx, done[0].meeting_id.as_ref().unwrap(), &source, &sha);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r17a5_move_recovery_can_verify_the_published_copy_after_repeated_io_failures() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("moved.wav", &[(Some(1), 3.0), (Some(2), 3.0)]);
+        let source = absolute(&file).unwrap();
+        let (sha, _) = file_sha256(&file).unwrap();
+        FORCE_COPY.set(true);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let err = import_file(&fx.env(), &mut models(), &file, &move_opts()).unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        FORCE_COPY.set(false);
+        assert!(is_move_failpoint(&err));
+        let meeting = find_meeting_by_sha(&fx.lib, &sha, fs::metadata(&source).unwrap().len())
+            .unwrap()
+            .unwrap();
+        let copy = fx
+            .lib
+            .meeting_dir(&meeting.id)
+            .unwrap()
+            .join(meeting.recording.unwrap().path);
+        let set_mode = |mode| {
+            fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o000);
+        assert!(fs::metadata(&copy).is_ok() && fs::File::open(&copy).is_err());
+        for _ in 0..=MAX_ATTEMPTS {
+            assert!(
+                recover_moves(&fx.env()).unwrap().is_empty(),
+                "nothing finished"
+            );
+        }
+        set_mode(0o600);
+        assert!(source.is_file(), "the original stays");
+        assert_eq!(
+            count_named(fx.lib.root(), MOVE_JOURNAL),
+            1,
+            "still unfinished"
+        );
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
+        assert_eq!(job.state, JobState::Failed, "{job:?}");
+        assert!(
+            job.error
+                .as_deref()
+                .unwrap()
+                .contains("could not be checked"),
+            "{job:?}"
+        );
+
+        assert!(!job.error.as_deref().unwrap().contains("delete it yourself"));
+        // Already-exhausted jobs from before this change also get recovery.
+        fx.lib
+            .write(|tx| {
+                let path = queue.job_dir(&job.id).join(broscribe_core::queue::JOB_JSON);
+                let mut record = queue.get(&job.id)?;
+                record.attempts = MAX_ATTEMPTS;
+                assert_eq!(tx.root(), fx.lib.root());
+                fsutil::write_json_atomic(&path, &record)
+            })
+            .unwrap();
+
+        let done = recover_moves(&fx.env()).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].outcome, MoveOutcome::Completed);
+        assert_moved(&fx, done[0].meeting_id.as_ref().unwrap(), &source, &sha);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r18_probe_rollback_keeps_verification_retryable_for_original_and_staged_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for copy in [false, true] {
+            let fx = Fixture::new();
+            let file = fx.wav("rollback.wav", &[(Some(0), 3.0)]);
+            let source = absolute(&file).unwrap();
+            let original_hash = file_sha256(&source).unwrap();
+            FORCE_COPY.set(copy);
+            MOVE_FAIL_AT.set(Some(MoveStep::Verified));
+            let result = import_file(&fx.env(), &mut models(), &file, &move_opts());
+            FORCE_COPY.set(false);
+            MOVE_FAIL_AT.set(None);
+            assert!(is_move_failpoint(&result.unwrap_err()));
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let initial = queue.list(IMPORT_KIND).unwrap().pop().unwrap();
+            let dir = queue.job_dir(&initial.id);
+            let journal = MoveJournal::load(fx.lib.root(), &dir, MOVE_JOURNAL).unwrap();
+            let blocked = if copy { &source } else { &journal.staged };
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            for _ in 0..=MAX_ATTEMPTS {
+                assert!(recover_moves(&fx.env()).unwrap().is_empty());
+                assert_eq!(queue.get(&initial.id).unwrap().attempts, initial.attempts);
+                assert!(dir.join(MOVE_JOURNAL).is_file() && journal.staged.is_file());
+            }
+
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                recover_moves(&fx.env()).unwrap()[0].outcome,
+                MoveOutcome::RolledBack
+            );
+            assert_eq!(file_sha256(&source).unwrap(), original_hash);
+            assert!(!dir.join(MOVE_JOURNAL).exists() && !journal.staged.exists());
         }
     }
 
@@ -3153,7 +5416,12 @@ mod retry_tests {
                 .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
                 .unwrap();
             // A killed child left its staged copy behind.
-            fs::copy(&path, queue.job_dir(&id).join("audio.wav")).unwrap();
+            let staged = queue.job_dir(&id).join("audio.wav");
+            fs::copy(&path, &staged).unwrap();
+            fixture
+                .lib
+                .write(|tx| queue.record_owned_file(tx, &id, &staged))
+                .unwrap();
             jobs.push(id);
         }
         let unrelated = fixture.wav("unrelated.wav", &[(Some(0), 5.0)]);
@@ -3189,7 +5457,12 @@ mod retry_tests {
             .unwrap();
         let child = broscribe_platform::fakes::FakeProcessProbe::new(4242);
         drop(queue.claim(&fixture.lib, &id, &child).unwrap().unwrap());
-        fs::copy(&path, queue.job_dir(&id).join("audio.wav")).unwrap();
+        let staged = queue.job_dir(&id).join("audio.wav");
+        fs::copy(&path, &staged).unwrap();
+        fixture
+            .lib
+            .write(|tx| queue.record_owned_file(tx, &id, &staged))
+            .unwrap();
         id
     }
 
@@ -3226,8 +5499,101 @@ mod retry_tests {
         let job = queue.get(&id).unwrap();
         assert_eq!((job.state, job.attempts), (JobState::Failed, MAX_ATTEMPTS));
         let discarded = discard_abandoned_setup_imports(&fixture.lib, &fixture.probe).unwrap();
-        assert_eq!(discarded, std::slice::from_ref(&id));
+        assert_eq!(discarded.discarded, std::slice::from_ref(&id));
+        assert!(discarded.unchecked.is_empty());
         assert!(!queue.job_dir(&id).exists());
+    }
+
+    /// Probe (cleanup class): the temporary recording of a setup Try-it
+    /// import cannot be looked at (permission denied on its folder) while
+    /// its session is still current. "Could not look" is not "gone": the
+    /// job and its staged copy stay and the sweep reports them; the worker
+    /// does not pass the import's failure off as a discard. Once the
+    /// recording is readable and really gone, the job is discarded.
+    #[test]
+    #[cfg(unix)]
+    fn a_setup_recording_that_cannot_be_checked_keeps_its_import() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = Fixture::new();
+        let data = fixture._tmp.path().join("data");
+        let mut config = broscribe_core::config::Config::default();
+        config.setup.voice_session = Some("current".into());
+        config.save(&data).unwrap();
+        let private = fixture.input.join("private");
+        fs::create_dir_all(&private).unwrap();
+        let recording = private.join("try-it.wav");
+        fs::copy(fixture.wav("try-it.wav", &[(Some(0), 3.0)]), &recording).unwrap();
+        let (sha, _) = file_sha256(&recording).unwrap();
+        let input = serde_json::json!({
+            "path": recording,
+            "sha256": sha,
+            "handling": "copy",
+            "setup_session": (data.clone(), "current"),
+        });
+        let queue = Queue::open(fixture.lib.root()).unwrap();
+        let id = fixture
+            .lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
+            .unwrap();
+        let staged = queue.job_dir(&id).join("audio.wav");
+        fs::copy(&recording, &staged).unwrap();
+        fixture
+            .lib
+            .write(|tx| queue.record_owned_file(tx, &id, &staged))
+            .unwrap();
+        let job = queue.get(&id).unwrap();
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let swept = discard_abandoned_setup_imports(&fixture.lib, &fixture.probe);
+        let abandoned = setup_import_abandoned(&job.input);
+        let gone_record = {
+            let moved = fixture._tmp.path().join("moved-record");
+            fs::rename(queue.job_dir(&id), &moved).unwrap();
+            let discarded = setup_import_discarded(&queue, &job);
+            fs::rename(&moved, queue.job_dir(&id)).unwrap();
+            discarded
+        };
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        let swept = swept.unwrap();
+        assert!(swept.discarded.is_empty(), "{swept:?}");
+        assert_eq!(swept.unchecked, [(id.clone(), "io")]);
+        assert_eq!(abandoned.unwrap_err().code(), "io");
+        assert!(!gone_record, "an unchecked recording is no proven discard");
+        assert!(staged.is_file(), "the staged copy stays");
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Queued);
+
+        // Readable and present, session current: nothing to do.
+        let swept = discard_abandoned_setup_imports(&fixture.lib, &fixture.probe).unwrap();
+        assert_eq!(swept, SetupDiscards::default());
+        // Proven gone: discarded.
+        fs::remove_file(&recording).unwrap();
+        let swept = discard_abandoned_setup_imports(&fixture.lib, &fixture.probe).unwrap();
+        assert_eq!(swept.discarded, std::slice::from_ref(&id));
+        assert!(!queue.job_dir(&id).exists());
+    }
+
+    /// A session proven ended discards its import even while the recording
+    /// itself cannot be looked at: the session alone decides.
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_setup_session_discards_its_import_whatever_its_recording() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fixture = Fixture::new();
+        let data = fixture._tmp.path().join("data");
+        let mut config = broscribe_core::config::Config::default();
+        config.setup.voice_session = Some("newer".into());
+        config.save(&data).unwrap();
+        let private = fixture.input.join("private");
+        fs::create_dir_all(&private).unwrap();
+        let recording = private.join("try-it.wav");
+        fs::copy(fixture.wav("try-it.wav", &[(Some(0), 3.0)]), &recording).unwrap();
+        let input = serde_json::json!({
+            "path": recording, "handling": "copy", "setup_session": (data, "older"),
+        });
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let abandoned = setup_import_abandoned(&input);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(abandoned.unwrap());
     }
 
     #[test]
@@ -3314,7 +5680,7 @@ mod retry_tests {
     }
 
     #[test]
-    fn importing_a_file_inside_the_library_is_refused_and_leaves_it_intact() {
+    fn importing_a_staged_file_in_the_library_converts_move_and_reference() {
         let fixture = Fixture::new();
         let queue = Queue::open(fixture.lib.root()).unwrap();
         let id = fixture
@@ -3322,14 +5688,29 @@ mod retry_tests {
             .write(|tx| queue.enqueue(tx, IMPORT_KIND, "kept", serde_json::json!({})))
             .unwrap();
         let kept = queue.job_dir(&id).join("audio.wav");
-        fs::copy(fixture.wav("kept.wav", &[(Some(0), 3.0)]), &kept).unwrap();
-        let before = fs::read(&kept).unwrap();
-        for handling in [Handling::Copy, Handling::Move, Handling::Reference] {
+        for (i, handling) in [Handling::Copy, Handling::Reference, Handling::Move]
+            .into_iter()
+            .enumerate()
+        {
+            if handling == Handling::Move {
+                fixture
+                    .lib
+                    .write(|tx| queue.set_state(tx, &id, JobState::Done, None))
+                    .unwrap();
+            }
+            fs::copy(fixture.wav("kept.wav", &[(Some(0), 3.0 + i as f64)]), &kept).unwrap();
+            let before = fs::read(&kept).unwrap();
             let opts = ImportOptions {
                 handling: Some(handling),
                 ..Default::default()
             };
-            let error = import_file(&fixture.env(), &mut models(), &kept, &opts).unwrap_err();
+            let result = import_file(&fixture.env(), &mut models(), &kept, &opts);
+            assert_eq!(fs::read(&kept).unwrap(), before);
+            if handling != Handling::Copy {
+                assert!(result.unwrap().copied_from_managed_storage);
+                continue;
+            }
+            let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("inside the library folder"),
                 "{error}"
@@ -3338,9 +5719,8 @@ mod retry_tests {
             let root = fixture.lib.root().to_string_lossy().into_owned();
             assert!(!error.to_string().contains(&root), "{error}");
             assert!(!error.to_string().contains("audio.wav"), "{error}");
-            assert_eq!(fs::read(&kept).unwrap(), before);
         }
-        assert!(fixture.lib.list_meeting_dirs().unwrap().is_empty());
+        assert_eq!(fixture.lib.list_meeting_dirs().unwrap().len(), 2);
     }
 
     #[test]
@@ -3370,13 +5750,8 @@ mod retry_tests {
                 .meeting_id;
             let meeting = fixture.lib.load_meeting(&id).unwrap();
             let recording = meeting.recording.unwrap();
-            assert_eq!(recording.handling, handling);
-            if handling == Handling::Reference {
-                assert_eq!(
-                    fs::canonicalize(&recording.path).unwrap(),
-                    fs::canonicalize(&path).unwrap()
-                );
-            }
+            assert_eq!(recording.handling, Handling::Copy);
+            assert!(path.is_file());
             meeting_dir = Some(fixture.lib.meeting_dir(&id).unwrap());
         }
         // Files in a meeting folder, `people/` or a dot-folder are refused.
@@ -3396,7 +5771,10 @@ mod retry_tests {
                 &fixture.env(),
                 &mut models(),
                 path,
-                &ImportOptions::default(),
+                &ImportOptions {
+                    handling: Some(Handling::Copy),
+                    ..Default::default()
+                },
             )
             .unwrap_err();
             assert!(
@@ -3484,5 +5862,318 @@ mod model_switch_tests {
         assert_eq!(m.processing.status, ProcessingStatus::Done);
         let named = m.speaker(s1.id).unwrap();
         assert_eq!(named.person_id.as_ref(), Some(&ana.id), "{named:?}");
+    }
+
+    #[test]
+    fn r47_kept_finished_import_folder_is_reported() {
+        let fx = Fixture::new();
+        let first = fx.wav("first.wav", &[(Some(0), 2.0), (Some(1), 2.0)]);
+        let second = fx.wav("second.wav", &[(Some(0), 2.5), (Some(1), 2.0)]);
+        let a = import_file(&fx.env(), &mut models(), &first, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        fs::write(
+            fx.lib.meeting_dir(&a).unwrap().join(paths::MEETING_JSON),
+            b"{ damaged",
+        )
+        .unwrap();
+
+        let kept_events = std::sync::Mutex::new(Vec::<(PathBuf, String)>::new());
+        struct Capture<'a>(&'a std::sync::Mutex<Vec<(PathBuf, String)>>);
+        impl crate::ProgressSink for Capture<'_> {
+            fn say(&self, _line: std::fmt::Arguments<'_>) {}
+
+            fn kept_audio(&self, path: &Path, reason: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), reason.into()));
+            }
+        }
+        let progress = Capture(&kept_events);
+        let mut env = fx.env();
+        env.progress = Some(&progress);
+        let outcome = import_file(&env, &mut models(), &second, &ImportOptions::default()).unwrap();
+        assert_eq!(outcome.kept_job_folders.len(), 1, "{outcome:?}");
+        assert!(outcome.kept_job_folders[0].path.is_dir());
+        assert!(
+            outcome.kept_job_folders[0]
+                .reason
+                .contains("unreadable meeting records")
+        );
+        let events = kept_events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, outcome.kept_job_folders[0].path);
+    }
+
+    #[test]
+    fn r58_reenqueue_preserves_staging_when_its_job_record_is_missing() {
+        let fx = Fixture::new();
+        let path = fx.wav("restored.wav", &[(Some(0), 3.0)]);
+        let (sha, _) = file_sha256(&path).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let dir = queue.job_dir(&JobId::for_key(IMPORT_KIND, &sha));
+        fs::create_dir(&dir).unwrap();
+        let old = dir.join("audio.wav");
+        fs::write(&old, b"synthetic pre-upgrade stage").unwrap();
+        let outcome =
+            import_file(&fx.env(), &mut models(), &path, &ImportOptions::default()).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"synthetic pre-upgrade stage");
+        assert!(outcome.kept_job_folders.iter().any(|kept| kept.path == dir));
+    }
+
+    #[test]
+    fn r57_finished_import_cleanup_preserves_legacy_staged_audio() {
+        let fx = Fixture::new();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let legacy_sha = "e".repeat(64);
+        let legacy_id = fx
+            .lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &legacy_sha, serde_json::json!({})))
+            .unwrap();
+        let lease = queue
+            .claim(&fx.lib, &legacy_id, fx.env().probe)
+            .unwrap()
+            .unwrap();
+        lease
+            .commit(&fx.lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        lease.release(&fx.lib).unwrap();
+        let legacy_dir = queue.job_dir(&legacy_id);
+        let staged = legacy_dir.join("audio.wav");
+        fs::write(
+            &staged,
+            b"synthetic legacy staged audio borrowed by peer library",
+        )
+        .unwrap();
+        // Mark the job as created by an older version (owned_staging absent).
+        let job_json = legacy_dir.join(broscribe_core::queue::JOB_JSON);
+        let mut raw: serde_json::Value = fsutil::read_json(&job_json).unwrap();
+        raw.as_object_mut().unwrap().remove("owned_staging");
+        fsutil::write_json_atomic(&job_json, &raw).unwrap();
+
+        // Finishing an unrelated import in this library must never delete the legacy job folder.
+        let unrelated = fx.wav("unrelated.wav", &[(Some(0), 2.0), (Some(1), 2.0)]);
+        let outcome = import_file(
+            &fx.env(),
+            &mut models(),
+            &unrelated,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            staged.is_file(),
+            "legacy staged audio must survive unrelated import"
+        );
+        assert!(
+            outcome
+                .kept_job_folders
+                .iter()
+                .any(|kept| kept.path == legacy_dir),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn r59_move_staging_is_exclusive_and_source_unlink_rechecks_identity() {
+        let fx = Fixture::new();
+
+        // 1. Same-volume Move staging must never replace an occupied target.
+        let file = fx.wav("move-excl.wav", &[(Some(0), 2.0)]);
+        let source = file.canonicalize().unwrap();
+        let (sha, bytes) = file_sha256(&source).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let id = fx
+            .lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, serde_json::json!({})))
+            .unwrap();
+        let lease = queue.claim(&fx.lib, &id, fx.env().probe).unwrap().unwrap();
+        let occupied = staged_audio_path(&lease, "wav");
+        fs::write(&occupied, b"restored staged audio").unwrap();
+        let err = stage_move(&fx.env(), &lease, &source, &sha, bytes, "wav").unwrap_err();
+        assert_eq!(err.code(), "already_exists");
+        assert_eq!(fs::read(&occupied).unwrap(), b"restored staged audio");
+        assert!(source.is_file());
+        lease.release(&fx.lib).unwrap();
+
+        // 2. Completing a cross-volume Move leaves a replaced file (same bytes, new identity)
+        // and leaves a pre-upgrade journal without identity/mark.
+        for (idx, strip_identity) in [(0, false), (1, true)] {
+            let fx = Fixture::new();
+            let path = fx.wav(&format!("xvol-{idx}.wav"), &[(Some(0), 2.0)]);
+            let orig_bytes = fs::read(&path).unwrap();
+            FORCE_COPY.set(true);
+            MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+            let err = import_file(
+                &fx.env(),
+                &mut models(),
+                &path,
+                &ImportOptions {
+                    handling: Some(Handling::Move),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            FORCE_COPY.set(false);
+            MOVE_FAIL_AT.set(None);
+            assert!(is_move_failpoint(&err), "{err}");
+
+            if strip_identity {
+                let queue = Queue::open(fx.lib.root()).unwrap();
+                let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+                let jpath = queue.job_dir(&job.id).join(MOVE_JOURNAL);
+                let mut raw: serde_json::Value = fsutil::read_json(&jpath).unwrap();
+                raw.as_object_mut().unwrap().remove("source_identity");
+                raw.as_object_mut().unwrap().remove("source_mark");
+                fsutil::write_json_atomic(&jpath, &raw).unwrap();
+            } else {
+                // Replace the external original with a new file carrying identical bytes.
+                let replacement = path.with_extension("replacement.wav");
+                fs::write(&replacement, &orig_bytes).unwrap();
+                fs::rename(&replacement, &path).unwrap();
+            }
+
+            let recovered = recover_moves(&fx.env()).unwrap();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].outcome, MoveOutcome::Completed);
+            assert!(
+                path.is_file(),
+                "original must stay when strip_identity={strip_identity}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), orig_bytes);
+        }
+    }
+
+    #[test]
+    fn r66_committed_move_recovery_requires_verified_destination() {
+        let fx = Fixture::new();
+        let file = fx.wav("moved.wav", &[(Some(0), 2.0)]);
+        MOVE_FAIL_AT.set(Some(MoveStep::Committed));
+        let err = import_file(
+            &fx.env(),
+            &mut models(),
+            &file,
+            &ImportOptions {
+                handling: Some(Handling::Move),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        MOVE_FAIL_AT.set(None);
+        assert!(is_move_failpoint(&err), "{err}");
+
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = queue.list(IMPORT_KIND).unwrap().remove(0);
+        let jpath = queue.job_dir(&job.id).join(MOVE_JOURNAL);
+        let journal =
+            MoveJournal::load(fx.lib.root(), &queue.job_dir(&job.id), MOVE_JOURNAL).unwrap();
+        let dest = journal
+            .dest
+            .clone()
+            .expect("committed move has destination");
+        assert!(!file.exists(), "same-volume move removed source");
+        assert!(!journal.staged.exists(), "committed move removed stage");
+        assert!(dest.is_file(), "committed move placed destination");
+
+        // Move the saved WAV aside to simulate a missing destination.
+        let aside = fx.input.join("aside.wav");
+        fs::rename(&dest, &aside).unwrap();
+
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert!(
+            recovered.is_empty(),
+            "missing destination must not settle as Completed: {recovered:?}"
+        );
+        assert!(jpath.is_file(), "move journal must stay pending");
+        let pending = queue.get(&job.id).unwrap();
+        assert!(
+            pending
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("could not be checked")),
+            "missing destination must be reported on the job: {pending:?}"
+        );
+
+        // A file at the destination with wrong bytes must also stay pending.
+        fs::write(&dest, b"wrong audio bytes").unwrap();
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert!(
+            recovered.is_empty(),
+            "changed destination must not settle as Completed: {recovered:?}"
+        );
+        assert!(
+            jpath.is_file(),
+            "move journal must stay pending on mismatch"
+        );
+        let pending = queue.get(&job.id).unwrap();
+        assert!(
+            pending
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("does not match")),
+            "changed destination must be reported on the job: {pending:?}"
+        );
+
+        // Restoring the exact recording lets recovery finish cleanly.
+        fs::rename(&aside, &dest).unwrap();
+        let recovered = recover_moves(&fx.env()).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, MoveOutcome::Completed);
+        assert!(
+            !jpath.exists(),
+            "move journal clears once destination matches"
+        );
+    }
+
+    #[test]
+    fn r66_import_does_not_hold_library_lock_while_hashing_or_copying() {
+        for (handling, force_copy) in [
+            (Handling::Copy, false),
+            (Handling::Move, false),
+            (Handling::Move, true),
+        ] {
+            let fx = Fixture::new();
+            let file = fx.wav("lock-check.wav", &[(Some(0), 2.0)]);
+            let root = fx.lib.root().to_owned();
+            FORCE_COPY.set(force_copy);
+            ASSERT_LOCK_FREE_ROOT.with(|cell| *cell.borrow_mut() = Some(root));
+            let res = import_file(
+                &fx.env(),
+                &mut models(),
+                &file,
+                &ImportOptions {
+                    handling: Some(handling),
+                    ..Default::default()
+                },
+            );
+            ASSERT_LOCK_FREE_ROOT.with(|cell| *cell.borrow_mut() = None);
+            FORCE_COPY.set(false);
+            res.unwrap_or_else(|e| panic!("{handling:?} (force_copy={force_copy}) failed: {e}"));
+        }
+    }
+
+    #[test]
+    fn r66_move_staging_falls_back_when_exclusive_persist_is_unsupported() {
+        let fx = Fixture::new();
+        let file = fx.wav("fallback-move.wav", &[(Some(0), 2.0)]);
+        let (sha, bytes) = file_sha256(&file).unwrap();
+        MOVE_LINK_DENIED.set(true);
+        MOVE_STAGE_PERSIST_UNSUPPORTED.set(true);
+        let outcome = import_file(
+            &fx.env(),
+            &mut models(),
+            &file,
+            &ImportOptions {
+                handling: Some(Handling::Move),
+                ..Default::default()
+            },
+        );
+        MOVE_LINK_DENIED.set(false);
+        MOVE_STAGE_PERSIST_UNSUPPORTED.set(false);
+        let outcome = outcome.expect("move staging should fall back to exclusive copy");
+        assert!(!file.exists(), "original removed after verified move");
+        let meeting = fx.lib.load_meeting(&outcome.meeting_id).unwrap();
+        let dest = fx.lib.meeting_audio_path(&meeting).unwrap().unwrap();
+        assert_eq!(file_sha256(&dest).unwrap(), (sha, bytes));
     }
 }

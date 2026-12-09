@@ -248,6 +248,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         "list_templates",
         "name_speaker",
         "people_review",
+        "preview_short_speaker_reviews",
         "recheck_identifications",
         "reject_speaker",
         "restore_generation",
@@ -279,7 +280,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     let checks = ok(&client, "recheck_identifications", json!({})).await;
     assert_eq!(
         checks,
-        json!({"alerts": [], "compared": 0, "unreadable_meetings": 0})
+        json!({"alerts": [], "groups": [], "compared": 0, "unreadable_meetings": 0})
     );
 
     // Templates: definitions, this meeting's result, keyword search, export.
@@ -324,7 +325,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     .await;
     assert_eq!(
         result["markdown"],
-        "## Budget\n\nSpeaker 1 owns the memo budget."
+        "## Budget\n\nVoice 1 owns the memo budget."
     );
     assert_eq!(result["provider"], "fake");
     assert_eq!(result["stale"], false);
@@ -350,7 +351,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     assert!(none["results"].as_array().unwrap().is_empty());
     let exported = ok(&client, "export_meeting", json!({ "meeting_id": id })).await;
     let text = exported["content"].as_str().unwrap();
-    assert!(text.contains("Speaker 1 owns the memo budget."), "{text}");
+    assert!(text.contains("Voice 1 owns the memo budget."), "{text}");
     assert!(
         text.contains("| Status | Action | Owner | Due | At |"),
         "{text}"
@@ -438,6 +439,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     .await;
     assert_eq!(hybrid.is_error, Some(true));
     assert_eq!(hits[0]["speaker_name"], "Speaker 1");
+    assert_eq!(hits[0]["speaker_display_name"], "Voice 1");
     assert_eq!(hits[0]["at"], "00:00:00");
     assert!(hits[0]["started_at"].is_string());
     assert!(hits[0]["snippet"].as_str().unwrap().contains("**pricing**"));
@@ -471,7 +473,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
     let md = resource_text(&client, &uri).await;
     assert!(md.contains("## Transcript"), "{md}");
     assert!(
-        md.contains("Speaker 1: We should ship the pricing memo"),
+        md.contains("Voice 1: We should ship the pricing memo"),
         "{md}"
     );
 
@@ -735,6 +737,10 @@ fn maintenance_mcp_retains_admission_and_rejects_migrating_reads_without_bootstr
                     ("enroll_voice", json!({"microphone":true})),
                     ("enroll_voice", json!({"microphone":"not a boolean"})),
                     ("add_words", json!({"words":["multiple\nlines"]})),
+                    (
+                        "replace_words",
+                        json!({"baseline":[],"words":[],"confirm":true}),
+                    ),
                     ("preview_import", json!({})),
                     ("forget_person", json!({"person":"synthetic"})),
                     ("forget_voice", json!({"person":"synthetic"})),
@@ -857,7 +863,7 @@ fn corrected_line_reaches_cli_mcp_and_resource() {
     );
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("] Bea Example: Agreed the roadmap"), "{text}");
-    assert!(text.contains("] Speaker 1: We should ship"), "{text}");
+    assert!(text.contains("] Voice 1: We should ship"), "{text}");
 
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let mcp_id = id.clone();
@@ -1047,6 +1053,105 @@ fn use_embedding_server(data: &Path, base: String) {
         Ok(())
     })
     .unwrap();
+}
+
+fn supersede_transcript_during_retention_search(
+    root: &Path,
+    id: &MeetingId,
+) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
+    use broscribe_core::config::Retention;
+    use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
+
+    let lib = Library::open_existing(root.join("library")).unwrap();
+    let audio = lib.meeting_dir(id).unwrap().join("audio.wav");
+    std::fs::write(&audio, b"synthetic").unwrap();
+    lib.write(|tx| {
+        tx.save_person(&Person::new(lib.new_person_id(), "Pia Invented"))?;
+        let mut meeting = tx.load_meeting(id)?;
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "ab".repeat(32),
+            source_sha256: None,
+            sources: Vec::new(),
+            bytes: 9,
+            retention_override: None,
+            delete_after: None,
+        });
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    let data = root.join("data");
+    Config::update(&data, |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let (arrived_tx, arrived) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (base, _) = embedding_server_gated(Some(Gate {
+        arrived: arrived_tx,
+        release: release_rx,
+    }));
+    use_embedding_server(&data, base);
+    let id = id.clone();
+    let edit = std::thread::spawn(move || {
+        arrived
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the committed edit's Search follow-up reached the text model");
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            let mut meeting = tx.load_meeting(&id)?;
+            meeting.segments[0].text = "A later synthetic transcript.".into();
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        release.send(()).unwrap();
+    });
+    (audio, edit)
+}
+
+#[test]
+fn cli_speaker_grouping_retention_skips_a_transcript_changed_during_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    let id = seed(&lib);
+    let (audio, edit) = supersede_transcript_during_retention_search(tmp.path(), &id);
+    let (code, value) = cli(
+        &deps(tmp.path()),
+        &lib,
+        &["speakers", "merge", id.as_str(), "S1", "S2"],
+    );
+    edit.join().unwrap();
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["changed"], true, "{value}");
+    assert!(
+        audio.exists(),
+        "grouping deleted audio for a newer transcript"
+    );
+}
+
+#[test]
+fn mcp_speaker_rejection_retention_skips_a_transcript_changed_during_search() {
+    with_parity_client(|client, root, id| async move {
+        let (audio, edit) = supersede_transcript_during_retention_search(&root, &id);
+        let value = ok(
+            &client,
+            "reject_speaker",
+            json!({"meeting_id": id, "speaker_id": "S1", "person": "Pia Invented"}),
+        )
+        .await;
+        edit.join().unwrap();
+        assert!(
+            audio.exists(),
+            "rejection deleted audio for a newer transcript"
+        );
+        assert_eq!(value["retention"]["deleted"], json!([]), "{value}");
+    });
 }
 
 /// The seeded meeting with both lines said by S1, semantic search through
@@ -1865,6 +1970,11 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
             ),
             ("get_app_permissions", empty(), &["app", "permissions"]),
             ("get_detection_status", empty(), &["detect", "status"]),
+            (
+                "list_upcoming_calendar_events",
+                json!({"limit": 2}),
+                &["calendar", "upcoming", "--limit", "2"],
+            ),
             ("list_audio_devices", empty(), &["audio", "devices"]),
             ("get_microphone_pin", empty(), &["audio", "pin-status"]),
             (
@@ -2151,6 +2261,23 @@ fn mcp_commands_keep_session_write_boundaries() {
             cli(&deps(&root), &root.join("library"), &["show", id]).1["title"],
             "Pricing sync"
         );
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn r27_mcp_forget_reports_pending_when_queued_hints_cannot_be_scrubbed() {
+    with_parity_client(|client, root, _| async move {
+        let person = ok(&client, "add_person", json!({"name":"Pia Invented"})).await;
+        let id = person["person"]["id"].as_str().unwrap();
+        let hints = root.join("library/.queue/j-00000000000000aa/hints.json");
+        std::fs::create_dir_all(hints.parent().unwrap()).unwrap();
+        std::fs::write(&hints, "{ torn").unwrap();
+        for tool in ["forget_voice", "forget_person"] {
+            let result = ok(&client, tool, json!({"person":id,"confirm":true})).await;
+            assert_eq!(result["state"], "pending", "{result}");
+            assert_eq!(result["person_deleted"], false);
+        }
         client.cancel().await.unwrap();
     });
 }
@@ -2781,6 +2908,51 @@ fn mcp_file_and_setup_commands_use_cli_inputs_and_replies() {
 }
 
 #[test]
+fn mcp_word_list_replacement_requires_confirmation_and_a_current_baseline() {
+    with_parity_client(|client, _, _| async move {
+        let empty = json!([]);
+        let initial = json!(["Acorn release"]);
+        ok(&client, "add_words", json!({"words": initial})).await;
+        let listed = ok(&client, "get_word_list", json!({})).await;
+        assert_eq!(listed["words"], initial);
+        for args in [
+            json!({"baseline":initial,"words":empty}),
+            json!({"baseline":initial,"words":[],"confirm":true,"path":"words.txt"}),
+            json!({"baseline":initial,"words":["x".repeat(257)],"confirm":true}),
+            json!({"baseline":initial,"words":["two\nlines"],"confirm":true}),
+        ] {
+            let refused = call(&client, "replace_words", args).await;
+            assert_eq!(refused.is_error, Some(true));
+        }
+        assert_eq!(ok(&client, "get_word_list", json!({})).await, listed);
+
+        let stale = call(
+            &client,
+            "replace_words",
+            json!({"baseline":empty,"words":empty,"confirm":true}),
+        )
+        .await;
+        assert_eq!(stale.is_error, Some(true));
+        assert_eq!(
+            stale.structured_content.unwrap()["error"]["code"],
+            "word_list_changed"
+        );
+        let next = json!(["Sabiá release"]);
+        assert_eq!(
+            ok(
+                &client,
+                "replace_words",
+                json!({"baseline":initial,"words":next,"confirm":true}),
+            )
+            .await,
+            json!({"words":next,"changed":true})
+        );
+        assert_eq!(ok(&client, "get_word_list", json!({})).await["words"], next);
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
 fn mcp_uses_bounded_inline_contact_words_and_manifest_inputs() {
     with_parity_client(|client, root, _| async move {
         let source = root.join("inputs");
@@ -3275,5 +3447,359 @@ fn mcp_agent_commands_and_events_refuse_a_different_library() {
         );
         server.await.unwrap();
         client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn mcp_meeting_and_transcript_search_filters_share_indexed_row_details() {
+    with_parity_client(|client, root, id| async move {
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            let meeting = tx.update_meeting(&id, |meeting| {
+                meeting.speakers[1].talk_s = 1.0;
+                meeting.segments[1].end = meeting.segments[1].start + 1.0;
+                Ok(())
+            })?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let filters = json!({"needs_names": true, "has_summary": true});
+        let listing = same_cli(
+            &client,
+            &root,
+            "list_library_meetings",
+            filters.clone(),
+            &["meetings", "--needs-names", "--has-summary"],
+        )
+        .await;
+        let row = &listing["meetings"][0];
+        assert_eq!(row["meeting_id"], id.as_str());
+        assert_eq!(row["unnamed_voice_count"], 1);
+        assert_eq!(row["short_voice_count"], 1);
+        assert_eq!(row["speakers_need_name"], 1);
+        assert_eq!(row["has_summary"], true);
+        let reply = call(&client, "search_meetings", filters.clone()).await;
+        let meetings = reply.structured_content.unwrap();
+        assert_eq!(
+            meetings["results"][0]["unnamed_voice_count"], 1,
+            "{meetings}"
+        );
+        assert_eq!(meetings["results"][0]["has_summary"], true);
+        assert_eq!(meetings["results"][0]["short_voice_count"], 1);
+        let reply = call(&client, "search_utterances", filters).await;
+        let hits = reply.structured_content.unwrap();
+        assert_eq!(
+            hits["results"][0]["meeting_details"]["unnamed_voice_count"], 1,
+            "{hits}"
+        );
+        assert_eq!(hits["results"][0]["meeting_details"]["has_summary"], true);
+        assert_eq!(
+            hits["results"][0]["meeting_details"]["short_voice_count"],
+            1
+        );
+        let reply = call(&client, "search_utterances", json!({"has_summary": false})).await;
+        let empty = reply.structured_content.unwrap();
+        assert_eq!(empty["results"], json!([]), "{empty}");
+
+        let data = root.join("data");
+        let mut config = Config::load(&data).unwrap();
+        config.set_review_min_speech_s(5.0).unwrap();
+        config.save(&data).unwrap();
+        let listing = same_cli(
+            &client,
+            &root,
+            "list_library_meetings",
+            json!({"needs_names": false}),
+            &["meetings", "--needs-names=false"],
+        )
+        .await;
+        assert_eq!(listing["meetings"][0]["unnamed_voice_count"], 0);
+        assert_eq!(listing["meetings"][0]["short_voice_count"], 2);
+        let empty = ok(&client, "search_meetings", json!({"needs_names": true})).await;
+        assert_eq!(empty["results"], json!([]));
+        let empty = ok(&client, "search_utterances", json!({"needs_names": true})).await;
+        assert_eq!(empty["results"], json!([]));
+    });
+}
+
+// Build a genuine layout-9 database from the synthetic library. Python's
+// SQLite module keeps fixture creation independent of CLI crate dependencies.
+#[cfg(unix)]
+fn make_legacy_review_index(library: &Path) {
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('PRAGMA journal_mode = DELETE').fetchall()
+    db.executescript('''
+        ALTER TABLE speakers DROP COLUMN review_evidence;
+        ALTER TABLE speakers DROP COLUMN check_evidence;
+        ALTER TABLE meetings DROP COLUMN has_live_review;
+        ALTER TABLE meetings DROP COLUMN has_live_naming;
+        ALTER TABLE meetings DROP COLUMN review_audio;
+        ALTER TABLE meetings DROP COLUMN provisional_session_id;
+        UPDATE meta SET value = '9' WHERE key = 'schema_version';
+    ''')
+"#,
+        )
+        .arg(Index::path(library))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(Index::review_upgrade_pending(library).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_layout_9_supports_cli_and_mcp_search_and_review() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    with_parity_client(|client, root, id| async move {
+        let library = root.join("library");
+        make_legacy_review_index(&library);
+        let db = Index::path(&library);
+        let lock_file = library.join(broscribe_core::paths::LOCK_FILE);
+        let lock = broscribe_core::lock::LibraryLock::acquire(&library, std::time::Duration::ZERO)
+            .unwrap();
+        let original_db = fs::read(&db).unwrap();
+        fs::set_permissions(&db, Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&lock_file, Permissions::from_mode(0o444)).unwrap();
+
+        let deps = deps(&root);
+        let (code, found) = cli(&deps, &library, &["search", "pricing", "--mode", "keyword"]);
+        assert_eq!(code, 0, "{found}");
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert!(found["results"][0]["meeting_details"]["unnamed_voice_count"].is_null());
+        let found = ok(
+            &client,
+            "search_utterances",
+            json!({"query": "pricing", "mode": "keyword"}),
+        )
+        .await;
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert!(found["results"][0]["meeting_details"]["unnamed_voice_count"].is_null());
+
+        let (code, found) = cli(&deps, &library, &["meetings", "pricing"]);
+        assert_eq!(code, 0, "{found}");
+        assert_eq!(found["meetings"][0]["meeting_id"], id.as_str());
+        assert!(found["meetings"][0]["speakers_need_name"].is_null());
+        let found = ok(&client, "search_meetings", json!({"query": "pricing"})).await;
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert!(found["results"][0]["unnamed_voice_count"].is_null());
+
+        let (code, error) = cli(
+            &deps,
+            &library,
+            &["search", "pricing", "--mode", "keyword", "--needs-names"],
+        );
+        assert_eq!(code, 1, "{error}");
+        assert_eq!(error["error"]["code"], "schema");
+        let reply = call(
+            &client,
+            "search_utterances",
+            json!({"query": "pricing", "mode": "keyword", "needs_names": true}),
+        )
+        .await;
+        assert_eq!(reply.is_error, Some(true));
+        assert_eq!(reply.structured_content.unwrap()["error"]["code"], "schema");
+
+        let reviews = same_cli(
+            &client,
+            &root,
+            "list_speaker_reviews",
+            json!({}),
+            &["speakers", "review"],
+        )
+        .await;
+        assert_eq!(reviews["speakers"].as_array().unwrap().len(), 2);
+        let people = same_cli(
+            &client,
+            &root,
+            "people_review",
+            json!({}),
+            &["people", "review"],
+        )
+        .await;
+        assert_eq!(people["identification"].as_array().unwrap().len(), 2);
+        assert_eq!(fs::read(&db).unwrap(), original_db);
+        assert!(Index::review_upgrade_pending(&library).unwrap());
+        fs::set_permissions(&db, Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&lock_file, Permissions::from_mode(0o600)).unwrap();
+        drop(lock);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_writable_backfill_preserves_cli_and_mcp_keyword_hits() {
+    with_parity_client(|client, root, id| async move {
+        let library = root.join("library");
+        let lib = Library::open_existing(&library).unwrap();
+        make_legacy_review_index(&library);
+        let path = lib.list_meeting_dirs().unwrap()[0].join(broscribe_core::paths::MEETING_JSON);
+        let canonical = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"{").unwrap();
+
+        let revision = || {
+            Index::open_unmigrated(&library)
+                .unwrap()
+                .read_revision()
+                .unwrap()
+        };
+        let before = revision();
+        let (code, found) = cli(
+            &deps(&root),
+            &library,
+            &["search", "pricing", "--mode", "keyword"],
+        );
+        assert_eq!(code, 0, "{found}");
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert_eq!(revision(), before);
+
+        let query = json!({"query": "pricing", "mode": "keyword"});
+        let found = ok(&client, "search_utterances", query.clone()).await;
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert_eq!(revision(), before);
+        assert!(Index::review_upgrade_pending(&library).unwrap());
+
+        std::fs::write(&path, canonical).unwrap();
+        let found = ok(&client, "search_utterances", query).await;
+        assert_eq!(found["results"][0]["meeting_id"], id.as_str());
+        assert!(!Index::review_upgrade_pending(&library).unwrap());
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_speaker_and_people_review_each_backfill_writable_legacy_indexes() {
+    with_parity_client(|client, root, _| async move {
+        let library = root.join("library");
+        for (tool, key) in [
+            ("list_speaker_reviews", "speakers"),
+            ("people_review", "identification"),
+        ] {
+            make_legacy_review_index(&library);
+            let result = ok(&client, tool, json!({})).await;
+            assert_eq!(result[key].as_array().unwrap().len(), 2, "{tool}: {result}");
+            assert!(!Index::review_upgrade_pending(&library).unwrap(), "{tool}");
+        }
+    });
+}
+
+#[test]
+fn dismissed_cli_and_mcp_use_indexed_candidates_and_pending_canonical_files() {
+    with_parity_client(|client, root, id| async move {
+        let library = root.join("library");
+        let lib = Library::open_existing(&library).unwrap();
+        let pending = seed(&library);
+        for (meeting_id, indexed) in [(&id, true), (&pending, false)] {
+            lib.write(|tx| {
+                let mut meeting = tx.load_meeting(meeting_id)?;
+                meeting.speakers[0].review_dismissed_at = Some(meeting.started_at);
+                tx.save_meeting(&meeting)?;
+                if indexed {
+                    Index::open(tx.root())?.upsert_meeting(tx, &meeting)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        // An unrelated file added outside the writer is not an indexed or
+        // journaled candidate. This probes whether the read scans all files.
+        let outside_id = lib.new_meeting_id().unwrap();
+        let mut outside = lib.load_meeting(&id).unwrap();
+        outside.id = outside_id.clone();
+        let dir = lib.root().join(broscribe_core::paths::meeting_rel_dir(
+            &outside.started_at,
+            outside.title.as_deref(),
+            &outside.id,
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(broscribe_core::paths::MEETING_JSON),
+            serde_json::to_vec(&outside).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            broscribe_core::ops::dismissed_speakers(&lib).unwrap().len(),
+            3
+        );
+
+        let answer = same_cli(
+            &client,
+            &root,
+            "list_speaker_reviews",
+            json!({"dismissed": true}),
+            &["speakers", "review", "--dismissed"],
+        )
+        .await;
+        assert_eq!(answer["dismissed"], 2);
+        let rows = answer["speakers"].as_array().unwrap();
+        for expected in [id, pending] {
+            assert!(
+                rows.iter()
+                    .any(|row| row["meeting_id"] == expected.as_str()),
+                "{answer}"
+            );
+        }
+    });
+}
+
+#[test]
+fn people_review_orders_group_members_with_the_active_configuration() {
+    use broscribe_core::PersonId;
+    use broscribe_core::schema::{Assignment, Suggestion};
+
+    with_parity_client(|client, root, id| async move {
+        const MODEL: &str = "synthetic-alternate-embedder";
+        Config::update(&root.join("data"), |config| {
+            config.profile.speaker_embedding = MODEL.into();
+            config.set_review_min_speech_s(1.0)
+        })
+        .unwrap();
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            meeting.speakers[0].talk_s = 2.0;
+            meeting.speakers[1].talk_s = 1.0;
+            meeting.speakers[1].assignment = Assignment::Suggested;
+            meeting.speakers[1].suggestion = Some(Suggestion {
+                person_id: PersonId::parse("p-001234").unwrap(),
+                score: 0.7,
+            });
+            for speaker in &mut meeting.speakers {
+                speaker.centroid = Some(Centroid::new(MODEL, &[1.0, 0.0], 1));
+            }
+            tx.save_meeting(&meeting)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+        let answer = same_cli(
+            &client,
+            &root,
+            "people_review",
+            json!({}),
+            &["people", "review"],
+        )
+        .await;
+        let groups = answer["identification"].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "{answer}");
+        let occurrences = groups[0]["occurrences"].as_array().unwrap();
+        assert_eq!(occurrences.len(), 2, "{answer}");
+        assert_eq!(
+            occurrences[0]["speaker_id"], "S1",
+            "the active minimum keeps the longer voice first"
+        );
+        assert_eq!(occurrences[1]["speaker_id"], "S2");
     });
 }

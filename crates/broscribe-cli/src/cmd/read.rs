@@ -2,8 +2,10 @@
 //! read the index through a short-lived read-only connection.
 
 use broscribe_core::index::{Index, MeetingHit, SearchHit, SearchMode, SearchQuery};
-use broscribe_core::render::{NameStyle, format_hms, speaker_label};
-use broscribe_core::schema::{Assignment, GroupOrigin, Strength};
+use broscribe_core::render::{
+    NameStyle, PeopleLookup, format_hms, speaker_label, speaker_label_as,
+};
+use broscribe_core::schema::{Assignment, GroupOrigin, Meeting, Strength};
 use broscribe_core::transcript::{self, TranscriptFilter, TranscriptSegment};
 use broscribe_core::{Error, PersonId, Result, SpeakerId, ops};
 use broscribe_integrations::{
@@ -60,6 +62,8 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
             topic: a.topic.as_deref(),
             app: a.app.as_deref(),
             source: a.source.map(Into::into),
+            needs_names: a.needs_names,
+            has_summary: a.has_summary,
             since: a.since.as_deref(),
             until: a.until.as_deref(),
             meeting: a.meeting.as_deref(),
@@ -74,19 +78,23 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
         && a.topic.is_none()
         && a.app.is_none()
         && a.source.is_none()
+        && a.needs_names.is_none()
+        && a.has_summary.is_none()
         && a.since.is_none()
         && a.until.is_none()
         && a.meeting.is_none()
     {
         return Err(Error::InvalidInput(
-            "give words to find or at least one filter (--person, --tag, --topic, --app, --source, --since, --until, --meeting)".into(),
+            "give words to find or at least one filter (--person, --tag, --topic, --app, --source, --needs-names, --has-summary, --since, --until, --meeting)".into(),
         ));
     }
+    ctx.try_review_index_upgrade(&lib)?;
     let note = prepare_utterance_query(ctx, &config, &lib, &mut q, a.mode)?;
     if let Some(n) = &note {
         ctx.note(format!("note: {n}"));
     }
-    let index = Index::open_readonly(lib.root())?;
+    // A deferred backfill leaves the previous keyword index available.
+    let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
     let hit_value = |h: &SearchHit| -> Result<Value> {
         let mut v = to_value(h)?;
         v["timestamp"] = json!(format_hms(h.start));
@@ -124,7 +132,7 @@ pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
                 h.started_at.format("%Y-%m-%d %H:%M"),
                 NameStyle::Plain.apply(h.meeting_title.as_deref().unwrap_or("(untitled)")),
                 format_hms(h.start),
-                NameStyle::Plain.apply(&h.speaker_name),
+                h.display_speaker_name(),
                 h.snippet
             )?;
         }
@@ -191,6 +199,8 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
         || a.topic.is_some()
         || a.app.is_some()
         || a.source.is_some()
+        || a.needs_names.is_some()
+        || a.has_summary.is_some()
         || a.since.is_some()
         || a.until.is_some()
         || a.meeting.is_some()
@@ -246,6 +256,8 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
             topic: a.topic.as_deref(),
             app: a.app.as_deref(),
             source: a.source.map(Into::into),
+            needs_names: a.needs_names,
+            has_summary: a.has_summary,
             since: a.since.as_deref(),
             until: a.until.as_deref(),
             meeting: None,
@@ -253,12 +265,12 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
-    let index = Index::open_readonly(lib.root())?;
+    ctx.try_review_index_upgrade(&lib)?;
+    let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
     q.meeting_order = a.order.map(Into::into).unwrap_or_default();
-    let naming = ops::review_naming_counts(&lib)?;
     let meeting_row = |h: &MeetingHit| -> Result<Value> {
         let mut row = to_value(h)?;
-        row["speakers_need_name"] = json!(naming.get(&h.meeting_id).copied().unwrap_or(0));
+        row["speakers_need_name"] = json!(h.row.unnamed_voice_count);
         Ok(row)
     };
     let (hits, mut value): (Vec<MeetingHit>, Value) = match &page {
@@ -303,8 +315,10 @@ pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
             } else {
                 format!("  [{}]", h.tags.join(", "))
             };
-            let speakers = naming
-                .get(&h.meeting_id)
+            let speakers = h
+                .row
+                .unnamed_voice_count
+                .filter(|count| *count > 0)
                 .map_or_else(String::new, |n| format!("  {n} speaker(s) need a name"));
             writeln!(
                 out,
@@ -440,7 +454,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         .map(|s| {
             json!({
                 "id": s.id,
-                "name": speaker_label(&m, Some(s.id), &people),
+                "name": speaker_label_as(&m, Some(s.id), &people, NameStyle::Json),
                 "person_id": s.person_id,
                 "assignment": s.assignment,
                 "revision": ops::speaker_revision(&m, s),
@@ -609,14 +623,14 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
 /// One transcript segment as `transcript --json` shows it: the core
 /// projection's values raw (names as stored), with the provenance
 /// ([`provenance`]) MCP `get_transcript` reports.
-fn segment_value(s: &TranscriptSegment<'_>) -> Value {
+fn segment_value(s: &TranscriptSegment<'_>, meeting: &Meeting, people: &PeopleLookup) -> Value {
     let mut v = json!({
         "id": s.segment_id,
         "timestamp": format_hms(s.start),
         "start": s.start,
         "end": s.end,
         "speaker": s.speaker,
-        "speaker_name": s.speaker_label,
+        "speaker_name": s.json_speaker_label(meeting, people),
         "text": s.text,
     });
     if let Some(original) = s.original_speaker {
@@ -662,7 +676,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
                     "start": line.start,
                     "end": line.end,
                     "speaker": line.speaker,
-                    "speaker_name": line.label,
+                    "speaker_name": line.json_speaker_label(&m, &people),
                     "overlapping_speech": line.overlapping_speech,
                     "text": line.text,
                 })).collect::<Vec<_>>(),
@@ -679,7 +693,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         "meeting_id": m.id,
         "title": m.title,
         "started_at": m.started_at,
-        "segments": segments.iter().map(segment_value).collect::<Vec<_>>(),
+        "segments": segments.iter().map(|s| segment_value(s, &m, &people)).collect::<Vec<_>>(),
         "bookmarks": m.bookmarks,
         "notes": m.notes,
     });
@@ -875,6 +889,7 @@ pub(crate) fn speaker_duplicates(
     lib: &broscribe_core::Library,
     config: &broscribe_core::config::Config,
     meeting: &str,
+    style: NameStyle,
 ) -> Result<Duplicates> {
     let mid = meeting_id(meeting)?;
     let m = lib.load_meeting(&mid)?;
@@ -885,9 +900,9 @@ pub(crate) fn speaker_duplicates(
     let duplicates = ops::duplicate_suggestions(&m, &model, thresholds.as_ref(), &proven)?
         .into_iter()
         .map(|d| DuplicateRow {
-            a_name: speaker_label(&m, Some(d.a), &people),
+            a_name: speaker_label_as(&m, Some(d.a), &people, style),
             a: d.a,
-            b_name: speaker_label(&m, Some(d.b), &people),
+            b_name: speaker_label_as(&m, Some(d.b), &people, style),
             b: d.b,
             score: d.score,
         })
@@ -907,7 +922,12 @@ pub(super) fn duplicates(
     config: &broscribe_core::config::Config,
     meeting: &str,
 ) -> Result<()> {
-    let out = speaker_duplicates(lib, config, meeting)?;
+    let style = if ctx.json {
+        NameStyle::Json
+    } else {
+        NameStyle::Raw
+    };
+    let out = speaker_duplicates(lib, config, meeting, style)?;
     ctx.emit(to_value(&out)?, |w| {
         if out.merge.is_none() {
             writeln!(

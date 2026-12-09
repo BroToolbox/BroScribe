@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 pub use enrichment::{ActionItem, ActionQuery, DecisionItem, DecisionQuery, TemplateHit};
@@ -70,14 +70,18 @@ pub use page::{
 };
 pub use schema::INDEX_SCHEMA_VERSION;
 pub use search::{
-    MeetingHit, MeetingOrder, MetadataMatch, PendingWindow, PersonMeetingCandidate, PersonRelation,
+    CatalogCursor, CatalogPage, MeetingHit, MeetingOrder, MeetingParticipant, MeetingRowDetails,
+    MetadataMatch, PendingWindow, PersonMeetingCandidate, PersonRelation, PersonSearchHit,
     PersonSummary, QueryVector, ReviewItem, SearchHit, SearchMode, SearchQuery, fts_query,
 };
 pub use vectors::{VECTORS_DB, VectorCache};
 pub use windows::{Window, meeting_window_revision, meeting_windows, window_revision};
 
 use crate::schema::{Meeting, Person};
-use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, paths};
+use crate::{
+    Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil, library::canonical_file_present,
+    paths,
+};
 
 /// File in `.index/` listing what [`Index::repair_pending`] must re-index.
 pub const PENDING_REPAIR: &str = "pending.json";
@@ -88,12 +92,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection to the library's index.
 pub struct Index {
     conn: Connection,
+    lib_root: PathBuf,
+    review_config: crate::config::Config,
+    enrichment_name_style: crate::render::NameStyle,
     /// Opened by [`Index::open_readonly`]: writes are refused.
     read_only: bool,
     /// The vector cache is attached as schema `vec` (read-only).
     vectors: bool,
     /// The layout's version: [`INDEX_SCHEMA_VERSION`], or a migratable
-    /// older one (4 to 7) when a read-only open could not upgrade it.
+    /// older one when a read-only open could not upgrade it.
     /// Queries that need a newer layout check it and return nothing below.
     version: u32,
 }
@@ -204,17 +211,90 @@ pub struct IndexHealth {
     /// ([`IndexDatabase::needs_rebuild`]), the pending list is unreadable,
     /// or the last rebuild skipped a meeting folder.
     pub rebuild: bool,
-    /// Listed in `.index/pending.json`: their files changed without (yet)
-    /// the matching index update, e.g. after a crash between the two.
+    /// Meetings marked for repair in `.index/pending.json`, plus those
+    /// whose folders were removed by hand after a damaged-ledger refusal.
     pub meetings: BTreeSet<MeetingId>,
     pub people: BTreeSet<PersonId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_folders: Vec<SkippedFile>,
+    #[serde(skip)]
+    manually_removed: BTreeSet<MeetingId>,
 }
 
 impl IndexHealth {
     /// Every write reached a database that serves searches (or there is
     /// nothing to index): nothing to repair.
     pub fn is_current(&self) -> bool {
-        !self.rebuild && self.meetings.is_empty() && self.people.is_empty()
+        !self.rebuild
+            && self.meetings.is_empty()
+            && self.people.is_empty()
+            && self.unreadable_folders.is_empty()
+    }
+}
+
+/// Canonical files and index work disclosed by a library-repair preview.
+#[derive(Debug, Serialize)]
+pub struct IndexRepairScope {
+    pub health: IndexHealth,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_meetings: BTreeSet<MeetingId>,
+    files: BTreeMap<PathBuf, Option<String>>,
+}
+
+impl IndexRepairScope {
+    /// Earlier phases or another repair may have completed some work while
+    /// the writer was released. Allow a narrower plan, and report when it
+    /// narrows. Refuse new work or revisions of files still in scope.
+    pub fn check(&self, current: &Self) -> Result<bool> {
+        if current.health.is_current() {
+            return Ok(!self.health.is_current());
+        }
+        let changed = |message: &str| Error::Service {
+            code: crate::confirmation::CHANGED_CODE,
+            message: message.into(),
+        };
+        if !self.health.rebuild && current.health.rebuild {
+            return Err(changed("The search index now needs a full rebuild."));
+        }
+        if !self.health.rebuild
+            && !(current.health.people.is_subset(&self.health.people)
+                && current.health.meetings.is_subset(&self.health.meetings))
+        {
+            return Err(changed(
+                "More meetings or people need index repair since the preview.",
+            ));
+        }
+        if !self
+            .skipped_meetings
+            .intersection(&current.health.meetings)
+            .all(|id| current.skipped_meetings.contains(id))
+        {
+            return Err(changed("A meeting the preview would skip can now be read."));
+        }
+        let mut meetings_changed = false;
+        let mut people_changed = false;
+        for (path, revision) in &current.files {
+            if self.files.get(path) != Some(revision) {
+                if path.ends_with(paths::MEETING_JSON) {
+                    meetings_changed = true;
+                } else {
+                    people_changed = true;
+                }
+            }
+        }
+        let message = match (meetings_changed, people_changed) {
+            (true, true) => "Meeting and person files changed since the preview.",
+            (true, false) => "Meeting files changed since the preview.",
+            (false, true) => "Person files changed since the preview.",
+            (false, false) => {
+                return Ok((self.health.rebuild && !current.health.rebuild)
+                    || current.files.len() < self.files.len()
+                    || (!self.health.rebuild
+                        && (current.health.meetings.len() < self.health.meetings.len()
+                            || current.health.people.len() < self.health.people.len())));
+            }
+        };
+        Err(changed(message))
     }
 }
 
@@ -273,6 +353,9 @@ impl Index {
         tx.commit().map_err(db)?;
         Ok(Self {
             conn,
+            lib_root: lib_root.to_owned(),
+            review_config: crate::config::Config::default(),
+            enrichment_name_style: crate::render::NameStyle::Raw,
             read_only: false,
             vectors: false,
             version: INDEX_SCHEMA_VERSION,
@@ -287,8 +370,17 @@ impl Index {
     /// read as it is, and the queries that need a newer layout return
     /// nothing (e.g. [`Index::resolved_models`] below 5, template results
     /// and [`Index::search_templates`] below 6) or less (unnamed speakers
-    /// show as `Speaker N` below 7).
+    /// show as `Voice N` below 7).
     pub fn open_readonly(lib_root: &Path) -> Result<Self> {
+        Self::open_read(lib_root, true)
+    }
+
+    /// Reads the currently available layout after an optional, lock-gated upgrade.
+    pub fn open_unmigrated(lib_root: &Path) -> Result<Self> {
+        Self::open_read(lib_root, false)
+    }
+
+    fn open_read(lib_root: &Path, migrate: bool) -> Result<Self> {
         let path = Self::path(lib_root);
         if !path.is_file() {
             return Err(missing_index());
@@ -296,7 +388,13 @@ impl Index {
         let mut conn = open_reader(&path)?;
         let version = match schema::stored_version(&conn)? {
             None => return Err(missing_index()),
-            Some(v) if schema::is_migratable(v) => migrate_if_writable(&mut conn, v)?,
+            Some(v) if schema::is_migratable(v) => {
+                if migrate {
+                    migrate_if_writable(&mut conn, v)?
+                } else {
+                    v
+                }
+            }
             Some(v) => {
                 check_version(v)?;
                 v
@@ -305,19 +403,49 @@ impl Index {
         if !schema::is_complete(&conn)? {
             return Err(missing_index());
         }
+        if version < schema::PRECISE_START_VERSION {
+            schema::register_start_key(&conn).map_err(db)?;
+        }
         let vectors = attach_vectors(&conn, lib_root);
         conn.execute_batch("PRAGMA query_only = ON").map_err(db)?;
         Ok(Self {
             conn,
+            lib_root: lib_root.to_owned(),
+            review_config: crate::config::Config::default(),
+            enrichment_name_style: crate::render::NameStyle::Raw,
             read_only: true,
             vectors,
             version,
         })
     }
 
+    /// Use the profile's naming threshold and grouping settings in meeting
+    /// and utterance search. Callers without a profile use the defaults.
+    pub fn with_review_config(mut self, config: &crate::config::Config) -> Self {
+        self.review_config = config.clone();
+        self
+    }
+
+    /// Use stable speaker labels when reading structured action and decision output.
+    pub fn with_json_enrichment_labels(mut self, json: bool) -> Self {
+        if json {
+            self.enrichment_name_style = crate::render::NameStyle::Json;
+        }
+        self
+    }
+
     /// Whether the vector cache is attached (read-only connections only).
     pub fn vectors_attached(&self) -> bool {
         self.vectors
+    }
+
+    fn dated_meetings(&self) -> &'static str {
+        if self.version < schema::PRECISE_START_VERSION {
+            // SQLite uses the first name when the derived table also contains the old column.
+            "(SELECT meeting_start_key(started_at) AS started_unix, meetings.* FROM meetings)"
+        } else {
+            "meetings"
+        }
     }
 
     /// Rebuilds the index from the library files, in place and inside one
@@ -341,11 +469,16 @@ impl Index {
     /// interruption between the two never loses them, and everything else
     /// listed comes off only after it.
     pub fn rebuild(tx: &WriteTx<'_>) -> Result<RebuildReport> {
+        Self::rebuild_from_files(tx, false)
+    }
+
+    fn rebuild_from_files(tx: &WriteTx<'_>, review_backfill: bool) -> Result<RebuildReport> {
         let lib = tx.library();
         let mut conn = open_rw(lib.root())?;
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
+        let review_upgrade = review_upgrade_pending(&t)?;
         match schema::stored_version(&t)? {
             Some(INDEX_SCHEMA_VERSION) => {
                 schema::clear(&t)?;
@@ -378,7 +511,14 @@ impl Index {
         }
 
         let mut seen = HashSet::new();
-        for dir in lib.list_meeting_dirs()? {
+        let before_scan = report.skipped.len();
+        let dirs = if review_backfill {
+            lib.list_meeting_dirs()?
+        } else {
+            scan_indexable_folders(lib, &mut report.skipped)?
+        };
+        unindexed.rebuild = report.skipped.len() > before_scan;
+        for dir in dirs {
             let path = dir.join(paths::MEETING_JSON);
             let meeting = match lib.load_meeting_at(&dir) {
                 Ok(m) => m,
@@ -404,6 +544,16 @@ impl Index {
             report.meetings += 1;
             report.utterances += meeting.segments.len();
         }
+        if review_backfill && !report.skipped.is_empty() {
+            // Keep the existing keyword rows and revision together. The
+            // schema still marks the backfill pending, so it can retry.
+            t.rollback().map_err(db)?;
+            return Err(Error::Service {
+                code: "index_upgrade_incomplete",
+                message: "Some library files could not be read. Check the library and retry."
+                    .into(),
+            });
+        }
         // Listed before the marks that make the database complete and
         // current are committed: interrupted in between, the list still
         // names what was skipped (and an unreadable one still asks for a
@@ -417,6 +567,9 @@ impl Index {
             }
         }
         schema::clear_rebuild_required(&t)?;
+        if review_upgrade && !report.skipped.is_empty() {
+            schema::mark_review_rebuild_required(&t).map_err(db)?;
+        }
         schema::set_complete(&t, true)?;
         t.commit().map_err(db)?;
         // Everything else was just read from the files: only what was
@@ -429,6 +582,59 @@ impl Index {
             report.vectors_pruned = VectorCache::open(lib.root())?.prune(tx, &referenced)?;
         }
         Ok(report)
+    }
+
+    /// Whether an existing index needs its Review evidence backfilled. This
+    /// probe never upgrades the schema or creates an index for a new library.
+    pub fn review_upgrade_pending(lib_root: &Path) -> Result<bool> {
+        let path = Self::path(lib_root);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let conn = open_reader(&path)?;
+        review_upgrade_pending(&conn)
+    }
+
+    /// Upgrades the Review layout, backfilling from canonical files when it
+    /// lacks evidence. Another client may have finished while we waited.
+    pub fn upgrade_review_evidence(tx: &WriteTx<'_>) -> Result<()> {
+        let path = Self::path(tx.root());
+        if !path.is_file() {
+            return Ok(());
+        }
+        let conn = open_reader(&path)?;
+        if !review_upgrade_pending(&conn)? {
+            return Ok(());
+        }
+        let needs_backfill = schema::stored_version(&conn)?
+            != Some(schema::STORED_VOICE_TALLY_VERSION)
+            || schema::rebuild_required(&conn)?;
+        drop(conn);
+        if needs_backfill {
+            Self::rebuild_from_files(tx, true)?;
+        } else {
+            Self::open(tx.root())?;
+        }
+        Ok(())
+    }
+
+    /// Give read requests a chance to backfill Review evidence. A busy or
+    /// read-only library can still serve queries supported by its current index.
+    pub fn try_upgrade_review_evidence(
+        lib: &Library,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        if Self::review_upgrade_pending(lib.root())?
+            && let Err(error) = lib
+                .clone()
+                .with_lock_wait(Duration::ZERO)
+                .write_checked(&check, |tx| Self::upgrade_review_evidence(tx))
+        {
+            check()?;
+            tracing::debug!(%error, "Review evidence upgrade deferred during read");
+        }
+        Ok(())
     }
 
     /// Whether the index is current with the library files and answers
@@ -457,7 +663,85 @@ impl Index {
             rebuild: pending.rebuild || database.needs_rebuild(),
             meetings: pending.meetings,
             people: pending.people,
+            unreadable_folders: Vec::new(),
+            manually_removed: BTreeSet::new(),
         })
+    }
+
+    /// Also includes manual folder removals relevant to the selected profile.
+    pub fn health_for(lib: &Library) -> Result<IndexHealth> {
+        let mut health = Self::health(lib.root())?;
+        if health.database == IndexDatabase::Ready && !health.rebuild {
+            health.manually_removed =
+                manually_removed_meetings(lib, &mut health.unreadable_folders)?;
+            health
+                .meetings
+                .extend(health.manually_removed.iter().cloned());
+        }
+        Ok(health)
+    }
+
+    pub fn repair_scope(lib: &Library) -> Result<IndexRepairScope> {
+        let health = Self::health_for(lib)?;
+        let lookup = (!health.rebuild && !health.meetings.is_empty())
+            .then(|| lib.meeting_lookup_for_repair(&mut Vec::new()))
+            .transpose()?;
+        let (people, meetings) = if health.rebuild {
+            let dirs = if Self::review_upgrade_pending(lib.root())? {
+                lib.list_meeting_dirs()?
+            } else {
+                scan_indexable_folders(lib, &mut Vec::new())?
+            };
+            (person_ids_on_disk(lib)?, dirs)
+        } else {
+            let dirs = lookup
+                .iter()
+                .flat_map(|lookup| {
+                    health
+                        .meetings
+                        .iter()
+                        .flat_map(|id| lookup.candidate_dirs(id).map(Path::to_owned))
+                })
+                .collect();
+            (health.people.iter().cloned().collect(), dirs)
+        };
+        let files = people
+            .into_iter()
+            .map(|id| lib.person_dir(&id).join(paths::PERSON_MD))
+            .chain(
+                meetings
+                    .into_iter()
+                    .map(|dir| dir.join(paths::MEETING_JSON)),
+            )
+            .map(|path| {
+                // Unreadable inputs are already left pending by repair.
+                let revision = std::fs::read(&path)
+                    .ok()
+                    .map(|bytes| crate::schema::sha256_hex(&bytes));
+                (path, revision)
+            })
+            .collect();
+        let mut skipped_meetings = BTreeSet::new();
+        if let Some(lookup) = lookup {
+            for id in &health.meetings {
+                match lookup.load(id) {
+                    Ok(_) | Err(Error::NotFound(_)) => {}
+                    Err(_) => {
+                        skipped_meetings.insert(id.clone());
+                    }
+                }
+            }
+        }
+        Ok(IndexRepairScope {
+            health,
+            skipped_meetings,
+            files,
+        })
+    }
+
+    /// Known meetings whose canonical writes still need index repair.
+    pub(crate) fn pending_review_meetings(lib_root: &Path) -> Result<BTreeSet<MeetingId>> {
+        Ok(read_pending(lib_root)?.meetings)
     }
 
     /// Makes the index current as [`Index::health`] reads it under the
@@ -468,20 +752,37 @@ impl Index {
     /// a listed item whose files are gone loses its rows. Items whose files
     /// cannot be read stay listed and are reported. Nothing to do when it
     /// is current.
-    pub fn repair_pending(tx: &WriteTx<'_>) -> Result<RepairReport> {
-        let root = tx.root();
-        let health = Self::health(root)?;
+    pub fn repair_pending(tx: &mut WriteTx<'_>) -> Result<RepairReport> {
+        let lib = tx.library().clone();
+        let root = lib.root();
+        let health = Self::health_for(&lib)?;
         let mut report = RepairReport::default();
         if health.is_current() {
             return Ok(report);
         }
         if health.rebuild {
-            report.rebuilt = Some(Self::rebuild(tx)?);
+            report.rebuilt = Some(Self::rebuild_from_files(
+                tx,
+                Self::review_upgrade_pending(root)?,
+            )?);
             return Ok(report);
         }
-        let lib = tx.library();
+        let mut branch_errors = Vec::new();
+        let lookup = (!health.meetings.is_empty())
+            .then(|| lib.meeting_lookup_for_repair(&mut branch_errors))
+            .transpose()?;
+        let complete_scan = branch_errors.is_empty();
+        report.skipped = if lookup.is_some() {
+            branch_errors
+                .into_iter()
+                .map(|error| skipped_folder(root, error))
+                .collect()
+        } else {
+            health.unreadable_folders
+        };
         let mut index = Self::open(root)?;
         let mut repaired = BTreeSet::new();
+        let mut retired = BTreeSet::new();
         for id in &health.people {
             match lib.load_person(id) {
                 Ok(person) => {
@@ -502,16 +803,27 @@ impl Index {
             }
             repaired.insert(IndexItem::Person(id.clone()));
         }
-        for id in &health.meetings {
-            match tx.load_meeting(id) {
-                Ok(meeting) => {
-                    index.upsert_meeting(tx, &meeting)?;
+        let meetings = health
+            .meetings
+            .iter()
+            .filter_map(|id| Some((id, lookup.as_ref()?.find(id))));
+        for (id, result) in meetings {
+            match result {
+                Ok((dir, meeting)) => {
+                    index.upsert_meeting_at(tx, &meeting, &dir)?;
                     report.meetings += 1;
                 }
-                Err(Error::NotFound(_)) => {
+                Err(Error::NotFound(_)) if complete_scan => {
+                    // Index repair updates only the index; readable playback
+                    // copies go through normal cache sweep and learned voice
+                    // samples stay in People.
                     index.remove_meeting(tx, id)?;
+                    if health.manually_removed.contains(id) {
+                        retired.insert(id.clone());
+                    }
                     report.removed += 1;
                 }
+                Err(Error::NotFound(_)) => continue,
                 Err(e) => {
                     report.skipped.push(SkippedFile {
                         path: root.join(id.as_str()),
@@ -524,6 +836,19 @@ impl Index {
         }
         clear_pending(root, &repaired)?;
         tx.index_forget(&repaired);
+        if !retired.is_empty() {
+            let (eligible, retained) = manual_playback(tx.library(), &retired);
+            let mut words = "Updated the search index for the removed meeting folder. Learned voice samples stay in People.".to_owned();
+            if eligible {
+                words.push_str(" BroScribe checks for the missing folder at startup. If it stays gone, eligible playback copies are removed at a startup at least a day after the first check.");
+            }
+            crate::activity::CleanupReceipt::ManualFolder.publish(
+                tx.library(),
+                words,
+                &retained,
+            )?;
+            crate::cleanup::retire_manually_removed(tx, &retired)?;
+        }
         Ok(report)
     }
 
@@ -533,7 +858,22 @@ impl Index {
     /// rows they would be rewritten with are identical (a change of title,
     /// tags, participants or enrichment only).
     pub fn upsert_meeting(&mut self, tx: &WriteTx<'_>, meeting: &Meeting) -> Result<()> {
-        let dir = rel_dir(tx.library(), &meeting_dir(tx, meeting)?);
+        self.upsert_meeting_at(tx, meeting, &meeting_dir(tx, meeting)?)
+    }
+
+    /// Upserts `meeting`'s rows from `dir` and clears its pending-repair
+    /// entry without repairing unrelated library folders.
+    pub fn repair_meeting(tx: &WriteTx<'_>, meeting: &Meeting, dir: &Path) -> Result<()> {
+        let mut index = Self::open(tx.root())?;
+        index.upsert_meeting_at(tx, meeting, dir)?;
+        let one = BTreeSet::from([IndexItem::Meeting(meeting.id.clone())]);
+        clear_pending(tx.root(), &one)?;
+        tx.index_forget(&one);
+        Ok(())
+    }
+
+    fn upsert_meeting_at(&mut self, tx: &WriteTx<'_>, meeting: &Meeting, dir: &Path) -> Result<()> {
+        let dir = rel_dir(tx.library(), dir);
         let t = self.write_tx()?;
         write_meeting(&t, meeting, &dir)?;
         schema::bump_revision(&t)?;
@@ -580,7 +920,7 @@ impl Index {
         Ok(())
     }
 
-    /// Removes the person's rows; their speakers then show as `Speaker N`, as
+    /// Removes the person's rows; their numbered voices then show as `Voice N`, as
     /// `meeting.md` does for unknown people. `false` when not indexed.
     pub fn remove_person(&mut self, tx: &WriteTx<'_>, id: &PersonId) -> Result<bool> {
         let t = self.write_tx()?;
@@ -595,7 +935,7 @@ impl Index {
     /// Runs `f` inside one read transaction, so every statement it runs
     /// sees the same snapshot even while a writer commits; inside a
     /// transaction already open on this connection `f` simply runs in it.
-    fn read_snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub fn read_snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return f();
         }
@@ -725,15 +1065,13 @@ fn text_hashes(conn: &Connection) -> Result<HashSet<String>> {
 /// without CREATE (a plain read-only connection cannot always attach to a
 /// WAL database whose `-shm` or `-wal` file is missing; callers set
 /// `query_only` once done upgrading). URI names are enabled for the
-/// read-only `ATTACH` of the vector cache only.
+/// read-only `ATTACH` of the vector cache only. A read-only snapshot may
+/// require opening with SQLite's read-only flag as well.
 fn open_reader(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(db)?;
+    let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_READ_ONLY))
+        .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
     // Closing the last connection would otherwise checkpoint the WAL into
     // the database and delete the `-wal` file: file changes the library
@@ -742,6 +1080,101 @@ fn open_reader(path: &Path) -> Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(db)?;
     Ok(conn)
+}
+
+// Read-only inspection of the removed meetings' own cache ledgers for Copy
+// details. Never touches voiceprints or deletes files.
+fn manual_playback(
+    lib: &Library,
+    retired: &BTreeSet<MeetingId>,
+) -> (bool, Vec<crate::cleanup::LeftItem>) {
+    let Some(cache) = lib.playback_cache_root.as_deref() else {
+        return (false, Vec::new());
+    };
+    let store = crate::ledger::Store::cache(cache, lib.root());
+    let peer_playback = store.peer_playback_paths();
+    let mut eligible = false;
+    let mut left = Vec::new();
+    for id in retired {
+        let owner = crate::ledger::Owner::Meeting(id.clone());
+        let own = store.file(&owner);
+        let listed = match store.read(&owner) {
+            Ok(Some(listed)) if !store.awaiting_repair(&own) => listed,
+            Ok(None) if !store.awaiting_repair(&own) => continue,
+            _ => {
+                left.push(crate::cleanup::LeftItem {
+                    path: own,
+                    reason: crate::cleanup::Left::UnreadableLedger,
+                });
+                continue;
+            }
+        };
+        for entry in &listed.entries {
+            if entry.kind != crate::ledger::Kind::PlaybackCache {
+                continue;
+            }
+            match store.playback_sweep_entry(&listed, entry, &peer_playback) {
+                crate::ledger::PlaybackSweepEntry::Eligible => eligible = true,
+                crate::ledger::PlaybackSweepEntry::Missing => {}
+                crate::ledger::PlaybackSweepEntry::Keep(reason) => {
+                    left.push(crate::cleanup::LeftItem {
+                        path: store.resolve(entry),
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    (eligible, left)
+}
+
+// Keep the cleanup request and its ledger evidence. Reconcile only the
+// index when a person removes a meeting folder while a repair is pending.
+fn manually_removed_meetings(
+    lib: &Library,
+    unreadable: &mut Vec<SkippedFile>,
+) -> Result<BTreeSet<MeetingId>> {
+    let root = lib.root();
+    let ids: BTreeSet<_> = crate::cleanup::pending_entries(root)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.check_profile(lib).is_ok())
+        .filter_map(|entry| entry.ledger_repair_meeting_in(root).cloned())
+        .collect();
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let conn = open_reader(&Index::path(root))?;
+    let mut indexed = conn
+        .prepare("SELECT dir FROM meetings WHERE id = ?1")
+        .map_err(db)?;
+    let mut removed = BTreeSet::new();
+    let mut folders = None;
+    for id in ids {
+        let dir: Option<String> = indexed
+            .query_row([id.as_str()], |row| row.get(0))
+            .optional()
+            .map_err(db)?;
+        if dir.is_none_or(|dir| matches!(crate::cleanup::present(&root.join(dir)), Ok(false))) {
+            if folders.is_none() {
+                let mut skipped = Vec::new();
+                folders = Some(lib.scan_meeting_folders(&mut skipped)?);
+                unreadable.extend(skipped.into_iter().map(|error| skipped_folder(root, error)));
+                // A missing indexed path may have been moved into an unreadable branch.
+                if !unreadable.is_empty() {
+                    break;
+                }
+            }
+            if !folders
+                .iter()
+                .flatten()
+                .any(|dir| crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(&id))
+            {
+                removed.insert(id);
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// How the index database stands ([`Index::health`]). Never creates,
@@ -775,10 +1208,50 @@ fn database_state(lib_root: &Path) -> Result<IndexDatabase> {
     })
 }
 
+fn review_upgrade_pending(conn: &Connection) -> Result<bool> {
+    match schema::stored_version(conn)? {
+        Some(INDEX_SCHEMA_VERSION) => schema::review_rebuild_required(conn),
+        Some(version) => Ok(schema::is_migratable(version)),
+        None => Ok(false),
+    }
+}
+
 /// Whether the library holds a meeting folder or a person the index must
 /// hold (folder names and file presence only; nothing is read).
 fn has_indexable_files(lib: &Library) -> Result<bool> {
-    Ok(!lib.list_meeting_dirs()?.is_empty() || !person_ids_on_disk(lib)?.is_empty())
+    // An uninspectable meeting folder may hold a record. The index must
+    // stay incomplete until rebuilt, but can still be opened for writes.
+    let mut skipped = Vec::new();
+    Ok(!scan_indexable_folders(lib, &mut skipped)?.is_empty()
+        || !skipped.is_empty()
+        || !person_ids_on_disk(lib)?.is_empty())
+}
+
+fn scan_indexable_folders(lib: &Library, skipped: &mut Vec<SkippedFile>) -> Result<Vec<PathBuf>> {
+    let mut errors = Vec::new();
+    let mut dirs = lib.scan_meeting_folders(&mut errors)?;
+    skipped.extend(
+        errors
+            .into_iter()
+            .map(|error| skipped_folder(lib.root(), error)),
+    );
+    dirs.retain(|dir| {
+        !matches!(
+            canonical_file_present(&dir.join(paths::MEETING_JSON)),
+            Ok(false)
+        )
+    });
+    Ok(dirs)
+}
+
+fn skipped_folder(root: &Path, error: Error) -> SkippedFile {
+    SkippedFile {
+        path: match &error {
+            Error::Io { context, .. } => PathBuf::from(context),
+            _ => root.to_owned(),
+        },
+        error: error.to_string(),
+    }
 }
 
 /// A writable connection in WAL mode, creating `.index/` and the file if needed.
@@ -793,10 +1266,19 @@ fn open_rw(lib_root: &Path) -> Result<Connection> {
     )
     .map_err(db)?;
     conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
-    conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-        .map_err(db)?;
-    conn.execute_batch("PRAGMA synchronous = NORMAL")
-        .map_err(db)?;
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    {
+        conn.execute_batch("PRAGMA synchronous = OFF").map_err(db)?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
+            .map_err(db)?;
+    }
+    #[cfg(not(any(test, all(debug_assertions, feature = "test-no-fsync"))))]
+    {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
+            .map_err(db)?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL")
+            .map_err(db)?;
+    }
     Ok(conn)
 }
 
@@ -861,14 +1343,16 @@ fn write_pending(lib_root: &Path, pending: &PendingRepair) -> Result<()> {
 }
 
 /// Lists `item` in `.index/pending.json` before its files change (no write
-/// when it is listed already). Under the library lock.
-pub(crate) fn mark_pending(lib_root: &Path, item: &IndexItem) -> Result<()> {
+/// when it is listed already). Returns `true` when this call newly added it.
+/// Under the library lock.
+pub(crate) fn mark_pending(lib_root: &Path, item: &IndexItem) -> Result<bool> {
     let mut pending = read_pending(lib_root)?;
     if pending.contains(item) {
-        return Ok(());
+        return Ok(false);
     }
     pending.insert(item);
-    write_pending(lib_root, &pending)
+    write_pending(lib_root, &pending)?;
+    Ok(true)
 }
 
 /// Takes `items`, whose rows now match their files, off
@@ -919,7 +1403,13 @@ fn person_ids_on_disk(lib: &Library) -> Result<Vec<PersonId>> {
         else {
             continue;
         };
-        if entry.path().join(paths::PERSON_MD).is_file() {
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|error| Error::io_at(&path, error))?;
+        if (kind.is_dir() || kind.is_symlink())
+            && canonical_file_present(&path.join(paths::PERSON_MD))?
+        {
             ids.push(id);
         }
     }
@@ -1133,39 +1623,18 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
         .as_ref()
         .map(|r| enum_str(&r.state))
         .transpose()?;
-    conn.execute(
-        "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
-                              app, app_fold, language, recording_state, processing_status,
-                              window_revision, setup)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![
-            id,
-            dir,
-            m.title,
-            m.started_at.to_rfc3339(),
-            m.started_at.timestamp(),
-            m.duration_s,
-            enum_str(&m.source)?,
-            m.app,
-            m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
-            language,
-            recording_state,
-            enum_str(&m.processing.status)?,
-            window_revision(&windows),
-            m.setup,
-        ],
-    )
-    .map_err(db)?;
-
-    // One row per shown speaker: a group is its kept speaker's identity with
-    // the group's talk time; grouped members get no row of their own. Its
-    // label is what it shows as while unnamed (`Unknown (mic)`, `Speaker N`).
+    let mut needs_audio_presence = false;
+    // One row per shown speaker, with the group's effective talk time.
     for s in crate::ops::effective_speakers(m) {
+        let review = crate::ops::ReviewEvidence::of(m, s.id);
+        needs_audio_presence |= review.needs_audio_presence();
+        let group = crate::ops::GroupEvidence::for_index(m, s.id)?;
+        let check = crate::ops::CheckEvidence::of(m, s);
         conn.execute(
             "INSERT OR REPLACE INTO speakers(meeting_id, speaker_id, person_id, assignment, score,
                                              suggested_person_id, suggested_score, talk_s,
-                                             track, label)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                             track, label, review_evidence, check_evidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 s.id.to_string(),
@@ -1177,10 +1646,46 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
                 crate::ops::effective_talk_s(m, s.id),
                 s.track,
                 crate::render::unnamed_speaker_label(m, s.id),
+                projection_json(&(review, group))?,
+                check.as_ref().map(projection_json).transpose()?,
             ],
         )
         .map_err(db)?;
     }
+    let session = (m.source == crate::schema::Source::Recording
+        && m.processing.status == crate::schema::ProcessingStatus::Provisional)
+        .then(|| m.source_id.as_deref()?.strip_prefix("recording:"))
+        .flatten();
+    let audio = needs_audio_presence
+        .then(|| crate::ops::ReviewAudio::of(m))
+        .flatten();
+    conn.execute(
+        "INSERT INTO meetings(id, dir, title, started_at, started_unix, duration_s, source,
+                              app, app_fold, language, recording_state, processing_status,
+                              window_revision, setup, has_live_review, review_audio, provisional_session_id, has_live_naming)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            id,
+            dir,
+            m.title,
+            m.started_at.to_rfc3339(),
+            schema::start_key(&m.started_at),
+            m.duration_s,
+            enum_str(&m.source)?,
+            m.app,
+            m.app.as_deref().map(fold).filter(|a| !a.is_empty()),
+            language,
+            recording_state,
+            enum_str(&m.processing.status)?,
+            window_revision(&windows),
+            m.setup,
+            crate::live_identity::has_live_review(m),
+            audio.as_ref().map(projection_json).transpose()?,
+            session,
+            !crate::live_identity::speaker_namings(m).is_empty(),
+        ],
+    )
+    .map_err(db)?;
 
     // Displayed tags: user ∪ enrichment − removed (plan §10.3).
     for tag in &m.effective_tags() {
@@ -1287,6 +1792,10 @@ fn write_meeting(conn: &Connection, m: &Meeting, dir: &str) -> Result<usize> {
     refresh_meeting_fts(conn, id)?;
     enrichment::write_rows(conn, m)?;
     Ok(windows.len())
+}
+
+fn projection_json(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| Error::Internal(format!("index projection: {e}")))
 }
 
 /// Rewrites the meeting's `meetings_fts` row from the other tables: title,

@@ -3,45 +3,33 @@
 //! embeddings are computed before the lock.
 
 use std::io::Write;
+use std::path::Path;
 
+use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::live_identity::{self, LiveReviewMeeting};
 use broscribe_core::ops::{self, SpeakerState};
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::render::{NameStyle, PeopleLookup, format_hms};
 use broscribe_core::schema::{Assignment, GroupOrigin, RecordingState};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId};
-use broscribe_integrations::{IntegrationError, IntegrationId, PhotoPurgeStatus};
+use broscribe_integrations::{IntegrationError, IntegrationId};
+use broscribe_pipeline::vectors::indexed_publications;
 use serde_json::{Value, json};
 
-use super::voice::remove_enrollment_files;
 use super::{meeting_id, speaker_id};
 use crate::args::split_tag_changes;
 use crate::cli::{ForgetArgs, PeopleEditArgs, SpeakersCmd};
 use crate::query::read_stdin;
 use crate::{Ctx, to_value};
 
-/// Forget the voiceprints and delete the kept enrollment passage under the same lock.
-pub(crate) fn forget_voice(
-    tx: &mut broscribe_core::WriteTx<'_>,
-    index: &mut broscribe_core::index::Index,
-    person: &str,
-) -> Result<ops::ForgetOutcome> {
-    let outcome = ops::forget_voice(tx, index, person)?;
-    remove_enrollment_files(&tx.library().person_dir(&outcome.person_id))?;
-    Ok(outcome)
-}
-
-/// `people forget` / `people forget-voice`. Neither has an Undo. Once the
-/// core forget committed, nothing after it fails the command: a photo purge
-/// that is partial or failed (`photos`, `photos_error`) and search vectors
-/// not refreshed (`vectors_error`) are reported beside the success with
-/// sanitized stable codes, and the requested speaker recheck stays queued.
+/// `people forget` / `people forget-voice`. Neither has an Undo.
 pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let person = &args.person;
     if args.dry_run || !args.yes {
-        let value = forget_preview(&lib, person, voice_only)?;
+        let value = forget_preview(&lib, ctx.data_dir(), person, voice_only)?;
         return ctx.emit(value.clone(), |out| {
             for (heading, key) in [("Goes", "goes"), ("Changes", "changes"), ("Stays", "stays")] {
                 writeln!(out, "{heading}")?;
@@ -57,60 +45,18 @@ pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> R
             Ok(())
         });
     }
-    let outcome = ops::with_index(&lib, |tx, index| {
-        if voice_only {
-            forget_voice(tx, index, person)
-        } else {
-            ops::forget_person(tx, index, person)
-        }
-    })?;
-    let mut value = to_value(&outcome)?;
-    // Directory photos go with the person, never with only the voice.
-    let photos = (!voice_only).then(|| {
-        broscribe_integrations::forget_person_photos(ctx.data_dir(), outcome.person_id.as_str())
-    });
-    match &photos {
-        None => {}
-        Some(Ok(purge)) => {
-            value["photos"] = to_value(purge)?;
-            for f in &purge.failures {
-                ctx.note(format!(
-                    "note: cached photos of {} remain for {} ({}): {}",
-                    outcome.person_id, f.integration, f.error.code, f.error.message
-                ));
-            }
-        }
-        Some(Err(e)) => {
-            let error = e.public();
-            ctx.note(format!(
-                "note: cached photos of {} were not removed ({}): {}",
-                outcome.person_id, error.code, error.message
-            ));
-            value["photos"] = json!({ "status": PhotoPurgeStatus::Partial });
-            value["photos_error"] = to_value(&error)?;
-        }
-    }
-    // Removed names and line corrections can merge windows: embed the new ones.
-    if !outcome.meetings_changed.is_empty()
-        && let Err(e) = super::refresh_vectors(
-            &lib,
-            &config,
-            ctx.data_dir(),
-            ctx.deps.secrets.as_ref(),
-            &ctx.deps.execution,
-            Some(&outcome.meetings_changed),
-        )
-    {
-        ctx.note(format!("note: search vectors not updated: {e}"));
-        value["vectors_error"] = json!(e.code());
-    }
-    // Forgetting invalidates what other speakers were matched against: core
-    // requested a recheck for each model that knew the voice.
-    let agent_notified = !outcome.learning.is_empty() && super::kick_recheck(ctx);
-    value["agent_notified"] = json!(agent_notified);
-    let photos_partial = value["photos"]["status"] == "partial";
+    let (outcome, value) = commit_forget(
+        ctx,
+        &lib,
+        &config,
+        broscribe_integrations::ForgetSubject::Reference(person),
+        voice_only,
+        || Ok(()),
+    )?;
     ctx.emit(value, |out| {
-        if voice_only {
+        if outcome.is_pending() {
+            writeln!(out, "Still pending. Try again after restoring access to the queued hints.")?;
+        } else if voice_only {
             writeln!(out, "Forgot the voice of {}.", outcome.person_id)?;
         } else {
             writeln!(out, "Forgot {}.", outcome.person_id)?;
@@ -123,18 +69,65 @@ pub(super) fn forget(ctx: &mut Ctx<'_>, args: ForgetArgs, voice_only: bool) -> R
             outcome.speakers_changed,
             outcome.hints_removed
         )?;
-        if photos_partial {
+        for reason in &outcome.hints_unscrubbed {
             writeln!(
                 out,
-                "Some cached directory photos could not be removed; run the forget again to retry."
+                "Not scrubbed ({reason}): imports will not use it; fix access to it and run the \
+                 forget again to remove it."
             )?;
         }
         Ok(())
     })
 }
 
-pub(crate) fn forget_preview(lib: &Library, person: &str, voice_only: bool) -> Result<Value> {
-    let plan = ops::preview_forget(lib, person, !voice_only)?;
+pub(super) fn commit_forget(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    subject: broscribe_integrations::ForgetSubject<'_>,
+    voice_only: bool,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<(ops::ForgetOutcome, Value)> {
+    let (outcome, publications) = broscribe_integrations::with_forget(
+        lib,
+        ctx.data_dir(),
+        subject,
+        voice_only,
+        check,
+        |tx, index, outcome| {
+            let publications = indexed_publications(tx, index, &outcome.meetings_changed)?;
+            Ok((outcome, publications))
+        },
+    )?;
+    let mut value = broscribe_integrations::forget_result(&outcome, voice_only)?;
+    // Removed names and line corrections can merge windows: embed the new ones.
+    if !outcome.meetings_changed.is_empty()
+        && let Err(e) = super::refresh_vectors(
+            lib,
+            config,
+            ctx.data_dir(),
+            ctx.deps.secrets.as_ref(),
+            &ctx.deps.execution,
+            &publications,
+        )
+    {
+        ctx.note(format!("note: search vectors not updated: {e}"));
+        value["vectors_error"] = json!(e.code());
+    }
+    // Forgetting invalidates what other speakers were matched against: core
+    // requested a recheck for each model that knew the voice.
+    let agent_notified = !outcome.learning.is_empty() && super::kick_recheck(ctx);
+    value["agent_notified"] = json!(agent_notified);
+    Ok((outcome, value))
+}
+
+pub(crate) fn forget_preview(
+    lib: &Library,
+    data_dir: &Path,
+    person: &str,
+    voice_only: bool,
+) -> Result<Value> {
+    let plan = broscribe_integrations::preview_forget(lib, data_dir, person, voice_only)?;
     let mut goes = vec![format!("{} voice sample(s)", plan.voice_samples)];
     if plan.kept_readings > 0 {
         goes.push(format!("{} kept voice reading(s)", plan.kept_readings));
@@ -254,21 +247,20 @@ pub(super) fn attribute(
     let mut wanted = segments.to_vec();
     wanted.sort_unstable();
     wanted.dedup();
-    let (updated, fingerprints) = ops::with_index_checked(
+    let (updated, fingerprints, changed, publication) = ops::with_index_checked(
         &lib,
         || ctx.check_request_cancelled(),
         |tx, index| {
+            let before = tx.load_meeting(&id)?;
             if let Some(fence) = &fence {
-                ops::check_speaker_fence_at(tx, &id, fence)?;
+                ops::check_speaker_fence(&before, fence)?;
             }
             let fingerprints = match &given {
                 Some(f) => f.clone(),
-                None => {
-                    let current = tx.library().load_meeting(&id)?;
-                    wanted
-                        .iter()
-                        .map(|seg| {
-                            current
+                None => wanted
+                    .iter()
+                    .map(|seg| {
+                        before
                             .segments
                             .iter()
                             .find(|s| s.id == *seg)
@@ -278,9 +270,8 @@ pub(super) fn attribute(
                                     "segment {seg} is not in {id}; the transcript changed; reload"
                                 ))
                             })
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                }
+                    })
+                    .collect::<Result<Vec<_>>>()?,
             };
             let updated = ops::set_utterance_people(
                 tx,
@@ -290,10 +281,14 @@ pub(super) fn attribute(
                 person.as_deref(),
                 &config.profile.speaker_embedding,
             )?;
-            Ok((updated, fingerprints))
+            let changed = updated != before;
+            let publication = TranscriptRevision::capture(&updated)?;
+            Ok((updated, fingerprints, changed, publication))
         },
     )?;
-    super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&id)));
+    if changed {
+        super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+    }
     let _ = super::kick_agent(ctx);
     // The segments the fingerprints name now (the same IDs for --segment).
     let ids: Vec<u32> = updated
@@ -481,25 +476,44 @@ fn emit_person_edit(ctx: &mut Ctx<'_>, outcome: &ops::PersonEditOutcome, undo: b
     })
 }
 
-pub(super) fn rebuild(ctx: &mut Ctx<'_>) -> Result<()> {
+pub(super) fn rebuild(ctx: &mut Ctx<'_>, dry_run: bool, expect_search: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let model = match broscribe_pipeline::vectors::text_model(
-        &config,
-        ctx.data_dir(),
-        ctx.deps.secrets.as_ref(),
-        &ctx.deps.execution,
-    ) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            ctx.note(format!("note: no search vectors: {e}"));
-            None
-        }
-    };
-    let outcome = broscribe_pipeline::vectors::rebuild_index(
-        &lib,
-        model.as_ref().and_then(|m| m.embedder()),
-    )?;
+    if dry_run {
+        let mut preview = super::search_preview(ctx, &config)?;
+        preview["dry_run"] = json!(true);
+        let provider = preview["remote_search_provider"]
+            .as_str()
+            .map(str::to_owned);
+        return ctx.emit(preview, |out| {
+            if let Some(name) = &provider {
+                writeln!(
+                    out,
+                    "Missing search vectors may send transcript excerpts to {name}."
+                )?;
+            }
+            writeln!(out, "Dry run: no index rebuilt.")
+        });
+    }
+    let mut model_error = None;
+    let outcome = broscribe_pipeline::vectors::rebuild_index_checked(&lib, || {
+        ctx.check_request_cancelled()?;
+        let config = ctx.config()?;
+        let bound =
+            broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), expect_search)?;
+        let model = broscribe_pipeline::vectors::text_model(
+            &config,
+            ctx.data_dir(),
+            ctx.deps.secrets.as_ref(),
+            &ctx.deps.execution,
+        )
+        .map_err(|error| model_error = Some(error))
+        .ok();
+        Ok((model, bound))
+    })?;
+    if let Some(error) = model_error {
+        ctx.note(format!("note: no search vectors: {error}"));
+    }
     let report = &outcome.index;
     for s in &report.skipped {
         ctx.note(format!("skipped {}: {}", s.path.display(), s.error));
@@ -550,17 +564,91 @@ fn state_str(people: &PeopleLookup, s: &SpeakerState) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct ReviewListing {
+    pub speakers: Vec<ops::ReviewEntry>,
+    pub without_transcript: Vec<ops::ReviewEntry>,
+    pub too_short: Vec<ops::ReviewEntry>,
+    pub dismissed: usize,
+}
+
+pub(crate) fn review_listing(
+    lib: &Library,
+    config: &broscribe_core::config::Config,
+    limit: Option<usize>,
+    short_only: bool,
+) -> Result<ReviewListing> {
+    let mut listing = ReviewListing {
+        speakers: Vec::new(),
+        without_transcript: Vec::new(),
+        too_short: Vec::new(),
+        dismissed: ops::dismissed_speakers_using(lib, &mut ops::ReviewFiles::new(lib))?.len(),
+    };
+    for entry in ops::configured_review_queue(lib, config)?.entries {
+        if entry.too_short {
+            if !short_only || listing.too_short.len() < limit.unwrap_or(usize::MAX) {
+                listing.too_short.push(entry);
+            }
+        } else if !short_only {
+            if entry.without_transcript {
+                listing.without_transcript.push(entry);
+            } else if listing.speakers.len() < limit.unwrap_or(usize::MAX) {
+                listing.speakers.push(entry);
+            }
+        }
+    }
+    Ok(listing)
+}
+
+fn write_review_entry(out: &mut dyn Write, entry: &ops::ReviewEntry) -> std::io::Result<()> {
+    let item = &entry.item;
+    let state = match (&item.person_name, &item.suggested_name) {
+        (Some(name), _) if item.assignment == Assignment::Auto => format!("auto: {name}"),
+        (_, Some(name)) => format!(
+            "suggested: {name} ({:.2})",
+            item.suggested_score.unwrap_or_default()
+        ),
+        _ => "unnamed".to_owned(),
+    };
+    writeln!(
+        out,
+        "{} {}  {}  {}  talk {}  {state}",
+        item.meeting_id,
+        item.speaker_id,
+        item.started_at.format("%Y-%m-%d"),
+        item.meeting_title.as_deref().unwrap_or("(untitled)"),
+        format_hms(item.talk_s)
+    )?;
+    for text in &entry.sample_text {
+        writeln!(out, "    \"{text}\"")?;
+    }
+    if let Some(n) = entry.live_suggestion_lines {
+        writeln!(
+            out,
+            "    Named while recording on {n} {}",
+            if n == 1 { "line" } else { "lines" }
+        )?;
+    }
+    if let Some(note) = &entry.identity_conflict {
+        writeln!(out, "    {note}")?;
+    }
+    Ok(())
+}
+
 pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
+    let cli = ctx.cli_hint(Some(&config));
     let model = config.profile.speaker_embedding.clone();
     let thresholds = config.thresholds(&model);
     match action {
         SpeakersCmd::Review {
             limit,
             dismissed: true,
+            ..
         } => {
-            let mut rows = ops::dismissed_speakers(&lib)?;
+            ctx.try_review_index_upgrade(&lib)?;
+            let mut rows = ops::dismissed_speakers_using(&lib, &mut ops::ReviewFiles::new(&lib))?;
             let total = rows.len();
             rows.truncate(limit.unwrap_or(usize::MAX));
             ctx.emit(
@@ -594,73 +682,119 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 },
             )
         }
-        SpeakersCmd::Review { limit, .. } => {
-            let entries = ops::review_queue(&lib, limit)?;
-            let dismissed = ops::review_dismissed_count(&lib)?;
-            let (entries, without_transcript): (Vec<_>, Vec<_>) =
-                entries.into_iter().partition(|e| !e.without_transcript);
-            ctx.emit(json!({
-                "speakers": to_value(&entries)?,
-                "without_transcript": to_value(&without_transcript)?,
-                "dismissed": dismissed
-            }), |out| {
-                if entries.is_empty() {
-                    // `limit` bounds only primary rows; it hides them only at 0.
-                    if without_transcript.is_empty() && limit != Some(0) {
-                        if dismissed > 0 {
-                            writeln!(out, "Nothing to review · {dismissed} dismissed (list with --dismissed).")?;
-                        } else {
-                            writeln!(out, "Nothing to review.")?;
-                        }
+        SpeakersCmd::Review {
+            limit, too_short, ..
+        } => {
+            ctx.try_review_index_upgrade(&lib)?;
+            let listing = review_listing(&lib, &config, limit, too_short)?;
+            let value = to_value(&listing)?;
+            ctx.emit(value, |out| {
+                if listing.speakers.is_empty() && listing.too_short.is_empty() && listing.without_transcript.is_empty() {
+                    if !too_short && limit != Some(0) && listing.dismissed > 0 {
+                        return writeln!(out, "Nothing to review · {} dismissed (list with --dismissed).", listing.dismissed);
+                    }
+                    let message = if too_short {
+                        "No short voices to review."
+                    } else if limit == Some(0) {
+                        "No primary naming rows in this result."
                     } else {
-                        writeln!(out, "No primary naming rows in this result.")?;
-                    }
-                }
-                for e in &entries {
-                    let i = &e.item;
-                    let state = match (&i.person_name, &i.suggested_name) {
-                        (Some(n), _) if i.assignment == Assignment::Auto => {
-                            format!("auto: {n}")
-                        }
-                        (_, Some(n)) => format!(
-                            "suggested: {n} ({:.2})",
-                            i.suggested_score.unwrap_or_default()
-                        ),
-                        _ => "unnamed".to_owned(),
+                        "Nothing to review."
                     };
-                    writeln!(
-                        out,
-                        "{} {}  {}  {}  talk {}  {state}",
-                        i.meeting_id,
-                        i.speaker_id,
-                        i.started_at.format("%Y-%m-%d"),
-                        i.meeting_title.as_deref().unwrap_or("(untitled)"),
-                        format_hms(i.talk_s)
-                    )?;
-                    for t in &e.sample_text {
-                        writeln!(out, "    \"{t}\"")?;
-                    }
-                    if let Some(n) = e.live_suggestion_lines {
-                        writeln!(out, "    Named while recording on {n} {}", if n == 1 { "line" } else { "lines" })?;
-                    }
-                    if let Some(note) = &e.identity_conflict {
-                        writeln!(out, "    {note}")?;
-                    }
+                    writeln!(out, "{message}")?;
                 }
-                if !without_transcript.is_empty() {
-                    let duration: f64 = without_transcript.iter().map(|e| e.item.talk_s).sum();
-                    writeln!(out, "Without transcript — unresolved: {} clusters, {} diarized (may contain missed speech).", without_transcript.len(), format_hms(duration))?;
-                    for entry in &without_transcript {
+                for entry in &listing.speakers {
+                    write_review_entry(out, entry)?;
+                }
+                if !listing.without_transcript.is_empty() {
+                    let duration: f64 = listing.without_transcript.iter().map(|e| e.item.talk_s).sum();
+                    writeln!(out, "Without transcript — unresolved: {} clusters, {} diarized (may contain missed speech).", listing.without_transcript.len(), format_hms(duration))?;
+                    for entry in &listing.without_transcript {
                         let item = &entry.item;
                         writeln!(out, "{} {}  talk {}  no canonical transcript; identity unresolved",
                             item.meeting_id, item.speaker_id, format_hms(item.talk_s))?;
                     }
                 }
-                if dismissed > 0 && !(entries.is_empty() && without_transcript.is_empty()) {
-                    writeln!(out, "{dismissed} dismissed (list with --dismissed).")?;
+                if !listing.too_short.is_empty() {
+                    writeln!(out, "Too short to tell:")?;
+                    for entry in &listing.too_short {
+                        write_review_entry(out, entry)?;
+                    }
+                }
+                if listing.dismissed > 0 {
+                    writeln!(out, "{} dismissed (list with --dismissed).", listing.dismissed)?;
                 }
                 Ok(())
             })
+        }
+        SpeakersCmd::DismissShort {
+            dry_run,
+            yes: _,
+            fence_stdin,
+        } => {
+            if dry_run {
+                ctx.try_review_index_upgrade(&lib)?;
+                let preview = ops::preview_short_reviews(&lib, &config)?;
+                ctx.emit(to_value(&preview)?, |out| {
+                    writeln!(
+                        out,
+                        "Would dismiss {} {} in {} {} ({} occurrences).",
+                        preview.voices,
+                        if preview.voices == 1 {
+                            "voice"
+                        } else {
+                            "voices"
+                        },
+                        preview.meetings,
+                        if preview.meetings == 1 {
+                            "meeting"
+                        } else {
+                            "meetings"
+                        },
+                        preview.targets.len()
+                    )?;
+                    writeln!(
+                        out,
+                        "{} recordings would lose their last naming hold.",
+                        preview.recordings.len()
+                    )?;
+                    for recording in &preview.recordings {
+                        writeln!(
+                            out,
+                            "{} could be deleted by retention after {} seconds from dismissal.",
+                            recording.meeting_id, recording.eligible_after_s
+                        )?;
+                    }
+                    if !preview.recordings.is_empty() {
+                        writeln!(out, "Restoring a voice cannot bring deleted audio back.")?;
+                    }
+                    Ok(())
+                })
+            } else {
+                if !fence_stdin {
+                    return Err(Error::InvalidInput(format!(
+                        "Run `{cli} --json speakers dismiss-short --dry-run`, review the output, then pass it on stdin to `{cli} speakers dismiss-short --yes --fence-stdin`."
+                    )));
+                }
+                let preview = read_stdin::<ops::ShortReviewPreview>("speakers dismiss-short")?;
+                let outcome = lib.write_checked(
+                    || ctx.check_request_cancelled(),
+                    |tx| {
+                        let config = broscribe_core::config::Config::load(ctx.data_dir())?;
+                        ops::dismiss_short_reviews(tx, &config, &preview)
+                            .map(|(outcome, _)| outcome)
+                    },
+                )?;
+                ctx.emit(to_value(&outcome)?, |out| {
+                    writeln!(out, "Dismissed {} occurrences.", outcome.changed.len())?;
+                    for skipped in &outcome.skipped {
+                        writeln!(out, "Skipped {} {} ({}).", skipped.target.meeting_id, skipped.target.speaker_id, skipped.reason)?;
+                    }
+                    if let Some(error) = outcome.error {
+                        writeln!(out, "Dismissal stopped ({error}). {} occurrences could not be verified as applied. Review again before retrying.", outcome.incomplete.len())?;
+                    }
+                    Ok(())
+                })
+            }
         }
         SpeakersCmd::Samples { meeting, speaker } => {
             let mid = meeting_id(&meeting)?;
@@ -761,12 +895,14 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 }
                 ops::name_speaker(tx, index, &mid, sid, &person, samples, &model)
             })?;
-            let touched = [mid.clone()];
-            if outcome.separated.is_empty() {
-                super::after_naming(ctx, &lib, &config, Some(&touched));
-            } else {
-                // Separating members changes what the transcript shows.
-                super::after_identity(ctx, &lib, &config, Some(&touched));
+            if let Some(target) = &outcome.retention {
+                let publications = std::slice::from_ref(target.revision());
+                if outcome.separated.is_empty() {
+                    super::retain_publications(ctx, &lib, publications);
+                } else {
+                    // Separating members changes what the transcript shows.
+                    super::after_identity(ctx, &lib, &config, publications);
+                }
             }
             let agent_notified = super::kick_recheck(ctx);
             let people = lib.people_lookup()?;
@@ -801,7 +937,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 writeln!(
                     out,
                     "Checking other speakers: this meeting first, then the rest of the \
-                     library (`broscribe identity status` shows the result)."
+                     library (`{cli} identity status` shows the result)."
                 )
             })
         }
@@ -823,10 +959,13 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     thresholds.as_ref(),
                 )
             })?;
-            if outcome.separated.is_empty() {
-                super::after_naming(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
-            } else {
-                super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
+            if let Some(target) = &outcome.retention {
+                let publications = std::slice::from_ref(target.revision());
+                if outcome.separated.is_empty() {
+                    super::retain_publications(ctx, &lib, publications);
+                } else {
+                    super::after_identity(ctx, &lib, &config, publications);
+                }
             }
             let _ = super::kick_agent(ctx);
             let people = lib.people_lookup()?;
@@ -870,9 +1009,9 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             let fence = read_fence(fence_stdin, "speakers merge")?;
             let model = config.profile.speaker_embedding.clone();
             let thresholds = config.thresholds(&model);
-            let outcome = ops::with_index(&lib, |tx, index| {
+            let (outcome, publication) = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
-                ops::group_speakers(
+                let outcome = ops::group_speakers(
                     tx,
                     index,
                     &mid,
@@ -882,11 +1021,15 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                     &fence,
                     &model,
                     thresholds.as_ref(),
-                )
+                )?;
+                Ok((
+                    outcome,
+                    TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
+                ))
             })?;
             if outcome.changed {
                 let _ = super::kick_agent(ctx);
-                super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
+                super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
             }
             let g = &outcome.group;
             let mut value = to_value(&outcome)?;
@@ -918,11 +1061,15 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         } => {
             let mid = meeting_id(&meeting)?;
             let fence = read_fence(fence_stdin, "speakers unmerge")?;
-            let outcome = ops::with_index(&lib, |tx, index| {
+            let (outcome, publication) = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
-                ops::ungroup_speakers(tx, index, &mid, &group, &fence)
+                let outcome = ops::ungroup_speakers(tx, index, &mid, &group, &fence)?;
+                Ok((
+                    outcome,
+                    TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
+                ))
             })?;
-            super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
+            super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
             let speakers: Vec<SpeakerId> = outcome.group.speakers().collect();
             let message = format!(
                 "{} show separately again; they won't be merged automatically again.",
@@ -964,9 +1111,14 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         SpeakersCmd::UndoLiveName { meeting, speaker } => {
             let mid = meeting_id(&meeting)?;
             let sid = speaker_id(&speaker)?;
-            let undone =
-                ops::with_index(&lib, |tx, index| undo_recording_name(tx, index, &mid, sid))?;
-            super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&mid)));
+            let (undone, publication) = ops::with_index(&lib, |tx, index| {
+                let undone = undo_recording_name(tx, index, &mid, sid)?;
+                Ok((
+                    undone,
+                    TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
+                ))
+            })?;
+            super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
             ctx.emit(
                 json!({"meeting_id": mid, "speaker_id": sid, "undone": undone}),
                 |out| {
@@ -1162,56 +1314,154 @@ fn dismissal(
 /// `identity re-resolve [--dry-run]`: plans (and, unless a dry run,
 /// applies in the same library write) re-resolution with the current
 /// thresholds; prints counts per meeting and in total.
-pub(super) fn re_resolve(ctx: &mut Ctx<'_>, dry_run: bool) -> Result<()> {
-    use broscribe_pipeline::reresolve::{self, ReresolveCounts};
+pub(super) fn re_resolve(
+    ctx: &mut Ctx<'_>,
+    dry_run: bool,
+    expect_search: Option<&str>,
+    expect_preview: Option<&str>,
+) -> Result<()> {
+    use broscribe_core::confirmation;
+    use broscribe_pipeline::{
+        reresolve::{self, ReresolveAdmission, ReresolveCounts},
+        retention::PublicationConfirmation,
+        vectors,
+    };
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let model = config.profile.speaker_embedding.clone();
-    let thresholds = config.thresholds(&model);
-    let plans = if dry_run {
-        reresolve::plan_with_live(&lib, &model, thresholds.as_ref(), &config.live)?
-    } else {
-        reresolve::re_resolve_with_live(&lib, &model, thresholds.as_ref(), &config.live)?
-    };
-    let touched: Vec<MeetingId> = plans
-        .iter()
-        .filter(|p| !p.changes.is_empty())
-        .map(|p| p.meeting_id.clone())
-        .collect();
-    if !dry_run && !touched.is_empty() {
-        super::after_identity(ctx, &lib, &config, Some(&touched));
-    }
-    let total = ReresolveCounts::total(&plans);
-    ctx.emit(
-        json!({
-            "dry_run": dry_run,
+    let preview = |config: &Config| {
+        let model = &config.profile.speaker_embedding;
+        let thresholds = config.thresholds(model);
+        let planned = reresolve::preview(&lib, model, thresholds.as_ref(), &config.live)?;
+        let plans = &planned.meetings;
+        let recovery = &planned.recovery;
+        let touched: Vec<_> = plans
+            .iter()
+            .filter(|plan| plan.approval.is_some())
+            .map(|plan| plan.meeting_id.clone())
+            .collect();
+        let follow_up = super::after_identity_preview(ctx, &lib, config, &touched)?;
+        let mut report = json!({
+            "dry_run": true,
             "model": model,
-            "meetings": to_value(&plans)?,
-            "total": to_value(&total)?,
-        }),
-        |out| {
-            let counts = |c: &ReresolveCounts| {
-                format!(
-                    "auto-named {}, demoted {}, suggested {}, cleared {}, skipped busy {}",
-                    c.auto_named, c.demoted, c.suggested, c.cleared, c.skipped_busy
+            "meetings": plans,
+            "total": ReresolveCounts::total(plans),
+            "after_save": follow_up,
+        });
+        if let Some(recovery) = recovery {
+            report["resume_publication"] = json!(recovery.meeting_id);
+        }
+        let approvals: Vec<_> = plans.iter().map(|plan| &plan.approval).collect();
+        let preview = super::maintenance_preview(&lib, "recheck", report, &(approvals, recovery))?;
+        Ok::<_, Error>((planned, preview))
+    };
+    let mut retention_result = None;
+    let (plans, config, preview_value) = if dry_run {
+        let (plans, preview) = preview(&config)?;
+        (plans.meetings, config, Some(super::preview_value(preview)))
+    } else {
+        let mut retention = None;
+        let (plans, config, search) = reresolve::re_resolve_confirmed(&lib, || {
+            ctx.check_request_cancelled()?;
+            let config = ctx.config()?;
+            let (search, preview) = if let Some(expected) = expect_preview {
+                let (plans, shown) = preview(&config)?;
+                let current = confirmation::admit(Some(expected), || Ok(shown))?;
+                let search = current.label["after_save"]["search_confirmation"]
+                    .as_str()
+                    .ok_or_else(confirmation::changed)?;
+                if expect_search.is_some_and(|expected| expected != search) {
+                    return Err(confirmation::changed());
+                }
+                let token = current.label["after_save"]["retention"]["preview_confirmation"]
+                    .as_str()
+                    .ok_or_else(confirmation::changed)?;
+                retention = Some(PublicationConfirmation {
+                    scope: plans
+                        .meetings
+                        .iter()
+                        .filter(|plan| plan.approval.is_some())
+                        .map(|plan| plan.meeting_id.clone())
+                        .collect(),
+                    token: token.to_owned(),
+                });
+                (search.to_owned(), Some(plans))
+            } else {
+                (
+                    vectors::admit_search(&config, ctx.data_dir(), expect_search)?,
+                    None,
                 )
             };
-            for p in &plans {
-                writeln!(out, "{}  {}", p.meeting_id, counts(&p.counts))?;
+            Ok(ReresolveAdmission {
+                config,
+                search,
+                preview,
+            })
+        })?;
+        let search_publications: Vec<_> = plans
+            .iter()
+            .filter_map(|plan| plan.search_publication.clone())
+            .collect();
+        if let Err(error) = vectors::refresh_publications_bound(
+            &lib,
+            &search_publications,
+            &config,
+            &search,
+            ctx.data_dir(),
+            ctx.deps.secrets.as_ref(),
+            &ctx.deps.execution,
+        ) {
+            ctx.note(format!("note: search vectors not updated: {error}"));
+        }
+        let retained: Vec<_> = plans
+            .iter()
+            .filter_map(|plan| plan.retention_publication.clone())
+            .collect();
+        retention_result =
+            super::retain_confirmed_publications(ctx, &lib, &retained, retention.as_ref());
+        (plans, config, None)
+    };
+    let model = &config.profile.speaker_embedding;
+    let total = ReresolveCounts::total(&plans);
+    let mut value = preview_value.unwrap_or_else(|| {
+        json!({
+            "dry_run": false,
+            "model": model,
+            "meetings": plans,
+            "total": total,
+        })
+    });
+    if let Some(result) = retention_result {
+        value["retention"] = result;
+    }
+    let recovery_id = value["resume_publication"].as_str().map(str::to_owned);
+    let meeting_count = plans
+        .iter()
+        .filter(|p| p.counts.skipped_busy == 0 && p.counts.skipped_preview_changed == 0)
+        .count();
+    ctx.emit(value, |out| {
+        let counts = |c: &ReresolveCounts| {
+            format!(
+                "auto-named {}, demoted {}, suggested {}, cleared {}, skipped busy {}, preview changed {}",
+                c.auto_named, c.demoted, c.suggested, c.cleared, c.skipped_busy, c.skipped_preview_changed
+            )
+        };
+        for p in &plans {
+            writeln!(out, "{}  {}", p.meeting_id, counts(&p.counts))?;
+        }
+        let verb = if dry_run { "Would change" } else { "Changed" };
+        writeln!(
+            out,
+            "{verb} {meeting_count} meeting(s): {}",
+            counts(&total)
+        )?;
+        if dry_run {
+            if let Some(id) = recovery_id {
+                writeln!(out, "Would finish the interrupted recheck for {id}.")?;
             }
-            let verb = if dry_run { "Would change" } else { "Changed" };
-            writeln!(
-                out,
-                "{verb} {} meeting(s): {}",
-                plans.iter().filter(|p| p.counts.skipped_busy == 0).count(),
-                counts(&total)
-            )?;
-            if dry_run {
-                writeln!(out, "Dry run: nothing written.")?;
-            }
-            Ok(())
-        },
-    )
+            writeln!(out, "Dry run: nothing written.")?;
+        }
+        Ok(())
+    })
 }
 
 fn merge_usage() -> Error {
@@ -1308,7 +1558,7 @@ fn merge_auto(
         ));
     }
     let mut outcomes: Vec<Value> = Vec::new();
-    let mut changed = Vec::new();
+    let mut publications = Vec::new();
     for id in ids {
         let id = match id {
             Ok(id) => id,
@@ -1319,9 +1569,13 @@ fn merge_auto(
             }
         };
         let outcome = ops::with_index(lib, |tx, index| {
-            ops::auto_group_meeting(tx, index, &id, &model, thresholds.as_ref())
+            let outcome = ops::auto_group_meeting(tx, index, &id, &model, thresholds.as_ref())?;
+            Ok((
+                outcome,
+                TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+            ))
         });
-        let outcome = match outcome {
+        let (outcome, publication) = match outcome {
             Ok(o) => o,
             Err(e) if all => {
                 outcomes.push(json!({ "meeting_id": id, "skipped": e.to_string() }));
@@ -1330,12 +1584,12 @@ fn merge_auto(
             Err(e) => return Err(e),
         };
         if outcome.groups_added > 0 || outcome.speakers_after != outcome.speakers_before {
-            changed.push(id);
+            publications.push(publication);
         }
         outcomes.push(to_value(&outcome)?);
     }
-    if !changed.is_empty() {
-        super::after_identity(ctx, lib, config, Some(&changed));
+    if !publications.is_empty() {
+        super::after_identity(ctx, lib, config, &publications);
     }
     let groups_added: u64 = outcomes
         .iter()
@@ -1387,37 +1641,22 @@ mod tests {
     }
 
     #[test]
-    fn a_photo_purge_failure_after_forget_is_reported_beside_the_success() {
+    fn a_blocked_photo_keeps_forget_pending() {
         let tmp = tempfile::tempdir().unwrap();
         let id = person(tmp.path(), "Alex Example");
-        // A folder where the cached photo file should be: it cannot be
-        // removed as a file, so the purge stays partial.
         let photo = broscribe_integrations::account_dir(
             &tmp.path().join("data"),
             broscribe_integrations::IntegrationId::Google,
         )
         .join("photos")
         .join(format!("{id}.img"));
-        std::fs::create_dir_all(photo.join("blocker")).unwrap();
+        std::fs::create_dir_all(&photo).unwrap();
+
         let (code, value) = run(tmp.path(), &["people", "forget", &id, "--yes"]);
-        assert_eq!(code, 0, "{value}");
-        assert_eq!(value["person_id"], id.as_str());
-        assert_eq!(value["person_deleted"], true);
-        assert_eq!(value["photos"]["status"], "partial", "{value}");
-        let reported = value["photos"]["failures"]
-            .as_array()
-            .map(|f| f.iter().map(|f| f["code"].clone()).collect::<Vec<Value>>())
-            .unwrap_or_else(|| vec![value["photos_error"]["code"].clone()]);
-        assert!(
-            reported
-                .iter()
-                .all(|c| c.as_str().is_some_and(|c| !c.is_empty())),
-            "every failure carries a stable code: {value}"
-        );
-        // The forget stands: the person is gone and is not recreated.
+        assert_eq!(code, 1, "{value}");
+        assert_eq!(value["error"]["code"], "cleanup_pending", "{value}");
         let (code, shown) = run(tmp.path(), &["people", "show", &id]);
-        assert_ne!(code, 0);
-        assert_eq!(shown["error"]["code"], "not_found");
+        assert_eq!(code, 0, "{shown}");
     }
 
     #[test]

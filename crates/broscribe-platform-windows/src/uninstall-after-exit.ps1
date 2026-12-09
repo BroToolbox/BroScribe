@@ -270,11 +270,20 @@ function Test-Wildcard($token, $id) {
         [uint32]::TryParse($id, [ref]$pidValue))
     }
     '~' { return $id -cmatch '\A[0-9A-Fa-f]{64}\z' }
+    # Activity receipts end in a library key in profile data, or a profile key in an old library.
+    ')' { return $id -cmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{64}\z' }
     '%' { return $id -cmatch '\A[0-9.TtZz-]+\z' }
     '@' { return ($id -cnotin @('.', '..') -and $id -cmatch '\A[A-Za-z0-9._-]+\z') }
     '+' { return $id -cmatch '\A[A-Za-z0-9-]{1,40}\z' }
     '&' { return Test-BenchSet $id }
     '?' { return $id -cmatch '\A[0-9A-Fa-f]{64}\.[0-9A-Fa-f]{32}\z' }
+    '(' {
+      if ($id -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{4}-[0-9A-Fa-f]{8}(?:-(?<slot>[1-9][0-9]{0,19}))?\z') {
+        return $false
+      }
+      $slot = [uint64]0
+      return (!$Matches.slot -or ([uint64]::TryParse($Matches.slot, [ref]$slot) -and $slot -ge 2))
+    }
     '!' {
       if ($id -cnotmatch '\A[0-9]{8}[Tt][0-9]{6}-(?<set>.+)\z') { return $false }
       $set = $Matches.set
@@ -291,15 +300,18 @@ function Test-Wildcard($token, $id) {
     }
     ':' { return $id -cmatch '\A[A-Za-z0-9]{1,8}\z' }
     '$' { return $id -cmatch '\A[A-Za-z0-9]{6}\z' }
+    '|' { return $id -cmatch '\A[A-Za-z0-9]{16}\z' }
     ';' { return $id -cmatch '\A[0-9]{4}\z' }
     '{' { return $id -cmatch '\A[0-9]{2}\z' }
     '[' { return $id -cmatch '\A[0-9a-f]{16}\z' }
+    '<' { return $id -cmatch '\A[0-9a-f]{32}\z' }
     ']' {
       if ($id -cnotmatch '\Aj-[0-9a-f]{16}-(?<stamp>-?[0-9]+)\z') { return $false }
       $stamp = [int64]0
       return ([int64]::TryParse($Matches.stamp, [ref]$stamp) -and
         $Matches.stamp -ceq $stamp.ToString([Globalization.CultureInfo]::InvariantCulture))
     }
+    # Lease token and extension for staged files and private encoder folders.
     '}' { return $id -cmatch '\A[0-9a-f]{32}\.[A-Za-z0-9]+\z' }
   }
   return $false
@@ -307,7 +319,7 @@ function Test-Wildcard($token, $id) {
 
 function Matches-Shape($name, $patterns) {
   $parts = $name.Split('/')
-  $tokens = '*#~%@+&!?^=:$;{[]}>'.ToCharArray()
+  $tokens = '*#~%@+&!?^=:$;{[]}><()|'.ToCharArray()
   foreach ($pattern in $patterns) {
     $components = $pattern.Split('/')
     if ($components.Count -ne $parts.Count) { continue }
@@ -340,6 +352,7 @@ function Matches-Shape($name, $patterns) {
 }
 
 function Atomic-Target($name) {
+  # Match fsutil::write_atomic names, including .session.json.tmp-<pid>-<hex> in session folders.
   if ($name -cmatch '\A(?<parent>(?:.*/)?)\.(?<target>[^/]+)\.tmp-(?<pid>[0-9]+)-[0-9a-f]{8}\z') {
     $writer = 0
     if ([uint32]::TryParse($Matches.pid, [ref]$writer)) { return $Matches.parent + $Matches.target }
@@ -355,6 +368,14 @@ function Matches-Literal($name, $literals) {
 }
 
 function Matches-CleanupRule($name, $shape, $type) {
+  $prefix = $shape.profile_storage
+  if ($prefix -and (Fold-Ascii $name).StartsWith(($prefix + '/'), [StringComparison]::Ordinal)) {
+    $parts = $name.Substring($prefix.Length + 1) -split '/', 2
+    if ($parts.Count -eq 2 -and (Test-Wildcard '<' $parts[0])) {
+      if ((Fold-Ascii ($parts[1].Split('/')[0])) -ceq '.profiles') { return $false }
+      $name = $prefix.Substring(0, $prefix.Length - '.profiles'.Length) + $parts[1]
+    }
+  }
   if ($type -eq 'file') {
     $direct = if ($shape.literal) { Matches-Literal $name $shape.files } else { Matches-Shape $name $shape.files }
     if ($direct) { return $true }
@@ -405,6 +426,10 @@ function Read-ModelShape($folder) {
   $badPath = $modelBadPath
   if ($record -and !((@($record.files | ForEach-Object { $_.path }) + @($record.sources | ForEach-Object { $_.file })) -match $badPath)) {
     $model.files += '.verified'
+    $publishedStage = Read-ModelRecord ([IO.Path]::Combine($folder, '.entries.json')) $id
+    if ($publishedStage -and $publishedStage.files -ccontains '.verified') {
+      $model.files += '.entries.json'
+    }
     # The marker lists installed files only. Staging belongs to the download's own record.
     foreach ($file in $record.files) { Add-ModelPath $model $file.path $false }
   }
@@ -582,7 +607,7 @@ function Get-DataCleanupNotes {
     if ($null -eq (Attributes $folder)) { continue }
     "partial: data folder remains: " + $folder
     if ($null -ne (Attributes ([IO.Path]::Combine($folder, 'updates')))) {
-      foreach ($name in @('config.toml', '.broscribe-profile', 'uninstall-pending.json', 'updates')) {
+      foreach ($name in @('config.toml', 'libraries.json', '.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'updates')) {
         $path = [IO.Path]::Combine($folder, $name)
         if ($null -ne (Attributes $path)) { "kept: update and uninstall recovery: " + $path }
       }
@@ -602,9 +627,87 @@ function Test-JournalDirectory($path) {
 function Assert-NoUnsavedJournals($folder) {
   $discard = $env:BROSCRIBE_UNINSTALL_DISCARD_UNSAVED -eq '1'
   $journal = [IO.Path]::Combine($folder, 'journal')
+  # Rust checks chunk ownership before handoff. This scan only guards admission.
   if (!(Test-JournalDirectory $journal)) { return }
+  Assert-JournalRoot $journal $discard
+  $profiles = [IO.Path]::Combine($journal, '.profiles')
+  if (Test-JournalDirectory $profiles) {
+    foreach ($root in [IO.Directory]::EnumerateFileSystemEntries($profiles)) {
+      if ((Test-Wildcard '<' ([IO.Path]::GetFileName($root))) -and (Test-JournalDirectory $root)) {
+        Assert-JournalRoot $root $discard
+      }
+    }
+  }
+}
+
+function Read-JournalJson($path) {
+  $jsonOptions = @{ ErrorAction = 'Stop' }
+  if ($PSVersionTable.PSVersion -ge [version]'7.5') { $jsonOptions.DateKind = 'String' }
+  return [IO.File]::ReadAllText($path) | ConvertFrom-Json @jsonOptions
+}
+
+function Test-SameCapture($saved, $session, $record) {
+  return !($saved.session -cne [IO.Path]::GetFileName($session) -or
+    $saved.session -cne $record.session_id -or $saved.started_at -isnot [string] -or
+    !$saved.started_at -or $saved.started_at -cne $record.started_at -or
+    $saved.library -cne $record.meta.library_root)
+}
+
+function Test-SavedJournal($session, $manifest) {
+  if (Test-SavedMarker $session $manifest) { return $true }
+  # Rust records completion in the journal ledger when another file holds the marker name.
+  try {
+    $record = Read-JournalJson $manifest
+    $name = [IO.Path]::GetFileName($session)
+    $ledgers = [IO.Path]::Combine([IO.Path]::GetDirectoryName($session), '.ledger')
+    if (!(Test-JournalDirectory $ledgers)) { return $false }
+    foreach ($store in [IO.Directory]::EnumerateDirectories($ledgers)) {
+      $file = [IO.Path]::Combine($store, 'session-' + $name + '.json')
+      if (!(Test-JournalDirectory $store) -or !(Has-Type $file $false)) { continue }
+      $ledger = Read-JournalJson $file
+      if ($ledger.version -eq 1 -and $ledger.owner -ceq ('session-' + $name) -and
+          (Test-SameCapture $ledger.saved_capture.capture $session $record)) { return $true }
+    }
+  } catch {}
+  return $false
+}
+
+function Test-SavedMarker($session, $manifest) {
+  $marker = [IO.Path]::Combine($session, '.broscribe-saved.json')
+  $proof = [IO.Path]::Combine($session, '..broscribe-saved.json.mark')
+  if (!(Has-Type $marker $false) -or !(Has-Type $proof $false)) { return $false }
+  try {
+    $jsonOptions = @{ ErrorAction = 'Stop' }
+    if ($PSVersionTable.PSVersion -ge [version]'7.5') { $jsonOptions.DateKind = 'String' }
+    $bytes = [IO.File]::ReadAllBytes($marker)
+    $saved = ([Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json @jsonOptions).capture
+    $record = Read-JournalJson $manifest
+    if (!(Test-SameCapture $saved $session $record)) { return $false }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+      $length = [BitConverter]::GetBytes([uint64]$bytes.LongLength)
+      $digest = [BitConverter]::ToString($sha.ComputeHash([byte[]]($length + $bytes))).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+    # Rust writes a canonical proof over the little-endian length and the marker bytes.
+    $id = ConvertTo-Json -InputObject $saved.session -Compress
+    $started = ConvertTo-Json -InputObject $saved.started_at -Compress
+    $expected = @(
+      '{', '  "mark": {', '    "full_file": {',
+      ('      "len": ' + $bytes.LongLength + ','),
+      ('      "sha256": "' + $digest + '"'),
+      '    }', '  },', '  "capture": {', '    "capture": {',
+      ('      "session": ' + $id + ','), ('      "started_at": ' + $started),
+      '    }', '  }', '}', ''
+    ) -join "`n"
+    return ([Convert]::ToBase64String([IO.File]::ReadAllBytes($proof)) -ceq
+      [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($expected)))
+  } catch { return $false }
+}
+
+function Assert-JournalRoot($journal, $discard) {
   $message = 'This profile holds unsaved or processing recordings. Save them first, or use --remove-data --discard-unsaved.'
   foreach ($session in [IO.Directory]::EnumerateFileSystemEntries($journal)) {
+    if ([IO.Path]::GetFileName($session) -ieq '.profiles') { continue }
     if (!(Test-JournalDirectory $session) -or $discard) { continue }
     if ([IO.Path]::GetFileName($session) -ieq '.discard') {
       foreach ($intent in [IO.Directory]::EnumerateFileSystemEntries($session)) {
@@ -613,12 +716,14 @@ function Assert-NoUnsavedJournals($folder) {
       }
       continue
     }
-    if (Has-Type ([IO.Path]::Combine($session, 'session.json')) $false) { throw $message }
+    $manifest = [IO.Path]::Combine($session, 'session.json')
+    if ($null -ne (Attributes $manifest) -and
+        (!(Has-Type $manifest $false) -or !(Test-SavedJournal $session $manifest))) { throw $message }
     foreach ($track in @('mic', 'system')) {
       $trackPath = [IO.Path]::Combine($session, $track)
       if (!(Test-JournalDirectory $trackPath)) { continue }
-      foreach ($chunk in [IO.Directory]::EnumerateFiles($trackPath)) {
-        if ((Matches-Shape ([IO.Path]::GetFileName($chunk)) @('=.f32')) -and (Has-Type $chunk $false)) {
+      foreach ($chunk in [IO.Directory]::EnumerateFileSystemEntries($trackPath)) {
+        if (Matches-Shape ([IO.Path]::GetFileName($chunk)) @('=.f32')) {
           throw ('Unsaved or processing recordings may remain at ' + $session +
             '. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files.')
         }
@@ -636,6 +741,17 @@ function Remove-ProfileData($folder) {
     $skip = $dataWithState
   }
   Remove-Owned $folder 'data' $skip
+}
+
+function Lock-ProfileAdmission($profile, $identity, $marker) {
+  Assert-ProfileIdentity $profile $identity $marker
+  if ($profileGuards.ContainsKey($profile)) { return }
+  $path = [IO.Path]::Combine($profile, 'maintenance.lock')
+  if ($null -ne (Attributes $path) -and !(Has-Type $path $false)) {
+    throw ('The profile admission lock is no longer a regular file: ' + $path)
+  }
+  $profileGuards[$profile] = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+  Assert-ProfileIdentity $profile $identity $marker
 }
 
 function Clear-DefaultProfile($deadline) {
@@ -706,8 +822,9 @@ $kept = [Collections.Generic.List[string]]::new()
 $keptParents = [Collections.Generic.List[string]]::new()
 $dataTargets = [Collections.Generic.List[string]]::new()
 $dataSeparate = @('run', 'cache', 'updates', 'update-runner', 'app-backups')
-$dataWithState = $dataSeparate + @('.broscribe-profile', 'uninstall-pending.json', 'config.toml')
+$dataWithState = $dataSeparate + @('.broscribe-profile', '.broscribe-profile-location', 'uninstall-pending.json', 'config.toml', 'libraries.json')
 $updateGuard = $null
+$profileGuards = @{}
 try {
   $shapes = $env:BROSCRIBE_UNINSTALL_PROFILE_SHAPES | ConvertFrom-Json
   $deadline = [DateTime]::UtcNow.AddMinutes(15)
@@ -785,8 +902,16 @@ public static class BroScribeUninstallProfile {
       throw 'The installation overlaps the profile.'
     }
     Wait-AppLock ([IO.Path]::Combine($run, 'app.lock')) $deadline
-    Assert-ProfileIdentity $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
+    Lock-ProfileAdmission $data $env:BROSCRIBE_UNINSTALL_PROFILE_ID $env:BROSCRIBE_UNINSTALL_PROFILE_MARKER
     Assert-DirectoryPath $run
+  }
+  if ($env:BROSCRIBE_UNINSTALL_DEFAULT -and $env:BROSCRIBE_UNINSTALL_DELETE_DEFAULT -eq '1') {
+    Lock-ProfileAdmission (Full-Path $env:BROSCRIBE_UNINSTALL_DEFAULT) $env:BROSCRIBE_UNINSTALL_DEFAULT_ID $env:BROSCRIBE_UNINSTALL_DEFAULT_MARKER
+  }
+  foreach ($cleanup in ($env:BROSCRIBE_UNINSTALL_UPDATE_CLEANUP -split "`n")) {
+    if (!$cleanup) { continue }
+    $path, $identity, $marker, $discard = $cleanup -split "`t", 4
+    Lock-ProfileAdmission (Full-Path $path) $identity $marker
   }
   $removed = @()
   if ($target) {
@@ -867,6 +992,7 @@ public static class BroScribeUninstallProfile {
   exit 1
 } finally {
   if ($updateGuard) { $updateGuard.Dispose() }
+  foreach ($guard in $profileGuards.Values) { $guard.Dispose() }
   if ($env:BROSCRIBE_UNINSTALL_RELEASE_INVENTORY) {
     [IO.File]::Delete($env:BROSCRIBE_UNINSTALL_RELEASE_INVENTORY)
   }

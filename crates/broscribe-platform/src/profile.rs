@@ -1,46 +1,9 @@
 //! A data folder's identity: one daemon endpoint and one secret namespace
 //! per profile (`BROSCRIBE_DATA_DIR` / `--data-dir`).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-/// The canonical path, so symlink aliases, `.`/`..` and trailing separators
-/// name one folder. A folder that does not exist yet (daemon first start, a
-/// client racing it) resolves its nearest existing ancestor and appends the
-/// rest, so the result is the same before and after the folder is created.
-pub fn stable_path(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_default().join(path)
-    };
-    let mut missing = Vec::new();
-    let mut existing = absolute.as_path();
-    let base = loop {
-        if let Ok(canonical) = existing.canonicalize() {
-            break canonical;
-        }
-        match (existing.parent(), existing.components().next_back()) {
-            (Some(parent), Some(last)) => {
-                missing.push(last);
-                existing = parent;
-            }
-            _ => return absolute,
-        }
-    };
-    missing
-        .into_iter()
-        .rev()
-        .fold(base, |mut resolved, component| {
-            match component {
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::Normal(name) => resolved.push(name),
-                _ => {}
-            }
-            resolved
-        })
-}
+pub use broscribe_core::fsutil::stable_path;
 
 /// Equality for paths recorded by different platform entry points.
 pub fn same_path(a: &Path, b: &Path) -> bool {

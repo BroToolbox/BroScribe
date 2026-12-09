@@ -10,7 +10,8 @@
 use std::collections::BTreeMap;
 
 use broscribe_core::config::Config;
-use broscribe_core::index::{Index, IndexDatabase};
+use broscribe_core::confirmation::{self, Preview};
+use broscribe_core::index::{Index, IndexDatabase, IndexHealth, IndexRepairScope};
 use broscribe_core::lifecycle;
 use broscribe_core::ops;
 use broscribe_core::queue::{PruneCriteria, PruneKeep, Queue};
@@ -110,30 +111,35 @@ fn check_library(
     lib: &Library,
     config: &Config,
     data_dir: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
     probe: &dyn ProcessProbe,
     ids: bool,
+    cli: &str,
 ) -> LibraryCheck {
     let root = lib.root();
     let mut clean = true;
-    let index = Index::health(root).map(|health| {
+    let index = Index::health_for(lib).map(|health| {
         let mut value = json!({
             "database": health.database,
             "rebuild": health.rebuild,
             "meetings": health.meetings.len(),
             "people": health.people.len(),
+            "unreadable_folders": health.unreadable_folders.len(),
         });
         if ids {
             value["meeting_ids"] = json!(health.meetings);
             value["person_ids"] = json!(health.people);
+            value["unreadable_folders"] = json!(health.unreadable_folders);
         }
         let ok = health.is_current();
         if !ok {
-            value["repair"] = "broscribe library repair --only index --yes".into();
+            value["repair"] = format!("{cli} library repair --only index --yes").into();
         }
         (value, ok)
     });
     let lifecycle = lifecycle::diagnose(lib, data_dir, probe).map(|d| {
         let pending = !d.pending_deletions.is_empty()
+            || !d.pending_cleanups.is_empty()
             || d.unreadable_deletion_markers > 0
             || d.unaccounted_staged > 0
             || !d.pending_discards.is_empty()
@@ -142,6 +148,7 @@ fn check_library(
             || d.orphan_temp_files > 0;
         let mut value = json!({
             "pending_deletions": d.pending_deletions.len(),
+            "pending_cleanups": d.pending_cleanups.len(),
             "deletion_stages": count_by(d.pending_deletions.iter().map(|p| p.stage)),
             "unreadable_deletion_markers": d.unreadable_deletion_markers,
             "unaccounted_staged": d.unaccounted_staged,
@@ -158,6 +165,7 @@ fn check_library(
                     .collect::<Vec<_>>()
             );
             value["discard_session_ids"] = json!(d.pending_discards);
+            value["pending_cleanup_targets"] = json!(d.pending_cleanups);
             value["unpublished_meeting_ids"] = json!(d.unpublished_meetings);
         }
         (value, !pending)
@@ -209,16 +217,23 @@ fn check_library(
             })
         }
     });
+    let journal_root = lifecycle::journal_root(data_dir);
+    let at = broscribe_pipeline::retention::Locations {
+        cache_dir,
+        journal_root: Some(&journal_root),
+    };
     let retention =
-        broscribe_pipeline::retention::explain(lib, config, probe, None, None).map(|r| {
+        broscribe_pipeline::retention::explain(lib, config, probe, None, None, at).map(|r| {
             let due = r
                 .meetings
                 .iter()
-                .filter(|m| m.status.verdict.is_delete())
+                .filter(|m| m.status().is_some_and(|s| s.verdict.is_delete()))
                 .count();
+            let unverified = r.meetings.iter().filter(|m| m.status().is_none()).count();
             let mut verdicts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
             for m in &r.meetings {
-                let v = serde_json::to_value(m.status.verdict).unwrap_or(Value::Null);
+                // A meeting that cannot be checked counts as `cannot_inspect`.
+                let v = serde_json::to_value(&m.verdict).unwrap_or(Value::Null);
                 let verdict = v["verdict"].as_str().unwrap_or("unknown").to_owned();
                 let reason = v["reason"].as_str().unwrap_or("unknown").to_owned();
                 *verdicts
@@ -237,12 +252,15 @@ fn check_library(
                 value["due_meeting_ids"] = json!(
                     r.meetings
                         .iter()
-                        .filter(|m| m.status.verdict.is_delete())
+                        .filter(|m| m.status().is_some_and(|s| s.verdict.is_delete()))
                         .map(|m| &m.meeting_id)
                         .collect::<Vec<_>>()
                 );
             }
-            (value, r.unreadable == 0 && r.unreadable_jobs == 0)
+            (
+                value,
+                r.unreadable == 0 && r.unreadable_jobs == 0 && unverified == 0,
+            )
         });
     let mut part = |result: Result<(Value, bool)>| match result {
         Ok((value, ok)) => {
@@ -265,7 +283,7 @@ fn check_library(
 }
 
 /// The detail line of a library check in `doctor`.
-fn library_summary(check: &LibraryCheck) -> String {
+fn library_summary(check: &LibraryCheck, cli: &str) -> String {
     if check.clean {
         return "nothing pending or unreadable".into();
     }
@@ -305,9 +323,9 @@ fn library_summary(check: &LibraryCheck) -> String {
         }
     }
     if parts.is_empty() {
-        parts.push("see `broscribe library check`".into());
+        return format!("See `{cli} library check`.");
     }
-    format!("{}; `broscribe library check` lists them", parts.join(", "))
+    format!("{}; `{cli} library check` lists them", parts.join(", "))
 }
 
 /// What capturing, encoding, playback, meeting readers and window titles
@@ -465,6 +483,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
             Config::default()
         }
     };
+    let cli = ctx.cli_hint(Some(&config));
     if config.setup.defer_assistant {
         checks.push(Check::new("setup", true, "Setup assistant deferred."));
     } else if !config.setup.completed_steps.is_empty() {
@@ -474,7 +493,11 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
             format!("completed: {}", config.setup.completed_steps.join(", ")),
         ));
     } else {
-        checks.push(Check::new("setup", false, "not run yet: `broscribe setup`"));
+        checks.push(Check::new(
+            "setup",
+            false,
+            format!("not run yet: `{cli} setup`"),
+        ));
     }
 
     let (lib_path, source) = ctx.library_path(&config);
@@ -515,7 +538,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
                         "index",
                         false,
                         format!(
-                            "{}: run `broscribe library repair --only index --yes`",
+                            "{}: run `{cli} library repair --only index --yes`",
                             name_of(database)
                         ),
                     ),
@@ -545,7 +568,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
                 let health = store.doctor(entry, false)?;
                 let mut detail = format!("{}: {id} {}", role_names(&roles), health_str(&health));
                 if health == Health::Missing {
-                    detail.push_str(&format!(" (run `broscribe models pull {id}`)"));
+                    detail.push_str(&format!(" (run `{cli} models pull {id}`)"));
                 }
                 if !entry.license_verified {
                     detail.push_str("; licence not verified");
@@ -577,13 +600,13 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
                         "me",
                         false,
                         format!(
-                            "{} ({}) has no voiceprint for {model}: `broscribe setup --enroll-me <meeting|file> --range a-b`",
+                            "{} ({}) has no voiceprint for {model}: `{cli} setup --enroll-me <meeting|file> --range a-b`",
                             p.name, p.id
                         ),
                     )
                 }
             }
-            None => Check::new("me", false, "no Me person: `broscribe setup --name …`"),
+            None => Check::new("me", false, format!("no Me person: `{cli} setup --name …`")),
         },
         None => Check::new("me", false, "no library yet"),
     };
@@ -646,7 +669,13 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
     let titles = NativePlatform::window_titles_available();
     checks.extend(capabilities);
 
-    let journal_bytes = directory_bytes(&lifecycle::journal_root(&data_dir));
+    // Recorded audio only: the journals' ledgers are bookkeeping.
+    let journal_root = lifecycle::journal_root(&data_dir);
+    let journal_bytes = directory_bytes(&journal_root).map(|all| {
+        all.saturating_sub(
+            directory_bytes(&journal_root.join(broscribe_core::ledger::JOURNAL_DIR)).unwrap_or(0),
+        )
+    });
     checks.push(Check::optional(
         "pending_journal",
         State::of(journal_bytes.is_ok()),
@@ -678,9 +707,17 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
         }
     }
 
-    let library_check = lib
-        .as_ref()
-        .map(|lib| check_library(lib, &config, &data_dir, ctx.deps.process.as_ref(), false));
+    let library_check = lib.as_ref().map(|lib| {
+        check_library(
+            lib,
+            &config,
+            &data_dir,
+            Some(&ctx.paths.cache_dir),
+            ctx.deps.process.as_ref(),
+            false,
+            &cli,
+        )
+    });
     let due_deletions = match &library_check {
         Some(check) => match check.value["retention"]["due_deletions"].as_u64() {
             Some(count) => json!({"count": count, "dry_run": true}),
@@ -692,7 +729,7 @@ pub(super) fn doctor(ctx: &mut Ctx<'_>) -> Result<()> {
         checks.push(Check::optional(
             "library_integrity",
             State::of(check.clean),
-            library_summary(check),
+            library_summary(check, &cli),
         ));
     }
     checks.push(Check::optional(
@@ -769,17 +806,18 @@ pub(super) fn library_check(ctx: &mut Ctx<'_>) -> Result<()> {
         &lib,
         &config,
         ctx.data_dir(),
+        Some(&ctx.paths.cache_dir),
         ctx.deps.process.as_ref(),
         true,
+        &ctx.cli_hint(Some(&config)),
     );
     let mut value = check.value;
     value["clean"] = check.clean.into();
     super::daemon::emit(ctx, value)
 }
 
-/// Repair scopes in the order they run: orphaned temporaries, finished
-/// deletions and removed samples first, so the index repair that follows
-/// sees their files.
+/// Repair scopes in the order they run. The index repair sees the changes
+/// from temporary file cleanup and voice sample repair.
 const REPAIR_ORDER: [RepairScopeArg; 4] = [
     RepairScopeArg::Temps,
     RepairScopeArg::Deletions,
@@ -787,13 +825,116 @@ const REPAIR_ORDER: [RepairScopeArg; 4] = [
     RepairScopeArg::Index,
 ];
 
+#[derive(Default, Serialize)]
+struct RepairTargets {
+    temps: Option<Vec<lifecycle::OrphanTemp>>,
+    identity: Option<Vec<ops::IdentityRepairTarget>>,
+    index: Option<IndexRepairScope>,
+}
+
+fn repair_preview(
+    ctx: &Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    only: &[RepairScopeArg],
+) -> Result<(Preview<Value>, RepairTargets)> {
+    let probe = ctx.deps.process.as_ref();
+    let data_dir = ctx.data_dir();
+    let lifecycle =
+        if only.contains(&RepairScopeArg::Temps) || only.contains(&RepairScopeArg::Deletions) {
+            Some(lifecycle::diagnose(lib, data_dir, probe)?)
+        } else {
+            None
+        };
+    let mut targets = RepairTargets::default();
+    let mut scopes = serde_json::Map::new();
+    for scope in REPAIR_ORDER.into_iter().filter(|s| only.contains(s)) {
+        let (name, value) = match scope {
+            RepairScopeArg::Temps => {
+                let diagnosis = lifecycle.as_ref().expect("selected lifecycle scope");
+                targets.temps = Some(diagnosis.orphan_temp_targets.clone());
+                (
+                    "temps",
+                    json!({ "removed": null, "orphan_temp_files": diagnosis.orphan_temp_files }),
+                )
+            }
+            RepairScopeArg::Deletions => {
+                let diagnosis = lifecycle.as_ref().expect("selected lifecycle scope");
+                let pending = &diagnosis.pending_deletions;
+                (
+                    "deletions",
+                    json!({
+                        "finished": null,
+                        "pending": pending.len(),
+                        "meeting_ids": pending.iter().map(|d| &d.meeting_id).collect::<Vec<_>>(),
+                        "unreadable_deletion_markers": diagnosis.unreadable_deletion_markers,
+                    }),
+                )
+            }
+            RepairScopeArg::Identity => {
+                let check = ops::identity_check(lib)?;
+                targets.identity = Some(check.repair_targets);
+                (
+                    "identity",
+                    json!({
+                        "samples_to_remove": check.unusable.iter().map(|u| u.undecodable + u.non_finite).sum::<usize>(),
+                        "person_ids": check.unusable.iter().map(|u| &u.person_id).collect::<Vec<_>>(),
+                        "unreadable_voiceprints_left_alone": check.unreadable_voiceprints.len(),
+                    }),
+                )
+            }
+            RepairScopeArg::Index => {
+                let scope = Index::repair_scope(lib)?;
+                let mut report = index_repair_report(&scope.health, None);
+                if !scope.skipped_meetings.is_empty() {
+                    report["pending"]["skipped_meetings"] = json!(scope.skipped_meetings);
+                }
+                targets.index = Some(scope);
+                ("index", report)
+            }
+        };
+        scopes.insert(name.into(), value);
+    }
+    let mut report = json!({ "dry_run": true, "scopes": scopes, "agent_notified": null });
+    if repair_requests_rechecks(only) {
+        report["retention_policy"] = config.retention.cli_value().into();
+        let search = super::search_preview(ctx, config)?;
+        report["remote_search_provider"] = search["remote_search_provider"].clone();
+        report["search_confirmation"] = search["search_confirmation"].clone();
+    }
+    Ok((
+        super::maintenance_preview(lib, "repair", report, &targets)?,
+        targets,
+    ))
+}
+
+fn repair_requests_rechecks(only: &[RepairScopeArg]) -> bool {
+    only.contains(&RepairScopeArg::Identity)
+}
+
+fn index_repair_report(health: &IndexHealth, repaired: Option<Value>) -> Value {
+    json!({
+        "repaired": repaired,
+        "database": health.database,
+        "pending": {
+            "rebuild": health.rebuild,
+            "meetings": health.meetings,
+            "people": health.people,
+        },
+    })
+}
+
 /// `library repair --only <scopes> --dry-run|--yes`: what `library check`
 /// reports, in the named scopes only; `dry_run` reports what would change.
 pub(super) fn library_repair(
     ctx: &mut Ctx<'_>,
     only: &[RepairScopeArg],
     dry_run: bool,
+    expect_search: Option<&str>,
+    expect_preview: Option<&str>,
 ) -> Result<()> {
+    use broscribe_pipeline::vectors::admit_search;
+
     if only.is_empty() {
         return Err(Error::InvalidInput(
             "name the scopes to repair with --only (index, deletions, identity, temps)".into(),
@@ -801,70 +942,125 @@ pub(super) fn library_repair(
     }
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let data_dir = ctx.data_dir().to_path_buf();
+    if dry_run {
+        let (preview, _) = repair_preview(ctx, &lib, &config, only)?;
+        let report = super::preview_value(preview);
+        return super::daemon::emit(ctx, report);
+    }
+
+    let (bound, targets) = lib.admit(|| {
+        ctx.check_request_cancelled()?;
+        let config = ctx.config()?;
+        if let Some(expected) = expect_preview {
+            let (preview, targets) = repair_preview(ctx, &lib, &config, only)?;
+            let current = confirmation::admit(Some(expected), || Ok(preview))?;
+            let search = current.label["search_confirmation"].as_str();
+            if expect_search.is_some_and(|expected| Some(expected) != search) {
+                return Err(confirmation::changed());
+            }
+            Ok((search.map(str::to_owned), targets))
+        } else if repair_requests_rechecks(only) || expect_search.is_some() {
+            Ok((
+                Some(admit_search(&config, ctx.data_dir(), expect_search)?),
+                RepairTargets::default(),
+            ))
+        } else {
+            Ok((None, RepairTargets::default()))
+        }
+    })?;
     let probe = ctx.deps.process.as_ref();
+    let data_dir = ctx.data_dir();
     let mut scopes = serde_json::Map::new();
     let mut rechecks = false;
+    let mut finished_any = false;
+    let mut incomplete = false;
+    let confirmed = expect_preview.is_some();
     for scope in REPAIR_ORDER.into_iter().filter(|s| only.contains(s)) {
-        let (name, value) = match scope {
-            RepairScopeArg::Temps => {
-                let removed = if dry_run {
-                    None
-                } else {
-                    Some(lifecycle::sweep_orphan_temps(&lib, &data_dir, probe)?)
-                };
-                let left = lifecycle::diagnose(&lib, &data_dir, probe)?.orphan_temp_files;
-                (
-                    "temps",
-                    json!({ "removed": removed, "orphan_temp_files": left }),
-                )
-            }
-            RepairScopeArg::Deletions => {
-                let finished = if dry_run {
-                    None
-                } else {
-                    Some(lifecycle::finish_pending_deletions(&lib, probe)?)
-                };
-                let left = lifecycle::diagnose(&lib, &data_dir, probe)?.pending_deletions;
-                (
-                    "deletions",
-                    json!({
-                        "finished": finished,
-                        "pending": left.len(),
-                        "meeting_ids": left.iter().map(|d| &d.meeting_id).collect::<Vec<_>>(),
-                    }),
-                )
-            }
-            RepairScopeArg::Identity => {
-                if dry_run {
-                    let check = ops::identity_check(&lib)?;
-                    (
-                        "identity",
-                        json!({
-                            "samples_to_remove": check.unusable.iter().map(|u| u.undecodable + u.non_finite).sum::<usize>(),
-                            "person_ids": check.unusable.iter().map(|u| &u.person_id).collect::<Vec<_>>(),
-                            "unreadable_voiceprints_left_alone": check.unreadable_voiceprints.len(),
-                        }),
-                    )
-                } else {
-                    let repair = lib.write(ops::repair_identity)?;
-                    rechecks |= !repair.learning.is_empty();
-                    (
-                        "identity",
-                        json!({
-                            "samples_removed": repair.samples_removed,
-                            "person_ids": repair.people,
-                            "rechecks_requested": repair.learning.len(),
-                        }),
-                    )
+        let name = match scope {
+            RepairScopeArg::Temps => "temps",
+            RepairScopeArg::Deletions => "deletions",
+            RepairScopeArg::Identity => "identity",
+            RepairScopeArg::Index => "index",
+        };
+        let mut value = json!({});
+        // Keep counts from durable work even if reading its remaining work fails.
+        let result: Result<()> = (|| {
+            match scope {
+                RepairScopeArg::Temps => {
+                    let removed = if let Some(targets) = &targets.temps {
+                        lifecycle::sweep_admitted_orphan_temps(&lib, probe, targets)?
+                    } else {
+                        lifecycle::sweep_orphan_temps(&lib, data_dir, probe)?
+                    };
+                    finished_any |= removed > 0;
+                    value["removed"] = removed.into();
+                    value["orphan_temp_files"] = lifecycle::diagnose(&lib, data_dir, probe)?
+                        .orphan_temp_files
+                        .into();
                 }
-            }
-            RepairScopeArg::Index => {
-                let repaired = if dry_run {
-                    None
-                } else {
-                    let report = lib.write(|tx| Index::repair_pending(tx))?;
-                    Some(json!({
+                RepairScopeArg::Deletions => {
+                    lifecycle::register_legacy_removals(
+                        &lib,
+                        probe,
+                        &lifecycle::DeleteOptions {
+                            journal_root: lifecycle::journal_root(data_dir),
+                            cache_dir: Some(ctx.paths.cache_dir.clone()),
+                        },
+                    )?;
+                    let entries = broscribe_core::cleanup::pending_entries(lib.root())?;
+                    if !entries.is_empty() {
+                        let cli = ctx.cli_hint(Some(&config));
+                        value["message"] = format!("Review pending removals in Activity or with {cli} cleanup list. Use {cli} cleanup retry <target> to try a request again.").into();
+                    }
+                    value["finished"] = 0.into();
+                    value["pending"] = entries.len().into();
+                    value["meeting_ids"] = json!(
+                        entries
+                            .iter()
+                            .filter_map(|entry| entry.target.meeting())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                RepairScopeArg::Identity => {
+                    let repair = lib.write_admitted(
+                        || {
+                            if let Some(expected) = bound.as_deref() {
+                                admit_search(&ctx.config()?, data_dir, Some(expected)).map_err(|error| {
+                                    if error.code() == confirmation::CHANGED_CODE {
+                                        Error::Service {
+                                            code: confirmation::CHANGED_CODE,
+                                            message: "The Search destination for speaker rechecks changed since the preview.".into(),
+                                        }
+                                    } else {
+                                        error
+                                    }
+                                })?;
+                            }
+                            Ok(())
+                        },
+                        |tx, ()| {
+                            ops::repair_identity_with_search(
+                                tx, bound.as_deref(), targets.identity.as_deref(),
+                            )
+                        },
+                    )?;
+                    rechecks |= !repair.learning.is_empty();
+                    value = json!({
+                        "samples_removed": repair.samples_removed,
+                        "person_ids": repair.people,
+                        "rechecks_requested": repair.learning.len(),
+                    });
+                }
+                RepairScopeArg::Index => {
+                    let (report, narrowed) = lib.write_admitted(
+                        || match &targets.index {
+                            Some(approved) => approved.check(&Index::repair_scope(&lib)?),
+                            None => Ok(false),
+                        },
+                        |tx, narrowed| Ok((Index::repair_pending(tx)?, narrowed)),
+                    )?;
+                    finished_any = true;
+                    let repaired = json!({
                         "rebuilt": report.rebuilt.as_ref().map(|r| json!({
                             "meetings": r.meetings,
                             "people": r.people,
@@ -873,36 +1069,71 @@ pub(super) fn library_repair(
                         "meetings": report.meetings,
                         "people": report.people,
                         "removed": report.removed,
-                        // Unreadable files stay pending; counted, never named.
                         "skipped": report.skipped.len(),
-                    }))
-                };
-                let health = Index::health(lib.root())?;
-                (
-                    "index",
-                    json!({
-                        "repaired": repaired,
-                        "database": health.database,
-                        "pending": {
-                            "rebuild": health.rebuild,
-                            "meetings": health.meetings,
-                            "people": health.people,
-                        },
-                    }),
-                )
+                    });
+                    value["repaired"] = repaired;
+                    if narrowed {
+                        value["narrowed_since_preview"] = true.into();
+                    }
+                    let health = Index::health_for(&lib)?;
+                    value["database"] = json!(health.database);
+                    value["pending"] = json!({
+                        "rebuild": health.rebuild,
+                        "meetings": health.meetings,
+                        "people": health.people,
+                    });
+                }
             }
-        };
+            Ok(())
+        })();
+        if !confirmed {
+            result?;
+        } else {
+            // Each scope revalidates its own targets. A refusal here cannot
+            // authorize extra work or stop a later independent scope.
+            let (status, error) = match result {
+                Err(error) if error.code() == confirmation::CHANGED_CODE => {
+                    ("preview_changed", Some(error))
+                }
+                Err(error) => ("failed", Some(error)),
+                Ok(()) => ("done", None),
+            };
+            value["status"] = status.into();
+            if let Some(error) = error {
+                incomplete = true;
+                value["code"] = error.code().into();
+                value["message"] = error.to_string().into();
+                if let Error::IdentityRepairPreviewChanged {
+                    person_id,
+                    person_name,
+                } = error
+                {
+                    value["person_id"] = json!(person_id);
+                    value["person_name"] = json!(person_name);
+                }
+            } else {
+                finished_any = true;
+            }
+        }
         scopes.insert(name.into(), value);
     }
     let agent_notified = rechecks.then(|| super::kick_recheck(ctx));
-    super::daemon::emit(
-        ctx,
-        json!({
-            "dry_run": dry_run,
-            "scopes": scopes,
-            "agent_notified": agent_notified,
-        }),
-    )
+    let mut report =
+        json!({ "dry_run": false, "scopes": scopes, "agent_notified": agent_notified });
+    if confirmed {
+        report["repair_report"] = true.into();
+        let (status, message) = match (incomplete, finished_any) {
+            (false, _) => ("done", "Library repair finished."),
+            (true, true) => ("partly_done", "Library repair partly done."),
+            (true, false) => ("failed", "Library repair did not finish."),
+        };
+        report["status"] = status.into();
+        report["message"] = message.into();
+    }
+    if incomplete {
+        ctx.exit_code = Some(1);
+    }
+    super::daemon::emit(ctx, report)
 }
 
 fn directory_bytes(path: &std::path::Path) -> std::io::Result<u64> {
@@ -996,7 +1227,15 @@ mod tests {
         let lib = Library::open_existing(&root).unwrap();
         let probe = FakeProcessProbe::new(std::process::id());
         let before = std::fs::read_dir(&root).unwrap().count();
-        let check = check_library(&lib, &Config::default(), &data, &probe, true);
+        let check = check_library(
+            &lib,
+            &Config::default(),
+            &data,
+            None,
+            &probe,
+            true,
+            "broscribe",
+        );
         assert!(check.clean, "{}", check.value);
         assert_eq!(check.value["queue"]["present"], false);
         assert_eq!(check.value["retention"]["due_deletions"], 0);
@@ -1034,7 +1273,17 @@ mod tests {
         })
         .unwrap();
         let probe = FakeProcessProbe::new(std::process::id());
-        let check = || check_library(&lib, &Config::default(), &data, &probe, true);
+        let check = || {
+            check_library(
+                &lib,
+                &Config::default(),
+                &data,
+                None,
+                &probe,
+                true,
+                "broscribe",
+            )
+        };
         let found = || {
             Index::open_readonly(&root)
                 .unwrap()
@@ -1064,7 +1313,7 @@ mod tests {
             assert!(broken.value["index"]["repair"].is_string());
             assert_eq!(index_dir.exists(), incomplete, "the check creates nothing");
 
-            let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+            let report = lib.write(Index::repair_pending).unwrap();
             assert_eq!(report.rebuilt.map(|r| r.meetings), Some(1));
             assert_eq!(found(), vec![meeting.id.clone()]);
             let repaired = check();

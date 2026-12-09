@@ -201,9 +201,10 @@ impl InstallLease for StoppedAgentLease<'_> {
 /// installation is in place afterwards) and saves the report. The durable
 /// admission stays held in every case; the handoff is removed.
 pub fn run_handoff(handoff: &Handoff, deps: &RunnerDeps<'_>) -> Result<RunnerReport> {
-    let admission = broscribe_core::maintenance::ModeLease::acquire(
+    let admission = broscribe_core::maintenance::ModeLease::acquire_with_claims(
         &handoff.data_dir,
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        Some(&broscribe_platform_native::NativePlatform::paths().profile_claims()),
     )?;
     admission.require_normal()?;
     let mut warnings = Vec::new();

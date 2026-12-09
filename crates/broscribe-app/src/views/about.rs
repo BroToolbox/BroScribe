@@ -15,11 +15,11 @@
 
 use std::sync::Arc;
 
+use crate::ui::kit::Button;
 use broscribe_platform::about::{
     AboutDocumentKind, AboutFacts, BuildInfoState, LicenceInventoryState, LocationNote, Mismatch,
     Notarization, Packaging, PlatformAboutReader, SealState, SignatureFacts, SignatureKind,
 };
-use gpui::component::button::Button;
 use gpui::component::{ActiveTheme as _, Disableable as _, Root};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -267,14 +267,14 @@ impl AboutView {
             .child(
                 text_line("about-diagnostics-note", Role::Label, note).text_role(TextRole::Caption),
             )
-            .child(
+            .child(crate::ui::kit::focus_target(
                 Button::new("about-copy-diagnostics")
                     .label("Copy diagnostics")
                     .track_focus(&self.diagnostics_focus)
                     .self_start()
                     .disabled(!available || running)
                     .on_click(cx.listener(|this, _, _, cx| this.copy_diagnostics(cx))),
-            )
+            ))
             .children(self.diagnostics_status(cx))
     }
 
@@ -536,14 +536,13 @@ impl Render for AboutView {
                 .text_role(TextRole::Caption)
                 .text_color(theme.muted_foreground),
             );
-        let view = div()
-            .id("about")
+        let view = crate::ui::kit::scroll_y("about")
+            .track_scroll(&self.scroll)
+            .debug_selector(|| "about".into())
             .text_role(TextRole::Body)
             .role(Role::Main)
             .aria_label("About BroScribe")
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .p_4()
             .flex()
             .flex_col()
@@ -562,7 +561,7 @@ impl Render for AboutView {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(crate::ui::kit::disclosure(
+                                .child(crate::ui::kit::focus_target(crate::ui::kit::disclosure(
                                     "about-licence-toggle",
                                     "Licence counts",
                                     self.licence_counts_open,
@@ -571,7 +570,7 @@ impl Render for AboutView {
                                         this.licence_counts_open = !this.licence_counts_open;
                                         cx.notify();
                                     },
-                                ))
+                                )))
                                 .when(self.licence_counts_open, |el| {
                                     el.children(inventory.by_licence.iter().enumerate().map(
                                         |(i, (licence, count))| {
@@ -600,7 +599,9 @@ impl Render for AboutView {
                                         AboutDocumentKind::Licence,
                                         AboutDocumentKind::Notice,
                                     ]
-                                    .map(|kind| open_button(facts, kind)),
+                                    .map(|kind| {
+                                        crate::ui::kit::focus_target(open_button(facts, kind))
+                                    }),
                                 ),
                             ),
                     )
@@ -690,6 +691,7 @@ pub fn help_destination(window: WindowHandle<Root>, diagnostics: bool, cx: &mut 
 
 #[cfg(test)]
 mod tests {
+    use broscribe_core::config::ReadingSize;
     use gpui::px;
     use std::path::Path;
 
@@ -863,6 +865,26 @@ mod tests {
                 translated: None,
             },
         )
+    }
+
+    #[gpui::test]
+    fn integ15_about_tab_reveals_licences_and_diagnostics(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Arc::new(FakeAboutReader::new(facts(dir.path(), APP_VERSION)));
+        let runner =
+            crate::test_support::runner(dir.path().join("no-cli"), dir.path().to_path_buf());
+        let (_, visual) = crate::ui::kit::root_window(cx, 520., 480., |_, cx| {
+            cx.new(|cx| AboutView::new(reader, Some(runner), cx))
+        });
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            crate::ui::kit::use_text_size(visual, size);
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("About at {size:?}"),
+                "about",
+                &["Open licence", "Copy diagnostics"],
+            );
+        }
     }
 
     #[gpui::test]

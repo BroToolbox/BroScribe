@@ -160,6 +160,7 @@ impl PreviewBoard {
     pub fn snapshot(&self) -> LiveSnapshot {
         LiveSnapshot {
             session_id: self.session_id.clone(),
+            track_pauses: Vec::new(),
             identity: self.identity.clone(),
             evidence: self.evidence.clone(),
             turns: self.turns.iter().cloned().collect(),

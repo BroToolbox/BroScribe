@@ -52,6 +52,7 @@ use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{
     self, attribution_revision, carry_line_labels, effective_attribution, forget_line_people,
 };
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue};
 use broscribe_core::render::{format_hms, is_line_label};
 use broscribe_core::schema::{
@@ -63,10 +64,14 @@ use broscribe_models::ExecutionContext;
 use broscribe_models::llm::detect::SearchPaths;
 use broscribe_models::llm::reply::{ReplyDecision, ReplyStatus};
 use broscribe_models::llm::{
-    Attempt, ChainOutput, Completion, DEFAULT_TIMEOUT, EnrichmentReply, LlmProvider,
-    ProviderPurpose, ProviderRegistry, ProviderRuntime, ReplyContext, api_key_secret,
-    check_enrichment, complete_with_fallback, enrichment_schema, open_provider_with_model,
+    Attempt, ChainOutput, DEFAULT_TIMEOUT, EnrichmentReply, LlmProvider, ProviderRegistry,
+    ProviderRuntime, ReplyContext, api_key_secret, check_enrichment, complete_with_fallback,
+    enrichment_schema, open_provider,
 };
+use broscribe_models::outbound::{
+    AutoApproval, JobApproval, RequestScope, Selection, transcript_changed,
+};
+pub use broscribe_models::outbound::{llm_confirmation, llm_provider_ids};
 use broscribe_platform::SecretStore;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -114,6 +119,8 @@ pub struct EnrichJobInput {
     pub interactive: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_confirmation: Option<String>,
 }
 
 impl EnrichJobInput {
@@ -162,8 +169,17 @@ pub fn effective_instructions(job: Option<&str>, config: &Config) -> Result<Opti
 /// sent here. The job is marked `auto`: once it succeeds,
 /// `[templates] auto` may run. A run the user asked for is queued with
 /// [`enqueue_requested_enrich`] instead.
-pub fn enqueue_enrich(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<JobId> {
-    let input = job_input(&import_pass(meeting_id, true))?;
+pub fn enqueue_enrich(
+    tx: &mut WriteTx<'_>,
+    revision: &TranscriptRevision,
+    confirmation: Option<&str>,
+) -> Result<JobId> {
+    let meeting_id = revision.meeting();
+    let input = bind_publication(
+        tx,
+        revision,
+        job_input(&import_pass(meeting_id, true, confirmation))?,
+    )?;
     Queue::open(tx.root())?.enqueue(tx, ENRICH_KIND, meeting_id.as_str(), input)
 }
 
@@ -181,20 +197,31 @@ pub fn enqueue_enrich(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<Jo
 ///   ([`Queue::restart_finished`]): `library_busy` while the holder's lease
 ///   is live, else (a crashed holder) a restart as a requested pass;
 /// - `done` or `failed`: queued again as a requested pass.
-pub fn enqueue_requested_enrich(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) -> Result<JobId> {
+pub fn enqueue_requested_enrich(
+    tx: &mut WriteTx<'_>,
+    revision: &TranscriptRevision,
+    confirmation: Option<&str>,
+) -> Result<JobId> {
+    revision.require_current(tx)?;
+    let meeting_id = revision.meeting();
     let queue = Queue::open(tx.root())?;
     let key = meeting_id.as_str();
     // The requested input of a job an automatic holder claimed.
     let mut claimed = None;
+    let bind = |input: &EnrichJobInput| with_revision(revision, job_input(input)?);
     let written = queue.request(tx, ENRICH_KIND, key, |job| {
         let Some(job) = job else {
-            return job_input(&import_pass(meeting_id, false));
+            return bind(&import_pass(meeting_id, false, confirmation));
         };
         match job.state {
             JobState::Queued => {
                 let mut input = parse_job_input(&job.input)?;
+                if !input.auto {
+                    return Ok(job.input.clone());
+                }
+                input.provider_confirmation = confirmation.map(str::to_owned);
                 input.auto = false;
-                job_input(&input)
+                bind(&input)
             }
             JobState::Running | JobState::Analyzed => {
                 let mut input = parse_job_input(&job.input)?;
@@ -202,11 +229,14 @@ pub fn enqueue_requested_enrich(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) ->
                     return Ok(job.input.clone());
                 }
                 input.auto = false;
-                claimed = Some(job_input(&input)?);
+                input.provider_confirmation = confirmation.map(str::to_owned);
+                claimed = Some(bind(&input)?);
                 // Writes nothing; answered below.
                 Err(Error::LibraryBusy(key.to_owned()))
             }
-            JobState::Done | JobState::Failed => job_input(&import_pass(meeting_id, false)),
+            JobState::Done | JobState::Failed => {
+                bind(&import_pass(meeting_id, false, confirmation))
+            }
         }
     });
     match (written, claimed) {
@@ -219,7 +249,7 @@ pub fn enqueue_requested_enrich(tx: &mut WriteTx<'_>, meeting_id: &MeetingId) ->
 }
 
 /// An import's enrichment pass: no per-run provider, model or instructions.
-fn import_pass(meeting_id: &MeetingId, auto: bool) -> EnrichJobInput {
+fn import_pass(meeting_id: &MeetingId, auto: bool, confirmation: Option<&str>) -> EnrichJobInput {
     EnrichJobInput {
         meeting_id: meeting_id.clone(),
         provider: None,
@@ -227,6 +257,7 @@ fn import_pass(meeting_id: &MeetingId, auto: bool) -> EnrichJobInput {
         instructions: None,
         interactive: false,
         auto,
+        provider_confirmation: confirmation.map(str::to_owned),
     }
 }
 
@@ -241,6 +272,7 @@ pub fn enqueue_enrich_request(
     provider: Option<&str>,
     model: Option<&str>,
     instructions: Option<&str>,
+    provider_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let input = EnrichJobInput {
         meeting_id: meeting_id.clone(),
@@ -249,19 +281,43 @@ pub fn enqueue_enrich_request(
         instructions: instructions.map(str::to_owned),
         interactive: false,
         auto: false,
+        provider_confirmation: provider_confirmation.map(str::to_owned),
     };
     input.check()?;
-    Queue::open(tx.root())?.restart_finished(
-        tx,
-        ENRICH_KIND,
-        meeting_id.as_str(),
-        job_input(&input)?,
-    )
+    let value = bind_generation_input(tx, meeting_id, job_input(&input)?)?;
+    Queue::open(tx.root())?.restart_finished(tx, ENRICH_KIND, meeting_id.as_str(), value)
 }
 
 fn job_input(input: &EnrichJobInput) -> Result<Value> {
     serde_json::to_value(input)
         .map_err(|e| Error::Internal(format!("serialising enrich job input: {e}")))
+}
+
+pub(crate) fn bind_generation_input(
+    tx: &WriteTx<'_>,
+    meeting: &MeetingId,
+    value: Value,
+) -> Result<Value> {
+    with_revision(
+        &TranscriptRevision::capture(&tx.load_meeting(meeting)?)?,
+        value,
+    )
+}
+
+pub(crate) fn bind_publication(
+    tx: &WriteTx<'_>,
+    revision: &TranscriptRevision,
+    value: Value,
+) -> Result<Value> {
+    revision.require_current(tx)?;
+    with_revision(revision, value)
+}
+
+fn with_revision(revision: &TranscriptRevision, mut value: Value) -> Result<Value> {
+    value["transcript_revision"] = revision.transcript().into();
+    value["publication_revision"] = serde_json::to_value(revision)
+        .map_err(|e| Error::Internal(format!("serialising transcript revision: {e}")))?;
+    Ok(value)
 }
 
 /// What a queued enrichment or template job did.
@@ -313,8 +369,15 @@ pub fn run_enrich_job(
         ));
         return Ok(QueuedRun::Skipped(why));
     }
+    require_job_confirmation(
+        &config,
+        &registry,
+        input.provider.as_deref(),
+        input.provider_confirmation.as_deref(),
+    )?;
     run_with_providers(
         env,
+        data_dir,
         &config,
         &registry,
         secrets,
@@ -324,6 +387,12 @@ pub fn run_enrich_job(
         input.instructions.as_deref(),
         lease,
         None,
+        input.provider_confirmation.as_deref(),
+        if input.auto {
+            AutoApproval::Summary
+        } else {
+            AutoApproval::Manual
+        },
     )
     .map(QueuedRun::Ran)
 }
@@ -341,6 +410,7 @@ pub fn parse_job_input(input: &Value) -> Result<EnrichJobInput> {
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
     env: &Env<'_>,
+    data_dir: &Path,
     config: &Config,
     registry: &ProviderRegistry,
     secrets: &dyn SecretStore,
@@ -350,9 +420,12 @@ fn run_with_providers(
     instructions: Option<&str>,
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
+    expected: Option<&str>,
+    auto: AutoApproval<'_>,
 ) -> Result<EnrichOutcome> {
+    check_llm_confirmation(config, registry, provider, expected)?;
     let instructions = effective_instructions(instructions, config)?;
-    let (providers, refused) = open_llm_providers(
+    let (providers, refused) = open_llm_providers_at(
         config,
         registry,
         &SearchPaths::from_env(),
@@ -360,6 +433,7 @@ fn run_with_providers(
         provider,
         model,
         env.execution,
+        data_dir,
     )?;
     let refs: Vec<&dyn LlmProvider> = providers.iter().map(|p| p.as_ref()).collect();
     let mut out = enrich_published(
@@ -370,6 +444,7 @@ fn run_with_providers(
         DEFAULT_TIMEOUT,
         lease,
         cancelled,
+        auto,
     )?;
     out.issues.extend(refused);
     Ok(out)
@@ -380,16 +455,20 @@ fn run_with_providers(
 #[serde(rename_all = "snake_case", tag = "result")]
 pub enum InteractiveEnrich {
     /// Ran here and published.
-    Ran(EnrichOutcome),
+    Ran(Box<EnrichOutcome>),
     /// A worker claimed the job first and runs it.
     Queued(JobId),
 }
+
+/// A missing-summary run found a summary before reserving its job.
+pub const SUMMARY_ALREADY_EXISTS: &str = "summary_already_exists";
 
 /// Runs a synchronous enrichment (`enrich <meeting>`) through the meeting's
 /// queue job, so it and queued requests exclude each other: enqueues (or
 /// restarts a finished job) with `interactive: true`, claims it with a
 /// normal lease, runs outside the library lock and publishes through the
-/// lease commit. A queued or running job is `library_busy`; a worker that
+/// lease commit. A missing-only request checks for a summary under the same
+/// lock before reserving the job. A queued or running job is `library_busy`; a worker that
 /// claimed the job between the enqueue and the claim keeps it
 /// ([`InteractiveEnrich::Queued`]). `instructions` as in
 /// [`EnrichJobInput`] (`None`: the saved default). `cancelled` is checked
@@ -400,19 +479,35 @@ pub fn run_enrich_interactive(
     env: &Env<'_>,
     data_dir: &Path,
     secrets: &dyn SecretStore,
-    meeting_id: &MeetingId,
+    revision: &TranscriptRevision,
     provider: Option<&str>,
     model: Option<&str>,
     instructions: Option<&str>,
     cancelled: &AtomicBool,
+    missing_only: bool,
+    provider_confirmation: Option<&str>,
+    retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<InteractiveEnrich> {
-    let job = reserve_interactive(env, meeting_id, provider, model, instructions)?;
+    let job = reserve_interactive(
+        env,
+        revision,
+        provider,
+        model,
+        instructions,
+        missing_only,
+        provider_confirmation,
+        retention_confirmation,
+        check,
+    )?;
+    let meeting_id = revision.meeting();
     let what = format!("enrichment of {meeting_id}");
     let ran = claim_and_run(env, &job, ENRICH_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
         let registry = ProviderRegistry::load(data_dir)?;
         run_with_providers(
             env,
+            data_dir,
             &config,
             &registry,
             secrets,
@@ -422,22 +517,30 @@ pub fn run_enrich_interactive(
             instructions,
             Some(lease),
             Some(cancelled),
+            provider_confirmation,
+            AutoApproval::Manual,
         )
     })?;
     Ok(match ran {
-        Some(out) => InteractiveEnrich::Ran(out),
+        Some(out) => InteractiveEnrich::Ran(Box::new(out)),
         None => InteractiveEnrich::Queued(job),
     })
 }
 
 /// Enqueues (or restarts) the meeting's enrichment job for a synchronous run.
+#[allow(clippy::too_many_arguments)]
 fn reserve_interactive(
     env: &Env<'_>,
-    meeting_id: &MeetingId,
+    revision: &TranscriptRevision,
     provider: Option<&str>,
     model: Option<&str>,
     instructions: Option<&str>,
+    missing_only: bool,
+    provider_confirmation: Option<&str>,
+    retention_confirmation: Option<&crate::retention::PublicationConfirmation>,
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<JobId> {
+    let meeting_id = revision.meeting();
     let input = EnrichJobInput {
         meeting_id: meeting_id.clone(),
         provider: provider.map(str::to_owned),
@@ -445,12 +548,49 @@ fn reserve_interactive(
         instructions: instructions.map(str::to_owned),
         interactive: true,
         auto: false,
+        provider_confirmation: provider_confirmation.map(str::to_owned),
     };
     input.check()?;
     let value = job_input(&input)?;
-    env.lib.write(|tx| {
+    env.lib.write_checked(check, |tx| {
+        let current = revision.require_current(tx)?;
+        if missing_only && current.enrichment.is_some() {
+            return Err(Error::Service {
+                code: SUMMARY_ALREADY_EXISTS,
+                message: "This meeting already has a summary.".into(),
+            });
+        }
+        let mut value = with_revision(revision, value)?;
+        if let Some(retention) = retention_confirmation {
+            value["retention_confirmation"] = serde_json::to_value(retention).map_err(|error| {
+                Error::Internal(format!("serialising retention confirmation: {error}"))
+            })?;
+        }
         Queue::open(tx.root())?.restart_finished(tx, ENRICH_KIND, meeting_id.as_str(), value)
     })
+}
+
+#[cfg(test)]
+fn reserve_current(
+    env: &Env<'_>,
+    meeting_id: &MeetingId,
+    provider: Option<&str>,
+    model: Option<&str>,
+    instructions: Option<&str>,
+    missing_only: bool,
+    provider_confirmation: Option<&str>,
+) -> Result<JobId> {
+    reserve_interactive(
+        env,
+        &TranscriptRevision::capture(&env.lib.load_meeting(meeting_id)?)?,
+        provider,
+        model,
+        instructions,
+        missing_only,
+        provider_confirmation,
+        None,
+        || Ok(()),
+    )
 }
 
 /// Claims `job` (of `kind`) and runs it with `run`; `None` when a worker
@@ -477,7 +617,8 @@ pub(crate) fn claim_and_run<T>(
     match result {
         Ok(out) => {
             lease.release(env.lib)?;
-            env.lib.write(|tx| queue.remove_finished(tx, kind))?;
+            env.lib
+                .write(|tx| queue.remove_finished(tx, kind, env.probe))?;
             Ok(Some(out))
         }
         Err(e) => {
@@ -501,29 +642,6 @@ pub(crate) fn interrupted(what: &str) -> Error {
     Error::Service {
         code: "interrupted",
         message: format!("{what} was interrupted; nothing was saved"),
-    }
-}
-
-/// A provider that sends nothing once the run is interrupted: each call,
-/// retries and fallbacks included, checks the flag first.
-pub(crate) struct Interruptible<'a> {
-    pub(crate) inner: &'a dyn LlmProvider,
-    pub(crate) cancelled: Option<&'a AtomicBool>,
-    pub(crate) what: &'a str,
-}
-
-impl LlmProvider for Interruptible<'_> {
-    fn id(&self) -> &str {
-        self.inner.id()
-    }
-    fn model(&self) -> Option<&str> {
-        self.inner.model()
-    }
-    fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
-        if self.cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return Err(interrupted(self.what));
-        }
-        self.inner.complete_json(prompt, schema, timeout)
     }
 }
 
@@ -562,6 +680,8 @@ const MATCH_JACCARD: f64 = 0.6;
 /// What an enrichment run ([`run_enrich_job`], [`run_enrich_interactive`]) did.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EnrichOutcome {
+    #[serde(skip)]
+    pub publication: Option<TranscriptRevision>,
     pub meeting_id: MeetingId,
     pub provider: String,
     /// The stored enrichment's model: reported by the provider, else requested.
@@ -588,51 +708,44 @@ pub struct EnrichOutcome {
     pub attempts: Vec<Attempt>,
 }
 
-/// IDs of the LLM providers enrichment may use, in order: `only` when
-/// given, else the profile's `llm` list, else every enabled provider; each
-/// must be an `llm` provider of the registry, enabled with recorded consent.
-/// Fails when none is left (nothing is ever sent without consent).
-pub fn llm_provider_ids(
-    config: &Config,
-    registry: &ProviderRegistry,
-    only: Option<&str>,
-) -> Result<Vec<String>> {
-    let usable = |id: &str| {
-        registry
-            .get(id)
-            .is_some_and(|e| e.purpose == ProviderPurpose::Llm)
-            && config.provider(id).is_some_and(|p| p.is_consented())
-    };
-    if let Some(id) = only {
-        registry.require(id)?.require_llm()?;
-        if !usable(id) {
-            return Err(Error::InvalidInput(format!(
-                "provider {id} is not enabled; run `broscribe providers enable {id}` and accept its consent text first"
-            )));
-        }
-        return Ok(vec![id.to_owned()]);
-    }
-    let ids: Vec<String> = if config.profile.llm.is_empty() {
-        config.providers.keys().cloned().collect()
-    } else {
-        config.profile.llm.clone()
-    };
-    let ids: Vec<String> = ids.into_iter().filter(|id| usable(id)).collect();
-    if ids.is_empty() {
-        return Err(Error::InvalidInput(
-            "no LLM provider is enabled with consent; run `broscribe providers list`, then \
-             `broscribe providers enable <id>` and accept its consent text"
-                .into(),
-        ));
-    }
-    Ok(ids)
-}
-
 /// Whether a single import enriches on its own: `auto_enrich = new` and at
 /// least one LLM provider enabled with consent. The job checks it again
 /// when it starts ([`run_enrich_job`]).
 pub fn auto_enrich_applies(config: &Config, registry: &ProviderRegistry) -> bool {
     automatic_refusal(config, registry).is_none()
+}
+
+/// A queued run created before destination binding needs a new request.
+pub(crate) fn require_job_confirmation(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+    expected: Option<&str>,
+) -> Result<()> {
+    if expected.is_none() {
+        llm_provider_ids(config, registry, only)?;
+        return Err(Error::ConsentRequired(
+            "this queued generation has no confirmed provider destination; start a new request"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_llm_confirmation(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+    expected: Option<&str>,
+) -> Result<()> {
+    if let Some(expected) = expected
+        && !llm_confirmation(config, registry, only).is_ok_and(|(_, actual)| actual == expected)
+    {
+        return Err(Error::ConsentRequired(
+            broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
+        ));
+    }
+    Ok(())
 }
 
 pub type OpenLlmProviders = (Vec<Box<dyn LlmProvider>>, Vec<String>);
@@ -645,7 +758,8 @@ pub type OpenLlmProviders = (Vec<Box<dyn LlmProvider>>, Vec<String>);
 /// under `execution`: agent-CLI process trees are contained, and an HTTPS
 /// server without the OS trust roots is skipped like any provider that
 /// cannot run (before connecting).
-pub fn open_llm_providers(
+#[cfg(test)]
+fn open_llm_providers(
     config: &Config,
     registry: &ProviderRegistry,
     search: &SearchPaths,
@@ -654,14 +768,35 @@ pub fn open_llm_providers(
     model: Option<&str>,
     execution: &ExecutionContext,
 ) -> Result<OpenLlmProviders> {
+    let data_dir = tempfile::tempdir().unwrap();
+    open_llm_providers_at(
+        config,
+        registry,
+        search,
+        secrets,
+        only,
+        model,
+        execution,
+        data_dir.path(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_llm_providers_at(
+    config: &Config,
+    registry: &ProviderRegistry,
+    search: &SearchPaths,
+    secrets: &dyn SecretStore,
+    only: Option<&str>,
+    model: Option<&str>,
+    execution: &ExecutionContext,
+    data_dir: &Path,
+) -> Result<OpenLlmProviders> {
     check_request(only, model)?;
     let mut providers = Vec::new();
     let mut refused = Vec::new();
     for id in llm_provider_ids(config, registry, only)? {
         let entry = registry.require(&id)?;
-        let pc = config
-            .provider(&id)
-            .ok_or_else(|| Error::Internal(format!("provider {id} has no configuration")))?;
         // A keychain failure skips this provider only; the others may run.
         let key = match entry.runtime {
             ProviderRuntime::OpenaiCompatibleHttp => match secrets.get(&api_key_secret(&id)) {
@@ -673,7 +808,14 @@ pub fn open_llm_providers(
             },
             ProviderRuntime::AgentCli => None,
         };
-        match open_provider_with_model(entry, pc, search, key, model, execution) {
+        let selection = if only.is_some() {
+            Selection::Explicit
+        } else {
+            Selection::LlmProfile
+        };
+        match open_provider(
+            entry, config, search, key, model, execution, data_dir, selection,
+        ) {
             Ok(p) => providers.push(p),
             Err(e) => refused.push(format!("{id}: {e}")),
         }
@@ -693,6 +835,7 @@ pub fn open_llm_providers(
 /// [`publish`] in one short write that re-reads the meeting and preserves
 /// what the user set meanwhile. Stops with `interrupted` once `cancelled`
 /// is set (checked before each provider call and before the commit).
+#[allow(clippy::too_many_arguments)]
 fn enrich_published(
     env: &Env<'_>,
     providers: &[&dyn LlmProvider],
@@ -701,6 +844,7 @@ fn enrich_published(
     timeout: Duration,
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
+    auto: AutoApproval<'_>,
 ) -> Result<EnrichOutcome> {
     if providers.is_empty() {
         return Err(Error::InvalidInput(
@@ -712,20 +856,18 @@ fn enrich_published(
         Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
         _ => Ok(()),
     };
-    // Every provider call, retries and fallbacks included, checks the flag
-    // first: once interrupted nothing more is sent.
-    let guarded: Vec<Interruptible<'_>> = providers
-        .iter()
-        .map(|&inner| Interruptible {
-            inner,
-            cancelled,
-            what: &what,
-        })
-        .collect();
-    let providers: Vec<&dyn LlmProvider> = guarded.iter().map(|p| p as &dyn LlmProvider).collect();
-    let providers = providers.as_slice();
     let instructions = instructions.map(str::trim).filter(|i| !i.is_empty());
     let meeting = env.lib.load_meeting(meeting_id)?;
+    let scope = RequestScope::Transcript {
+        library: env.lib,
+        snapshot: &meeting,
+        job: lease.map(|lease| JobApproval {
+            lease,
+            input: &lease.claimed_job().input,
+        }),
+        auto,
+        cancelled,
+    };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
         return Err(Error::InvalidInput(format!(
@@ -747,7 +889,8 @@ fn enrich_published(
     let check = |v: &Value| check_enrichment(v, &ctx);
     // A failure after an interruption is the interruption.
     let complete = |prompt: &str| {
-        complete_with_fallback(providers, prompt, &schema, timeout, check)
+        go_on()?;
+        complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
             .map_err(|e| go_on().err().unwrap_or(e))
     };
 
@@ -826,33 +969,40 @@ fn enrich_published(
     fresh.instructions = instructions.map(str::to_owned);
     go_on()?;
 
-    let (stored, kept, stale_kept, stale, needs_review) = publish(env.lib, lease, |tx| {
-        let mut current = tx.library().load_meeting(meeting_id)?;
-        let stale = changed_since(&meeting, &current);
-        let mut e = fresh.clone();
-        e.stale = stale;
-        let needs_review = remap_to_current(&mut e, &meeting, &current);
-        // User-set actions the new reply may not produce again keep their
-        // line labels' people: relabelled into the new map (a new label for
-        // a person it lacks), so a label never names someone else.
-        let (kept, stale_kept) = carry_action_edits(&mut e, current.enrichment.as_ref());
-        // People forgotten while the provider worked lose their labels.
-        let lib = tx.library();
-        forget_line_people(&mut e, |p| {
-            matches!(lib.load_person(p), Err(Error::NotFound(_)))
-        });
-        current.publish_enrichment(e.clone());
-        record_generation_publication(&mut current, lease);
-        current.set_review_notes(
-            schema::ReviewSource::Enrichment,
-            needs_review.iter().cloned(),
-        );
-        current.updated_at = schema::now();
-        tx.save_meeting(&current)?;
-        Index::open(tx.root())?.upsert_meeting(tx, &current)?;
-        Ok((e, kept, stale_kept, stale, needs_review))
-    })?;
+    let (stored, kept, stale_kept, stale, needs_review, publication) =
+        publish(env.lib, lease, |tx| {
+            let mut current = tx.library().load_meeting(meeting_id)?;
+            let stale = changed_since(&meeting, &current);
+            let mut e = fresh.clone();
+            e.stale = stale;
+            let needs_review = remap_to_current(&mut e, &meeting, &current);
+            // User-set actions the new reply may not produce again keep their
+            // line labels' people: relabelled into the new map (a new label for
+            // a person it lacks), so a label never names someone else.
+            let (kept, stale_kept) = carry_action_edits(&mut e, current.enrichment.as_ref());
+            // People forgotten while the provider worked lose their labels.
+            let lib = tx.library();
+            forget_line_people(&mut e, |p| {
+                matches!(lib.load_person(p), Err(Error::NotFound(_)))
+            });
+            current.publish_enrichment(e.clone());
+            record_generation_publication(&mut current, lease);
+            current.set_review_notes(
+                schema::ReviewSource::Enrichment,
+                needs_review.iter().cloned(),
+            );
+            current.updated_at = schema::now();
+            tx.save_meeting(&current)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &current)?;
+            let revision = TranscriptRevision::capture(&meeting)?;
+            let publication = match revision.retention_target() {
+                Some(target) if target.matches(&current)? => Some(revision),
+                _ => None,
+            };
+            Ok((e, kept, stale_kept, stale, needs_review, publication))
+        })?;
     Ok(EnrichOutcome {
+        publication,
         meeting_id: meeting_id.clone(),
         provider: out.provider,
         model: stored.model.clone(),
@@ -961,11 +1111,7 @@ pub fn restore_previous(
 /// their group). Generated content committed after such a change is stored
 /// stale.
 pub(crate) fn changed_since(snapshot: &Meeting, current: &Meeting) -> bool {
-    meeting_window_revision(current) != meeting_window_revision(snapshot)
-        || attribution_revision(current) != attribution_revision(snapshot)
-        || current.notes != snapshot.notes
-        || current.bookmarks != snapshot.bookmarks
-        || current.grouping_revision() != snapshot.grouping_revision()
+    transcript_changed(snapshot, current)
 }
 
 /// Rewrites the speaker references of content generated from `snapshot`
@@ -1909,6 +2055,7 @@ mod tests {
     use broscribe_core::ops;
     use broscribe_core::schema::{Segment, Source, Speaker};
     use broscribe_models::llm::FakeLlm;
+    use broscribe_models::llm::{Completion, ProviderPurpose};
     use serde_json::json;
 
     use super::*;
@@ -1932,6 +2079,7 @@ mod tests {
             DEFAULT_TIMEOUT,
             None,
             None,
+            AutoApproval::Manual,
         )
     }
 
@@ -2485,6 +2633,7 @@ mod tests {
             DEFAULT_TIMEOUT,
             None,
             None,
+            AutoApproval::Manual,
         )
         .unwrap();
         assert_eq!(out.chunks, 2);
@@ -2519,6 +2668,7 @@ mod tests {
             DEFAULT_TIMEOUT,
             None,
             None,
+            AutoApproval::Manual,
         )
         .unwrap();
         assert!(
@@ -2560,7 +2710,7 @@ mod tests {
         let id = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some("")))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some(""), None))
             .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["instructions"], "");
@@ -2570,13 +2720,22 @@ mod tests {
         );
         let err = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some("\u{7}")))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, Some("\u{7}"), None))
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
         // Automatic runs are marked so `[templates] auto` may follow them.
         let fx = Fixture::new();
         let id = add_meeting(&fx);
-        let job = fx.lib.write(|tx| enqueue_enrich(tx, &id)).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                    None,
+                )
+            })
+            .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["auto"], true);
         assert!(parse_job_input(&input).unwrap().instructions.is_none());
@@ -2586,8 +2745,26 @@ mod tests {
     fn queued_enrichment_is_idempotent_and_rechecks_consent() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let first = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
-        let again = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+        let first = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
+            .unwrap();
+        let again = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
+            .unwrap();
         assert_eq!(first, again);
         let queue = Queue::open(fx.lib.root()).unwrap();
         assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
@@ -2648,7 +2825,16 @@ mod tests {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
         let secrets = broscribe_platform::fakes::FakeSecretStore::default();
-        let job = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
+            .unwrap();
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
         assert_eq!(input["auto"], true);
         // Queued while `auto_enrich = new` with a consented provider; the
@@ -2692,11 +2878,23 @@ mod tests {
         let meeting = add_meeting(&fx);
         let job = fx
             .lib
-            .write(|tx| enqueue_requested_enrich(tx, &meeting))
+            .write(|tx| {
+                enqueue_requested_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
             .unwrap();
         let again = fx
             .lib
-            .write(|tx| enqueue_requested_enrich(tx, &meeting))
+            .write(|tx| {
+                enqueue_requested_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
             .unwrap();
         assert_eq!(job, again, "idempotent while the job exists");
         let input = Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().input;
@@ -2771,7 +2969,16 @@ mod tests {
         for policy in [AutoEnrich::Off, AutoEnrich::New] {
             let fx = Fixture::new();
             let meeting = add_meeting(&fx);
-            let automatic = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+            let automatic = fx
+                .lib
+                .write(|tx| {
+                    enqueue_enrich(
+                        tx,
+                        &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                        None,
+                    )
+                })
+                .unwrap();
             let mut config = Config::default();
             let mut provider = consented_http();
             provider.base_url = Some(serve_chat(&reply("{{S2}} writes notes", "S2", &[])));
@@ -2780,12 +2987,29 @@ mod tests {
             config.templates.auto = vec!["bant".into()];
             config.save(&fx.input).unwrap();
 
+            let registry = ProviderRegistry::load(&fx.input).unwrap();
+            let (_, confirmation) = llm_confirmation(&config, &registry, None).unwrap();
             let requested = fx
                 .lib
-                .write(|tx| enqueue_requested_enrich(tx, &meeting))
+                .write(|tx| {
+                    enqueue_requested_enrich(
+                        tx,
+                        &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                        Some(&confirmation),
+                    )
+                })
                 .unwrap();
             assert_eq!(requested, automatic, "one reservation");
-            let later = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+            let later = fx
+                .lib
+                .write(|tx| {
+                    enqueue_enrich(
+                        tx,
+                        &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                        None,
+                    )
+                })
+                .unwrap();
             assert_eq!(later, automatic);
             let queue = Queue::open(fx.lib.root()).unwrap();
             assert_eq!(queue.list(ENRICH_KIND).unwrap().len(), 1);
@@ -2831,12 +3055,27 @@ mod tests {
     fn an_import_request_never_rewrites_a_claimed_automatic_pass() {
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let job = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
+            .unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let holder = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
         let err = fx
             .lib
-            .write(|tx| enqueue_requested_enrich(tx, &meeting))
+            .write(|tx| {
+                enqueue_requested_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
             .unwrap_err();
         assert_eq!(err.code(), "library_busy", "{err}");
         let stored = queue.get(&job).unwrap();
@@ -2848,7 +3087,13 @@ mod tests {
         holder.release(&fx.lib).unwrap();
         let restarted = fx
             .lib
-            .write(|tx| enqueue_requested_enrich(tx, &meeting))
+            .write(|tx| {
+                enqueue_requested_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
             .unwrap();
         assert_eq!(restarted, job);
         let stored = queue.get(&job).unwrap();
@@ -2862,7 +3107,13 @@ mod tests {
         let holder = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
         let again = fx
             .lib
-            .write(|tx| enqueue_requested_enrich(tx, &meeting))
+            .write(|tx| {
+                enqueue_requested_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
             .unwrap();
         assert_eq!(again, job);
         let stored = queue.get(&job).unwrap();
@@ -2984,7 +3235,16 @@ endpoint = "chat/completions"
         use broscribe_platform::fakes::FakeProcessProbe;
         let fx = Fixture::new();
         let meeting = add_meeting(&fx);
-        let job = fx.lib.write(|tx| enqueue_enrich(tx, &meeting)).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                enqueue_enrich(
+                    tx,
+                    &TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?,
+                    None,
+                )
+            })
+            .unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let holder = queue
             .claim(&fx.lib, &job, &FakeProcessProbe::new(100))
@@ -3005,6 +3265,7 @@ endpoint = "chat/completions"
             DEFAULT_TIMEOUT,
             Some(&holder),
             None,
+            AutoApproval::Manual,
         )
         .unwrap_err();
         assert_eq!(error.code(), "lease_lost");
@@ -3312,7 +3573,7 @@ endpoint = "chat/completions"
             "{md}"
         );
         assert!(
-            md.contains("Speaker 1 and Cleo Invented planned the beta."),
+            md.contains("Voice 1 and Cleo Invented planned the beta."),
             "{md}"
         );
         let index = Index::open_readonly(fx.lib.root()).unwrap();
@@ -3392,11 +3653,12 @@ endpoint = "chat/completions"
                 DEFAULT_TIMEOUT,
                 Some(lease),
                 Some(&never),
+                AutoApproval::Manual,
             )
         };
 
         // Runs here and publishes through the lease.
-        let job = reserve_interactive(&fx.env(), &id, Some("fake"), None, None).unwrap();
+        let job = reserve_current(&fx.env(), &id, Some("fake"), None, None, false, None).unwrap();
         assert!(queue.get(&job).unwrap().is_interactive());
         let ran = claim_and_run(&fx.env(), &job, ENRICH_KIND, "run", &never, run_fake).unwrap();
         assert!(ran.is_some());
@@ -3406,8 +3668,13 @@ endpoint = "chat/completions"
             "finished job removed"
         );
 
+        // A summary saved after the batch was planned stays in place.
+        let skipped = reserve_current(&fx.env(), &id, None, None, None, true, None).unwrap_err();
+        assert_eq!(skipped.code(), SUMMARY_ALREADY_EXISTS);
+        assert!(queue.list(ENRICH_KIND).unwrap().is_empty());
+
         // A worker claims between the enqueue and the claim: reported queued.
-        let job = reserve_interactive(&fx.env(), &id, None, None, None).unwrap();
+        let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let worker = queue
             .claim(&fx.lib, &job, &FakeProcessProbe::new(std::process::id()))
             .unwrap()
@@ -3419,11 +3686,11 @@ endpoint = "chat/completions"
         let out: Option<EnrichOutcome> = out;
         assert!(out.is_none(), "the worker keeps it");
         // Meanwhile both kinds of request are busy.
-        let busy = reserve_interactive(&fx.env(), &id, None, None, None).unwrap_err();
+        let busy = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap_err();
         assert_eq!(busy.code(), "library_busy");
         let busy = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None))
             .unwrap_err();
         assert_eq!(busy.code(), "library_busy");
         worker
@@ -3434,13 +3701,13 @@ endpoint = "chat/completions"
         // Queued request: restarts the finished job with the new input.
         let queued = fx
             .lib
-            .write(|tx| enqueue_enrich_request(tx, &id, Some("fake"), Some("model-x"), None))
+            .write(|tx| enqueue_enrich_request(tx, &id, Some("fake"), Some("model-x"), None, None))
             .unwrap();
         let input = queue.get(&queued).unwrap().input;
         assert_eq!(input["model"], "model-x");
         assert_eq!(input["interactive"], false);
         assert_eq!(
-            reserve_interactive(&fx.env(), &id, None, None, None)
+            reserve_current(&fx.env(), &id, None, None, None, false, None)
                 .unwrap_err()
                 .code(),
             "library_busy"
@@ -3453,7 +3720,7 @@ endpoint = "chat/completions"
         let id = add_meeting(&fx);
         let queue = Queue::open(fx.lib.root()).unwrap();
         let cancelled = AtomicBool::new(false);
-        let job = reserve_interactive(&fx.env(), &id, None, None, None).unwrap();
+        let job = reserve_current(&fx.env(), &id, None, None, None, false, None).unwrap();
         let what = format!("enrichment of {id}");
         let err = claim_and_run(&fx.env(), &job, ENRICH_KIND, &what, &cancelled, |lease| {
             // Ctrl-C arrives while the provider works.
@@ -3481,6 +3748,7 @@ endpoint = "chat/completions"
                 DEFAULT_TIMEOUT,
                 Some(lease),
                 Some(&cancelled),
+                AutoApproval::Manual,
             )
         })
         .unwrap_err();
@@ -3495,7 +3763,7 @@ endpoint = "chat/completions"
         // Nor does a later automatic enqueue revive it as a retry… only an
         // explicit request does.
         fx.lib
-            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None))
+            .write(|tx| enqueue_enrich_request(tx, &id, None, None, None, None))
             .unwrap();
         assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
     }
@@ -3507,7 +3775,7 @@ endpoint = "chat/completions"
         for (provider, model) in [(Some("x"), "-flag"), (Some("x"), "a b"), (None, "fine")] {
             let err = fx
                 .lib
-                .write(|tx| enqueue_enrich_request(tx, &id, provider, Some(model), None))
+                .write(|tx| enqueue_enrich_request(tx, &id, provider, Some(model), None, None))
                 .unwrap_err();
             assert_eq!(err.code(), "invalid_input", "{model}");
             let err = run_enrich_job(
@@ -3879,6 +4147,7 @@ endpoint = "chat/completions"
                 DEFAULT_TIMEOUT,
                 None,
                 Some(&cancelled),
+                AutoApproval::Manual,
             )
             .unwrap_err();
             assert_eq!(err.code(), "interrupted");
@@ -4052,6 +4321,7 @@ endpoint = "chat/completions"
             DEFAULT_TIMEOUT,
             None,
             Some(&cancelled),
+            AutoApproval::Manual,
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");

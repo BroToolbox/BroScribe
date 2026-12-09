@@ -1,0 +1,765 @@
+//! Today owns its reads and actions. The shell only mounts the route.
+
+mod data;
+mod render;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use broscribe_core::calendar::EventRecordingPolicy;
+use broscribe_integrations::calendar::upcoming::UpcomingCalendar;
+use broscribe_ipc::{AutoStopStatus, Call, CaptureAccess, Event, RecordingStatus, RequestId};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement as _, ScrollHandle,
+    Subscription, Task, Window,
+};
+
+use self::data::{IndexProblem, LibraryRows, meeting_title};
+use crate::daemon::{DaemonClient, DaemonEvent, agent_error_text};
+use crate::launch::{AgentStartStatus, AgentStarter};
+use crate::menu::UpdateMenu;
+use crate::notify::NotificationHost;
+use crate::state::{AppEvent, AppState, Route};
+use crate::ui::MainWindow;
+use crate::ui::kit::{KitPopover, StatusKind};
+use crate::views::{panel, update::UpdateNotices};
+
+const CALENDAR_LIMIT: usize = 4;
+const CALENDAR_REFRESH: Duration = Duration::from_secs(30);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Live {
+    id: String,
+    title: Option<String>,
+    status: RecordingStatus,
+    auto_stop: Option<AutoStopStatus>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Capture {
+    connected: bool,
+    start_pending: bool,
+    access: CaptureAccess,
+    unavailable: Option<AgentStartStatus>,
+    live: Option<Live>,
+    saving: Vec<Saving>,
+    saved_session_actions: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Saving {
+    id: String,
+    phase: SavingPhase,
+    title: String,
+    status: String,
+    detail: Option<String>,
+    conflict_paths: Option<String>,
+    meeting: Option<broscribe_core::MeetingId>,
+}
+
+#[derive(PartialEq, Eq)]
+enum SavingPhase {
+    Queued,
+    Transcribing,
+    Retrying,
+    Failed { retry: bool },
+    Saved,
+}
+
+impl Capture {
+    fn read(daemon: &DaemonClient, agent: &AgentStartStatus, library: &Path) -> Self {
+        use SavingPhase as Phase;
+        use broscribe_ipc::StoppedRecordingState;
+
+        let model = &daemon.panel;
+        let live = model.recording.as_ref().map(|recording| Live {
+            id: recording.session_id.clone(),
+            title: recording.title.clone(),
+            status: recording.status,
+            auto_stop: recording.auto_stop.clone(),
+        });
+        let saving: Vec<_> = model
+            .stopped
+            .iter()
+            .filter_map(|recording| {
+                let issue = model
+                    .journal_issues
+                    .iter()
+                    .find(|issue| issue.session_id == recording.session_id);
+                let (phase, detail, conflict_paths) =
+                    match panel::save_failure(&recording.state, issue) {
+                        Some(failure) => {
+                            let error = match &recording.state {
+                                StoppedRecordingState::Failed { error }
+                                | StoppedRecordingState::Retrying { error, .. } => error.as_deref(),
+                                _ => None,
+                            };
+                            let phase = match failure {
+                                panel::SaveFailure::Automatic { .. } => Phase::Retrying,
+                                panel::SaveFailure::Manual => Phase::Failed { retry: true },
+                                panel::SaveFailure::Repair => Phase::Failed { retry: false },
+                            };
+                            (
+                                phase,
+                                Some(panel::save_failure_text(failure, error)),
+                                panel::conflicting_folders(error).map(str::to_owned),
+                            )
+                        }
+                        None => (
+                            match recording.state {
+                                StoppedRecordingState::Queued { .. } => Phase::Queued,
+                                StoppedRecordingState::Running { .. } => Phase::Transcribing,
+                                _ => return None,
+                            },
+                            None,
+                            None,
+                        ),
+                    };
+                let status = match phase {
+                    Phase::Retrying => "Retrying".into(),
+                    Phase::Failed { retry: true } => panel::stopped_summary(&recording.state),
+                    Phase::Failed { retry: false } => "Couldn’t save recording".into(),
+                    _ => panel::stopped_summary(&recording.state),
+                };
+                Some(Saving {
+                    id: recording.session_id.clone(),
+                    title: meeting_title(recording.title.as_deref()).into(),
+                    phase,
+                    status,
+                    detail,
+                    conflict_paths,
+                    meeting: None,
+                })
+            })
+            .chain(model.saved.iter().filter_map(|recording| {
+                let meeting = broscribe_core::MeetingId::parse(&recording.meeting_id).ok()?;
+                let age = chrono::Utc::now().signed_duration_since(recording.saved_at);
+                if age >= broscribe_core::activity::RECENT_FOR {
+                    return None;
+                }
+                Some(Saving {
+                    id: recording.session_id.clone(),
+                    title: meeting_title(recording.title.as_deref()).into(),
+                    phase: Phase::Saved,
+                    status: "Saved".into(),
+                    detail: None,
+                    conflict_paths: None,
+                    meeting: Some(meeting),
+                })
+            }))
+            .collect();
+        let saved_session_actions = saving
+            .iter()
+            .any(|row| matches!(row.phase, Phase::Failed { retry: true } | Phase::Saved))
+            && confirms_recording_library(daemon, library);
+        Self {
+            connected: daemon.connected,
+            start_pending: daemon.record_start_pending(),
+            access: model.access,
+            unavailable: AgentStartStatus::unavailable(daemon, agent),
+            live,
+            saving,
+            saved_session_actions,
+        }
+    }
+}
+
+fn confirms_recording_library(daemon: &DaemonClient, open: &Path) -> bool {
+    daemon.connected
+        && daemon.panel.missed_updates.is_none()
+        && daemon.reported_library().is_some_and(|reported| {
+            reported.is_absolute()
+                && !reported
+                    .to_string_lossy()
+                    .contains(char::REPLACEMENT_CHARACTER)
+                && open
+                    .canonicalize()
+                    .is_ok_and(|open| reported.canonicalize().is_ok_and(|agent| agent == open))
+        })
+}
+
+#[derive(Default)]
+enum Calendar {
+    #[default]
+    Loading,
+    Current(UpcomingCalendar),
+    Unavailable(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LibraryVersion {
+    meetings: u64,
+    people: u64,
+    config: u64,
+    include_review: bool,
+    indexing: bool,
+}
+
+/// Main-window seam. State and rendering stay in the Today module.
+pub struct Surface {
+    view: Entity<TodayView>,
+}
+
+impl Surface {
+    pub fn new(
+        state: &Entity<AppState>,
+        _window: &mut Window,
+        cx: &mut Context<MainWindow>,
+    ) -> Self {
+        let view = cx.new(|cx| TodayView::new(state.clone(), cx));
+        Self { view }
+    }
+
+    pub fn sync(&mut self, route: &Route, window: &mut Window, cx: &mut Context<MainWindow>) {
+        self.view.update(cx, |view, cx| {
+            view.set_active(*route == Route::Today, window, cx)
+        });
+    }
+
+    // The shell's content slot only needs an element. GPUI supplies the
+    // window to TodayView when it renders the mounted entity.
+    pub fn render(&self, _cx: &Context<MainWindow>) -> AnyElement {
+        self.view.clone().into_any_element()
+    }
+}
+
+pub(crate) struct TodayView {
+    state: Entity<AppState>,
+    daemon: Option<Entity<DaemonClient>>,
+    agent: Option<Entity<AgentStarter>>,
+    notifications: Option<Entity<NotificationHost>>,
+    updates: Entity<UpdateNotices>,
+    capture: Capture,
+    update: UpdateMenu,
+    review_count: Option<usize>,
+    review_error: Option<String>,
+    rows: Option<LibraryRows>,
+    library_version: Option<LibraryVersion>,
+    library_read: Option<Task<()>>,
+    index_problem: Option<IndexProblem>,
+    index_repair: Option<(StatusKind, String)>,
+    calendar: Calendar,
+    calendar_read: Option<Task<()>>,
+    calendar_tick: Option<Task<()>>,
+    policy_pending: bool,
+    policy_target: Option<String>,
+    next_focus: FocusHandle,
+    policy_feedback: Option<(String, StatusKind, String)>,
+    policy_opener: FocusHandle,
+    policy_popover: KitPopover,
+    recording_pending: HashSet<String>,
+    recording_feedback: HashMap<String, String>,
+    scroll: ScrollHandle,
+    active: bool,
+    layout: render::Layout,
+    grace_tick: Option<Task<()>>,
+    last_grace: Option<u64>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TodayView {
+    pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let activity = state.read(cx).activity().clone();
+        let daemon = state.read(cx).daemon().cloned();
+        let agent = state.read(cx).agent_starter();
+        let notifications = state.read(cx).notifications();
+        let updates = UpdateNotices::global(cx);
+        let mut subscriptions = vec![
+            cx.observe(&activity, |view: &mut Self, _, cx| {
+                if view.active {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&state, |view: &mut Self, _, cx| view.sync_library(cx)),
+            cx.observe(&updates, |view: &mut Self, _, cx| view.sync_capture(cx)),
+        ];
+        if let Some(daemon) = &daemon {
+            subscriptions.push(cx.observe(daemon, |view: &mut Self, _, cx| view.sync_capture(cx)));
+            // A state that changes only the reported library doesn't change the panel.
+            subscriptions.push(cx.subscribe(daemon, |view: &mut Self, _, event, cx| {
+                if matches!(event, DaemonEvent::Received(Event::State(_))) {
+                    view.sync_capture(cx);
+                }
+            }));
+        }
+        if let Some(agent) = &agent {
+            subscriptions.push(cx.observe(agent, |view: &mut Self, _, cx| view.sync_capture(cx)));
+        }
+        if let Some(notifications) = &notifications {
+            subscriptions.push(cx.observe(notifications, |view: &mut Self, _, cx| {
+                if view.active {
+                    cx.notify();
+                }
+            }));
+        }
+        let policy_opener = cx.focus_handle();
+        let policy_popover = KitPopover::new(policy_opener.clone(), cx);
+        Self {
+            state,
+            daemon,
+            agent,
+            notifications,
+            updates,
+            capture: Capture::default(),
+            update: UpdateMenu::default(),
+            review_count: None,
+            review_error: None,
+            rows: None,
+            library_version: None,
+            library_read: None,
+            index_problem: None,
+            index_repair: None,
+            calendar: Calendar::default(),
+            calendar_read: None,
+            calendar_tick: None,
+            policy_pending: false,
+            policy_target: None,
+            next_focus: cx.focus_handle(),
+            policy_feedback: None,
+            policy_opener,
+            policy_popover,
+            recording_pending: HashSet::new(),
+            recording_feedback: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            active: false,
+            layout: render::Layout::Stacked,
+            grace_tick: None,
+            last_grace: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(crate) fn set_active(
+        &mut self,
+        active: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if !active {
+            if self.policy_popover.is_open(cx) {
+                self.policy_popover.dismiss(window, cx);
+            }
+            self.policy_target = None;
+            self.grace_tick = None;
+            self.calendar_tick = None;
+            self.calendar_read = None;
+            return;
+        }
+        self.sync_library(cx);
+        self.sync_capture(cx);
+        self.sync_grace(cx);
+        self.refresh_calendar(cx);
+        self.calendar_tick = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor().timer(CALENDAR_REFRESH).await;
+                if view
+                    .update(cx, |view, cx| {
+                        view.sync_capture(cx);
+                        view.refresh_calendar(cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sync_grace(&mut self, cx: &mut Context<Self>) {
+        let remaining = self.grace_remaining(cx);
+        self.last_grace = remaining;
+        if remaining.is_none() {
+            self.grace_tick = None;
+        } else if self.grace_tick.is_none() {
+            self.grace_tick = Some(cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if view
+                        .update(cx, |view, cx| {
+                            let remaining = view.grace_remaining(cx);
+                            if view.last_grace != remaining {
+                                view.last_grace = remaining;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn grace_remaining(&self, cx: &App) -> Option<u64> {
+        let pending = self
+            .capture
+            .live
+            .as_ref()?
+            .auto_stop
+            .as_ref()?
+            .pending
+            .as_ref()?;
+        let model = &self.daemon.as_ref()?.read(cx).panel;
+        Some(panel::auto_stop_remaining(
+            pending.remaining_s,
+            model.since_state(Instant::now()),
+        ))
+    }
+
+    fn sync_capture(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+        let agent = self
+            .agent
+            .as_ref()
+            .map_or(&AgentStartStatus::Idle, |agent| agent.read(cx).status());
+        let capture = self
+            .daemon
+            .as_ref()
+            .map_or_else(Capture::default, |daemon| {
+                Capture::read(daemon.read(cx), agent, self.state.read(cx).library().root())
+            });
+        let reconnected = capture.connected && !self.capture.connected;
+        if !capture.connected && self.capture.connected {
+            self.calendar_read = None;
+            self.calendar = Calendar::Unavailable("Calendar needs BroScribe Agent.".into());
+        }
+        let update = self.updates.read(cx).menu_state(capture.live.is_some());
+        if self.capture != capture || self.update != update {
+            self.recording_feedback.retain(|id, _| {
+                capture.live.as_ref().is_some_and(|live| live.id == *id)
+                    || capture.saving.iter().any(|row| row.id == *id)
+            });
+            self.capture = capture;
+            self.update = update;
+            self.sync_grace(cx);
+            cx.notify();
+        }
+        if reconnected {
+            self.refresh_calendar(cx);
+        }
+    }
+
+    fn sync_library(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            return;
+        }
+        let state = self.state.read(cx);
+        let count = state.review_count();
+        let error = state.review_count_error().map(str::to_owned);
+        let version = LibraryVersion {
+            meetings: state.meetings_revision(),
+            people: state.people_revision(),
+            config: state.config().revision(),
+            include_review: count.is_some_and(|count| count > 0),
+            indexing: state.index_upgrade().blocks_review(),
+        };
+        let lib = state.library().clone();
+        let config = state.config().clone();
+        if self.review_count != count || self.review_error != error {
+            self.review_count = count;
+            self.review_error = error;
+            cx.notify();
+        }
+        if self.library_version == Some(version) {
+            return;
+        }
+        self.library_version = Some(version);
+        let read = cx
+            .background_executor()
+            .spawn(async move { LibraryRows::read(&lib, &config, version.include_review) });
+        self.library_read = Some(cx.spawn(async move |view, cx| {
+            let result = read.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.library_version != Some(version) {
+                    return;
+                }
+                view.library_read = None;
+                match result {
+                    Ok(rows) => {
+                        view.rows = Some(rows);
+                        view.index_problem = None;
+                    }
+                    Err(problem) => {
+                        view.rows = None;
+                        view.index_problem = Some(problem);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn repair_index(&mut self, cx: &mut Context<Self>) {
+        let Some(problem) = self.index_problem else {
+            return;
+        };
+        if self
+            .index_repair
+            .as_ref()
+            .is_some_and(|(status, _)| *status == StatusKind::Pending)
+        {
+            return;
+        }
+        let args: &[&str] = match problem {
+            IndexProblem::Missing | IndexProblem::NeedsRepair => {
+                &["library", "repair", "--only", "index", "--yes"]
+            }
+            IndexProblem::Unreadable => &["index", "rebuild"],
+        };
+        self.index_repair = Some((StatusKind::Pending, "Repairing the library index…".into()));
+        let task = self.state.read(cx).run_cli(
+            args.iter().map(|&arg| arg.into()).collect(),
+            crate::jobs::ChildKind::Command,
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| {
+                view.index_repair = match result {
+                    Ok(_) => {
+                        view.state.update(cx, |state, cx| state.refresh_all(cx));
+                        None
+                    }
+                    Err(error) => Some((
+                        StatusKind::Failed,
+                        crate::jobs::failure_text(
+                            "Couldn’t repair the library index.",
+                            &error.user_text(),
+                            "",
+                        ),
+                    )),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
+        if self.calendar_read.is_some() || self.policy_pending {
+            return;
+        }
+        let Some(daemon) = self
+            .daemon
+            .as_ref()
+            .map(|daemon| daemon.read(cx))
+            .filter(|d| d.connected)
+        else {
+            if matches!(self.calendar, Calendar::Loading) {
+                self.calendar = Calendar::Unavailable("Calendar needs BroScribe Agent.".into());
+                cx.notify();
+            }
+            return;
+        };
+        let root = self.state.read(cx).library().root().to_owned();
+        let read = daemon.request(
+            Call::CalendarUpcoming {
+                limit: CALENDAR_LIMIT,
+                library: Some(root),
+            },
+            cx,
+        );
+        self.calendar_read = Some(cx.spawn(async move |view, cx| {
+            let value = read.await;
+            let _ = view.update(cx, |view, cx| {
+                view.calendar_read = None;
+                view.calendar = match value {
+                    Ok(value) => serde_json::from_value::<UpcomingCalendar>(value)
+                        .map(Calendar::Current)
+                        .unwrap_or_else(|_| {
+                            Calendar::Unavailable("Couldn’t read upcoming events.".into())
+                        }),
+                    Err(error) => Calendar::Unavailable(agent_error_text(&error)),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_policy(&mut self, id: String, policy: EventRecordingPolicy, cx: &mut Context<Self>) {
+        let Calendar::Current(calendar) = &self.calendar else {
+            return;
+        };
+        if self.policy_pending
+            || !calendar.events.iter().any(|event| {
+                event.event_id.as_deref() == Some(&id)
+                    && event.start > chrono::Utc::now()
+                    && event.allows_policy(policy)
+            })
+        {
+            return;
+        }
+        let Some(daemon) = self.daemon.as_ref().filter(|d| d.read(cx).connected) else {
+            return;
+        };
+        self.calendar_read = None;
+        self.policy_pending = true;
+        self.policy_feedback = Some((
+            id.clone(),
+            StatusKind::Pending,
+            "Saving recording policy…".into(),
+        ));
+        let write = daemon.read(cx).request(
+            Call::CalendarPolicy {
+                event_id: id.clone(),
+                policy,
+            },
+            cx,
+        );
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = write.await;
+            let _ = view.update(cx, |view, cx| {
+                view.policy_pending = false;
+                let (kind, text) = match result {
+                    Ok(value) => {
+                        let outcome = value
+                            .get("policy_label")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Recording policy unconfirmed");
+                        (StatusKind::Done, format!("Saved. {outcome}."))
+                    }
+                    Err(error) => (
+                        StatusKind::Failed,
+                        format!(
+                            "Couldn’t save recording policy. {}",
+                            agent_error_text(&error)
+                        ),
+                    ),
+                };
+                view.policy_feedback = Some((id, kind, text));
+                if view.active {
+                    view.refresh_calendar(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn recording_command(&mut self, id: String, command: RecordingCommand, cx: &mut Context<Self>) {
+        if self.recording_pending.contains(&id) {
+            return;
+        }
+        let Some(daemon) = self
+            .daemon
+            .as_ref()
+            .map(|d| d.read(cx))
+            .filter(|d| d.connected)
+        else {
+            return;
+        };
+        let live = daemon
+            .panel
+            .recording
+            .as_ref()
+            .filter(|recording| recording.session_id == id);
+        let call = match command {
+            RecordingCommand::Stop if live.is_some() => Call::RecordStop {
+                session_id: id.clone(),
+            },
+            RecordingCommand::Keep(generation) => {
+                let Some(stop) = live
+                    .and_then(|live| live.auto_stop.as_ref())
+                    .filter(|stop| stop.generation == generation && stop.pending.is_some())
+                else {
+                    return;
+                };
+                panel::auto_stop_call(&id, stop, false, None)
+            }
+            RecordingCommand::Retry => {
+                let capture = Capture::read(
+                    daemon,
+                    &AgentStartStatus::Idle,
+                    self.state.read(cx).library().root(),
+                );
+                if !capture.saved_session_actions
+                    || !capture.saving.iter().any(|row| {
+                        row.id == id && matches!(row.phase, SavingPhase::Failed { retry: true })
+                    })
+                {
+                    return;
+                }
+                Call::RecordRetry {
+                    session_id: id.clone(),
+                    request_id: RequestId::random(),
+                }
+            }
+            _ => return,
+        };
+        let request = daemon.request(call, cx);
+        self.recording_pending.insert(id.clone());
+        self.recording_feedback.remove(&id);
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = request.await;
+            let _ = view.update(cx, |view, cx| {
+                view.recording_pending.remove(&id);
+                if let Err(error) = result {
+                    let prefix = match command {
+                        RecordingCommand::Stop => "Couldn’t stop and save recording.",
+                        RecordingCommand::Keep(_) => "Couldn’t cancel automatic stop.",
+                        RecordingCommand::Retry => "Couldn’t retry transcription.",
+                    };
+                    view.recording_feedback.insert(
+                        id,
+                        crate::jobs::failure_text(prefix, &agent_error_text(&error), ""),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_saved_meeting(
+        &self,
+        session: &str,
+        meeting: &broscribe_core::MeetingId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(daemon) = self.daemon.as_ref().map(|daemon| daemon.read(cx)) else {
+            return;
+        };
+        let capture = Capture::read(
+            daemon,
+            &AgentStartStatus::Idle,
+            self.state.read(cx).library().root(),
+        );
+        if capture.saved_session_actions
+            && capture
+                .saving
+                .iter()
+                .any(|row| row.id == session && row.meeting.as_ref() == Some(meeting))
+        {
+            self.state
+                .update(cx, |state, cx| state.open_meeting(meeting.clone(), cx));
+        }
+    }
+
+    fn emit(&self, event: AppEvent, cx: &mut Context<Self>) {
+        self.state.update(cx, |_, cx| cx.emit(event));
+    }
+
+    fn navigate(&self, route: Route, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| state.navigate(route, cx));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecordingCommand {
+    Stop,
+    Keep(u64),
+    Retry,
+}

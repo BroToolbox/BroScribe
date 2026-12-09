@@ -280,19 +280,30 @@ pub(super) fn probe(
     search: &SearchPaths,
     execution: &ExecutionContext,
 ) -> Result<String, String> {
+    probe_with_approval(path, args, search, execution, None)
+}
+
+pub(super) fn probe_with_approval(
+    path: &Path,
+    args: &[String],
+    search: &SearchPaths,
+    execution: &ExecutionContext,
+    approval: Option<&super::process::PromptApproval<'_>>,
+) -> Result<String, String> {
     let sandbox = Sandbox::new().map_err(|e| e.to_string())?;
     let env = child_env(std::env::vars_os(), &agent_child_path(path, search));
-    let out = run(
-        &RunSpec {
-            program: path,
-            args,
-            cwd: sandbox.path(),
-            env: &env,
-            stdin: None,
-            timeout: PROBE_TIMEOUT,
-        },
-        execution,
-    )
+    let spec = RunSpec {
+        program: path,
+        args,
+        cwd: sandbox.path(),
+        env: &env,
+        stdin: None,
+        timeout: PROBE_TIMEOUT,
+    };
+    let out = match approval {
+        Some(approval) => super::process::run_authorized(&spec, execution, approval),
+        None => run(&spec, execution),
+    }
     .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.status.success() {

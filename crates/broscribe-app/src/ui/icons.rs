@@ -14,7 +14,7 @@ pub(crate) const PAUSE: IconName = IconName::Pause;
 pub(crate) const STOP: IconName = IconName::Square;
 pub(crate) const ADD: IconName = IconName::Plus;
 
-pub(crate) const LIBRARY: IconName = IconName::BookOpen;
+pub(crate) const LIBRARY: IconName = IconName::AudioLines;
 pub(crate) const REVIEW_QUEUE: IconName = IconName::Inbox;
 pub(crate) const PEOPLE: IconName = IconName::Users;
 pub(crate) const SIDEBAR: IconName = IconName::PanelLeft;
@@ -42,6 +42,11 @@ fn every_action_icon_has_a_bundled_lucide_asset() {
         PEOPLE,
         SIDEBAR,
         MAIN_MENU,
+        IconName::SlidersHorizontal,
+        IconName::Activity,
+        IconName::Calendar,
+        IconName::Undo,
+        IconName::Redo,
     ] {
         let path = name.path();
         assert!(

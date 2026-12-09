@@ -14,10 +14,13 @@
 //! [`AudioPlayer::play`] runs the three steps on the caller's thread, for
 //! callers off the UI loop (audio checks).
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+use broscribe_core::cleanup::OpenPlaybackCache;
 
 use crate::{Error, Result};
 
@@ -65,6 +68,8 @@ pub const PLAYBACK_SUPERSEDED: &str = "playback_superseded";
 /// play the playable cache the CLI makes instead, as for a file
 /// [`AudioPlayer::can_play_natively`] refuses.
 pub const PLAYBACK_NEEDS_CACHE: &str = "playback_needs_cache";
+/// [`Error::code`] when a verified cache changed during preparation or open.
+pub const PLAYBACK_CACHE_CHANGED: &str = "playback_cache_changed";
 
 /// Longest pause between cancellation and deadline checks in `run`.
 const RUN_POLL: Duration = Duration::from_millis(20);
@@ -106,6 +111,11 @@ pub trait AudioPlayer {
     /// Sets the session's rate for full playback. Bounded sample clips
     /// always play at normal speed.
     fn set_rate(&mut self, rate: f32) -> Result<()>;
+    /// Sets the rate for an upcoming start without reopening the current
+    /// media. Backends that change rate in place can use the default.
+    fn set_rate_for_start(&mut self, rate: f32) -> Result<()> {
+        self.set_rate(rate)
+    }
     fn pause(&mut self);
     fn resume(&mut self) -> Result<()>;
     /// Stops playback and cancels a pending preparation without waiting for
@@ -267,6 +277,7 @@ impl PlaybackPreparation {
                         tracks: probed.tracks,
                         // Unusable metadata is no length at all.
                         duration_s: probed.duration_s.filter(|d| d.is_finite() && *d > 0.0),
+                        cache: None,
                     });
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -302,6 +313,13 @@ pub fn needs_playable_cache(reason: impl Into<String>) -> Error {
     }
 }
 
+pub fn playback_cache_changed() -> Error {
+    Error::Service {
+        code: PLAYBACK_CACHE_CHANGED,
+        message: "Playback audio needs to be prepared again.".into(),
+    }
+}
+
 fn cancelled() -> Error {
     Error::Service {
         code: PLAYBACK_CANCELLED,
@@ -317,6 +335,7 @@ pub struct PreparedPlayback {
     path: PathBuf,
     tracks: Vec<usize>,
     duration_s: Option<f64>,
+    cache: Option<OpenPlaybackCache>,
 }
 
 impl PreparedPlayback {
@@ -332,6 +351,23 @@ impl PreparedPlayback {
     /// Length of the audio (finite, positive), when the file records it.
     pub fn duration_s(&self) -> Option<f64> {
         self.duration_s
+    }
+
+    /// Carries the meeting's ledger-verified file through to the native open.
+    pub fn with_open_cache(mut self, cache: OpenPlaybackCache) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    pub(crate) fn take_cache(&mut self) -> Option<OpenPlaybackCache> {
+        self.cache.take()
+    }
+
+    /// Gives a backend the verified handle if the name still identifies it.
+    pub fn take_open_cache(&mut self) -> Result<Option<File>> {
+        self.take_cache()
+            .map(|cache| cache.into_current_file().ok_or_else(playback_cache_changed))
+            .transpose()
     }
 }
 
@@ -496,6 +532,7 @@ mod tests {
             path: "/old.wav".into(),
             tracks: vec![0],
             duration_s: None,
+            cache: None,
         };
         assert_eq!(
             requests.accept(&stale).unwrap_err().code(),

@@ -4,7 +4,7 @@
 //! Folders are 0700 and files 0600 on Unix.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -185,38 +185,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
 
 /// Atomically replaces `path` with `bytes`, mode 0600 on Unix.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     ensure_private_dir(dir)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(
-        ".{name}.tmp-{}-{:08x}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let write = || -> std::io::Result<()> {
-        let mut o = OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(IntegrationError::io(path, e));
-    }
+    broscribe_core::fsutil::write_atomic_with_mode(path, bytes, Some(0o600))?;
     Ok(())
 }
 
@@ -426,124 +400,6 @@ impl Drop for FileLock {
     }
 }
 
-/// Whether every integration's cached photos of a forgotten person are gone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhotoPurgeStatus {
-    Complete,
-    /// Some photo stores could not be purged; see the failures. Running the purge again
-    /// removes what is left.
-    Partial,
-}
-
-/// One integration whose photo store could not be fully purged, with a sanitized error.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PhotoPurgeFailure {
-    pub integration: IntegrationId,
-    #[serde(flatten)]
-    pub error: crate::error::PublicError,
-}
-
-/// What [`forget_person_photos`] removed. The forget it follows is already committed: a
-/// partial purge is reported beside that success, never as its failure.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PhotoPurge {
-    pub status: PhotoPurgeStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failures: Vec<PhotoPurgeFailure>,
-}
-
-/// Deletes the cached photo of `person_id` from every integration and account
-/// (forget-person). Every store is attempted even after another fails; only an invalid
-/// `person_id` is an error, before anything is touched.
-pub fn forget_person_photos(data_dir: &Path, person_id: &str) -> Result<PhotoPurge> {
-    let name = photo_file_name(person_id)?;
-    let mut failures = Vec::new();
-    for id in IntegrationId::ALL {
-        if let Err(error) = purge_integration_photos(&account_dir(data_dir, id), &name) {
-            tracing::warn!(integration = %id, code = error.code(), "cached photos of a forgotten person remain");
-            failures.push(PhotoPurgeFailure {
-                integration: id,
-                error: error.public(),
-            });
-        }
-    }
-    Ok(PhotoPurge {
-        status: if failures.is_empty() {
-            PhotoPurgeStatus::Complete
-        } else {
-            PhotoPurgeStatus::Partial
-        },
-        failures,
-    })
-}
-
-/// Purges one integration's provider and per-account photo stores, continuing past a
-/// failing account; returns the first failure.
-fn purge_integration_photos(dir: &Path, name: &str) -> Result<()> {
-    let _lock = FileLock::acquire(&dir.join(STATE_LOCK), Duration::from_secs(70))?;
-    let _accounts_lock = FileLock::acquire(&dir.join("accounts.lock"), Duration::from_secs(70))?;
-    let mut first = remove_photo_versions(&dir.join(PHOTOS_DIR), name).err();
-    let accounts = dir.join("accounts");
-    let entries = match std::fs::read_dir(&accounts) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return first.map_or(Ok(()), Err),
-        Err(e) => return Err(first.unwrap_or_else(|| IntegrationError::io(&accounts, e))),
-    };
-    for entry in entries {
-        let result = entry
-            .map_err(|e| IntegrationError::io(&accounts, e))
-            .and_then(|entry| {
-                let is_dir = entry
-                    .file_type()
-                    .map_err(|e| IntegrationError::io(&entry.path(), e))?
-                    .is_dir();
-                if is_dir {
-                    remove_photo_versions(&entry.path().join(PHOTOS_DIR), name)?;
-                }
-                Ok(())
-            });
-        if let Err(error) = result
-            && first.is_none()
-        {
-            first = Some(error);
-        }
-    }
-    first.map_or(Ok(()), Err)
-}
-
-/// Removes `photos/<name>` and `photos/<generation>/<name>`, trying every version even
-/// after one fails; returns the first failure. Only a missing `photos/` means nothing is
-/// left: any other failure to list it leaves generations unvisited and is reported.
-fn remove_photo_versions(photos: &Path, name: &str) -> Result<()> {
-    let mut first = remove_file_if_exists(&photos.join(name)).err();
-    let generations = match std::fs::read_dir(photos) {
-        Ok(generations) => generations,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return first.map_or(Ok(()), Err),
-        Err(e) => return Err(first.unwrap_or_else(|| IntegrationError::io(photos, e))),
-    };
-    for generation in generations {
-        let result = generation
-            .map_err(|e| IntegrationError::io(photos, e))
-            .and_then(|generation| {
-                let is_dir = generation
-                    .file_type()
-                    .map_err(|e| IntegrationError::io(&generation.path(), e))?
-                    .is_dir();
-                if is_dir {
-                    remove_file_if_exists(&generation.path().join(name))?;
-                }
-                Ok(())
-            });
-        if let Err(error) = result
-            && first.is_none()
-        {
-            first = Some(error);
-        }
-    }
-    first.map_or(Ok(()), Err)
-}
-
 /// The cached photos of `people` (each a caller key and its person ID), for display.
 /// Each account's authorized photo directory is resolved once for this call from its
 /// durable state and the current configuration, never kept across calls, so a photo left
@@ -656,6 +512,39 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn private_file_keeps_owner_permissions_under_restrictive_umask() {
+        use std::{os::unix::fs::PermissionsExt as _, process::Command};
+        const CHILD_PATH: &str = "BROSCRIBE_TEST_PRIVATE_WRITE_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let path = PathBuf::from(path);
+            write_private(&path, b"synthetic").unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(std::fs::read(path).unwrap(), b"synthetic");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let output = Command::new("sh")
+            .args(["-c", "umask 0777; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::private_file_keeps_owner_permissions_under_restrictive_umask",
+            ])
+            .env(CHILD_PATH, tmp.path().join("private.json"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn private_files_are_0600() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
@@ -704,7 +593,7 @@ mod tests {
     #[test]
     fn cached_photo_follows_durable_state_not_leftover_files() {
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
         assert_eq!(cached_photo(tmp.path(), "../escape"), None);
         assert_eq!(
             account_generation(tmp.path(), IntegrationId::Google).unwrap(),
@@ -716,8 +605,8 @@ mod tests {
         std::fs::write(&config, workspace).unwrap();
         let dir = account_dir(tmp.path(), IntegrationId::Google);
         // Left behind by a cleanup that failed: legacy flat file and an older generation.
-        write_private(&dir.join(PHOTOS_DIR).join("p-synthetic.img"), b"old").unwrap();
-        write_private(&provider_photo_dir(&dir, 3).join("p-synthetic.img"), b"old").unwrap();
+        write_private(&dir.join(PHOTOS_DIR).join("p-ab0123.img"), b"old").unwrap();
+        write_private(&provider_photo_dir(&dir, 3).join("p-ab0123.img"), b"old").unwrap();
         let mut state = AccountState {
             generation: 4,
             status: AccountStatus::Active,
@@ -726,13 +615,10 @@ mod tests {
             ..Default::default()
         };
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
-        let current = provider_photo_dir(&dir, 4).join("p-synthetic.img");
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
+        let current = provider_photo_dir(&dir, 4).join("p-ab0123.img");
         write_private(&current, b"img").unwrap();
-        assert_eq!(
-            cached_photo(tmp.path(), "p-synthetic"),
-            Some(current.clone())
-        );
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), Some(current.clone()));
         assert_eq!(
             account_generation(tmp.path(), IntegrationId::Google).unwrap(),
             4
@@ -744,25 +630,19 @@ mod tests {
             "[integration.google]\nclient_id = \"synthetic-client\"\n",
         )
         .unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
         std::fs::write(&config, workspace).unwrap();
         state.scopes.clear();
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
         state.scopes = vec![crate::config::GOOGLE_DIRECTORY_READONLY.into()];
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(
-            cached_photo(tmp.path(), "p-synthetic"),
-            Some(current.clone())
-        );
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), Some(current.clone()));
         // A calendar selection change or calendar denial is not directory identity.
         state.selection_generation += 1;
         state.capabilities.calendar = Capability::Denied;
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(
-            cached_photo(tmp.path(), "p-synthetic"),
-            Some(current.clone())
-        );
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), Some(current.clone()));
         // A sign-out that commits while the photos are being read hides what was read,
         // though the file was read before it.
         let signed_out = AccountState {
@@ -770,7 +650,7 @@ mod tests {
             ..state.clone()
         };
         let mut read_before_sign_out = false;
-        let shown = cached_photos(tmp.path(), [("p-synthetic", "p-synthetic")], |path| {
+        let shown = cached_photos(tmp.path(), [("p-ab0123", "p-ab0123")], |path| {
             let bytes = std::fs::read(path).ok();
             read_before_sign_out = bytes.as_deref() == Some(b"img".as_slice());
             write_json_private(&dir.join(STATE_FILE), &signed_out).unwrap();
@@ -779,113 +659,19 @@ mod tests {
         assert!(read_before_sign_out);
         assert!(shown.is_empty());
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(
-            cached_photo(tmp.path(), "p-synthetic"),
-            Some(current.clone())
-        );
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), Some(current.clone()));
         // Signed out (or issued to another client): the file stays, the photo is not served.
         state.status = AccountStatus::SignedOut;
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
         state.status = AccountStatus::Active;
         state.client_id = Some("another-client".into());
         write_json_private(&dir.join(STATE_FILE), &state).unwrap();
-        assert_eq!(cached_photo(tmp.path(), "p-synthetic"), None);
-        let purge = forget_person_photos(tmp.path(), "p-synthetic").unwrap();
-        assert_eq!(purge.status, PhotoPurgeStatus::Complete);
-        assert!(purge.failures.is_empty());
+        assert_eq!(cached_photo(tmp.path(), "p-ab0123"), None);
+        crate::forget::forget_test_photos(tmp.path(), "p-ab0123").unwrap();
         assert!(!current.exists());
-        assert!(!dir.join(PHOTOS_DIR).join("p-synthetic.img").exists());
-        assert!(!provider_photo_dir(&dir, 3).join("p-synthetic.img").exists());
-    }
-
-    #[test]
-    fn a_failing_photo_store_reports_a_partial_purge_and_the_others_are_still_purged() {
-        let tmp = tempfile::tempdir().unwrap();
-        let google = account_dir(tmp.path(), IntegrationId::Google);
-        // Synthetic obstruction: a directory where the photo file would be cannot be
-        // removed as a file.
-        let blocked = provider_photo_dir(&google, 2).join("p-synthetic.img");
-        ensure_private_dir(&blocked).unwrap();
-        let kept_going = provider_photo_dir(&google, 1).join("p-synthetic.img");
-        write_private(&kept_going, b"img").unwrap();
-        let microsoft = account_dir(tmp.path(), IntegrationId::MicrosoftGraph)
-            .join("accounts")
-            .join("synthetic-account")
-            .join(PHOTOS_DIR)
-            .join("5")
-            .join("p-synthetic.img");
-        write_private(&microsoft, b"img").unwrap();
-        let purge = forget_person_photos(tmp.path(), "p-synthetic").unwrap();
-        assert_eq!(purge.status, PhotoPurgeStatus::Partial);
-        assert_eq!(purge.failures.len(), 1);
-        assert_eq!(purge.failures[0].integration, IntegrationId::Google);
-        let text = serde_json::to_string(&purge).unwrap();
-        let root = tmp.path().to_string_lossy();
-        assert!(!text.contains(root.as_ref()), "{text}");
-        assert!(!kept_going.exists());
-        assert!(!microsoft.exists());
-        // Retrying after the obstruction is gone completes the purge.
-        std::fs::remove_dir(&blocked).unwrap();
-        assert_eq!(
-            forget_person_photos(tmp.path(), "p-synthetic")
-                .unwrap()
-                .status,
-            PhotoPurgeStatus::Complete
-        );
-        assert!(forget_person_photos(tmp.path(), "../escape").is_err());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn an_unlistable_photo_store_is_reported_partial_and_the_others_are_still_purged() {
-        use std::os::unix::fs::PermissionsExt as _;
-        /// Makes the store listable again however the test ends.
-        struct Restore<'a>(&'a Path);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let google = account_dir(tmp.path(), IntegrationId::Google);
-        let photos = google.join(PHOTOS_DIR);
-        // No flat photo: only listing `photos/` finds the generation that holds one.
-        let retained = provider_photo_dir(&google, 4).join("p-synthetic.img");
-        write_private(&retained, b"img").unwrap();
-        let microsoft = account_dir(tmp.path(), IntegrationId::MicrosoftGraph)
-            .join("accounts")
-            .join("synthetic-account")
-            .join(PHOTOS_DIR)
-            .join("5")
-            .join("p-synthetic.img");
-        write_private(&microsoft, b"img").unwrap();
-        // Traversable but not listable.
-        std::fs::set_permissions(&photos, std::fs::Permissions::from_mode(0o111)).unwrap();
-        let restore = Restore(&photos);
-        if std::fs::read_dir(&photos).is_ok() {
-            // A privileged user lists any directory: this failure needs an ordinary user.
-            return;
-        }
-        let purge = forget_person_photos(tmp.path(), "p-synthetic").unwrap();
-        assert_eq!(purge.status, PhotoPurgeStatus::Partial);
-        assert_eq!(purge.failures.len(), 1);
-        assert_eq!(purge.failures[0].integration, IntegrationId::Google);
-        assert_eq!(purge.failures[0].error.code, "io");
-        let text = serde_json::to_string(&purge).unwrap();
-        let root = tmp.path().to_string_lossy();
-        assert!(!text.contains(root.as_ref()), "{text}");
-        assert!(!microsoft.exists());
-        drop(restore);
-        assert!(retained.exists());
-        // Retrying once the store is listable removes what was left.
-        assert_eq!(
-            forget_person_photos(tmp.path(), "p-synthetic")
-                .unwrap()
-                .status,
-            PhotoPurgeStatus::Complete
-        );
-        assert!(!retained.exists());
+        assert!(!dir.join(PHOTOS_DIR).join("p-ab0123.img").exists());
+        assert!(!provider_photo_dir(&dir, 3).join("p-ab0123.img").exists());
     }
 
     #[test]

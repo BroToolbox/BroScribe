@@ -315,17 +315,30 @@ impl ProfileState {
         }
         Ok(Self { details, prints })
     }
+
+    fn print_order(&self) -> Vec<String> {
+        self.prints
+            .embeddings
+            .iter()
+            .map(|p| p.id.clone())
+            .collect()
+    }
 }
 
 #[derive(Clone)]
 struct ProfileChange {
     details: Option<Change<Option<(Person, String)>>>,
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
+    print_order: Change<Vec<String>>,
     known_prints: BTreeSet<String>,
 }
 
 impl ProfileChange {
     fn between(before: ProfileState, after: ProfileState, merge: bool) -> Self {
+        let print_order = Change {
+            before: before.print_order(),
+            after: after.print_order(),
+        };
         let old: BTreeMap<_, _> = before
             .prints
             .embeddings
@@ -367,6 +380,7 @@ impl ProfileChange {
                 None
             },
             prints,
+            print_order,
             known_prints,
         }
     }
@@ -377,6 +391,7 @@ impl ProfileChange {
         if !exists && self.details.is_none() {
             return Err(changed());
         }
+        let (_, order) = self.print_order.sides(redo);
         for (id, change) in &self.prints {
             let at = state
                 .prints
@@ -390,7 +405,20 @@ impl ProfileChange {
                 (Some(at), None) => {
                     state.prints.embeddings.remove(at);
                 }
-                (None, Some(print)) => state.prints.embeddings.push(print),
+                (None, Some(print)) => {
+                    // Insert after the last surviving predecessor to preserve independent samples.
+                    let position = order
+                        .iter()
+                        .position(|id| id == &print.id)
+                        .ok_or_else(changed)?;
+                    let at = state
+                        .prints
+                        .embeddings
+                        .iter()
+                        .rposition(|sample| order[..position].contains(&sample.id))
+                        .map_or(0, |previous| previous + 1);
+                    state.prints.embeddings.insert(at, print);
+                }
                 (None, None) => {}
             }
         }
@@ -406,8 +434,11 @@ impl ProfileChange {
 struct EnrollmentCopy {
     name: std::ffi::OsString,
     hash: String,
+    mark: crate::ledger::Mark,
     already_in_keep: bool,
 }
+
+type EnrollmentReplay = (std::path::PathBuf, Vec<u8>, bool);
 
 #[derive(Clone)]
 struct MergeFiles {
@@ -418,31 +449,20 @@ struct MergeFiles {
 
 impl MergeFiles {
     fn load(lib: &Library, request: &MergePeople) -> Result<Self> {
-        let source = lib.person_dir(&request.source).join("enrollment");
-        let keep = lib.person_dir(&request.keep).join("enrollment");
+        let store = person_merge::enrollment_store(lib)?;
+        let keep = lib.person_dir(&request.keep).join(super::ENROLLMENT_DIR);
+        let prints = lib.load_voiceprints(&request.source)?;
+        if prints.person_id != request.source {
+            return Err(changed());
+        }
         let mut enrollment = Vec::new();
-        match fs::read_dir(&source) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|e| Error::io_at(&source, e))?;
-                    let path = entry.path();
-                    if entry
-                        .file_type()
-                        .map_err(|e| Error::io_at(&path, e))?
-                        .is_file()
-                    {
-                        enrollment.push(EnrollmentCopy {
-                            name: entry.file_name(),
-                            hash: schema::sha256_hex(
-                                &fs::read(&path).map_err(|e| Error::io_at(&path, e))?,
-                            ),
-                            already_in_keep: keep.join(entry.file_name()).is_file(),
-                        });
-                    }
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io_at(&source, e)),
+        for file in super::person_merge::verified_enrollment_files(lib, &prints)? {
+            enrollment.push(EnrollmentCopy {
+                already_in_keep: store.read_marked_bytes(&keep.join(&file.name))?.is_some(),
+                name: file.name.into(),
+                hash: file.sha256,
+                mark: file.mark,
+            });
         }
         Ok(Self {
             keep: request.keep.clone(),
@@ -454,17 +474,18 @@ impl MergeFiles {
     fn stage(
         &self,
         lib: &Library,
+        store: &crate::cleanup::StoreRoot,
         redo: bool,
         retry: bool,
-    ) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+    ) -> Result<Vec<EnrollmentReplay>> {
         let keep = lib.person_dir(&self.keep).join("enrollment");
         let source = lib.person_dir(&self.source).join("enrollment");
         let mut copies = Vec::new();
         for file in &self.enrollment {
             let kept = keep.join(&file.name);
             let original = source.join(&file.name);
-            let kept_bytes = optional_bytes(&kept)?;
-            let source_bytes = optional_bytes(&original)?;
+            let kept_bytes = store.read_marked_bytes(&kept)?.map(|(bytes, _)| bytes);
+            let source_bytes = store.read_marked_bytes(&original)?.map(|(bytes, _)| bytes);
             let expected_keep = !redo || file.already_in_keep;
             if (kept_bytes.is_some() != expected_keep || source_bytes.is_some() != redo) && !retry {
                 return Err(changed());
@@ -476,32 +497,40 @@ impl MergeFiles {
             {
                 return Err(changed());
             }
+            let present = if redo {
+                kept_bytes.is_some()
+            } else {
+                source_bytes.is_some()
+            };
             let bytes = kept_bytes.or(source_bytes).ok_or_else(changed)?;
-            copies.push((if redo { kept } else { original }, bytes));
-        }
-        if redo
-            && source.is_dir()
-            && fs::read_dir(&source)
-                .map_err(|e| Error::io_at(&source, e))?
-                .count()
-                != self.enrollment.len()
-        {
-            return Err(changed());
+            copies.push((if redo { kept } else { original }, bytes, present));
         }
         Ok(copies)
     }
 
     fn clean_keep(&self, lib: &Library) -> Result<()> {
         let keep = lib.person_dir(&self.keep).join("enrollment");
+        let store = person_merge::enrollment_store(lib)?;
         for file in self.enrollment.iter().filter(|file| !file.already_in_keep) {
-            let path = keep.join(&file.name);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io_at(&path, e)),
+            match store.remove_file(&keep.join(&file.name), &file.mark) {
+                Ok(_) => {}
+                Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
+        let Some(folder) = store
+            .check(&keep, fs::Metadata::is_dir)
+            .map_err(|(path, doubt)| crate::cleanup::unproven(&path, doubt.words()))?
+        else {
+            return Ok(());
+        };
+        match fs::remove_dir(&folder) {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {
+                Ok(())
+            }
+            Err(e) => Err(Error::io_at(&keep, e)),
+        }
     }
 }
 
@@ -516,6 +545,16 @@ pub(crate) struct ReviewCapture {
 }
 
 impl ReviewCapture {
+    pub(super) fn enrollment_preflight(&mut self, name: &str, present: bool) {
+        if let Some(merge) = &mut self.merge {
+            if let Some(copy) = merge.enrollment.iter_mut().find(|copy| copy.name == name) {
+                copy.already_in_keep |= present;
+            } else {
+                self.incomplete_baseline = true;
+            }
+        }
+    }
+
     pub(crate) fn meeting(&mut self, lib: &Library, id: &MeetingId, dir: &Path) -> Result<()> {
         if !self.meetings.contains_key(id) {
             self.meetings
@@ -540,11 +579,8 @@ impl ReviewCapture {
         self.merge = Some(MergeFiles::load(lib, request)?);
         self.exclusions(lib)?;
         for session in live_identity::list_sidecars(lib.root())? {
-            if let Some(sidecar) = live_identity::read_sidecar(lib.root(), &session)?
-                && sidecar
-                    .decisions
-                    .iter()
-                    .any(|decision| decision.person_id.as_ref() == Some(&request.source))
+            if let Some(sidecar) =
+                live_identity::read_person_sidecar(lib.root(), &session, &request.source)?
             {
                 self.sidecars.insert(session, sidecar);
             }
@@ -794,8 +830,12 @@ impl ReviewEdit {
         }
         let mut profiles = Vec::new();
         let mut models = BTreeSet::new();
-        for (id, change) in &people {
+        for (id, change) in &mut people {
             let mut profile = ProfileState::load(&lib, id)?;
+            if !redo && !self.retrying {
+                // Redo must also restore samples the confirmation worker added after the edit.
+                change.print_order.after = profile.print_order();
+            }
             for change in change.prints.values() {
                 models.extend(
                     change
@@ -808,10 +848,16 @@ impl ReviewEdit {
             change.apply(&mut profile, redo, self.retrying)?;
             profiles.push(profile);
         }
+        let store = self
+            .merge
+            .as_ref()
+            .map(|_| person_merge::enrollment_store(&lib))
+            .transpose()?;
         let copies = self
             .merge
             .as_ref()
-            .map(|merge| merge.stage(&lib, redo, self.retrying))
+            .zip(store.as_ref())
+            .map(|(merge, store)| merge.stage(&lib, store, redo, self.retrying))
             .transpose()?
             .unwrap_or_default();
         let mut sidecars = Vec::new();
@@ -842,12 +888,8 @@ impl ReviewEdit {
             }
             for session in live_identity::list_sidecars(lib.root())? {
                 if !self.sidecars.contains_key(&session)
-                    && live_identity::read_sidecar(lib.root(), &session)?.is_some_and(|sidecar| {
-                        sidecar
-                            .decisions
-                            .iter()
-                            .any(|turn| turn.person_id.as_ref() == Some(&merge.source))
-                    })
+                    && live_identity::read_person_sidecar(lib.root(), &session, &merge.source)?
+                        .is_some()
                 {
                     return Err(changed());
                 }
@@ -866,9 +908,10 @@ impl ReviewEdit {
             tx.save_voiceprints(&profile.prints)?;
             index.upsert_person(tx, person)?;
         }
-        for (path, bytes) in copies {
-            fsutil::create_dir_durable(path.parent().expect("enrollment file has a parent"))?;
-            fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))?;
+        if let Some(store) = &store {
+            for (path, bytes, present) in &copies {
+                person_merge::copy_enrollment(store, path, bytes, *present)?;
+            }
         }
         let names = self
             .merge
@@ -895,17 +938,13 @@ impl ReviewEdit {
                         .iter()
                         .filter(|line| !before.contains(line)),
                 )?;
-                super::withdraw_line_samples(tx, before, &meeting)?;
+                let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
+                super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
             }
             save_and_index(tx, index, &mut meeting)?;
             // Reindex search windows when the shown speaker or line attribution changed.
             if change.groups.is_some() || change.lines.is_some() {
-                queue.enqueue(
-                    tx,
-                    queue::VECTORS_KIND,
-                    meeting.id.as_str(),
-                    serde_json::json!({ "meeting_id": meeting.id }),
-                )?;
+                queue::request_vectors(tx, &meeting.id, None)?;
             }
         }
         for sidecar in sidecars {
@@ -917,7 +956,10 @@ impl ReviewEdit {
                 &exclusions,
             )?;
         }
-        if let Some(merge) = &self.merge {
+        if let Some((merge, store)) = self.merge.as_ref().zip(store.as_ref()) {
+            for (path, bytes, _) in &copies {
+                person_merge::copy_enrollment(store, path, bytes, true)?;
+            }
             if redo {
                 person_merge::save_merge_redirect(tx, &merge.source, &merge.keep)?;
             } else {
@@ -926,8 +968,19 @@ impl ReviewEdit {
         }
         for profile in profiles.into_iter().filter(|p| p.details.is_none()) {
             let id = profile.prints.person_id;
-            match tx.delete_person_dir(&id) {
-                Ok(()) | Err(Error::NotFound(_)) => {}
+            let listed: Vec<_> = self
+                .merge
+                .as_ref()
+                .filter(|m| redo && m.source == id)
+                .map(|m| {
+                    m.enrollment
+                        .iter()
+                        .map(|f| (f.name.clone(), f.mark.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match tx.delete_person_dir_listed(&id, &listed) {
+                Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
             index.remove_person(tx, &id)?;
@@ -939,5 +992,41 @@ impl ReviewEdit {
         }
         self.retrying = false;
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Cleanup class (merge undo): a kept enrollment file that cannot be
+    /// looked at is not "absent". Read as absent it would be recorded as a
+    /// copy the merge made, and undoing the merge would delete the kept
+    /// profile's own reading; the capture fails instead (the merge is
+    /// refused before anything changes).
+    #[test]
+    #[cfg(unix)]
+    fn a_kept_reading_that_cannot_be_checked_fails_the_merge_capture() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let keep = PersonId::parse("p-a1a1a1").unwrap();
+        let source = PersonId::parse("p-b2b2b2").unwrap();
+        let to = lib.person_dir(&keep).join("enrollment");
+        let name = crate::ops::tests::kept_enrollment(&lib, &source, b"synthetic");
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join(name), b"synthetic").unwrap();
+        let request = MergePeople {
+            keep: keep.clone(),
+            source,
+            revision: "manual-synthetic".into(),
+        };
+        // Listable, but nothing in it can be looked at.
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+        let unknown = MergeFiles::load(&lib, &request);
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unknown.err().map(|e| e.code()), Some("io"));
+        let known = MergeFiles::load(&lib, &request).unwrap();
+        assert!(known.enrollment[0].already_in_keep);
     }
 }

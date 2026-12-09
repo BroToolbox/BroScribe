@@ -1,0 +1,520 @@
+//! Read bounded result pages off the UI thread. The CLI owns embedding
+//! consent and the decision to fall back to keyword search.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use broscribe_core::index::{
+    CURSOR_MISMATCH, CURSOR_STALE, CatalogCursor, CatalogPage, CursorRequest, INVALID_CURSOR,
+    Index, IndexDatabase, MeetingHit, PageCursor, PersonSearchHit, SearchMode, SearchQuery,
+};
+use broscribe_core::{Error, Library, MeetingId};
+use chrono::{DateTime, FixedOffset};
+use serde::Deserialize;
+
+use crate::jobs::{ChildKind, CliError, CliRunner, core_user_text};
+use crate::views::library::pages::transcript_command;
+
+const PAGE_SIZE: usize = 50;
+const STALE_RESTARTS: usize = 2;
+
+#[derive(Clone, Default)]
+enum PageAfter<T> {
+    #[default]
+    First,
+    After(T),
+    Done,
+}
+
+impl<T> From<Option<T>> for PageAfter<T> {
+    fn from(cursor: Option<T>) -> Self {
+        cursor.map_or(Self::Done, Self::After)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Cursors {
+    meetings: PageAfter<PageCursor>,
+    people: PageAfter<CatalogCursor>,
+    tags: PageAfter<CatalogCursor>,
+    moments: PageAfter<String>,
+}
+
+impl Cursors {
+    pub fn has_more(&self, include_moments: bool) -> bool {
+        !matches!(self.meetings, PageAfter::Done)
+            || !matches!(self.people, PageAfter::Done)
+            || !matches!(self.tags, PageAfter::Done)
+            || (include_moments && !matches!(self.moments, PageAfter::Done))
+    }
+
+    fn done() -> Self {
+        Self {
+            meetings: PageAfter::Done,
+            people: PageAfter::Done,
+            tags: PageAfter::Done,
+            moments: PageAfter::Done,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Moment {
+    pub meeting_id: MeetingId,
+    pub meeting_title: Option<String>,
+    pub started_at: DateTime<FixedOffset>,
+    pub segment_id: u32,
+    pub speaker_name: String,
+    pub speaker_display_name: Option<String>,
+    pub start: f64,
+    pub snippet: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MatchMode {
+    Hybrid,
+    Semantic,
+    Keyword(&'static str),
+}
+
+impl MatchMode {
+    fn from_reply(mode: SearchMode, note: Option<&str>) -> Self {
+        match mode {
+            SearchMode::Hybrid => Self::Hybrid,
+            SearchMode::Semantic => Self::Semantic,
+            SearchMode::Keyword => Self::Keyword(match note {
+                Some(note) if note.contains("no text vectors yet") => {
+                    "Search by meaning needs a text index."
+                }
+                Some(note) if note.contains("model is configured") => {
+                    "Search by meaning is off in Settings."
+                }
+                Some(note) if note.contains("is not enabled; enable it") => {
+                    "The search provider is off or still needs your consent."
+                }
+                Some(note) if note.contains("model missing") || note.contains("not installed") => {
+                    "The text model needs to be downloaded."
+                }
+                Some(note) if note.contains("could not embed the query") => {
+                    "The text model couldn't process this search."
+                }
+                _ => "Search by meaning is unavailable for this search.",
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TranscriptPage {
+    mode: SearchMode,
+    note: Option<String>,
+    results: Vec<Moment>,
+    next_cursor: Option<String>,
+}
+
+pub(super) struct Batch {
+    pub meetings: Vec<MeetingHit>,
+    pub people: Vec<PersonSearchHit>,
+    pub tags: Vec<(String, u32)>,
+    pub moments: Vec<Moment>,
+    pub mode: Option<MatchMode>,
+    pub transcript_error: Option<String>,
+    pub cursors: Cursors,
+    pub replace: bool,
+}
+
+impl Batch {
+    fn new(cursors: Cursors, replace: bool) -> Self {
+        Self {
+            meetings: Vec::new(),
+            people: Vec::new(),
+            tags: Vec::new(),
+            moments: Vec::new(),
+            mode: None,
+            transcript_error: None,
+            cursors,
+            replace,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.meetings.is_empty()
+            && self.people.is_empty()
+            && self.tags.is_empty()
+            && self.moments.is_empty()
+    }
+}
+
+pub(super) enum ReadError {
+    Stale,
+    Cancelled,
+    Failed(String),
+}
+
+fn index_error(error: Error) -> ReadError {
+    if is_cursor_error(error.code()) {
+        ReadError::Stale
+    } else {
+        ReadError::Failed(core_user_text(&error))
+    }
+}
+
+fn is_cursor_error(code: &str) -> bool {
+    matches!(code, CURSOR_STALE | CURSOR_MISMATCH | INVALID_CURSOR)
+}
+
+pub(super) struct Read {
+    pub query: String,
+    pub cursors: Cursors,
+    pub replace: bool,
+    /// Number of pages to replay when rebuilding the currently presented list.
+    pub depth: usize,
+    pub cancel: Arc<AtomicBool>,
+    /// Continue metadata paging after a failed transcript page.
+    pub skip_moments: bool,
+}
+
+impl Read {
+    pub fn run(mut self, lib: &Library, cli: &CliRunner) -> Result<Batch, ReadError> {
+        self.check_cancelled()?;
+        let index = match Index::open_readonly(lib.root()) {
+            Ok(index) => index,
+            Err(error @ Error::NotFound(_)) => {
+                let database = self.check_index_health(lib)?;
+                if database == IndexDatabase::NotNeeded {
+                    return Ok(Batch::new(Cursors::done(), true));
+                }
+                return Err(index_error(error));
+            }
+            Err(error) => return Err(index_error(error)),
+        };
+        for _ in 0..=STALE_RESTARTS {
+            match self.collect(&index, cli) {
+                Ok(batch) => {
+                    // An index with pending repairs can still serve matches.
+                    // Check its health before calling a complete read empty.
+                    if batch.is_empty() {
+                        self.check_index_health(lib)?;
+                    }
+                    return Ok(batch);
+                }
+                Err(ReadError::Stale) => {
+                    self.cursors = Cursors::default();
+                    self.replace = true;
+                    self.skip_moments = false;
+                }
+                result => return result,
+            }
+        }
+        Err(ReadError::Failed(
+            "The library kept changing while it was read.".into(),
+        ))
+    }
+
+    fn check_index_health(&self, lib: &Library) -> Result<IndexDatabase, ReadError> {
+        let health = Index::health_for(lib).map_err(index_error)?;
+        self.check_cancelled()?;
+        if health.is_current() {
+            return Ok(health.database);
+        }
+        let reason = match health.database {
+            IndexDatabase::Missing => "The search index is missing.",
+            _ => "The search index needs repair.",
+        };
+        Err(ReadError::Failed(reason.into()))
+    }
+
+    fn collect(&self, index: &Index, cli: &CliRunner) -> Result<Batch, ReadError> {
+        let query = SearchQuery {
+            text: Some(self.query.clone()),
+            ..SearchQuery::default()
+        };
+        let mut batch = Batch::new(self.cursors.clone(), self.replace);
+        let count = if self.replace { self.depth } else { 1 };
+        batch.people = self.catalog_pages(&mut batch.cursors.people, count, |after| {
+            index.search_people_page(&self.query, PAGE_SIZE, after)
+        })?;
+        batch.tags = self.catalog_pages(&mut batch.cursors.tags, count, |after| {
+            index.search_tags_page(&self.query, PAGE_SIZE, after)
+        })?;
+        for _ in 0..count {
+            self.check_cancelled()?;
+            let after = match &batch.cursors.meetings {
+                PageAfter::Done => break,
+                PageAfter::First => None,
+                PageAfter::After(cursor) => Some(cursor.clone()),
+            };
+            let page = index
+                .search_meetings_page(
+                    &query,
+                    &CursorRequest {
+                        page_size: PAGE_SIZE,
+                        after,
+                        anchor: None,
+                    },
+                )
+                .map_err(index_error)?;
+            batch.meetings.extend(page.items);
+            batch.cursors.meetings = page.next_cursor.into();
+        }
+        let transcript_pages = if self.skip_moments { 0 } else { count };
+        for _ in 0..transcript_pages {
+            self.check_cancelled()?;
+            let after = match &batch.cursors.moments {
+                PageAfter::Done => break,
+                PageAfter::First => None,
+                PageAfter::After(cursor) => Some(cursor.as_str()),
+            };
+            let reply = match self.transcript_page(cli, &query, after) {
+                Ok(reply) => reply,
+                Err(error) if error.code == "cancelled" => return Err(ReadError::Cancelled),
+                Err(error) if is_cursor_error(&error.code) => return Err(ReadError::Stale),
+                Err(error) => {
+                    batch.transcript_error = Some(error.user_text());
+                    break;
+                }
+            };
+            batch.mode = Some(MatchMode::from_reply(reply.mode, reply.note.as_deref()));
+            batch.moments.extend(reply.results);
+            batch.cursors.moments = reply.next_cursor.into();
+        }
+        self.check_cancelled()?;
+        Ok(batch)
+    }
+
+    fn catalog_pages<T>(
+        &self,
+        cursor: &mut PageAfter<CatalogCursor>,
+        count: usize,
+        mut read_page: impl FnMut(Option<&CatalogCursor>) -> broscribe_core::Result<CatalogPage<T>>,
+    ) -> Result<Vec<T>, ReadError> {
+        let mut results = Vec::new();
+        for _ in 0..count {
+            self.check_cancelled()?;
+            let after = match cursor {
+                PageAfter::Done => break,
+                PageAfter::First => None,
+                PageAfter::After(cursor) => Some(&*cursor),
+            };
+            let page = read_page(after).map_err(index_error)?;
+            results.extend(page.items);
+            *cursor = page.next_cursor.into();
+        }
+        Ok(results)
+    }
+
+    fn transcript_page(
+        &self,
+        cli: &CliRunner,
+        query: &SearchQuery,
+        after: Option<&str>,
+    ) -> Result<TranscriptPage, CliError> {
+        let (args, stdin) = transcript_command(query, PAGE_SIZE, after);
+        let value = cli.run_blocking_cancellable_stdin(
+            &args,
+            ChildKind::Command,
+            stdin,
+            self.cancel.clone(),
+        )?;
+        serde_json::from_value(value)
+            .map_err(|_| CliError::new("bad_output", "The search tool's answer couldn't be read."))
+    }
+
+    fn check_cancelled(&self) -> Result<(), ReadError> {
+        if self.cancel.load(Ordering::SeqCst) {
+            Err(ReadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broscribe_core::PersonId;
+    use broscribe_core::schema::{Meeting, Person, Source, now};
+    use std::collections::HashSet;
+
+    #[test]
+    fn an_empty_search_requires_a_current_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let cli = crate::test_support::write_cli(
+            &dir.path().join("fixture"),
+            r#"cat >/dev/null; printf '%s' '{"mode":"keyword","results":[]}'"#,
+            &format!(
+                "fx_drain_stdin;fx_print {}",
+                crate::test_support::ps_str(r#"{"mode":"keyword","results":[]}"#)
+            ),
+        );
+        let cli = crate::test_support::runner(cli, library.root().into());
+        let read = |cursors, replace| {
+            Read {
+                query: "orbit".into(),
+                cursors,
+                replace,
+                depth: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                skip_moments: false,
+            }
+            .run(&library, &cli)
+        };
+        let first = || read(Cursors::default(), true);
+        assert!(first().is_ok_and(|batch| batch.is_empty()));
+
+        let meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let healthy = first().ok().unwrap();
+        assert!(healthy.is_empty() && healthy.transcript_error.is_none());
+
+        let mut changed = meeting;
+        changed.title = Some("Orbit planning".into());
+        library.write(|tx| tx.save_meeting(&changed)).unwrap();
+        assert!(
+            matches!(first(), Err(ReadError::Failed(reason)) if reason == "The search index needs repair.")
+        );
+        assert!(
+            matches!(read(healthy.cursors, false), Err(ReadError::Failed(reason)) if reason == "The search index needs repair.")
+        );
+
+        std::fs::remove_file(Index::path(library.root())).unwrap();
+        assert!(
+            matches!(first(), Err(ReadError::Failed(reason)) if reason == "The search index is missing.")
+        );
+        assert!(library.load_meeting(&changed.id).is_ok());
+    }
+
+    #[test]
+    fn reruns_stale_meeting_pages_at_the_requested_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let add = |number| {
+            let id = MeetingId::parse(&format!("m-{number:06x}")).unwrap();
+            let mut meeting = Meeting::new(id, Source::Import, now());
+            meeting.title = Some("Orbit review".into());
+            broscribe_core::ops::with_index(&library, |tx, index| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+        };
+        for number in 0..=PAGE_SIZE {
+            add(number);
+        }
+        let cli = crate::test_support::runner(dir.path().join("no-cli"), library.root().into());
+        let read = |cursors, depth, replace| Read {
+            query: "orbit".into(),
+            cursors,
+            depth,
+            replace,
+            cancel: Arc::new(AtomicBool::new(false)),
+            skip_moments: false,
+        };
+        let first = read(Cursors::default(), 1, true)
+            .run(&library, &cli)
+            .ok()
+            .unwrap();
+        assert_eq!(first.meetings.len(), PAGE_SIZE);
+        assert!(first.transcript_error.is_some());
+        add(PAGE_SIZE + 1);
+        let second = read(first.cursors, 2, false)
+            .run(&library, &cli)
+            .ok()
+            .unwrap();
+        assert!(second.replace);
+        let meetings: HashSet<_> = second.meetings.iter().map(|hit| &hit.meeting_id).collect();
+        assert_eq!(meetings.len(), second.meetings.len());
+        assert_eq!(meetings.len(), PAGE_SIZE + 2);
+    }
+
+    #[test]
+    fn catalog_pages_continue_without_transcripts_and_check_cancellation_between_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("library")).unwrap();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        meeting.tags = (0..=PAGE_SIZE).map(|n| format!("Orbit {n:03}")).collect();
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            for n in 0..=PAGE_SIZE {
+                let person = Person::new(PersonId::random(), format!("Orbit {n:03}"));
+                tx.save_person(&person)?;
+                index.upsert_person(tx, &person)?;
+            }
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let cli = crate::test_support::runner(dir.path().join("no-cli"), library.root().into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let read = |cursors, depth, replace, skip_moments| Read {
+            query: "orbit".into(),
+            cursors,
+            depth,
+            replace,
+            cancel: cancel.clone(),
+            skip_moments,
+        };
+        let first = read(Cursors::default(), 1, true, false)
+            .run(&library, &cli)
+            .ok()
+            .unwrap();
+        assert_eq!(first.people.len(), PAGE_SIZE);
+        assert_eq!(first.tags.len(), PAGE_SIZE);
+        assert!(first.transcript_error.is_some());
+        assert!(first.cursors.has_more(false));
+        let next = read(first.cursors, 2, false, true)
+            .run(&library, &cli)
+            .ok()
+            .unwrap();
+        assert!(!next.replace);
+        assert_eq!(next.people[0].name, format!("Orbit {PAGE_SIZE:03}"));
+        assert_eq!(next.tags, [(format!("Orbit {PAGE_SIZE:03}"), 1)]);
+        assert!(!next.cursors.has_more(false));
+
+        let index = Index::open_readonly(library.root()).unwrap();
+        for page_people in [true, false] {
+            cancel.store(false, Ordering::SeqCst);
+            let mut calls = 0;
+            let stopped = read(Cursors::default(), 2, true, false).catalog_pages(
+                &mut PageAfter::First,
+                2,
+                |after| {
+                    let next_cursor = if page_people {
+                        index
+                            .search_people_page("orbit", PAGE_SIZE, after)?
+                            .next_cursor
+                    } else {
+                        index
+                            .search_tags_page("orbit", PAGE_SIZE, after)?
+                            .next_cursor
+                    };
+                    assert!(next_cursor.is_some());
+                    calls += 1;
+                    cancel.store(true, Ordering::SeqCst);
+                    Ok(CatalogPage {
+                        items: vec![()],
+                        next_cursor,
+                    })
+                },
+            );
+            assert!(matches!(stopped, Err(ReadError::Cancelled)));
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn transcript_fallback_reasons_are_safe() {
+        let note = "keyword search only: the text model could not embed the query (/private/data)";
+        assert_eq!(
+            MatchMode::from_reply(SearchMode::Keyword, Some(note)),
+            MatchMode::Keyword("The text model couldn't process this search.")
+        );
+    }
+}

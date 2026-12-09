@@ -11,6 +11,8 @@ use crate::schema::{
 };
 use crate::{Library, MeetingId, PersonId, SpeakerId};
 
+mod meeting_rows;
+
 const ANA: &str = "p-a1a1a1";
 const BRUNO: &str = "p-b2b2b2";
 const CAIO: &str = "p-c3c3c3";
@@ -169,6 +171,88 @@ fn reader(lib: &Library) -> Index {
     Index::open_readonly(lib.root()).unwrap()
 }
 
+#[test]
+fn catalog_pages_match_whole_folded_words_and_keep_stable_order() {
+    let tmp = TempDir::new().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut first = Person::new(pid(ANA), "Míra Vale");
+    first.aliases.push("São".into());
+    first.emails.push("mira@example.test".into());
+    let mut second = first.clone();
+    second.id = pid(BRUNO);
+    let mut partial = first.clone();
+    partial.id = pid(CAIO);
+    partial.aliases = vec!["Saola".into()];
+    let [mut a, mut b]: [Meeting; 2] = meetings().try_into().unwrap();
+    a.tags = vec![
+        "Orbit Café".into(),
+        "Orbit-Café follow-up".into(),
+        "Orbital Cafe".into(),
+    ];
+    b.tags = vec!["orbit café".into()];
+    crate::ops::with_index(&lib, |tx, index| {
+        for person in [&second, &partial, &first] {
+            tx.save_person(person)?;
+            index.upsert_person(tx, person)?;
+        }
+        for meeting in [&a, &b] {
+            tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+            index.upsert_meeting(tx, meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let index = reader(&lib);
+    let people = index
+        .search_people_page("SAO example míra", 1, None)
+        .unwrap();
+    assert_eq!(people.items[0].id, first.id);
+    let after = people.next_cursor.as_ref();
+    assert!(after.is_some());
+    let next = index
+        .search_people_page("mira, example sao", 1, after)
+        .unwrap();
+    assert_eq!(next.items[0].id, second.id);
+    assert!(next.next_cursor.is_none());
+    assert!(
+        matches!(index.search_people_page("garden", 1, after), Err(error) if error.code() == CURSOR_MISMATCH)
+    );
+    assert!(
+        index
+            .search_people_page("mira exam", 1, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    let tags = index.search_tags_page("ORBIT cafe", 1, None).unwrap();
+    assert_eq!(tags.items, [("Orbit Café".into(), 2)]);
+    let after_tag = tags.next_cursor.as_ref();
+    assert!(after_tag.is_some());
+    let next = index.search_tags_page("orbit cafe", 1, after_tag).unwrap();
+    assert_eq!(next.items, [("Orbit-Café follow-up".into(), 1)]);
+    assert!(next.next_cursor.is_none());
+    assert!(
+        index
+            .search_tags_page("!", 1, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(index.search_tags_page("orbit", 0, None).is_err());
+
+    rebuild(&lib);
+    assert!(matches!(
+        index.search_people_page("SAO example míra", 1, after),
+        Err(error) if error.code() == CURSOR_STALE
+    ));
+    assert!(matches!(
+        index.search_tags_page("ORBIT cafe", 1, after_tag),
+        Err(error) if error.code() == CURSOR_STALE
+    ));
+}
+
 fn text(t: &str) -> SearchQuery {
     SearchQuery {
         text: Some(t.into()),
@@ -266,15 +350,18 @@ fn rebuild_from_files_equals_incremental_state() {
     assert!(report.skipped.is_empty());
     assert_eq!(snapshot(&reader(&lib)), incremental);
 
-    // Speaker names are the ones meeting.md shows.
+    // Search displays the same names as meeting.md.
     let lookup = lib.people_lookup().unwrap();
     let all = reader(&lib).search(&SearchQuery::default()).unwrap();
     assert_eq!(all.len(), 6);
     for hit in &all {
         let m = lib.load_meeting(&hit.meeting_id).unwrap();
-        assert_eq!(hit.speaker_name, speaker_label(&m, hit.speaker_id, &lookup));
+        assert_eq!(
+            hit.display_speaker_name(),
+            speaker_label(&m, hit.speaker_id, &lookup)
+        );
     }
-    let names: Vec<&str> = all.iter().map(|h| h.speaker_name.as_str()).collect();
+    let names: Vec<_> = all.iter().map(|h| h.speaker_name.as_str()).collect();
     assert_eq!(
         names,
         [
@@ -338,7 +425,7 @@ fn person_changes_and_removals_stay_consistent_with_rebuild() {
     rebuild(&lib);
     assert_eq!(snapshot(&reader(&lib)), incremental);
 
-    // A removed person's speakers fall back to "Speaker N".
+    // A removed person's speakers fall back to "Voice N".
     lib.write(|tx| {
         tx.delete_person_dir(&pid(CAIO))?;
         assert!(idx.remove_person(tx, &pid(CAIO))?);
@@ -354,6 +441,7 @@ fn person_changes_and_removals_stay_consistent_with_rebuild() {
         })
         .unwrap();
     assert_eq!(hits[0].speaker_name, "Speaker 1");
+    assert_eq!(hits[0].display_speaker_name(), "Voice 1");
     assert!(idx.search_meetings(&text("bruno")).unwrap().is_empty());
     let incremental = snapshot(&idx);
     rebuild(&lib);
@@ -394,6 +482,68 @@ fn person_filter_by_id_name_alias_and_email() {
     assert_eq!(
         meeting_keys(&idx.search_meetings(&person(BRUNO)).unwrap()),
         [M2, M1]
+    );
+}
+
+#[test]
+fn fractional_search_dates_use_instants_for_bounds_order_and_cursors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let mut idx = Index::open(lib.root()).unwrap();
+    let mut fixture = meetings();
+    fixture[0].started_at = ts("1970-01-01T01:01:40.100000001+01:00");
+    fixture[1].started_at = ts("1969-12-31T23:01:40.100000002-01:00");
+    lib.write(|tx| {
+        for meeting in &fixture {
+            tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+            idx.upsert_meeting(tx, meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    check_fractional_search_dates(&idx);
+    drop(idx);
+    downgrade_to_v11(&lib);
+    let legacy = Index::open_unmigrated(lib.root()).unwrap();
+    assert_eq!(legacy.version, 11);
+    check_fractional_search_dates(&legacy);
+    drop(legacy);
+    let upgraded = Index::open_readonly(lib.root()).unwrap();
+    assert_eq!(upgraded.version, INDEX_SCHEMA_VERSION);
+    check_fractional_search_dates(&upgraded);
+}
+
+fn check_fractional_search_dates(idx: &Index) {
+    let cut = ts("1970-01-01T00:01:40.100000002Z");
+    let since = SearchQuery {
+        since: Some(cut),
+        ..Default::default()
+    };
+    let until = SearchQuery {
+        until: Some(cut),
+        ..Default::default()
+    };
+    assert_eq!(meeting_keys(&idx.search_meetings(&since).unwrap()), [M2]);
+    assert_eq!(meeting_keys(&idx.search_meetings(&until).unwrap()), [M1]);
+    assert_eq!(idx.search(&since).unwrap().len(), 2);
+    assert_eq!(idx.search(&until).unwrap().len(), 4);
+
+    let q = SearchQuery {
+        since: Some(ts("1970-01-01T00:01:40.100000001Z")),
+        ..Default::default()
+    };
+    let first = idx
+        .search_meetings_page(&q, &CursorRequest::first(1))
+        .unwrap();
+    assert_eq!(meeting_keys(&first.items), [M2]);
+    let next = CursorRequest::after(first.next_cursor.unwrap(), 1);
+    let second = idx.search_meetings_page(&q, &next).unwrap();
+    assert_eq!(meeting_keys(&second.items), [M1]);
+    assert_eq!(
+        idx.search_meetings_page(&since, &next).unwrap_err().code(),
+        CURSOR_MISMATCH
     );
 }
 
@@ -743,10 +893,39 @@ fn downgrade_to_v7(lib: &Library) {
 /// Turns the index back into the version-8 layout (before people's hues),
 /// keeping its other rows.
 fn downgrade_to_v8(lib: &Library) {
+    downgrade_to_v9(lib);
     let conn = Connection::open(Index::path(lib.root())).unwrap();
     conn.execute_batch(
         "ALTER TABLE people DROP COLUMN hue;
          UPDATE meta SET value = '8' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+}
+
+fn downgrade_to_v9(lib: &Library) {
+    downgrade_to_v11(lib);
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE speakers DROP COLUMN review_evidence;
+         ALTER TABLE speakers DROP COLUMN check_evidence;
+         ALTER TABLE meetings DROP COLUMN has_live_review;
+         ALTER TABLE meetings DROP COLUMN has_live_naming;
+         ALTER TABLE meetings DROP COLUMN review_audio;
+         ALTER TABLE meetings DROP COLUMN provisional_session_id;
+         UPDATE meta SET value = '9' WHERE key = 'schema_version';",
+    )
+    .unwrap();
+}
+
+fn downgrade_to_v11(lib: &Library) {
+    let conn = Connection::open(Index::path(lib.root())).unwrap();
+    conn.execute_batch(
+        "DROP INDEX meetings_started;
+         ALTER TABLE meetings DROP COLUMN started_unix;
+         ALTER TABLE meetings ADD COLUMN started_unix INTEGER NOT NULL DEFAULT 0;
+         UPDATE meetings SET started_unix = unixepoch(substr(started_at, 1, 19) || substr(started_at, -6));
+         CREATE INDEX meetings_started ON meetings(started_unix);
+         UPDATE meta SET value = '11' WHERE key = 'schema_version';",
     )
     .unwrap();
 }
@@ -784,9 +963,8 @@ fn hues_come_from_the_files_and_survive_a_rebuild() {
     assert_eq!(hues(&idx), stored);
 }
 
-/// Layout 8 had no hues: the upgrade adds the column in place, without
-/// asking for a rebuild, and every person reads with the hue their file
-/// gives (derived from the ID, since no file held one before).
+/// Layout 8 had no hues: the upgrade adds the column in place and derives
+/// the legacy hue from the ID. Only the later Review projection needs a rebuild.
 #[test]
 fn version_8_index_gains_hues_in_place() {
     let (_tmp, lib) = setup();
@@ -796,7 +974,7 @@ fn version_8_index_gains_hues_in_place() {
     drop(idx);
     idx = Index::open(lib.root()).unwrap();
     assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    assert!(!schema::rebuild_required(&idx.conn).unwrap());
+    assert!(!schema::relations_rebuild_required(&idx.conn).unwrap());
     let after = idx.list_people().unwrap();
     for person in &after {
         assert_eq!(person.hue, crate::schema::derived_hue(&person.id));
@@ -819,6 +997,9 @@ fn read_only_version_8_index_lists_people_with_derived_hues() {
     assert_eq!(version, 8);
     let index = Index {
         conn,
+        lib_root: lib.root().to_owned(),
+        review_config: crate::config::Config::default(),
+        enrichment_name_style: crate::render::NameStyle::Raw,
         read_only: true,
         vectors: false,
         version,
@@ -1413,6 +1594,30 @@ fn pending(lib: &Library) -> IndexHealth {
 }
 
 #[test]
+fn confirmed_index_repair_allows_completed_work_and_refuses_new_revisions() {
+    let (_tmp, lib) = setup();
+    let approved = lib.admit(|| Index::repair_scope(&lib)).unwrap();
+    let mut m1 = lib.load_meeting(&mid(M1)).unwrap();
+    crate::ops::with_index(&lib, |tx, index| {
+        tx.save_meeting(&m1)?;
+        index.upsert_meeting(tx, &m1)
+    })
+    .unwrap();
+    assert!(approved.check(&Index::repair_scope(&lib).unwrap()).unwrap());
+
+    m1.title = Some("Synthetic title after admission".into());
+    lib.write(|tx| tx.save_meeting(&m1)).unwrap();
+    let error = approved
+        .check(&Index::repair_scope(&lib).unwrap())
+        .unwrap_err();
+    assert_eq!(error.code(), crate::confirmation::CHANGED_CODE);
+    assert_eq!(
+        error.to_string(),
+        "Meeting files changed since the preview."
+    );
+}
+
+#[test]
 fn canonical_saves_stay_pending_until_their_index_update() {
     let (_tmp, lib) = setup();
     // `setup` saved people and meetings without indexing them.
@@ -1421,7 +1626,7 @@ fn canonical_saves_stay_pending_until_their_index_update() {
     assert_eq!(listed.people.len(), 3);
     assert!(!listed.rebuild);
 
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!((report.meetings, report.people, report.removed), (2, 3, 0));
     assert!(report.skipped.is_empty() && report.rebuilt.is_none());
     assert!(pending(&lib).is_current());
@@ -1453,7 +1658,7 @@ fn canonical_saves_stay_pending_until_their_index_update() {
             .unwrap()
             .is_empty()
     );
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!(report.meetings, 1);
     assert!(pending(&lib).is_current());
     assert_eq!(
@@ -1482,21 +1687,21 @@ fn canonical_saves_stay_pending_until_their_index_update() {
     })
     .unwrap();
     assert_eq!(pending(&lib).meetings, BTreeSet::from([mid(M1)]));
-    lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    lib.write(Index::repair_pending).unwrap();
 
     // A listed meeting whose folder is gone loses its rows.
     let m2 = lib.load_meeting(&mid(M2)).unwrap();
     let dir2 = lib.meeting_dir(&mid(M2)).unwrap();
     lib.write(|tx| tx.save_meeting(&m2)).unwrap();
     fs::remove_dir_all(&dir2).unwrap();
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!(report.removed, 1);
     assert_eq!(reader(&lib).meeting_ids().unwrap(), vec![mid(M1)]);
 
     // An unreadable list asks for, and gets, a full rebuild.
     fs::write(lib.root().join(paths::INDEX_DIR).join(PENDING_REPAIR), b"{").unwrap();
     assert!(pending(&lib).rebuild);
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!(report.rebuilt.map(|r| r.meetings), Some(1));
     assert!(pending(&lib).is_current());
 }
@@ -1524,7 +1729,7 @@ fn a_rebuild_keeps_what_it_could_not_read_pending_until_indexed() {
     let mut expected = vec![meeting_json.clone(), person_md.clone()];
     expected.sort();
     for _ in 0..3 {
-        let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+        let report = lib.write(Index::repair_pending).unwrap();
         let rebuilt = report.rebuilt.expect("a rebuild");
         assert_eq!((rebuilt.meetings, rebuilt.people), (1, 2));
         let mut skipped: Vec<PathBuf> = rebuilt.skipped.into_iter().map(|s| s.path).collect();
@@ -1545,7 +1750,7 @@ fn a_rebuild_keeps_what_it_could_not_read_pending_until_indexed() {
 
     fs::write(&meeting_json, &saved_meeting).unwrap();
     fs::write(&person_md, &saved_person).unwrap();
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     let rebuilt = report.rebuilt.unwrap();
     assert_eq!((rebuilt.meetings, rebuilt.people), (2, 3));
     assert!(rebuilt.skipped.is_empty());
@@ -1573,7 +1778,7 @@ fn a_skipped_file_is_indexed_by_the_identity_it_holds() {
     fs::write(&meeting_json, "{ not json").unwrap();
     fs::write(&person_md, "not a person").unwrap();
     fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
-    lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    lib.write(Index::repair_pending).unwrap();
     assert!(pending(&lib).rebuild);
 
     // Readable again, with no write listing them: the meeting under an ID
@@ -1586,7 +1791,7 @@ fn a_skipped_file_is_indexed_by_the_identity_it_holds() {
     let ana_md = fs::read(lib.person_dir(&pid(ANA)).join(paths::PERSON_MD)).unwrap();
     fs::write(&person_md, ana_md).unwrap();
     for _ in 0..2 {
-        let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+        let report = lib.write(Index::repair_pending).unwrap();
         let skipped = match report.rebuilt {
             Some(rebuilt) => rebuilt.skipped,
             None => report.skipped,
@@ -1605,7 +1810,7 @@ fn a_skipped_file_is_indexed_by_the_identity_it_holds() {
     }
 
     fs::write(&person_md, &saved_person).unwrap();
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!(report.people, 1);
     assert!(pending(&lib).is_current());
     assert_eq!(
@@ -1622,7 +1827,7 @@ fn a_skipped_file_is_indexed_by_the_identity_it_holds() {
 #[test]
 fn a_rebuild_interrupted_before_its_commit_keeps_what_it_skipped_listed() {
     let (_tmp, lib) = setup();
-    lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    lib.write(Index::repair_pending).unwrap();
     assert!(pending(&lib).is_current());
     let meeting_json = lib.meeting_dir(&mid(M2)).unwrap();
     let meeting_json = meeting_json.join(paths::MEETING_JSON);
@@ -1652,7 +1857,7 @@ fn a_rebuild_interrupted_before_its_commit_keeps_what_it_skipped_listed() {
 
     conn.execute_batch("DROP TRIGGER interrupt").unwrap();
     drop(conn);
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     let rebuilt = report.rebuilt.unwrap();
     assert_eq!((rebuilt.meetings, rebuilt.skipped.len()), (1, 2));
     broken(&lib);
@@ -1660,7 +1865,7 @@ fn a_rebuild_interrupted_before_its_commit_keeps_what_it_skipped_listed() {
 
     fs::write(&meeting_json, &saved_meeting).unwrap();
     fs::write(&person_md, &saved_person).unwrap();
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert!(report.rebuilt.is_some_and(|r| r.skipped.is_empty()));
     assert!(pending(&lib).is_current());
     assert_eq!(reader(&lib).meeting_ids().unwrap(), vec![mid(M2), mid(M1)]);
@@ -1673,7 +1878,7 @@ fn a_rebuild_interrupted_before_its_commit_keeps_what_it_skipped_listed() {
 #[test]
 fn a_rebuild_keeps_asking_for_itself_while_it_skips_a_meeting_folder() {
     let (_tmp, lib) = setup();
-    lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    lib.write(Index::repair_pending).unwrap();
     let dir1 = lib.meeting_dir(&mid(M1)).unwrap();
     let name = dir1.file_name().unwrap().to_str().unwrap().to_owned();
     let duplicate = fs::read(dir1.join(paths::MEETING_JSON)).unwrap();
@@ -1696,12 +1901,12 @@ fn a_rebuild_keeps_asking_for_itself_while_it_skips_a_meeting_folder() {
         // `broscribe index rebuild`, then the repairs that follow.
         check(rebuild(&lib));
         for _ in 0..2 {
-            let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+            let report = lib.write(Index::repair_pending).unwrap();
             check(report.rebuilt.expect("only a rebuild reads the folder"));
         }
 
         fs::remove_dir_all(&extra).unwrap();
-        let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+        let report = lib.write(Index::repair_pending).unwrap();
         assert!(report.rebuilt.is_some_and(|r| r.skipped.is_empty()));
         assert!(pending(&lib).is_current());
     }
@@ -1742,7 +1947,7 @@ fn health_needs_a_database_that_answers_searches() {
     assert!(empty.is_current(), "{empty:?}");
     assert_eq!(tree(tmp.path()), before, "the verdict creates nothing");
     assert!(!Index::path(tmp.path()).exists());
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert_eq!(report, RepairReport::default());
     assert_eq!(pending(&lib).database, IndexDatabase::Ready);
 
@@ -1754,7 +1959,7 @@ fn health_needs_a_database_that_answers_searches() {
     assert!(!index_dir.exists());
 
     let (_tmp, lib) = setup();
-    lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    lib.write(Index::repair_pending).unwrap();
     let healthy = pending(&lib);
     assert_eq!(healthy.database, IndexDatabase::Ready);
     assert!(healthy.is_current(), "{healthy:?}");
@@ -1804,7 +2009,7 @@ fn health_needs_a_database_that_answers_searches() {
         }
         assert!(Index::open_readonly(lib.root()).is_err());
 
-        let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+        let report = lib.write(Index::repair_pending).unwrap();
         assert_eq!(report.rebuilt.map(|r| (r.meetings, r.people)), Some((2, 3)));
         let repaired = pending(&lib);
         assert_eq!(repaired.database, IndexDatabase::Ready);
@@ -1936,6 +2141,33 @@ fn metadata_only_upserts_keep_the_transcript_rows() {
 }
 
 #[test]
+fn search_formats_legacy_numbered_labels_without_renaming_people() {
+    let (_tmp, lib) = setup();
+    let mut idx = index_incrementally(&lib);
+    let mut person = people().remove(0);
+    person.name = "Speaker 2".into();
+    lib.write(|tx| {
+        tx.save_person(&person)?;
+        idx.upsert_person(tx, &person)
+    })
+    .unwrap();
+    Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE speakers SET label = 'Speaker 2' WHERE meeting_id = ?1 AND speaker_id = 'S2'",
+            [M1],
+        )
+        .unwrap();
+
+    let unnamed = idx.search(&text("what about the budget")).unwrap();
+    assert_eq!(unnamed[0].speaker_name, "Speaker 2");
+    assert_eq!(unnamed[0].display_speaker_name(), "Voice 2");
+    let named = idx.search(&text("café")).unwrap();
+    assert_eq!(named[0].speaker_name, "Speaker 2");
+    assert_eq!(named[0].display_speaker_name(), "Speaker 2");
+}
+
+#[test]
 fn unnamed_mic_speakers_show_their_label_in_search_and_actions() {
     let (_tmp, lib) = setup();
     let mut m2 = meetings().remove(1);
@@ -1955,7 +2187,10 @@ fn unnamed_mic_speakers_show_their_label_in_search_and_actions() {
     ];
     let mut idx = Index::open(lib.root()).unwrap();
     let lookup = lib.people_lookup().unwrap();
-    for (setup, label) in [(None, "Unknown (mic)"), (Some("in_person"), "Speaker 4")] {
+    for (setup, label, machine, display) in [
+        (None, "Unknown (mic)", "Unknown (mic)", "Voice 4 (mic)"),
+        (Some("in_person"), "Voice 4", "Speaker 4", "Voice 4"),
+    ] {
         m2.setup = setup.map(str::to_owned);
         lib.write(|tx| {
             tx.save_meeting(&m2)?;
@@ -1969,7 +2204,8 @@ fn unnamed_mic_speakers_show_their_label_in_search_and_actions() {
         for index in [&idx, &reader(&lib)] {
             let hits = index.search(&text("microphone")).unwrap();
             assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].speaker_name, label);
+            assert_eq!(hits[0].speaker_name, machine);
+            assert_eq!(hits[0].display_speaker_name(), display);
             let actions = index.list_actions(&ActionQuery::default()).unwrap();
             assert_eq!(actions.len(), 1);
             assert_eq!(actions[0].owner.as_deref(), Some(label));
@@ -1992,14 +2228,13 @@ fn layout_6_upgrade_is_marked_for_rebuild_until_one_runs() {
     downgrade_to_v6(&lib);
     assert!(pending(&lib).rebuild, "an older layout needs a rebuild");
 
-    // A reader upgrades it in place. Its old rows still say `Speaker 4`,
+    // A reader upgrades it in place. The old rows lack the mic label,
     // and the index says they are not current.
     let idx = reader(&lib);
     assert_eq!(idx.version, INDEX_SCHEMA_VERSION);
-    assert_eq!(
-        idx.search(&text("microphone")).unwrap()[0].speaker_name,
-        "Speaker 4"
-    );
+    let old = idx.search(&text("microphone")).unwrap();
+    assert_eq!(old[0].speaker_name, "Speaker 4");
+    assert_eq!(old[0].display_speaker_name(), "Voice 4");
     drop(idx);
     assert!(pending(&lib).rebuild, "upgraded rows are not current");
     // Indexing another meeting does not make the old rows current.
@@ -2007,7 +2242,7 @@ fn layout_6_upgrade_is_marked_for_rebuild_until_one_runs() {
         .unwrap();
     assert!(pending(&lib).rebuild);
 
-    let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+    let report = lib.write(Index::repair_pending).unwrap();
     assert!(report.rebuilt.is_some());
     assert!(pending(&lib).is_current());
     assert_eq!(

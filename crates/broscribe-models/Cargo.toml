@@ -29,6 +29,7 @@ ureq.workspace = true
 whisper-rs.workspace = true
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 broscribe-platform-native.workspace = true
 
 [lints]

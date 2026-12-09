@@ -68,8 +68,9 @@ fn the_native_channel_round_trips_stable_jump_list_commands() {
     let app = answering(requests, handled);
     let client = NativeInstanceChannel::new(dir.path());
     for command in [
-        DockCommand::StartRecording,
-        DockCommand::StopRecording,
+        DockCommand::StartRecording(41),
+        DockCommand::StopRecording(u64::MAX),
+        DockCommand::RefreshRecordingMenu,
         DockCommand::ShowRecordingControls,
         DockCommand::ReviewQueue,
     ] {

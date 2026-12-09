@@ -49,6 +49,11 @@ pub enum Error {
     Inference(String),
     #[error("lease lost: {0}")]
     LeaseLost(String),
+    #[error("Voice samples for profile {person_id} changed or are unavailable since the preview.")]
+    IdentityRepairPreviewChanged {
+        person_id: crate::PersonId,
+        person_name: Option<String>,
+    },
     /// A known service failure whose stable code must survive CLI/IPC translation.
     #[error("{message}")]
     Service { code: &'static str, message: String },
@@ -78,6 +83,7 @@ impl Error {
             Error::Decode(_) => "decode",
             Error::Inference(_) => "inference",
             Error::LeaseLost(_) => "lease_lost",
+            Error::IdentityRepairPreviewChanged { .. } => crate::confirmation::CHANGED_CODE,
             Error::Service { code, .. } => code,
             Error::Internal(_) => "internal",
         }

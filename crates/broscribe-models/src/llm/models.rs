@@ -14,10 +14,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::agent_cli::check_consent;
-use super::detect::{SearchPaths, probe};
+use super::detect::{SearchPaths, probe_with_approval};
 use super::http::get_models;
+use super::process::PromptApproval;
 use super::registry::{ModelListFormat, ProviderEntry};
 use crate::execution::ExecutionContext;
+use crate::outbound::{OutboundProvider, RequestScope};
 
 /// Time allowed for `GET /models` (agent CLIs use the 30 s probe timeout).
 const HTTP_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,12 +61,35 @@ pub struct ModelList {
 /// non-LLM providers; `api_key` is the stored key of an HTTP provider. A
 /// listing command runs as a contained tree and a `/models` request uses the
 /// context's trust (HTTPS refused before connecting without OS roots).
-pub fn list_models(
+pub fn list_models_scoped(
     entry: &ProviderEntry,
     config: &ProviderConfig,
     search: &SearchPaths,
     api_key: Option<String>,
     execution: &ExecutionContext,
+    provider: &OutboundProvider,
+) -> Result<ModelList> {
+    list_models_impl(entry, config, search, api_key, execution, Some(provider))
+}
+
+#[cfg(test)]
+fn list_models(
+    entry: &ProviderEntry,
+    config: &ProviderConfig,
+    search: &SearchPaths,
+    api_key: Option<String>,
+    execution: &ExecutionContext,
+) -> Result<ModelList> {
+    list_models_impl(entry, config, search, api_key, execution, None)
+}
+
+fn list_models_impl(
+    entry: &ProviderEntry,
+    config: &ProviderConfig,
+    search: &SearchPaths,
+    api_key: Option<String>,
+    execution: &ExecutionContext,
+    provider: Option<&OutboundProvider>,
 ) -> Result<ModelList> {
     check_consent(entry, config)?;
     entry.require_llm()?;
@@ -74,10 +99,23 @@ pub fn list_models(
             models: Vec::new(),
         });
     };
+    let scope = RequestScope::Direct;
+    let approval = PromptApproval {
+        provider,
+        model: None,
+        scope: provider.map(|_| &scope),
+    };
     let id = &entry.id;
     let parse_err = |why: String| Error::Schema(format!("{id}: model list: {why}"));
     if listing.format == ModelListFormat::OpenaiModels {
-        let text = get_models(entry, config, api_key, HTTP_LIST_TIMEOUT, execution)?;
+        let text = get_models(
+            entry,
+            config,
+            api_key,
+            HTTP_LIST_TIMEOUT,
+            execution,
+            &approval,
+        )?;
         let models = parse_openai_models(&text).map_err(parse_err)?;
         return Ok(ModelList {
             source: ModelSource::Api,
@@ -88,7 +126,7 @@ pub fn list_models(
     let path = search
         .find(binary)
         .ok_or_else(|| Error::NotFound(format!("{id}: `{binary}` was not found")))?;
-    let text = probe(&path, &listing.args, search, execution)
+    let text = probe_with_approval(&path, &listing.args, search, execution, Some(&approval))
         .map_err(|why| Error::Inference(format!("{id}: listing models: {why}")))?;
     let (source, models) = match listing.format {
         ModelListFormat::CodexJson => (ModelSource::Cli, parse_codex_json(&text)),

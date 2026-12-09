@@ -572,7 +572,7 @@ impl<'a> Updater<'a> {
                 ),
             ));
         }
-        file.sync_all().map_err(|e| Error::io_at(&download, e))?;
+        broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(&download, e))?;
         drop(file);
         self.check_location(&installation.root)?;
         self.check_location(staging)?;
@@ -761,15 +761,8 @@ impl<'a> Updater<'a> {
         journal.preserved_files = self.platform.preserved_files(&root)?;
         cancel.check()?;
         lease.confirm()?;
-        journal.phase = Phase::Swapping;
-        journal.fence = Some(lease.fence());
-        journal.owner_pid = std::process::id();
-        journal.updated_at = Utc::now();
-        self.state.write_journal(&journal, self.platform)?;
         if let Err(error) = self.verify_inventory(&journal, &incoming, cancel) {
             if cancel.check().is_err() {
-                journal.phase = Phase::Staged;
-                self.state.write_journal(&journal, self.platform)?;
                 return Err(error);
             }
             return self.discard_changed_stage(&journal, error);
@@ -788,12 +781,15 @@ impl<'a> Updater<'a> {
             if !journal.preserved_files.is_empty() {
                 return self.discard_changed_stage(&journal, error);
             }
-            journal.phase = Phase::Staged;
-            self.state.write_journal(&journal, self.platform)?;
             return Err(error);
         }
         self.reject_superseded_stage(&journal)?;
         let previous = journal.previous();
+        journal.phase = Phase::Swapping;
+        journal.fence = Some(lease.fence());
+        journal.owner_pid = std::process::id();
+        journal.updated_at = Utc::now();
+        self.state.write_journal(&journal, self.platform)?;
         if let Err(error) = self.swap_in(&root, &incoming, &previous) {
             self.restore(&mut journal)?;
             return Err(error);
@@ -1321,7 +1317,7 @@ impl<'a> Updater<'a> {
                 .open(&destination)
                 .map_err(|e| Error::io_at(&destination, e))?;
             std::io::copy(&mut input, &mut output)
-                .and_then(|_| output.sync_all())
+                .and_then(|_| broscribe_core::fsutil::sync_file(&output))
                 .map_err(|e| Error::io_at(&destination, e))?;
         }
         if !journal.preserved_files.is_empty() {

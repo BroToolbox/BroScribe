@@ -10,7 +10,10 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use broscribe_core::paths::{INDEX_DB, INDEX_DIR, PEOPLE_DIR};
+use broscribe_core::activity::CleanupReceipt;
+use broscribe_core::cleanup::PENDING_FILE;
+use broscribe_core::paths::{INDEX_DB, INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
+use broscribe_core::queue::JOB_JSON;
 
 use crate::{Error, Result};
 
@@ -39,9 +42,9 @@ pub trait WatchHandle: Send {
 
 /// Maps raw changed paths to the library items views refresh.
 ///
-/// Ignored: the library lock, queue file writes (including lease heartbeats),
-/// other index files, and paths outside meeting folders and people. Queue job
-/// directory creation/removal is reported as `.queue` to wake idle workers.
+/// Queue job directory creation/removal is reported as `.queue` to wake idle
+/// workers. Replacements of job.json keep that path so Activity can refresh
+/// without waking the scheduler for every lease heartbeat.
 #[derive(Clone, Debug)]
 pub struct LibraryChangeFilter {
     root: PathBuf,
@@ -81,8 +84,20 @@ impl LibraryChangeFilter {
             .collect::<Option<_>>()?;
         match parts.as_slice() {
             [first, ..] if *first == PEOPLE_DIR => Some(self.root.join(PEOPLE_DIR)),
-            [".queue", job] if !job.starts_with('.') => Some(self.root.join(".queue")),
+            // Pending removals (Activity's "needs attention" rows), written
+            // and removed by any process.
+            [file] if *file == PENDING_FILE => Some(self.root.join(PENDING_FILE)),
+            [QUEUE_DIR, job] if !job.starts_with('.') => Some(self.root.join(QUEUE_DIR)),
+            [QUEUE_DIR, job, JOB_JSON] if !job.starts_with('.') => {
+                Some(self.root.join(QUEUE_DIR).join(job).join(JOB_JSON))
+            }
+            [CleanupReceipt::DIR, file] if CleanupReceipt::file_profile(file).is_some() => {
+                Some(self.root.join(CleanupReceipt::DIR).join(file))
+            }
             [dir, file] if *dir == INDEX_DIR => {
+                if CleanupReceipt::file_profile(file).is_some() {
+                    return Some(self.root.join(INDEX_DIR).join(file));
+                }
                 let db = Path::new(INDEX_DB).file_name()?.to_str()?;
                 let base = file
                     .strip_suffix("-wal")
@@ -236,7 +251,7 @@ mod tests {
         );
         for ignored in [
             ".lock",
-            ".queue/j-1/job.json",
+            ".queue/j-1/lease.tmp",
             ".queue",
             ".index/other.tmp",
             "2026",
@@ -247,6 +262,22 @@ mod tests {
             assert_eq!(f.classify(&root.join(ignored)), None, "{ignored}");
         }
         assert_eq!(f.classify(Path::new("/elsewhere/2026/11/x")), None);
+        // R20B-2: the pending removals (Activity's rows), written and
+        // removed by any process, reach the app.
+        assert_eq!(
+            f.classify(&root.join(PENDING_FILE)),
+            Some(root.join(PENDING_FILE))
+        );
+    }
+
+    #[test]
+    fn r55_cleanup_receipt_changes_reach_activity() {
+        let filter = LibraryChangeFilter::new(Path::new("/lib"));
+        let receipt = PathBuf::from(format!(
+            "/lib/.index/cleanup-receipt-future-kind-{}.json",
+            "a".repeat(64)
+        ));
+        assert_eq!(filter.classify(&receipt), Some(receipt));
     }
 
     #[test]
@@ -258,7 +289,7 @@ mod tests {
         );
         assert_eq!(
             filter.classify(Path::new("/lib/.queue/j-123/job.json")),
-            None
+            Some("/lib/.queue/j-123/job.json".into())
         );
         assert_eq!(filter.classify(Path::new("/lib/.queue/.lock")), None);
     }
@@ -289,12 +320,12 @@ mod tests {
                 PathBuf::from("/lib/people")
             ]
         );
-        s.send(RawChange::Path("/lib/.queue/j/job.json".into()))
-            .unwrap();
+        let record = PathBuf::from("/lib/.queue/j/job.json");
+        s.send(RawChange::Path(record.clone())).unwrap();
         s.send(RawChange::Rescan).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            vec![PathBuf::from("/lib")]
+            vec![PathBuf::from("/lib"), record]
         );
         drop(s);
         deb.shutdown();

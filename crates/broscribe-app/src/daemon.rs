@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use broscribe_core::maintenance::{Mode, ModeLease};
 use broscribe_ipc::live::LiveSnapshot;
 use broscribe_ipc::{AgentPing, AgentReadiness};
-use broscribe_ipc::{Call, Event, IpcError, RecordingStatus};
+use broscribe_ipc::{Call, CaptureWarning, DaemonState, Event, IpcError, RecordingStatus};
 use broscribe_platform_native::ipc::{CallError, Client, DEFAULT_TIMEOUT, Endpoint, Subscription};
 use futures::channel::oneshot;
 use gpui::{
@@ -265,7 +265,7 @@ impl Render for LiveMeters {
     /// The two tracks as separate labelled meters (never one combined meter),
     /// each named by its level in words.
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::ui::kit::{Track, level_meter};
+        use crate::ui::kit::{Track, recording_meter};
         div()
             .id("audio-levels")
             .role(gpui::Role::Group)
@@ -273,14 +273,14 @@ impl Render for LiveMeters {
             .flex()
             .flex_col()
             .gap_1()
-            .child(level_meter(
+            .child(recording_meter(
                 "meter-me",
                 Track::Me,
                 f32::from(self.levels[0]),
                 self.states[0],
                 cx,
             ))
-            .child(level_meter(
+            .child(recording_meter(
                 "meter-others",
                 Track::Others,
                 f32::from(self.levels[1]),
@@ -444,6 +444,10 @@ pub struct DaemonClient {
     pub(crate) incompatible_agent: Option<Option<u32>>,
     pub(crate) menu_start_refusal: Option<StartRefusal>,
     pub panel: PanelModel,
+    /// Fences menu clicks even if recording returns to an earlier status.
+    /// A process that receives a persisted jump-list task starts with a
+    /// separate generation and cannot adopt that task as a new command.
+    pub(crate) recording_menu_generation: u64,
     install: Option<broscribe_ipc::InstallHold>,
     /// The library the newest state reported, as reported; `None` before
     /// the first state and once the stream ends.
@@ -473,6 +477,13 @@ pub struct DaemonClient {
     admission: Option<Arc<ModeLease>>,
     _pump: Task<()>,
     meter_flush: Option<Task<()>>,
+    legacy_track_token: u64,
+    legacy_track_read: Option<LegacyTrackRead>,
+}
+
+enum LegacyTrackRead {
+    InFlight(u64),
+    Backoff { _timer: Task<()> },
 }
 impl EventEmitter<DaemonEvent> for DaemonClient {}
 impl DaemonClient {
@@ -544,6 +555,7 @@ impl DaemonClient {
             incompatible_agent: None,
             menu_start_refusal: None,
             panel,
+            recording_menu_generation: rand::random(),
             install: None,
             reported_library: None,
             open_library: None,
@@ -561,6 +573,8 @@ impl DaemonClient {
             admission,
             _pump: pump,
             meter_flush: None,
+            legacy_track_token: 0,
+            legacy_track_read: None,
         }
     }
 
@@ -580,6 +594,13 @@ impl DaemonClient {
     /// state. Clones follow later state events and disconnections.
     pub fn agent_library(&self) -> &AgentLibraryFlag {
         &self.agent_library
+    }
+
+    /// The named recording still belongs to this agent and open library.
+    pub fn can_show_recording_session(&self, session: &str) -> bool {
+        self.connected
+            && self.agent_library.get() == AgentLibrary::Open
+            && self.panel.knows_session(session)
     }
 
     /// The root the agent reported for its open library.
@@ -614,6 +635,10 @@ impl DaemonClient {
     /// meter change (at most 10 Hz) notifies it alone.
     pub fn meters(&self) -> &Entity<LiveMeters> {
         &self.meters
+    }
+
+    pub fn recording_menu_generation(&self) -> u64 {
+        self.recording_menu_generation
     }
 
     pub fn is_connecting(&self) -> bool {
@@ -660,10 +685,57 @@ impl DaemonClient {
                 }
             });
         }
+        let track_evidence = match &event {
+            Event::State(state) => {
+                if self.panel.active_session()
+                    != state.recording.as_ref().map(|r| r.session_id.as_str())
+                {
+                    self.legacy_track_read = None;
+                }
+                true
+            }
+            Event::CaptureWarning {
+                session_id,
+                warning,
+            } => {
+                self.panel.active_session() == Some(session_id)
+                    && matches!(
+                        warning,
+                        CaptureWarning::TrackDown { .. } | CaptureWarning::TrackResumed { .. }
+                    )
+            }
+            Event::Lagged { .. } => true,
+            _ => false,
+        };
+        fn recording_target(
+            recording: &broscribe_ipc::RecordingState,
+        ) -> (&str, broscribe_ipc::RecordingStatus) {
+            (&recording.session_id, recording.status)
+        }
+        let menu_changed = reconnected
+            || matches!(event, Event::Lagged { .. })
+            || matches!(&event, Event::State(state) if
+                state.recording.as_ref().map(recording_target)
+                    != self.panel.recording.as_ref().map(recording_target));
+        if menu_changed {
+            self.recording_menu_generation = self.recording_menu_generation.wrapping_add(1);
+        }
         let changed = self.panel.apply(&event, Instant::now());
+        if track_evidence {
+            if !self.panel.has_legacy_tracks() {
+                self.legacy_track_read = None;
+            } else if self.legacy_track_read.is_some()
+                || (reconnected && self.panel.has_legacy_track_failure())
+                || matches!(&event, Event::Lagged { .. })
+                || matches!(&event, Event::State(state) if self.panel.legacy_recovery_hint(state))
+                || matches!(&event, Event::CaptureWarning { warning: CaptureWarning::TrackResumed { revision: None, .. }, .. } if self.panel.has_legacy_track_failure())
+            {
+                self.refresh_legacy_tracks(cx);
+            }
+        }
         // A new recording resets the levels too.
         self.sync_meters(cx);
-        if (changed && !matches!(event, Event::Meters { .. })) || reconnected {
+        if (changed && !matches!(event, Event::Meters { .. })) || menu_changed {
             cx.notify();
         }
         // Rows missed while disconnected come back from the authoritative
@@ -693,24 +765,18 @@ impl DaemonClient {
     /// only when they changed.
     fn sync_meters(&self, cx: &mut App) {
         use crate::ui::kit::MeterState;
+        use crate::views::panel::TrackCaptureState;
         let levels = self.panel.meters;
         let states = [broscribe_ipc::Track::Mic, broscribe_ipc::Track::System].map(|track| {
-            if !self.connected {
-                MeterState::Disconnected
-            } else if self.panel.access.denied(track) {
-                MeterState::NoAccess
-            } else if let Some(recording) = &self.panel.recording {
-                if recording.status == RecordingStatus::Paused {
-                    MeterState::Paused
-                } else if recording.health.tracks.iter().any(|health| {
-                    health.track == track && health.state != broscribe_ipc::TrackState::Capturing
-                }) {
-                    MeterState::Retrying
-                } else {
-                    MeterState::Recording
-                }
-            } else {
-                MeterState::Disconnected
+            let Some(recording) = self.panel.recording.as_ref().filter(|_| self.connected) else {
+                return MeterState::Disconnected;
+            };
+            match self.panel.track_capture(recording, track).state {
+                TrackCaptureState::NoAccess => MeterState::NoAccess,
+                _ if recording.status == RecordingStatus::Paused => MeterState::Paused,
+                TrackCaptureState::Capturing => MeterState::Recording,
+                TrackCaptureState::Restarting | TrackCaptureState::Waiting => MeterState::Retrying,
+                TrackCaptureState::Unknown => MeterState::Unknown,
             }
         });
         self.meters.update(cx, |meters, cx| {
@@ -742,6 +808,7 @@ impl DaemonClient {
         self.publish_agent_library();
         let was_connected = self.connected;
         if was_connected {
+            self.legacy_track_read = None;
             self.connected = false;
             self.panel.disconnected();
             self.sync_meters(cx);
@@ -755,6 +822,74 @@ impl DaemonClient {
             let ticket = self.tickets.issue(Origin::Connection);
             self.show(ticket, agent_error_text(&error), cx);
         }
+    }
+
+    fn refresh_legacy_tracks(&mut self, cx: &mut Context<Self>) {
+        // A legacy reply can apply only to the latest request for this
+        // recording, with no warning, snapshot or lag received since submission.
+        // Evidence supersedes the token immediately. Keep one read in flight
+        // and send its replacement after the obsolete read settles.
+        self.legacy_track_token += 1;
+        if !matches!(self.legacy_track_read, Some(LegacyTrackRead::InFlight(_))) {
+            self.start_legacy_track_read(false, cx);
+        }
+    }
+
+    fn start_legacy_track_read(&mut self, is_retry: bool, cx: &mut Context<Self>) {
+        let token = self.legacy_track_token;
+        self.legacy_track_read = Some(LegacyTrackRead::InFlight(token));
+        let request = self.request(Call::Status, cx);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                if this
+                    .legacy_track_read
+                    .take_if(
+                        |read| matches!(read, LegacyTrackRead::InFlight(read) if *read == token),
+                    )
+                    .is_none()
+                {
+                    return;
+                }
+                if this.legacy_track_token != token {
+                    this.start_legacy_track_read(false, cx);
+                    return;
+                }
+                let state = result
+                    .ok()
+                    .and_then(|value| serde_json::from_value::<DaemonState>(value).ok());
+                if let Some(state) = state {
+                    if this.panel.reconcile_legacy_tracks(state) {
+                        this.sync_meters(cx);
+                        cx.notify();
+                    }
+                } else if !is_retry {
+                    this.retry_legacy_track_read(token, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// One delayed retry for the same evidence. New evidence replaces the
+    /// timer with a fresh read. A session change or disconnection drops it.
+    fn retry_legacy_track_read(&mut self, token: u64, cx: &mut Context<Self>) {
+        self.legacy_track_read = Some(LegacyTrackRead::Backoff {
+            _timer: cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.legacy_track_token == token
+                        && matches!(
+                            this.legacy_track_read,
+                            Some(LegacyTrackRead::Backoff { .. })
+                        )
+                    {
+                        this.start_legacy_track_read(true, cx);
+                    }
+                });
+            }),
+        });
     }
 
     /// Requests the `record.live` snapshot the panel model wants, if any;

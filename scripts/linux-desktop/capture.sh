@@ -110,7 +110,13 @@ stop_app() {
 }
 
 # AT-SPI bindings warn about GPUI's RemoveAccessible signature; keep the rest.
-a11y() { python3 "$harness/a11y.py" "$app_pid" "$@" 2> >(grep -v -e 'dbind-WARNING' -e '^$' >&2); }
+a11y() {
+  if python3 "$harness/a11y.py" "$app_pid" "$@" 2> >(grep -v -e 'dbind-WARNING' -e '^$' >&2); then
+    return
+  fi
+  alive "$app_pid" || fail "broscribe-app exited during AT-SPI $1"
+  return 1
+}
 
 # Size the client area exactly and assert it.
 place() {
@@ -143,10 +149,13 @@ click() {
   xdotool mousemove --window "$window" "$x" "$y" click 1
 }
 
-# Clicking the meeting heading moves focus off buttons and list rows.
-settle_focus() {
-  click "$main_window" "$featured_title" heading
-  park_pointer
+wait_meeting() {
+  a11y find "$featured_title" --role heading --timeout 20 > /dev/null
+  a11y find Summary --role button --timeout 20 > /dev/null
+  a11y find "Recording · Kept by your library’s retention policy" --timeout 20 > /dev/null
+  a11y find "Ana Lindqvist and the team locked the run of show" --contains --timeout 20 > /dev/null
+  a11y find Decisions --role button --timeout 20 > /dev/null
+  a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null
 }
 
 # Nothing on screen but the app's own windows (no panel, desktop or toast).
@@ -171,12 +180,14 @@ absent_indicators() {
   cp "$work/tree.json" "$diag/indicators.atspi.json"
   python3 - "$work/tree.json" <<'PY'
 import json, sys
-words = ("Loading", "loading", "Reconnecting", "not running", "isn't running", "offline",
-         "Offline", "Needs attention", "didn't understand", "Couldn't", "couldn't",
-         "tray icons")
+words = ("loading", "reconnecting", "not running", "isn't running", "offline",
+         "needs attention", "didn't understand", "couldn't", "tray icons",
+         "reading recent meetings", "reading upcoming calendar events", "checking for decisions",
+         "agent is unavailable", "calendar needs broscribe agent")
 for node in json.load(open(sys.argv[1])):
     text = f"{node['name']} {node['description']}"
-    if any(word in text for word in words) or node["name"].strip() == "Dismiss":
+    normalized = text.casefold().replace("’", "'")
+    if any(word in normalized for word in words) or node["name"].strip() == "Dismiss":
         sys.exit(f"indicator on screen: {text!r}")
 PY
 }
@@ -204,6 +215,7 @@ capture() {
     previous=$current
     if ((same == 3)); then
       # The settled frame must still have no loading, error or banner state.
+      assert_only_app_windows
       absent_indicators
       cp "$work/tree.json" "$diag/${name%.png}.settled.atspi.json"
       [[ "$(stat -c %s "$work/frame.rgb")" == $((width * height * 3)) ]] || fail "$name is not ${width}x${height}"
@@ -246,35 +258,32 @@ wait_luminance() {
   fail "window luminance never became $comparison"
 }
 
-# --- Library, meeting and dark meeting, with the real agent --------------
+# --- Today, meeting and dark meeting, with the real agent -----------------
 start_agent
 launch_app main
-main_window="$(wait_window main ' - BroScribe$')"
+main_window="$(wait_window Today '^Today - BroScribe$')"
 place "$main_window" "$width" "$height" 80 50
 park_pointer
 # No panel means no tray: on its first launch the app shows a banner, which
-# a user dismisses. Wait for the meeting list first, then require it.
-a11y find "$featured_title," --role "list item" --timeout 60 > /dev/null
+# a user dismisses. Wait for Today to load first, then require it.
+a11y find "Open $featured_title." --role button --timeout 60 > /dev/null
+a11y find "Your action items" --role heading --timeout 20 > /dev/null
+a11y find "No calendar connected." --timeout 20 > /dev/null
+a11y find "Nothing needs you right now." --timeout 20 > /dev/null
 a11y find Dismiss --role button --timeout 30 > /dev/null || fail "the no-tray banner did not appear"
 click "$main_window" Dismiss button
-click "$main_window" "$featured_title," "list item"
-a11y find "$featured_title" --role heading --timeout 20 > /dev/null
-settle_focus
-a11y find "Ana Lindqvist and the team locked the run of show" --contains --timeout 20 > /dev/null
-a11y find Decisions --role heading --timeout 20 > /dev/null
 absent_indicators
 wait_luminance "$main_window" '> 0.7'
 capture library.png "$main_window"
 
-click "$main_window" Transcript "page tab"
-a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null
-settle_focus
+click "$main_window" "Open $featured_title." button
+wait_meeting
 absent_indicators
 capture meeting.png "$main_window"
 
 set_scheme dark 1
 wait_luminance "$main_window" '< 0.3'
-a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null
+wait_meeting
 absent_indicators
 capture meeting-dark.png "$main_window"
 set_scheme light 2
@@ -302,14 +311,11 @@ read -r main_x main_y < <(origin "$main_window")
 read -r panel_w panel_h < <(xwininfo -id "$panel" | awk '/Width:/ {w=$NF} /Height:/ {h=$NF} END {print w, h}')
 log "recording controls are ${panel_w}x${panel_h}"
 # Settle the main window first, with the controls parked at the screen's
-# right edge, clear of the meeting list and heading clicked here.
+# right edge, clear of the Today navigation and the first recent card.
 xdotool windowmove --sync "$panel" $((1440 - panel_w)) 0
-click "$main_window" "$featured_title," "list item"
-heading="$(a11y locate "$featured_title" --role heading --timeout 20)"
-heading_x="$(jq -r '.x + (.width / 2) | floor' <<<"$heading")"
-((main_x + heading_x < 1440 - panel_w)) ||
-  fail "the heading click at x=$((main_x + heading_x)) would land on the parked recording controls"
-settle_focus
+click "$main_window" Today "list item"
+click "$main_window" "Open $featured_title." button
+wait_meeting
 # Then place the controls at the main window's right edge, as they sit
 # beside a meeting, and bring them to the front.
 panel_want_x=$((main_x + width - panel_w - 30))

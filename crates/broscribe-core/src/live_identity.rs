@@ -19,12 +19,14 @@
 //! nothing (a retry, a reprocess, a restart) brings an earlier name back.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+use crate::cleanup::{self, Doubt, FileIdentity, StoreRoot};
+use crate::ledger::{self, Mark};
 use crate::schema::{self, Meeting};
 use crate::{Error, Library, PersonId, Result, SpeakerId, WriteTx, fsutil};
 
@@ -219,17 +221,23 @@ pub fn sidecar_path(root: &Path, session_id: &str) -> Result<PathBuf> {
 
 /// The session's sidecar, `None` without one.
 pub fn read_sidecar(root: &Path, session_id: &str) -> Result<Option<LiveSidecar>> {
-    match fsutil::read_json::<LiveSidecar>(&sidecar_path(root, session_id)?) {
-        Ok(sidecar) if sidecar.session_id == session_id => Ok(Some(sidecar)),
-        Ok(_) => Err(Error::Schema(format!(
-            "live sidecar of {session_id} names another session"
-        ))),
-        Err(Error::NotFound(_)) => Ok(None),
-        Err(e) => Err(e),
+    match check_sidecar(root, session_id)? {
+        SidecarCheck::Absent => Ok(None),
+        SidecarCheck::Owned { sidecar, .. } => Ok(Some(sidecar)),
+        SidecarCheck::Foreign { path, contents } => {
+            contents?;
+            Err(sidecar_conflict(&path, session_id))
+        }
     }
 }
 
 pub(crate) fn write_sidecar(root: &Path, sidecar: &LiveSidecar) -> Result<()> {
+    let path = sidecar_path(root, &sidecar.session_id)?;
+    let store =
+        StoreRoot::open(root)?.ok_or_else(|| Error::NotFound(root.display().to_string()))?;
+    store
+        .check(&path, fs::Metadata::is_file)
+        .map_err(|(path, why)| cleanup::unproven(&path, why.words()))?;
     let dir = root.join(LIVE_DIR);
     fsutil::create_dir_durable(&dir)?;
     #[cfg(unix)]
@@ -240,11 +248,7 @@ pub(crate) fn write_sidecar(root: &Path, sidecar: &LiveSidecar) -> Result<()> {
     }
     let bytes = serde_json::to_vec(sidecar)
         .map_err(|e| Error::Internal(format!("serializing live sidecar: {e}")))?;
-    fsutil::write_atomic_with_mode(
-        &sidecar_path(root, &sidecar.session_id)?,
-        &bytes,
-        Some(0o600),
-    )
+    fsutil::write_atomic_with_mode(&path, &bytes, Some(0o600))
 }
 
 fn check_turn_id(turn_id: &str) -> Result<()> {
@@ -407,25 +411,137 @@ pub fn forget_fences(lib: &Library) -> Result<std::collections::BTreeMap<PersonI
     Ok(out)
 }
 
-/// Removes the session's sidecar (published, discarded); `true` when one
-/// existed. Idempotent.
-pub fn remove_sidecar(root: &Path, session_id: &str) -> Result<bool> {
+/// Result of verifying whether `.live/<session_id>.json` is an ordinary
+/// sidecar belonging to `session_id`.
+pub enum SidecarCheck {
+    /// No entry exists at the sidecar path.
+    Absent,
+    /// Ordinary file holding a valid [`LiveSidecar`] for `session_id`.
+    Owned {
+        path: PathBuf,
+        sidecar: LiveSidecar,
+        stamp: (FileIdentity, Mark),
+    },
+    /// Something else sits at the sidecar path (non-ordinary file, corrupt
+    /// JSON, another session's sidecar or an unknown format version): must
+    /// be kept and reported.
+    Foreign {
+        path: PathBuf,
+        contents: Result<Option<LiveSidecar>>,
+    },
+}
+
+/// Classifies `.live/<session_id>.json` without following links.
+pub fn check_sidecar(root: &Path, session_id: &str) -> Result<SidecarCheck> {
     let path = sidecar_path(root, session_id)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(Error::io_at(&path, e)),
+    let Some(store) = StoreRoot::open(root)? else {
+        return Ok(SidecarCheck::Absent);
+    };
+    let checked = match store.check(&path, fs::Metadata::is_file) {
+        Ok(Some(checked)) => checked,
+        Ok(None) => return Ok(SidecarCheck::Absent),
+        Err((path, Doubt::NotRegular)) => {
+            let error = cleanup::unproven(&path, Doubt::NotRegular.words());
+            return Ok(SidecarCheck::Foreign {
+                path,
+                contents: Err(error),
+            });
+        }
+        Err((bad, why)) => return Err(cleanup::unproven(&bad, why.words())),
+    };
+    let mut file = match fs::File::open(checked) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SidecarCheck::Absent),
+        Err(e) => return Err(Error::io_at(&path, e)),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::io_at(&path, e))?;
+    let contents = if bytes.is_empty() {
+        Ok(None)
+    } else {
+        serde_json::from_slice::<LiveSidecar>(&bytes)
+            .map(Some)
+            .map_err(|e| Error::Schema(format!("{}: {e}", path.display())))
+    };
+    match contents {
+        // A format this release cannot interpret is never ours to consume or rewrite.
+        Ok(Some(sidecar))
+            if sidecar.session_id == session_id && sidecar.version == SIDECAR_VERSION =>
+        {
+            let identity = FileIdentity::from_file(&file).map_err(|e| Error::io_at(&path, e))?;
+            let stamp = (identity, ledger::full_bytes_mark(&bytes));
+            Ok(SidecarCheck::Owned {
+                path,
+                sidecar,
+                stamp,
+            })
+        }
+        contents => Ok(SidecarCheck::Foreign { path, contents }),
     }
+}
+
+fn sidecar_conflict(path: &Path, session_id: &str) -> Error {
+    Error::Schema(format!(
+        "live sidecar {} does not belong to {session_id}",
+        path.display()
+    ))
+}
+
+fn sidecar_consumed_by(sidecar: &LiveSidecar, meeting: &Meeting) -> bool {
+    sidecar.decisions.iter().all(|d| {
+        meeting.live_attributions.iter().any(|a| {
+            a.decision == d.decision
+                && a.turn_id == d.turn_id
+                && a.action == d.action
+                && a.person_id.as_ref() == d.person()
+                && a.range == d.range
+                && a.at == d.at
+        })
+    })
+}
+
+/// Removes `.live/<session_id>.json` only when it is an ordinary sidecar for
+/// `session_id` whose decisions are already recorded on `meeting`. Any other
+/// file at that path is kept and returned to report.
+pub fn remove_consumed_sidecar(
+    root: &Path,
+    session_id: &str,
+    meeting: &Meeting,
+) -> Result<Option<crate::cleanup::LeftItem>> {
+    let path = match check_sidecar(root, session_id)? {
+        SidecarCheck::Absent => return Ok(None),
+        SidecarCheck::Owned {
+            path,
+            sidecar,
+            stamp: (identity, mark),
+        } if sidecar_consumed_by(&sidecar, meeting) => {
+            if let Some(store) = StoreRoot::open(root)? {
+                store.remove_owned_file(&path, &mark, identity)?;
+            }
+            return Ok(None);
+        }
+        SidecarCheck::Foreign { path, .. } | SidecarCheck::Owned { path, .. } => path,
+    };
+    Ok(Some(cleanup::LeftItem {
+        path,
+        reason: cleanup::Left::Changed,
+    }))
 }
 
 /// Sessions with a sidecar, sorted.
 pub fn list_sidecars(root: &Path) -> Result<Vec<String>> {
     let dir = root.join(LIVE_DIR);
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::io_at(&dir, e)),
+    let Some(store) = StoreRoot::open(root)? else {
+        return Ok(Vec::new());
     };
+    let Some(checked) = store
+        .check(&dir, fs::Metadata::is_dir)
+        .map_err(|(path, why)| cleanup::unproven(&path, why.words()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let entries = fs::read_dir(checked).map_err(|e| Error::io_at(&dir, e))?;
     let mut out = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
@@ -442,6 +558,30 @@ pub fn list_sidecars(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Person operations leave unrelated foreign sidecars alone and refuse uncertain references.
+pub(crate) fn read_person_sidecar(
+    root: &Path,
+    session: &str,
+    person: &PersonId,
+) -> Result<Option<LiveSidecar>> {
+    let mentions = |sidecar: &LiveSidecar| {
+        sidecar
+            .decisions
+            .iter()
+            .any(|d| d.person_id.as_ref() == Some(person))
+    };
+    match check_sidecar(root, session)? {
+        SidecarCheck::Owned { sidecar, .. } => Ok(mentions(&sidecar).then_some(sidecar)),
+        SidecarCheck::Foreign { path, contents } => {
+            if contents?.as_ref().is_some_and(mentions) {
+                return Err(sidecar_conflict(&path, session));
+            }
+            Ok(None)
+        }
+        SidecarCheck::Absent => Ok(None),
+    }
+}
+
 /// Forget-person, inside its library lock: every sidecar decision naming
 /// `person` becomes `forgotten` (reads as cleared; never deleted, so an
 /// earlier decision on the same turn cannot come back). Returns the count.
@@ -449,7 +589,7 @@ pub fn forget_person_in_sidecars(tx: &WriteTx<'_>, person: &PersonId) -> Result<
     let root = tx.root();
     let mut changed = 0;
     for session in list_sidecars(root)? {
-        let Some(mut sidecar) = read_sidecar(root, &session)? else {
+        let Some(mut sidecar) = read_person_sidecar(root, &session, person)? else {
             continue;
         };
         let mut touched = false;
@@ -479,7 +619,7 @@ pub(crate) fn replace_person_in_sidecars(
 ) -> Result<()> {
     let root = tx.root();
     for session in list_sidecars(root)? {
-        let Some(mut sidecar) = read_sidecar(root, &session)? else {
+        let Some(mut sidecar) = read_person_sidecar(root, &session, source)? else {
             continue;
         };
         let mut changed = false;
@@ -720,6 +860,13 @@ pub fn live_review_items(meeting: &Meeting) -> Vec<LiveReviewItem> {
         .collect()
 }
 
+pub(crate) fn has_live_review(meeting: &Meeting) -> bool {
+    meeting
+        .live_attributions
+        .iter()
+        .any(LiveAttribution::needs_review)
+}
+
 /// [`LiveReviewItem::review_key`]: SHA-256 over every field the item shows.
 fn review_key(
     meeting: &Meeting,
@@ -784,47 +931,57 @@ pub fn live_reviews(lib: &Library) -> Result<Vec<LiveReviewMeeting>> {
 pub fn live_reviews_and_namings(
     lib: &Library,
 ) -> Result<(Vec<LiveReviewMeeting>, Vec<RecordedSpeakerNaming>)> {
-    let mut out = Vec::new();
-    let mut namings = Vec::new();
+    let mut snapshot = LiveReviewSnapshot::default();
     for dir in lib.list_meeting_dirs()? {
-        let Ok(meeting) = lib.load_meeting_at(&dir) else {
-            continue;
-        };
-        namings.extend(
-            speaker_namings(&meeting)
-                .into_iter()
-                .map(|naming| RecordedSpeakerNaming {
-                    meeting_id: meeting.id.clone(),
-                    naming,
-                }),
-        );
-        if !meeting
-            .live_attributions
-            .iter()
-            .any(LiveAttribution::needs_review)
-        {
-            continue;
+        if let Ok(meeting) = lib.load_meeting_at(&dir) {
+            snapshot.add(&meeting);
         }
-        let items = live_review_items(&meeting);
-        out.push(LiveReviewMeeting {
-            recording_sha256: meeting
-                .recording
-                .as_ref()
-                .filter(|r| r.state == schema::RecordingState::Available)
-                .map(|r| r.sha256.clone()),
-            meeting_id: meeting.id,
-            title: meeting.title,
-            started_at: meeting.started_at,
-            items,
-        });
     }
-    out.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
-            .then_with(|| a.meeting_id.cmp(&b.meeting_id))
-    });
-    namings.sort_by_key(|entry| std::cmp::Reverse(entry.naming.promotion.at));
-    Ok((out, namings))
+    Ok(snapshot.finish())
+}
+
+#[derive(Default)]
+pub(crate) struct LiveReviewSnapshot {
+    reviews: Vec<LiveReviewMeeting>,
+    namings: Vec<RecordedSpeakerNaming>,
+}
+
+impl LiveReviewSnapshot {
+    pub(crate) fn add(&mut self, meeting: &Meeting) {
+        self.namings
+            .extend(
+                speaker_namings(meeting)
+                    .into_iter()
+                    .map(|naming| RecordedSpeakerNaming {
+                        meeting_id: meeting.id.clone(),
+                        naming,
+                    }),
+            );
+        if has_live_review(meeting) {
+            self.reviews.push(LiveReviewMeeting {
+                recording_sha256: meeting
+                    .recording
+                    .as_ref()
+                    .filter(|r| r.state == schema::RecordingState::Available)
+                    .map(|r| r.sha256.clone()),
+                meeting_id: meeting.id.clone(),
+                title: meeting.title.clone(),
+                started_at: meeting.started_at,
+                items: live_review_items(meeting),
+            });
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> (Vec<LiveReviewMeeting>, Vec<RecordedSpeakerNaming>) {
+        self.reviews.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.meeting_id.cmp(&b.meeting_id))
+        });
+        self.namings
+            .sort_by_key(|entry| std::cmp::Reverse(entry.naming.promotion.at));
+        (self.reviews, self.namings)
+    }
 }
 
 /// Forget-person on one meeting: its live records naming `person` lose the
@@ -915,9 +1072,6 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        assert!(remove_sidecar(lib.root(), "s1").unwrap());
-        assert!(!remove_sidecar(lib.root(), "s1").unwrap());
-        assert_eq!(read_sidecar(lib.root(), "s1").unwrap(), None);
     }
 
     #[test]
@@ -1113,5 +1267,109 @@ mod tests {
             forget_fences(&lib).unwrap().get(&ana.id),
             Some(&same_instant)
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r75_live_naming_refuses_linked_data_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o750)).unwrap();
+        symlink(&outside, lib.root().join(LIVE_DIR)).unwrap();
+
+        let error = lib
+            .write(|tx| decide(tx, "system-0", 1, LiveAction::Clear, None))
+            .unwrap_err();
+        assert!(error.to_string().contains(LIVE_DIR), "{error}");
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn r74_sidecar_removal_preserves_foreign_unconsumed_and_symlink_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let person = lib.new_person_id();
+        let make_decision = |turn: &str| NewDecision {
+            turn_id: turn.into(),
+            epoch: 0,
+            turn_revision: 1,
+            action: LiveAction::Name,
+            person_id: Some(person.clone()),
+            range: range(0, 16_000),
+        };
+        let decision = lib
+            .write(|tx| record_decision(tx, "other-session", make_decision("system-0")))
+            .unwrap();
+        let foreign = sidecar_path(lib.root(), "other-session").unwrap();
+        let target = sidecar_path(lib.root(), "session-a").unwrap();
+        fs::rename(&foreign, &target).unwrap();
+
+        let mut meeting = Meeting::new(
+            lib.new_meeting_id().unwrap(),
+            schema::Source::Recording,
+            schema::now(),
+        );
+        // A foreign sidecar is kept and reported.
+        assert!(read_sidecar(lib.root(), "session-a").is_err());
+        let kept = remove_consumed_sidecar(lib.root(), "session-a", &meeting)
+            .unwrap()
+            .expect("foreign sidecar must be kept and reported");
+        assert_eq!(kept.path, target);
+        assert_eq!(kept.reason, crate::cleanup::Left::Changed);
+        assert!(target.is_file());
+
+        // Same session with unconsumed decision: kept & reported until recorded on meeting.
+        fs::remove_file(&target).unwrap();
+        let own = lib
+            .write(|tx| record_decision(tx, "session-a", make_decision("system-1")))
+            .unwrap();
+        let kept = remove_consumed_sidecar(lib.root(), "session-a", &meeting)
+            .unwrap()
+            .expect("unconsumed decision must be kept");
+        assert_eq!(kept.path, target);
+        assert!(target.is_file());
+
+        // Once the meeting records that decision, removal succeeds.
+        meeting.live_attributions.push(LiveAttribution {
+            turn_id: own.turn_id.clone(),
+            decision: own.decision,
+            action: own.action,
+            person_id: own.person_id.clone(),
+            range: own.range.clone(),
+            from_s: Some(0.0),
+            to_s: Some(1.0),
+            supported: vec![[0.0, 1.0]],
+            outcome: LiveOutcome::Applied,
+            at: own.at,
+            user_override: false,
+            forget_fence: None,
+        });
+        assert!(
+            remove_consumed_sidecar(lib.root(), "session-a", &meeting)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!target.exists());
+        let _ = decision;
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.json");
+            fsutil::write_json_atomic(&outside, &LiveSidecar::new("session-a")).unwrap();
+            std::os::unix::fs::symlink(&outside, &target).unwrap();
+            let kept = remove_consumed_sidecar(lib.root(), "session-a", &meeting)
+                .unwrap()
+                .expect("symlinked sidecar must be kept");
+            assert_eq!(kept.path, target);
+            assert!(outside.is_file());
+        }
     }
 }

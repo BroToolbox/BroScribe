@@ -32,6 +32,7 @@ tar.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 tempfile.workspace = true
 
 [lints]

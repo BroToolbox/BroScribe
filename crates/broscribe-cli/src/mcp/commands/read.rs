@@ -6,6 +6,19 @@ use super::*;
 #[tool_router(router = command_reads, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
+        description = "List background activity in the selected library with progress and available actions.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn list_activity(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(&ctx, Command::Activity { watch: false }, None)
+            .await
+    }
+
+    #[tool(
         description = "Preview how the active voice model would re-resolve saved speaker assignments.",
         annotations(
             read_only_hint = true,
@@ -20,7 +33,11 @@ impl Server {
         self.command_read(
             &ctx,
             Command::Identity {
-                action: IdentityCmd::ReResolve { dry_run: true },
+                action: IdentityCmd::ReResolve {
+                    dry_run: true,
+                    expect_search: None,
+                    expect_preview: None,
+                },
             },
             None,
         )
@@ -440,6 +457,33 @@ impl Server {
             &ctx,
             Command::Detect {
                 action: DetectCmd::Status,
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List upcoming events and their recording policies from the local calendar cache.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn list_upcoming_calendar_events(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(args): Parameters<UpcomingCalendarArgs>,
+    ) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Calendar {
+                action: CalendarCmd::Upcoming {
+                    limit: args
+                        .limit
+                        .unwrap_or(broscribe_integrations::upcoming::UPCOMING_DEFAULT),
+                },
             },
             None,
         )
@@ -1205,6 +1249,8 @@ impl Server {
                     only: vec![RepairScopeArg::Index],
                     dry_run: true,
                     yes: false,
+                    expect_search: None,
+                    expect_preview: None,
                 },
             },
             None,
@@ -1271,6 +1317,8 @@ impl Server {
                 topic: p.topic,
                 app: p.app,
                 source: p.source,
+                needs_names: p.needs_names,
+                has_summary: p.has_summary,
                 since: p.since,
                 until: p.until,
                 limit: p.limit.unwrap_or(20),

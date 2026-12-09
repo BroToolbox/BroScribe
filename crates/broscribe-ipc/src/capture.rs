@@ -94,9 +94,18 @@ pub enum CaptureWarning {
         track: Track,
         error: String,
         retry_in_s: f64,
+        /// Same revision as the track health updated for this warning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// The track captures again; its gap is kept as silence.
-    TrackResumed { track: Track, gap_s: f64 },
+    TrackResumed {
+        track: Track,
+        gap_s: f64,
+        /// Same revision as the track health updated for this recovery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+    },
     /// Free space is low: capture stops and saves once it falls below
     /// `stop_below_bytes` or `stop_below_s` of recording.
     DiskLow {
@@ -108,6 +117,15 @@ pub enum CaptureWarning {
     /// The live preview could not be fed for this session; the recording
     /// is unaffected.
     PreviewUnavailable,
+}
+
+impl CaptureWarning {
+    pub fn track_revision(&self) -> Option<u64> {
+        match self {
+            Self::TrackDown { revision, .. } | Self::TrackResumed { revision, .. } => *revision,
+            Self::DiskLow { .. } | Self::PreviewUnavailable => None,
+        }
+    }
 }
 
 /// What a track's capture is doing.
@@ -127,6 +145,10 @@ pub enum TrackState {
 pub struct TrackHealth {
     pub track: Track,
     pub state: TrackState,
+    /// Increases with each device state change of this track in the session.
+    /// Absent in snapshots from agents predating track health ordering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// Frames lost before reaching the journal (full capture queue) over
     /// the whole session; the journal records the same count.
     pub dropped_frames: u64,
@@ -147,6 +169,7 @@ impl TrackHealth {
         Self {
             track,
             state: TrackState::Capturing,
+            revision: Some(0),
             dropped_frames: 0,
             failures: 0,
             last_error: None,
@@ -185,6 +208,9 @@ pub struct CaptureHealth {
     /// `None` until the first check after the start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskHealth>,
+    /// Device outages on the recording timeline, including any open outage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_pauses: Vec<broscribe_core::schema::TrackPause>,
 }
 
 impl CaptureHealth {
@@ -196,6 +222,7 @@ impl CaptureHealth {
                 TrackHealth::capturing(Track::System),
             ],
             disk: None,
+            track_pauses: Vec::new(),
         }
     }
 }

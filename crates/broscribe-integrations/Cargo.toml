@@ -22,6 +22,8 @@ tracing.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+proptest = "=1.12.0"
 tempfile.workspace = true
 
 [lints]

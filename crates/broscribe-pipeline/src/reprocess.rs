@@ -45,6 +45,7 @@ use broscribe_core::config::Profile;
 use broscribe_core::identity;
 use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{self, attribution_revision, reapply_utterance_people};
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, JobState, LeaseHandle, Queue, REPROCESS_KIND};
 use broscribe_core::schema::{
     Assignment, GroupOrigin, LanguageSpan, Meeting, ProcessingStatus, ReviewSource, Segment,
@@ -62,8 +63,44 @@ use crate::finish::finish_meeting;
 use crate::record::{ME_EVIDENCE_PASSES, me_evidence_changed};
 use crate::{multitrack, ranges};
 
-/// Input for a reprocessing job:
-/// `{"meeting_id":"m-…","profile":"optional-name","asr_only":false,"interactive":false}`.
+/// The speech model IDs selected for a reprocessing job.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SpeechProfile {
+    pub vad: String,
+    pub asr: String,
+    pub diarization: String,
+    pub speaker_embedding: String,
+}
+
+impl From<&Profile> for SpeechProfile {
+    fn from(profile: &Profile) -> Self {
+        Self {
+            vad: profile.vad.clone(),
+            asr: profile.asr.clone(),
+            diarization: profile.diarization.clone(),
+            speaker_embedding: profile.speaker_embedding.clone(),
+        }
+    }
+}
+
+impl SpeechProfile {
+    /// The confirmation fence passed from the app to the CLI.
+    pub fn fingerprint(&self) -> String {
+        let fields =
+            serde_json::json!([self.vad, self.asr, self.diarization, self.speaker_embedding]);
+        broscribe_core::schema::sha256_hex(fields.to_string().as_bytes())
+    }
+
+    fn apply(&self, active: &mut Profile) {
+        active.vad.clone_from(&self.vad);
+        active.asr.clone_from(&self.asr);
+        active.diarization.clone_from(&self.diarization);
+        active.speaker_embedding.clone_from(&self.speaker_embedding);
+    }
+}
+
+/// Input for a reprocessing job. New requests store the resolved speech
+/// model IDs. Older jobs can have only a profile name or neither field.
 /// `interactive` marks a synchronous run a user waits on
 /// (`Job::is_interactive`: an interrupted one is never re-run by a worker).
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,6 +108,10 @@ pub struct ReprocessJobInput {
     pub meeting_id: MeetingId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_profile: Option<SpeechProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_confirmation: Option<String>,
     #[serde(default)]
     pub asr_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -107,7 +148,7 @@ pub(crate) fn run_reprocess_job_leased(
 #[serde(rename_all = "snake_case", tag = "result")]
 pub enum InteractiveReprocess {
     /// Ran here and published (or skipped: see [`ReprocessOutcome::skipped`]).
-    Ran(ReprocessOutcome),
+    Ran(Box<ReprocessOutcome>),
     /// A worker claimed the job first and runs it.
     Queued(JobId),
 }
@@ -129,10 +170,16 @@ pub fn run_reprocess_interactive(
     asr_only: bool,
     models: &dyn ModelProvider,
     cancelled: &AtomicBool,
+    search_confirmation: Option<&str>,
 ) -> Result<InteractiveReprocess> {
     let input = ReprocessJobInput {
         meeting_id: meeting_id.clone(),
         profile: profile.map(str::to_owned),
+        speech_profile: Some(SpeechProfile::from(&profile_named(
+            &env.config.profile,
+            profile,
+        )?)),
+        search_confirmation: search_confirmation.map(str::to_owned),
         asr_only,
         interactive: true,
     };
@@ -145,7 +192,7 @@ pub fn run_reprocess_interactive(
         run_input(env, &claimed, models, lease, Some(cancelled))
     })?;
     Ok(match ran {
-        Some(out) => InteractiveReprocess::Ran(out),
+        Some(out) => InteractiveReprocess::Ran(Box::new(out)),
         None => InteractiveReprocess::Queued(job),
     })
 }
@@ -171,7 +218,7 @@ fn reserve_in(tx: &mut WriteTx<'_>, input: &ReprocessJobInput) -> Result<JobId> 
 /// (`reprocess --queue`) in the caller's library write, for a worker to
 /// run: never started automatically. Checked first, under that lock: the
 /// meeting exists, is not being deleted and is done or failed; every
-/// recording track is present; `profile` names a built-in profile; ASR-only
+/// recording track is present; ASR-only
 /// is not asked of a microphone + system-audio pair. It then takes the
 /// same reservation as [`run_reprocess_interactive`] (see [`reserve_in`]):
 /// a queued or running reprocessing of the meeting, interactive or not, is
@@ -181,7 +228,9 @@ pub fn enqueue_reprocess_request(
     tx: &mut WriteTx<'_>,
     meeting_id: &MeetingId,
     profile: Option<&str>,
+    speech_profile: &SpeechProfile,
     asr_only: bool,
+    search_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let lib = tx.library();
     if broscribe_core::lifecycle::meeting_deleted(lib, meeting_id) {
@@ -204,21 +253,19 @@ pub fn enqueue_reprocess_request(
              audio track"
         )));
     }
-    if asr_only && has_mic_system_pair(&meeting) {
+    if asr_only && meeting.has_mic_system_pair() {
         return Err(Error::InvalidInput(format!(
             "{meeting_id} has microphone and system-audio tracks, which need echo cancellation; \
              ASR-only reprocessing cannot apply it (queue it without --asr-only)"
         )));
     }
-    let profile = profile.map(str::trim);
-    if let Some(name) = profile {
-        broscribe_models::Registry::builtin()?.profile(name)?;
-    }
     reserve_in(
         tx,
         &ReprocessJobInput {
             meeting_id: meeting_id.clone(),
-            profile: profile.map(str::to_owned),
+            profile: profile.map(|name| name.trim().to_owned()),
+            speech_profile: Some(speech_profile.clone()),
+            search_confirmation: search_confirmation.map(str::to_owned),
             asr_only,
             interactive: false,
         },
@@ -248,7 +295,11 @@ fn run_input(
         });
     }
     let mut config = env.config.clone();
-    config.profile = profile_named(&config.profile, input.profile.as_deref())?;
+    if let Some(pinned) = &input.speech_profile {
+        pinned.apply(&mut config.profile);
+    } else {
+        config.profile = profile_named(&config.profile, input.profile.as_deref())?;
+    }
     let mut loaded = models.load(&config.profile)?;
     let env = Env {
         lib: env.lib,
@@ -266,6 +317,7 @@ fn run_input(
             asr_only: input.asr_only,
         },
         lease,
+        input.search_confirmation.as_deref().unwrap_or_default(),
         cancelled,
     )
 }
@@ -310,6 +362,11 @@ pub struct ReprocessOutcome {
     pub needs_review: Vec<String>,
     /// The transcript's window revision changed.
     pub revision_changed: bool,
+    /// Exact index snapshot published by the lease holder.
+    #[serde(skip)]
+    pub publication: Option<TranscriptRevision>,
+    #[serde(skip)]
+    pub needs_enrichment: bool,
     /// The enrichment is now marked stale.
     pub enrichment_stale: bool,
 }
@@ -373,23 +430,26 @@ fn collect_hotwords<'a>(
 }
 
 /// Every independent source must still be present, including referenced
-/// tracks. `meeting_tracks` excludes recordings already marked deleted.
+/// tracks. `meeting_tracks` excludes recordings already marked deleted. A
+/// source that cannot be looked at is an error (the job is retried and
+/// says why), never "deleted or missing".
 fn audio_available(lib: &Library, meeting: &Meeting) -> Result<bool> {
     let tracks = meeting_tracks(meeting);
     let dir = lib.meeting_dir(&meeting.id)?;
-    Ok(!tracks.is_empty()
-        && tracks.iter().all(|track| {
-            if track.path.is_absolute() {
-                track.path.is_file()
-            } else {
-                dir.join(&track.path).is_file()
-            }
-        }))
-}
-
-/// Whether the meeting was recorded as a microphone + system-audio pair.
-fn has_mic_system_pair(meeting: &Meeting) -> bool {
-    multitrack::mic_system_pair(meeting.tracks.iter().map(|t| t.role)).is_some()
+    if tracks.is_empty() {
+        return Ok(false);
+    }
+    for track in &tracks {
+        let path = if track.path.is_absolute() {
+            track.path.clone()
+        } else {
+            dir.join(&track.path)
+        };
+        if !broscribe_core::cleanup::is_file(&path)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The role of the meeting's track `track` (`Mixed` when not recorded).
@@ -476,6 +536,8 @@ pub(crate) fn reprocess(
     let input = ReprocessJobInput {
         meeting_id: meeting_id.clone(),
         profile: None,
+        speech_profile: Some(SpeechProfile::from(&env.config.profile)),
+        search_confirmation: None,
         asr_only: opts.asr_only,
         interactive: true,
     };
@@ -487,7 +549,7 @@ pub(crate) fn reprocess(
         REPROCESS_KIND,
         &what,
         &AtomicBool::new(false),
-        |lease| reprocess_published(env, models, meeting_id, opts, lease, None),
+        |lease| reprocess_published(env, models, meeting_id, opts, lease, "", None),
     )?
     .ok_or_else(|| Error::LibraryBusy(format!("{meeting_id} (a worker took its reprocessing)")))
 }
@@ -500,6 +562,7 @@ fn reprocess_published(
     meeting_id: &MeetingId,
     opts: ReprocessOptions,
     lease: &LeaseHandle,
+    search_confirmation: &str,
     cancelled: Option<&AtomicBool>,
 ) -> Result<ReprocessOutcome> {
     let interrupted = || {
@@ -513,7 +576,7 @@ fn reprocess_published(
         asr_only: opts.asr_only,
         ..ReprocessOutcome::default()
     };
-    if opts.asr_only && has_mic_system_pair(&meeting) {
+    if opts.asr_only && meeting.has_mic_system_pair() {
         // ASR-only transcribes every track on its own: the microphone would
         // keep the remote voices that echo cancellation removes.
         return Err(Error::InvalidInput(format!(
@@ -544,6 +607,7 @@ fn reprocess_published(
     if opts.asr_only {
         let regions = transcribe_tracks(env, models, &meeting, &sources)?;
         let finished = lease.commit(env.lib, JobState::Done, |tx, _| {
+            tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
                 return Err(e);
             }
@@ -580,7 +644,7 @@ fn reprocess_published(
             cur.models.vad = models_used.vad.clone();
             cur.models.asr = models_used.asr.clone();
             let dropped = reapply_utterance_people(&mut cur);
-            ops::withdraw_line_samples(tx, &published.utterance_people, &cur)?;
+            ops::withdraw_line_samples(tx, &published.utterance_people, &cur, None)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
             ops::guard_automatic_names(&mut cur);
@@ -599,11 +663,24 @@ fn reprocess_published(
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             cur.updated_at = broscribe_core::schema::now();
             let segments = cur.segments.len();
+            let revision = TranscriptRevision::capture(&cur)?;
+            broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
             tx.save_meeting(&cur)?;
-            Index::open(tx.root())?.upsert_meeting(tx, &cur)?;
-            Ok((segments, changed, stale, dropped))
+            let mut index = Index::open(tx.root())?;
+            index.upsert_meeting(tx, &cur)?;
+            let revision = committed_publication(&published, &cur, revision)?;
+            Ok((
+                segments,
+                changed,
+                stale,
+                dropped,
+                revision,
+                stale || cur.enrichment.is_none(),
+            ))
         })?;
-        let (segments, changed, stale, dropped) = finished;
+        let (segments, changed, stale, dropped, revision, needs_enrichment) = finished;
+        out.publication = Some(revision);
+        out.needs_enrichment = needs_enrichment;
         let saved = env.lib.load_meeting(meeting_id)?;
         out.segments = segments;
         out.speakers = saved.speakers.len();
@@ -698,6 +775,7 @@ fn reprocess_published(
         )?;
         let mut me_changed = false;
         let published = lease.commit(env.lib, JobState::Done, |tx, _| {
+            tx.bind_learning_search(search_confirmation);
             if let Some(e) = interrupted() {
                 return Err(e);
             }
@@ -722,7 +800,7 @@ fn reprocess_published(
             cur.set_review_notes(ReviewSource::Reprocess, plan.review.iter().cloned());
             // Line corrections follow their text to the new segments.
             let dropped = reapply_utterance_people(&mut cur);
-            ops::withdraw_line_samples(tx, &old.utterance_people, &cur)?;
+            ops::withdraw_line_samples(tx, &old.utterance_people, &cur, None)?;
             cur.add_review_notes(ReviewSource::Reprocess, dropped.iter().cloned());
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
 
@@ -771,12 +849,14 @@ fn reprocess_published(
             // Identity resolution below; groups come last.
             cur.processing.status = ProcessingStatus::Done;
             cur.updated_at = broscribe_core::schema::now();
+            let revision = TranscriptRevision::capture(&cur)?;
+            broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
             tx.save_meeting(&cur)?;
             let mut index = Index::open(tx.root())?;
             finish_meeting(tx, &mut index, meeting_id, &model, thresholds.as_ref())?;
             // Saved captions name speakers after resolution, as on recording,
             // aligned with this publish's groups folded.
-            crate::caption_replay::realign(
+            let (_, kept_captions) = crate::caption_replay::realign(
                 tx,
                 &mut index,
                 meeting_id,
@@ -834,11 +914,17 @@ fn reprocess_published(
                 tx.save_meeting(&done)?;
                 index.upsert_meeting(tx, &done)?;
             }
+            let revision = TranscriptRevision::capture(&done)?;
+            broscribe_core::queue::narrow_pending_vectors(tx, &revision, search_confirmation)?;
+            let revision = committed_publication(&old, &done, revision)?;
             Ok((
                 plan.mapping,
                 [plan.review, dropped, enrichment_review, template_review].concat(),
                 changed,
                 stale,
+                revision,
+                stale || done.enrichment.is_none(),
+                kept_captions,
             ))
         });
         match published {
@@ -849,7 +935,13 @@ fn reprocess_published(
             Err(e) => return Err(e),
         }
     };
-    let (map, review, changed, stale) = finished;
+    let (map, review, changed, stale, revision, needs_enrichment, kept_captions) = finished;
+    broscribe_core::activity::CleanupReceipt::publish_saved_captions(
+        env.lib,
+        kept_captions.as_slice(),
+    );
+    out.publication = Some(revision);
+    out.needs_enrichment = needs_enrichment;
     let saved = env.lib.load_meeting(meeting_id)?;
     out.segments = saved.segments.len();
     out.speakers = saved.speakers.len();
@@ -865,6 +957,27 @@ fn reprocess_published(
 
 fn count(m: &Meeting, a: Assignment) -> usize {
     m.speakers.iter().filter(|s| s.assignment == a).count()
+}
+
+/// The publication a reprocessing commit returns (`revision`, captured from
+/// `after`, the meeting it saved over `before`): eligible for retention
+/// only when the commit leaves the meeting `done` and either finalised it
+/// (it was not `done` before: a failed transcription that succeeds now is a
+/// new finalisation, even with identical content) or changed its
+/// transcript or speaker assignments; otherwise Search work only. The same
+/// rule as manifest finalisation (`batch.rs`).
+fn committed_publication(
+    before: &Meeting,
+    after: &Meeting,
+    revision: TranscriptRevision,
+) -> Result<TranscriptRevision> {
+    let done = after.processing.status == ProcessingStatus::Done;
+    let finalised = before.processing.status != ProcessingStatus::Done;
+    if done && (finalised || revision != TranscriptRevision::capture(before)?) {
+        Ok(revision)
+    } else {
+        Ok(revision.search_only())
+    }
 }
 
 /// Marks generated content (enrichment, template results) stale when the
@@ -1808,6 +1921,94 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_reprocess_preserves_search_work_without_admitting_retention() {
+        let fx = Fixture::new();
+        let wav = fx.wav("same.wav", &[(Some(0), 4.0)]);
+        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        for asr_only in [false, true] {
+            let opts = ReprocessOptions { asr_only };
+            // First bring the import into the representation this pass produces.
+            reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
+            let before = fx.lib.load_meeting(&id).unwrap();
+            let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
+            let after = fx.lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                TranscriptRevision::capture(&before).unwrap(),
+                TranscriptRevision::capture(&after).unwrap()
+            );
+            assert!(out.publication.unwrap().retention_target().is_none());
+        }
+    }
+
+    /// R13A-4: a failed transcription that a full reprocess now finishes is
+    /// a new finalisation, even when its transcript and assignments come out
+    /// identical to what was saved: its publication admits retention. The
+    /// same unchanged pass over a meeting already `done` stays Search work,
+    /// and an ASR-only pass, which leaves a failed meeting failed, admits
+    /// nothing.
+    #[test]
+    fn reprocess_finalising_a_failed_meeting_admits_retention_with_identical_content() {
+        let fx = Fixture::new();
+        let wav = fx.wav("finalised.wav", &[(Some(0), 4.0)]);
+        let id = import_file(&fx.env(), &mut models(), &wav, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let fail = || {
+            fx.lib
+                .write(|tx| {
+                    tx.update_meeting(&id, |m| {
+                        m.processing.status = ProcessingStatus::Failed;
+                        m.processing.error = Some("synthetic failure".into());
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        };
+        for asr_only in [false, true] {
+            let opts = ReprocessOptions { asr_only };
+            reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
+            // Done → done, identical: Search work only.
+            let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
+            assert!(
+                out.publication.unwrap().retention_target().is_none(),
+                "asr_only={asr_only}: unchanged done meeting"
+            );
+        }
+        // Failed → done (full pass), identical content: a new finalisation.
+        fail();
+        let before = fx.lib.load_meeting(&id).unwrap();
+        let opts = ReprocessOptions { asr_only: false };
+        let out = reprocess(&fx.env(), &mut models(), &id, opts).unwrap();
+        let after = fx.lib.load_meeting(&id).unwrap();
+        assert_eq!(after.processing.status, ProcessingStatus::Done);
+        assert_eq!(
+            TranscriptRevision::capture(&before).unwrap(),
+            TranscriptRevision::capture(&after).unwrap(),
+            "identical content"
+        );
+        let target = out.publication.unwrap().retention_target();
+        assert!(
+            target.is_some_and(|t| t.matches(&after).unwrap()),
+            "the finalisation admits retention"
+        );
+        // An ASR-only pass keeps a failed meeting failed: nothing is due.
+        fail();
+        let out = reprocess(
+            &fx.env(),
+            &mut models(),
+            &id,
+            ReprocessOptions { asr_only: true },
+        )
+        .unwrap();
+        let after = fx.lib.load_meeting(&id).unwrap();
+        if after.processing.status != ProcessingStatus::Done {
+            assert!(out.publication.unwrap().retention_target().is_none());
+        }
+    }
+
+    #[test]
     fn reprocessing_keeps_simultaneous_reference_tracks_independent() {
         use broscribe_core::schema::{Handling, RecordingSource, Speaker, Track, TrackRole};
         let fx = Fixture::new();
@@ -1965,6 +2166,7 @@ mod tests {
             true,
             &MissingModels,
             &AtomicBool::new(false),
+            None,
         )
         .unwrap()
         {
@@ -2072,6 +2274,39 @@ mod tests {
         let before = fx.lib.load_meeting(&id).unwrap();
         let out = reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default()).unwrap();
         assert!(out.skipped.is_some());
+        assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
+    }
+
+    /// Cleanup class: a recording source that cannot be looked at
+    /// (permission denied on a referenced original's folder) is not
+    /// "deleted or missing". Read as absent, the reprocess was closed as
+    /// done with nothing to do; it fails with the error instead (and is
+    /// retried), the meeting unchanged.
+    #[test]
+    #[cfg(unix)]
+    fn a_source_that_cannot_be_looked_at_fails_the_reprocess_instead_of_skipping_it() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let private = fx.input.join("private");
+        fs::create_dir_all(&private).unwrap();
+        let wav = private.join("a.wav");
+        fs::rename(fx.wav("a.wav", &[(Some(0), 3.0)]), &wav).unwrap();
+        let opts = ImportOptions {
+            handling: Some(broscribe_core::schema::Handling::Reference),
+            ..ImportOptions::default()
+        };
+        let id = import_file(&fx.env(), &mut models(), &wav, &opts)
+            .unwrap()
+            .meeting_id;
+        let before = fx.lib.load_meeting(&id).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let out = reprocess(&fx.env(), &mut models(), &id, ReprocessOptions::default());
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        match out {
+            Err(e) => assert_eq!(e.code(), "io"),
+            Ok(out) => panic!("an unknown source was skipped: {:?}", out.skipped),
+        }
         assert_eq!(fx.lib.load_meeting(&id).unwrap(), before);
     }
 
@@ -2332,11 +2567,11 @@ mod tests {
             start_s: 5.5,
             end_s: 8.5,
         });
-        std::fs::write(
-            fx.lib.meeting_dir(&id).unwrap().join("captions.jsonl"),
+        crate::caption_replay::tests::write_saved_captions(
+            &fx,
+            &id,
             format!("{}\n", serde_json::to_string(&event).unwrap()),
-        )
-        .unwrap();
+        );
         grouping(&mut fx);
         reprocess(
             &fx.env(),
@@ -2599,6 +2834,7 @@ mod tests {
                 &id,
                 ReprocessOptions { asr_only },
                 &holder,
+                "",
                 None,
             )
             .unwrap_err();
@@ -2632,17 +2868,21 @@ mod tests {
             .unwrap();
         let provider = FakeModelProvider::default();
         let not_cancelled = AtomicBool::new(false);
-        let err = run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled)
-            .unwrap_err();
+        let err =
+            run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled, None)
+                .unwrap_err();
         assert_eq!(err.code(), "library_busy");
         fx.lib
             .write(|tx| {
                 queue.set_state(tx, &queued, broscribe_core::queue::JobState::Done, None)?;
-                queue.remove_finished(tx, REPROCESS_KIND).map(|_| ())
+                queue
+                    .remove_finished(tx, REPROCESS_KIND, fx.env().probe)
+                    .map(|_| ())
             })
             .unwrap();
-        let ran = run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled)
-            .unwrap();
+        let ran =
+            run_reprocess_interactive(&fx.env(), &id, None, true, &provider, &not_cancelled, None)
+                .unwrap();
         assert!(matches!(&ran, InteractiveReprocess::Ran(out) if out.skipped.is_none()));
         assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
     }
@@ -2666,6 +2906,7 @@ mod tests {
             false,
             &FakeModelProvider::default(),
             &cancelled,
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
@@ -2997,8 +3238,9 @@ mod tests {
         let fx = Fixture::new();
         let id = imported(&fx, "queued.wav");
         let request = |profile: Option<&str>, asr_only: bool| {
+            let pinned = SpeechProfile::from(&profile_named(&fx.config.profile, profile)?);
             fx.lib
-                .write(|tx| enqueue_reprocess_request(tx, &id, profile, asr_only))
+                .write(|tx| enqueue_reprocess_request(tx, &id, profile, &pinned, asr_only, None))
         };
         let job = request(None, true).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
@@ -3008,12 +3250,17 @@ mod tests {
         assert!(stored.is_claimable());
         let input = ReprocessJobInput::parse(&stored.input).unwrap();
         assert_eq!((input.meeting_id, input.asr_only), (id.clone(), true));
+        assert_eq!(
+            input.speech_profile,
+            Some(SpeechProfile::from(&fx.config.profile))
+        );
 
         assert_eq!(request(None, false).unwrap_err().code(), "library_busy");
         let not_cancelled = AtomicBool::new(false);
         let provider = FakeModelProvider::default();
-        let err = run_reprocess_interactive(&fx.env(), &id, None, false, &provider, &not_cancelled)
-            .unwrap_err();
+        let err =
+            run_reprocess_interactive(&fx.env(), &id, None, false, &provider, &not_cancelled, None)
+                .unwrap_err();
         assert_eq!(err.code(), "library_busy");
         assert_eq!(
             queue.get(&job).unwrap().input,
@@ -3032,6 +3279,7 @@ mod tests {
             false,
             &provider,
             &AtomicBool::new(true),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code(), "interrupted");
@@ -3050,10 +3298,13 @@ mod tests {
         let fx = Fixture::new();
         let id = imported(&fx, "race.wav");
         let (lib, id) = (&fx.lib, &id);
+        let pinned = &SpeechProfile::from(&fx.config.profile);
         let results: Vec<Result<JobId>> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..4)
                 .map(|_| {
-                    s.spawn(move || lib.write(|tx| enqueue_reprocess_request(tx, id, None, false)))
+                    s.spawn(move || {
+                        lib.write(|tx| enqueue_reprocess_request(tx, id, None, pinned, false, None))
+                    })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -3083,7 +3334,16 @@ mod tests {
             .unwrap();
         let job = fx
             .lib
-            .write(|tx| enqueue_reprocess_request(tx, &id, None, false))
+            .write(|tx| {
+                enqueue_reprocess_request(
+                    tx,
+                    &id,
+                    None,
+                    &SpeechProfile::from(&fx.config.profile),
+                    false,
+                    None,
+                )
+            })
             .unwrap();
         assert_eq!(
             Queue::open(fx.lib.root()).unwrap().get(&job).unwrap().state,
@@ -3117,26 +3377,22 @@ mod tests {
     }
 
     /// What a queued run could never do is refused before anything is
-    /// queued: an unknown meeting or profile, an unfinished transcript, a
-    /// missing recording.
+    /// queued: an unknown meeting, an unfinished transcript, or a missing recording.
     #[test]
     fn queued_request_is_validated_before_queueing() {
         use broscribe_core::queue::Queue;
         let fx = Fixture::new();
         let id = imported(&fx, "checked.wav");
-        let request = |id: &MeetingId, profile: Option<&str>| {
+        let pinned = SpeechProfile::from(&fx.config.profile);
+        let request = |id: &MeetingId| {
             fx.lib
-                .write(|tx| enqueue_reprocess_request(tx, id, profile, false))
+                .write(|tx| enqueue_reprocess_request(tx, id, None, &pinned, false, None))
         };
         let queue = Queue::open(fx.lib.root()).unwrap();
         let none_queued = || queue.list(REPROCESS_KIND).unwrap().is_empty();
 
         let missing = MeetingId::parse("m-0f0f0f").unwrap();
-        assert_eq!(request(&missing, None).unwrap_err().code(), "not_found");
-        assert_eq!(
-            request(&id, Some("no-such-profile")).unwrap_err().code(),
-            "invalid_input"
-        );
+        assert_eq!(request(&missing).unwrap_err().code(), "not_found");
         assert!(none_queued());
 
         let set = |f: &dyn Fn(&mut Meeting)| {
@@ -3149,14 +3405,14 @@ mod tests {
                 .unwrap();
         };
         set(&|m: &mut Meeting| m.processing.status = ProcessingStatus::Analyzed);
-        assert_eq!(request(&id, None).unwrap_err().code(), "invalid_input");
+        assert_eq!(request(&id).unwrap_err().code(), "invalid_input");
         assert!(none_queued());
 
         set(&|m: &mut Meeting| {
             m.processing.status = ProcessingStatus::Done;
             m.recording.as_mut().unwrap().state = broscribe_core::schema::RecordingState::Deleted;
         });
-        assert_eq!(request(&id, None).unwrap_err().code(), "invalid_input");
+        assert_eq!(request(&id).unwrap_err().code(), "invalid_input");
         assert!(none_queued());
     }
 }

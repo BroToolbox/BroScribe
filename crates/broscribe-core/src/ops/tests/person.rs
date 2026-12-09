@@ -352,3 +352,62 @@ fn person_view_reads_the_indexed_meetings_files_decide() {
         Err(Error::NotFound(_))
     ));
 }
+
+/// Cleanup class (undo history): an edit never overwrites an Undo history
+/// it could not read — damaged, from a newer version, or out of reach. It
+/// is refused before anything changed, saying which file and how to fix
+/// it; the history's bytes stay. Once it reads again, editing works.
+#[test]
+fn an_edit_never_overwrites_an_undo_history_it_cannot_read() {
+    let (_tmp, lib) = library();
+    let history = lib.person_dir(&pid(ANA)).join(crate::ops::PERSON_UNDO_FILE);
+    let rename = |name: &str| PersonEditSpec {
+        name: Some(name.into()),
+        ..PersonEditSpec::default()
+    };
+    let first = edit(&lib, &rename("Ana Silva")).unwrap();
+    let kept = fs::read(&history).unwrap();
+    for damaged in [
+        b"{ torn".to_vec(),
+        br#"{"schema_version": 99, "entries": []}"#.to_vec(),
+    ] {
+        fs::write(&history, &damaged).unwrap();
+        let refused = edit(&lib, &rename("Ana Costa")).unwrap_err();
+        assert_eq!(refused.code(), crate::cleanup::CANNOT_INSPECT);
+        assert!(
+            refused.to_string().contains(crate::ops::PERSON_UNDO_FILE),
+            "{refused}"
+        );
+        assert_eq!(fs::read(&history).unwrap(), damaged, "never overwritten");
+        assert_eq!(
+            person_state(&lib, &pid(ANA)).unwrap().person.name,
+            "Ana Silva"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(&history, &kept).unwrap();
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = edit(&lib, &rename("Ana Costa"));
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(code(refused), crate::cleanup::CANNOT_INSPECT);
+        assert_eq!(fs::read(&history).unwrap(), kept);
+    }
+    fs::write(&history, &kept).unwrap();
+    let second = edit(&lib, &rename("Ana Costa")).unwrap();
+    assert!(second.changed);
+    // Both edits are in the history: the first one was never lost.
+    undo(&lib, second.undo_id.as_deref().unwrap()).unwrap();
+    undo(&lib, first.undo_id.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        person_state(&lib, &pid(ANA)).unwrap().person.name,
+        "Ana Example"
+    );
+    // The refusal's other way out: the damaged history moved out of the
+    // person's folder (its Undo steps are lost), the edit goes on.
+    fs::write(&history, b"{ torn").unwrap();
+    edit(&lib, &rename("Ana Costa")).unwrap_err();
+    fs::rename(&history, lib.root().join("set-aside.json")).unwrap();
+    assert!(edit(&lib, &rename("Ana Costa")).unwrap().changed);
+}

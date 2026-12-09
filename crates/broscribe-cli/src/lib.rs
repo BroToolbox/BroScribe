@@ -263,7 +263,7 @@ pub fn run(
         write_error(out, err, json, &error);
         return 1;
     }
-    let paths = match resolve_paths_from(deps.paths.as_ref(), |name| match name {
+    let mut paths = match resolve_paths_from(deps.paths.as_ref(), |name| match name {
         ENV_DATA_DIR => profile_override.clone(),
         ENV_LIBRARY => library_override.clone(),
         _ => std::env::var_os(name),
@@ -282,9 +282,10 @@ pub fn run(
     ) {
         None
     } else {
-        match broscribe_core::maintenance::ModeLease::acquire(
+        match broscribe_core::maintenance::ModeLease::acquire_with_claims(
             &paths.data_dir,
             broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+            Some(&deps.paths.profile_claims()),
         ) {
             Ok(lease) => {
                 if lease.mode() == broscribe_core::maintenance::Mode::Maintenance
@@ -301,6 +302,10 @@ pub fn run(
             }
         }
     };
+    if admission.is_some() {
+        paths.cache_dir =
+            broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
+    }
     Ctx::scoped(
         deps,
         json,
@@ -501,15 +506,50 @@ impl Ctx<'_> {
         }
     }
 
+    /// The selected library folder resolved once to its canonical path, so
+    /// planning digests and printed `--library` hints share the same base.
+    pub(crate) fn resolved_library_path(&self, config: &Config) -> (PathBuf, LibrarySource) {
+        let (path, source) = self.library_path(config);
+        (
+            broscribe_platform::plain_verbatim(&broscribe_platform::stable_path(&path)),
+            source,
+        )
+    }
+
     /// Explicit initialization paths (import and setup) may create the library.
     pub fn create_library(&self, config: &Config) -> Result<Library> {
-        Library::open(self.library_path(config).0)
+        Library::open(self.resolved_library_path(config).0).map(|lib| self.library_profile(lib))
     }
 
     /// Commands on an existing library never create a folder on a wrong path.
     /// Missing libraries report `not_found`, including for write operations.
     pub fn library_existing(&self, config: &Config) -> Result<Library> {
-        Library::open_existing(self.library_path(config).0)
+        Library::open_existing(self.resolved_library_path(config).0)
+            .map(|lib| self.library_profile(lib))
+    }
+
+    fn library_profile(&self, lib: Library) -> Library {
+        lib.with_cleanup_profile(self.data_dir())
+            .with_playback_cache(&broscribe_platform::stable_path(&self.paths.cache_dir))
+            .with_managed_media_roots([
+                self.data_dir().to_owned(),
+                self.paths.cache_dir.clone(),
+                self.deps.paths.data_dir(),
+                self.deps.paths.cache_dir(),
+            ])
+    }
+
+    /// Attempt the one-time Review backfill when writes are admitted.
+    pub(crate) fn try_review_index_upgrade(&self, lib: &Library) -> Result<()> {
+        if self
+            .admission
+            .is_some_and(|lease| lease.mode() == broscribe_core::maintenance::Mode::Maintenance)
+        {
+            return self.check_request_cancelled();
+        }
+        broscribe_core::index::Index::try_upgrade_review_evidence(lib, || {
+            self.check_request_cancelled()
+        })
     }
 
     /// Prints `value` under `--json`, else runs `human` on the output stream.

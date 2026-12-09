@@ -7,9 +7,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use broscribe_platform::{MicUsageMonitor, Result, WindowInspector};
 
-use crate::machine::{Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection};
+use crate::machine::{
+    Answer, DetectEvent, DetectState, DetectionMachine, OpenDetection, PolicySample,
+};
 use crate::observe::{Sighting, observe};
-use crate::rules::{DetectRules, PolicyOverrides};
+use crate::rules::{DetectRules, Policy, PolicyOverrides};
 
 /// Time source, so tests can drive the detector with a fake clock. Both
 /// readings come from the same source, so a consumer can compare them to
@@ -134,6 +136,12 @@ impl Detector {
         &self.rules
     }
 
+    /// The loaded app policy before any window evidence or occurrence cap.
+    pub fn configured_policy(&self, app: &str) -> Option<Policy> {
+        let rule = self.rules.app(app)?;
+        Some(self.policies.get(app).copied().unwrap_or(rule.policy))
+    }
+
     /// Replaces the rules (e.g. after the user edited `detect.toml`); state
     /// of apps that remain is kept.
     pub fn set_rules(&mut self, rules: DetectRules) {
@@ -220,6 +228,16 @@ impl Detector {
     /// holds the mic, a detection is open (to confirm its end) or an app is
     /// watched. A failure clears the last observation.
     pub fn poll(&mut self) -> Result<Vec<DetectEvent>> {
+        self.poll_with_policy_cap(|_, _| (Policy::Auto, None))
+    }
+
+    /// Resolve an additional cap only when a new meeting would otherwise
+    /// start or ask, with the ID of any occurrence linked at that time.
+    /// Both remain with the detection through policy reloads.
+    pub fn poll_with_policy_cap(
+        &mut self,
+        mut cap: impl FnMut(&str, ClockReading) -> (Policy, Option<String>),
+    ) -> Result<Vec<DetectEvent>> {
         self.last = None;
         let users = self.mic.mic_users()?;
         let any_app_on_mic = users.iter().any(|u| {
@@ -242,9 +260,20 @@ impl Detector {
         };
         let sightings = observe(&self.rules, &users, &windows);
         let at = self.reading();
-        let events = self
-            .machine
-            .step(at.mono, &self.rules, &self.policies, &sightings);
+        let events = self.machine.step_with_policy_cap(
+            at.mono,
+            &self.rules,
+            &self.policies,
+            &sightings,
+            |app| {
+                let (maximum, occurrence_id) = cap(app, at);
+                Some(PolicySample {
+                    maximum,
+                    occurrence_id,
+                    detected_at: at.wall,
+                })
+            },
+        );
         self.last = Some(Observation { at, sightings });
         Ok(events)
     }

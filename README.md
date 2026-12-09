@@ -16,7 +16,7 @@ Transcription runs on your computer, and BroScribe never uploads your audio.
 > published but not yet verified on real desktops. You can also
 > [build it from source](#build-from-source).
 
-![The BroScribe library: recent meetings beside the selected meeting's speakers, talking time and AI summary](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/library.png)
+![BroScribe's Today view with recording controls, action items and recent meetings](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/library.png)
 
 ## How it works
 
@@ -48,16 +48,16 @@ reminder helps you tell people they are being recorded.
 
 ### 3. The call ends — BroScribe saves and transcribes it
 
-![A meeting transcript with each line attributed to a named speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
+![A meeting page with an AI summary beside the transcript, attributed by speaker](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting.png)
 
 When BroScribe detects that a call has ended, you have 10 seconds to choose
 **Keep recording** before it saves. By default, a recording you start yourself
 continues until you stop it. BroScribe then transcribes the recording on your computer with local speech
 models and works out who said what. In your first meetings speakers appear as
-*Speaker 1*, *Speaker 2*: name a voice once and BroScribe suggests that person in
+*Voice 1*, *Voice 2*: name a voice once and BroScribe suggests that person in
 later meetings and can name strong matches automatically. The review queue
 lets you confirm or correct uncertain matches. On 0.3.0 and later, choose how
-strict matching is in **Settings → Transcription → Speaker naming**. Corrections
+strict matching is in **Settings → Voices → Speaker naming**. Corrections
 with enough clean audio can improve future matches. Record your own voice during
 setup and BroScribe can recognize your lines on your microphone track and show
 them under your name.
@@ -99,7 +99,7 @@ text or JSON.
   system's increased-contrast setting, labels for screen readers, a menu bar or
   tray icon and notifications.
 
-![The same transcript in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
+![The same meeting page in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
 
 *Screenshots: current development build on Linux (XFCE/X11) with invented data,
 updated by CI when the interface changes on `main`.*

@@ -909,7 +909,8 @@ fn queue_scenario(root: &Path, args: &Args) -> Res<Value> {
             })?;
         }
 
-        let (removed, ns) = timed(|| lib.write(|tx| queue.remove_finished(tx, CLAIM_KIND)));
+        let (removed, ns) =
+            timed(|| lib.write(|tx| queue.remove_finished(tx, CLAIM_KIND, &*probe)));
         let removed = removed?;
         check(removed == args.jobs, || {
             format!("{removed} finished jobs removed, expected {}", args.jobs)
@@ -1790,8 +1791,9 @@ fn chunk_files(dir: &Path) -> Res<(u64, u64)> {
     let (mut files, mut bytes) = (0u64, 0u64);
     for track in journal::Track::ALL {
         for entry in fs::read_dir(dir.join(track.as_str()))? {
-            let meta = entry?.metadata()?;
-            if meta.is_file() {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_file() && entry.path().extension().is_some_and(|ext| ext == "f32") {
                 files += 1;
                 bytes += meta.len();
             }

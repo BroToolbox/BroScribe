@@ -1,30 +1,19 @@
 //! The saved meeting's variable-height transcript, find bar and line actions.
 
-use std::cell::Cell;
 use std::ops::Range;
-use std::rc::Rc;
 
 use crate::ui::select::{OptionItem, Picker};
 use broscribe_core::names::fold_search_text;
 use gpui::assets::IconName;
-use gpui::base::ElementExt as _;
 use gpui::component::input::Copy;
-use gpui::component::menu::PopupMenu;
-use gpui::component::popover::Popover;
 use gpui::{
     HighlightStyle, InteractiveText, ListAlignment, MouseButton, StyledText, UnderlineStyle,
 };
 
 use super::*;
+use crate::ui::kit::{InSet as _, SetSize as _};
 
 gpui::actions!(saved_transcript, [NameTranscriptLine, PlayTranscriptLine]);
-
-pub(super) struct LineMenu {
-    menu: Entity<PopupMenu>,
-    position: gpui::Point<gpui::Pixels>,
-    focus_first: Rc<Cell<bool>>,
-    _dismiss: Subscription,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyStatus {
@@ -68,6 +57,10 @@ pub(super) fn markers(meeting: &Meeting) -> Vec<Marker> {
 }
 
 impl Marker {
+    pub(super) fn is_note(&self) -> bool {
+        self.kind == "Note"
+    }
+
     fn label(&self, time: String) -> String {
         let mut words = format!("{} · {time}", self.kind);
         if let Some(text) = self.text.as_deref().filter(|text| !text.is_empty()) {
@@ -77,7 +70,7 @@ impl Marker {
         words
     }
 
-    fn content(&self, index: usize, cx: &Context<MeetingView>) -> impl IntoElement {
+    fn content(&self, id: (&'static str, usize), cx: &Context<MeetingView>) -> impl IntoElement {
         div()
             .flex()
             .items_center()
@@ -85,7 +78,7 @@ impl Marker {
             .child(kit::glyph(self.icon, cx.theme().muted_foreground))
             .child(
                 div()
-                    .id(("marker", index))
+                    .id(id)
                     .spoken(Role::Note, self.label(spoken_position(self.at)))
                     .text_role(TextRole::Caption)
                     .child(self.label(format_clock(self.at))),
@@ -110,6 +103,11 @@ fn line_disc(line: &TranscriptLine, data: &MeetingData) -> kit::Disc {
     } else {
         kit::Disc::Voice(None)
     }
+}
+
+fn unnamed_voice(line: &TranscriptLine) -> Option<SpeakerId> {
+    line.speaker
+        .filter(|_| line.person_id.is_none() && !line.overlapping_speech)
 }
 
 fn line_speaker_key(line: &TranscriptLine) -> String {
@@ -141,8 +139,49 @@ fn segment_ranges(line: &TranscriptLine, data: &MeetingData) -> Vec<(Range<usize
 }
 
 impl MeetingView {
+    /// The transcript list, for the view to position it this frame.
+    pub(super) fn place_transcript(&self) -> &ListState {
+        self.transcript_placed.set(true);
+        &self.transcript_list
+    }
+
+    pub(super) fn transcript_item(&self, row: usize) -> usize {
+        row + usize::from(self.stacked)
+    }
+
+    pub(super) fn transcript_scroll_top(&self) -> gpui::ListOffset {
+        let mut scroll = self.transcript_list.logical_scroll_top();
+        if self.stacked && (scroll.item_ix == 0 || scroll.item_ix > self.transcript_rows.len()) {
+            scroll.offset_in_item = gpui::Pixels::ZERO;
+        }
+        scroll.item_ix = scroll.item_ix.saturating_sub(usize::from(self.stacked));
+        scroll
+    }
+
+    pub(super) fn set_stacked(&mut self, stacked: bool) {
+        if stacked == self.stacked {
+            return;
+        }
+        let scroll = self.transcript_list.logical_scroll_top();
+        let last = self.transcript_rows.len();
+        if stacked {
+            self.transcript_list
+                .splice_focusable(last..last, [Some(self.about_focus.clone())]);
+            self.transcript_list
+                .splice_focusable(0..0, [Some(self.page_start_focus.clone())]);
+        } else {
+            self.transcript_list.splice(last + 1..last + 2, 0);
+            self.transcript_list.splice(0..1, 0);
+        }
+        self.stacked = stacked;
+        // An untouched meeting starts at the top, including its header.
+        if scroll.item_ix == 0 && scroll.offset_in_item == gpui::Pixels::ZERO {
+            self.place_transcript().scroll_to(scroll);
+        }
+    }
+
     pub(super) fn new_transcript_list(cx: &Context<Self>) -> ListState {
-        let list = ListState::new(0, ListAlignment::Top, px(400.)).measure_all();
+        let list = kit::list_state(ListAlignment::Top, px(400.)).measure_all();
         let view = cx.weak_entity();
         list.set_scroll_handler(move |_, window, cx| {
             let view = view.clone();
@@ -160,8 +199,7 @@ impl MeetingView {
                         && let Some(active) = this.active_transcript_row()
                         && this.transcript_row_outside(active)
                     {
-                        this.transcript_cursor =
-                            Some(this.transcript_list.logical_scroll_top().item_ix);
+                        this.transcript_cursor = Some(this.transcript_scroll_top().item_ix);
                     }
                     cx.notify();
                 });
@@ -202,8 +240,9 @@ impl MeetingView {
                 .get(ix)
                 .and_then(|&entry| key(entry, old))
         };
+        let offset = self.transcript_item(0);
         let scroll = self.transcript_list.logical_scroll_top();
-        let top = old_key(scroll.item_ix);
+        let top = scroll.item_ix.checked_sub(offset).and_then(old_key);
         let cursor = self.transcript_cursor.and_then(old_key);
         let focused = self
             .transcript_rows
@@ -252,12 +291,15 @@ impl MeetingView {
                 .iter()
                 .position(|&entry| key(entry, lines) == Some(row_key))
         };
-        self.transcript_list
-            .splice_focusable(0..old_len, self.transcript_rows.iter().cloned().map(Some));
+        let start = self.transcript_item(0);
+        self.transcript_list.splice_focusable(
+            start..start + old_len,
+            self.transcript_rows.iter().cloned().map(Some),
+        );
         self.transcript_cursor = cursor.and_then(index_of);
         if let Some(ix) = top.and_then(index_of) {
-            self.transcript_list.scroll_to(gpui::ListOffset {
-                item_ix: ix,
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: self.transcript_item(ix),
                 offset_in_item: scroll.offset_in_item,
             });
         }
@@ -273,7 +315,8 @@ impl MeetingView {
 
     pub(super) fn reveal_transcript_line(&self, ix: usize) {
         if let Some(row) = self.transcript_row(ix) {
-            self.transcript_list.scroll_to_reveal_item(row);
+            self.place_transcript()
+                .scroll_to_reveal_item(self.transcript_item(row));
         }
     }
 
@@ -293,8 +336,13 @@ impl MeetingView {
     }
 
     fn transcript_row_outside(&self, ix: usize) -> bool {
-        self.transcript_list.item_is_above_viewport(ix) == Some(true)
-            || self.transcript_list.item_is_below_viewport(ix) == Some(true)
+        self.transcript_list
+            .item_is_above_viewport(self.transcript_item(ix))
+            == Some(true)
+            || self
+                .transcript_list
+                .item_is_below_viewport(self.transcript_item(ix))
+                == Some(true)
     }
 
     pub(super) fn active_transcript_row(&self) -> Option<usize> {
@@ -321,9 +369,10 @@ impl MeetingView {
         }
     }
 
-    fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.transcript_cursor = Some(ix);
-        self.transcript_list.scroll_to_reveal_item(ix);
+        self.place_transcript()
+            .scroll_to_reveal_item(self.transcript_item(ix));
         self.transcript_rows[ix].focus(window, cx);
         cx.notify();
     }
@@ -333,7 +382,7 @@ impl MeetingView {
             .filter(|&ix| self.transcript_rows[ix].is_focused(window))
     }
 
-    fn focused_transcript_row(&self, window: &Window) -> Option<usize> {
+    pub(crate) fn focused_transcript_row(&self, window: &Window) -> Option<usize> {
         match self.transcript_entries[self.focused_entry(window)?] {
             Entry::Line(ix) => Some(ix),
             Entry::Marker(_) => None,
@@ -350,6 +399,12 @@ impl MeetingView {
     pub(crate) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tab(MeetingTab::Transcript, cx);
         self.find_open = true;
+        if self.stacked {
+            self.place_transcript().scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: gpui::Pixels::ZERO,
+            });
+        }
         self.find_input.read(cx).focus_handle(cx).focus(window, cx);
         self.update_find(cx);
     }
@@ -447,7 +502,7 @@ impl MeetingView {
 
     fn copy_line(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(line) = self.data.as_ref().and_then(|data| data.lines.get(ix)) {
-            let name = NameStyle::Plain.apply(&line.label);
+            let name = line.speaker_display_name(NameStyle::Plain);
             let text = format!("{} {name}: {}", format_clock(line.start), line.text);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.transcript_copy_status = Some(CopyStatus::Line);
@@ -470,7 +525,7 @@ impl MeetingView {
         }
     }
 
-    fn transcript_tools(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn transcript_tools(&self, cx: &Context<Self>) -> Stateful<Div> {
         let lines = self
             .data
             .as_ref()
@@ -481,31 +536,66 @@ impl MeetingView {
         for line in lines {
             let key = line_speaker_key(line);
             if seen.insert(key.clone()) {
+                let label = line.speaker_display_name(NameStyle::Plain);
                 if key == self.transcript_speaker {
-                    selected_label = Some(line.label.as_str());
+                    selected_label = Some(label.clone());
                 }
-                options.push(OptionItem::new(key, line.label.clone()));
+                options.push(OptionItem::new(key, label));
             }
         }
         div()
             .id("transcript-tools")
             .debug_selector(|| "transcript-tools".into())
+            .role(Role::Toolbar)
+            .aria_label("Transcript tools")
             .key_context("FindBar MeetingControls")
             .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
-            .p_2()
-            .child(div().w(rems(12.)).max_w_full().child(Picker::new(
-                "transcript-speaker-filter",
-                "Speaker",
-                options,
-                &self.transcript_speaker,
-                cx,
-                Self::set_transcript_speaker,
-            )))
-            .when_some(selected_label, |tools, label| {
+            .gap_x(kit::SPACE_3)
+            .gap_y(kit::SPACE_2)
+            .px(kit::SPACE_3)
+            .py(kit::SPACE_2)
+            .when(!self.find_open, |el| {
+                el.child(kit::design_button(
+                    "find-transcript-open",
+                    "Find…",
+                    kit::ActionStyle {
+                        size: kit::ActionSize::Small,
+                        before: Some(crate::ui::icons::SEARCH),
+                        ..Default::default()
+                    },
+                    cx,
+                    Self::open_find,
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(kit::SPACE_1)
+                    .max_w_full()
+                    .child(
+                        text_line("transcript-speaker-label", Role::Label, "Speaker")
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div().w(rems(11.)).min_w_0().child(
+                            Picker::new(
+                                "transcript-speaker-filter",
+                                "Speaker",
+                                options,
+                                &self.transcript_speaker,
+                                cx,
+                                Self::set_transcript_speaker,
+                            )
+                            .compact(),
+                        ),
+                    ),
+            )
+            .when_some(selected_label.as_deref(), |tools, label| {
                 let count = self
                     .transcript_line_rows
                     .iter()
@@ -532,12 +622,19 @@ impl MeetingView {
                         .small(),
                     )
             })
-            .when(!self.find_open, |el| {
-                el.child(
-                    Button::new("find-transcript-open")
-                        .label("Find…")
-                        .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            .when(self.stacked, |tools| {
+                tools.child(
+                    button(
+                        "show-meeting-about",
+                        "About this meeting",
+                        true,
+                        cx,
+                        |this, window, cx| {
+                            this.focus_about(super::about::Section::Summary, window, cx);
+                        },
+                    )
+                    .small()
+                    .ghost(),
                 )
             })
             .when(self.find_open, |el| {
@@ -587,6 +684,22 @@ impl MeetingView {
                     kit::status_line("find-transcript-status", StatusKind::Info, text, cx)
                 }))
             })
+            .when(
+                !self.find_open && selected_label.is_none() && !lines.is_empty(),
+                |tools| {
+                    let noun = if lines.len() == 1 { "line" } else { "lines" };
+                    tools.child(
+                        text_line(
+                            "transcript-line-count",
+                            Role::Label,
+                            format!("{} {noun}", lines.len()),
+                        )
+                        .ml_auto()
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                },
+            )
     }
 
     fn on_transcript_key(
@@ -608,9 +721,13 @@ impl MeetingView {
             "home" => 0,
             "end" => last,
             "pageup" | "pagedown" => {
-                let top = self.transcript_list.logical_scroll_top().item_ix;
+                let top = self.transcript_scroll_top().item_ix;
                 let end = (top..=last)
-                    .find(|&ix| self.transcript_list.item_is_below_viewport(ix) != Some(false))
+                    .find(|&ix| {
+                        self.transcript_list
+                            .item_is_below_viewport(self.transcript_item(ix))
+                            != Some(false)
+                    })
                     .unwrap_or(last + 1);
                 let page = end.saturating_sub(top).max(1);
                 if event.keystroke.key == "pageup" {
@@ -665,7 +782,11 @@ impl MeetingView {
                 "Name speaker…"
             }
         });
-        let segments = line.segment_ids.clone();
+        let speaker_label = line.speaker_display_name(NameStyle::Plain);
+        let speaker_filter = format!("Show only lines by {speaker_label}");
+        let shown_line = std::rc::Rc::new(line.clone());
+        let fence = SpeakerFence::of(&data.meeting);
+        let start = line.start;
         let clear = line_restore_label(line);
         self.select_transcript_row(ix, window, cx);
         self.following_transcript = false;
@@ -673,28 +794,31 @@ impl MeetingView {
             return;
         };
         let viewport = self.transcript_list.viewport_bounds();
-        let position = self.transcript_list.bounds_for_item(row).map_or_else(
-            || viewport.origin,
-            |bounds| {
-                gpui::point(
-                    bounds.left(),
-                    bounds.bottom().clamp(viewport.top(), viewport.bottom()),
-                )
-            },
-        );
+        let position = self
+            .transcript_list
+            .bounds_for_item(self.transcript_item(row))
+            .map_or_else(
+                || viewport.origin,
+                |bounds| {
+                    gpui::point(
+                        bounds.left(),
+                        bounds.bottom().clamp(viewport.top(), viewport.bottom()),
+                    )
+                },
+            );
         let view = cx.weak_entity();
         let command =
             |label: SharedString, run: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
                 let view = view.clone();
-                let segments = segments.clone();
-                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let shown_line = shown_line.clone();
+                let fence = fence.clone();
+                kit::MenuItem::new(label).on_click(move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this
-                            .data
-                            .as_ref()
-                            .and_then(|data| data.lines.get(ix))
-                            .is_some_and(|line| line.segment_ids == segments)
-                            && this.tab == MeetingTab::Transcript
+                        if this.tab == MeetingTab::Transcript
+                            && (!this.embedded || this.on_current_meeting(cx))
+                            && this.shown_fence().as_ref() == Some(&fence)
+                            && this.data.as_ref().and_then(|data| data.lines.get(ix))
+                                == Some(shown_line.as_ref())
                         {
                             run(this, ix, window, cx);
                         }
@@ -702,54 +826,73 @@ impl MeetingView {
                 })
             };
         let focus = self.transcript_rows[row].clone();
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            menu.action_context(focus.clone())
-                .when(can_play, |menu| {
-                    menu.item(command("Play from here".into(), Self::play_transcript_row))
-                })
-                .when_some(name_label, |menu, label| {
-                    menu.item(command(label.into(), |this, ix, window, cx| {
-                        this.open_line_naming(
-                            ix,
-                            Some(NamingScope::SpeakerLines),
-                            false,
-                            window,
-                            cx,
-                        )
-                    }))
-                })
-                .item(command(
-                    "Name this line only…".into(),
-                    |this, ix, window, cx| {
-                        this.open_line_naming(ix, Some(NamingScope::ThisLine), false, window, cx)
-                    },
-                ))
-                .when_some(clear, |menu, label| {
-                    menu.item(command(label, Self::clear_line))
-                })
-                .separator()
-                .item(command("Copy line".into(), |this, ix, _, cx| {
-                    this.copy_line(ix, cx)
-                }))
-        });
-        let dismiss = cx.subscribe_in(
-            &menu,
+        let _ = keyboard;
+        // Named for its line, as the design's line menu is.
+        let name = format!("Line at {}", format_clock(start));
+        self.transcript_menu = Some(kit::RowPopup::open(
+            position,
+            &focus,
+            name,
             window,
-            move |this, menu, _: &gpui::DismissEvent, window, cx| {
-                if menu.focus_handle(cx).contains_focused(window, cx) {
-                    focus.focus(window, cx);
-                }
+            cx,
+            |menu| {
+                menu.width(gpui::rems(17.))
+                    .when(can_play, |menu| {
+                        menu.item(
+                            command("Play from here".into(), Self::play_transcript_row)
+                                .icon(IconName::Play)
+                                .shortcut_for(PlayTranscriptLine),
+                        )
+                    })
+                    .when_some(name_label, |menu, label| {
+                        menu.item(
+                            command(label.into(), |this, ix, window, cx| {
+                                this.open_line_naming(
+                                    ix,
+                                    Some(NamingScope::SpeakerLines),
+                                    false,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .icon(IconName::User)
+                            .shortcut_for(NameTranscriptLine),
+                        )
+                    })
+                    .item(
+                        command("Name this line only…".into(), |this, ix, window, cx| {
+                            this.open_line_naming(
+                                ix,
+                                Some(NamingScope::ThisLine),
+                                false,
+                                window,
+                                cx,
+                            )
+                        })
+                        .icon(IconName::Pencil),
+                    )
+                    .when_some(clear, |menu, label| {
+                        menu.item(command(label, Self::clear_line).icon(IconName::Undo))
+                    })
+                    .separator()
+                    .item(
+                        command(speaker_filter.into(), |this, ix, window, cx| {
+                            let key = line_speaker_key(&this.data.as_ref().unwrap().lines[ix]);
+                            this.set_transcript_speaker(&key, window, cx);
+                        })
+                        .icon(IconName::ListFilter),
+                    )
+                    .item(
+                        command("Copy line".into(), |this, ix, _, cx| this.copy_line(ix, cx))
+                            .icon(IconName::Copy)
+                            .shortcut_for(gpui::component::input::Copy),
+                    )
+            },
+            |this, _, cx| {
                 this.transcript_menu = None;
                 cx.notify();
             },
-        );
-        menu.focus_handle(cx).focus(window, cx);
-        self.transcript_menu = Some(LineMenu {
-            menu,
-            position,
-            focus_first: Rc::new(Cell::new(keyboard)),
-            _dismiss: dismiss,
-        });
+        ));
         cx.notify();
     }
 
@@ -758,6 +901,9 @@ impl MeetingView {
             .naming
             .as_ref()
             .is_some_and(|session| session.line().is_some());
+        if let Some(session) = self.naming.as_ref().filter(|_| line_open) {
+            session.popover.dismiss(window, cx);
+        }
         self.end_naming(cx);
         if line_open && let Some(ix) = self.active_transcript_row() {
             self.select_entry(ix, window, cx);
@@ -786,29 +932,17 @@ impl MeetingView {
         ix: usize,
         line: &TranscriptLine,
         session: &NamingSession,
+        trigger: impl IntoElement,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> Popover {
+    ) -> AnyElement {
+        use crate::ui::naming_popover::{ONE_LINE, all_lines};
+
         let scope = self.naming_scope();
-        let mut group = kit::ChoiceGroup::new(
-            div().flex().flex_wrap().gap_2(),
-            ("line-scope", ix),
-            "Name which lines",
-        );
+        let mut group =
+            kit::ChoiceGroup::new(kit::choice_row(), ("line-scope", ix), "Name which lines");
         if let Some(speaker) = session.speaker() {
-            let data = self
-                .data
-                .as_ref()
-                .expect("line belongs to the loaded meeting");
-            let count = data
-                .lines
-                .iter()
-                .filter(|row| row.speaker == Some(speaker) && row.line_person.is_none())
-                .count();
-            let label = format!(
-                "Every line of {} · {}",
-                raw_label(speaker),
-                crate::ui::format::count(count as u64, "line", "lines"),
-            );
+            let label = all_lines(&voice_label(speaker));
             group = group.option(kit::radio_option(
                 ("scope-speaker", ix),
                 label,
@@ -820,17 +954,16 @@ impl MeetingView {
         }
         group = group.option(kit::radio_option(
             ("scope-line", ix),
-            "Only this line",
+            ONE_LINE,
             scope == Some(NamingScope::ThisLine),
             true,
             cx,
             |this, _, cx| this.set_naming_scope(NamingScope::ThisLine, cx),
         ));
-        let body = div()
-            .id("line-naming-content")
+        let body = kit::scroll_y("line-naming-content")
+            .debug_selector(|| "line-naming-content".into())
             .w_full()
             .max_h(rems(26.))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -843,7 +976,7 @@ impl MeetingView {
                 text_line(
                     ("line-voice-note", ix),
                     Role::Note,
-                    format!("Closest voices use {}'s voice.", raw_label(speaker)),
+                    format!("Closest voices use {}'s voice.", voice_label(speaker)),
                 )
                 .text_role(TextRole::Caption)
             }))
@@ -859,19 +992,12 @@ impl MeetingView {
             }))
             .child(session.picker.clone())
             .children(self.line_refusal(ix, line, cx));
-        Popover::new(("line-naming", ix))
-            .w(rems(22.5))
-            .max_w_full()
-            .max_h(rems(27.5))
-            .open(true)
-            .overlay_closable(true)
-            .track_focus(&session.picker.read(cx).search_focus(cx))
-            .on_open_change(cx.listener(|this, open, window, cx| {
-                if !open {
-                    this.dismiss_line_naming(window, cx);
-                }
-            }))
-            .child(body)
+        let voice = session
+            .speaker()
+            .map_or_else(|| "Name this line".to_owned(), voice_label);
+        session
+            .popover
+            .render(("line-naming", ix), trigger, voice, body, window, cx)
     }
 
     fn line_refusal(
@@ -879,9 +1005,9 @@ impl MeetingView {
         ix: usize,
         line: &TranscriptLine,
         cx: &Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        self.edit_line(
-            &EditTarget::Line(line.segment_ids.clone()),
+    ) -> Option<AnyElement> {
+        self.naming_edit_line(
+            EditTarget::Line(line.segment_ids.clone()),
             ("line-edit-status", ix),
             cx,
         )
@@ -894,26 +1020,68 @@ impl MeetingView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(crate::ui::heading(
-                    "overview-bookmarks",
-                    format!("Bookmarks and notes ({})", self.timeline.len()),
-                ))
+                .role(Role::List)
+                .aria_label("Bookmarks and notes")
                 .children(self.timeline.iter().enumerate().map(|(index, marker)| {
                     let at = marker.at;
-                    let content = marker.content(index, cx);
-                    if matches!(self.playable(), Playable::Nothing) {
-                        content.into_any_element()
-                    } else {
-                        Button::new(("overview-marker", index))
-                            .ghost()
-                            .small()
-                            .accessibility_label(format!("Play from {}", spoken_position(at)))
-                            .child(content)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.play_from(at, window, cx)
-                            }))
+                    let stamp = format_clock(at);
+                    let time = if matches!(self.playable(), Playable::Nothing) {
+                        div()
+                            .text_role(TextRole::Caption)
+                            .child(stamp)
                             .into_any_element()
-                    }
+                    } else {
+                        kit::text_action(
+                            ("overview-marker", index),
+                            stamp.clone(),
+                            cx,
+                            move |this, window, cx| {
+                                this.play_from(at, window, cx);
+                            },
+                        )
+                        .accessibility_label(format!(
+                            "Play from {stamp} — {}{}",
+                            marker.kind,
+                            marker
+                                .text
+                                .as_deref()
+                                .filter(|text| !text.is_empty())
+                                .map_or_else(String::new, |text| format!(" · {text}")),
+                        ))
+                        .tooltip(format!("Play from {}", spoken_position(at)))
+                        .into_any_element()
+                    };
+                    div()
+                        .id(("about-marker-row", index))
+                        .role(Role::ListItem)
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(kit::glyph(marker.icon, cx.theme().muted_foreground))
+                        .child(
+                            div()
+                                .id(("about-marker", index))
+                                .debug_selector(move || format!("about-marker-{index}"))
+                                .spoken(Role::Note, marker.label(spoken_position(at)))
+                                .flex()
+                                .flex_wrap()
+                                .items_baseline()
+                                .gap_x(kit::SPACE_1)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .child(
+                                    div()
+                                        .text_role(TextRole::Caption)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(marker.kind),
+                                )
+                                .children(marker.text.as_ref().map(|text| {
+                                    div().text_role(TextRole::Body).child(text.clone())
+                                })),
+                        )
+                        .child(div().flex_none().child(time))
                 }))
         })
     }
@@ -1021,11 +1189,10 @@ impl MeetingView {
         .role(Role::ListItem)
         .aria_label(format!("Recording marker {}", index + 1))
         .aria_selected(selected)
-        .aria_position_in_set(row + 1)
-        .aria_size_of_set(self.transcript_entries.len())
+        .in_set(row, self.transcript_entries.len())
         .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
         .min_h(rems(1.75))
-        .child(marker.content(index, cx))
+        .child(marker.content(("marker", index), cx))
         .when(can_play, |el| {
             el.aria_description("Plays from this position")
                 .aria_keyshortcuts("Enter")
@@ -1071,12 +1238,18 @@ impl MeetingView {
             .as_ref()
             .filter(|(segment, _)| line.segment_ids.contains(segment));
         let can_play = !matches!(self.playable(), Playable::Nothing);
-        let label = NameStyle::Plain.apply(&line.label);
+        let unknown = unnamed_voice(line).is_some();
+        let label = line.speaker_display_name(NameStyle::Plain);
         let spoken_time = spoken_position(line.start);
         let correction = match (line.line_person.is_some(), line.overlapping_speech) {
             (true, true) => ", corrected, overlapping speech",
             (true, false) => ", corrected",
             (false, _) => "",
+        };
+        let found_word = if current_hit || library_match.is_some() {
+            "Found. "
+        } else {
+            ""
         };
         let playing = if current && self.playback.playing {
             "Playing. "
@@ -1084,7 +1257,7 @@ impl MeetingView {
             ""
         };
         let described = format!(
-            "{playing}{label} at {spoken_time}{correction}: {}",
+            "{found_word}{playing}{label} at {spoken_time}{correction}: {}",
             line.text
         );
         let muted = kit::row_metadata_colour(current || selected, cx);
@@ -1103,18 +1276,80 @@ impl MeetingView {
                 }
             )
         });
-        let show_name = current || focused || session.is_some() || window.is_a11y_active();
-        let name = Button::new(("line-name", ix))
-            .label("Name…")
-            .ghost()
-            .small()
-            .tab_index(-1)
-            .tab_stop(false)
-            .accessibility_label(format!("Name the line at {spoken_time}"))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
+        let suggested = line
+            .speaker
+            .and_then(|speaker| {
+                data.speakers
+                    .iter()
+                    .find(|row| row.id == speaker && row.assignment == Assignment::Suggested)
+            })
+            .and_then(|row| row.proposal.as_ref());
+        let badge = if line.overlapping_speech && line.line_person.is_none() {
+            Some((
+                kit::BadgeTone::Unresolved,
+                broscribe_core::transcript::OVERLAP_LABEL.to_owned(),
+            ))
+        } else if unknown {
+            suggested.map_or_else(
+                || Some((kit::BadgeTone::Voice, label.clone())),
+                |proposal| {
+                    Some((
+                        kit::BadgeTone::Suggested,
+                        format!("Suggested · {}", proposal.name),
+                    ))
+                },
+            )
+        } else if line.person_id.is_none() && line.speaker.is_none() {
+            Some((kit::BadgeTone::Unresolved, label.clone()))
+        } else {
+            None
+        };
+        let unnamed = line.person_id.is_none();
+        let show_name =
+            unnamed || session.is_some() || (focused && window.last_input_was_keyboard());
+        let name_label = if unnamed && suggested.is_none() {
+            "Who’s this?"
+        } else {
+            "Name…"
+        };
+        let name = kit::design_button(
+            ("line-name", ix),
+            name_label,
+            kit::ActionStyle {
+                variant: kit::ActionVariant::Link,
+                size: kit::ActionSize::Small,
+                ..Default::default()
+            },
+            cx,
+            move |this, window, cx| {
                 this.open_line_naming(ix, None, true, window, cx);
-            }));
+            },
+        )
+        .tab_index(-1)
+        .tab_stop(false)
+        .accessibility_label(format!("{name_label} {}", format_clock(line.start)))
+        .tooltip(format!("Name the line at {spoken_time}"));
+        let actions = div()
+            .id(("line-actions", ix))
+            .debug_selector(move || format!("line-actions-{ix}"))
+            .min_w_0()
+            .max_w_full()
+            .when(!unnamed, |actions| actions.ml_auto())
+            .when(!show_name, |actions| {
+                actions
+                    .opacity(0.)
+                    .group_hover("transcript-line", |style| style.opacity(1.))
+            })
+            .child(if let Some(session) = session.filter(|_| button_anchor) {
+                self.line_naming_popover(ix, line, session, name, window, cx)
+            } else {
+                name.into_any_element()
+            })
+            .map(|actions| {
+                #[cfg(test)]
+                let actions = gpui::base::TestSupportExt::test_support(actions);
+                actions
+            });
         let highlights = |text: &str| find_highlight(text, &self.find_query, cx);
         let name_text = if found {
             highlights(&label).into_any_element()
@@ -1156,7 +1391,6 @@ impl MeetingView {
                     move |part, window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             if this.transcript_menu.is_none()
-                                && this.tab == MeetingTab::Transcript
                                 && this
                                     .data
                                     .as_ref()
@@ -1186,15 +1420,15 @@ impl MeetingView {
         )
         .spoken(Role::ListItem, described)
         .aria_selected(selected)
-        .aria_position_in_set(row_ix + 1)
-        .aria_size_of_set(self.transcript_entries.len())
+        .in_set(row_ix, self.transcript_entries.len())
         .when(can_play, |row| {
             row.aria_description("Plays from this line")
                 .aria_keyshortcuts("Enter")
         })
         .track_focus(&focus.clone().tab_index(0).tab_stop(selected))
         .group("transcript-line")
-        .py(rems(0.375))
+        .py(kit::SPACE_2)
+        .gap(kit::SPACE_2)
         .items_start()
         .text_role(TextRole::Reading)
         .when(
@@ -1219,11 +1453,18 @@ impl MeetingView {
                 cx.stop_propagation();
             }),
         )
-        .child(div().w(rems(0.75)).flex_none().children(current.then(|| {
-            crate::ui::icons::icon(crate::ui::icons::PLAY)
-                .size(rems(0.75))
-                .text_color(muted)
-        })))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                if event.modifiers.control
+                    && NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs
+                {
+                    this.open_transcript_menu(ix, false, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }),
+        )
         .child(
             tabular(div())
                 .id(("line-time", ix))
@@ -1235,7 +1476,7 @@ impl MeetingView {
                     3.
                 }))
                 .flex_none()
-                .text_right()
+                .pt(kit::SPACE_1)
                 .text_color(muted)
                 .child(format_clock(line.start))
                 .map(|time| {
@@ -1250,39 +1491,61 @@ impl MeetingView {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(rems(0.125))
+                .gap(kit::SPACE_HALF)
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap_1()
-                        .items_baseline()
-                        .child(
-                            // The speaker's colour, before their name; the
-                            // name says who, so the disc has no node.
-                            kit::speaker_disc(line_disc(line, data), cx).self_center(),
-                        )
-                        .child(
-                            div()
-                                .text_role(TextRole::Label)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(name_text),
-                        )
+                        .min_h(kit::CONTROL_SM)
+                        .gap_x(kit::SPACE_2)
+                        .gap_y(kit::SPACE_HALF)
+                        .items_center()
+                        .when_some(badge, |header, (tone, words)| {
+                            header.child(kit::badge(tone, words, cx))
+                        })
+                        .when(!unknown && line.person_id.is_some(), |header| {
+                            header.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(kit::SPACE_1)
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .child(
+                                        kit::speaker_disc(line_disc(line, data), cx)
+                                            .debug_selector(move || format!("line-disc-{ix}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_role(TextRole::Label)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(name_text),
+                                    ),
+                            )
+                        })
+                        .when(current && self.playback.playing, |header| {
+                            header.child(kit::badge(kit::BadgeTone::Quiet, "Playing", cx))
+                        })
+                        .when(current_hit || library_match.is_some(), |header| {
+                            header.child(kit::badge(kit::BadgeTone::Quiet, "Found", cx))
+                        })
                         .when(line.line_person.is_some(), |el| {
                             let tip: SharedString = match line.speaker {
                                 Some(speaker) => {
                                     format!(
                                         "Named for this line only. The speaker is {}.",
-                                        raw_label(speaker)
+                                        voice_label(speaker)
                                     )
                                 }
                                 None => "Named for this line only.".to_owned(),
                             }
                             .into();
                             el.child(
-                                text_line(("line-corrected", ix), Role::Label, "corrected")
-                                    .text_role(TextRole::Caption)
-                                    .text_color(muted)
+                                div()
+                                    .id(("line-corrected", ix))
+                                    .spoken(Role::Label, "corrected")
+                                    .child(kit::badge(kit::BadgeTone::Neutral, "corrected", cx))
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tip.clone()).build(window, cx)
                                     }),
@@ -1301,7 +1564,8 @@ impl MeetingView {
                                     .text_color(muted),
                                 )
                             },
-                        ),
+                        )
+                        .child(actions),
                 )
                 .child(div().id(("line-words", ix)).child(words).map(|words| {
                     #[cfg(test)]
@@ -1312,92 +1576,67 @@ impl MeetingView {
                 .when(session.is_none(), |el| {
                     el.children(self.line_refusal(ix, line, cx))
                 }),
-        )
-        .child(
-            div()
-                .id(("line-actions", ix))
-                .w(rems(5.5))
-                .flex_none()
-                .when(!show_name, |actions| {
-                    actions
-                        .opacity(0.)
-                        .group_hover("transcript-line", |style| style.opacity(1.))
-                })
-                .child(if let Some(session) = session.filter(|_| button_anchor) {
-                    self.line_naming_popover(ix, line, session, cx)
-                        .trigger(name)
-                        .into_any_element()
-                } else {
-                    name.into_any_element()
-                })
-                .map(|actions| {
-                    #[cfg(test)]
-                    let actions = gpui::base::TestSupportExt::test_support(actions);
-                    actions
-                }),
         );
         let row = row.children(session.filter(|_| !button_anchor).map(|session| {
-            div().absolute().left_0().bottom_0().child(
-                self.line_naming_popover(ix, line, session, cx).trigger(
-                    Button::new("line-naming-anchor")
-                        .tab_index(-1)
-                        .tab_stop(false)
-                        .invisible()
-                        .size(px(0.)),
-                ),
-            )
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .child(self.line_naming_popover(
+                    ix,
+                    line,
+                    session,
+                    div().size(gpui::Pixels::ZERO),
+                    window,
+                    cx,
+                ))
         }));
         #[cfg(test)]
         let row = gpui::base::TestSupportExt::test_support(row);
         row.into_any_element()
     }
 
-    pub(super) fn transcript(&self, data: &MeetingData, cx: &Context<Self>) -> AnyElement {
-        if self.transcript_entries.is_empty() {
+    pub(super) fn empty_transcript(&self, data: &MeetingData) -> Option<AnyElement> {
+        self.transcript_entries.is_empty().then(|| {
             let text = if data.meeting.processing.status == ProcessingStatus::Done {
                 "No speech was transcribed in this meeting."
             } else {
                 "The transcript appears when processing finishes."
             };
-            return text_line("transcript-empty", Role::Status, text)
-                .p_4()
+            text_line("transcript-empty", Role::Status, text)
+                .p(kit::SPACE_4)
                 .text_role(TextRole::Caption)
-                .into_any_element();
-        }
-        let menu = self.transcript_menu.as_ref().map(|open| {
-            let focus_first = open.focus_first.clone();
-            let menu = open.menu.clone();
-            gpui::deferred(
-                gpui::anchored()
-                    .position(open.position)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(div().child(menu.clone()).on_prepaint(move |_, window, cx| {
-                        if focus_first.replace(false) {
-                            let menu = menu.clone();
-                            window.defer(cx, move |window, cx| {
-                                if menu.focus_handle(cx).is_focused(window) {
-                                    window.dispatch_action(
-                                        Box::new(gpui::base::actions::SelectDown),
-                                        cx,
-                                    );
-                                }
-                            });
-                        }
-                    })),
-            )
-            .with_priority(gpui::base::POPUP_PRIORITY)
-        });
+                .into_any_element()
+        })
+    }
+
+    pub(super) fn transcript(&self, cx: &Context<Self>) -> AnyElement {
+        let menu = self.transcript_menu.as_ref().map(|open| open.render());
         let away = self.playback.playing
             && self
                 .playback
                 .current_line
                 .and_then(|ix| self.transcript_row(ix))
                 .is_some_and(|row| self.transcript_row_outside(row));
+        let stacked = self.stacked;
+        let selected_item = self
+            .active_transcript_row()
+            .map(|row| self.transcript_item(row));
+        let about_item = self.transcript_item(self.transcript_entries.len());
         let list = div()
             .id("transcript")
             .debug_selector(|| "transcript-list".into())
-            .role(Role::List)
-            .aria_label("Transcript lines")
+            .role(if self.stacked {
+                Role::Region
+            } else {
+                Role::List
+            })
+            .aria_label(if self.stacked {
+                "Meeting content"
+            } else {
+                "Transcript lines"
+            })
+            .set_size(self.transcript_entries.len())
             .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N")
             .key_context("Transcript")
             .relative()
@@ -1435,11 +1674,48 @@ impl MeetingView {
                 cx.listener(|this, event, window, cx| this.on_transcript_key(event, window, cx)),
             )
             .child(
-                gpui::list(
-                    self.transcript_list.clone(),
-                    cx.processor(|this, ix, window, cx| this.render_transcript_row(ix, window, cx)),
+                kit::virtual_list(
+                    "transcript-rows",
+                    &self.transcript_list,
+                    cx.processor(|this, item, window, cx| {
+                        if this.stacked {
+                            if item == 0 {
+                                // The page's own controls reveal as usual;
+                                // only transcript rows reveal themselves.
+                                return kit::focus_list_item(
+                                    "transcript-page-start",
+                                    &this.transcript_list,
+                                    this.stacked_page_start(window, cx),
+                                )
+                                .into_any_element();
+                            }
+                            if item == this.transcript_item(this.transcript_entries.len()) {
+                                return div()
+                                    .w_full()
+                                    .p(kit::SPACE_4)
+                                    .child(this.about_card(window, cx))
+                                    .into_any_element();
+                            }
+                        }
+                        this.render_transcript_row(item - usize::from(this.stacked), window, cx)
+                    }),
                 )
-                .size_full(),
+                // The view restores, follows playback and jumps to matches
+                // and sections by placing the list; in such a frame the kit
+                // leaves the list where the view put it. Otherwise focus on
+                // a row (Tab, the arrow keys) is revealed by the kit like
+                // any list's.
+                .placed_by_view(self.transcript_placed.take())
+                // Tab passes the selected row (the transcript's one stop)
+                // and, stacked, the page's header and About card, even when
+                // a long transcript keeps them out of view.
+                .tab_items(move |item| {
+                    Some(item) == selected_item || stacked && (item == 0 || item == about_item)
+                })
+                .size_full()
+                // Room for the first and last rows' focus rings.
+                .py(kit::RING_OUTSET)
+                .when(self.stacked, |list| list.px(kit::SPACE_2)),
             )
             .children(menu)
             .map(|list| {
@@ -1452,19 +1728,6 @@ impl MeetingView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .px_4()
-            .child(self.transcript_tools(cx))
-            .when(
-                self.transcript_copy_status == Some(CopyStatus::Line),
-                |tools| {
-                    tools.child(kit::status_line(
-                        "transcript-copy-status",
-                        StatusKind::Done,
-                        "Line copied.",
-                        cx,
-                    ))
-                },
-            )
             .child(list)
             .when(away, |body| {
                 body.child(
@@ -1497,7 +1760,7 @@ impl MeetingView {
 fn line_restore_label(line: &TranscriptLine) -> Option<SharedString> {
     line.line_person.as_ref()?;
     Some(match line.speaker {
-        Some(speaker) => format!("Use {}'s name again", raw_label(speaker)).into(),
+        Some(speaker) => format!("Use {}'s name again", voice_label(speaker)).into(),
         None => "Use the speaker's name again".into(),
     })
 }

@@ -83,6 +83,14 @@ try {
     '{"id":"installed-model","files":[{"path":"model.onnx"}],"sources":[{"file":"model.tar.bz2"}]}')
   $marked = Read-ModelShape $installed
   if (!(Matches-CleanupRule 'model.onnx' $marked 'file')) { throw 'Missing an installed file' }
+  if (!(Matches-CleanupRule '.model-replacements/installed-model' $shapes.data 'models')) {
+    throw 'Missing the previous model cleanup scope'
+  }
+  [IO.File]::WriteAllText((Join-Path $installed '.entries.json'),
+    '{"id":"installed-model","files":["model.onnx",".verified"],"dirs":[]}')
+  if (!(Matches-CleanupRule '.entries.json' (Read-ModelShape $installed) 'file')) {
+    throw 'Missing the staging record left by an interrupted publication'
+  }
   foreach ($path in @('.partial/model.onnx', '.partial/model.tar.bz2')) {
     if (Matches-CleanupRule $path $marked 'file') { throw ('An install marker claimed staged ' + $path) }
   }
@@ -97,10 +105,120 @@ try {
   }
 
   $profile = Join-Path $temp 'orphan-profile'
+  $savedProfile = Join-Path $temp 'saved-profile'
+  $savedSession = Join-Path $savedProfile 'journal/synthetic-saved'
+  [void][IO.Directory]::CreateDirectory((Join-Path $savedSession 'mic'))
+  [void][IO.Directory]::CreateDirectory((Join-Path $savedSession 'system'))
+  [IO.File]::WriteAllText((Join-Path $savedSession 'session.json'),
+    '{"session_id":"synthetic-saved","started_at":"2026-12-06T10:00:00Z"}')
+  $savedMarker = Join-Path $savedSession '.broscribe-saved.json'
+  $savedProof = Join-Path $savedSession '..broscribe-saved.json.mark'
+  $validMarker = '{"capture":{"session":"synthetic-saved","started_at":"2026-12-06T10:00:00Z"}}'
+  $validProof = ( @(
+    '{', '  "mark": {', '    "full_file": {',
+    '      "len": 77,',
+    '      "sha256": "faab4954fdf4c66da2f2b362cf3965fec3e40c542b1ae0e504fa1a24113c5982"',
+    '    }', '  },', '  "capture": {', '    "capture": {',
+    '      "session": "synthetic-saved",', '      "started_at": "2026-12-06T10:00:00Z"',
+    '    }', '  }', '}', ''
+  ) -join "`n")
+  $env:BROSCRIBE_UNINSTALL_DISCARD_UNSAVED = '0'
+  foreach ($case in @('missing proof', 'wrong proof capture', 'changed proof bytes', 'mismatched marker')) {
+    [IO.File]::WriteAllText($savedMarker, $validMarker)
+    switch ($case) {
+      'wrong proof capture' { [IO.File]::WriteAllText($savedProof, $validProof.Replace('synthetic-saved', 'another-session')) }
+      'changed proof bytes' { [IO.File]::WriteAllText($savedProof, $validProof + ' ') }
+      'mismatched marker' {
+        [IO.File]::WriteAllText($savedProof, $validProof)
+        [IO.File]::WriteAllText($savedMarker, $validMarker.Replace('synthetic-saved', 'another-session'))
+      }
+    }
+    $blocked = $false
+    try { Assert-NoUnsavedJournals $savedProfile }
+    catch {
+      if (!$_.Exception.Message.StartsWith('This profile holds unsaved')) { throw }
+      $blocked = $true
+    }
+    if (!$blocked) { throw ('A saved journal with ' + $case + ' allowed cleanup') }
+  }
+  [IO.File]::WriteAllText($savedMarker, $validMarker)
+  [IO.File]::WriteAllText($savedProof, $validProof)
+  $savedChunk = Join-Path $savedSession 'mic/000000.f32'
+  [IO.File]::WriteAllBytes($savedChunk, [BitConverter]::GetBytes([single]0.25))
+  $blocked = $false
+  try { Assert-NoUnsavedJournals $savedProfile }
+  catch {
+    if (!$_.Exception.Message.Contains($savedSession)) { throw }
+    $blocked = $true
+  }
+  if (!$blocked) { throw 'Saved audio did not block cleanup' }
+  [IO.File]::Delete($savedChunk)
+  Assert-NoUnsavedJournals $savedProfile
+  $unverifiedProofs = @('.broscribe-saved.json', '..broscribe-saved.json.mark', '.roster.json.mark', 'mic/.open-checkpoint', 'system/.open-checkpoint')
+  foreach ($proof in $unverifiedProofs) {
+    if ($proof -cne '.broscribe-saved.json') {
+      [IO.File]::WriteAllText((Join-Path $savedSession $proof), 'synthetic proof')
+    }
+  }
+  $kept = [Collections.Generic.List[string]]::new()
+  $keptParents = [Collections.Generic.List[string]]::new()
+  Remove-Owned $savedProfile 'data' @()
+  if ([IO.File]::Exists((Join-Path $savedSession 'session.json'))) {
+    throw 'Saved journal manifest was left behind'
+  }
+  foreach ($proof in $unverifiedProofs) {
+    $path = Join-Path $savedSession $proof
+    $expected = if ($proof -ceq '.broscribe-saved.json') { $validMarker } else { 'synthetic proof' }
+    if (!$kept.Contains($path) -or [IO.File]::ReadAllText($path) -cne $expected) {
+      throw ('A name-only cleanup changed or failed to report ' + $path)
+    }
+  }
+
+  # A51-7: completion recorded in the journal ledger (the marker name held by
+  # another file) is accepted for exactly that capture; audio still blocks.
+  $ledgerProfile = Join-Path $temp 'ledger-profile'
+  $ledgerSession = Join-Path $ledgerProfile 'journal/s-20261206-100000-abcd'
+  [void][IO.Directory]::CreateDirectory((Join-Path $ledgerSession 'mic'))
+  [IO.File]::WriteAllText((Join-Path $ledgerSession 'session.json'),
+    '{"session_id":"s-20261206-100000-abcd","started_at":"2026-12-06T10:00:00Z"}')
+  [IO.File]::WriteAllText((Join-Path $ledgerSession '.broscribe-saved.json'), '{"restored":true}')
+  $ledgerStore = Join-Path $ledgerProfile 'journal/.ledger/0123456789abcdef'
+  [void][IO.Directory]::CreateDirectory($ledgerStore)
+  $ledgerFile = Join-Path $ledgerStore 'session-s-20261206-100000-abcd.json'
+  $ledgerBytes = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'fixtures/saved-capture-ledger.json'))
+  $env:BROSCRIBE_UNINSTALL_DISCARD_UNSAVED = '0'
+  foreach ($case in @('no ledger', 'another capture', 'matching')) {
+    switch ($case) {
+      'another capture' { [IO.File]::WriteAllText($ledgerFile, $ledgerBytes.Replace('T10:00:00Z', 'T11:00:00Z')) }
+      'matching' { [IO.File]::WriteAllText($ledgerFile, $ledgerBytes) }
+    }
+    $blocked = $false
+    try { Assert-NoUnsavedJournals $ledgerProfile }
+    catch {
+      if (!$_.Exception.Message.StartsWith('This profile holds unsaved')) { throw }
+      $blocked = $true
+    }
+    if ($blocked -ne ($case -cne 'matching')) { throw ('Ledger completion with ' + $case + ' was misjudged') }
+  }
+  $ledgerChunk = Join-Path $ledgerSession 'mic/000000.f32'
+  [IO.File]::WriteAllBytes($ledgerChunk, [BitConverter]::GetBytes([single]0.25))
+  $blocked = $false
+  try { Assert-NoUnsavedJournals $ledgerProfile }
+  catch {
+    if (!$_.Exception.Message.Contains($ledgerSession)) { throw }
+    $blocked = $true
+  }
+  if (!$blocked) { throw 'Audio beside ledger completion did not block cleanup' }
+
   $journal = Join-Path $profile 'journal'
   [void][IO.Directory]::CreateDirectory((Join-Path $journal '.discard'))
   $sessionPath = Join-Path $journal 'synthetic-session'
+  $unverifiedChunks = [Collections.Generic.List[string]]::new()
   foreach ($track in @('mic', 'system')) {
+    if ($track -ceq 'system') {
+      $journal = Join-Path $journal '.profiles/0123456789abcdef0123456789abcdef'
+      $sessionPath = Join-Path $journal 'synthetic-session'
+    }
     $trackPath = Join-Path $journal ('synthetic-session/' + $track)
     [void][IO.Directory]::CreateDirectory($trackPath)
     $env:BROSCRIBE_UNINSTALL_DISCARD_UNSAVED = '0'
@@ -119,11 +237,18 @@ try {
     if (!$blocked) { throw 'An orphaned chunk did not block cleanup' }
     $env:BROSCRIBE_UNINSTALL_DISCARD_UNSAVED = '1'
     Assert-NoUnsavedJournals $profile
+    $unverifiedChunks.Add($chunk)
     [IO.File]::Delete($chunk)
+  }
+  foreach ($chunk in $unverifiedChunks) {
+    [IO.File]::WriteAllBytes($chunk, [BitConverter]::GetBytes([single]0.25))
   }
   $kept = [Collections.Generic.List[string]]::new()
   $keptParents = [Collections.Generic.List[string]]::new()
   Remove-Owned $profile 'data' @()
+  if (@($kept | Where-Object { [IO.Path]::GetFileName($_) -ceq '000000.f32' }).Count -ne 2) {
+    throw 'Chunks without verified journal ownership were not kept and reported'
+  }
   if (!($kept | Where-Object { [IO.Path]::GetFileName($_) -ceq 'notes.f32' })) {
     throw 'Foreign audio-looking files were not kept and reported'
   }

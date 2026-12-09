@@ -16,6 +16,7 @@ use super::agent_cli::check_consent;
 use super::json::{check_schema, parse_json_text};
 use super::registry::{ProviderEntry, ProviderRuntime};
 use super::{Completion, LlmProvider};
+use crate::outbound::{OutboundProvider, RequestScope, provider_dispatch};
 
 /// `SecretStore` key of a provider's API key (shared with remote text embeddings).
 pub fn api_key_secret(provider_id: &str) -> String {
@@ -30,6 +31,7 @@ pub struct OpenAiHttpProvider {
     /// The context's shared connection pool and TLS strategy. Each request sets
     /// socket-I/O budgets; synchronous OS verification can outlive those timers.
     agent: ureq::Agent,
+    outbound: Option<OutboundProvider>,
 }
 
 impl std::fmt::Debug for OpenAiHttpProvider {
@@ -58,27 +60,7 @@ pub fn endpoint_url(base_url: &str, endpoint: &str) -> Result<String> {
     ))
 }
 
-/// The server a `base_url` names, as `scheme://host[:port]`: scheme and host
-/// lowercase, the scheme's default port omitted. Two base URLs with the same
-/// origin reach the same server.
-pub fn normalized_origin(base_url: &str) -> Result<String> {
-    let base = parse_provider_address(base_url)?;
-    let (scheme, default_port) = if base.https {
-        ("https", 443)
-    } else {
-        ("http", 80)
-    };
-    let host = base.host.to_ascii_lowercase();
-    let host = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host
-    };
-    Ok(match base.port.filter(|p| *p != default_port) {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    })
-}
+pub use broscribe_core::provider_address::normalized_origin;
 
 impl OpenAiHttpProvider {
     /// Refuses unless the provider is enabled with consent and `base_url`
@@ -87,7 +69,7 @@ impl OpenAiHttpProvider {
     /// needs a successful initial trust probe; without it this fails with
     /// `trust_store_unavailable` before anything connects. Native evaluation
     /// errors arrive later as sanitized transfer errors, without fallback.
-    pub fn new(
+    pub(super) fn new(
         entry: &ProviderEntry,
         config: &ProviderConfig,
         api_key: Option<String>,
@@ -121,23 +103,38 @@ impl OpenAiHttpProvider {
             model,
             api_key: api_key.filter(|k| !k.is_empty()),
             agent,
+            outbound: None,
         })
     }
 
-    fn post(&self, body: &Value, timeout: Duration) -> Result<std::result::Result<String, u16>> {
+    pub(super) fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
+        self.outbound = Some(outbound);
+        self
+    }
+
+    fn post(
+        &self,
+        body: &Value,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<std::result::Result<String, u16>> {
         let body = serde_json::to_string(body)
             .map_err(|e| Error::Internal(format!("serialising the request: {e}")))?;
         let mut req = self
             .agent
             .post(&self.url)
             .config()
+            .max_redirects(0)
             .timeout_global(Some(timeout))
             .build()
             .header("Content-Type", "application/json");
         if let Some(key) = &self.api_key {
             req = req.header("Authorization", &format!("Bearer {key}"));
         }
-        read_reply(&self.id, req.send(body))
+        let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
+            Ok(req.send(body))
+        })?;
+        read_reply(&self.id, sent)
     }
 }
 
@@ -185,18 +182,20 @@ pub(super) fn get_models(
     api_key: Option<String>,
     timeout: Duration,
     execution: &ExecutionContext,
+    approval: &super::process::PromptApproval<'_>,
 ) -> Result<String> {
     let url = endpoint_url(base_url(entry, config)?, "models")?;
     let mut req = execution
         .http_agent(&url)?
         .get(&url)
         .config()
+        .max_redirects(0)
         .timeout_global(Some(timeout))
         .build();
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
-    match read_reply(&entry.id, req.call())? {
+    match read_reply(&entry.id, approval.handoff(|| Ok(req.call()))?)? {
         Ok(text) => Ok(text),
         Err(status) => Err(Error::Inference(format!("{}: HTTP {status}", entry.id))),
     }
@@ -269,13 +268,43 @@ impl LlmProvider for OpenAiHttpProvider {
     }
 
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
+        self.complete(prompt, schema, timeout, None)
+    }
+
+    fn complete_scoped(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<Completion> {
+        self.complete(prompt, schema, timeout, Some(scope))
+    }
+}
+
+impl OpenAiHttpProvider {
+    fn complete(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<Completion> {
         let started = std::time::Instant::now();
-        let text = match self.post(&request_body(&self.model, prompt, schema, true), timeout)? {
+        let text = match self.post(
+            &request_body(&self.model, prompt, schema, true),
+            timeout,
+            scope,
+        )? {
             Ok(text) => text,
             // Servers without structured outputs reject `json_schema`.
             Err(400 | 422) => {
                 let left = timeout.saturating_sub(started.elapsed());
-                match self.post(&request_body(&self.model, prompt, schema, false), left)? {
+                match self.post(
+                    &request_body(&self.model, prompt, schema, false),
+                    left,
+                    scope,
+                )? {
                     Ok(text) => text,
                     Err(status) => {
                         return Err(Error::Inference(format!("{}: HTTP {status}", self.id)));
@@ -468,6 +497,15 @@ pub(crate) mod tests {
         status: u16,
         body: String,
     ) -> (String, std::thread::JoinHandle<String>) {
+        serve_once_with(status, body, String::new(), || {})
+    }
+
+    pub(crate) fn serve_once_with(
+        status: u16,
+        body: String,
+        headers: String,
+        on_request: impl FnOnce() + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
@@ -488,14 +526,102 @@ pub(crate) mod tests {
             }
             let mut req_body = vec![0u8; len];
             reader.read_exact(&mut req_body).unwrap();
+            on_request();
             let reply = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).unwrap();
             head + &String::from_utf8(req_body).unwrap()
         });
         (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    #[test]
+    fn compatibility_retry_checks_consent_after_the_first_http_response() {
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+        let profile = tempfile::tempdir().unwrap();
+        let data = profile.path().to_owned();
+        let id = "openai-http";
+        let (base, server) = serve_once_with(400, "{}".into(), String::new(), move || {
+            Config::update(&data, |current| {
+                current.providers.get_mut(id).unwrap().enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        });
+        let mut config = Config::default();
+        config.providers.insert(
+            id.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(base),
+            },
+        );
+        config.save(profile.path()).unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let provider = OpenAiHttpProvider::new(
+            registry.get(id).unwrap(),
+            config.provider(id).unwrap(),
+            None,
+            None,
+            &ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                registry.get(id).unwrap(),
+                Selection::Explicit,
+                Some("synthetic-model"),
+            )
+            .unwrap(),
+        );
+        let failure = provider
+            .complete_scoped(
+                "synthetic summary or template transcript",
+                &json!({}),
+                Duration::from_secs(2),
+                &RequestScope::Direct,
+            )
+            .unwrap_err();
+        assert_eq!(failure.code(), "consent_required");
+        assert!(server.join().unwrap().contains("json_schema"));
+    }
+
+    #[test]
+    fn chat_does_not_follow_redirects_to_another_destination() {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let (base, first) = serve_once_with(
+            307,
+            String::new(),
+            format!("Location: http://{}\r\n", other.local_addr().unwrap()),
+            || {},
+        );
+        let reg = ProviderRegistry::builtin().unwrap();
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("synthetic".into()),
+            base_url: Some(base),
+        };
+        let provider =
+            OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                .unwrap();
+        let error = provider
+            .complete_json("synthetic transcript", &json!({}), Duration::from_secs(2))
+            .unwrap_err();
+        assert!(error.to_string().contains("HTTP 307"), "{error}");
+        assert!(first.join().unwrap().contains("synthetic transcript"));
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

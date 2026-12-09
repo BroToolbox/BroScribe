@@ -117,6 +117,9 @@ pub struct Meeting {
     pub languages: Vec<LanguageSpan>,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
+    /// Times a capture device was unavailable on one track, in recording time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_pauses: Vec<TrackPause>,
     #[serde(default)]
     pub notes: Vec<Note>,
     /// Note on how the language choice affected recognition.
@@ -193,6 +196,10 @@ pub struct Meeting {
     /// meeting with how final processing reconciled each; omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub live_attributions: Vec<crate::live_identity::LiveAttribution>,
+    /// Set when the meeting was created with file ledgers. A missing ledger
+    /// cannot grant such a meeting the legacy fallback for saved sidecars.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ledger_tracked: bool,
     pub created_at: DateTime<FixedOffset>,
     pub updated_at: DateTime<FixedOffset>,
 }
@@ -215,6 +222,7 @@ impl Meeting {
             setup: None,
             languages: Vec::new(),
             bookmarks: Vec::new(),
+            track_pauses: Vec::new(),
             notes: Vec::new(),
             language_effective: None,
             participants: Vec::new(),
@@ -238,6 +246,7 @@ impl Meeting {
             published_generation_runs: BTreeMap::new(),
             review_notes: Vec::new(),
             live_attributions: Vec::new(),
+            ledger_tracked: true,
             created_at: now,
             updated_at: now,
         }
@@ -339,6 +348,11 @@ impl Meeting {
             h.update(b.number().to_le_bytes());
         }
         hex(&h.finalize())
+    }
+
+    /// Whether this recording needs mic/system echo handling when reprocessed.
+    pub fn has_mic_system_pair(&self) -> bool {
+        mic_system_pair(self.tracks.iter().map(|track| track.role)).is_some()
     }
 
     /// The microphone track whose speakers the paired mic/system analysis
@@ -1015,6 +1029,34 @@ pub enum TrackRole {
     Mic,
     System,
     Participant,
+}
+
+/// Indices of the microphone and system tracks when `roles` holds exactly
+/// one of each: only then are they analyzed as a pair (echo cancellation,
+/// segment-level Me verification). Any other mix is analyzed per track.
+pub fn mic_system_pair(roles: impl IntoIterator<Item = TrackRole>) -> Option<(usize, usize)> {
+    let (mut mic, mut system) = (Vec::new(), Vec::new());
+    for (i, role) in roles.into_iter().enumerate() {
+        match role {
+            TrackRole::Mic => mic.push(i),
+            TrackRole::System => system.push(i),
+            _ => {}
+        }
+    }
+    match (mic.as_slice(), system.as_slice()) {
+        (&[mic], &[system]) => Some((mic, system)),
+        _ => None,
+    }
+}
+
+/// A device outage on the Mic (Me) or System (Others) track. During a live
+/// recording the end is absent until the device resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackPause {
+    pub track: TrackRole,
+    pub from_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

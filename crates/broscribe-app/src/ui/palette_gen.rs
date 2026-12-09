@@ -15,6 +15,8 @@ pub struct ShadowLayer {
 /// The roles gpui-component has no key for, as `0xRRGGBB`, for one variant.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
+    /// Field background, distinct from the desk.
+    pub background: u32,
     /// Every block of content on the desk.
     pub card: u32,
     /// A box inside a card: the desk colour.
@@ -108,6 +110,7 @@ pub const RADIUS_CARD: f32 = 16.0;
 
 /// BroScribe Light.
 pub const LIGHT: Palette = Palette {
+    background: 0xffffff,
     card: 0xffffff,
     surface_inset: 0xf5f2ed,
     sidebar_selected: 0xffffff,
@@ -155,6 +158,7 @@ pub const LIGHT: Palette = Palette {
 
 /// BroScribe Dark.
 pub const DARK: Palette = Palette {
+    background: 0x222128,
     card: 0x29292f,
     surface_inset: 0x1d1c23,
     sidebar_selected: 0x29292f,
@@ -202,6 +206,7 @@ pub const DARK: Palette = Palette {
 
 /// BroScribe Light (more contrast).
 pub const LIGHT_CONTRAST: Palette = Palette {
+    background: 0xffffff,
     card: 0xffffff,
     surface_inset: 0xf5f2ed,
     sidebar_selected: 0xffffff,
@@ -249,6 +254,7 @@ pub const LIGHT_CONTRAST: Palette = Palette {
 
 /// BroScribe Dark (more contrast).
 pub const DARK_CONTRAST: Palette = Palette {
+    background: 0x222128,
     card: 0x29292f,
     surface_inset: 0x1d1c23,
     sidebar_selected: 0x29292f,

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::render::{NameStyle, PeopleLookup, enrichment_who, format_hms, substitute_speakers_as};
+use crate::render::{
+    NameStyle, PeopleLookup, enrichment_who, enrichment_who_as, format_hms, substitute_speakers_as,
+};
 use crate::schema::{Action, ActionStatus, Meeting, TemplateResult};
 use crate::{Error, Result, fsutil};
 
@@ -293,14 +295,19 @@ fn action_rows(
         .map(|a| ActionRow {
             status: status_word(a.status),
             text: substitute_speakers_as(meeting, &lp, a.text.trim(), people, style),
-            owner: enrichment_who(
+            owner: enrichment_who_as(
                 meeting,
                 &lp,
                 a.owner_speaker,
                 a.owner_name.as_deref(),
                 people,
+                if style == NameStyle::Json {
+                    style
+                } else {
+                    NameStyle::Raw
+                },
             )
-            .map(|n| style.apply(&n))
+            .map(|name| style.apply(&name))
             .unwrap_or_default(),
             due: a.due.map(|d| d.to_string()).unwrap_or_default(),
             at: format_hms(a.at_s),
@@ -613,7 +620,7 @@ fn json_value(
     for s in sections {
         match s {
             ExportSection::Summary => {
-                let text = summary_text(meeting, people, NameStyle::Raw);
+                let text = summary_text(meeting, people, NameStyle::Json);
                 out.insert("summary".into(), json!({
                     "text": text,
                     "stale": stale,
@@ -632,11 +639,11 @@ fn json_value(
                     .flat_map(|e| &e.decisions)
                     .map(|d| {
                         let text =
-                            substitute_speakers_as(meeting, &lp, d.text.trim(), people, NameStyle::Raw);
+                            substitute_speakers_as(meeting, &lp, d.text.trim(), people, NameStyle::Json);
                         let mut v = json!({
                             "id": d.id,
                             "text": text,
-                            "by": enrichment_who(meeting, &lp, d.by_speaker, d.by_name.as_deref(), people),
+                            "by": enrichment_who_as(meeting, &lp, d.by_speaker, d.by_name.as_deref(), people, NameStyle::Json),
                         });
                         if timestamps {
                             v["at_s"] = json!(d.at_s);
@@ -656,7 +663,7 @@ fn json_value(
                     .map_or(&[][..], |e| e.actions.as_slice());
                 let items: Vec<Value> = actions
                     .iter()
-                    .zip(action_rows(meeting, people, actions, NameStyle::Raw))
+                    .zip(action_rows(meeting, people, actions, NameStyle::Json))
                     .map(|(a, r)| {
                         let mut v = json!({
                             "id": a.id,
@@ -687,31 +694,37 @@ fn json_value(
                         "model": r.model,
                         "created_at": r.created_at.to_rfc3339(),
                         "stale": crate::ops::template_is_stale(meeting, r),
-                        "markdown": crate::render::template_result_md(meeting, r, people),
+                        "markdown": substitute_speakers_as(
+                            meeting, &r.line_people, r.markdown.trim(), people, NameStyle::JsonMarkdown,
+                        ),
                     }));
                 }
             }
             ExportSection::Transcript => {
                 let attribution = crate::ops::effective_attribution(meeting);
-                let lines: Vec<Value> =
-                    crate::render::transcript_turns(meeting, &attribution, people)
-                        .into_iter()
-                        .map(|t| {
-                            let mut v = json!({
-                                "speaker": t.name,
-                                "person_id": t.person_id,
-                                "text": t.text,
-                            });
-                            if t.overlapping_speech {
-                                v["overlapping_speech"] = json!(true);
-                            }
-                            if timestamps {
-                                v["start_s"] = json!(t.start);
-                                v["end_s"] = json!(t.end);
-                            }
-                            v
-                        })
-                        .collect();
+                let lines: Vec<Value> = crate::render::transcript_turns_as(
+                    meeting,
+                    &attribution,
+                    people,
+                    NameStyle::Json,
+                )
+                .into_iter()
+                .map(|t| {
+                    let mut v = json!({
+                        "speaker": t.name,
+                        "person_id": t.person_id,
+                        "text": t.text,
+                    });
+                    if t.overlapping_speech {
+                        v["overlapping_speech"] = json!(true);
+                    }
+                    if timestamps {
+                        v["start_s"] = json!(t.start);
+                        v["end_s"] = json!(t.end);
+                    }
+                    v
+                })
+                .collect();
                 out.insert("transcript".into(), Value::Array(lines));
             }
         }

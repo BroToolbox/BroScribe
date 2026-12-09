@@ -3,11 +3,13 @@
 //! The marker lists every installed file with its size and SHA-256, so
 //! `doctor` can check an install without the (deleted) archives.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, TryLockError};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use broscribe_core::{Error, Result};
+use broscribe_platform::profile_cleanup::{ModelCleanup, clean_model};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -17,6 +19,7 @@ pub const MODELS_DIR: &str = "models";
 pub const VERIFIED_MARKER: &str = ".verified";
 /// Download and extraction staging folder inside a model folder.
 pub const PARTIAL_DIR: &str = ".partial";
+const REPLACEMENTS_DIR: &str = ".model-replacements";
 
 /// Contents of the `.verified` marker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +55,47 @@ impl VerifiedMarker {
                     .any(|s| s.file == f.file_name() && s.sha256.eq_ignore_ascii_case(&f.sha256))
             })
     }
+
+    pub(crate) fn check_inventory(&self, entry: &ModelEntry) -> Result<()> {
+        let mut paths = BTreeSet::new();
+        let invalid = |reason: &str| Error::InvalidInput(format!("model {}: {reason}", entry.id));
+        if self.files.is_empty()
+            || self.files.iter().any(|file| {
+                !safe_model_path(&file.path) || !paths.insert(file.path.to_ascii_lowercase())
+            })
+        {
+            return Err(invalid(
+                "file inventory is empty or contains an unsafe or duplicate path",
+            ));
+        }
+        for pin in entry.files.iter().filter(|pin| !pin.archive) {
+            if !self.files.iter().any(|file| {
+                file.path == pin.file_name()
+                    && file.bytes == pin.bytes
+                    && file.sha256.eq_ignore_ascii_case(&pin.sha256)
+            }) {
+                return Err(invalid(&format!(
+                    "file inventory does not match the pin for {}",
+                    pin.file_name()
+                )));
+            }
+        }
+        if entry.files.iter().any(|pin| pin.archive) {
+            crate::sherpa::check_archive_files(entry, |name| {
+                let path = entry
+                    .content_root()
+                    .map_or_else(|| name.to_owned(), |root| format!("{root}/{name}"));
+                self.files.iter().any(|file| file.path == path)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn safe_model_path(path: &str) -> bool {
+    !path
+        .split('/')
+        .any(|part| part.is_empty() || part.ends_with(['.', ' ']) || part.contains(['\\', ':']))
 }
 
 /// Result of [`ModelStore::doctor`].
@@ -78,11 +122,45 @@ impl ModelStore {
         &self.root
     }
 
-    /// `<root>/<id>`; an `id` that is not a plain model ID (see
-    /// [`validate_model_id`]) is refused so no path can leave the store.
+    /// `<root>/<id>` or the prior directory during interrupted publication.
+    /// Model IDs must be plain names (see [`validate_model_id`]).
     pub fn model_dir(&self, id: &str) -> Result<PathBuf> {
         validate_model_id(id)?;
-        Ok(self.root.join(id))
+        let dir = self.root.join(id);
+        if fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            let previous = self.previous_dir(id);
+            if require_directory(previous.parent().unwrap())? && require_directory(&previous)? {
+                return Ok(previous);
+            }
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn previous_dir(&self, id: &str) -> PathBuf {
+        self.root.with_file_name(REPLACEMENTS_DIR).join(id)
+    }
+
+    /// With the write lock held, restore the former install after an incomplete
+    /// publication, or clean it after the new directory was published.
+    pub(crate) fn recover_replacement(&self, dir: &Path, id: &str) -> Result<bool> {
+        let previous = self.previous_dir(id);
+        let parent = previous.parent().unwrap();
+        if !require_directory(parent)? || !require_directory(&previous)? {
+            return Ok(false);
+        }
+        require_directory(&self.root)?;
+        if !require_directory(dir)? {
+            fs::rename(&previous, dir).map_err(|e| Error::io_at(&previous, e))?;
+            broscribe_core::fsutil::sync_dir(&self.root)?;
+            broscribe_core::fsutil::sync_dir(parent)?;
+            return Ok(true);
+        }
+        let (_, report) = clean_model(&previous, ModelCleanup::Remove)?;
+        match fs::remove_dir(&previous) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(report.changed),
+            Err(e) => Err(Error::io_at(&previous, e)),
+        }
     }
 
     /// `<root>/<id>.lock`, the per-model lock held by `models pull`.
@@ -108,7 +186,8 @@ impl ModelStore {
     /// Refuses an install in progress. A missing cache needs no lock and
     /// must stay untouched even if a download starts after this probe.
     pub fn lock_for_removal(&self, entry: &ModelEntry) -> Result<Option<ModelLock>> {
-        if !self.clean_model(entry, false)?.0 {
+        self.mutable_model_dir(&entry.id)?;
+        if !self.clean_model(entry, false)?.0 && !self.previous_dir(&entry.id).exists() {
             return Ok(None);
         }
         let id = &entry.id;
@@ -137,8 +216,10 @@ impl ModelStore {
     /// Finder and Explorer metadata.
     /// The caller holds the model and config locks.
     pub fn remove_model_files(&self, entry: &ModelEntry) -> Result<bool> {
+        let dir = self.mutable_model_dir(&entry.id)?;
+        let recovered = self.recover_replacement(&dir, &entry.id)?;
         self.clean_model(entry, true)
-            .map(|(_, report)| report.changed)
+            .map(|(_, report)| report.changed || recovered)
     }
 
     pub(crate) fn mutable_model_dir(&self, id: &str) -> Result<PathBuf> {
@@ -147,7 +228,8 @@ impl ModelStore {
                 "Cannot change cached files for a model ID ending in a period on Windows.".into(),
             ));
         }
-        self.model_dir(id)
+        validate_model_id(id)?;
+        Ok(self.root.join(id))
     }
 
     fn clean_model(
@@ -155,11 +237,10 @@ impl ModelStore {
         entry: &ModelEntry,
         apply: bool,
     ) -> Result<(bool, broscribe_platform::profile_cleanup::Cleanup)> {
-        let dir = self.mutable_model_dir(&entry.id)?;
+        let dir = self.model_dir(&entry.id)?;
         if !require_directory(&self.root)? || !require_directory(&dir)? {
             return Ok((false, Default::default()));
         }
-        use broscribe_platform::profile_cleanup::{ModelCleanup, clean_model};
         clean_model(
             &dir,
             if apply {
@@ -189,18 +270,14 @@ impl ModelStore {
 
     /// Records that the model's files were downloaded and verified.
     pub fn mark_verified(&self, marker: &VerifiedMarker) -> Result<()> {
-        let dir = self.model_dir(&marker.id)?;
+        let dir = self.mutable_model_dir(&marker.id)?;
         std::fs::create_dir_all(&dir).map_err(|e| Error::io_at(&dir, e))?;
         broscribe_core::fsutil::write_json_atomic(&dir.join(VERIFIED_MARKER), marker)
     }
 
     /// The marker, or `None` when the model is not installed.
     pub fn read_marker(&self, id: &str) -> Result<Option<VerifiedMarker>> {
-        let path = self.model_dir(id)?.join(VERIFIED_MARKER);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        broscribe_core::fsutil::read_json(&path).map(Some)
+        read_marker(&self.model_dir(id)?)
     }
 
     /// Checks an install: the marker must match the entry's pinned downloads
@@ -208,7 +285,7 @@ impl ModelStore {
     /// every file's SHA-256 is recomputed too.
     pub fn doctor(&self, entry: &ModelEntry, rehash: bool) -> Result<Health> {
         let dir = self.model_dir(&entry.id)?;
-        let marker = match self.read_marker(&entry.id) {
+        let marker = match read_marker(&dir) {
             Ok(Some(m)) => m,
             Ok(None) => return Ok(Health::Missing),
             Err(e) => {
@@ -220,6 +297,11 @@ impl ModelStore {
         if !marker.matches(entry) {
             return Ok(Health::Corrupt {
                 reason: "installed files do not match the registry's pinned downloads".into(),
+            });
+        }
+        if let Err(error) = marker.check_inventory(entry) {
+            return Ok(Health::Corrupt {
+                reason: error.to_string(),
             });
         }
         for f in &marker.files {
@@ -249,6 +331,14 @@ impl ModelStore {
         }
         Ok(Health::Installed)
     }
+}
+
+fn read_marker(dir: &Path) -> Result<Option<VerifiedMarker>> {
+    let path = dir.join(VERIFIED_MARKER);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    broscribe_core::fsutil::read_json(&path).map(Some)
 }
 
 fn require_directory(path: &Path) -> Result<bool> {

@@ -12,10 +12,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use broscribe_core::index::Index;
+use broscribe_core::ledger::Store;
 use broscribe_core::schema::{Meeting, Person, SpeakerGroup};
-use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx, ops};
+use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx, cleanup, ops};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_readers::RosterMember;
 use broscribe_readers::alignment::{self, CaptionNaming, RangeEmbeddings};
@@ -32,20 +34,33 @@ use crate::record::CaptionWrites;
 /// `provisional` are speaker groups this same publish formed but has not
 /// stored yet: captions align with them folded (one voice, one naming) and
 /// their members are not frozen. Returns the number of speakers whose
-/// assignment the captions changed.
+/// assignment the captions changed and the path of any unproven captions.
 pub(crate) fn realign(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
-) -> Result<usize> {
+) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
     let participants = meeting.participants.clone();
     let before_notes = meeting.review_notes.clone();
     let before = speaker_states(&meeting);
-    if !apply_saved_captions(tx, index, &mut meeting, embeddings, provisional)? {
-        return Ok(0);
+    let mut people = tx.library().list_people()?;
+    let mut writes = CaptionWrites::default();
+    let dir = tx.library().meeting_dir(&meeting.id)?;
+    let (named, kept) = plan_saved_captions(
+        tx.library(),
+        &dir,
+        &mut people,
+        &mut meeting,
+        embeddings,
+        provisional,
+        &mut writes,
+    )?;
+    crate::record::write_caption_names(tx, index, &people, &writes)?;
+    if !named {
+        return Ok((0, kept));
     }
     let changes = speaker_changes(&meeting, before);
     ops::refresh_identity_conflict_notes(tx.library(), &mut meeting)?;
@@ -55,44 +70,16 @@ pub(crate) fn realign(
         && meeting.participants == participants
         && meeting.review_notes == before_notes
     {
-        return Ok(0);
+        return Ok((0, kept));
     }
     ops::sync_weak_samples(tx, &meeting, &changes)?;
     meeting.updated_at = broscribe_core::schema::now();
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
-    Ok(changes.len())
+    Ok((changes.len(), kept))
 }
 
-/// Names `meeting`'s speakers (in memory; people and voiceprints are written)
-/// from the meeting folder's saved captions, as the record path does:
-/// reader evidence, minus forgotten identities, then caption names
-/// ([`saved_namings`]). Returns whether any naming survived. The caller
-/// saves the meeting and syncs weak samples in the same write.
-pub(crate) fn apply_saved_captions(
-    tx: &mut WriteTx<'_>,
-    index: &mut Index,
-    meeting: &mut Meeting,
-    embeddings: &RangeEmbeddings,
-    provisional: &[SpeakerGroup],
-) -> Result<bool> {
-    let mut people = tx.library().list_people()?;
-    let mut writes = CaptionWrites::default();
-    let dir = tx.library().meeting_dir(&meeting.id)?;
-    let named = plan_saved_captions(
-        tx.library(),
-        &dir,
-        &mut people,
-        meeting,
-        embeddings,
-        provisional,
-        &mut writes,
-    )?;
-    crate::record::write_caption_names(tx, index, &people, &writes)?;
-    Ok(named)
-}
-
-/// [`apply_saved_captions`] without writing: names `meeting`'s speakers in
+/// Names `meeting`'s speakers from verified saved captions in
 /// memory and adds the people and samples to store to `writes`
 /// ([`crate::record::write_caption_names`]). `people` is the library's
 /// people, extended with those this plan creates.
@@ -104,15 +91,15 @@ pub(crate) fn plan_saved_captions(
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
     writes: &mut CaptionWrites,
-) -> Result<bool> {
-    if !dir.join("captions.jsonl").exists() {
-        return Ok(false);
-    }
-    let saved = saved_namings(dir, meeting, provisional)?;
+) -> Result<(bool, Option<PathBuf>)> {
+    let mut kept = None;
+    let Some(saved) = saved_namings(lib, dir, meeting, provisional, &mut kept)? else {
+        return Ok((false, kept));
+    };
     let raw = drop_forgotten(lib, people, meeting, &saved.roster, &saved.raw)?;
     let folded = drop_forgotten(lib, people, meeting, &saved.roster, &saved.folded)?;
     if raw.is_empty() && folded.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let roster = &saved.roster;
     crate::record::plan_caption_names(
@@ -130,19 +117,19 @@ pub(crate) fn plan_saved_captions(
             writes,
         )?;
     }
-    Ok(true)
+    Ok((true, None))
 }
 
 /// The namings of a meeting folder's saved captions.
-pub(crate) struct SavedNamings {
-    pub roster: Vec<RosterMember>,
+struct SavedNamings {
+    roster: Vec<RosterMember>,
     /// Aligned against the speakers as they are.
-    pub raw: Vec<CaptionNaming>,
+    raw: Vec<CaptionNaming>,
     /// The meeting with the `provisional` groups folded, when there are any.
-    pub view: Option<Meeting>,
+    view: Option<Meeting>,
     /// Aligned against `view`: namings of a provisional group's kept speaker
     /// when the raw alignment named none of the group's speakers.
-    pub folded: Vec<CaptionNaming>,
+    folded: Vec<CaptionNaming>,
 }
 
 /// Captions align with the speakers as they are first, so a cluster the
@@ -151,23 +138,37 @@ pub(crate) struct SavedNamings {
 /// the raw alignment left entirely unnamed is aligned again with its
 /// clusters folded: a voice over-split into clusters too short to agree
 /// with a caption alone is then named once, with all its ranges.
-pub(crate) fn saved_namings(
-    dir: &std::path::Path,
+fn saved_namings(
+    lib: &Library,
+    dir: &Path,
     meeting: &Meeting,
     provisional: &[SpeakerGroup],
-) -> Result<SavedNamings> {
-    let setup = meeting_setup(meeting);
-    let (roster, raw) = crate::record::reader_evidence(dir, meeting, setup)?;
+    kept: &mut Option<PathBuf>,
+) -> Result<Option<SavedNamings>> {
+    let store = Store::library(lib.root());
+    let Some(captions) = saved_sidecar(&store, &meeting.id, dir, "captions.jsonl", kept) else {
+        return Ok(None);
+    };
+    let roster = saved_sidecar(&store, &meeting.id, dir, "roster.json", &mut None);
+    let align = |view| {
+        crate::record::evidence_names(
+            roster.as_deref(),
+            Some(&captions),
+            view,
+            meeting_setup(meeting),
+        )
+    };
+    let (roster, raw) = align(meeting)?;
     if provisional.is_empty() {
-        return Ok(SavedNamings {
+        return Ok(Some(SavedNamings {
             roster,
             raw,
             view: None,
             folded: Vec::new(),
-        });
+        }));
     }
     let view = caption_view(meeting, provisional)?;
-    let (_, names) = crate::record::reader_evidence(dir, &view, setup)?;
+    let (_, names) = align(&view)?;
     let named: std::collections::BTreeSet<SpeakerId> = raw.iter().map(|n| n.speaker_id).collect();
     let folded = names
         .into_iter()
@@ -177,12 +178,35 @@ pub(crate) fn saved_namings(
                 .any(|g| g.kept == n.speaker_id && !g.speakers().any(|s| named.contains(&s)))
         })
         .collect();
-    Ok(SavedNamings {
+    Ok(Some(SavedNamings {
         roster,
         raw,
         view: Some(view),
         folded,
-    })
+    }))
+}
+
+fn saved_sidecar(
+    store: &Store,
+    meeting: &MeetingId,
+    dir: &Path,
+    name: &str,
+    kept: &mut Option<PathBuf>,
+) -> Option<Vec<u8>> {
+    let path = dir.join(name);
+    if !cleanup::present_or_unknown(&path) {
+        return None;
+    }
+    let bytes = store.read_meeting_sidecar(meeting, dir, name);
+    if bytes.is_none() {
+        *kept = Some(path);
+        tracing::warn!(
+            %meeting,
+            sidecar = name,
+            "unverified saved meeting evidence left in place"
+        );
+    }
+    bytes
 }
 
 /// `meeting` with `groups` folded (one speaker per voice, with all its
@@ -204,10 +228,9 @@ pub(crate) fn embed_saved_captions(
     embedder: &dyn SpeakerEmbedder,
 ) -> Result<RangeEmbeddings> {
     let dir = env.lib.meeting_dir(&meeting.id)?;
-    if !dir.join("captions.jsonl").exists() {
+    let Some(saved) = saved_namings(env.lib, &dir, meeting, provisional, &mut None)? else {
         return Ok(RangeEmbeddings::new(embedder.model_id()));
-    }
-    let saved = saved_namings(&dir, meeting, provisional)?;
+    };
     let named = saved
         .raw
         .iter()
@@ -400,6 +423,7 @@ pub(crate) fn drop_forgotten(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use broscribe_core::ledger::{Kind, Owner};
     use broscribe_core::schema::Person;
     use broscribe_core::schema::{Assignment, Strength, VoiceprintKind};
     use broscribe_core::{MeetingId, SpeakerId, ops};
@@ -430,7 +454,7 @@ pub(crate) mod tests {
         let id = import_captioned(fx, speaker_name);
         // The record path's naming, on the imported transcript.
         let embeddings = caption_embeddings(fx, &id);
-        let named = ops::with_index(&fx.lib, |tx, index| {
+        let (named, _) = ops::with_index(&fx.lib, |tx, index| {
             realign(tx, index, &id, &embeddings, &[])
         })
         .unwrap();
@@ -446,7 +470,7 @@ pub(crate) mod tests {
 
     /// Imports the two-voice recording and saves captions reading
     /// `speaker_name` while the second voice speaks, without naming anyone.
-    fn import_captioned(fx: &Fixture, speaker_name: &str) -> MeetingId {
+    pub(crate) fn import_captioned(fx: &Fixture, speaker_name: &str) -> MeetingId {
         import_captioned_turns(
             fx,
             speaker_name,
@@ -456,7 +480,7 @@ pub(crate) mod tests {
 
     /// [`import_captioned`] of a recording of `turns`; the captions still
     /// cover 5.5–8.5 s only.
-    fn import_captioned_turns(
+    pub(crate) fn import_captioned_turns(
         fx: &Fixture,
         speaker_name: &str,
         turns: &[(Option<usize>, f64)],
@@ -480,13 +504,25 @@ pub(crate) mod tests {
             start_s: 5.5,
             end_s: 8.5,
         });
-        let dir = fx.lib.meeting_dir(&id).unwrap();
-        std::fs::write(
-            dir.join("captions.jsonl"),
+        write_saved_captions(
+            fx,
+            &id,
             format!("{}\n", serde_json::to_string(&event).unwrap()),
-        )
-        .unwrap();
+        );
         id
+    }
+
+    pub(crate) fn write_saved_captions(fx: &Fixture, id: &MeetingId, captions: String) {
+        let path = fx.lib.meeting_dir(id).unwrap().join("captions.jsonl");
+        std::fs::write(&path, &captions).unwrap();
+        Store::library(fx.lib.root())
+            .record_mark(
+                &Owner::Meeting(id.clone()),
+                &path,
+                Kind::Sidecar,
+                broscribe_core::ledger::full_bytes_mark(captions.as_bytes()),
+            )
+            .unwrap();
     }
 
     pub(crate) fn niko(fx: &Fixture) -> Person {
@@ -510,6 +546,509 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn r68_unproven_saved_captions_do_not_name_or_teach() {
+        for changed in [false, true] {
+            let fx = Fixture::new();
+            let id = import_captioned(&fx, "Niko Example");
+            let path = fx.lib.meeting_dir(&id).unwrap().join("captions.jsonl");
+            if changed {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(b'\n');
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                let store = Store::library(fx.lib.root());
+                store
+                    .update(&Owner::Meeting(id.clone()), |ledger| {
+                        ledger.entries.retain(|entry| store.resolve(entry) != path);
+                    })
+                    .unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let embeddings = caption_embeddings(&fx, &id);
+            assert!(embeddings.is_empty(), "changed={changed}");
+            let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
+                realign(tx, index, &id, &embeddings, &[])
+            })
+            .unwrap();
+            assert_eq!(named, 0, "changed={changed}");
+            assert_eq!(kept.as_deref(), Some(path.as_path()));
+            assert!(second_voice(&fx, &id).person_id.is_none());
+            assert!(fx.lib.list_people().unwrap().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn r69_reprocess_reports_unproven_saved_captions() {
+        let fx = Fixture::new();
+        let id = import_captioned(&fx, "Niko Example");
+        let path = fx.lib.meeting_dir(&id).unwrap().join("captions.jsonl");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+
+        let outcome =
+            crate::reprocess::reprocess(&fx.env(), &mut caption_models(), &id, Default::default())
+                .unwrap();
+        assert!(outcome.skipped.is_none());
+        assert!(second_voice(&fx, &id).person_id.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let activity =
+            broscribe_core::activity::snapshot(&fx.lib, &fx.probe, broscribe_core::schema::now())
+                .unwrap();
+        let row = activity
+            .items
+            .iter()
+            .find(|row| row.id == "saved-captions")
+            .expect("reprocessing should publish a kept-captions receipt");
+        assert!(
+            row.progress
+                .words
+                .contains("Kept captions.jsonl in place without using it.")
+        );
+        assert!(
+            activity.cleanup_details[&row.id]
+                .text
+                .contains(path.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn r71_current_captions_require_the_original_ledger() {
+        let fx = Fixture::new();
+        let id = import_captioned(&fx, "Niko Example");
+        let model = caption_models().embedder.model_id().to_owned();
+        let dir = fx.lib.meeting_dir(&id).unwrap();
+        let path = dir.join("captions.jsonl");
+        let changed = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("Niko Example", "Mara Example");
+        std::fs::write(&path, &changed).unwrap();
+        let store = Store::library(fx.lib.root());
+        let owner = Owner::Meeting(id.clone());
+        assert!(
+            store
+                .read_meeting_sidecar(&id, &dir, "captions.jsonl")
+                .is_none()
+        );
+        std::fs::remove_file(store.file(&owner)).unwrap();
+        for migrate in [false, true] {
+            if migrate {
+                std::fs::remove_file(store.base().join(".ledger/.migrated")).unwrap();
+            }
+            crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
+            assert!(second_voice(&fx, &id).person_id.is_none());
+            assert!(fx.lib.list_people().unwrap().is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+    }
+
+    fn changed_caption_paths(fx: &Fixture) -> Vec<PathBuf> {
+        let meetings = [
+            import_captioned(fx, "Niko Example"),
+            import_captioned_turns(
+                fx,
+                "Niko Example",
+                &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 2.0)],
+            ),
+        ];
+        meetings
+            .iter()
+            .map(|id| {
+                let path = fx.lib.meeting_dir(id).unwrap().join("captions.jsonl");
+                std::fs::write(&path, "changed").unwrap();
+                path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r71_recheck_receipt_includes_both_meetings() {
+        for confirmed in [false, true] {
+            let fx = Fixture::new();
+            let paths = changed_caption_paths(&fx);
+            let mut config = fx.config.clone();
+            config.profile.speaker_embedding = caption_models().embedder.model_id().to_owned();
+            let model = &config.profile.speaker_embedding;
+            if confirmed {
+                let preview =
+                    crate::reresolve::preview(&fx.lib, model, None, &config.live).unwrap();
+                crate::reresolve::re_resolve_confirmed(&fx.lib, || {
+                    Ok(crate::reresolve::ReresolveAdmission {
+                        config,
+                        search: String::new(),
+                        preview: Some(preview),
+                    })
+                })
+                .unwrap();
+            } else {
+                crate::reresolve::re_resolve(&fx.lib, model, None).unwrap();
+            }
+            let snapshot = broscribe_core::activity::snapshot(
+                &fx.lib,
+                &fx.probe,
+                broscribe_core::schema::now(),
+            )
+            .unwrap();
+            let details = &snapshot.cleanup_details["saved-captions"].text;
+            for path in paths {
+                assert!(details.contains(path.to_str().unwrap()), "{details}");
+            }
+        }
+    }
+
+    #[test]
+    fn r71_recheck_receipt_failure_keeps_successful_publication() {
+        let mut fx = Fixture::new();
+        let data = fx._tmp.path().join("profile");
+        fx.lib = fx.lib.clone().with_cleanup_profile(&data);
+        changed_caption_paths(&fx);
+        let valid = import_captioned_turns(
+            &fx,
+            "Niko Example",
+            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 3.0)],
+        );
+        std::fs::create_dir_all(data.join("activity/receipts.lock")).unwrap();
+
+        let model = caption_models().embedder.model_id().to_owned();
+        let result = crate::reresolve::re_resolve(&fx.lib, &model, None);
+        assert_eq!(second_voice(&fx, &valid).person_id, Some(niko(&fx).id));
+        assert_eq!(result.unwrap()[0].meeting_id, valid);
+    }
+
+    #[test]
+    fn r71_reprocess_receipt_failure_keeps_successful_publication() {
+        let mut fx = Fixture::new();
+        let data = fx._tmp.path().join("profile");
+        fx.lib = fx.lib.clone().with_cleanup_profile(&data);
+        let paths = changed_caption_paths(&fx);
+        std::fs::create_dir_all(data.join("activity/receipts.lock")).unwrap();
+        let mut meeting = fx.lib.load_meeting_at(paths[0].parent().unwrap()).unwrap();
+        let old_text = "Synthetic obsolete transcript";
+        meeting.segments[0].text = old_text.into();
+        fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let result = reprocess(
+            &fx.env(),
+            &mut caption_models(),
+            &meeting.id,
+            Default::default(),
+        );
+        let saved = fx.lib.load_meeting(&meeting.id).unwrap();
+        assert!(
+            saved
+                .segments
+                .iter()
+                .all(|segment| segment.text != old_text)
+        );
+        assert!(result.unwrap().skipped.is_none());
+    }
+
+    /// Writes a meeting directly to disk in the 0.3.0 (`61279af`) layout:
+    /// `meeting.json`, `meeting.md`, `audio.wav`, `roster.json`, `captions.jsonl`
+    /// and a caption-learned person with a `VoiceprintKind::Captions` sample,
+    /// with no `.ledger/` directory at all.
+    fn write_v030_captioned_meeting(fx: &Fixture) -> (MeetingId, broscribe_core::PersonId) {
+        use broscribe_core::schema::{
+            Handling, Participant, ProcessingStatus, Recording, RecordingState, Segment, Source,
+            Speaker, Voiceprint, VoiceprintSource, Voiceprints, now, sha256_hex,
+        };
+        use broscribe_readers::{CaptionEvent, ReaderEvent, RosterEvent, RosterMember};
+
+        let wav = fx.wav(
+            "v030-source.wav",
+            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 1.0)],
+        );
+        let wav_bytes = std::fs::read(&wav).unwrap();
+        let wav_sha = sha256_hex(&wav_bytes);
+        let models = caption_models();
+        let model_id = models.embedder.model_id().to_owned();
+        let samples = crate::audio::decode_16k(fx.env().decoders, &wav)
+            .unwrap()
+            .samples;
+        let c0 = crate::analyze::centroid_of(&samples, &[(0.5, 3.5)], models.embedder.as_ref())
+            .unwrap()
+            .unwrap();
+        let c1 = crate::analyze::centroid_of(&samples, &[(5.5, 8.5)], models.embedder.as_ref())
+            .unwrap()
+            .unwrap();
+
+        let id = MeetingId::parse("m-030c01").unwrap();
+        let person_id = broscribe_core::PersonId::parse("p-030a01").unwrap();
+        let (s0, s1) = (SpeakerId::new(1).unwrap(), SpeakerId::new(2).unwrap());
+        let created = now();
+
+        let mut meeting = Meeting::new(id.clone(), Source::Recording, created);
+        meeting.ledger_tracked = false;
+        meeting.title = Some("Legacy sync".into());
+        meeting.duration_s = 10.0;
+        meeting.processing.status = ProcessingStatus::Done;
+        meeting.models.speaker_embedding = Some(model_id.clone());
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: PathBuf::from("audio.wav"),
+            original_path: None,
+            sha256: wav_sha.clone(),
+            bytes: wav_bytes.len() as u64,
+            source_sha256: None,
+            sources: vec![],
+            retention_override: None,
+            delete_after: None,
+        });
+        let (mut sp0, mut sp1) = (Speaker::new(s0, "system"), Speaker::new(s1, "system"));
+        sp0.centroid = Some(c0);
+        sp1.person_id = Some(person_id.clone());
+        sp1.assignment = Assignment::Auto;
+        sp1.centroid = Some(c1.clone());
+        meeting.speakers = vec![sp0, sp1];
+        meeting.segments = vec![
+            Segment {
+                id: 1,
+                track: "system".into(),
+                speaker: Some(s0),
+                start: 0.5,
+                end: 3.5,
+                text: "one two three four".into(),
+                words: vec![],
+                speech_overlap: vec![],
+            },
+            Segment {
+                id: 2,
+                track: "system".into(),
+                speaker: Some(s1),
+                start: 5.5,
+                end: 8.5,
+                text: WORDS.join(" "),
+                words: vec![],
+                speech_overlap: vec![],
+            },
+        ];
+        meeting.participants.push(Participant {
+            name: Some("Niko Example".into()),
+            email: Some("niko@example.invalid".into()),
+            person_id: Some(person_id.clone()),
+            evidence: vec!["captions".into(), "roster".into()],
+            is_self: false,
+        });
+
+        let dir = fx
+            .lib
+            .root()
+            .join("2026/05")
+            .join(format!("2026-05-01-1000-legacy-sync-{}", id.short_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("audio.wav"), &wav_bytes).unwrap();
+        std::fs::write(
+            dir.join("meeting.json"),
+            serde_json::to_vec_pretty(&meeting).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("meeting.md"), "# Legacy sync\n").unwrap();
+        let roster = RosterEvent {
+            observed_s: 1.0,
+            members: vec![RosterMember {
+                name: "Niko Example".into(),
+                email: Some("niko@example.invalid".into()),
+                is_self: false,
+            }],
+        };
+        std::fs::write(
+            dir.join("roster.json"),
+            serde_json::to_vec_pretty(&roster).unwrap(),
+        )
+        .unwrap();
+        let caption = ReaderEvent::Caption(CaptionEvent {
+            caption_id: "v030-caption".into(),
+            revision: 1,
+            speaker_name: "Niko Example".into(),
+            is_self: false,
+            text: WORDS.join(" "),
+            observed_s: 8.5,
+            start_s: 5.5,
+            end_s: 8.5,
+        });
+        std::fs::write(
+            dir.join("captions.jsonl"),
+            format!("{}\n", serde_json::to_string(&caption).unwrap()),
+        )
+        .unwrap();
+
+        let mut person = Person::new(person_id.clone(), "Niko Example");
+        person.emails.push("niko@example.invalid".into());
+        let person_dir = fx.lib.person_dir(&person_id);
+        std::fs::create_dir_all(&person_dir).unwrap();
+        std::fs::write(
+            person_dir.join("person.md"),
+            broscribe_core::render::render_person_md(&person, "").unwrap(),
+        )
+        .unwrap();
+        let mut prints = Voiceprints::empty(person_id.clone());
+        prints.upsert(vec![Voiceprint {
+            id: "vp-v030-cap".into(),
+            model: model_id,
+            dim: c1.dim,
+            vector_b64: c1.vector_b64,
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Captions,
+                meeting_id: Some(id.clone()),
+                sha256: Some(wav_sha),
+                start: 5.5,
+                end: 8.5,
+                ranges: vec![[5.5, 8.5]],
+                speaker_id: Some(s1),
+                speaker_namespace: meeting.speaker_namespace.clone(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Weak,
+            created_at: created,
+        }]);
+        std::fs::write(
+            person_dir.join("voiceprints.json"),
+            serde_json::to_vec_pretty(&prints).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !fx.lib
+                .root()
+                .join(broscribe_core::ledger::LIBRARY_DIR)
+                .exists()
+        );
+        (id, person_id)
+    }
+
+    #[test]
+    fn r70_preupgrade_captions_survive_recheck_and_reprocess() {
+        let fx = Fixture::new();
+        let (id, person_id) = write_v030_captioned_meeting(&fx);
+        let model = caption_models().embedder.model_id().to_owned();
+
+        // 1. Before any write (no .ledger dir yet), read-only speaker recheck keeps the name.
+        let planned = crate::reresolve::plan(&fx.lib, &model, None).unwrap();
+        assert!(
+            planned.is_empty(),
+            "pre-migration plan dropped caption name: {planned:?}"
+        );
+
+        // 2. First write triggers ledger migration (migrated = true, sidecars stay unlisted).
+        let changed = crate::reresolve::re_resolve(&fx.lib, &model, None).unwrap();
+        assert!(
+            changed.is_empty(),
+            "recheck dropped caption name: {changed:?}"
+        );
+        assert_eq!(second_voice(&fx, &id).person_id.as_ref(), Some(&person_id));
+        assert_eq!(second_voice(&fx, &id).assignment, Assignment::Auto);
+        let store = Store::library(fx.lib.root());
+        let owner = Owner::Meeting(id.clone());
+        let migrated = store.read(&owner).unwrap().expect("migrated ledger");
+        assert!(migrated.migrated);
+        assert!(!migrated.entries.iter().any(|e| e.kind == Kind::Sidecar));
+
+        // 3. Reprocess keeps the caption name and its caption voiceprint sample, with no notice.
+        let outcome = reprocess(
+            &fx.env(),
+            &mut caption_models(),
+            &id,
+            ReprocessOptions::default(),
+        )
+        .unwrap();
+        assert!(outcome.skipped.is_none());
+        assert_eq!(second_voice(&fx, &id).person_id.as_ref(), Some(&person_id));
+        assert!(
+            fx.lib
+                .load_voiceprints(&person_id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.source.kind == VoiceprintKind::Captions),
+            "reprocess dropped the caption voice sample"
+        );
+        let activity =
+            broscribe_core::activity::snapshot(&fx.lib, &fx.probe, broscribe_core::schema::now())
+                .unwrap();
+        assert!(!activity.items.iter().any(|row| row.id == "saved-captions"));
+        let after = store.read(&owner).unwrap().expect("migrated ledger");
+        assert!(after.migrated && !after.entries.iter().any(|e| e.kind == Kind::Sidecar));
+
+        // 4. Listed-and-changed captions are still ignored and reported even on a migrated ledger.
+        let path = fx.lib.meeting_dir(&id).unwrap().join("captions.jsonl");
+        let original = std::fs::read(&path).unwrap();
+        store
+            .record_mark(
+                &owner,
+                &path,
+                Kind::Sidecar,
+                broscribe_core::ledger::full_bytes_mark(&original),
+            )
+            .unwrap();
+        let mut modified = original.clone();
+        modified.push(b'\n');
+        std::fs::write(&path, &modified).unwrap();
+        let embeddings = caption_embeddings(&fx, &id);
+        assert!(embeddings.is_empty());
+        let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
+            realign(tx, index, &id, &embeddings, &[])
+        })
+        .unwrap();
+        assert_eq!(named, 0);
+        assert_eq!(kept.as_deref(), Some(path.as_path()));
+
+        // 5. A damaged ledger never falls back to legacy reading.
+        std::fs::write(&path, &original).unwrap();
+        std::fs::write(store.file(&owner), b"{damaged").unwrap();
+        let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
+            realign(tx, index, &id, &RangeEmbeddings::default(), &[])
+        })
+        .unwrap();
+        assert_eq!(named, 0);
+        assert_eq!(kept.as_deref(), Some(path.as_path()));
+    }
+
+    #[test]
+    fn r70_renamed_meeting_folder_keeps_verified_captions() {
+        let fx = Fixture::new();
+        let id = import_captioned(&fx, "Niko Example");
+        let model = caption_models().embedder.model_id().to_owned();
+        let count = || {
+            crate::reresolve::ReresolveCounts::total(
+                &crate::reresolve::plan(&fx.lib, &model, None).unwrap(),
+            )
+            .auto_named
+        };
+        assert_eq!(count(), 1, "control did not produce an aligned name");
+
+        let old_dir = fx.lib.meeting_dir(&id).unwrap();
+        let new_dir = old_dir.with_file_name(format!("renamed-{}", id.short_hex()));
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+
+        let store = Store::library(fx.lib.root());
+        let ledger_file = store.file(&Owner::Meeting(id.clone()));
+        let ledger_before = std::fs::read(&ledger_file).unwrap();
+
+        // Read-only preview resolves the renamed folder in memory without rewriting the ledger.
+        let preview =
+            crate::reresolve::preview(&fx.lib, &model, None, &Default::default()).unwrap();
+        assert_eq!(
+            crate::reresolve::ReresolveCounts::total(&preview.meetings).auto_named,
+            1
+        );
+        assert_eq!(std::fs::read(&ledger_file).unwrap(), ledger_before);
+        assert!(!caption_embeddings(&fx, &id).is_empty());
+
+        // Modified captions and an ambiguous duplicate folder are still refused.
+        let renamed_captions = new_dir.join("captions.jsonl");
+        let original = std::fs::read(&renamed_captions).unwrap();
+        let mut modified = original.clone();
+        modified.push(b'\n');
+        std::fs::write(&renamed_captions, &modified).unwrap();
+        assert_eq!(count(), 0);
+        std::fs::write(&renamed_captions, &original).unwrap();
+        assert_eq!(count(), 1);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
     fn caption_sample_embeds_only_agreed_clean_speech_and_reembeds_alike() {
         let fx = Fixture::new();
         // The second voice speaks twice; the captions agree with its first turn only.
@@ -526,7 +1065,7 @@ pub(crate) mod tests {
             ],
         );
         let embeddings = caption_embeddings(&fx, &id);
-        let named = ops::with_index(&fx.lib, |tx, index| {
+        let (named, _) = ops::with_index(&fx.lib, |tx, index| {
             realign(tx, index, &id, &embeddings, &[])
         })
         .unwrap();
@@ -633,9 +1172,9 @@ pub(crate) mod tests {
             // Only this meeting's own samples exist: they must not name it.
             let resolved = tx.library().load_meeting(&id)?;
             assert!(resolved.speakers.iter().all(|s| s.person_id.is_none()));
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?, 1);
+            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 1);
             // Idempotent once applied.
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?, 0);
+            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
             Ok(())
         })
         .unwrap();
@@ -663,7 +1202,7 @@ pub(crate) mod tests {
             speaker.assignment = Assignment::None;
             speaker.rejected_person_ids = vec![person.id.clone()];
             tx.save_meeting(&meeting)?;
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?, 0);
+            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
             Ok(())
         })
         .unwrap();
@@ -706,7 +1245,7 @@ pub(crate) mod tests {
             tx.save_voiceprints(&broscribe_core::schema::Voiceprints::empty(
                 caption_person.id.clone(),
             ))?;
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?, 0);
+            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
             Ok(())
         })
         .unwrap();
@@ -1067,8 +1606,7 @@ pub(crate) mod tests {
             format!("{}\n", serde_json::to_string(&event).unwrap())
         })
         .collect();
-        let dir = fx.lib.meeting_dir(&id).unwrap();
-        std::fs::write(dir.join("captions.jsonl"), captions).unwrap();
+        write_saved_captions(&fx, &id, captions);
 
         let out = reprocess(&fx.env(), &mut split(), &id, ReprocessOptions::default()).unwrap();
         assert!(out.skipped.is_none());

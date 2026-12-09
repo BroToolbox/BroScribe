@@ -322,7 +322,9 @@ pub fn edit_person(
             .map(|f| (*f, after.field(*f).to_owned()))
             .collect(),
     };
-    let mut history = read_history(&lib, id).unwrap_or_default();
+    // An Undo history that cannot be read is never overwritten: it may be
+    // a newer version's, or readable again once access is fixed.
+    let mut history = read_history(&lib, id).map_err(|e| history_unreadable(id, &e))?;
     history.prune(entry.at);
     history.entries.push(entry.clone());
     let excess = history.entries.len().saturating_sub(PERSON_UNDO_MAX);
@@ -413,14 +415,16 @@ pub fn rerender_meetings_of(
 ) -> Result<usize> {
     let lib = tx.library().clone();
     let mut n = 0;
+    let mut kept_templates = Vec::new();
     for dir in lib.list_meeting_dirs()? {
         let m = lib.load_meeting_at(&dir)?;
         if meeting_references_person(&m, id) {
-            tx.save_meeting(&m)?;
+            tx.save_meeting_keeping_templates(&m, Some(&mut kept_templates))?;
             index.upsert_meeting(tx, &m)?;
             n += 1;
         }
     }
+    crate::library::publish_kept_templates(&lib, &kept_templates);
     Ok(n)
 }
 
@@ -558,6 +562,20 @@ fn undo_unavailable(id: &PersonId, undo_id: &str) -> Error {
     }
 }
 
+/// An edit refused, before anything changed, because the person's Undo
+/// history could not be read: writing the edit would replace it.
+fn history_unreadable(id: &PersonId, cause: &Error) -> Error {
+    Error::Service {
+        code: crate::cleanup::CANNOT_INSPECT,
+        message: format!(
+            "the Undo history of person {id} (`{PERSON_UNDO_FILE}` in its folder) could not be \
+             read ({}); nothing was changed. Fix access to it, or move it out of the person's \
+             folder (its Undo steps are then lost), and try again.",
+            cause.code()
+        ),
+    }
+}
+
 // ---- Undo history ----
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -636,8 +654,8 @@ fn history_path(lib: &Library, id: &PersonId) -> PathBuf {
 }
 
 /// The person's Undo history; empty without one. An unreadable or newer
-/// history is an error: [`edit_person`] then starts a new one, and
-/// [`undo_person_edit`] refuses.
+/// history is an error: [`edit_person`] and [`undo_person_edit`] then
+/// refuse, and it is never overwritten.
 fn read_history(lib: &Library, id: &PersonId) -> Result<UndoHistory> {
     let path = history_path(lib, id);
     match fsutil::read_json::<UndoHistory>(&path) {

@@ -3,8 +3,6 @@
 //! through an Objective-C target object that sends the item id on the click
 //! channel; the app drains it on GPUI's foreground executor.
 
-use std::cell::RefCell;
-
 use broscribe_platform::{Error, MenuItemSpec, Result, StatusClickSender, StatusIcon, StatusItem};
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
@@ -77,8 +75,6 @@ fn apply_presentation(button: &NSStatusBarButton, presentation: &ButtonPresentat
 
 struct TargetIvars {
     clicks: StatusClickSender,
-    /// Item id per menu tag.
-    ids: RefCell<Vec<String>>,
 }
 
 define_class!(
@@ -94,13 +90,9 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(menuItemClicked:))]
         fn menu_item_clicked(&self, sender: &NSMenuItem) {
-            let Ok(index) = usize::try_from(sender.tag()) else {
-                return;
-            };
-            let id = self.ivars().ids.borrow().get(index).cloned();
-            if let Some(id) = id {
-                // Fails only once the app's receiver is gone (quitting).
-                let _ = self.ivars().clicks.unbounded_send(id);
+            if let Some(id) = sender.representedObject().and_then(|id| id.downcast::<NSString>().ok()) {
+                // AppKit may still deliver a click from a replaced menu.
+                let _ = self.ivars().clicks.unbounded_send(id.to_string());
             }
         }
     }
@@ -108,10 +100,7 @@ define_class!(
 
 impl MenuTarget {
     fn new(mtm: MainThreadMarker, clicks: StatusClickSender) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TargetIvars {
-            clicks,
-            ids: RefCell::new(Vec::new()),
-        });
+        let this = Self::alloc(mtm).set_ivars(TargetIvars { clicks });
         // SAFETY: NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
     }
@@ -198,7 +187,7 @@ impl StatusItem for MacStatusItem {
         let menu = NSMenu::new(mtm);
         // Enabled state comes from the specs, not from AppKit's validation.
         menu.setAutoenablesItems(false);
-        for (index, spec) in items.iter().enumerate() {
+        for spec in &items {
             if spec.is_separator() {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 continue;
@@ -214,12 +203,13 @@ impl StatusItem for MacStatusItem {
                 )
             };
             // SAFETY: the target is retained by `self` as long as the menu exists.
-            unsafe { menu_item.setTarget(Some(&self.target)) };
-            menu_item.setTag(isize::try_from(index).unwrap_or(isize::MAX));
+            unsafe {
+                menu_item.setTarget(Some(&self.target));
+                menu_item.setRepresentedObject(Some(&NSString::from_str(&spec.id)));
+            }
             menu_item.setEnabled(spec.enabled);
             menu.addItem(&menu_item);
         }
-        *self.target.ivars().ids.borrow_mut() = items.into_iter().map(|s| s.id).collect();
         self.item.setMenu(Some(&menu));
         Ok(())
     }

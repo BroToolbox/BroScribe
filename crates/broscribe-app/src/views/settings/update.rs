@@ -1,0 +1,6505 @@
+//! Software updates (SH23): the signed, opt-in updater.
+//!
+//! Automatic part: [`start_automatic_checks`] first looks for a due check a
+//! minute after launch. It then polls every 15 minutes against the saved
+//! wall-clock attempt time, so sleep and restarts count toward the six-hour
+//! period (one hour after a failure). Manual checks also reset the schedule.
+//! Each cycle rereads the configuration. The app's [`CliRunner`] can refresh
+//! local status with checks off, and only checks the signed release envelope
+//! when updates are enabled and configured. [`UpdateNotices`] shares the result with Settings, the
+//! menus, the main-window banner and the system notification host. The app
+//! remembers which build it notified about and which banner was dismissed.
+//!
+//! Manual part: downloading, installing, keeping, rolling back and
+//! recovering happen only from this view (or the CLI), each as a
+//! `broscribe --json update …` child on the background executor; no updater
+//! code runs in the GUI process. Every child goes through the app's shared
+//! [`CliRunner`] transport: stdout and stderr are drained at once and
+//! bounded, so a large answer completes or fails as too large and never
+//! leaves the view loading. Download progress comes from the CLI's
+//! `{"progress":{…}}` stderr lines, coalesced to the newest value. Only
+//! checking and downloading can be cancelled (nothing is replaced before an
+//! install); install, rollback, keep and recover run to their own result.
+//! Install and rollback need an
+//! explicit confirmation naming the exact version, build, target and signer
+//! the CLI reported; confirming sends exactly that update back
+//! (`--expectation-stdin`), and the CLI refuses (`update_changed`) when the
+//! pending update is no longer that one, so the view reloads and asks
+//! again: there is no unbound `--yes`. The settings toggle saves the
+//! `[updates]` preference through `update settings set --enabled --expect-revision`,
+//! so a change made elsewhere is never overwritten. Feeds and keys are set
+//! with the CLI (`update settings set`); the app never shows the feed URL or
+//! key material. Every line, status, alert and the confirmation's
+//! disclosure is an identified accessible node carrying its actual words.
+
+use std::ffi::OsString;
+#[cfg(all(test, unix))]
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::ui::kit::Button;
+use crate::ui::kit::Switch;
+use broscribe_core::config::{CONFIG_STALE, Config, UpdateSettings};
+use broscribe_platform::HostPlatform;
+use broscribe_platform::update::{PayloadIdentity, SignerIdentity};
+use broscribe_platform_native::NativePlatform;
+use broscribe_updates::UpdateConfig;
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::StreamExt as _;
+use futures::channel::mpsc;
+use gpui::component::button::ButtonVariants as _;
+use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Div, Entity, Global, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, div,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::jobs::{ChildKind, CliError, CliRunner, failure_text};
+use crate::state::AppState;
+use crate::ui::kit::{self, ConfirmSpec, StatusKind, confirm_line};
+use crate::ui::type_scale::{TextRole, TextRoleExt as _};
+use crate::ui::{text_line, title};
+use crate::ui_state::{self, SavedUpdateOffer, UpdateCheckAttempt};
+
+pub(crate) const RECORDING_HELD: &str =
+    "Recording is off until you keep or roll back the BroScribe update.";
+const ADMIN_COMMAND: &str = "broscribe update settings set --spec-stdin";
+const AUTO_LABEL: &str = "Check for updates automatically";
+const RECOVERY_AGENT_STOPPED: &str = "Start BroScribe Agent to finish recovery.";
+const AUTO_HELP: &str = "Checks shortly after BroScribe starts if due, then every 6 hours. Downloading and installing always wait for you.";
+
+/// A release as the CLI reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    pub build: u64,
+    pub target: String,
+}
+
+impl Release {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(Self {
+            version: value["version"].as_str()?.to_owned(),
+            build: value["build"].as_u64()?,
+            target: value["target"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} (build {})", self.version, self.build)
+    }
+}
+
+impl From<&PayloadIdentity> for Release {
+    fn from(identity: &PayloadIdentity) -> Self {
+        Self {
+            version: identity.version.clone(),
+            build: identity.build,
+            target: identity.target.clone(),
+        }
+    }
+}
+
+/// One pending update exactly as `update status` reports it: the
+/// installation it replaces, the update (its target included) and the
+/// signer the update was verified against. A confirmation names it and
+/// `--expectation-stdin` sends it back unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expectation {
+    pub from: PayloadIdentity,
+    pub to: PayloadIdentity,
+    pub signer: SignerIdentity,
+}
+
+impl Expectation {
+    fn from_update(update: &Value) -> Option<Self> {
+        Some(Self {
+            from: PayloadIdentity::deserialize(&update["from"]).ok()?,
+            to: PayloadIdentity::deserialize(&update["to"]).ok()?,
+            signer: SignerIdentity::deserialize(&update["signer"]).ok()?,
+        })
+    }
+
+    fn signer_text(&self) -> String {
+        match &self.signer.signer {
+            Some(signer) => format!("Signed by {signer}"),
+            None => "Verified against the signed release manifest".into(),
+        }
+    }
+}
+
+/// The updater's state from `update status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    Off,
+    Unavailable { code: String, message: String },
+    Idle,
+    Staged(Expectation),
+    Interrupted { from: Release, to: Release },
+    AwaitingConfirmation(Expectation),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateSnapshot {
+    pub state: UpdateState,
+    pub enabled: bool,
+    settings_revision: Option<u64>,
+    /// A feed and at least one trusted key are set.
+    pub configured: bool,
+    pub signer_pin: Option<String>,
+    /// The installation as the platform qualified it; `None` when it cannot
+    /// be updated (development build, unsupported location).
+    pub installed: Option<Release>,
+    /// Unknown when the local agent query failed.
+    pub agent_running: Option<bool>,
+    /// Status can establish release only with a known agent state and an install field.
+    admission_known: bool,
+    /// The agent holds an install admission: nothing can record.
+    pub admission_held: bool,
+    pub admission_in_progress: bool,
+    /// A replacement step was handed to the update runner.
+    pub handed_off: bool,
+    /// The update runner's last result, in words.
+    pub runner: Option<String>,
+}
+
+pub fn parse_status(value: &Value) -> UpdateSnapshot {
+    let update = &value["update"];
+    let release = |key: &str| Release::from_value(&update[key]);
+    let state = match update["state"].as_str() {
+        Some("idle") => UpdateState::Idle,
+        // Never confirmable without its exact identities and signer.
+        Some("staged") => {
+            Expectation::from_update(update).map_or_else(unreadable, UpdateState::Staged)
+        }
+        Some("interrupted") => match (release("from"), release("to")) {
+            (Some(from), Some(to)) => UpdateState::Interrupted { from, to },
+            _ => unreadable(),
+        },
+        Some("awaiting_confirmation") => Expectation::from_update(update)
+            .map_or_else(unreadable, UpdateState::AwaitingConfirmation),
+        Some("unavailable") => UpdateState::Unavailable {
+            code: update["code"].as_str().unwrap_or("internal").to_owned(),
+            message: update["message"].as_str().unwrap_or_default().to_owned(),
+        },
+        Some("off") => UpdateState::Off,
+        _ => unreadable(),
+    };
+    let settings = &value["settings"];
+    let runner = value["runner"]["outcome"]
+        .as_object()
+        .map(|_| runner_text(&value["runner"]));
+    let agent = &value["agent"];
+    let agent_running = agent["running"].as_bool();
+    let install = agent.get("install");
+    UpdateSnapshot {
+        state,
+        enabled: settings["enabled"].as_bool().unwrap_or(false),
+        settings_revision: settings["revision"].as_u64(),
+        configured: settings["feed_configured"].as_bool().unwrap_or(false)
+            && settings["trusted_keys"].as_u64().unwrap_or(0) > 0,
+        signer_pin: settings["signer"].as_str().map(str::to_owned),
+        installed: Release::from_value(&value["installed"]),
+        agent_running,
+        admission_known: agent_running.is_some()
+            && install.is_some_and(|install| install.is_null() || install.is_object()),
+        admission_held: install.is_some_and(Value::is_object),
+        admission_in_progress: agent["install"]["durable"].as_bool() == Some(false),
+        handed_off: !value["handed_off"].is_null(),
+        runner,
+    }
+}
+
+fn unreadable() -> UpdateState {
+    UpdateState::Unavailable {
+        code: "bad_output".into(),
+        message: "the updater's state couldn't be read".into(),
+    }
+}
+
+fn runner_text(report: &Value) -> String {
+    let outcome = &report["outcome"];
+    let mut text = match outcome["state"].as_str() {
+        Some("installed") => Release::from_value(&outcome["to"]).map_or_else(
+            || "The update was installed.".to_owned(),
+            |to| format!("BroScribe {} was installed.", to.label()),
+        ),
+        Some("rolled_back") => Release::from_value(&outcome["restored"]).map_or_else(
+            || "The previous version was restored.".to_owned(),
+            |restored| format!("BroScribe {} was restored.", restored.label()),
+        ),
+        Some("unchanged") => "Nothing needed replacing.".to_owned(),
+        _ => format!(
+            "The update did not finish: {}",
+            outcome["message"].as_str().unwrap_or("unknown failure")
+        ),
+    };
+    if report["agent_start_error"].is_string() {
+        text.push_str(" BroScribe Agent didn't restart. Open BroScribe to start it.");
+    }
+    text
+}
+
+/// A newer release offered by `update check`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub release: Release,
+    pub size: u64,
+    pub release_notes: Option<String>,
+    pub installed: Release,
+    pub signer_pin: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckResult {
+    UpToDate { installed: Release },
+    NoVerifiedUpdate,
+    Available(Offer),
+}
+
+pub fn parse_check(value: &Value) -> Option<CheckResult> {
+    let installed = Release::from_value(&value["installed"])?;
+    match value["state"].as_str()? {
+        "up_to_date" => Some(CheckResult::UpToDate { installed }),
+        "no_verified_update" => Some(CheckResult::NoVerifiedUpdate),
+        "available" => Some(CheckResult::Available(Offer {
+            release: Release::from_value(value)?,
+            size: value["size"].as_u64()?,
+            release_notes: value["release_notes"]
+                .as_str()
+                .filter(|notes| !notes.trim().is_empty())
+                .map(str::to_owned),
+            installed,
+            signer_pin: value["signer_pin"].as_str().map(str::to_owned),
+        })),
+        _ => None,
+    }
+}
+
+/// `{"progress":{"step":"download","bytes":N,"total":M}}`, the line
+/// `update download --json` writes to stderr.
+pub fn parse_progress(line: &str) -> Option<(u64, u64)> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let progress = value.get("progress")?;
+    if progress["step"] != "download" {
+        return None;
+    }
+    Some((progress["bytes"].as_u64()?, progress["total"].as_u64()?))
+}
+
+/// One `update` command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Status,
+    Check,
+    Download,
+    Discard,
+    Install,
+    Confirm,
+    Rollback,
+    Recover,
+    SettingsSet { enabled: bool, expect_revision: u64 },
+}
+
+impl Step {
+    /// Arguments after `broscribe --json`.
+    pub fn args(self) -> Vec<OsString> {
+        let words: &[&str] = match self {
+            Step::Status => &["update", "status"],
+            Step::Check => &["update", "check"],
+            Step::Download => &["update", "download"],
+            Step::Discard => &["update", "discard"],
+            Step::Install => &["update", "install", "--expectation-stdin"],
+            Step::Confirm => &["update", "confirm"],
+            Step::Rollback => &["update", "rollback", "--expectation-stdin"],
+            Step::Recover => &["update", "recover"],
+            Step::SettingsSet {
+                enabled,
+                expect_revision,
+            } => {
+                let mut args: Vec<OsString> = [
+                    "update",
+                    "settings",
+                    "set",
+                    "--enabled",
+                    if enabled { "true" } else { "false" },
+                    "--expect-revision",
+                ]
+                .map(OsString::from)
+                .into();
+                args.push(expect_revision.to_string().into());
+                return args;
+            }
+        };
+        words.iter().map(OsString::from).collect()
+    }
+
+    /// Only steps that replace nothing can be stopped midway.
+    pub fn cancellable(self) -> bool {
+        matches!(self, Step::Check | Step::Download)
+    }
+
+    fn running_text(self) -> &'static str {
+        match self {
+            Step::Status => "Reading the update state…",
+            Step::Check => "Checking for updates…",
+            Step::Download => "Downloading…",
+            Step::Discard => "Removing the download…",
+            Step::Install => {
+                "Installing… Recording stays off until you keep this version or roll back."
+            }
+            Step::Confirm => "Keeping this version…",
+            Step::Rollback => "Restoring the previous version…",
+            Step::Recover => "Recovering…",
+            Step::SettingsSet { .. } => "Saving…",
+        }
+    }
+}
+
+/// A replacement waiting for the user's explicit confirmation: exactly the
+/// pending update shown, which confirming sends to the CLI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    Install(Expectation),
+    Rollback(Expectation),
+}
+
+impl Pending {
+    fn step(&self) -> (Step, &Expectation) {
+        match self {
+            Pending::Install(expected) => (Step::Install, expected),
+            Pending::Rollback(expected) => (Step::Rollback, expected),
+        }
+    }
+}
+
+fn architecture(target: &str) -> Option<&'static str> {
+    match target.split('-').next()? {
+        "aarch64" if target.ends_with("-darwin") => Some("Apple silicon"),
+        "x86_64" if target.ends_with("-darwin") => Some("Intel Macs"),
+        "aarch64" => Some("ARM64"),
+        "x86_64" => Some("64-bit Intel and AMD"),
+        _ => None,
+    }
+}
+
+fn replacement_spec(pending: &Pending) -> ConfirmSpec {
+    let (update, install) = match pending {
+        Pending::Install(update) => (update, true),
+        Pending::Rollback(update) => (update, false),
+    };
+    let from = Release::from(&update.from);
+    let to = Release::from(&update.to);
+    let architecture_label = |release: &Release| {
+        if from.target != to.target {
+            architecture(&release.target).map_or(String::new(), |arch| format!(" for {arch}"))
+        } else {
+            String::new()
+        }
+    };
+    let title = if install {
+        let version = if from.version == to.version {
+            to.label()
+        } else {
+            to.version.clone()
+        };
+        format!("Install BroScribe {version}{}?", architecture_label(&to))
+    } else {
+        format!(
+            "Roll back to BroScribe {}{}?",
+            from.label(),
+            architecture_label(&from)
+        )
+    };
+    let mut spec = ConfirmSpec::new(
+        confirm_line("updates-confirm-title", title),
+        "updates-confirm",
+        "updates-confirm-actions",
+        "updates-no",
+        confirm_line(
+            "updates-yes",
+            if install {
+                "Install and restart"
+            } else {
+                "Roll back"
+            },
+        ),
+    );
+    spec.primary_action = true;
+    spec.irreversible = false;
+    if install {
+        spec.warning = Some(confirm_line(
+            "updates-restart-warning",
+            "BroScribe and BroScribe Agent restart. Recording stays off until you keep the new version or roll back.",
+        ));
+        spec.changes.push(confirm_line(
+            "updates-replacement",
+            format!(
+                "Replaces {}{}. {}. The signature is checked again before anything is replaced.",
+                from.label(),
+                architecture_label(&from),
+                update.signer_text()
+            ),
+        ));
+    } else {
+        spec.warning = Some(confirm_line(
+            "updates-restart-warning",
+            "BroScribe Agent restarts on the previous version.",
+        ));
+        spec.changes.push(confirm_line(
+            "updates-replacement",
+            format!(
+                "Replaces {}{}. {}.",
+                to.label(),
+                architecture_label(&to),
+                update.signer_text()
+            ),
+        ));
+    }
+    spec
+}
+
+/// Words for a refused or failed step: its own sentence for a known code,
+/// otherwise "Couldn't continue the update. {Cause}." without the code.
+pub fn refusal_text(error: &CliError) -> String {
+    known_refusal(&error.code).map_or_else(
+        || failure_text("Couldn't continue the update.", &error.user_text(), ""),
+        str::to_owned,
+    )
+}
+
+/// The sentence of a refusal whose code the update view knows.
+fn update_location_instructions(host: HostPlatform) -> &'static str {
+    match host {
+        HostPlatform::MacOs => {
+            "BroScribe can't update itself where it's installed. Move it to Applications, then try again."
+        }
+        HostPlatform::Windows | HostPlatform::Linux => {
+            "BroScribe can't update itself where it's installed. Reinstall it in a folder you can write to, then try again."
+        }
+    }
+}
+
+fn known_refusal(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "recording_active" => {
+            "BroScribe is recording, or a recording isn't saved yet. Updates install after it is \
+             saved."
+        }
+        "update_installing" | "busy" | "update_busy" => {
+            "Another update step is in progress. Try again when it has finished."
+        }
+        "daemon_unavailable" => {
+            "BroScribe Agent isn't running. Start it and try again: it \
+                                 keeps recording off while BroScribe is replaced."
+        }
+        "helper_outdated" => {
+            "BroScribe Agent and the app are different versions. Restart the installed \
+                              BroScribe, then choose Finish recovery."
+        }
+        "update_agent_registration_required" => {
+            "Start or set up BroScribe Agent from the installed copy. Approve it in System Settings if asked, then retry."
+        }
+        "update_confirm_record_missing" => {
+            "BroScribe cannot verify this installation. Choose Roll back to restore the previous version."
+        }
+        "update_agent_unproven" => {
+            "BroScribe Agent hasn't confirmed the installed build. \
+                                    Restart the installed BroScribe and choose Finish recovery. \
+                                    Recording stays off until verification succeeds."
+        }
+        "not_configured" => "Automatic updates are off or not set up.",
+        "update_signature_invalid" | "update_signer_mismatch" => {
+            "The update isn't signed by the trusted publisher. Nothing was installed."
+        }
+        "update_location_unsupported" => {
+            update_location_instructions(NativePlatform::host_platform())
+        }
+        "trust_store_unavailable" => {
+            "The system's certificates couldn't be read, so updates can't be downloaded."
+        }
+        CONFIG_STALE => "The update settings changed elsewhere. Try again.",
+        "update_changed" => {
+            "The pending update changed since you confirmed it, so nothing was \
+                             replaced. Check the details shown now and confirm again."
+        }
+        "update_foreign_stage" => {
+            "Another BroScribe data folder has an update pending for this \
+                                   installation. Finish or remove it there first."
+        }
+        "cancelled" => "Cancelled. Nothing was installed.",
+        _ => return None,
+    })
+}
+
+/// The automatic check's failure: a known refusal after "The last check
+/// didn't finish.", otherwise "Couldn't check for updates. {Cause}.".
+pub fn last_check_failure(error: &CliError) -> String {
+    match known_refusal(&error.code) {
+        Some(refusal) => format!("The last check didn't finish. {refusal}"),
+        None => failure_text("Couldn't check for updates.", &error.user_text(), ""),
+    }
+}
+
+// ---- automatic checks ----
+
+/// Wait after the app starts before the first automatic check, so it never
+/// competes with start-up.
+pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
+/// Time between automatic checks.
+pub const CHECK_PERIOD: TimeDelta = TimeDelta::hours(6);
+const RETRY_PERIOD: TimeDelta = TimeDelta::hours(1);
+const CHECK_TICK: Duration = Duration::from_secs(15 * 60);
+
+fn check_due(now: DateTime<Utc>, last_attempt: Option<UpdateCheckAttempt>) -> bool {
+    last_attempt.is_none_or(|attempt| {
+        let period = if attempt.failed {
+            RETRY_PERIOD
+        } else {
+            CHECK_PERIOD
+        };
+        let elapsed = now - attempt.at;
+        elapsed < TimeDelta::zero() || elapsed >= period
+    })
+}
+
+/// The outcome of the latest check, automatic or manual.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoCheck {
+    /// Updates are off or not set up: nothing was run.
+    Off,
+    Checked(CheckResult),
+    /// The check failed: the CLI's answer, or the app's own failure around
+    /// it ([`CliError::from_cli`] tells them apart), shown through
+    /// [`last_check_failure`].
+    Failed(CliError),
+}
+
+/// The app-wide result of update checks; it outlives every view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateHold {
+    Waiting(Release),
+    Interrupted(Release),
+    Held { handed_off: bool },
+}
+
+impl UpdateHold {
+    fn of(snapshot: &UpdateSnapshot) -> Option<Self> {
+        match &snapshot.state {
+            UpdateState::AwaitingConfirmation(update) => {
+                Some(Self::Waiting(Release::from(&update.to)))
+            }
+            UpdateState::Interrupted { from, .. } => Some(Self::Interrupted(from.clone())),
+            _ if snapshot.admission_held => Some(Self::Held {
+                handed_off: snapshot.handed_off || snapshot.admission_in_progress,
+            }),
+            _ => None,
+        }
+    }
+
+    fn words(&self) -> String {
+        match self {
+            Self::Waiting(update) => format!(
+                "BroScribe {} is installed. Recording stays off until you keep it or roll back.",
+                update.version
+            ),
+            Self::Interrupted(from) => format!(
+                "An update didn't finish. Recording stays off until BroScribe {} is restored.",
+                from.label()
+            ),
+            Self::Held { handed_off: true } => {
+                "An update is finishing. Recording stays off until it finishes.".into()
+            }
+            Self::Held { handed_off: false } => {
+                "An update step didn't finish, so recording stays off.".into()
+            }
+        }
+    }
+}
+
+/// The app-wide result of update checks; it outlives every view.
+#[derive(Default)]
+pub struct UpdateNotices {
+    latest: Option<AutoCheck>,
+    feed_scope: Option<String>,
+    // Keep a verified notice through transient check failures.
+    verified_release: Option<Release>,
+    staged_or_installed_build: Option<u64>,
+    notice_ready: bool,
+    checked_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    check_sequence: u64,
+    downloaded: Option<Offer>,
+    hold: Option<UpdateHold>,
+}
+
+struct GlobalUpdateNotices(Entity<UpdateNotices>);
+
+impl Global for GlobalUpdateNotices {}
+
+impl UpdateNotices {
+    pub(crate) fn current(cx: &App) -> Option<&Self> {
+        Some(cx.try_global::<GlobalUpdateNotices>()?.0.read(cx))
+    }
+
+    /// The app-wide instance, created on first use.
+    pub fn global(cx: &mut App) -> Entity<Self> {
+        if let Some(global) = cx.try_global::<GlobalUpdateNotices>() {
+            return global.0.clone();
+        }
+        let checked_at = ui_state::current(cx)
+            .and_then(|state| state.update_notices.last_attempt)
+            .map(|attempt| attempt.at.fixed_offset());
+        let notices = cx.new(|_| Self {
+            checked_at,
+            ..Self::default()
+        });
+        cx.set_global(GlobalUpdateNotices(notices.clone()));
+        notices
+    }
+
+    pub fn latest(&self) -> Option<&AutoCheck> {
+        self.latest.as_ref()
+    }
+
+    /// A newer release the latest check offered.
+    pub fn offer(&self) -> Option<&Offer> {
+        match &self.latest {
+            Some(AutoCheck::Checked(CheckResult::Available(offer))) => Some(offer),
+            _ => None,
+        }
+    }
+
+    /// The eligible offer, before recording and update holds defer display.
+    pub(crate) fn verified_notice(&self, cx: &App) -> Option<(&str, &Release)> {
+        let scope = self.feed_scope.as_deref()?;
+        let release = self.verified_release.as_ref()?;
+        let dismissed = self
+            .saved_notice(cx)
+            .and_then(|saved| saved.dismissed_build);
+        self.staged_or_installed_build
+            .max(dismissed)
+            .is_none_or(|build| release.build > build)
+            .then_some((scope, release))
+    }
+
+    pub(crate) fn notice_deferred(&self, recording: bool) -> bool {
+        recording || self.holding() || !self.notice_ready
+    }
+
+    fn visible_offer(&self, recording: bool) -> Option<&Offer> {
+        self.offer().filter(|offer| {
+            !self.notice_deferred(recording)
+                && self
+                    .staged_or_installed_build
+                    .is_none_or(|build| offer.release.build > build)
+        })
+    }
+
+    pub(crate) fn verified_check_at(&self, cx: &App) -> Option<DateTime<Utc>> {
+        self.offer()?;
+        self.saved_notice(cx)?
+            .last_attempt
+            .filter(|attempt| !attempt.failed)
+            .map(|attempt| attempt.at)
+    }
+
+    fn invalidate_status(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.notice_ready) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn saved_notice<'a>(&self, cx: &'a App) -> Option<&'a ui_state::UpdateNoticeState> {
+        let scope = self.feed_scope.as_deref()?;
+        let saved = &ui_state::current(cx)?.update_notices;
+        (saved.feed_scope.as_deref() == Some(scope)).then_some(saved)
+    }
+
+    fn set_preferences(&mut self, settings: &UpdateSettings, cx: &mut Context<Self>) {
+        if !checks_allowed(settings) {
+            if self.feed_scope.take().is_some() || self.latest != Some(AutoCheck::Off) {
+                ui_state::remember_update_notice(cx, |saved| saved.last_attempt = None);
+                self.checked_at = None;
+                self.clear_offer(Some(AutoCheck::Off), cx);
+            }
+        } else {
+            let scope = feed_scope(settings);
+            if self.feed_scope != scope || self.latest == Some(AutoCheck::Off) {
+                self.feed_scope = scope;
+                if let Some(scope) = &self.feed_scope {
+                    // Compare with the persisted scope, including on a fresh launch.
+                    ui_state::remember_update_notice(cx, |saved| saved.use_scope(scope));
+                    self.checked_at = self
+                        .saved_notice(cx)
+                        .and_then(|saved| saved.last_attempt)
+                        .map(|attempt| attempt.at.fixed_offset());
+                } else {
+                    ui_state::remember_update_notice(cx, |saved| saved.outstanding_offer = None);
+                }
+                // Keep a matching saved offer solely as a scheduling hint.
+                self.check_sequence += 1;
+                self.latest = None;
+                self.verified_release = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn menu_state(&self, recording: bool) -> crate::menu::UpdateMenu {
+        use crate::menu::UpdateMenu;
+        if let Some(hold) = &self.hold {
+            match hold {
+                UpdateHold::Waiting(update) => UpdateMenu::Finish(update.version.clone()),
+                _ => UpdateMenu::Recover,
+            }
+        } else if let Some(offer) = self.visible_offer(recording) {
+            UpdateMenu::Available(offer.release.version.to_string())
+        } else {
+            UpdateMenu::Check
+        }
+    }
+
+    pub(crate) fn set_update_state(&mut self, snapshot: &UpdateSnapshot, cx: &mut Context<Self>) {
+        let hold = UpdateHold::of(snapshot).or_else(|| {
+            // Failed queries and legacy status replies cannot establish release.
+            self.hold.clone().filter(|_| !snapshot.admission_known)
+        });
+        let installed = snapshot.installed.as_ref().map(|release| release.build);
+        let staged = match &snapshot.state {
+            UpdateState::Staged(update) | UpdateState::AwaitingConfirmation(update) => {
+                Some(update.to.build)
+            }
+            _ => None,
+        };
+        let build = installed.max(staged);
+        if self.hold != hold || self.staged_or_installed_build != build {
+            self.hold = hold;
+            self.staged_or_installed_build = build;
+            cx.notify();
+        }
+        if installed.is_some_and(|build| {
+            self.verified_release
+                .as_ref()
+                .is_some_and(|release| build >= release.build)
+        }) {
+            self.set(None, cx);
+        } else if build.is_some_and(|build| {
+            self.saved_notice(cx)
+                .and_then(|saved| saved.outstanding_offer.as_ref())
+                .is_some_and(|offer| build >= offer.build)
+        }) {
+            ui_state::remember_update_notice(cx, |saved| saved.outstanding_offer = None);
+        }
+    }
+
+    pub(crate) fn holding(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    pub(crate) fn observe_hold<V: 'static>(cx: &mut Context<V>) -> Subscription {
+        let notices = Self::global(cx);
+        let holding = std::cell::Cell::new(notices.read(cx).holding());
+        cx.observe(&notices, move |_, notices, cx| {
+            let held = notices.read(cx).holding();
+            if holding.replace(held) != held {
+                cx.notify();
+            }
+        })
+    }
+
+    fn clear_offer(&mut self, latest: Option<AutoCheck>, cx: &mut Context<Self>) {
+        self.check_sequence += 1;
+        self.set(latest, cx);
+    }
+
+    fn set(&mut self, latest: Option<AutoCheck>, cx: &mut Context<Self>) {
+        let changed = self.latest != latest;
+        self.latest = latest;
+        if !matches!(self.latest, Some(AutoCheck::Failed(_))) {
+            self.verified_release = self.offer().map(|offer| offer.release.clone());
+            let outstanding = self
+                .verified_notice(cx)
+                .map(|(_, release)| SavedUpdateOffer {
+                    version: release.version.clone(),
+                    build: release.build,
+                });
+            ui_state::remember_update_notice(cx, |saved| saved.outstanding_offer = outstanding);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn begin_check(&mut self, at: DateTime<Utc>, cx: &mut Context<Self>) -> u64 {
+        self.check_sequence += 1;
+        // An interrupted attempt follows the same retry interval as a failure.
+        ui_state::remember_update_notice(cx, |state| {
+            state.last_attempt = Some(UpdateCheckAttempt { at, failed: true });
+        });
+        self.check_sequence
+    }
+
+    fn finish_check(
+        &mut self,
+        sequence: u64,
+        at: DateTime<Utc>,
+        outcome: Option<AutoCheck>,
+        status_failed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if sequence != self.check_sequence {
+            return false;
+        }
+        if matches!(&outcome, Some(AutoCheck::Failed(error)) if error.code == CONFIG_STALE) {
+            self.feed_scope = None;
+            self.clear_offer(None, cx);
+            ui_state::remember_update_notice(cx, |saved| saved.last_attempt = None);
+            self.checked_at = None;
+            cx.notify();
+            return true;
+        }
+        let failed = status_failed || !matches!(outcome, Some(AutoCheck::Checked(_)));
+        ui_state::remember_update_notice(cx, |state| {
+            state.last_attempt = Some(UpdateCheckAttempt { at, failed });
+        });
+        self.checked_at = Some(at.fixed_offset());
+        // A cancelled manual check still counts as an attempt, but leaves the
+        // latest result alone.
+        if outcome.is_some() {
+            self.set(outcome, cx);
+        }
+        cx.notify();
+        true
+    }
+}
+
+pub(crate) fn admission_changed(held: bool, cx: &mut App) {
+    let Some(view) = cx
+        .try_global::<SharedUpdateView>()
+        .map(|shared| shared.0.clone())
+    else {
+        return;
+    };
+    view.update(cx, |view, cx| {
+        view.status_valid_since = Instant::now();
+        view.notices.update(cx, |notices, cx| {
+            notices.invalidate_status(cx);
+            // The agent's refusal is authoritative while durable state loads.
+            if held && notices.hold.is_none() {
+                notices.hold = Some(UpdateHold::Held { handed_off: true });
+                cx.notify();
+            }
+        });
+        view.revalidate_notice(cx);
+    });
+}
+
+/// Whether `settings` let the updater use the network at all: on, with a
+/// feed and at least one trusted key. Everything else is validated by the
+/// CLI, which refuses a configuration it does not accept.
+pub fn checks_allowed(settings: &UpdateSettings) -> bool {
+    settings.enabled && settings.effective_keys().next().is_some()
+}
+
+fn check_outcome(result: Result<Value, CliError>) -> AutoCheck {
+    match result {
+        Ok(value) => parse_check(&value).map_or_else(
+            || {
+                AutoCheck::Failed(CliError::new(
+                    "bad_output",
+                    "the check's answer couldn't be read",
+                ))
+            },
+            AutoCheck::Checked,
+        ),
+        Err(error) => AutoCheck::Failed(error),
+    }
+}
+
+fn feed_scope(settings: &UpdateSettings) -> Option<String> {
+    UpdateConfig::from_settings(settings)
+        .ok()
+        .map(|config| config.feed_scope())
+}
+
+fn check_args(scope: &str) -> Vec<OsString> {
+    let mut args = Step::Check.args();
+    args.extend(["--expect-feed-scope", scope].map(OsString::from));
+    args
+}
+
+fn automatic_check(settings: &UpdateSettings, cli: &CliRunner) -> AutoCheck {
+    if !checks_allowed(settings) {
+        return AutoCheck::Off;
+    }
+    let scope = match UpdateConfig::from_settings(settings) {
+        Ok(config) => config.feed_scope(),
+        Err(error) => return AutoCheck::Failed(CliError::from_core(&error)),
+    };
+    check_outcome(cli.run_blocking(&check_args(&scope), ChildKind::Command))
+}
+
+/// Polls for due checks after [`FIRST_CHECK_DELAY`], until this task is dropped.
+pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()> {
+    let notices = UpdateNotices::global(cx).downgrade();
+    let view = UpdateView::shared(state, cx).downgrade();
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let mut delay = FIRST_CHECK_DELAY;
+        let mut first_poll = true;
+        loop {
+            cx.background_executor().timer(delay).await;
+            delay = CHECK_TICK;
+            let Ok(sequence_before_load) =
+                notices.read_with(cx, |notices, _| notices.check_sequence)
+            else {
+                return;
+            };
+            let Ok((data_dir, cli)) = state.read_with(cx, |state, _| {
+                (state.paths().data_dir.clone(), state.cli().clone())
+            }) else {
+                return;
+            };
+            let config = cx
+                .background_executor()
+                .spawn(async move { Config::load(&data_dir) })
+                .await;
+            let Ok((operation_running, retry_status)) = view.read_with(cx, |view, _| {
+                (
+                    view.operation_running(),
+                    view.status_message.is_some()
+                        || view.snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.settings_revision.is_none() || !snapshot.admission_known
+                        }),
+                )
+            }) else {
+                return;
+            };
+            // A read superseded by a Settings change cannot drive the check
+            // or refresh the pane. The app's revision guard is independent.
+            if operation_running
+                || !notices
+                    .read_with(cx, |notices, _| {
+                        notices.check_sequence == sequence_before_load
+                    })
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(attempt) = state.update(cx, |state, cx| {
+                let settings = config
+                    .as_ref()
+                    .map_or(&state.config().updates, |config| &config.updates);
+                let attempt = notices.update(cx, |notices, cx| {
+                    notices.set_preferences(settings, cx);
+                    if retry_status || !checks_allowed(settings) {
+                        return None;
+                    }
+                    let now = Utc::now();
+                    let last_attempt =
+                        ui_state::current(cx).and_then(|state| state.update_notices.last_attempt);
+                    let outstanding = notices
+                        .saved_notice(cx)
+                        .is_some_and(|saved| saved.outstanding_offer.is_some());
+                    let due = (first_poll && outstanding) || check_due(now, last_attempt);
+                    first_poll = false;
+                    due.then(|| (notices.begin_check(now, cx), now))
+                });
+                if let Ok(config) = &config {
+                    state.set_config(config.clone(), cx);
+                }
+                attempt.ok().flatten()
+            }) else {
+                return;
+            };
+            let Some((sequence, at)) = attempt else {
+                // Repair a failed local read without contacting the feed, and
+                // keep the pane in sync with settings changed outside the app.
+                view.update(cx, |view, cx| {
+                    let preferences_changed = config.as_ref().is_ok_and(|config| {
+                        let enabled = config.updates.enabled;
+                        let configured = config.updates.effective_keys().next().is_some();
+                        view.snapshot.as_ref().is_some_and(|snapshot| {
+                            (snapshot.enabled, snapshot.configured) != (enabled, configured)
+                        })
+                    });
+                    if retry_status || preferences_changed {
+                        view.revalidate_notice(cx);
+                    }
+                })
+                .ok();
+                continue;
+            };
+            let outcome = match config {
+                Ok(config) => {
+                    cx.background_executor()
+                        .spawn(async move { automatic_check(&config.updates, &cli) })
+                        .await
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        code = error.code(),
+                        "reading the config for an update check"
+                    );
+                    AutoCheck::Failed(CliError::from_core(&error))
+                }
+            };
+            if view
+                .update(cx, |view, cx| {
+                    view.finish_automatic_check(sequence, at, outcome, cx)
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+/// The newest download progress of the running step, coalesced: the stderr
+/// reader overwrites one slot and wakes the view at most once until it
+/// reads, so a flood of progress while the UI is parked holds one value and
+/// one wake-up, never a queue.
+struct DownloadProgress {
+    latest: Mutex<Option<(u64, u64)>>,
+    /// `None` once the step ended: no more wake-ups.
+    wake: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+impl DownloadProgress {
+    fn new() -> (Arc<Self>, mpsc::Receiver<()>) {
+        let (tx, wake) = mpsc::channel(0);
+        let progress = Self {
+            latest: Mutex::new(None),
+            wake: Mutex::new(Some(tx)),
+        };
+        (Arc::new(progress), wake)
+    }
+
+    fn report(&self, bytes: u64, total: u64) {
+        *lock(&self.latest) = Some((bytes, total));
+        if let Some(wake) = lock(&self.wake).as_mut() {
+            // Full: a wake-up is already pending and reads this value.
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// The newest progress not read yet.
+    fn take(&self) -> Option<(u64, u64)> {
+        lock(&self.latest).take()
+    }
+
+    fn close(&self) {
+        lock(&self.wake).take();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs one step's `broscribe --json update …` child through the app's
+/// shared [`CliRunner`] transport, which drains stdout (up to its limit) and
+/// stderr at once so neither pipe can block the child. Blocks.
+///
+/// Only [`Step::cancellable`] steps run as a contained tree that `cancel`
+/// stops; a child that already exited returns its real answer. Every other
+/// step is an ordinary command left to its own terminal result, also when
+/// the view or the app goes away: it may already have committed. Download
+/// progress (stderr lines, [`parse_progress`]) goes to `progress`; other
+/// stderr lines are logged, over-long ones skipped whole by the transport.
+fn run_step(
+    cli: &CliRunner,
+    step: Step,
+    args: &[OsString],
+    stdin: Option<Vec<u8>>,
+    cancel: &Arc<AtomicBool>,
+    progress: &Arc<DownloadProgress>,
+) -> Result<Value, CliError> {
+    match (step, stdin) {
+        (Step::Download, None) => {
+            let reader = Arc::clone(progress);
+            cli.run_blocking_cancellable_progress(
+                args,
+                ChildKind::Command,
+                Arc::clone(cancel),
+                move |bytes| {
+                    let line = String::from_utf8_lossy(bytes);
+                    match parse_progress(&line) {
+                        Some((bytes, total)) => reader.report(bytes, total),
+                        None if !line.trim().is_empty() => tracing::info!("update: {line}"),
+                        None => {}
+                    }
+                },
+            )
+        }
+        (Step::Check, None) => {
+            cli.run_blocking_cancellable(args, ChildKind::Command, Arc::clone(cancel))
+        }
+        (_, Some(input)) => cli.run_blocking_stdin(args, ChildKind::Command, input),
+        (_, None) => cli.run_blocking(args, ChildKind::Command),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Loading,
+    Ready,
+    Running(Step),
+    Downloading {
+        bytes: u64,
+        total: u64,
+    },
+    /// The view's [`UpdateView::pending`] confirmation is shown.
+    Confirming,
+}
+
+/// After an install in this session: what the app must do for the new
+/// version to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// Restart this app on the replaced installation.
+    Relaunch,
+    /// The update runner replaces BroScribe once the app has quit.
+    QuitForRunner,
+}
+
+struct CompletedCheck {
+    sequence: u64,
+    at: DateTime<Utc>,
+    outcome: Option<AutoCheck>,
+    manual: bool,
+}
+
+impl CompletedCheck {
+    fn finish(
+        self,
+        status_failed: bool,
+        notices: &Entity<UpdateNotices>,
+        cx: &mut App,
+    ) -> Option<String> {
+        let message = if self.manual && !status_failed {
+            match &self.outcome {
+                Some(AutoCheck::Checked(CheckResult::UpToDate { installed })) => {
+                    Some(format!("BroScribe {} is up to date.", installed.label()))
+                }
+                Some(AutoCheck::Checked(CheckResult::NoVerifiedUpdate)) => {
+                    Some("No verified update available.".into())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        notices
+            .update(cx, |notices, cx| {
+                notices.finish_check(self.sequence, self.at, self.outcome, status_failed, cx)
+            })
+            .then_some(message)
+            .flatten()
+    }
+}
+
+struct SharedUpdateView(Entity<UpdateView>);
+
+impl Global for SharedUpdateView {}
+
+pub struct UpdateView {
+    cli: CliRunner,
+    state: Option<WeakEntity<AppState>>,
+    admin_open: bool,
+    admin_copied: bool,
+    snapshot: Option<UpdateSnapshot>,
+    /// The app-wide check results (automatic and from this view).
+    notices: Entity<UpdateNotices>,
+    check_when_ready: bool,
+    _notices: Subscription,
+    _recording: Option<Subscription>,
+    phase: Phase,
+    /// Shown while [`Phase::Confirming`]: exactly the update named.
+    pending: Option<Pending>,
+    confirmation_window: Option<gpui::AnyWindowHandle>,
+    install_focus: gpui::FocusHandle,
+    rollback_focus: gpui::FocusHandle,
+    banner_rollback_focus: gpui::FocusHandle,
+    /// `(is_error, text)`.
+    message: Option<(bool, String)>,
+    /// A failed foreground status read, cleared when local status recovers.
+    status_message: Option<(bool, String)>,
+    kept: bool,
+    restart: Option<Restart>,
+    /// Stops the running step's child; set only for a
+    /// [`Step::cancellable`] step.
+    cancel: Arc<AtomicBool>,
+    /// Stops the state read in flight once a newer one replaces it or the
+    /// view goes away (it only reads).
+    reading: Arc<AtomicBool>,
+    generation: u64,
+    /// Reads started before an eligibility change or a newer applied read are stale.
+    status_valid_since: Instant,
+    _task: Option<Task<()>>,
+    _progress: Option<Task<()>>,
+}
+
+impl UpdateView {
+    /// `cli`: the app's shared runner, whose bounded child transport every
+    /// `update` command uses.
+    pub fn new(cli: CliRunner, cx: &mut Context<Self>) -> Self {
+        let notices = UpdateNotices::global(cx);
+        let observe = cx.observe(&notices, |_, _, cx| cx.notify());
+        let mut this = Self {
+            cli,
+            state: None,
+            admin_open: false,
+            admin_copied: false,
+            snapshot: None,
+            notices,
+            check_when_ready: false,
+            _notices: observe,
+            _recording: None,
+            phase: Phase::Loading,
+            pending: None,
+            confirmation_window: None,
+            install_focus: cx.focus_handle(),
+            rollback_focus: cx.focus_handle(),
+            banner_rollback_focus: cx.focus_handle(),
+            message: None,
+            status_message: None,
+            kept: false,
+            restart: None,
+            cancel: Arc::default(),
+            reading: Arc::default(),
+            generation: 0,
+            status_valid_since: Instant::now(),
+            _task: None,
+            _progress: None,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    pub(crate) fn shared(state: &Entity<AppState>, cx: &mut App) -> Entity<Self> {
+        if let Some(shared) = cx.try_global::<SharedUpdateView>() {
+            return shared.0.clone();
+        }
+        let cli = state.read(cx).cli().clone();
+        let daemon = state.read(cx).daemon().cloned();
+        let view = cx.new(|cx| {
+            let mut view = Self::new(cli, cx);
+            view.state = Some(state.downgrade());
+            let mut settings = state.read(cx).config().updates.clone();
+            view.notices
+                .update(cx, |notices, cx| notices.set_preferences(&settings, cx));
+            cx.observe(state, move |view, state, cx| {
+                let next = &state.read(cx).config().updates;
+                if *next != settings {
+                    settings = next.clone();
+                    view.notices
+                        .update(cx, |notices, cx| notices.set_preferences(&settings, cx));
+                }
+            })
+            .detach();
+            view._recording = daemon.map(|daemon| {
+                let recording = std::cell::Cell::new(view.recording(cx));
+                cx.observe(&daemon, move |view, daemon, cx| {
+                    let daemon = daemon.read(cx);
+                    let current = daemon.record_start_pending() || daemon.panel.recording.is_some();
+                    if recording.replace(current) != current {
+                        view.status_valid_since = Instant::now();
+                        view.notices
+                            .update(cx, |notices, cx| notices.invalidate_status(cx));
+                        if !current && view.notices.read(cx).verified_release.is_some() {
+                            view.revalidate_notice(cx);
+                        }
+                        cx.notify();
+                    }
+                })
+            });
+            view
+        });
+        cx.set_global(SharedUpdateView(view.clone()));
+        view
+    }
+
+    fn recording(&self, cx: &App) -> bool {
+        self.state
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|state| state.read(cx).daemon())
+            .is_some_and(|daemon| {
+                let daemon = daemon.read(cx);
+                daemon.record_start_pending() || daemon.panel.recording.is_some()
+            })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn snapshot(&self) -> Option<&UpdateSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub(crate) fn message(&self) -> Option<&(bool, String)> {
+        self.status_message.as_ref().or(self.message.as_ref())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn restart(&self) -> Option<Restart> {
+        self.restart
+    }
+
+    fn operation_running(&self) -> bool {
+        matches!(self.phase, Phase::Running(_) | Phase::Downloading { .. })
+    }
+
+    fn busy(&self) -> bool {
+        self.phase == Phase::Loading || self.operation_running()
+    }
+
+    fn apply_config(&self, config: Config, cx: &mut Context<Self>) {
+        self.notices.update(cx, |notices, cx| {
+            notices.set_preferences(&config.updates, cx)
+        });
+        if let Some(state) = self.state.as_ref().and_then(WeakEntity::upgrade) {
+            state.update(cx, |state, cx| {
+                let current = state.config();
+                if config.revision() > current.revision() || config.updates != current.updates {
+                    state.set_config(config, cx);
+                }
+            });
+        }
+    }
+
+    // Publish only after a read of the local updater. The phase and any
+    // confirmation belong to the foreground operation, not the status read.
+    fn apply_local_status(
+        &mut self,
+        started: Instant,
+        config: broscribe_core::Result<Config>,
+        status: Result<UpdateSnapshot, CliError>,
+        mut check: Option<CompletedCheck>,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_valid_since = started;
+        // A typed refusal first clears the old source, even if the reload fails.
+        if check.as_ref().is_some_and(|check| {
+            matches!(&check.outcome, Some(AutoCheck::Failed(error)) if error.code == CONFIG_STALE)
+        }) && let Some(check) = check.take()
+        {
+            check.finish(false, &self.notices, cx);
+        }
+        match config {
+            Ok(config) => self.apply_config(config, cx),
+            Err(error) => {
+                tracing::warn!(code = error.code(), "reloading update settings");
+                if matches!(&status, Ok(snapshot) if snapshot.state == UpdateState::Off) {
+                    self.notices.update(cx, |notices, cx| {
+                        notices.set_preferences(
+                            &UpdateSettings {
+                                enabled: false,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+
+        let recording = self.recording(cx);
+        let failure = match status {
+            Ok(snapshot) => {
+                self.status_message = None;
+                if snapshot.agent_running == Some(true)
+                    && matches!(&self.message, Some((true, text)) if text == RECOVERY_AGENT_STOPPED)
+                {
+                    self.message = None;
+                }
+                if snapshot.state == UpdateState::Off {
+                    self.notices.update(cx, |notices, cx| {
+                        if notices.latest != Some(AutoCheck::Off) {
+                            notices.set(None, cx);
+                        }
+                    });
+                }
+                let failure = match &snapshot.state {
+                    UpdateState::Off => Some(CliError::new("not_configured", "")),
+                    UpdateState::Unavailable { code, message } => {
+                        Some(CliError::new(code, message.clone()))
+                    }
+                    _ => None,
+                };
+                self.notices.update(cx, |notices, cx| {
+                    notices.notice_ready = !recording
+                        && snapshot.admission_known
+                        && !matches!(
+                            snapshot.state,
+                            UpdateState::Off | UpdateState::Unavailable { .. }
+                        );
+                    notices.set_update_state(&snapshot, cx);
+                    cx.notify();
+                });
+                self.snapshot = Some(snapshot);
+                failure
+            }
+            Err(error) => {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    snapshot.settings_revision = None;
+                }
+                self.notices
+                    .update(cx, |notices, cx| notices.invalidate_status(cx));
+                Some(error)
+            }
+        };
+
+        let status_failed = failure.is_some();
+        if let Some(mut check) = check {
+            // A definitive negative is still valid when the local read fails.
+            if let Some(error) = failure
+                && matches!(
+                    check.outcome,
+                    Some(AutoCheck::Checked(CheckResult::Available(_)))
+                )
+            {
+                check.outcome = Some(AutoCheck::Failed(error));
+            }
+            if let Some(message) = check.finish(status_failed, &self.notices, cx) {
+                self.message = Some((false, message));
+            }
+        } else if status_failed && self.notices.read(cx).verified_notice(cx).is_some() {
+            ui_state::remember_update_notice(cx, |saved| {
+                if saved.last_attempt.is_some_and(|attempt| !attempt.failed) {
+                    saved.last_attempt = Some(UpdateCheckAttempt {
+                        at: Utc::now(),
+                        failed: true,
+                    });
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    fn finish_automatic_check(
+        &mut self,
+        sequence: u64,
+        at: DateTime<Utc>,
+        outcome: AutoCheck,
+        cx: &mut Context<Self>,
+    ) {
+        let notices = self.notices.read(cx);
+        if notices.check_sequence != sequence {
+            return;
+        }
+        // Withdraw a definitive negative before a foreground operation can
+        // supersede the local read. No offer is published at this point.
+        if matches!(
+            outcome,
+            AutoCheck::Checked(CheckResult::UpToDate { .. } | CheckResult::NoVerifiedUpdate)
+        ) {
+            self.notices.update(cx, |notices, cx| notices.set(None, cx));
+        }
+        if self.operation_running() {
+            return;
+        }
+        let notices = self.notices.read(cx);
+        let needs_status = matches!(outcome, AutoCheck::Checked(_))
+            || matches!(&outcome, AutoCheck::Failed(error) if error.code == CONFIG_STALE)
+            || notices.verified_release.is_some()
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.state == UpdateState::Off);
+        let check = CompletedCheck {
+            sequence,
+            at,
+            outcome: Some(outcome),
+            manual: false,
+        };
+        if needs_status {
+            self.read_notice_status(Some(check), cx);
+        } else {
+            check.finish(false, &self.notices, cx);
+        }
+    }
+
+    fn revalidate_notice(&mut self, cx: &mut Context<Self>) {
+        self.cancel_closed_confirmation(cx);
+        if self.phase == Phase::Ready {
+            self.refresh(cx);
+        } else if self.phase == Phase::Confirming {
+            self.read_notice_status(None, cx);
+        }
+    }
+
+    fn read_notice_status(&self, check: Option<CompletedCheck>, cx: &mut Context<Self>) {
+        let cli = self.cli.clone();
+        let generation = self.generation;
+        let started = Instant::now();
+        let task = cx.background_executor().spawn(async move {
+            let status = cli
+                .run_blocking(&Step::Status.args(), ChildKind::Command)
+                .map(|value| parse_status(&value));
+            (Config::load(cli.admission().data_dir()), status)
+        });
+        cx.spawn(async move |this, cx| {
+            let (config, status) = task.await;
+            this.update(cx, |this, cx| {
+                if this.operation_running()
+                    || check
+                        .as_ref()
+                        .is_some_and(|check| check.sequence != this.notices.read(cx).check_sequence)
+                {
+                    return;
+                }
+                if this.generation != generation || started < this.status_valid_since {
+                    if check.is_some() {
+                        this.read_notice_status(check, cx);
+                    }
+                    return;
+                }
+                if this.phase == Phase::Loading {
+                    // This result supersedes the earlier foreground read.
+                    this.enter(Phase::Ready);
+                    this.generation += 1;
+                    this.reading.store(true, Ordering::SeqCst);
+                    if let Err(error) = &status {
+                        this.status_message = Some((true, refusal_text(error)));
+                    }
+                }
+                this.apply_local_status(started, config, status, check, cx);
+                if std::mem::take(&mut this.check_when_ready) && this.message().is_none() {
+                    this.check_from_menu(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the status and the settings again. While a step runs this does
+    /// nothing: the step keeps its phase until its own child answered, and
+    /// its end reads the state again. A newer read replaces (and stops) one
+    /// still in flight.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_after_check(None, cx);
+    }
+
+    fn refresh_after_check(&mut self, check: Option<CompletedCheck>, cx: &mut Context<Self>) {
+        self.cancel_closed_confirmation(cx);
+        if check.is_none()
+            && matches!(
+                self.phase,
+                Phase::Confirming | Phase::Running(_) | Phase::Downloading { .. }
+            )
+        {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let started = Instant::now();
+        if check.is_none() {
+            self.enter(Phase::Loading);
+        }
+        self.reading.store(true, Ordering::SeqCst);
+        self.reading = Arc::default();
+        let reading = Arc::clone(&self.reading);
+        let cli = self.cli.clone();
+        let task = cx.background_executor().spawn(async move {
+            let status = cli
+                .run_blocking_cancellable(&Step::Status.args(), ChildKind::Command, reading)
+                .map(|value| parse_status(&value));
+            (Config::load(cli.admission().data_dir()), status)
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let (config, status) = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if started < this.status_valid_since {
+                    this.refresh_after_check(check, cx);
+                    return;
+                }
+                this.enter(Phase::Ready);
+                if let Err(error) = &status {
+                    this.status_message = Some((true, refusal_text(error)));
+                }
+                this.apply_local_status(started, config, status, check, cx);
+                if std::mem::take(&mut this.check_when_ready) && this.message().is_none() {
+                    this.check_from_menu(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn run(&mut self, step: Step, stdin: Option<Vec<u8>>, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready
+            || (matches!(
+                step,
+                Step::Check | Step::Download | Step::Install | Step::Rollback
+            ) && self.recording(cx))
+        {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.enter(Phase::Running(step));
+        self.message = None;
+        self.status_message = None;
+        self.kept = false;
+        self.cancel = Arc::default();
+        let cancel = Arc::clone(&self.cancel);
+        let cli = self.cli.clone();
+        let args = step.args();
+        let (progress, mut wake) = DownloadProgress::new();
+        let reader = Arc::clone(&progress);
+        let task = cx.background_executor().spawn(async move {
+            let result = run_step(&cli, step, &args, stdin, &cancel, &reader);
+            reader.close();
+            result
+        });
+        self._progress = Some(cx.spawn(async move |this, cx| {
+            while wake.next().await.is_some() {
+                let Some((bytes, total)) = progress.take() else {
+                    continue;
+                };
+                let updated = this.update(cx, |this, cx| {
+                    if this.generation == generation
+                        && matches!(
+                            this.phase,
+                            Phase::Running(Step::Download) | Phase::Downloading { .. }
+                        )
+                    {
+                        this.enter(Phase::Downloading { bytes, total });
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.enter(Phase::Ready);
+                this.finished(step, result, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn finished_check(
+        &mut self,
+        sequence: u64,
+        at: DateTime<Utc>,
+        result: Result<Value, CliError>,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = match result {
+            Err(error) if error.code == "cancelled" => {
+                self.message = Some((true, refusal_text(&error)));
+                None
+            }
+            result => {
+                let outcome = check_outcome(result);
+                if let AutoCheck::Failed(error) = &outcome
+                    && error.code == CONFIG_STALE
+                {
+                    self.message = Some((true, refusal_text(error)));
+                }
+                Some(outcome)
+            }
+        };
+        self.refresh_after_check(
+            Some(CompletedCheck {
+                sequence,
+                at,
+                outcome,
+                manual: true,
+            }),
+            cx,
+        );
+    }
+
+    fn finished(&mut self, step: Step, result: Result<Value, CliError>, cx: &mut Context<Self>) {
+        match result {
+            Ok(value) => match step {
+                Step::Download => {
+                    let unavailable = matches!(
+                        value["state"].as_str(),
+                        Some("no_verified_update" | "up_to_date")
+                    );
+                    if unavailable {
+                        self.message = Some((false, "No verified update available.".into()));
+                    }
+                    self.notices.update(cx, |notices, cx| {
+                        if !unavailable {
+                            notices.downloaded = notices.offer().cloned();
+                            notices.staged_or_installed_build = notices
+                                .staged_or_installed_build
+                                .max(value["to"]["build"].as_u64());
+                        }
+                        notices.clear_offer(None, cx);
+                    });
+                }
+                Step::Install => {
+                    self.notices
+                        .update(cx, |notices, cx| notices.clear_offer(None, cx));
+                    let handed_off = value["state"] == "handed_off";
+                    self.restart = Some(if handed_off {
+                        Restart::QuitForRunner
+                    } else {
+                        Restart::Relaunch
+                    });
+                    self.message = Some((
+                        false,
+                        if handed_off {
+                            "Quit BroScribe so the update can replace it. Recording stays off \
+                             until you keep the new version or roll back."
+                        } else {
+                            "The new version is installed. Restart BroScribe, then keep it or \
+                             roll back. Recording stays off until then."
+                        }
+                        .into(),
+                    ));
+                }
+                Step::Confirm => {
+                    self.kept = true;
+                    let version =
+                        self.snapshot
+                            .as_ref()
+                            .and_then(|snapshot| match &snapshot.state {
+                                UpdateState::AwaitingConfirmation(update) => {
+                                    Some(update.to.version.as_str())
+                                }
+                                _ => None,
+                            });
+                    self.message = Some((
+                        false,
+                        version.map_or_else(
+                            || "This version is kept. Recording is available again.".into(),
+                            |version| {
+                                format!(
+                                    "BroScribe {version} is kept. Recording is available again."
+                                )
+                            },
+                        ),
+                    ));
+                    self.restart = None;
+                }
+                Step::Rollback => {
+                    self.restart = None;
+                    self.message = Some((
+                        false,
+                        if value["state"] == "handed_off" {
+                            "Quit BroScribe so the previous version can be restored."
+                        } else {
+                            "The previous version is back. Restart BroScribe to use it."
+                        }
+                        .into(),
+                    ));
+                    if value["state"] == "handed_off" {
+                        self.restart = Some(Restart::QuitForRunner);
+                    } else {
+                        self.restart = Some(Restart::Relaunch);
+                    }
+                }
+                Step::Discard => {
+                    self.message = Some((false, "The download was removed.".into()));
+                }
+                Step::Recover => {
+                    self.message = Some(if value["admission"]["agent"] == "not_running" {
+                        (true, RECOVERY_AGENT_STOPPED.into())
+                    } else {
+                        (false, "Recovery finished.".into())
+                    });
+                }
+                Step::SettingsSet { enabled, .. } => {
+                    self.message = Some((false, "Automatic update preference saved.".into()));
+                    if !enabled {
+                        self.notices.update(cx, |notices, cx| {
+                            notices.set_preferences(
+                                &UpdateSettings {
+                                    enabled: false,
+                                    ..Default::default()
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                }
+                Step::Status | Step::Check => {}
+            },
+            Err(e) => {
+                let message = match (step, e.code.as_str()) {
+                    (Step::Confirm, "update_agent_registration_required") => {
+                        "Recording stays off. Start or set up BroScribe Agent from the installed copy, approve it in System Settings if asked, then choose Keep this version again.".into()
+                    }
+                    (Step::Confirm, "update_agent_unproven") => failure_text(
+                        "Couldn't keep this version.",
+                        &e.user_text(),
+                        "Recording stays off.",
+                    ),
+                    (
+                        Step::Rollback | Step::Recover,
+                        "update_restored_agent_start_required",
+                    ) => {
+                        self.restart = Some(Restart::Relaunch);
+                        self.notices.update(cx, |notices, cx| {
+                            // The restored build is in place and its admission is still held.
+                            notices.hold = Some(UpdateHold::Held { handed_off: false });
+                            cx.notify();
+                        });
+                        "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.".into()
+                    }
+                    _ => refusal_text(&e),
+                };
+                self.message = Some((true, message));
+            }
+        }
+        self.refresh(cx);
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready || self.recording(cx) {
+            return;
+        }
+        self.generation += 1;
+        self.enter(Phase::Running(Step::Check));
+        self.message = None;
+        self.status_message = None;
+        self.kept = false;
+        self.cancel = Arc::default();
+        let cancel = Arc::clone(&self.cancel);
+        let cli = self.cli.clone();
+        let load = cli.spawn(cx.background_executor(), {
+            let admission = cli.admission();
+            async move { Config::load(admission.data_dir()) }
+        });
+        self._task = Some(cx.spawn(async move |this, cx| {
+            let config = load.await;
+            let Ok(Some((at, sequence, scope))) = this.update(cx, |this, cx| {
+                let scope = (|| {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err(CliError::new("cancelled", ""));
+                    }
+                    if this.recording(cx) {
+                        return Err(CliError::new("recording_active", ""));
+                    }
+                    let config = config.map_err(|error| CliError::from_core(&error))?;
+                    let scope = UpdateConfig::from_settings(&config.updates)
+                        .map(|config| config.feed_scope())
+                        .map_err(|error| CliError::from_core(&error));
+                    this.apply_config(config, cx);
+                    scope
+                })();
+                match scope {
+                    Ok(scope) => {
+                        let at = Utc::now();
+                        let sequence = this
+                            .notices
+                            .update(cx, |notices, cx| notices.begin_check(at, cx));
+                        Some((at, sequence, scope))
+                    }
+                    Err(error) => {
+                        this.enter(Phase::Ready);
+                        this.message = Some((true, refusal_text(&error)));
+                        if error.code == "not_configured" {
+                            this.refresh(cx);
+                        }
+                        cx.notify();
+                        None
+                    }
+                }
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    cli.run_blocking_cancellable(&check_args(&scope), ChildKind::Command, cancel)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.finished_check(sequence, at, result, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn check_from_menu(&mut self, cx: &mut Context<Self>) {
+        if self.phase == Phase::Loading {
+            self.check_when_ready = true;
+        } else if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| matches!(snapshot.state, UpdateState::Idle))
+        {
+            self.check_for_updates(cx);
+        }
+    }
+
+    pub fn download(&mut self, cx: &mut Context<Self>) {
+        self.run(Step::Download, None, cx);
+    }
+
+    /// Stops a check or a download (nothing is replaced by either): their
+    /// contained child is stopped, unless it already answered, whose real
+    /// answer then stands. Any other step keeps running to its own result.
+    pub fn cancel(&mut self, _cx: &mut Context<Self>) {
+        if self.cancellable() {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        self.run(Step::Discard, None, cx);
+    }
+
+    /// The replacement awaiting confirmation: set only together with
+    /// [`Phase::Confirming`], cleared by every other phase.
+    #[cfg(all(test, unix))]
+    pub(crate) fn pending(&self) -> Option<&Pending> {
+        self.pending.as_ref()
+    }
+
+    /// Every phase change but showing a confirmation; a shown confirmation
+    /// ends with it.
+    fn enter(&mut self, phase: Phase) {
+        self.pending = None;
+        self.confirmation_window = None;
+        self.phase = phase;
+    }
+
+    fn ask(&mut self, pending: Pending, cx: &mut Context<Self>) {
+        self.pending = Some(pending);
+        self.phase = Phase::Confirming;
+        cx.notify();
+    }
+
+    /// Shows the install confirmation for exactly the staged update the
+    /// last status reported; nothing is sent yet. Not while the agent holds
+    /// an install admission: no install can take one until that hold ends
+    /// (Finish recovery), so it would only be refused.
+    pub fn request_install(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready || self.recording(cx) {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let UpdateState::Staged(update) = &snapshot.state else {
+            return;
+        };
+        if snapshot.admission_held || snapshot.agent_running != Some(true) {
+            return;
+        }
+        self.ask(Pending::Install(update.clone()), cx);
+    }
+
+    /// Shows the rollback confirmation for exactly the installed update the
+    /// last status reported; nothing is sent yet.
+    pub fn request_rollback(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Ready || self.recording(cx) {
+            return;
+        }
+        let Some(UpdateState::AwaitingConfirmation(update)) =
+            self.snapshot.as_ref().map(|s| &s.state)
+        else {
+            return;
+        };
+        self.ask(Pending::Rollback(update.clone()), cx);
+    }
+
+    fn open_replacement(
+        &mut self,
+        install: bool,
+        opener: gpui::FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Ready || window.has_active_dialog(cx) {
+            return;
+        }
+        if install {
+            self.request_install(cx);
+        } else {
+            self.request_rollback(cx);
+        }
+        let Some(pending) = self.pending.clone() else {
+            return;
+        };
+        self.confirmation_window = Some(window.window_handle());
+        let cancel = cx.weak_entity();
+        let confirm = cancel.clone();
+        kit::confirm_dialog(
+            opener,
+            window,
+            cx,
+            move |_| Some(replacement_spec(&pending)),
+            move |_, cx| {
+                let _ = cancel.update(cx, |this, cx| this.cancel_pending(cx));
+                true
+            },
+            move |_, cx| {
+                let _ = confirm.update(cx, |this, cx| this.confirm_pending(cx));
+                true
+            },
+        );
+    }
+
+    fn replacement_button(
+        &self,
+        install: bool,
+        id: &'static str,
+        disabled: bool,
+        reason: &'static str,
+        cx: &Context<Self>,
+    ) -> Button {
+        let focus = match id {
+            "updates-install" => &self.install_focus,
+            "updates-rollback" => &self.rollback_focus,
+            _ => &self.banner_rollback_focus,
+        }
+        .clone();
+        Button::new(id)
+            .debug_selector(move || id.to_owned())
+            .label(if install { "Install" } else { "Roll back" })
+            .outline()
+            .track_focus(&focus)
+            .map(|button| kit::disable_with_reason(button, disabled, reason, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_replacement(install, focus.clone(), window, cx)
+            }))
+    }
+
+    /// Runs the confirmed replacement for exactly the update confirmed
+    /// (`--expectation-stdin`). A refusal because the pending update changed
+    /// (`update_changed`) only reloads the state: the user confirms again.
+    pub fn confirm_pending(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Confirming {
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        self.enter(Phase::Ready);
+        if self.recording(cx) {
+            self.message = Some((true, "Finish recording before replacing BroScribe.".into()));
+            cx.notify();
+            return;
+        }
+        if self.refuse_exit_for_drafts(cx) {
+            return;
+        }
+        let (step, expected) = pending.step();
+        match serde_json::to_vec(expected) {
+            Ok(expected) => self.run(step, Some(expected), cx),
+            Err(e) => {
+                tracing::warn!(error = %e, "writing the confirmed update");
+                self.message = Some((true, refusal_text(&CliError::new("internal", ""))));
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_closed_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self
+            .confirmation_window
+            .is_some_and(|handle| !cx.windows().contains(&handle))
+        {
+            self.cancel_pending(cx);
+        }
+    }
+
+    pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        if self.phase == Phase::Confirming {
+            self.enter(Phase::Ready);
+            cx.notify();
+        }
+    }
+
+    pub fn keep(&mut self, cx: &mut Context<Self>) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| matches!(snapshot.state, UpdateState::AwaitingConfirmation(_)))
+        {
+            self.run(Step::Confirm, None, cx);
+        }
+    }
+
+    pub fn recover(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.notices.read(cx).hold,
+            Some(UpdateHold::Interrupted(_) | UpdateHold::Held { handed_off: false })
+        ) {
+            self.run(Step::Recover, None, cx);
+        }
+    }
+
+    /// Saves the check preference only if the shown revision still applies.
+    pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let Some(expect_revision) = self.snapshot.as_ref().and_then(|s| s.settings_revision) else {
+            return;
+        };
+        self.run(
+            Step::SettingsSet {
+                enabled,
+                expect_revision,
+            },
+            None,
+            cx,
+        );
+    }
+}
+
+impl Drop for UpdateView {
+    fn drop(&mut self) {
+        // A state read, a check or a download stops with the view; anything
+        // else finishes.
+        self.reading.store(true, Ordering::SeqCst);
+        if self.cancellable() {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The download's fraction and its words.
+fn download_progress(bytes: u64, total: u64) -> (f32, String) {
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        (bytes as f64 / total as f64) as f32
+    };
+    let text = if total == 0 {
+        "Downloading…".to_owned()
+    } else {
+        let percent = crate::ui::format::progress_percent(f64::from(fraction))
+            .expect("a ratio between two byte counts is finite");
+        format!("Downloading · {percent}")
+    };
+    (fraction, text)
+}
+
+/// One piece of the view, top to bottom.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Each part moves straight into this render's element tree; boxing would allocate \
+              every line on every render."
+)]
+enum Part {
+    /// An identified accessible node labelled with what it shows: a line of
+    /// text, the download's progress, or the confirmation naming the update
+    /// (its description the whole disclosure).
+    Node(Stateful<Div>),
+    /// A button or a row of them.
+    Control(AnyElement),
+}
+
+impl Part {
+    fn control(element: impl IntoElement) -> Self {
+        Part::Control(element.into_any_element())
+    }
+}
+
+impl UpdateView {
+    fn release_notes(notes: Option<&str>) -> Part {
+        Part::Node(
+            text_line(
+                "updates-release-notes",
+                Role::Label,
+                notes
+                    .unwrap_or("Release notes aren't available for this update.")
+                    .to_owned(),
+            )
+            .text_role(TextRole::Body),
+        )
+    }
+
+    fn facts(&self, cx: &Context<Self>) -> Vec<Part> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let notices = self.notices.read(cx);
+        let checked = notices
+            .checked_at
+            .as_ref()
+            .map(crate::ui::format::local_date_time)
+            .unwrap_or_else(|| "Not checked yet".into());
+        let installed = snapshot
+            .installed
+            .as_ref()
+            .map(|release| format!("BroScribe {}", release.label()))
+            .unwrap_or_else(|| {
+                "This copy can't update itself (a development build or an unsupported location)."
+                    .into()
+            });
+        let idle = self.phase == Phase::Ready;
+        let recording = self.recording(cx);
+        let can_check =
+            matches!(snapshot.state, UpdateState::Idle) && idle && !recording && !notices.holding();
+        let mut parts = vec![
+            Part::Node(kit::fact_row("updates-version", "Version", installed, cx)),
+            Part::control(
+                crate::views::settings::row()
+                    .child(kit::fact_row(
+                        "updates-last-checked",
+                        "Last checked",
+                        checked,
+                        cx,
+                    ))
+                    .child(kit::disable_with_reason(
+                        Button::new("updates-check")
+                            .debug_selector(|| "updates-check".into())
+                            .label("Check for updates")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
+                        !can_check,
+                        if recording {
+                            "Finish recording before checking for updates."
+                        } else if !snapshot.configured {
+                            "Updates aren't set up for this copy."
+                        } else if !snapshot.enabled {
+                            "Turn on automatic checks to use this update source."
+                        } else {
+                            "Finish the current update step first."
+                        },
+                        cx,
+                    )),
+            ),
+            Part::control(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        crate::views::settings::row()
+                            .child(text_line("updates-auto-label", Role::Label, AUTO_LABEL))
+                            .child(super::render::switch_with_words(
+                                "updates-auto-state",
+                                AUTO_LABEL,
+                                snapshot.enabled,
+                                div().debug_selector(|| "updates-auto".into()).child(
+                                    Switch::new("updates-auto")
+                                        .accessibility_label(AUTO_LABEL)
+                                        .small()
+                                        .checked(snapshot.enabled)
+                                        .disabled(
+                                            !snapshot.configured
+                                                || snapshot.settings_revision.is_none()
+                                                || !idle,
+                                        )
+                                        .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                            this.set_enabled(*enabled, cx)
+                                        })),
+                                ),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        text_line("updates-auto-help", Role::Label, AUTO_HELP)
+                            .text_role(TextRole::Caption),
+                    ),
+            ),
+        ];
+        if let Some(AutoCheck::Failed(error)) = notices.latest() {
+            parts.push(Part::Node(kit::status_line(
+                "updates-last-check",
+                StatusKind::Failed,
+                last_check_failure(error),
+                cx,
+            )));
+        }
+        if !snapshot.configured {
+            parts.push(Part::Node(kit::status_line("updates-not-configured", StatusKind::Info,
+                "Updates aren't set up for this copy of BroScribe, so it can't check for new versions.", cx)));
+            parts.push(Part::control(
+                kit::disclosure(
+                    "updates-admin",
+                    "For administrators",
+                    self.admin_open,
+                    cx,
+                    |this, _, cx| {
+                        this.admin_open = !this.admin_open;
+                        this.admin_copied = false;
+                        cx.notify();
+                    },
+                )
+                .debug_selector(|| "updates-admin".into()),
+            ));
+            if self.admin_open {
+                parts.push(Part::Node(text_line(
+                    "updates-admin-help",
+                    Role::Label,
+                    "Set the update feed and trusted release keys with this command.",
+                )));
+                parts.push(Part::control(
+                    crate::views::settings::row()
+                        .child(
+                            text_line("updates-admin-command", Role::Code, ADMIN_COMMAND)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_role(TextRole::Mono),
+                        )
+                        .child(
+                            kit::button("updates-admin-copy", "Copy", true, cx, |this, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    ADMIN_COMMAND.into(),
+                                ));
+                                this.admin_copied = true;
+                                cx.notify();
+                            })
+                            .debug_selector(|| "updates-admin-copy".into())
+                            .outline(),
+                        ),
+                ));
+                if self.admin_copied {
+                    parts.push(Part::Node(kit::status_line(
+                        "updates-admin-copied",
+                        StatusKind::Done,
+                        "Copied.",
+                        cx,
+                    )));
+                }
+            }
+        }
+        parts
+    }
+
+    fn hold_banner(&self, hold: &UpdateHold, id: &'static str, cx: &Context<Self>) -> Div {
+        let idle = self.phase == Phase::Ready && !self.recording(cx);
+        kit::banner(id, StatusKind::Attention, Role::Status, hold.words(), cx).child(
+            crate::views::settings::row().map(|row| match hold {
+                UpdateHold::Waiting(_) => row
+                    .child(
+                        kit::button(
+                            "updates-keep",
+                            "Keep this version",
+                            idle,
+                            cx,
+                            |this, _, cx| this.keep(cx),
+                        )
+                        .debug_selector(|| "updates-keep".into())
+                        .map(|button| kit::primary(button, !idle, cx)),
+                    )
+                    .child(self.replacement_button(
+                        false,
+                        if id == "main-update-hold" {
+                            "main-update-rollback"
+                        } else {
+                            "updates-rollback"
+                        },
+                        !idle,
+                        "Finish the current update step first.",
+                        cx,
+                    )),
+                UpdateHold::Interrupted(_) => row.child(
+                    kit::button("updates-recover", "Recover", idle, cx, |this, _, cx| {
+                        this.recover(cx)
+                    })
+                    .map(|button| kit::primary(button, !idle, cx)),
+                ),
+                UpdateHold::Held { handed_off: false } => row.child(
+                    kit::button(
+                        "updates-release",
+                        "Finish recovery",
+                        idle,
+                        cx,
+                        |this, _, cx| this.recover(cx),
+                    )
+                    .debug_selector(|| "updates-release".into())
+                    .outline(),
+                ),
+                UpdateHold::Held { handed_off: true } => row,
+            }),
+        )
+    }
+
+    /// The running step can be stopped: a check or a download.
+    fn cancellable(&self) -> bool {
+        match self.phase {
+            Phase::Running(step) => step.cancellable(),
+            Phase::Downloading { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Everything the view shows, in order. Every text, status, alert and
+    /// the confirmation is a [`Part::Node`] carrying its actual words.
+    fn refuse_exit_for_drafts(&mut self, cx: &mut Context<Self>) -> bool {
+        if !super::exit_drafts_pending(cx) {
+            return false;
+        }
+        self.message = Some((true, super::EXIT_DRAFTS.into()));
+        cx.notify();
+        true
+    }
+
+    fn parts(&self, cx: &Context<Self>) -> Vec<Part> {
+        use crate::ui::kit::{StatusKind, status_line, status_without_wait_clock};
+        let busy = self.busy();
+        let mut parts = vec![Part::Node(title("updates-title", "Updates"))];
+        parts.extend(self.facts(cx));
+        match (&self.phase, &self.pending) {
+            (Phase::Loading, _) => parts.push(Part::Node(status_line(
+                "updates-status",
+                StatusKind::Pending,
+                "Reading the update state…",
+                cx,
+            ))),
+            (Phase::Running(step), _) => parts.push(Part::Node(status_line(
+                "updates-status",
+                StatusKind::Pending,
+                step.running_text(),
+                cx,
+            ))),
+            (Phase::Downloading { bytes, total }, _) => {
+                let (fraction, label) = download_progress(*bytes, *total);
+                let status = if *total > 0 {
+                    status_without_wait_clock(
+                        "updates-status",
+                        StatusKind::Pending,
+                        label.clone(),
+                        cx,
+                    )
+                } else {
+                    status_line("updates-status", StatusKind::Pending, label.clone(), cx)
+                };
+                parts.push(Part::Node(status));
+                if *total > 0 {
+                    parts.push(Part::control(crate::ui::kit::progress(
+                        "updates-progress",
+                        label,
+                        fraction,
+                    )));
+                }
+            }
+            (Phase::Ready | Phase::Confirming, _) => {}
+        }
+        if let Some((error, text)) = self.message() {
+            parts.push(Part::Node(status_line(
+                "updates-message",
+                if *error {
+                    StatusKind::Failed
+                } else {
+                    StatusKind::Done
+                },
+                text.clone(),
+                cx,
+            )));
+        }
+        if self.cancellable() {
+            parts.push(Part::control(
+                Button::new("updates-cancel")
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            ));
+        }
+        if let Some(restart) = self.restart {
+            parts.push(Part::control(match restart {
+                Restart::Relaunch => Button::new("updates-restart")
+                    .label("Restart BroScribe")
+                    .map(|button| {
+                        crate::ui::kit::disable_with_reason(
+                            button,
+                            busy,
+                            "Another update action is already running.",
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.refuse_exit_for_drafts(cx) {
+                            cx.restart();
+                        }
+                    })),
+                Restart::QuitForRunner => Button::new("updates-quit")
+                    .label("Quit BroScribe")
+                    .map(|button| {
+                        crate::ui::kit::disable_with_reason(
+                            button,
+                            busy,
+                            "Another update action is already running.",
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.refuse_exit_for_drafts(cx) {
+                            cx.quit();
+                        }
+                    })),
+            }));
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return parts;
+        };
+        let note = |id: &'static str, role: Role, text: String| {
+            Part::Node(match role {
+                Role::Alert => status_line(id, StatusKind::Failed, text, cx),
+                Role::Status => status_line(id, StatusKind::Info, text, cx),
+                _ => text_line(id, role, text).text_role(TextRole::Caption),
+            })
+        };
+        if let Some(runner) = &snapshot.runner {
+            parts.push(note("updates-runner", Role::Status, runner.clone()));
+        }
+        if snapshot.handed_off {
+            parts.push(note(
+                "updates-handed-off",
+                Role::Status,
+                "An update step is waiting for BroScribe to quit; it continues on its own.".into(),
+            ));
+        }
+        let confirming = self.phase == Phase::Confirming;
+        let idle = !busy && !confirming;
+        match &snapshot.state {
+            UpdateState::Off => {}
+            UpdateState::Unavailable { code, message } => {
+                parts.push(note(
+                    "updates-state",
+                    Role::Alert,
+                    refusal_text(&CliError::new(code, message.clone())),
+                ));
+                parts.push(Part::control(
+                    Button::new("updates-retry")
+                        .label("Try again")
+                        .map(|button| {
+                            crate::ui::kit::disable_with_reason(
+                                button,
+                                !idle,
+                                "Another update action is already running.",
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                ));
+            }
+            UpdateState::Idle => {
+                if let Some(offer) = self.notices.read(cx).visible_offer(self.recording(cx)) {
+                    parts.push(note(
+                        "updates-offer",
+                        Role::Status,
+                        format!(
+                            "BroScribe {} is available · {} · you have {}. Downloading doesn't install anything.",
+                            offer.release.version,
+                            crate::ui::format::bytes(offer.size),
+                            offer.installed.version,
+                        ),
+                    ));
+                    parts.push(Self::release_notes(offer.release_notes.as_deref()));
+                    parts.push(Part::control(
+                        Button::new("updates-download")
+                            .label("Download")
+                            .map(|button| {
+                                crate::ui::kit::disable_with_reason(
+                                    button,
+                                    !idle || self.recording(cx),
+                                    "Another update action is already running.",
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
+                    ));
+                }
+            }
+            UpdateState::Staged(update) => {
+                parts.push(note(
+                    "updates-state",
+                    Role::Label,
+                    format!(
+                        "BroScribe {} is downloaded and verified.",
+                        Release::from(&update.to).label()
+                    ),
+                ));
+                let notes = self
+                    .notices
+                    .read(cx)
+                    .downloaded
+                    .as_ref()
+                    .filter(|offer| offer.release == Release::from(&update.to))
+                    .and_then(|offer| offer.release_notes.as_deref());
+                parts.push(Self::release_notes(notes));
+                parts.push(Part::control(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(self.replacement_button(
+                            true,
+                            "updates-install",
+                            !idle
+                                || snapshot.agent_running != Some(true)
+                                || snapshot.admission_held
+                                || self.recording(cx),
+                            if snapshot.agent_running != Some(true) {
+                                "Start BroScribe Agent before installing the update."
+                            } else if snapshot.admission_held {
+                                "Finish recovery before installing the update."
+                            } else if self.recording(cx) {
+                                "Finish recording before installing the update."
+                            } else {
+                                "Another update action is already running."
+                            },
+                            cx,
+                        ))
+                        .child(
+                            Button::new("updates-discard")
+                                .label("Remove download")
+                                .map(|button| {
+                                    crate::ui::kit::disable_with_reason(
+                                        button,
+                                        !idle,
+                                        "Another update action is already running.",
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                        ),
+                ));
+                if snapshot.agent_running != Some(true) {
+                    parts.push(note(
+                        "updates-agent-needed",
+                        Role::Status,
+                        "BroScribe Agent must be running to install: it keeps recording off \
+                         while BroScribe is replaced."
+                            .into(),
+                    ));
+                }
+            }
+            UpdateState::AwaitingConfirmation(_) | UpdateState::Interrupted { .. } => {}
+        }
+        if let Some(hold) = &self.notices.read(cx).hold {
+            parts.push(Part::control(self.hold_banner(hold, "updates-hold", cx)));
+        }
+        parts
+    }
+}
+
+impl Render for UpdateView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut parts = self.parts(cx).into_iter().map(|part| match part {
+            Part::Node(node) => node.into_any_element(),
+            Part::Control(control) => control,
+        });
+        let page = crate::state::SettingsPage::Updates;
+        let intro = super::muted(
+            "settings-page-description",
+            super::render::pane_intro(page),
+            cx,
+        )
+        .text_role(TextRole::Body);
+        div()
+            .id("updates")
+            .min_w_0()
+            .role(Role::Group)
+            .aria_label("Update settings")
+            .flex()
+            .flex_col()
+            .gap(crate::ui::kit::SPACE_6)
+            .child(
+                crate::ui::kit::stack()
+                    .items_stretch()
+                    .gap(crate::ui::kit::SPACE_1)
+                    .children(parts.next())
+                    .child(intro),
+            )
+            .child(super::render::settings_group(cx).children(parts))
+    }
+}
+
+/// What the main window draws, so unrelated changes do not repaint the shell.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct UpdateBannerState {
+    available: Option<Release>,
+    hold: Option<UpdateHold>,
+    enabled: bool,
+    pending: Option<&'static str>,
+    message: Option<(bool, String)>,
+    /// The kept confirmation is all that is left: the person may close it.
+    dismissible: bool,
+}
+
+impl UpdateBannerState {
+    pub(crate) fn has_controls(&self) -> bool {
+        self.available.is_some()
+            || matches!(self.hold, Some(UpdateHold::Waiting(_)))
+            || (self.enabled
+                && matches!(
+                    self.hold,
+                    Some(UpdateHold::Interrupted(_) | UpdateHold::Held { handed_off: false })
+                ))
+            || (self.message.is_some() && self.dismissible)
+    }
+}
+
+impl UpdateView {
+    pub(crate) fn banner_state(&self, cx: &App) -> Option<UpdateBannerState> {
+        let notices = self.notices.read(cx);
+        let recording = self.recording(cx);
+        let available = notices
+            .verified_notice(cx)
+            .filter(|_| !notices.notice_deferred(recording))
+            .map(|(_, release)| release.clone());
+        let hold = notices.hold.clone();
+        if hold.is_none() && !self.kept {
+            return available.map(|release| UpdateBannerState {
+                available: Some(release),
+                ..Default::default()
+            });
+        }
+        let pending = match self.phase {
+            Phase::Running(step) => Some(step.running_text()),
+            Phase::Loading => Some(Step::Status.running_text()),
+            _ => None,
+        };
+        let dismissible = hold.is_none() && self.kept && self.status_message.is_none();
+        Some(UpdateBannerState {
+            available,
+            hold,
+            enabled: self.phase == Phase::Ready && !recording,
+            pending,
+            message: self.message().cloned(),
+            dismissible,
+        })
+    }
+
+    /// Closes the kept confirmation; nothing is left to act on.
+    fn dismiss_kept(&mut self, cx: &mut Context<Self>) {
+        if self.kept {
+            self.kept = false;
+            self.message = None;
+            cx.notify();
+        }
+    }
+
+    fn available_banner(&self, release: Release, cx: &Context<Self>) -> Div {
+        let scope = self.notices.read(cx).feed_scope.clone();
+        kit::banner(
+            "main-update-available",
+            StatusKind::Info,
+            Role::Note,
+            format!("BroScribe {} is available.", release.version),
+            cx,
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("main-update-open")
+                        .debug_selector(|| "main-update-open".into())
+                        .label("Update")
+                        .tab_stop(true)
+                        .outline()
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::menu::CheckForUpdates), cx)
+                        }),
+                )
+                .child(
+                    Button::new("main-update-later")
+                        .debug_selector(|| "main-update-later".into())
+                        .label("Later")
+                        .tab_stop(true)
+                        .ghost()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let current = this.notices.read(cx).verified_notice(cx);
+                            if current.is_some_and(|(current_scope, current)| {
+                                Some(current_scope) == scope.as_deref()
+                                    && current.build == release.build
+                            }) {
+                                ui_state::remember_update_notice(cx, |state| {
+                                    state.dismissed_build = Some(release.build);
+                                    state.outstanding_offer = None;
+                                });
+                                this.notices.update(cx, |_, cx| cx.notify());
+                            }
+                        })),
+                ),
+        )
+    }
+}
+
+/// The main window's controls use the same entity and admission workflow as Settings.
+#[derive(gpui::IntoElement)]
+pub(crate) struct UpdateBanner(pub Entity<UpdateView>);
+
+impl gpui::RenderOnce for UpdateBanner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |this, cx| {
+            div().when_some(this.banner_state(cx), |el, state| {
+                el.when_some(state.available, |el, release| {
+                    el.child(this.available_banner(release, cx))
+                })
+                .when_some(state.hold, |el, hold| {
+                    el.child(this.hold_banner(&hold, "main-update-hold", cx))
+                })
+                .when_some(state.message, |el, (error, text)| {
+                    let line = kit::status_line(
+                        "main-update-message",
+                        if error {
+                            StatusKind::Failed
+                        } else {
+                            StatusKind::Done
+                        },
+                        text,
+                        cx,
+                    );
+                    el.child(div().flex().items_center().gap_2().child(line).when(
+                        state.dismissible,
+                        |el| {
+                            el.child(
+                                Button::new("main-update-dismiss")
+                                    .debug_selector(|| "main-update-dismiss".into())
+                                    .label("Dismiss")
+                                    .tab_stop(true)
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_kept(cx))),
+                            )
+                        },
+                    ))
+                })
+                .when_some(state.pending, |el, words| {
+                    el.child(kit::status_line(
+                        "main-update-pending",
+                        StatusKind::Pending,
+                        words,
+                        cx,
+                    ))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::daemon::{DaemonClient, EventStream, Transport};
+    use crate::notify::{NotificationEvent, NotificationHost};
+    use crate::views::person_picker::fixtures;
+    use broscribe_ipc::{Call, IpcError, RecordingState};
+    use broscribe_platform::fakes::FakeNotifier;
+    use broscribe_platform::system::NotificationDelivery;
+
+    struct NoticeTestAgent;
+    impl Transport for NoticeTestAgent {
+        fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+            unreachable!("detached")
+        }
+
+        fn call(&self, call: Call) -> Result<Value, IpcError> {
+            assert!(matches!(call, Call::RecordStart(_)));
+            Ok(Value::Null)
+        }
+    }
+
+    fn synthetic_recording() -> RecordingState {
+        serde_json::from_value(json!({
+            "session_id": "synthetic",
+            "status": "recording",
+            "started_at": "2026-11-14T10:00:00Z",
+            "elapsed_s": 1.0,
+            "health": broscribe_ipc::capture::CaptureHealth::starting(),
+        }))
+        .unwrap()
+    }
+
+    fn set_recording(
+        daemon: &Entity<DaemonClient>,
+        recording: bool,
+        cx: &mut gpui::TestAppContext,
+    ) {
+        daemon.update(cx, |daemon, cx| {
+            daemon.panel.recording = recording.then(synthetic_recording);
+            cx.notify();
+        });
+    }
+
+    fn attach_notifications(
+        state: &Entity<AppState>,
+        daemon: &Entity<DaemonClient>,
+        notifier: &FakeNotifier,
+        data: &std::path::Path,
+        cx: &mut App,
+    ) -> Entity<NotificationHost> {
+        let host =
+            NotificationHost::attach(daemon.clone(), Box::new(notifier.clone()), data.into(), cx);
+        host.update(cx, |host, cx| host.follow_update_offers(state, cx));
+        host
+    }
+
+    fn test_notice_state(
+        state: &Entity<AppState>,
+        cx: &mut App,
+    ) -> (
+        Entity<DaemonClient>,
+        Entity<UpdateView>,
+        Entity<UpdateNotices>,
+    ) {
+        let daemon = DaemonClient::detached(Arc::new(NoticeTestAgent), cx);
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        (
+            daemon,
+            UpdateView::shared(state, cx),
+            UpdateNotices::global(cx),
+        )
+    }
+
+    #[test]
+    fn checks_are_due_on_first_launch_after_six_hours_or_when_the_clock_moves_back() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let last = Some(UpdateCheckAttempt { at, failed: false });
+        assert!(check_due(at, None));
+        assert!(!check_due(at, last));
+        assert!(!check_due(at + TimeDelta::minutes(359), last));
+        assert!(check_due(at + TimeDelta::hours(6), last));
+        assert!(check_due(at - TimeDelta::seconds(1), last));
+    }
+
+    #[test]
+    fn failed_checks_are_due_after_one_hour() {
+        let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let last = Some(UpdateCheckAttempt { at, failed: true });
+        assert!(!check_due(at + TimeDelta::minutes(59), last));
+        assert!(check_due(at + TimeDelta::hours(1), last));
+    }
+
+    fn publish_offer(notices: &Entity<UpdateNotices>, build: u64, cx: &mut gpui::TestAppContext) {
+        notices.update(cx, |notices, cx| {
+            notices.notice_ready = true;
+            notices.set(Some(available_outcome(build)), cx);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn notifications_wait_for_recording_and_holds_then_persist_by_build(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::{cell::Cell, rc::Rc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (daemon, _, notices) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            test_notice_state(&state, cx)
+        });
+        let attach = |notifier: &FakeNotifier, cx: &mut App| {
+            attach_notifications(&state, &daemon, notifier, dir.path(), cx)
+        };
+        let host = cx.update(|cx| attach(&notifier, cx));
+        let opened = Rc::new(Cell::new(false));
+        let subscription = cx.update(|cx| {
+            let opened = opened.clone();
+            cx.subscribe(&host, move |_, event, _| {
+                if matches!(event, NotificationEvent::OpenUpdates) {
+                    opened.set(true);
+                }
+            })
+        });
+        set_recording(&daemon, true, cx);
+        publish_offer(&notices, 11, cx);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        notices.update(cx, |notices, cx| {
+            notices.set(
+                Some(AutoCheck::Failed(CliError::new(
+                    "network",
+                    "synthetic outage",
+                ))),
+                cx,
+            );
+        });
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        let notice = notifier.actions.lock().unwrap()[0].clone();
+        assert_eq!(notice.title, "BroScribe 1.2.0 is available");
+        assert_eq!(
+            notice.body,
+            "Open Settings to download it. Installation needs your confirmation."
+        );
+        assert!(notice.opens_on_click);
+        assert!(notifier.act(&notice.id, "open"));
+        cx.run_until_parked();
+        assert!(opened.get());
+
+        let saved = || ui_state::UiState::load(&dir.path().join("ui-state.json")).update_notices;
+        assert_eq!(saved().notified_build, Some(11));
+        drop(subscription);
+        drop(host);
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let _host = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            attach(&notifier, cx)
+        });
+        publish_offer(&notices, 11, cx);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+
+        notices.update(cx, |notices, cx| {
+            notices.hold = Some(UpdateHold::Held { handed_off: true });
+            cx.notify();
+        });
+        publish_offer(&notices, 13, cx);
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+        notices.update(cx, |notices, cx| {
+            notices.hold = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
+        assert_eq!(saved().notified_build, Some(13));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn update_delivery_waits_for_a_durable_claim_and_retries_after_withdrawal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+        let (daemon, _, notices, _host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+            (daemon, view, notices, host)
+        });
+        let path = dir.path().join("ui-state.json");
+        publish_offer(&notices, 11, cx);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        // Recording starts before the application resumes from the claim write.
+        set_recording(&daemon, true, cx);
+        cx.run_until_parked();
+        let saved = ui_state::UiState::load(&path).update_notices;
+        assert_eq!(saved.notified_build, None);
+        assert_eq!(saved.claimed_build, Some(11));
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        let id = notifier.actions.lock().unwrap()[0].id.clone();
+        set_recording(&daemon, true, cx);
+        assert!(
+            !notifier.act(&id, "__delivered"),
+            "withdraw cancelled its callback"
+        );
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
+        assert!(notifier.act(&id, "__delivered"));
+        cx.run_until_parked();
+
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        let pending = notifier.actions.lock().unwrap()[2].id.clone();
+        notices.update(cx, |notices, cx| {
+            notices.set_preferences(
+                &UpdateSettings {
+                    enabled: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        assert!(
+            !notifier.act(&pending, "__delivered"),
+            "Off withdrew the pending notice"
+        );
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 3);
+        notices.update(cx, |notices, cx| {
+            notices.set_preferences(&UpdateSettings::default(), cx)
+        });
+        assert_eq!(
+            notifier.actions.lock().unwrap().len(),
+            3,
+            "Off cleared the verified offer"
+        );
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 4);
+    }
+
+    #[gpui::test]
+    fn fresh_hosts_retry_the_same_unsubmitted_or_withdrawn_build(cx: &mut gpui::TestAppContext) {
+        for case in ["before-submission", "after-withdrawal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut original = cx.new_app();
+            let (state, _, _) = fixtures::state(&mut original, dir.path());
+            let notifier = FakeNotifier::default();
+            *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+            let (daemon, notices, _host) = original.update(|cx| {
+                ui_state::install(dir.path(), cx);
+                let (daemon, _, notices) = test_notice_state(&state, cx);
+                let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+                (daemon, notices, host)
+            });
+            original.run_until_parked();
+            publish_offer(&notices, 11, &mut original);
+            if case == "after-withdrawal" {
+                original.run_until_parked();
+                assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+            }
+            set_recording(&daemon, true, &mut original);
+            original.run_until_parked();
+            if case == "after-withdrawal" {
+                let id = notifier.actions.lock().unwrap()[0].id.clone();
+                assert!(!notifier.act(&id, "__delivered"));
+            } else {
+                assert!(notifier.actions.lock().unwrap().is_empty());
+            }
+            let path = dir.path().join("ui-state.json");
+            let saved = ui_state::UiState::load(&path).update_notices;
+            assert_eq!(saved.claimed_build, Some(11), "{case}");
+            assert_eq!(saved.notified_build, None, "{case}");
+            original.quit();
+
+            let mut fresh = cx.new_app();
+            let (state, _, _) = fixtures::state(&mut fresh, dir.path());
+            let notifier = FakeNotifier::default();
+            *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+            let (notices, _host) = fresh.update(|cx| {
+                ui_state::install(dir.path(), cx);
+                let (daemon, _, notices) = test_notice_state(&state, cx);
+                let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+                (notices, host)
+            });
+            fresh.run_until_parked();
+            publish_offer(&notices, 11, &mut fresh);
+            fresh.run_until_parked();
+            publish_offer(&notices, 11, &mut fresh);
+            fresh.run_until_parked();
+            assert_eq!(notifier.actions.lock().unwrap().len(), 1, "{case}");
+            let saved = ui_state::UiState::load(&path).update_notices;
+            assert_eq!(saved.claimed_build, None, "{case}");
+            assert_eq!(saved.notified_build, Some(11), "{case}");
+            fresh.quit();
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn failed_claim_retries_only_on_the_next_verified_check(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(data.join("ui-state.json")).unwrap();
+        write_check_offer(dir.path(), 11);
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, notices, _host) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, notices, host)
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        notices.read_with(cx, |notices, cx| {
+            let saved = notices.saved_notice(cx).unwrap();
+            assert_eq!(saved.claimed_build, None);
+            assert_eq!(saved.notified_build, None);
+        });
+        assert!(view.read_with(cx, |view, cx| {
+            view.banner_state(cx).unwrap().available.is_some()
+        }));
+
+        std::fs::remove_dir(data.join("ui-state.json")).unwrap();
+        notices.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        std::fs::write(
+            dir.path().join("check.sh"),
+            r#"echo '{"error":{"code":"cancelled","message":"synthetic cancellation"}}'; exit 1"#,
+        )
+        .unwrap();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        write_check_offer(dir.path(), 11);
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 3);
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            Some(11),
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_pending_post_error_retries_the_same_build_on_the_next_verified_check(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+        let (view, notices, _host) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, notices, host)
+        });
+        cx.run_until_parked();
+
+        let check = |cx: &mut gpui::TestAppContext| {
+            view.update(cx, |view, cx| view.check_for_updates(cx));
+            cx.run_until_parked();
+        };
+        let saved = || ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+        write_check_offer(dir.path(), 11);
+        check(cx);
+        let id = notifier.actions.lock().unwrap()[0].id.clone();
+        assert_eq!(saved().claimed_build, Some(11));
+        assert!(notifier.act(&id, "__post_failed"));
+        cx.run_until_parked();
+        assert_eq!(saved().claimed_build, None);
+        assert_eq!(saved().notified_build, None);
+        notices.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+
+        check(cx);
+        let actions = notifier.actions.lock().unwrap().clone();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[1].id, id);
+        assert!(notifier.act(&id, "__delivered"));
+        cx.run_until_parked();
+        assert_eq!(saved().notified_build, Some(11));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn visible_delivery_without_open_deduplicates_after_relaunch(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
+        let (notices, host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, _, notices) = test_notice_state(&state, cx);
+            (
+                notices,
+                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
+            )
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        let id = notifier.actions.lock().unwrap()[0].id.clone();
+        assert!(notifier.act(&id, "__delivered_without_open"));
+        cx.run_until_parked();
+        assert_eq!(
+            ui_state::UiState::load(&dir.path().join("ui-state.json"))
+                .update_notices
+                .notified_build,
+            Some(11)
+        );
+
+        drop(host);
+        let mut reopened = cx.new_app();
+        let (state, _, _) =
+            fixtures::state_with_cli(&mut reopened, dir.path(), write_synthetic_cli(dir.path()));
+        let (notices, _host) = reopened.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, _, notices) = test_notice_state(&state, cx);
+            (
+                notices,
+                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
+            )
+        });
+        reopened.run_until_parked();
+        publish_offer(&notices, 11, &mut reopened);
+        reopened.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn late_failures_restore_the_surviving_notification_and_allow_a_recheck(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (notices, _host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, _, notices) = test_notice_state(&state, cx);
+            (
+                notices,
+                attach_notifications(&state, &daemon, &notifier, dir.path(), cx),
+            )
+        });
+        cx.run_until_parked();
+        let at = Utc::now();
+        let check = |build, seconds, cx: &mut gpui::TestAppContext| {
+            notices.update(cx, |notices, cx| {
+                let at = at + TimeDelta::seconds(seconds);
+                let sequence = notices.begin_check(at, cx);
+                notices.finish_check(sequence, at, Some(available_outcome(build)), false, cx);
+            });
+            cx.run_until_parked();
+        };
+        let saved = || ui_state::UiState::load(&dir.path().join("ui-state.json")).update_notices;
+        check(11, 0, cx);
+        check(12, 1, cx);
+        check(13, 2, cx);
+        let actions = notifier.actions.lock().unwrap().clone();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(saved().notified_build, Some(13));
+        assert!(notifier.act(&actions[1].id, "__denied"));
+        cx.run_until_parked();
+        assert_eq!(saved().notified_build, Some(13));
+        assert!(notifier.act(&actions[2].id, "__denied"));
+        cx.run_until_parked();
+        assert_eq!(saved().notified_build, Some(11));
+        notices.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 3);
+        check(13, 3, cx);
+        assert_eq!(notifier.actions.lock().unwrap().len(), 4);
+        assert_eq!(saved().notified_build, Some(13));
+    }
+
+    #[gpui::test]
+    fn a_retained_update_notice_opens_settings_in_a_fresh_host(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = FakeNotifier::default();
+        let opened = Rc::new(Cell::new(0));
+        let (_host, _events) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(NoticeTestAgent), cx);
+            let host =
+                NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx);
+            let opened = opened.clone();
+            let events = cx.subscribe(&host, move |_, event, _| {
+                if matches!(event, NotificationEvent::OpenUpdates) {
+                    opened.set(opened.get() + 1);
+                }
+            });
+            (host, events)
+        });
+        let scope = feed_scope(&UpdateSettings::default()).unwrap();
+        assert!(notifier.act_on_retained("update-available-11", "open"));
+        assert!(notifier.act_on_retained(&format!("update-available-{scope}-11"), "open"));
+        assert!(notifier.act_on_retained("update-available-bogus", "open"));
+        assert!(notifier.act_on_retained("update-available-12", "dismiss"));
+        cx.run_until_parked();
+        assert_eq!(opened.get(), 2);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn same_build_surfaces_once_per_feed_even_when_switching_back(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, notices, _host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+            (view, notices, host)
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        let id = notifier.actions.lock().unwrap()[0].id.clone();
+        notices.update(cx, |_, cx| {
+            ui_state::remember_update_notice(cx, |saved| {
+                saved.dismissed_build = Some(11);
+                saved.outstanding_offer = None;
+            });
+        });
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+
+        let settings = UpdateSettings {
+            channel: "preview".into(),
+            ..Default::default()
+        };
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.updates = settings.clone();
+            state.set_config(config, cx);
+        });
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, cx| {
+            view.banner_state(cx).unwrap().available.is_some()
+        }));
+        let actions = notifier.actions.lock().unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_ne!(actions[1].id, id);
+        drop(actions);
+        let saved = ui_state::UiState::load(&dir.path().join("ui-state.json")).update_notices;
+        assert_eq!(saved.feed_scope, feed_scope(&settings));
+        assert_eq!(saved.notified_build, Some(11));
+        assert_eq!(saved.dismissed_build, None);
+        assert_eq!(saved.outstanding_offer.unwrap().build, 11);
+
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.updates = UpdateSettings::default();
+            state.set_config(config, cx);
+        });
+        publish_offer(&notices, 11, cx);
+        cx.run_until_parked();
+        assert_eq!(notifier.actions.lock().unwrap().len(), 2);
+    }
+
+    #[gpui::test]
+    fn banner_actions_are_named_and_later_dismisses_only_through_that_build(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::a11y_tree::draw_and_read;
+        use crate::views::person_picker::fixtures;
+        use std::{cell::Cell, rc::Rc};
+
+        struct BannerHost(Entity<UpdateView>);
+        impl Render for BannerHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                UpdateBanner(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = fixtures::state(cx, dir.path());
+        let opened = Rc::new(Cell::new(false));
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let opened = opened.clone();
+            cx.on_action(move |_: &crate::menu::CheckForUpdates, _| opened.set(true));
+            (UpdateView::shared(&state, cx), UpdateNotices::global(cx))
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        let (_, cx) = cx.add_window_view(move |_, cx| {
+            cx.observe(&view, |_, _, cx| cx.notify()).detach();
+            BannerHost(view)
+        });
+        let tree = cx.update(draw_and_read);
+        for (id, role, words) in [
+            (
+                "main-update-available",
+                "Note",
+                "BroScribe 1.2.0 is available.",
+            ),
+            ("main-update-open", "Button", "Update"),
+            ("main-update-later", "Button", "Later"),
+        ] {
+            let node = &tree.nodes[tree.find(id)];
+            assert_eq!(node.role, role);
+            assert_eq!(node.name, words);
+        }
+        for id in ["main-update-open", "main-update-later"] {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+        }
+        assert!(opened.get());
+        cx.run_until_parked();
+        assert_eq!(
+            ui_state::UiState::load(&dir.path().join("ui-state.json"))
+                .update_notices
+                .dismissed_build,
+            Some(11)
+        );
+        cx.update(|_, cx| ui_state::install(dir.path(), cx));
+        cx.update(draw_and_read);
+        assert!(cx.debug_bounds("main-update-later").is_none());
+        notices.update(cx, |notices, cx| {
+            notices.set(
+                Some(AutoCheck::Checked(CheckResult::Available(Offer {
+                    release: release(12),
+                    installed: release(10),
+                    size: 1024,
+                    release_notes: None,
+                    signer_pin: None,
+                }))),
+                cx,
+            )
+        });
+        cx.update(draw_and_read);
+        assert!(cx.debug_bounds("main-update-later").is_some());
+    }
+
+    #[test]
+    fn main_menu_update_label_follows_offer_recording_and_confirmation() {
+        let release = Release {
+            version: "0.11.0".into(),
+            build: 11,
+            target: "synthetic-target".into(),
+        };
+        let installed = Release {
+            version: "0.10.0".into(),
+            build: 10,
+            target: "synthetic-target".into(),
+        };
+        let mut notices = UpdateNotices {
+            notice_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            notices.menu_state(false).label(false, false).as_deref(),
+            Some("Check for updates")
+        );
+        notices.latest = Some(AutoCheck::Checked(CheckResult::Available(Offer {
+            release,
+            installed,
+            size: 1024,
+            release_notes: None,
+            signer_pin: None,
+        })));
+        assert_eq!(
+            notices.menu_state(false).label(false, false).as_deref(),
+            Some("Update available · 0.11.0")
+        );
+        assert_eq!(
+            notices.menu_state(false).label(true, false).as_deref(),
+            Some("Update Available")
+        );
+        assert_eq!(
+            notices.menu_state(false).label(false, true).as_deref(),
+            Some("Update available · 0.11.0")
+        );
+        assert_eq!(
+            notices.menu_state(true).label(false, false).as_deref(),
+            Some("Check for updates")
+        );
+        assert_eq!(notices.menu_state(true).label(false, true), None);
+        let mut update = exact(10, 11);
+        update.to.version = "0.11.0".into();
+        notices.hold = Some(UpdateHold::Waiting(Release::from(&update.to)));
+        assert_eq!(
+            notices.menu_state(false).label(false, false).as_deref(),
+            Some("Finish updating")
+        );
+        assert_eq!(
+            notices.menu_state(true).label(false, true).as_deref(),
+            Some("Keep BroScribe 0.11.0")
+        );
+    }
+
+    use super::*;
+    use serde_json::json;
+    fn release(build: u64) -> Release {
+        Release {
+            version: "1.2.0".into(),
+            build,
+            target: "aarch64-apple-darwin".into(),
+        }
+    }
+
+    fn identity(build: u64) -> Value {
+        json!({ "product": "BroScribe", "app_id": "org.broscribe.BroScribe", "version": "1.2.0",
+                "build": build, "target": "aarch64-apple-darwin" })
+    }
+
+    fn signer() -> Value {
+        json!({ "facility": "simulated", "signer": "TEAMID1234", "requirement": null })
+    }
+
+    /// `from` → `to` as `update status` reports a pending update.
+    fn exact(from: u64, to: u64) -> Expectation {
+        serde_json::from_value(json!({ "from": identity(from), "to": identity(to),
+                                       "signer": signer() }))
+        .unwrap()
+    }
+
+    #[test]
+    fn update_location_recovery_follows_the_host() {
+        assert!(
+            update_location_instructions(HostPlatform::MacOs).contains("Move it to Applications")
+        );
+        for host in [HostPlatform::Windows, HostPlatform::Linux] {
+            assert_eq!(
+                update_location_instructions(host),
+                "BroScribe can't update itself where it's installed. Reinstall it in a folder you can write to, then try again."
+            );
+        }
+    }
+
+    #[test]
+    fn status_reports_state_admission_and_runner_without_feed_or_keys() {
+        let value = json!({
+            "settings": { "enabled": true, "feed_configured": true, "channel": "stable",
+                          "trusted_keys": 1, "signer": "TEAMID1234" },
+            "update": { "state": "awaiting_confirmation", "from": identity(10), "to": identity(11),
+                        "signer": signer() },
+            "agent": { "running": true, "pid": 9, "version": "1.2.0",
+                       "install": { "fence": 4, "durable": true } },
+            "handed_off": null,
+            "runner": { "schema": 1, "fence": 4, "finished_at": "2026-11-17T00:00:00Z",
+                        "outcome": { "state": "installed", "from": identity(10), "to": identity(11) },
+                        "agent_start_error": "service refused" },
+        });
+        let snapshot = parse_status(&value);
+        assert_eq!(
+            snapshot.state,
+            UpdateState::AwaitingConfirmation(exact(10, 11))
+        );
+        assert!(snapshot.enabled && snapshot.configured && snapshot.admission_held);
+        assert!(!snapshot.handed_off);
+        assert_eq!(snapshot.signer_pin.as_deref(), Some("TEAMID1234"));
+        let runner = snapshot.runner.unwrap();
+        assert!(runner.contains("1.2.0 (build 11) was installed"));
+        assert!(runner.contains("BroScribe Agent didn't restart"));
+
+        let off = parse_status(&json!({
+            "settings": { "enabled": false, "feed_configured": false, "trusted_keys": 0 },
+            "update": { "state": "off" }, "agent": { "running": false },
+            "handed_off": { "kind": "recover" }, "runner": null,
+        }));
+        assert_eq!(off.state, UpdateState::Off);
+        assert!(!off.configured && off.agent_running != Some(true) && off.handed_off);
+        // A pending update without its exact identities or signer can never
+        // be confirmed.
+        for update in [
+            json!({ "state": "staged" }),
+            json!({ "state": "staged", "from": identity(10), "to": identity(11) }),
+            json!({ "state": "awaiting_confirmation", "from": identity(10), "to": identity(11) }),
+        ] {
+            assert!(matches!(
+                parse_status(&json!({ "update": update })).state,
+                UpdateState::Unavailable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn checks_and_progress_lines_parse() {
+        let available = json!({
+            "state": "available", "version": "1.2.0", "build": 11,
+            "target": "aarch64-apple-darwin", "size": 3_145_728, "installed": identity(10),
+            "signer_pin": "TEAMID1234",
+        });
+        assert_eq!(
+            parse_check(&available),
+            Some(CheckResult::Available(Offer {
+                release: release(11),
+                size: 3_145_728,
+                release_notes: None,
+                installed: release(10),
+                signer_pin: Some("TEAMID1234".into()),
+            }))
+        );
+        assert_eq!(
+            parse_check(&json!({ "state": "up_to_date", "installed": identity(11) })),
+            Some(CheckResult::UpToDate {
+                installed: release(11)
+            })
+        );
+        assert_eq!(
+            parse_progress(r#"{"progress":{"step":"download","bytes":512,"total":1024}}"#),
+            Some((512, 1024))
+        );
+        assert_eq!(parse_progress("downloading: 50%"), None);
+        assert_eq!(
+            parse_progress(r#"{"progress":{"step":"other","bytes":1,"total":2}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn replacements_name_their_exact_target_and_signer() {
+        let install = replacement_spec(&Pending::Install(exact(10, 11)));
+        assert_eq!(
+            install.title.1.as_ref(),
+            "Install BroScribe 1.2.0 (build 11)?"
+        );
+        assert!(install.warning.unwrap().1.contains("Recording stays off"));
+        assert!(
+            install.changes[0]
+                .1
+                .contains("Replaces 1.2.0 (build 10). Signed by TEAMID1234.")
+        );
+        let rollback = replacement_spec(&Pending::Rollback(exact(10, 11)));
+        assert_eq!(
+            rollback.title.1.as_ref(),
+            "Roll back to BroScribe 1.2.0 (build 10)?"
+        );
+        assert!(
+            rollback
+                .warning
+                .unwrap()
+                .1
+                .contains("BroScribe Agent restarts")
+        );
+
+        assert_eq!(
+            Step::Install.args(),
+            ["update", "install", "--expectation-stdin"].map(OsString::from)
+        );
+        assert_eq!(
+            Step::Rollback.args(),
+            ["update", "rollback", "--expectation-stdin"].map(OsString::from)
+        );
+        assert_eq!(
+            Step::SettingsSet {
+                enabled: true,
+                expect_revision: 7
+            }
+            .args(),
+            [
+                "update",
+                "settings",
+                "set",
+                "--enabled",
+                "true",
+                "--expect-revision",
+                "7"
+            ]
+            .map(OsString::from)
+        );
+        assert!(Step::Download.cancellable() && Step::Check.cancellable());
+        for step in [Step::Install, Step::Rollback, Step::Recover, Step::Confirm] {
+            assert!(
+                !step.cancellable(),
+                "{step:?} replaces files: never cancelled midway"
+            );
+        }
+        let refusal = |code: &str, message: &str| refusal_text(&CliError::new(code, message));
+        assert!(refusal("recording_active", "").contains("after it is saved"));
+        assert!(
+            refusal(
+                "update_installation_contents",
+                "Unexpected installation entries: meeting-library. Move them out before retrying."
+            )
+            .contains("meeting-library. Move them out")
+        );
+        assert!(
+            refusal(
+                "update_restart_library_mismatch",
+                "Restart BroScribe Agent first so it uses the configured library, then update."
+            )
+            .contains("Restart BroScribe Agent first")
+        );
+        assert!(refusal("update_signer_mismatch", "").contains("Nothing was installed"));
+        assert_eq!(
+            refusal("update_hash_mismatch", "bad hash"),
+            "Couldn't continue the update. Bad hash."
+        );
+        assert_eq!(
+            last_check_failure(&CliError::new("spawn", "/x/broscribe: not found")),
+            "Couldn't check for updates. BroScribe's command-line tool couldn't start."
+        );
+        assert!(
+            last_check_failure(&CliError::new("trust_store_unavailable", "x"))
+                .starts_with("The last check didn't finish. ")
+        );
+    }
+
+    /// Automatic checks start no child (and so use no network) while
+    /// updates are off or not set up, and publish the offer when on.
+    #[cfg(unix)]
+    #[test]
+    fn automatic_checks_run_nothing_while_off_and_report_offers_when_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let log = dir.path().join("args.log");
+        let cli_path = dir.path().join("synthetic-cli");
+        let offer = json!({
+            "state": "available", "version": "1.2.0", "build": 11,
+            "target": "aarch64-apple-darwin", "size": 1024, "installed": identity(10),
+            "signer_pin": "TEAMID1234",
+        });
+        std::fs::write(
+            &cli_path,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho '{offer}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cli = crate::test_support::runner(cli_path, dir.path().join("lib"));
+        let check = || automatic_check(&Config::load(&data).unwrap().updates, &cli);
+
+        assert_eq!(
+            check(),
+            AutoCheck::Checked(parse_check(&offer).unwrap()),
+            "the built-in source is on by default"
+        );
+        std::fs::remove_file(&log).unwrap();
+        let config = data.join("config.toml");
+        std::fs::write(&config, "[updates]\nenabled = false\n").unwrap();
+        assert_eq!(check(), AutoCheck::Off);
+        std::fs::write(
+            &config,
+            "[updates]\nenabled = true\nfeed_url = 'https://updates.example/feed.json'\n",
+        )
+        .unwrap();
+        assert_eq!(check(), AutoCheck::Off, "no trusted key");
+        assert!(!log.exists(), "nothing ran while off");
+
+        std::fs::write(
+            &config,
+            format!(
+                "[updates]\nenabled = true\nfeed_url = 'https://updates.example/feed.json'\n\
+                 trusted_keys = ['{}']\n",
+                "ab".repeat(32)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            check(),
+            AutoCheck::Checked(CheckResult::Available(Offer {
+                release: release(11),
+                size: 1024,
+                release_notes: None,
+                installed: release(10),
+                signer_pin: Some("TEAMID1234".into()),
+            }))
+        );
+        let ran = std::fs::read_to_string(&log).unwrap();
+        assert!(ran.contains("--json update check"), "{ran}");
+        assert!(!ran.contains("download") && !ran.contains("install"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn automatic_check_ticks_use_the_saved_wall_clock_and_reread_preferences(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::views::person_picker::fixtures;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = write_synthetic_cli(dir.path());
+        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        Config::default().save(&data_dir).unwrap();
+        let recent = UpdateCheckAttempt {
+            at: Utc::now(),
+            failed: false,
+        };
+        let _checks = cx.update(|cx| {
+            ui_state::UiState {
+                update_notices: ui_state::UpdateNoticeState {
+                    last_attempt: Some(recent),
+                    feed_scope: feed_scope(&UpdateSettings::default()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .save(&data_dir.join("ui-state.json"))
+            .unwrap();
+            ui_state::install(&data_dir, cx);
+            start_automatic_checks(&state, cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 0);
+
+        let offer = json!({
+            "state": "available", "version": "1.2.0", "build": 11,
+            "size": 1024, "installed": identity(10),
+        });
+        std::fs::write(dir.path().join("check.sh"), format!("echo '{offer}'")).unwrap();
+        let overdue = UpdateCheckAttempt {
+            at: recent.at - CHECK_PERIOD,
+            failed: false,
+        };
+        let make_due = |cx: &mut App| {
+            ui_state::remember_update_notice(cx, |state| state.last_attempt = Some(overdue));
+        };
+        cx.update(make_due);
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        let saved = || ui_state::UiState::load(&data_dir.join("ui-state.json")).update_notices;
+        let attempt = saved().last_attempt.unwrap();
+        assert!(attempt.at >= recent.at);
+        assert!(!attempt.failed);
+
+        // Replacing the file directly can reset its revision. The scheduler
+        // still uses the preferences it read from disk.
+        std::fs::write(data_dir.join("config.toml"), "[updates]\nenabled = false\n").unwrap();
+        cx.update(make_due);
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert_eq!(saved().last_attempt, None);
+        assert_eq!(
+            cx.read(|cx| UpdateNotices::current(cx).unwrap().latest().cloned()),
+            Some(AutoCheck::Off)
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_first_poll_checks_a_source_changed_while_the_app_was_closed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut config = Config::default();
+        let original_scope = feed_scope(&config.updates);
+        config.updates.channel = "preview".into();
+        config.save(&data).unwrap();
+        let current_scope = feed_scope(&config.updates).unwrap();
+        write_check_offer(dir.path(), 11);
+        ui_state::UiState {
+            update_notices: ui_state::UpdateNoticeState {
+                last_attempt: Some(UpdateCheckAttempt {
+                    at: Utc::now(),
+                    failed: false,
+                }),
+                feed_scope: original_scope,
+                notified_build: Some(11),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .save(&data.join("ui-state.json"))
+        .unwrap();
+        let _checks = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            start_automatic_checks(&state, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 0);
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            ran(
+                dir.path(),
+                &format!("update check --expect-feed-scope {current_scope}")
+            ),
+            1
+        );
+        let saved = ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+        assert_eq!(saved.feed_scope.as_deref(), Some(current_scope.as_str()));
+        assert!(!saved.last_attempt.unwrap().failed);
+        assert_eq!(saved.notified_build, None);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_manual_check_loads_an_external_source_change_before_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut config = Config::default();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        state.update(cx, |state, cx| state.set_config(config.clone(), cx));
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            (UpdateView::shared(&state, cx), UpdateNotices::global(cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            notices.read_with(cx, |notices, _| notices.feed_scope.clone()),
+            None
+        );
+
+        config.updates.enabled = true;
+        config.updates.channel = "preview".into();
+        config.save(&data).unwrap();
+        write_check_offer(dir.path(), 11);
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        let scope = feed_scope(&config.updates).unwrap();
+        assert_eq!(
+            ran(
+                dir.path(),
+                &format!("update check --expect-feed-scope {scope}")
+            ),
+            1
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.config().clone()),
+            config
+        );
+        assert!(view.read_with(cx, |view, cx| {
+            view.banner_state(cx).unwrap().available.is_some()
+        }));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn config_stale_clears_the_old_offer_and_a_manual_retry_uses_the_new_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            (UpdateView::shared(&state, cx), UpdateNotices::global(cx))
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_some()));
+        let old_scope = feed_scope(&UpdateSettings::default()).unwrap();
+
+        std::fs::write(
+            dir.path().join("check.sh"),
+            format!(
+                r#"cat > '{}' <<'CONFIG'
+[updates]
+channel = 'preview'
+CONFIG
+echo '{{"error":{{"code":"config_stale","message":"synthetic source change"}}}}'
+exit 1"#,
+                data.join("config.toml").display(),
+            ),
+        )
+        .unwrap();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            ran(
+                dir.path(),
+                &format!("update check --expect-feed-scope {old_scope}")
+            ),
+            1
+        );
+        assert!(view.read_with(cx, |view, cx| {
+            view.banner_state(cx).is_none()
+                && view
+                    .message
+                    .as_ref()
+                    .is_some_and(|(error, text)| *error && text.contains("Try again"))
+        }));
+        let config = Config::load(&data).unwrap();
+        assert_eq!(config.updates.channel, "preview");
+        let scope = feed_scope(&config.updates).unwrap();
+        assert_eq!(
+            state.read_with(cx, |state, _| state.config().clone()),
+            config
+        );
+        assert_eq!(
+            notices.read_with(cx, |notices, _| notices.menu_state(false)),
+            crate::menu::UpdateMenu::Check
+        );
+
+        write_check_offer(dir.path(), 11);
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            ran(
+                dir.path(),
+                &format!("update check --expect-feed-scope {scope}")
+            ),
+            1
+        );
+        assert!(view.read_with(cx, |view, cx| {
+            view.banner_state(cx).unwrap().available.is_some()
+        }));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_background_check_suppresses_a_build_staged_by_the_cli(cx: &mut gpui::TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        let (view, notices, _host, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, notices, host, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| matches!(
+            view.snapshot().unwrap().state,
+            UpdateState::Idle
+        )));
+        // The previous offer had already been announced.
+        cx.update(|cx| {
+            ui_state::remember_update_notice(cx, |saved| saved.notified_build = Some(11))
+        });
+        publish_offer(&notices, 11, cx);
+        let executor = cx.executor().clone();
+        let cx = render_updates(&view, cx);
+        let before = cx.update(draw_and_read);
+        assert_eq!(
+            before.nodes[before.find("updates-download")].name,
+            "Download"
+        );
+        let status_reads = ran(dir.path(), "update status");
+        set_pending(dir.path(), staged(10, 11), "11");
+        write_check_offer(dir.path(), 11);
+        executor.advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert_eq!(ran(dir.path(), "update status"), status_reads + 1);
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert_eq!(
+            notices.read_with(cx, |notices, _| notices.menu_state(false)),
+            crate::menu::UpdateMenu::Check
+        );
+        let after = cx.update(draw_and_read);
+        assert_eq!(after.nodes[after.find("updates-install")].name, "Install");
+        assert!(
+            after
+                .nodes
+                .iter()
+                .all(|node| node.element_id.as_deref() != Some("updates-download"))
+        );
+        assert!(notifier.actions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn render_updates<'a>(
+        view: &Entity<UpdateView>,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> &'a mut gpui::VisualTestContext {
+        let view = view.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| gpui::component::Root::new(view, window, cx));
+        cx.simulate_resize(gpui::size(gpui::px(770.), gpui::px(960.)));
+        cx
+    }
+
+    #[cfg(unix)]
+    fn rendered_update_switch(window: &mut Window, cx: &mut App) -> String {
+        crate::ui::a11y_tree::draw_and_read(window, cx);
+        let tree: Value = serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+        tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| node["element_id"] == r#"Name("updates-auto")"#)
+            .and_then(|node| node["aria"]["toggled"].as_str())
+            .expect("the rendered switch has a toggled state")
+            .to_owned()
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn rendered_controls_follow_external_enable_and_disable(cx: &mut gpui::TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut config = Config::default();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        let (view, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            (
+                UpdateView::shared(&state, cx),
+                start_automatic_checks(&state, cx),
+            )
+        });
+        cx.run_until_parked();
+        let executor = cx.executor().clone();
+        let cx = render_updates(&view, cx);
+        assert_eq!(cx.update(rendered_update_switch), "False");
+        let click_check = |cx: &mut gpui::VisualTestContext| {
+            cx.update(draw_and_read);
+            let check = cx.debug_bounds("updates-check").unwrap();
+            cx.simulate_click(check.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click_check(cx);
+        assert_eq!(ran(dir.path(), "update check"), 0);
+
+        config.updates.enabled = true;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "idle"}), "");
+        write_check_offer(dir.path(), 11);
+        executor.advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(cx.update(rendered_update_switch), "True");
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        click_check(cx);
+        assert_eq!(
+            ran(dir.path(), "update check"),
+            2,
+            "rendered Check is enabled"
+        );
+
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        // The still-enabled control discovers the refusal and reloads status.
+        click_check(cx);
+        assert_eq!(cx.update(rendered_update_switch), "False");
+        let tree = cx.update(draw_and_read);
+        assert_eq!(tree.nodes[tree.find("updates-message")].role, "Alert");
+        let status_reads = ran(dir.path(), "update status");
+        click_check(cx);
+        assert_eq!(ran(dir.path(), "update check"), 2);
+        assert_eq!(
+            ran(dir.path(), "update status"),
+            status_reads,
+            "rendered Check is disabled"
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn polling_restores_the_off_switch_after_a_transient_status_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut config = Config::default();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        let (view, _checks) = cx.update(|cx| {
+            (
+                UpdateView::shared(&state, cx),
+                start_automatic_checks(&state, cx),
+            )
+        });
+        cx.run_until_parked();
+        let executor = cx.executor().clone();
+        let cx = render_updates(&view, cx);
+        let failure = dir.path().join("status.sh");
+        std::fs::write(
+            &failure,
+            r#"echo '{"error":{"code":"io","message":"synthetic"}}'; exit 1"#,
+        )
+        .unwrap();
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(rendered_update_switch), "False");
+        let click_switch = |cx: &mut gpui::VisualTestContext| {
+            let switch = cx.debug_bounds("updates-auto").unwrap();
+            cx.simulate_click(switch.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click_switch(cx);
+        assert_eq!(ran(dir.path(), "settings set"), 0);
+
+        let reads = ran(dir.path(), "update status");
+        executor.advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        std::fs::remove_file(failure).unwrap();
+        for _ in 0..2 {
+            executor.advance_clock(CHECK_TICK);
+            cx.run_until_parked();
+        }
+        assert_eq!(ran(dir.path(), "update status"), reads + 2);
+        assert_eq!(ran(dir.path(), "update check"), 0);
+        view.read_with(cx, |view, _| assert_eq!(view.message(), None));
+
+        assert_eq!(cx.update(rendered_update_switch), "False");
+        click_switch(cx);
+        assert_eq!(
+            ran(
+                dir.path(),
+                "settings set --enabled true --expect-revision 3"
+            ),
+            1,
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn off_or_unavailable_status_blocks_automatic_publication(cx: &mut gpui::TestAppContext) {
+        for local_state in [
+            json!({"state": "off"}),
+            json!({"state": "unavailable", "code": "busy", "message": "synthetic error"}),
+        ] {
+            let mut app = cx.new_app();
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _, _) =
+                fixtures::state_with_cli(&mut app, dir.path(), write_synthetic_cli(dir.path()));
+            let data = state.read_with(&app, |state, _| state.paths().data_dir.clone());
+            let notifier = FakeNotifier::default();
+            *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+            let (view, notices, _host, _checks) = app.update(|cx| {
+                ui_state::install(&data, cx);
+                let (daemon, view, notices) = test_notice_state(&state, cx);
+                let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+                (view, notices, host, start_automatic_checks(&state, cx))
+            });
+            app.run_until_parked();
+            write_check_offer(dir.path(), 11);
+            set_pending(dir.path(), local_state.clone(), "");
+            if local_state["state"] == "off" {
+                let mut config = Config::load(&data).unwrap();
+                config.updates.enabled = false;
+                let child_dir = dir.path().join("child");
+                config.save(&child_dir).unwrap();
+                let check = dir.path().join("check.sh");
+                let reply = std::fs::read_to_string(&check).unwrap();
+                std::fs::write(
+                    check,
+                    format!(
+                        "cp '{}/config.toml' '{}/config.toml'\n{reply}",
+                        child_dir.display(),
+                        data.display()
+                    ),
+                )
+                .unwrap();
+            }
+            app.executor().advance_clock(FIRST_CHECK_DELAY);
+            app.run_until_parked();
+            assert_eq!(ran(dir.path(), "update check"), 1);
+            assert!(view.read_with(&app, |view, cx| view.banner_state(cx).is_none()));
+            assert!(notifier.actions.lock().unwrap().is_empty());
+            let saved = ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+            assert_eq!(saved.outstanding_offer, None);
+            if local_state["state"] == "off" {
+                assert_eq!(saved.last_attempt, None);
+                assert_eq!(
+                    notices.read_with(&app, |notices, _| notices.latest.clone()),
+                    Some(AutoCheck::Off)
+                );
+                assert!(!view.read_with(&app, |view, _| view.snapshot().unwrap().enabled));
+            } else {
+                let attempt = saved.last_attempt.unwrap();
+                assert!(attempt.failed);
+                assert!(check_due(attempt.at + TimeDelta::hours(1), Some(attempt)));
+                assert!(notices.read_with(&app, |notices, _| {
+                    matches!(notices.latest(), Some(AutoCheck::Failed(error)) if error.code == "busy")
+                }));
+            }
+            app.quit();
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn definitive_negative_clears_offers_even_if_local_status_fails(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (_, view, notices) = test_notice_state(&state, cx);
+            (view, notices)
+        });
+        cx.run_until_parked();
+        for result in [
+            CheckResult::NoVerifiedUpdate,
+            CheckResult::UpToDate {
+                installed: release(10),
+            },
+        ] {
+            publish_offer(&notices, 11, cx);
+            assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_some()));
+            std::fs::write(dir.path().join("status.sh"), "exit 1").unwrap();
+            let at = Utc::now();
+            let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
+            let outcome = AutoCheck::Checked(result);
+            view.update(cx, |view, cx| {
+                view.finish_automatic_check(sequence, at, outcome.clone(), cx)
+            });
+            cx.run_until_parked();
+            notices.read_with(cx, |notices, cx| {
+                assert_eq!(notices.latest(), Some(&outcome));
+                assert!(notices.verified_notice(cx).is_none());
+            });
+            let saved = ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+            assert_eq!(saved.outstanding_offer, None);
+            assert_eq!(
+                saved.last_attempt,
+                Some(UpdateCheckAttempt { at, failed: true })
+            );
+            std::fs::remove_file(dir.path().join("status.sh")).unwrap();
+            view.update(cx, |view, cx| view.refresh(cx));
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn failed_deferred_revalidation_retries_after_an_hour_without_a_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (daemon, view, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, _) = test_notice_state(&state, cx);
+            (daemon, view, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        set_recording(&daemon, true, cx);
+        write_check_offer(dir.path(), 11);
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        let saved = || ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+        assert!(!saved().last_attempt.unwrap().failed);
+        std::fs::write(dir.path().join("status.sh"), "exit 1").unwrap();
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        let attempt = saved().last_attempt.unwrap();
+        assert!(attempt.failed);
+        assert!(!check_due(
+            attempt.at + TimeDelta::minutes(59),
+            Some(attempt)
+        ));
+        assert!(check_due(attempt.at + TimeDelta::hours(1), Some(attempt)));
+        assert_eq!(saved().outstanding_offer.unwrap().build, 11);
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert_eq!(ran(dir.path(), "update check"), 1);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn offline_automatic_checks_refresh_cli_staging_and_keep_only_eligible_banners(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (_, view, notices) = test_notice_state(&state, cx);
+            (view, notices)
+        });
+        cx.run_until_parked();
+        publish_offer(&notices, 11, cx);
+        for update in [json!({"state": "idle"}), staged(10, 11)] {
+            let staged = update["state"] == "staged";
+            set_pending(dir.path(), update, "11");
+            let at = Utc::now();
+            let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
+            view.update(cx, |view, cx| {
+                view.finish_automatic_check(
+                    sequence,
+                    at,
+                    AutoCheck::Failed(CliError::new("offline", "")),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.banner_state(cx).is_some(), !staged)
+            });
+        }
+        view.update(cx, |view, cx| {
+            view.request_install(cx);
+            assert!(
+                matches!(view.pending(), Some(Pending::Install(update)) if update.to.build == 11)
+            );
+        });
+        assert_eq!(ran(dir.path(), "update install"), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_observed_hold_survives_an_unavailable_agent_until_status_confirms_release(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        for (agent, held) in [
+            (
+                json!({"running": true, "install": {"fence": 4, "durable": true}}),
+                true,
+            ),
+            (json!({"running": null, "code": "timeout"}), true),
+            (
+                json!({"running": false, "install": {"fence": 4, "durable": true}}),
+                true,
+            ),
+            (
+                json!({"running": true, "install": {"fence": 4, "durable": true}}),
+                true,
+            ),
+            (json!({"running": true, "install": null}), false),
+        ] {
+            status["agent"] = agent;
+            std::fs::write(&path, status.to_string()).unwrap();
+            view.update(cx, |view, cx| view.refresh(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.notices.read(cx).holding(), held);
+                assert_eq!(view.banner_state(cx).is_some(), held);
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn agent_refusals_keep_recovery_visible_after_a_legacy_rollback(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["update"] = staged(10, 11);
+        status["update"]["state"] = json!("awaiting_confirmation");
+        status["agent"] = json!({"running": false, "install": {"fence": 4, "durable": true}});
+        std::fs::write(&path, status.to_string()).unwrap();
+        write_check_offer(dir.path(), 12);
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        let recovery = "The previous version is back. Restart BroScribe, start its agent, then choose Finish recovery before recording.";
+        for (step, code, expected, refusal, restart) in [
+            (
+                Step::Confirm,
+                "update_agent_registration_required",
+                "Recording stays off. Start or set up BroScribe Agent from the installed copy, approve it in System Settings if asked, then choose Keep this version again.",
+                Some("Approve it in System Settings"),
+                None,
+            ),
+            (
+                Step::Confirm,
+                "update_agent_unproven",
+                "Couldn't keep this version. The agent did not prove its build. Recording stays off.",
+                Some("Restart the installed BroScribe and choose Finish recovery."),
+                None,
+            ),
+            (
+                Step::Rollback,
+                "update_restored_agent_start_required",
+                recovery,
+                None,
+                Some(Restart::Relaunch),
+            ),
+        ] {
+            let error = CliError::answered(code, "The agent did not prove its build.");
+            if let Some(refusal) = refusal {
+                assert!(refusal_text(&error).contains(refusal));
+            } else {
+                // The restored 0.2.0 CLI now answers the post-rollback refresh.
+                status["agent"] = json!({"running": false});
+                status["update"] = json!({"state": "idle"});
+                status["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("revision");
+                status["installed"]["version"] = json!("0.2.0");
+                std::fs::write(&path, status.to_string()).unwrap();
+            }
+            view.update(cx, |view, cx| view.finished(step, Err(error), cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.message(), Some(&(true, expected.into())));
+                assert_eq!(view.restart(), restart);
+                let notices = view.notices.read(cx);
+                assert!(notices.holding());
+                assert_eq!(notices.offer().unwrap().release.build, 12);
+                assert!(notices.visible_offer(false).is_none());
+                assert!(view.banner_state(cx).unwrap().available.is_none());
+            });
+        }
+
+        view.read_with(cx, |view, cx| {
+            let snapshot = view.snapshot().unwrap();
+            assert_eq!(snapshot.agent_running, Some(false));
+            assert_eq!(snapshot.state, UpdateState::Idle);
+            assert!(!snapshot.admission_known);
+            assert_eq!(view.message(), Some(&(true, recovery.into())));
+            assert_eq!(view.restart(), Some(Restart::Relaunch));
+            assert!(view.notices.read(cx).notice_deferred(false));
+            assert!(view.notices.read(cx).visible_offer(false).is_none());
+            let banner = view.banner_state(cx).unwrap();
+            assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
+            assert_eq!(banner.message.as_ref(), view.message());
+            assert!(banner.available.is_none());
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn background_controls_keep_the_status_revision_across_external_enable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (view, notices) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (_, view, notices) = test_notice_state(&state, cx);
+            (view, notices)
+        });
+        cx.run_until_parked();
+        let mut config = Config::load(&data).unwrap();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        let old_revision = config.revision();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["settings"]["revision"] = json!(old_revision);
+        std::fs::write(&path, status.to_string()).unwrap();
+        config.updates.enabled = true;
+        config.consent_reminder = true;
+        config.save(&data).unwrap();
+
+        let at = Utc::now();
+        let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
+        view.update(cx, |view, cx| {
+            view.finish_automatic_check(sequence, at, available_outcome(11), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            state.read_with(cx, |state, _| state.config().clone()),
+            config
+        );
+        view.read_with(cx, |view, cx| {
+            let snapshot = view.snapshot().unwrap();
+            assert!(!snapshot.enabled);
+            assert_eq!(snapshot.settings_revision, Some(old_revision));
+            assert!(view.banner_state(cx).is_none());
+        });
+        assert_eq!(ran(dir.path(), "settings show"), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn automatic_status_does_not_retry_or_publish_during_an_explicit_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        for phase in [
+            Phase::Running(Step::Download),
+            Phase::Downloading {
+                bytes: 1,
+                total: 10,
+            },
+            Phase::Running(Step::SettingsSet {
+                enabled: false,
+                expect_revision: 3,
+            }),
+        ] {
+            let reads = ran(dir.path(), "update status");
+            view.update(cx, |view, cx| {
+                view.enter(Phase::Ready);
+                let at = Utc::now();
+                let sequence = view.notices.update(cx, |notices, cx| {
+                    notices.set_preferences(&UpdateSettings::default(), cx);
+                    notices.begin_check(at, cx)
+                });
+                view.finish_automatic_check(sequence, at, available_outcome(11), cx);
+                // The explicit step supersedes the read before its result is applied.
+                view.generation += 1;
+                view.enter(phase.clone());
+            });
+            cx.run_until_parked();
+            assert_eq!(ran(dir.path(), "update status"), reads + 1);
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.phase(), &phase);
+                assert!(view.notices.read(cx).latest().is_none());
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_unconfigured_updates_pane_refreshes_once_when_turned_off(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            Config::path(&data),
+            "[updates]\nenabled = true\nfeed_url = \"https://updates.example/feed.json\"\n",
+        )
+        .unwrap();
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["settings"]["trusted_keys"] = json!(0);
+        status["update"] = json!({"state": "unavailable", "code": "not_configured"});
+        std::fs::write(&path, status.to_string()).unwrap();
+        let (view, _checks) = cx.update(|cx| {
+            (
+                UpdateView::shared(&state, cx),
+                start_automatic_checks(&state, cx),
+            )
+        });
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| {
+            let snapshot = view.snapshot().unwrap();
+            snapshot.enabled && !snapshot.configured
+        }));
+        let reads = ran(dir.path(), "update status");
+        for delay in [FIRST_CHECK_DELAY, CHECK_TICK] {
+            cx.executor().advance_clock(delay);
+            cx.run_until_parked();
+        }
+        assert_eq!(ran(dir.path(), "update status"), reads);
+
+        std::fs::write(
+            Config::path(&data),
+            "[updates]\nenabled = false\nfeed_url = \"https://updates.example/feed.json\"\n",
+        )
+        .unwrap();
+        status["settings"]["enabled"] = json!(false);
+        status["update"] = json!({"state": "off"});
+        std::fs::write(path, status.to_string()).unwrap();
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        assert!(view.read_with(cx, |view, _| !view.snapshot().unwrap().enabled));
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        assert_eq!(ran(dir.path(), "update check"), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_superseded_manual_check_cannot_display_a_definitive_result(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        for result in [
+            CheckResult::NoVerifiedUpdate,
+            CheckResult::UpToDate {
+                installed: release(10),
+            },
+        ] {
+            view.update(cx, |view, cx| {
+                let at = Utc::now();
+                let sequence = view
+                    .notices
+                    .update(cx, |notices, cx| notices.begin_check(at, cx));
+                let mut config = Config::default();
+                config.updates.channel = "beta".into();
+                let status = view.snapshot().unwrap().clone();
+                view.apply_local_status(
+                    Instant::now(),
+                    Ok(config),
+                    Ok(status),
+                    Some(CompletedCheck {
+                        sequence,
+                        at,
+                        outcome: Some(AutoCheck::Checked(result)),
+                        manual: true,
+                    }),
+                    cx,
+                );
+                assert_eq!(view.message(), None);
+                assert!(view.notices.read(cx).latest().is_none());
+            });
+            view.update(cx, |view, cx| view.apply_config(Config::default(), cx));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn ending_capture_revalidates_a_deferred_offer_without_a_window(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (daemon, view, _host, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, _) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (daemon, view, host, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        set_recording(&daemon, true, cx);
+        write_check_offer(dir.path(), 11);
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        let saved = || ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+        assert_eq!(saved().outstanding_offer.unwrap().build, 11);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        let status_reads = ran(dir.path(), "update status");
+
+        set_pending(dir.path(), staged(10, 11), "11");
+        set_recording(&daemon, false, cx);
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), status_reads + 1);
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert_eq!(saved().outstanding_offer, None);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn releasing_an_update_hold_refreshes_status_before_announcing(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, notices, _host, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, notices, host, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        let status = dir.path().join("status.json");
+        let mut held: Value = serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+        held["agent"]["install"] = json!({"fence": 4, "durable": true});
+        std::fs::write(status, held.to_string()).unwrap();
+        cx.update(|cx| admission_changed(true, cx));
+        cx.run_until_parked();
+        write_check_offer(dir.path(), 11);
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        notices.read_with(cx, |notices, cx| {
+            assert!(notices.holding());
+            assert_eq!(notices.verified_notice(cx).unwrap().1.build, 11);
+        });
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        set_pending(dir.path(), staged(10, 11), "11");
+        cx.update(|cx| admission_changed(false, cx));
+        cx.run_until_parked();
+        assert!(!notices.read_with(cx, |notices, _| notices.holding()));
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert!(notifier.actions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn assert_cold_start_defers_offers_until_agent_status_recovers(
+        cx: &mut gpui::TestAppContext,
+        durable_hold: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = write_synthetic_cli(dir.path());
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["agent"] = json!({"running": null, "code": "busy"});
+        if durable_hold {
+            status["agent"]["install"] = json!({"fence": 4, "durable": true});
+        }
+        std::fs::write(&path, status.to_string()).unwrap();
+        write_check_offer(dir.path(), 11);
+
+        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, _host, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, _) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, host, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let notices = view.notices.read(cx);
+            assert_eq!(notices.holding(), durable_hold);
+            assert!(notices.notice_deferred(false));
+            assert_eq!(notices.verified_notice(cx).unwrap().1.build, 11);
+            assert!(notices.visible_offer(false).is_none());
+            assert!(
+                view.banner_state(cx)
+                    .and_then(|banner| banner.available)
+                    .is_none()
+            );
+        });
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        let reads = ran(dir.path(), "update status");
+
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        status["agent"] = json!({"running": true, "install": null});
+        std::fs::write(&path, status.to_string()).unwrap();
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 2);
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert_eq!(
+            view.read_with(cx, |view, cx| view
+                .banner_state(cx)
+                .unwrap()
+                .available
+                .unwrap()
+                .build),
+            11
+        );
+        let posted = notifier.actions.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].id.ends_with("-11"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cold_start_defers_offers_when_a_failed_agent_query_reports_a_durable_hold(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert_cold_start_defers_offers_until_agent_status_recovers(cx, true);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cold_start_defers_offers_when_a_failed_agent_query_reports_no_hold(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        assert_cold_start_defers_offers_until_agent_status_recovers(cx, false);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn the_first_agent_state_revalidates_a_disk_only_hold_without_a_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::menu::{self, StatusSources, tray_record_start_enabled};
+        use broscribe_platform::fakes::FakeStatusItem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut config = Config::default();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["agent"] = json!({"running": false, "install": {"fence": 4, "durable": true}});
+        std::fs::write(&path, status.to_string()).unwrap();
+        let (daemon, view, notices, _checks) = cx.update(|cx| {
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let notifications = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(FakeNotifier::default()),
+                data,
+                cx,
+            );
+            let agent =
+                cx.new(|cx| crate::launch::AgentStarter::new(state.clone(), daemon.clone(), cx));
+            let (tx, clicks) = mpsc::unbounded();
+            menu::install(
+                Some(Box::new(FakeStatusItem::new(tx))),
+                clicks,
+                StatusSources {
+                    state: state.clone(),
+                    daemon: daemon.clone(),
+                    notifications,
+                    agent,
+                },
+                None,
+                cx,
+            );
+            (daemon, view, notices, start_automatic_checks(&state, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            notices.read_with(cx, |notices, _| notices.menu_state(false)),
+            crate::menu::UpdateMenu::Recover,
+        );
+        let reads = ran(dir.path(), "update status");
+
+        status["agent"] = json!({"running": null, "code": "timeout"});
+        std::fs::write(&path, status.to_string()).unwrap();
+        daemon.update(cx, |daemon, cx| {
+            daemon.received(broscribe_ipc::Event::Lagged { dropped: 1 }, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads);
+
+        let state = serde_json::from_value(json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": "/synthetic/library",
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" },
+            "install": null
+        }))
+        .unwrap();
+        let event = broscribe_ipc::Event::State(Box::new(state));
+        daemon.update(cx, |daemon, cx| daemon.received(event.clone(), cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let snapshot = view.snapshot().unwrap();
+            assert_eq!(snapshot.settings_revision, Some(3));
+            assert_eq!(snapshot.agent_running, None);
+        });
+        assert!(!cx.update(|cx| tray_record_start_enabled(cx)));
+        daemon.update(cx, |daemon, cx| daemon.received(event, cx));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 2);
+        assert!(!cx.update(|cx| tray_record_start_enabled(cx)));
+
+        status["agent"] = json!({"running": true, "install": null});
+        std::fs::write(&path, status.to_string()).unwrap();
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert!(cx.update(|cx| tray_record_start_enabled(cx)));
+        assert!(!notices.read_with(cx, |notices, _| notices.holding()));
+
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 3);
+        assert_eq!(ran(dir.path(), "update check"), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn an_automatic_status_read_preserves_the_named_confirmation(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        set_pending(dir.path(), staged(10, 11), "11");
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (view, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            (
+                UpdateView::shared(&state, cx),
+                start_automatic_checks(&state, cx),
+            )
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.request_install(cx));
+        set_pending(dir.path(), staged(10, 12), "12");
+        write_check_offer(dir.path(), 12);
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.phase(), &Phase::Confirming);
+            assert!(matches!(view.pending(), Some(Pending::Install(update)) if update.to.build == 11));
+            assert!(
+                matches!(&view.snapshot().unwrap().state, UpdateState::Staged(update) if update.to.build == 12)
+            );
+        });
+        let reads = ran(dir.path(), "update status");
+        let mut config = Config::load(&data).unwrap();
+        config.updates.enabled = false;
+        config.save(&data).unwrap();
+        set_pending(dir.path(), json!({"state": "off"}), "");
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update status"), reads + 1);
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.phase(), &Phase::Confirming);
+            assert!(
+                matches!(view.pending(), Some(Pending::Install(update)) if update.to.build == 11)
+            );
+            view.cancel_pending(cx);
+            assert_eq!(view.phase(), &Phase::Ready);
+            assert!(matches!(view.snapshot().unwrap().state, UpdateState::Off));
+        });
+        let cx = render_updates(&view, cx);
+        assert_eq!(cx.update(rendered_update_switch), "False");
+        assert_eq!(ran(dir.path(), "update install"), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn manual_check_never_publishes_a_build_already_staged(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, notices, _host) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, notices, host)
+        });
+        cx.run_until_parked();
+        let _observe = cx.update(|cx| {
+            let view = view.clone();
+            cx.observe(&notices, move |_, cx| {
+                assert!(view.read(cx).banner_state(cx).is_none())
+            })
+        });
+        let status_reads = ran(dir.path(), "update status");
+        set_pending(dir.path(), staged(10, 11), "11");
+        write_check_offer(dir.path(), 11);
+        view.update(cx, |view, cx| view.check_for_updates(cx));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert_eq!(ran(dir.path(), "update status"), status_reads + 1);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.snapshot().unwrap().state,
+                UpdateState::Staged(_)
+            ))
+        });
+    }
+
+    fn available_outcome(build: u64) -> AutoCheck {
+        AutoCheck::Checked(CheckResult::Available(Offer {
+            release: release(build),
+            installed: release(10),
+            size: 1024,
+            release_notes: None,
+            signer_pin: None,
+        }))
+    }
+
+    #[cfg(unix)]
+    fn write_check_offer(dir: &Path, build: u64) {
+        let offer = json!({
+            "state": "available", "version": "1.2.0", "build": build,
+            "size": 1024, "installed": identity(10),
+        });
+        std::fs::write(dir.join("check.sh"), format!("echo '{offer}'")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_fresh_app_reverifies_an_offer_deferred_before_relaunch(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        set_pending(dir.path(), json!({"state": "idle"}), "");
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let notifier = FakeNotifier::default();
+        let (daemon, _, notices, host) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (daemon, view, notices, host)
+        });
+        set_recording(&daemon, true, cx);
+        let at = Utc::now();
+        notices.update(cx, |notices, cx| {
+            let sequence = notices.begin_check(at, cx);
+            notices.finish_check(sequence, at, Some(available_outcome(11)), false, cx);
+        });
+        cx.run_until_parked();
+        let saved = ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
+        assert_eq!(
+            saved.outstanding_offer,
+            Some(SavedUpdateOffer {
+                version: "1.2.0".into(),
+                build: 11
+            })
+        );
+        assert_eq!(
+            saved.last_attempt,
+            Some(UpdateCheckAttempt { at, failed: false })
+        );
+        assert_eq!(saved.notified_build, None);
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        drop(host);
+        cx.quit();
+
+        // On disk the hint is for build 11, but the feed now offers build 12.
+        write_check_offer(dir.path(), 12);
+        let mut fresh = cx.new_app();
+        let (state, _, _) =
+            fixtures::state_with_cli(&mut fresh, dir.path(), dir.path().join("synthetic-cli"));
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let (view, _host, _checks) = fresh.update(|cx| {
+            ui_state::install(&data, cx);
+            let (daemon, view, _) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, &data, cx);
+            (view, host, start_automatic_checks(&state, cx))
+        });
+        fresh.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 0);
+        assert!(view.read_with(&fresh, |view, cx| view.banner_state(cx).is_none()));
+        fresh.executor().advance_clock(FIRST_CHECK_DELAY);
+        fresh.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert!(view.read_with(&fresh, |view, cx| {
+            view.banner_state(cx).unwrap().available.unwrap().build == 12
+        }));
+        let posted = notifier.actions.lock().unwrap();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].id.ends_with("-12"));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_revision_reset_enables_checks_and_a_damaged_off_config_does_not_record_attempts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let mut disabled = Config::default();
+        disabled.updates.enabled = false;
+        disabled.save(&data).unwrap();
+        assert!(disabled.revision() > 0);
+        state.update(cx, |state, cx| state.set_config(disabled, cx));
+        let config_path = data.join("config.toml");
+        std::fs::write(&config_path, "[updates").unwrap();
+        let (notices, _checks) = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            (
+                UpdateNotices::global(cx),
+                start_automatic_checks(&state, cx),
+            )
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 0);
+        assert_eq!(
+            ui_state::UiState::load(&data.join("ui-state.json"))
+                .update_notices
+                .last_attempt,
+            None
+        );
+        assert_eq!(
+            notices.read_with(cx, |notices, _| notices.latest().cloned()),
+            Some(AutoCheck::Off)
+        );
+
+        std::fs::write(&config_path, "[updates]\nenabled = true\n").unwrap();
+        write_check_offer(dir.path(), 11);
+        cx.executor().advance_clock(CHECK_TICK);
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update check"), 1);
+        assert!(!state.read_with(cx, |state, _| state.config().updates.enabled));
+        notices.read_with(cx, |notices, cx| {
+            assert!(matches!(notices.latest(), Some(AutoCheck::Checked(_))));
+            assert_eq!(notices.verified_notice(cx).unwrap().1.build, 11);
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn banner_waits_for_capture_and_hold_and_settings_off_rejects_the_in_flight_check(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        set_pending(dir.path(), json!({"state": "idle"}), "");
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default(); // Native denial leaves the banner in charge.
+        let (daemon, view, notices, _host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+            (daemon, view, notices, host)
+        });
+        let available = |cx: &gpui::TestAppContext| {
+            view.read_with(cx, |view, cx| {
+                view.banner_state(cx)
+                    .is_some_and(|banner| banner.available.is_some())
+            })
+        };
+        cx.run_until_parked();
+        set_recording(&daemon, true, cx);
+        publish_offer(&notices, 11, cx);
+        assert!(!available(cx));
+        notices.update(cx, |notices, cx| {
+            notices.set(
+                Some(AutoCheck::Failed(CliError::new(
+                    "network",
+                    "synthetic outage",
+                ))),
+                cx,
+            );
+        });
+        assert!(!available(cx));
+        set_recording(&daemon, false, cx);
+        cx.run_until_parked();
+        assert!(available(cx));
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+
+        let _start = cx.update(|cx| {
+            daemon
+                .read(cx)
+                .request(Call::RecordStart(Default::default()), cx)
+        });
+        assert!(daemon.read_with(cx, |daemon, _| daemon.record_start_pending()));
+        assert!(!available(cx));
+        cx.run_until_parked();
+        assert!(available(cx));
+        notices.update(cx, |notices, cx| {
+            notices.hold = Some(UpdateHold::Held { handed_off: true });
+            cx.notify();
+        });
+        assert!(!available(cx));
+        notices.update(cx, |notices, cx| {
+            notices.hold = None;
+            cx.notify();
+        });
+        assert!(available(cx));
+
+        let at = Utc::now();
+        let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        std::fs::write(data.join("config.toml"), "[updates]\nenabled = false\n").unwrap();
+        view.update(cx, |view, cx| view.set_enabled(false, cx));
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "settings set --enabled false"), 1);
+        assert!(!available(cx));
+        notices.update(cx, |notices, cx| {
+            notices.finish_check(sequence, at, Some(available_outcome(12)), false, cx);
+            assert_eq!(notices.latest(), Some(&AutoCheck::Off));
+        });
+        cx.run_until_parked();
+        assert!(!available(cx));
+        assert_eq!(notifier.actions.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn download_invalidates_earlier_checks_and_staged_or_installed_builds_hide_notices(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        set_pending(dir.path(), json!({"state": "idle"}), "");
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let notifier = FakeNotifier::default();
+        let (view, notices, _host) = cx.update(|cx| {
+            ui_state::install(dir.path(), cx);
+            let (daemon, view, notices) = test_notice_state(&state, cx);
+            let host = attach_notifications(&state, &daemon, &notifier, dir.path(), cx);
+            (view, notices, host)
+        });
+        cx.run_until_parked();
+        let at = Utc::now();
+        let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
+        view.update(cx, |view, cx| {
+            view.finished(Step::Download, Ok(staged(10, 12)), cx)
+        });
+        notices.update(cx, |notices, cx| {
+            notices.finish_check(sequence, at, Some(available_outcome(13)), false, cx);
+            assert!(
+                notices.latest().is_none(),
+                "the old check was invalidated, even for a newer build"
+            );
+        });
+        set_pending(dir.path(), staged(10, 12), "12");
+        view.update(cx, |view, cx| view.refresh(cx));
+        cx.run_until_parked();
+        publish_offer(&notices, 12, cx);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert!(notifier.actions.lock().unwrap().is_empty());
+
+        let installed =
+            parse_status(&json!({"update": {"state": "idle"}, "installed": identity(13)}));
+        notices.update(cx, |notices, cx| notices.set_update_state(&installed, cx));
+        publish_offer(&notices, 13, cx);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
+        assert!(notifier.actions.lock().unwrap().is_empty());
+        assert!(
+            ui_state::UiState::load(&dir.path().join("ui-state.json"))
+                .update_notices
+                .outstanding_offer
+                .is_none()
+        );
+    }
+
+    /// A synthetic `broscribe` in `dir`, run through the app's shared
+    /// [`CliRunner`] as the view runs it, that logs its arguments, answers
+    /// `update status` with `dir/status.json` before writing to stderr,
+    /// `update download` by running
+    /// `dir/download.sh`, `update recover` by running `dir/recover.sh`, and
+    /// accepts an install or rollback only when the
+    /// expectation on its stdin (kept in `dir/stdin.json`) names the update
+    /// build in `dir/pending`, as the real updater compares it under its
+    /// locks; anything else is refused with `update_changed`.
+    #[cfg(unix)]
+    fn synthetic_cli(dir: &Path) -> CliRunner {
+        crate::test_support::runner(write_synthetic_cli(dir), dir.join("library"))
+    }
+
+    #[cfg(unix)]
+    fn write_synthetic_cli(dir: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script = r#"#!/bin/sh
+dir='@DIR@'
+echo "$*" >> "$dir/args.log"
+case "$*" in
+*'update status'*)
+  if [ -f "$dir/status.sh" ]; then
+    . "$dir/status.sh"
+  else
+    cat "$dir/status.json"
+  fi
+  echo 'status shown' >&2 ;;
+*'update check'*) . "$dir/check.sh" ;;
+*'update confirm'*) . "$dir/confirm.sh" ;;
+*'settings set'*) echo '{"revision":4}' ;;
+*'update download'*) . "$dir/download.sh" ;;
+*'update recover'*) . "$dir/recover.sh" ;;
+*'update install --expectation-stdin'*|*'update rollback --expectation-stdin'*)
+  cat > "$dir/stdin.json"
+  if grep -q "\"to\":{[^}]*\"build\":$(cat "$dir/pending")," "$dir/stdin.json"; then
+    echo '{"state":"awaiting_confirmation","fence":4}'
+  else
+    echo '{"error":{"code":"update_changed","message":"the pending update changed"}}'
+    exit 1
+  fi ;;
+*) echo '{"error":{"code":"internal","message":"unexpected"}}'; exit 1 ;;
+esac
+"#
+        .replace("@DIR@", &dir.display().to_string());
+        let cli = dir.join("synthetic-cli");
+        if !dir.join("status.json").exists() {
+            set_pending(dir, json!({"state": "idle"}), "");
+        }
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cli
+    }
+
+    /// How many times the synthetic CLI was asked for `what`.
+    #[cfg(unix)]
+    fn ran(dir: &Path, what: &str) -> usize {
+        std::fs::read_to_string(dir.join("args.log"))
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    }
+
+    /// What the synthetic updater has pending: `update` as `update status`
+    /// reports it, and the build an expectation must name.
+    #[cfg(unix)]
+    fn set_pending(dir: &Path, update: Value, build: &str) {
+        let status = json!({
+            "settings": { "enabled": update["state"] != "off", "feed_configured": true,
+                          "revision": 3, "trusted_keys": 1, "signer": "TEAMID1234" },
+            "update": update,
+            "agent": { "running": true, "install": null }, "handed_off": null, "runner": null,
+            "installed": identity(10),
+        });
+        std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        std::fs::write(dir.join("pending"), build).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn staged(from: u64, to: u64) -> Value {
+        json!({ "state": "staged", "from": identity(from), "to": identity(to), "signer": signer() })
+    }
+
+    #[cfg(unix)]
+    fn sent_expectation(dir: &Path) -> Expectation {
+        serde_json::from_slice(&std::fs::read(dir.join("stdin.json")).unwrap()).unwrap()
+    }
+
+    /// Build 11 is confirmed, then another process stages build 12 before
+    /// the click: the confirmation carries exactly 11, is refused, the view
+    /// reloads and nothing is retried; build 12 installs only after its own
+    /// confirmation. `--yes` is never sent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_confirmation_installs_only_the_update_it_named(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(dir.path(), staged(10, 11), "11");
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| UpdateView::new(cli.clone(), cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                this.request_install(cx);
+                assert_eq!(this.phase(), &Phase::Confirming);
+                assert_eq!(this.pending(), Some(&Pending::Install(exact(10, 11))));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let log = dir.path().join("args.log");
+        assert!(
+            !std::fs::read_to_string(&log).unwrap().contains("install"),
+            "nothing is installed before confirming"
+        );
+
+        set_pending(dir.path(), staged(10, 12), "12");
+        window
+            .update(cx, |this, _, cx| this.confirm_pending(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(sent_expectation(dir.path()), exact(10, 11));
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.phase(), &Phase::Ready, "no confirmation is reused");
+                assert_eq!(this.pending(), None);
+                assert_eq!(
+                    this.message(),
+                    Some(&(true, refusal_text(&CliError::new("update_changed", ""))))
+                );
+                assert_eq!(this.restart(), None, "nothing was installed");
+                assert_eq!(
+                    this.snapshot().map(|s| &s.state),
+                    Some(&UpdateState::Staged(exact(10, 12))),
+                    "reloaded"
+                );
+            })
+            .unwrap();
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(sent.matches("update install").count(), 1, "{sent}");
+
+        window
+            .update(cx, |this, _, cx| {
+                this.request_install(cx);
+                this.confirm_pending(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(sent_expectation(dir.path()), exact(10, 12));
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.restart(), Some(Restart::Relaunch))
+            })
+            .unwrap();
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("--yes"));
+    }
+
+    /// The installed update is confirmed for rollback, then kept elsewhere
+    /// before the click: the rollback names it, is refused, and the view
+    /// shows the updater idle again. `--yes` is never sent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_rollback_confirmation_rolls_back_only_the_update_it_named(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let awaiting = json!({ "state": "awaiting_confirmation", "from": identity(10),
+                               "to": identity(11), "signer": signer() });
+        set_pending(dir.path(), awaiting, "11");
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| UpdateView::new(cli.clone(), cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                this.request_rollback(cx);
+                assert_eq!(this.phase(), &Phase::Confirming);
+                assert_eq!(this.pending(), Some(&Pending::Rollback(exact(10, 11))));
+            })
+            .unwrap();
+        set_pending(dir.path(), json!({ "state": "idle" }), "none");
+        window
+            .update(cx, |this, _, cx| this.confirm_pending(cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(sent_expectation(dir.path()), exact(10, 11));
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(
+                    this.message(),
+                    Some(&(true, refusal_text(&CliError::new("update_changed", ""))))
+                );
+                assert_eq!(this.restart(), None);
+                assert_eq!(this.pending(), None);
+                assert_eq!(this.snapshot().map(|s| &s.state), Some(&UpdateState::Idle));
+            })
+            .unwrap();
+        let sent = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+        assert_eq!(sent.matches("update rollback").count(), 1, "{sent}");
+        assert!(!sent.contains("--yes"));
+    }
+
+    /// `update status` writes a valid answer far larger than a pipe
+    /// before its stderr closes: the view reads it whole and is ready, never
+    /// left loading; past the runner's output limit the same answer is an
+    /// explicit error, still not loading.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_large_status_answer_completes_or_fails_as_too_large(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(dir.path(), json!({ "state": "idle" }), "none");
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["padding"] = json!("x".repeat(1 << 20));
+        std::fs::write(path, status.to_string()).unwrap();
+        cx.update(gpui::init);
+
+        let window = cx.add_window({
+            let cli = cli.clone();
+            move |_, cx| UpdateView::new(cli, cx)
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.phase(), &Phase::Ready);
+                assert_eq!(this.message(), None);
+                assert_eq!(this.snapshot().unwrap().settings_revision, Some(3));
+            })
+            .unwrap();
+
+        let mut limited = cli;
+        limited.set_output_limit(64 << 10);
+        let window = cx.add_window(move |_, cx| UpdateView::new(limited, cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.phase(), &Phase::Ready, "never left loading");
+                assert_eq!(this.snapshot(), None);
+                let (error, text) = this.message().expect("an explicit error");
+                assert!(*error);
+                // Too large is a failure of the tool in words; its code and
+                // the byte count stay in the log (WRT-04).
+                assert_eq!(
+                    text,
+                    "Couldn't continue the update. BroScribe's command-line tool stopped \
+                     unexpectedly."
+                );
+            })
+            .unwrap();
+        assert_eq!(ran(dir.path(), "update status"), 2);
+    }
+
+    /// A download floods progress while nothing reads it, among malformed,
+    /// non-UTF-8 and over-long stderr lines: only the newest value and one
+    /// wake-up wait, the progress after the bad lines still arrives, and the
+    /// child's own answer ends the step.
+    #[cfg(unix)]
+    #[test]
+    fn a_progress_flood_holds_only_the_newest_value_and_bad_stderr_never_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let download = format!(
+            r#"i=0
+while [ $i -lt 5000 ]; do
+  echo "{{\"progress\":{{\"step\":\"download\",\"bytes\":$i,\"total\":5000}}}}" >&2
+  i=$((i+1))
+done
+head -c {long} /dev/zero | tr '\000' x >&2
+echo >&2
+echo '{{"progress":' >&2
+printf '\377\376 not text\n' >&2
+echo '{{"progress":{{"step":"download","bytes":5000,"total":5000}}}}' >&2
+echo '{{"state":"staged","size":5000}}'
+"#,
+            long = crate::jobs::MAX_PROGRESS_LINE + 1
+        );
+        std::fs::write(dir.path().join("download.sh"), download).unwrap();
+        let (progress, mut wake) = DownloadProgress::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let answer = run_step(
+            &cli,
+            Step::Download,
+            &Step::Download.args(),
+            None,
+            &cancel,
+            &progress,
+        );
+        assert_eq!(answer, Ok(json!({ "state": "staged", "size": 5000 })));
+        assert_eq!(progress.take(), Some((5000, 5000)), "the newest progress");
+        assert_eq!(progress.take(), None);
+        progress.close();
+        assert_eq!(wake.try_recv().ok(), Some(()), "one pending wake-up");
+        assert!(
+            matches!(wake.try_recv(), Err(mpsc::TryRecvError::Closed)),
+            "and no queue behind it"
+        );
+        assert_eq!(ran(dir.path(), "update download"), 1);
+    }
+
+    /// Cancelling a download stops its contained child mid-step: the step
+    /// ends as cancelled at once, not when the child would have finished.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_download_stops_its_child_and_ends_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        std::fs::write(
+            dir.path().join("download.sh"),
+            "echo '{\"progress\":{\"step\":\"download\",\"bytes\":1,\"total\":2}}' >&2\n\
+             exec sleep 60\n",
+        )
+        .unwrap();
+        let (progress, mut wake) = DownloadProgress::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let step = std::thread::spawn({
+            let (cancel, progress) = (Arc::clone(&cancel), Arc::clone(&progress));
+            move || {
+                let answer = run_step(
+                    &cli,
+                    Step::Download,
+                    &Step::Download.args(),
+                    None,
+                    &cancel,
+                    &progress,
+                );
+                progress.close();
+                answer
+            }
+        });
+        // The child runs: its first progress arrived.
+        assert_eq!(futures::executor::block_on(wake.next()), Some(()));
+        assert_eq!(progress.take(), Some((1, 2)));
+        cancel.store(true, Ordering::SeqCst);
+        let answer = step.join().unwrap();
+        assert_eq!(answer.map_err(|e| e.code), Err("cancelled".to_owned()));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "stopped, not waited for"
+        );
+    }
+
+    /// Through the view: a check or download cancelled before its child
+    /// starts ends as cancelled and runs nothing; a download ends with its
+    /// own answer; an install keeps its phase through a cancel and a
+    /// re-show, and ends with its own answer, never relabelled cancelled.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn only_checks_and_downloads_cancel_and_every_step_ends_with_its_own_answer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(dir.path(), json!({ "state": "idle" }), "none");
+        std::fs::write(
+            dir.path().join("download.sh"),
+            r#"echo '{"state":"staged","size":2}'"#,
+        )
+        .unwrap();
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| UpdateView::new(cli.clone(), cx));
+        cx.run_until_parked();
+
+        let starts: [fn(&mut UpdateView, &mut Context<UpdateView>); 2] =
+            [UpdateView::check_for_updates, UpdateView::download];
+        for start in starts {
+            window
+                .update(cx, |this, _, cx| {
+                    start(this, cx);
+                    this.cancel(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |this, _, _| {
+                    assert_eq!(this.phase(), &Phase::Ready);
+                    assert_eq!(
+                        this.message(),
+                        Some(&(true, refusal_text(&CliError::new("cancelled", ""))))
+                    );
+                })
+                .unwrap();
+        }
+        assert_eq!(ran(dir.path(), "update check"), 0, "nothing started");
+        assert_eq!(ran(dir.path(), "update download"), 0, "nothing started");
+
+        window.update(cx, |this, _, cx| this.download(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.phase(), &Phase::Ready);
+                assert_eq!(this.message(), None, "staged: its own answer");
+            })
+            .unwrap();
+        assert_eq!(ran(dir.path(), "update download"), 1);
+
+        set_pending(dir.path(), staged(10, 11), "11");
+        window.update(cx, |this, _, cx| this.refresh(cx)).unwrap();
+        cx.run_until_parked();
+        let reads = ran(dir.path(), "update status");
+        window
+            .update(cx, |this, _, cx| {
+                this.request_install(cx);
+                this.confirm_pending(cx);
+                // Neither stops nor ends the install.
+                this.cancel(cx);
+                this.refresh(cx);
+                assert_eq!(this.phase(), &Phase::Running(Step::Install));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, _| {
+                assert_eq!(this.phase(), &Phase::Ready);
+                assert_eq!(this.restart(), Some(Restart::Relaunch));
+                let (error, text) = this.message().expect("the install's answer");
+                assert!(!*error && text.contains("is installed"), "{text}");
+            })
+            .unwrap();
+        assert_eq!(sent_expectation(dir.path()), exact(10, 11));
+        assert_eq!(ran(dir.path(), "update install"), 1);
+        assert_eq!(
+            ran(dir.path(), "update status"),
+            reads + 1,
+            "read again only once the install answered"
+        );
+    }
+
+    /// What assistive technology gets for `element`: its ID, role, name
+    /// ([`crate::ui::a11y_name`]) and description; `None` when it gets no
+    /// node (no ID or no role).
+    #[cfg(unix)]
+    fn a11y_node<E: gpui::Element>(element: &E) -> Option<A11yNode> {
+        let (id, role, name) = crate::ui::a11y_name(element)?;
+        Some((id, role, name, crate::ui::a11y_description(element)))
+    }
+
+    #[cfg(unix)]
+    type A11yNode = (String, Role, String, String);
+
+    /// Every node the view shows, through the node writer.
+    #[cfg(unix)]
+    fn nodes(this: &UpdateView, cx: &Context<UpdateView>) -> Vec<A11yNode> {
+        let nodes: Vec<A11yNode> = this
+            .parts(cx)
+            .iter()
+            .filter_map(|part| match part {
+                Part::Node(node) => Some(a11y_node(node).expect("every node is identified")),
+                Part::Control(_) => None,
+            })
+            .collect();
+        let ids: std::collections::BTreeSet<&str> =
+            nodes.iter().map(|(id, ..)| id.as_str()).collect();
+        assert_eq!(ids.len(), nodes.len(), "IDs are unique: {nodes:?}");
+        assert!(
+            nodes
+                .iter()
+                .all(|(_, _, label, _)| !label.trim().is_empty())
+        );
+        nodes
+    }
+
+    #[cfg(unix)]
+    fn find<'a>(nodes: &'a [A11yNode], id: &str) -> &'a A11yNode {
+        nodes
+            .iter()
+            .find(|(i, ..)| i == id)
+            .unwrap_or_else(|| panic!("no {id} in {nodes:?}"))
+    }
+
+    /// The install and rollback confirmations carry their whole disclosure
+    /// (both builds, both targets, the signer) to assistive technology, and
+    /// every status, progress, refusal and state line carries its words.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn update_disclosures_statuses_and_refusals_reach_assistive_technology(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let on = |build: u64, target: &str| {
+            json!({ "product": "BroScribe", "app_id": "org.broscribe.BroScribe",
+                    "version": "1.2.0", "build": build, "target": target })
+        };
+        let x86 = "x86_64-apple-darwin";
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let staged_on = |to: u64| {
+            json!({ "state": "staged", "from": identity(10), "to": on(to, x86),
+                    "signer": signer() })
+        };
+        set_pending(dir.path(), staged_on(11), "11");
+        cx.update(gpui::init);
+        let window = cx.add_window(|_, cx| UpdateView::new(cli.clone(), cx));
+        window
+            .update(cx, |this, _, cx| {
+                let (_, role, label, _) = find(&nodes(this, cx), "updates-status").clone();
+                assert_eq!(
+                    (role, label.as_str()),
+                    (Role::Status, "Reading the update state…")
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                let shown = nodes(this, cx);
+                let (_, role, title, _) = find(&shown, "updates-title");
+                assert_eq!((*role, title.as_str()), (Role::Heading, "Updates"));
+                let (_, role, state, _) = find(&shown, "updates-state");
+                assert_eq!(*role, Role::Label);
+                assert_eq!(
+                    state,
+                    "BroScribe 1.2.0 (build 11) is downloaded and verified."
+                );
+
+                this.request_install(cx);
+                let spec = replacement_spec(this.pending().unwrap());
+                assert_eq!(
+                    spec.title.1.as_ref(),
+                    "Install BroScribe 1.2.0 (build 11) for Intel Macs?"
+                );
+                assert!(
+                    spec.warning
+                        .unwrap()
+                        .1
+                        .starts_with("BroScribe and BroScribe Agent restart.")
+                );
+                assert!(
+                    spec.changes[0]
+                        .1
+                        .contains("for Apple silicon. Signed by TEAMID1234.")
+                );
+            })
+            .unwrap();
+
+        // Another process stages build 12 before the click: the refusal is
+        // an Alert carrying its words, and the reloaded state names 12.
+        set_pending(dir.path(), staged_on(12), "12");
+        window
+            .update(cx, |this, _, cx| {
+                this.confirm_pending(cx);
+                let shown = nodes(this, cx);
+                let (_, role, running, _) = find(&shown, "updates-status");
+                assert_eq!(
+                    (*role, running.as_str()),
+                    (Role::Status, Step::Install.running_text())
+                );
+                assert!(shown.iter().all(|(id, ..)| id != "updates-confirm"));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                let shown = nodes(this, cx);
+                let (_, role, refusal, _) = find(&shown, "updates-message");
+                assert_eq!(*role, Role::Alert);
+                assert_eq!(refusal, &refusal_text(&CliError::new("update_changed", "")));
+                let (_, _, state, _) = find(&shown, "updates-state");
+                assert!(state.contains("(build 12)"), "{state}");
+            })
+            .unwrap();
+
+        let awaiting = json!({ "state": "awaiting_confirmation", "from": identity(10),
+                               "to": on(11, x86), "signer": signer() });
+        set_pending(dir.path(), awaiting, "11");
+        window.update(cx, |this, _, cx| this.refresh(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                this.request_rollback(cx);
+                let spec = replacement_spec(this.pending().unwrap());
+                assert_eq!(
+                    spec.title.1.as_ref(),
+                    "Roll back to BroScribe 1.2.0 (build 10) for Apple silicon?"
+                );
+                assert!(spec.warning.unwrap().1.contains("BroScribe Agent restarts"));
+                this.cancel_pending(cx);
+
+                // How a running download reads.
+                this.enter(Phase::Downloading {
+                    bytes: 512,
+                    total: 1024,
+                });
+                let shown = nodes(this, cx);
+                let (_, role, status, _) = find(&shown, "updates-status");
+                assert_eq!(
+                    (*role, status.as_str()),
+                    (Role::Status, "Downloading · 50%")
+                );
+                this.enter(Phase::Ready);
+            })
+            .unwrap();
+
+        let unavailable = json!({ "state": "unavailable", "code": "update_location_unsupported",
+                                  "message": "read-only volume" });
+        set_pending(dir.path(), unavailable, "none");
+        window.update(cx, |this, _, cx| this.refresh(cx)).unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |this, _, cx| {
+                let (_, role, state, _) = find(&nodes(this, cx), "updates-state").clone();
+                assert_eq!(role, Role::Alert);
+                assert_eq!(
+                    state,
+                    refusal_text(&CliError::new("update_location_unsupported", ""))
+                );
+            })
+            .unwrap();
+    }
+
+    /// The runner gave up before replacing anything (a failed hand-off):
+    /// the build stays staged and the agent still holds the step's durable
+    /// admission. While a hand-off is still active nothing but the runner
+    /// acts. Once it is gone, Install cannot take an admission and is not
+    /// offered; the visible Finish recovery runs `update recover`, which
+    /// (like the real CLI) removes the download and releases the admission
+    /// after the unchanged build is proven, and the state read after it is
+    /// idle with recording free. No install is ever sent.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_held_staged_update_offers_finish_recovery_instead_of_install(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(dir.path(), staged(10, 11), "11");
+        let status_path = dir.path().join("status.json");
+        let mut held: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        held["agent"]["install"] = json!({ "fence": 4, "durable": true });
+        held["runner"] = json!({
+            "schema": 1, "fence": 4, "finished_at": "2026-11-17T00:00:00Z",
+            "outcome": { "state": "failed", "code": "update_runner_timeout",
+                         "message": "gave up waiting for BroScribe to quit; nothing was replaced" },
+        });
+        let mut handing_off = held.clone();
+        handing_off["handed_off"] = json!({ "kind": "install" });
+        std::fs::write(&status_path, handing_off.to_string()).unwrap();
+        // What `update status` reads once recovery discarded the stage and
+        // released the admission.
+        let mut recovered = held.clone();
+        recovered["update"] = json!({ "state": "idle" });
+        recovered["agent"]["install"] = Value::Null;
+        recovered["runner"] = Value::Null;
+        std::fs::write(dir.path().join("recovered.json"), recovered.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("recover.sh"),
+            "cp \"$dir/recovered.json\" \"$dir/status.json\"\n\
+             echo '{\"state\":\"discarded_staged\",\"admission\":{\"released\":4}}'\n",
+        )
+        .unwrap();
+        cx.update(gpui::init);
+        let (view, cx) = cx.add_window_view(move |_, cx| UpdateView::new(cli, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1400.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // An active hand-off is never bypassed.
+        assert!(cx.debug_bounds("updates-release").is_none());
+        view.update(cx, |this, cx| {
+            let snapshot = this.snapshot().expect("the state was read");
+            assert!(snapshot.admission_held && snapshot.handed_off);
+            assert!(nodes(this, cx).iter().all(|(id, ..)| id != "updates-held"));
+        });
+
+        std::fs::write(&status_path, held.to_string()).unwrap();
+        view.update(cx, |this, cx| this.refresh(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(cx, |this, cx| {
+            let snapshot = this.snapshot().expect("the state was read");
+            assert_eq!(snapshot.state, UpdateState::Staged(exact(10, 11)));
+            assert!(snapshot.admission_held && !snapshot.handed_off);
+            let shown = nodes(this, cx);
+            assert_eq!(
+                UpdateHold::of(snapshot),
+                Some(UpdateHold::Held { handed_off: false })
+            );
+            let (_, _, runner, _) = find(&shown, "updates-runner");
+            assert!(runner.starts_with("The update did not finish"), "{runner}");
+        });
+        let install = cx
+            .debug_bounds("updates-install")
+            .expect("Install is shown");
+        cx.simulate_click(install.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.update(cx, |this, cx| {
+            // Also asked directly: no confirmation while the hold stands.
+            this.request_install(cx);
+            assert_eq!(this.phase(), &Phase::Ready);
+            assert_eq!(this.pending(), None);
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let finish = cx
+            .debug_bounds("updates-release")
+            .expect("Finish recovery is shown");
+        cx.simulate_click(finish.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(cx, |this, cx| {
+            assert_eq!(this.phase(), &Phase::Ready);
+            assert_eq!(
+                this.message(),
+                Some(&(false, "Recovery finished.".to_owned()))
+            );
+            let snapshot = this.snapshot().expect("read again after recovering");
+            assert_eq!(snapshot.state, UpdateState::Idle);
+            assert!(!snapshot.admission_held, "the admission was released");
+            assert_eq!(snapshot.runner, None);
+            assert!(nodes(this, cx).iter().all(|(id, ..)| id != "updates-held"));
+        });
+        assert!(cx.debug_bounds("updates-release").is_none());
+        assert_eq!(ran(dir.path(), "update recover"), 1);
+        assert_eq!(ran(dir.path(), "update install"), 0, "no install was sent");
+        assert_eq!(ran(dir.path(), "update discard"), 0);
+    }
+    #[cfg(unix)]
+    #[gpui::test]
+    fn finish_recovery_explains_a_hold_left_by_a_stopped_agent(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) =
+            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let path = dir.path().join("status.json");
+        let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        status["agent"]["install"] = json!({"fence": 4, "durable": true});
+        std::fs::write(&path, status.to_string()).unwrap();
+        let mut offline = status.clone();
+        offline["agent"]["running"] = json!(false);
+        std::fs::write(dir.path().join("offline.json"), offline.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("recover.sh"),
+            r#"cp "$dir/offline.json" "$dir/status.json"
+echo '{"state":"clean","admission":{"agent":"not_running"}}'"#,
+        )
+        .unwrap();
+        let view = cx.update(|cx| UpdateView::shared(&state, cx));
+        cx.run_until_parked();
+
+        view.update(cx, |view, cx| view.recover(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.phase(), &Phase::Ready);
+            let (error, message) = view.message().unwrap();
+            assert!(*error);
+            assert_eq!(message, "Start BroScribe Agent to finish recovery.");
+            assert!(view.snapshot().unwrap().admission_held);
+            assert!(view.notices.read(cx).holding());
+        });
+        assert_eq!(ran(dir.path(), "update recover"), 1);
+
+        std::fs::write(&path, status.to_string()).unwrap();
+        cx.update(|cx| admission_changed(true, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.snapshot().unwrap().agent_running, Some(true));
+            assert_eq!(view.message(), None);
+            let banner = view.banner_state(cx).unwrap();
+            assert_eq!(banner.hold, Some(UpdateHold::Held { handed_off: false }));
+            assert!(banner.enabled);
+            assert_eq!(banner.message, None);
+        });
+
+        cx.update(gpui::init);
+        let cx = render_updates(&view, cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let finish = cx
+            .debug_bounds("updates-release")
+            .expect("Finish recovery is still shown");
+        status["agent"]["install"] = Value::Null;
+        std::fs::write(dir.path().join("recovered.json"), status.to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("recover.sh"),
+            r#"cp "$dir/recovered.json" "$dir/status.json"
+echo '{"state":"clean","admission":{"released":4}}'"#,
+        )
+        .unwrap();
+        cx.simulate_click(finish.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(ran(dir.path(), "update recover"), 2);
+    }
+
+    #[cfg(unix)]
+    fn modal_window(
+        cx: &mut gpui::TestAppContext,
+        cli: CliRunner,
+    ) -> (Entity<UpdateView>, &mut gpui::VisualTestContext) {
+        cx.update(gpui::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let updates = cx.new(|cx| UpdateView::new(cli, cx));
+            view = Some(updates.clone());
+            gpui::component::Root::new(updates, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(770.), gpui::px(960.)));
+        (view.unwrap(), cx)
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn update_facts_automatic_switch_and_admin_command_are_actionable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::a11y_tree::draw_and_read;
+
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| ui_state::install(dir.path(), cx));
+        let cli = synthetic_cli(dir.path());
+        let status = dir.path().join("status.json");
+        let (view, cx) = modal_window(cx, cli);
+        let tree = cx.update(draw_and_read);
+        assert_eq!(
+            tree.nodes[tree.find("updates-version")].name,
+            "Version: BroScribe 1.2.0 (build 10)"
+        );
+        assert_eq!(
+            tree.nodes[tree.find("updates-last-checked")].name,
+            "Last checked: Not checked yet"
+        );
+        assert_eq!(tree.nodes[tree.find("updates-auto")].role, "Switch");
+        let pos = cx.debug_bounds("updates-auto").unwrap().center();
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            ran(
+                dir.path(),
+                "settings set --enabled false --expect-revision 3"
+            ),
+            1
+        );
+
+        let result = json!({"state": "available", "version": "1.3.0", "build": 11,
+            "target": "aarch64-apple-darwin", "size": 1024, "installed": identity(10),
+            "release_notes": "Synthetic change in this release."});
+        let check = dir.path().join("check.sh");
+        std::fs::write(&check, format!("echo '{result}'")).unwrap();
+        let pos = cx.debug_bounds("updates-check").unwrap().center();
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let tree = cx.update(draw_and_read);
+        let checked_at = view.read_with(cx, |this, cx| this.notices.read(cx).checked_at.unwrap());
+        let saved_attempt = || {
+            ui_state::UiState::load(&dir.path().join("ui-state.json"))
+                .update_notices
+                .last_attempt
+                .unwrap()
+        };
+        assert_eq!(saved_attempt().at, checked_at.to_utc());
+        assert!(!saved_attempt().failed);
+        assert_eq!(
+            tree.nodes[tree.find("updates-last-checked")].name,
+            format!(
+                "Last checked: {}",
+                crate::ui::format::local_date_time(&checked_at)
+            )
+        );
+        assert_eq!(
+            tree.nodes[tree.find("updates-release-notes")].name,
+            "Synthetic change in this release."
+        );
+
+        std::fs::write(
+            &check,
+            r#"echo '{"error":{"code":"network","message":"synthetic outage"}}'; exit 1"#,
+        )
+        .unwrap();
+        view.update(cx, |this, cx| this.check_for_updates(cx));
+        cx.run_until_parked();
+        assert!(saved_attempt().failed);
+        let tree = cx.update(draw_and_read);
+        assert_eq!(tree.nodes[tree.find("updates-last-check")].role, "Alert");
+
+        std::fs::write(&status, json!({"update": {"state": "off"}}).to_string()).unwrap();
+        view.update(cx, |this, cx| this.refresh(cx));
+        cx.run_until_parked();
+        let tree = cx.update(draw_and_read);
+        assert!(
+            tree.nodes[tree.find("updates-not-configured")]
+                .name
+                .contains("can't check for new versions")
+        );
+        assert!(
+            tree.nodes
+                .iter()
+                .all(|node| !node.name.contains(ADMIN_COMMAND))
+        );
+        let pos = cx.debug_bounds("updates-admin").unwrap().center();
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        cx.update(draw_and_read);
+        let pos = cx.debug_bounds("updates-admin-copy").unwrap().center();
+        cx.simulate_click(pos, gpui::Modifiers::none());
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(ADMIN_COMMAND)
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn install_and_rollback_are_modal_and_cancel_restores_focus(cx: &mut gpui::TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        set_pending(dir.path(), staged(10, 11), "11");
+        let (view, cx) = modal_window(cx, cli);
+        for (button, title) in [
+            ("updates-install", "Install BroScribe 1.2.0 (build 11)?"),
+            (
+                "updates-rollback",
+                "Roll back to BroScribe 1.2.0 (build 10)?",
+            ),
+        ] {
+            cx.update(draw_and_read);
+            let bounds = cx.debug_bounds(button).unwrap();
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            let tree = cx.update(draw_and_read);
+            let dialog = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "AlertDialog")
+                .unwrap();
+            assert_eq!(dialog.name, title);
+            assert!(tree.nodes[tree.find("updates-restart-warning")].role == "Alert");
+            assert!(tree.find("updates-restart-warning") < tree.find("updates-replacement"));
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(ran(dir.path(), "update install"), 0);
+            assert_eq!(ran(dir.path(), "update rollback"), 0);
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let expected = view.read(cx);
+                let expected = if button == "updates-install" {
+                    &expected.install_focus
+                } else {
+                    &expected.rollback_focus
+                };
+                assert!(expected.is_focused(window));
+            });
+            set_pending(
+                dir.path(),
+                json!({"state":"awaiting_confirmation", "from":identity(10), "to":identity(11), "signer":signer()}),
+                "11",
+            );
+            view.update(cx, |this, cx| this.refresh(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn all_update_holds_reach_the_shell_and_keep_releases_the_shared_step(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::a11y_tree::draw_and_read;
+
+        struct BannerHost(Entity<UpdateView>);
+        impl Render for BannerHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                UpdateBanner(self.0.clone())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli = synthetic_cli(dir.path());
+        let install = json!({"fence": 4, "durable": true});
+        let status_path = dir.path().join("status.json");
+        let status = |update: Value, install: Value| {
+            json!({
+            "update": update, "agent": {"install": install, "running": true}, "installed": identity(11)
+        }).to_string()
+        };
+        let waiting = json!({"state":"awaiting_confirmation", "from":identity(10), "to":identity(11), "signer":signer()});
+        let interrupted = json!({"state":"interrupted", "from":identity(10), "to":identity(11)});
+        std::fs::write(&status_path, status(interrupted.clone(), install.clone())).unwrap();
+        cx.update(gpui::init);
+        let view = cx.new(|cx| UpdateView::new(cli, cx));
+        let observe = view.clone();
+        let (_, cx) = cx.add_window_view(move |_, cx| {
+            cx.observe(&observe, |_, _, cx| cx.notify()).detach();
+            BannerHost(observe)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(770.), gpui::px(420.)));
+        cx.run_until_parked();
+
+        for (state, expected) in [
+            (interrupted, "An update didn't finish."),
+            (json!({"state":"idle"}), "An update step didn't finish"),
+            (waiting, "BroScribe 1.2.0 is installed."),
+        ] {
+            std::fs::write(&status_path, status(state, install.clone())).unwrap();
+            view.update(cx, |this, cx| this.refresh(cx));
+            cx.run_until_parked();
+            let tree = cx.update(draw_and_read);
+            let banner = &tree.nodes[tree.find("main-update-hold")];
+            assert_eq!(banner.role, "Status");
+            assert!(banner.name.starts_with(expected), "{}", banner.name);
+            assert!(cx.update(|_, cx| crate::menu::update_waiting(cx)));
+            assert_ne!(
+                cx.update(|_, cx| UpdateNotices::current(cx).unwrap().menu_state(false)),
+                crate::menu::UpdateMenu::Check
+            );
+        }
+        std::fs::write(
+            dir.path().join("ready.json"),
+            status(json!({"state":"idle"}), Value::Null),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("confirm.sh"),
+            r#"cat "$dir/ready.json" > "$dir/status.json"; echo '{"state":"confirmed"}'"#,
+        )
+        .unwrap();
+        let keep = cx.debug_bounds("updates-keep").unwrap();
+        cx.simulate_click(keep.center(), gpui::Modifiers::none());
+        view.update(cx, |this, cx| this.keep(cx));
+        cx.run_until_parked();
+        let tree = cx.update(draw_and_read);
+        assert_eq!(
+            tree.nodes[tree.find("main-update-message")].name,
+            "BroScribe 1.2.0 is kept. Recording is available again."
+        );
+        assert!(!cx.update(|_, cx| crate::menu::update_waiting(cx)));
+        assert_eq!(ran(dir.path(), "update confirm"), 1);
+
+        // The confirmation does not stay forever: Dismiss closes it.
+        let dismiss = cx.debug_bounds("main-update-dismiss").unwrap();
+        cx.simulate_click(dismiss.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let tree = cx.update(draw_and_read);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.contains("is kept. Recording is available again."))
+        );
+        assert!(cx.debug_bounds("main-update-dismiss").is_none());
+        assert!(view.read_with(cx, |this, cx| this.banner_state(cx).is_none()));
+    }
+}

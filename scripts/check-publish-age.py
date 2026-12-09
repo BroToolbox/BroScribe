@@ -6,6 +6,11 @@ keeps whatever is already in Cargo.lock, including versions yanked later. This
 script checks every locked crates.io package against its publish time and yank
 state in the crates.io sparse index, and rejects git and unknown sources.
 
+The checked-in publish-age-exceptions.toml lists owner-approved exceptions
+to the age check by exact crate and version, with a reason, approver and
+expiration timestamp. Yanked versions still fail. Remove expired entries
+from the file, even if the corresponding version is no longer locked.
+
 For each problem it suggests a `cargo update --precise` version only when that
 version is old enough, not yanked, a release (unless the locked version is a
 prerelease itself), and satisfies every requirement the dependents in the lock
@@ -50,6 +55,7 @@ CRATES_IO_SOURCES = (
     "sparse+https://index.crates.io/",
 )
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies")
+EXCEPTIONS_FILE = Path(__file__).with_name("publish-age-exceptions.toml")
 
 
 class CheckError(Exception):
@@ -353,7 +359,33 @@ def suggestion(name: str, version: str, entries: dict, cutoff: datetime,
     return f"; no old-enough, unyanked release satisfies its dependents{reason}; pin the dependent crate lower"
 
 
-def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> tuple[list[str], int]:
+def read_age_exceptions() -> dict[tuple[str, str], datetime]:
+    try:
+        config = tomllib.loads(EXCEPTIONS_FILE.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise CheckError(f"cannot read {EXCEPTIONS_FILE}: {error}") from None
+    entries = config.get("exception", [])
+    if not isinstance(entries, list):
+        raise CheckError(f"{EXCEPTIONS_FILE}: expected [[exception]] tables")
+    exceptions = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or any(
+            not isinstance(entry.get(field), str) or not entry[field].strip()
+            for field in ("crate", "version", "reason", "approved_by")
+        ):
+            raise CheckError(f"{EXCEPTIONS_FILE}: each exception needs crate, version, reason and approved_by")
+        key = entry["crate"], entry["version"]
+        Version.parse(key[1])
+        until = entry.get("until")
+        if not isinstance(until, datetime) or until.tzinfo is None:
+            raise CheckError(f"{EXCEPTIONS_FILE}: {' '.join(key)} needs an until timestamp with a time zone")
+        if key in exceptions:
+            raise CheckError(f"{EXCEPTIONS_FILE}: duplicate exception for {' '.join(key)}")
+        exceptions[key] = until
+    return exceptions
+
+
+def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> tuple[list[str], int, list[str]]:
     try:
         lock = tomllib.loads(lockfile.read_text())
     except (OSError, tomllib.TOMLDecodeError) as error:
@@ -362,6 +394,15 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
     cutoff = now - timedelta(days=min_age_days)
 
     problems: list[str] = []
+    applied: list[str] = []
+    active_exceptions = {}
+    for key, until in read_age_exceptions().items():
+        if now >= until:
+            problems.append(f"{' '.join(key)}: publish-age exception expired at {until.isoformat()}. "
+                            f"Remove the entry from {EXCEPTIONS_FILE.name}.")
+        else:
+            active_exceptions[key] = until
+
     registry = []
     for pkg in packages:
         source = pkg.get("source")
@@ -392,8 +433,13 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
             continue
         when = published(entry)
         too_new = when is not None and when > cutoff
-        if not entry.get("yanked") and not too_new:
-            continue
+        if not entry.get("yanked"):
+            if not too_new:
+                continue
+            until = active_exceptions.get((name, version))
+            if until is not None:
+                applied.append(f"{name} {version} (until {until.isoformat()})")
+                continue
         requirements = dependent_requirements(name, version, packages, index_entries, versions_by_name, members)
         if entry.get("yanked"):
             problems.append(f"{name} {version}: yanked from crates.io"
@@ -402,7 +448,7 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
             problems.append(f"{name} {version}: published {when:%Y-%m-%d %H:%M} UTC, younger than "
                             f"{min_age_days:g} days"
                             + suggestion(name, version, entries, cutoff, requirements, yanked=False))
-    return problems, len(registry)
+    return problems, len(registry), applied
 
 
 def parse_now(text: str | None) -> datetime:
@@ -429,8 +475,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--min-age-days must not be negative")
 
     try:
-        problems, checked = check(args.lockfile, args.min_age_days, parse_now(args.now),
-                                  Index(args.index_dir, args.offline))
+        problems, checked, applied = check(args.lockfile, args.min_age_days, parse_now(args.now),
+                                           Index(args.index_dir, args.offline))
     except CheckError as error:
         print(f"check-publish-age: {error}", file=sys.stderr)
         return 2
@@ -439,7 +485,13 @@ def main(argv: list[str] | None = None) -> int:
         for line in problems:
             print(f"  {line}")
         return 1
-    print(f"ok: {checked} crates.io packages, all at least {args.min_age_days:g} days old and not yanked")
+    if applied:
+        print(f"ok: {checked} crates.io packages, age check passed with "
+              f"{len(applied)} approved exception(s), none yanked")
+        for label in applied:
+            print(f"  {label}")
+    else:
+        print(f"ok: {checked} crates.io packages, all at least {args.min_age_days:g} days old and not yanked")
     return 0
 
 

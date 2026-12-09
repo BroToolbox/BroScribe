@@ -1,0 +1,410 @@
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::mpsc::{self, RecvTimeoutError};
+
+use broscribe_core::activity::{self, ActivityItem, ActivitySnapshot};
+use broscribe_core::process::ProcessProbe;
+use broscribe_core::{Error, Library, Result, schema::now};
+use broscribe_ipc::{Call, DaemonState, StoppedRecordingState};
+use broscribe_platform::LibraryWatcher;
+use broscribe_platform_native::NativePlatform;
+use serde_json::json;
+
+use crate::Ctx;
+
+pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let cli = ctx.cli_hint(Some(&config));
+    let probe = ctx.deps.process.as_ref();
+    let data_dir = ctx.data_dir().to_path_buf();
+    let read = || snapshot(&lib, probe, &data_dir);
+    if !watch {
+        let ActivitySnapshot {
+            items,
+            cleanup_details,
+            ..
+        } = read()?;
+        // The paths Copy details gives in the app; `--watch` stays without them.
+        let details: BTreeMap<_, _> = cleanup_details
+            .into_iter()
+            .filter(|(_, details)| !details.text.is_empty())
+            .map(|(id, details)| (id, details.text))
+            .collect();
+        let library_fp = super::library_fingerprint(lib.root());
+        return ctx.emit(json!({ "items": items, "details": details }), |out| {
+            write_items(out, &items, &details, &cli, &library_fp)
+        });
+    }
+    watch_items(
+        &lib,
+        &*NativePlatform::library_watcher(),
+        read,
+        ctx.json,
+        ctx.out,
+        &cli,
+    )
+}
+
+fn snapshot(lib: &Library, probe: &dyn ProcessProbe, data_dir: &Path) -> Result<ActivitySnapshot> {
+    let mut retryable = None;
+    activity::snapshot_with_recording_retries(lib, probe, now(), |session| {
+        retryable
+            .get_or_insert_with(|| {
+                let state = super::daemon::optional_call(data_dir, Call::Status)
+                    .ok()
+                    .flatten()
+                    .and_then(|value| serde_json::from_value(value).ok());
+                retryable_recordings(lib.root(), state)
+            })
+            .contains(session)
+    })
+}
+
+fn retryable_recordings(library: &Path, state: Option<DaemonState>) -> HashSet<String> {
+    let Some(state) = state.filter(|state| crate::mcp::check_agent_library(library, state).is_ok())
+    else {
+        return HashSet::new();
+    };
+    state
+        .stopped
+        .into_iter()
+        .filter(|recording| {
+            matches!(recording.state, StoppedRecordingState::Failed { .. })
+                && !state
+                    .journal_issues
+                    .iter()
+                    .any(|issue| issue.session_id == recording.session_id)
+        })
+        .map(|recording| recording.session_id)
+        .collect()
+}
+
+fn watch_items(
+    lib: &Library,
+    watcher: &dyn LibraryWatcher,
+    mut read: impl FnMut() -> Result<ActivitySnapshot>,
+    json: bool,
+    out: &mut dyn Write,
+    cli: &str,
+) -> Result<()> {
+    // Subscribe before reading the queue so changes concurrent with the
+    // first snapshot are seen. Coalesce bursts into one outstanding refresh.
+    let (wake, wakeups) = mpsc::sync_channel(1);
+    let changed = move |_| {
+        let _ = wake.try_send(());
+    };
+    let _watch = watcher.watch(lib.root(), Box::new(changed.clone()))?;
+    let _profile = lib
+        .cleanup_data_dir()
+        .filter(|dir| dir.is_dir())
+        .map(|dir| watcher.watch(dir, Box::new(changed)))
+        .transpose()?;
+    let library_fp = super::library_fingerprint(lib.root());
+    let mut shown = None;
+    loop {
+        let ActivitySnapshot {
+            items,
+            next_lease_check,
+            ..
+        } = read()?;
+        if shown.as_ref() != Some(&items) {
+            let written = if json {
+                writeln!(out, "{}", json!({ "items": items }))
+            } else {
+                write_items(out, &items, &BTreeMap::new(), cli, &library_fp)
+            };
+            match written.and_then(|()| out.flush()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(Error::io("writing activity", e)),
+            }
+        }
+        let expiry = items
+            .iter()
+            .filter_map(|item| item.expires_at)
+            .chain(next_lease_check)
+            .min();
+        shown = Some(items);
+        // A completion or a worker lease can expire with no further writes.
+        let wake = if let Some(at) = expiry {
+            let wait = at.signed_duration_since(now()).to_std().unwrap_or_default();
+            wakeups.recv_timeout(wait)
+        } else {
+            wakeups.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        if wake == Err(RecvTimeoutError::Disconnected) {
+            return Ok(());
+        }
+    }
+}
+
+fn write_items(
+    out: &mut dyn Write,
+    items: &[ActivityItem],
+    details: &BTreeMap<String, String>,
+    cli: &str,
+    library_fp: &str,
+) -> io::Result<()> {
+    if items.is_empty() {
+        return writeln!(out, "No background activity.");
+    }
+    for item in items {
+        write!(out, "{}  {}", item.id, item.label)?;
+        if let Some(meeting) = &item.meeting {
+            write!(out, " · {}", meeting.title)?;
+        }
+        writeln!(out, " · {}", item.progress.words)?;
+        for line in details
+            .get(&item.id)
+            .into_iter()
+            .flat_map(|text| text.lines())
+        {
+            writeln!(out, "  {line}")?;
+        }
+        for action in &item.actions {
+            if let Some(command) = &action.command {
+                let args: Vec<&str> = command.iter().map(String::as_str).collect();
+                let line = if matches!(args.as_slice(), ["cleanup", "dismiss" | "retry", ..]) {
+                    super::format_bound_removal_command(cli, library_fp, &args)
+                } else {
+                    format!("{cli} {}", args.join(" "))
+                };
+                writeln!(out, "  {line}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use broscribe_core::MeetingId;
+    use broscribe_core::activity::ActivityVerb;
+    use broscribe_core::config::Config;
+    use broscribe_core::queue::{IMPORT_KIND, JOB_JSON, MAX_ATTEMPTS, Queue};
+    use broscribe_core::schema::{
+        Handling, Meeting, ProcessingStatus, Recording, RecordingState, RetentionOverride, Source,
+    };
+    use broscribe_pipeline::retention::{self, RetentionOptions};
+    use broscribe_platform::fakes::{FakeLibraryWatcher, FakeProcessProbe};
+
+    use super::*;
+
+    #[test]
+    fn watch_emits_a_snapshot_then_a_filesystem_driven_update() {
+        struct Pipe<'a> {
+            lib: &'a Library,
+            watcher: &'a FakeLibraryWatcher,
+            bytes: Vec<u8>,
+            flushed: bool,
+        }
+
+        impl Write for Pipe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.flushed {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.flushed = true;
+                let queue = Queue::open(self.lib.root()).unwrap();
+                let job = self
+                    .lib
+                    .write(|tx| {
+                        queue.enqueue(
+                            tx,
+                            IMPORT_KIND,
+                            "synthetic",
+                            json!({"path": "synthetic.wav"}),
+                        )
+                    })
+                    .unwrap();
+                let record = queue.job_dir(&job).join(broscribe_core::queue::JOB_JSON);
+                assert_eq!(self.watcher.trigger(self.lib.root(), vec![record]), 1);
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let watcher = FakeLibraryWatcher::default();
+        let mut pipe = Pipe {
+            lib: &lib,
+            watcher: &watcher,
+            bytes: Vec::new(),
+            flushed: false,
+        };
+        let probe = FakeProcessProbe::new(1);
+        watch_items(
+            &lib,
+            &watcher,
+            || activity::snapshot(&lib, &probe, now()),
+            true,
+            &mut pipe,
+            "broscribe",
+        )
+        .unwrap();
+        let lines: Vec<serde_json::Value> = String::from_utf8(pipe.bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], json!({"items": []}));
+        assert_eq!(lines[1]["items"][0]["state"], "queued");
+        assert_eq!(lines[1]["items"][0]["label"], "Importing synthetic.wav");
+        assert_eq!(watcher.active(), 0);
+    }
+
+    #[test]
+    fn watch_rechecks_a_dead_worker_without_a_filesystem_event() {
+        struct Pipe<'a> {
+            probe: &'a FakeProcessProbe,
+            bytes: Vec<u8>,
+            flushed: bool,
+        }
+
+        impl Write for Pipe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.flushed {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.flushed = true;
+                self.probe.set_alive(self.probe.current_pid(), false);
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let watcher = FakeLibraryWatcher::default();
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = FakeProcessProbe::new(1);
+        let id = lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, "synthetic", json!({})))
+            .unwrap();
+        // Leave the recorded lease in place without a heartbeat.
+        drop(queue.claim(&lib, &id, &probe).unwrap().unwrap());
+        let mut job = queue.get(&id).unwrap();
+        let stale_after = chrono::TimeDelta::from_std(queue.stale_after()).unwrap();
+        job.lease.as_mut().unwrap().renewed_at =
+            now() - stale_after + chrono::TimeDelta::seconds(1);
+        let path = queue.job_dir(&id).join(JOB_JSON);
+        let before = serde_json::to_vec(&job).unwrap();
+        std::fs::write(&path, &before).unwrap();
+
+        let mut pipe = Pipe {
+            probe: &probe,
+            bytes: Vec::new(),
+            flushed: false,
+        };
+        std::thread::scope(|scope| {
+            let (done, finished) = mpsc::channel();
+            let (lib, watcher, wake_path) = (&lib, &watcher, path.clone());
+            let watchdog = scope.spawn(move || {
+                if finished.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    return true;
+                }
+                // Wake a regressed watcher so the test can fail without hanging.
+                watcher.trigger(lib.root(), vec![wake_path]);
+                false
+            });
+            let result = watch_items(
+                lib,
+                watcher,
+                || activity::snapshot(lib, &probe, now()),
+                true,
+                &mut pipe,
+                "broscribe",
+            );
+            let _ = done.send(());
+            assert!(watchdog.join().unwrap(), "watch missed the lease expiry");
+            result.unwrap();
+        });
+        let rows: Vec<serde_json::Value> = String::from_utf8(pipe.bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["items"][0]["state"], "running");
+        assert_eq!(rows[1]["items"][0]["state"], "queued");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn playback_retry_disappears_after_retention_deletes_the_recording() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let mut meeting = Meeting::new(
+            MeetingId::parse("m-123abc").unwrap(),
+            Source::Recording,
+            now(),
+        );
+        meeting.processing.status = ProcessingStatus::Done;
+        let sha256 = broscribe_core::schema::sha256_hex(b"fake");
+        meeting.recording = Some(Recording {
+            state: RecordingState::Available,
+            handling: Handling::Copy,
+            path: "recording.m4a".into(),
+            original_path: None,
+            sha256: sha256.clone(),
+            bytes: 4,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: Some(RetentionOverride::DeleteNow),
+            delete_after: None,
+        });
+        let path = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                Ok(dir.join("recording.m4a"))
+            })
+            .unwrap();
+        std::fs::write(&path, b"fake").unwrap();
+        broscribe_core::ledger::Store::library(lib.root())
+            .record(
+                &broscribe_core::ledger::Owner::Meeting(meeting.id.clone()),
+                &path,
+                broscribe_core::ledger::Kind::Recording,
+            )
+            .unwrap();
+        let id = broscribe_core::ops::enqueue_playback_cache(&lib, &meeting.id, &sha256).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = FakeProcessProbe::new(1);
+        for _ in 0..MAX_ATTEMPTS {
+            let lease = queue.claim(&lib, &id, &probe).unwrap().unwrap();
+            lease.fail(&lib, "synthetic failure").unwrap();
+            lease.release(&lib).unwrap();
+        }
+        let verbs = || {
+            activity::snapshot(&lib, &probe, now()).unwrap().items[0]
+                .actions
+                .iter()
+                .map(|action| action.verb)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(verbs(), [ActivityVerb::Retry, ActivityVerb::Open]);
+        let report = retention::apply(
+            &lib,
+            &Config::default(),
+            &probe,
+            &RetentionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.deleted.len(), 1);
+        assert!(!path.exists());
+        assert_eq!(verbs(), [ActivityVerb::Open]);
+    }
+}

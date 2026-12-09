@@ -1,11 +1,14 @@
 //! The toolbar's recording requests and the small snapshot it paints.
-use broscribe_ipc::{Call, RecordingStatus, StoppedRecordingState};
-use gpui::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use std::time::{Duration, Instant};
+
+use crate::ui::kit::Button;
+use broscribe_ipc::{Call, CaptureWarning, DiskLevel, RecordingStatus, StoppedRecordingState};
+use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, Entity, IntoElement, ParentElement as _, Render, Role, Styled as _, Subscription,
-    Window, div, px,
+    App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, SharedString, Styled as _, Subscription, Task, Window, div,
 };
 
 use crate::daemon::{DaemonClient, agent_error_text};
@@ -14,14 +17,16 @@ use crate::launch::{AgentStartStatus, AgentStarter};
 use crate::menu::{BeginRecording, PauseOrResumeRecording, ShowRecordingControls};
 use crate::state::{AppEvent, AppState};
 
-use super::{assets, brand, format, icons, kit, text_line};
+use super::{assets, format, icons, kit, text_line};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Snapshot {
     connected: bool,
     connecting: bool,
+    start_pending: bool,
     incompatible_agent: Option<Option<u32>>,
     active: Option<(String, RecordingStatus)>,
+    disk_alert: Option<&'static str>,
     saving: Option<(String, String)>,
     automatic_save: Option<u64>,
     access: broscribe_ipc::CaptureAccess,
@@ -45,17 +50,35 @@ impl Snapshot {
                     }
                     StoppedRecordingState::Retrying { .. } => "Waiting to finish saving".into(),
                     StoppedRecordingState::Failed { .. } => "Couldn't save recording".into(),
-                    StoppedRecordingState::Discarding => {
+                    StoppedRecordingState::Discarding { .. } => {
                         unreachable!("excluded by is_pending_save")
                     }
                 };
                 (recording.session_id.clone(), text)
             });
+        let level = panel
+            .recording
+            .as_ref()
+            .and_then(|r| r.health.disk)
+            .map(|disk| disk.level);
+        let disk_alert = if matches!(level, Some(DiskLevel::Low)) {
+            crate::views::panel::disk_alert_text(DiskLevel::Low)
+        } else if matches!(level, Some(DiskLevel::Warning))
+            || panel
+                .capture_warnings()
+                .any(|warning| matches!(warning, CaptureWarning::DiskLow { .. }))
+        {
+            crate::views::panel::disk_alert_text(DiskLevel::Warning)
+        } else {
+            None
+        };
         Self {
             connected: daemon.connected,
             connecting: daemon.connecting,
+            start_pending: daemon.record_start_pending(),
             incompatible_agent: daemon.incompatible_agent,
             access: panel.access,
+            disk_alert,
             active: panel
                 .recording
                 .as_ref()
@@ -73,12 +96,118 @@ impl Snapshot {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct CaptureTime {
+    active: Option<(String, RecordingStatus)>,
+    seconds: u64,
+}
+
+/// The elapsed display shares the panel's monotonic clock. Only the two
+/// small recording views subscribe to it, and the timer stops on pause.
+struct CaptureClock {
+    time: CaptureTime,
+    daemon: Option<Entity<DaemonClient>>,
+    tick: Option<Task<()>>,
+}
+
+impl CaptureClock {
+    fn sync(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+        let active = snapshot.active.as_ref().filter(|_| snapshot.connected);
+        let phase = active.map(|(_, phase)| *phase);
+        let time = CaptureTime {
+            active: active.cloned(),
+            seconds: self.seconds(cx),
+        };
+        if self.time != time {
+            self.time = time;
+            cx.notify();
+        }
+        if phase != Some(RecordingStatus::Recording) {
+            self.tick = None;
+        } else if self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |clock, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if clock
+                        .update(cx, |clock, cx| {
+                            let seconds = clock.seconds(cx);
+                            if seconds != clock.time.seconds {
+                                clock.time.seconds = seconds;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    fn seconds(&self, cx: &App) -> u64 {
+        self.daemon.as_ref().map_or(0, |daemon| {
+            daemon.read(cx).panel.elapsed_s(Instant::now()) as u64
+        })
+    }
+
+    fn display(&self) -> String {
+        format::format_clock(self.time.seconds as f64)
+    }
+}
+
+pub(super) struct SidebarRecording {
+    clock: Entity<CaptureClock>,
+    _clock: Subscription,
+}
+
+impl SidebarRecording {
+    pub(super) fn new(control: &Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let clock = control.read(cx).clock.clone();
+        let watch = cx.observe(&clock, |_, _, cx| cx.notify());
+        Self {
+            clock,
+            _clock: watch,
+        }
+    }
+}
+
+impl Render for SidebarRecording {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clock = self.clock.read(cx);
+        div().flex_none().children(
+            clock
+                .time
+                .active
+                .as_ref()
+                .filter(|(_, status)| *status == RecordingStatus::Recording)
+                .map(|(session, _)| {
+                    let label = format!("Recording · {}", clock.display());
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-controls-{session}-recording"
+                        )))
+                        .child(open_controls(
+                            Button::new("sidebar-recording")
+                                .ghost()
+                                .flex_none()
+                                .accessibility_label(format!("{label} · show recording controls"))
+                                .child(kit::record_dot(false, false, cx))
+                                .child(label),
+                        ))
+                }),
+        )
+    }
+}
+
 pub(super) struct RecordControl {
     state: Entity<AppState>,
+    pub(super) focus: FocusHandle,
     daemon: Option<Entity<DaemonClient>>,
     agent: Option<Entity<AgentStarter>>,
     agent_status: AgentStartStatus,
     snapshot: Snapshot,
+    clock: Entity<CaptureClock>,
     pending: bool,
     failure: Option<String>,
     start_refusal: Option<crate::daemon::StartRefusal>,
@@ -91,12 +220,18 @@ impl RecordControl {
         let update_status = crate::views::update::UpdateNotices::observe_hold(cx);
         let daemon = state.read(cx).daemon().cloned();
         let agent = state.read(cx).agent_starter();
-        let mut subscriptions = Vec::new();
+        let clock = cx.new(|_| CaptureClock {
+            time: CaptureTime::default(),
+            daemon: daemon.clone(),
+            tick: None,
+        });
+        let mut subscriptions = vec![cx.observe(&clock, |_, _, cx| cx.notify())];
         let mut snapshot = Snapshot::default();
         if let Some(daemon) = &daemon {
             snapshot = Snapshot::read(daemon.read(cx));
             subscriptions.push(cx.observe(daemon, |this, daemon, cx| {
-                let snapshot = Snapshot::read(daemon.read(cx));
+                let peer = daemon.read(cx);
+                let snapshot = Snapshot::read(peer);
                 if snapshot != this.snapshot {
                     if snapshot.session() != this.snapshot.session() {
                         this.failure = None;
@@ -105,6 +240,8 @@ impl RecordControl {
                     this.snapshot = snapshot;
                     cx.notify();
                 }
+                this.clock
+                    .update(cx, |clock, cx| clock.sync(&this.snapshot, cx));
             }));
         }
         let mut agent_status = AgentStartStatus::Idle;
@@ -118,12 +255,15 @@ impl RecordControl {
                 }
             }));
         }
+        clock.update(cx, |clock, cx| clock.sync(&snapshot, cx));
         Self {
             state,
+            focus: cx.focus_handle(),
             daemon,
             agent,
             agent_status,
             snapshot,
+            clock,
             pending: false,
             failure: None,
             start_refusal: None,
@@ -136,9 +276,109 @@ impl RecordControl {
         self.snapshot.active.is_some()
     }
 
+    fn unavailable_status(&self, cx: &App) -> AgentStartStatus {
+        let status = self
+            .agent
+            .as_ref()
+            .map_or(&self.agent_status, |agent| agent.read(cx).status());
+        self.daemon
+            .as_ref()
+            .and_then(|daemon| AgentStartStatus::unavailable(daemon.read(cx), status))
+            .unwrap_or_else(|| status.clone())
+    }
+
+    fn start_disabled_reason(&self, cx: &App) -> Option<String> {
+        if !self.snapshot.connected {
+            self.unavailable_status(cx).message()
+        } else if crate::menu::update_waiting(cx) {
+            Some(crate::views::update::RECORDING_HELD.to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn banners(&self, cx: &Context<Self>) -> Div {
+        let mut banners = div().flex().flex_col();
+        if !self.snapshot.connected {
+            let status = self.unavailable_status(cx);
+            if let Some(text) = status.message() {
+                let kind = if status.is_failure() {
+                    kit::StatusKind::Failed
+                } else if status.is_pending() {
+                    kit::StatusKind::Pending
+                } else {
+                    kit::StatusKind::Attention
+                };
+                banners = banners.child(
+                    kit::banner("toolbar-agent-status", kind, kind.role(), text, cx)
+                        .when_some(status.recovery(), |banner, action| {
+                            banner.child(
+                                Button::new("toolbar-start-recorder")
+                                    .outline()
+                                    .label(action.label(false))
+                                    .disabled(self.agent.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(agent) = &this.agent {
+                                            agent.update(cx, |agent, cx| {
+                                                agent.recover(cx);
+                                            });
+                                        }
+                                    })),
+                            )
+                        })
+                        .when(status.copy_details().is_some(), |banner| {
+                            banner.child(
+                                Button::new("toolbar-agent-details")
+                                    .ghost()
+                                    .label("Copy details")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(agent) = &this.agent {
+                                            agent.update(cx, |agent, cx| {
+                                                agent.copy_recovery_details(cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                        }),
+                );
+            }
+        } else {
+            if self.snapshot.active.is_none() {
+                banners = banners.children(kit::capture_access_warnings(
+                    self.snapshot.access,
+                    None,
+                    &self.state,
+                    cx,
+                ));
+            }
+            if let Some(text) = self.snapshot.disk_alert {
+                banners = banners.child(
+                    kit::banner(
+                        "main-disk-warning",
+                        kit::StatusKind::Attention,
+                        Role::Alert,
+                        text,
+                        cx,
+                    )
+                    .debug_selector(|| "main-disk-warning".into()),
+                );
+            }
+        }
+        banners
+    }
+
     #[cfg(test)]
     pub(super) fn mark_connected(&mut self, cx: &mut Context<Self>) {
         self.snapshot.connected = true;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_capture_for_test(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.snapshot.connected = true;
+        self.snapshot.active = active.then(|| ("synthetic".to_owned(), RecordingStatus::Recording));
+        self.clock
+            .update(cx, |clock, cx| clock.sync(&self.snapshot, cx));
         cx.notify();
     }
 
@@ -204,7 +444,13 @@ fn open_controls(button: Button) -> Button {
 
 impl Render for RecordControl {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut layout = div().flex().flex_wrap().items_center().gap_1().flex_none();
+        let mut layout = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .flex_none()
+            .max_w_full();
         let feedback = if let Some(text) = &self.failure {
             Some((kit::StatusKind::Failed, text.clone()))
         } else if self.pending {
@@ -217,83 +463,41 @@ impl Render for RecordControl {
         } else {
             None
         };
-        if !self.snapshot.connected {
-            let status = self
-                .agent
-                .as_ref()
-                .map_or(&self.agent_status, |agent| agent.read(cx).status());
-            let status = self
-                .daemon
-                .as_ref()
-                .and_then(|daemon| AgentStartStatus::unavailable(daemon.read(cx), status))
-                .unwrap_or_else(|| status.clone());
-            let text = status.message();
-            let is_failure = status.is_failure();
-            if let Some(action) = status.recovery() {
-                layout = layout.child(
-                    Button::new("toolbar-start-recorder")
-                        .outline()
-                        .label(action.label(false))
-                        .disabled(self.agent.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(agent) = &this.agent {
-                                agent.update(cx, |agent, cx| {
-                                    agent.recover(cx);
-                                });
-                            }
-                        })),
-                );
-            }
-            if status.copy_details().is_some() {
-                layout = layout.child(
-                    Button::new("toolbar-agent-details")
-                        .ghost()
-                        .label("Copy details")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(agent) = &this.agent {
-                                agent.update(cx, |agent, cx| agent.copy_recovery_details(cx));
-                            }
-                        })),
-                );
-            }
-            if let Some(text) = text {
-                layout = layout.child(kit::status_without_wait_clock(
-                    "toolbar-agent-status",
-                    if is_failure {
-                        kit::StatusKind::Failed
-                    } else if status.is_pending() {
-                        kit::StatusKind::Pending
-                    } else {
-                        kit::StatusKind::Attention
-                    },
-                    text,
-                    cx,
-                ));
-            }
-        } else if let Some((session, status)) = &self.snapshot.active {
+        if self.snapshot.connected
+            && let Some((session, status)) = &self.snapshot.active
+        {
             let session = session.clone();
             let paused = *status == RecordingStatus::Paused;
             let label = if paused { "Paused" } else { "Recording" };
+            let elapsed = self.clock.read(cx).display();
             let mark = if paused {
                 kit::glyph(assets::STATUS_PAUSED, cx.theme().muted_foreground).into_any_element()
             } else {
-                div()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(brand::brand(cx).recording)
-                    .into_any_element()
+                kit::record_dot(false, false, cx).into_any_element()
             };
             let toggle_session = session.clone();
             let toggle = if paused { "Resume" } else { "Pause" };
             // Notification and tray commands use the same daemon methods.
             layout = layout.child(
-                ButtonGroup::new("toolbar-active-recording")
+                div()
+                    .id(SharedString::from(format!(
+                        "toolbar-controls-{session}-{paused}"
+                    )))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .max_w_full()
+                    .gap_1()
                     .child(open_controls(
                         Button::new("toolbar-recording")
+                            .track_focus(&self.focus)
                             .ghost()
-                            .accessibility_label(format!("{label} · show recording controls"))
+                            .accessibility_label(format!(
+                                "{label} · {elapsed} · show recording controls"
+                            ))
                             .child(mark)
-                            .child(text_line("toolbar-capture-status", Role::Status, label)),
+                            .child(text_line("toolbar-capture-status", Role::Status, label))
+                            .child(format!("· {elapsed}")),
                     ))
                     .child(
                         Button::new(if paused {
@@ -322,7 +526,7 @@ impl Render for RecordControl {
                     .child(
                         Button::new("toolbar-stop")
                             .icon(icons::STOP)
-                            .label("Stop")
+                            .label("Stop and save")
                             .accessibility_label("Stop and save recording")
                             .tooltip("Stop and save recording")
                             .disabled(self.pending)
@@ -338,8 +542,10 @@ impl Render for RecordControl {
                     ),
             );
         } else {
-            let held = self.pending || crate::menu::update_waiting(cx);
-            let words = if self.pending {
+            let reason = self.start_disabled_reason(cx);
+            let starting = self.pending || self.snapshot.start_pending;
+            let held = reason.is_some() || starting;
+            let words = if starting {
                 "Starting…"
             } else {
                 "Start recording"
@@ -348,14 +554,16 @@ impl Render for RecordControl {
             // rather than the label (which the button draws first).
             layout = layout.child(
                 Button::new("toolbar-start")
-                    .map(|button| kit::primary(button, held, cx))
+                    .track_focus(&self.focus)
                     .accessibility_label(words)
-                    .child(kit::record_dot(true, held, cx))
+                    .child(kit::record_dot(false, held, cx))
                     .child(words)
                     .tooltip_with_action("Start recording", &BeginRecording, None)
                     .disabled(held)
-                    .when(crate::menu::update_waiting(cx), |button| {
-                        button.tooltip(crate::views::update::RECORDING_HELD)
+                    .when_some(reason, |button, reason| {
+                        button
+                            .accessibility_label(format!("{words}, unavailable. {reason}"))
+                            .tooltip(reason)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.request(Call::RecordStart(Default::default()), None, cx);
@@ -388,15 +596,74 @@ impl Render for RecordControl {
         layout = layout.children(self.start_refusal.as_ref().and_then(|refusal| {
             kit::start_recovery_button("toolbar-start-recovery", refusal, &self.state)
         }));
-        if self.snapshot.connected && self.snapshot.active.is_none() {
-            layout = layout.children(kit::capture_access_warnings(
-                self.snapshot.access,
-                None,
-                &self.state,
-                cx,
-            ));
-        }
         layout
+    }
+}
+
+pub(super) struct RecordBanners {
+    control: Entity<RecordControl>,
+    _status: Subscription,
+}
+
+impl RecordBanners {
+    pub(super) fn new(control: Entity<RecordControl>, cx: &mut Context<Self>) -> Self {
+        let mut last = Self::current(&control, cx);
+        let status = cx.observe(&control, move |_, control, cx| {
+            let next = Self::current(&control, cx);
+            if last != next {
+                last = next;
+                cx.notify();
+            }
+        });
+        Self {
+            control,
+            _status: status,
+        }
+    }
+
+    /// `(any_banner, has_focusable_control)` for the banners `RecordBanners` renders.
+    pub(super) fn banner_presence(&self, cx: &App) -> (bool, bool) {
+        let control = self.control.read(cx);
+        if !control.snapshot.connected {
+            let status = control.unavailable_status(cx);
+            let any = status.message().is_some();
+            let controls = any
+                && ((status.recovery().is_some() && control.agent.is_some())
+                    || status.copy_details().is_some());
+            (any, controls)
+        } else {
+            let access = control.snapshot.active.is_none()
+                && [broscribe_ipc::Track::Mic, broscribe_ipc::Track::System]
+                    .into_iter()
+                    .any(|track| control.snapshot.access.denied(track));
+            (access || control.snapshot.disk_alert.is_some(), access)
+        }
+    }
+
+    fn current(
+        control: &Entity<RecordControl>,
+        cx: &App,
+    ) -> (
+        Option<AgentStartStatus>,
+        broscribe_ipc::CaptureAccess,
+        Option<&'static str>,
+    ) {
+        let control = control.read(cx);
+        (
+            (!control.snapshot.connected).then(|| control.unavailable_status(cx)),
+            if control.snapshot.active.is_none() {
+                control.snapshot.access
+            } else {
+                Default::default()
+            },
+            control.snapshot.disk_alert,
+        )
+    }
+}
+
+impl Render for RecordBanners {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.control.update(cx, |control, cx| control.banners(cx))
     }
 }
 
@@ -408,7 +675,7 @@ mod tests {
     use broscribe_core::{Library, config::Config};
     use broscribe_ipc::{IpcError, RecordingState, StoppedRecording};
     use broscribe_platform::fakes::FakePaths;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
 
     use crate::daemon::{EventStream, Transport};
@@ -468,8 +735,33 @@ mod tests {
             state.attach_agent_starter(&agent);
         });
         cx.update(gpui::init);
-        let window = cx.add_window(|_, cx| RecordControl::new(state.clone(), cx));
-        let control = window.root(cx).unwrap();
+        struct TestToolbar {
+            control: Entity<RecordControl>,
+            banners: Entity<RecordBanners>,
+            sidebar: Entity<SidebarRecording>,
+        }
+        impl Render for TestToolbar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(self.control.clone())
+                    .child(self.banners.clone())
+                    .child(self.sidebar.clone())
+            }
+        }
+        let window = cx.add_window(|_, cx| {
+            let control = cx.new(|cx| RecordControl::new(state.clone(), cx));
+            TestToolbar {
+                banners: cx.new(|cx| RecordBanners::new(control.clone(), cx)),
+                sidebar: cx.new(|cx| SidebarRecording::new(&control, cx)),
+                control,
+            }
+        });
+        let control = window
+            .root(cx)
+            .unwrap()
+            .read_with(cx, |toolbar, _| toolbar.control.clone());
         let inspect = |cx: &mut TestAppContext, id: &str, expected: &str| {
             VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
                 let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -477,6 +769,11 @@ mod tests {
             });
         };
         inspect(cx, "toolbar-agent-status", "Connecting to BroScribe Agent…");
+        inspect(
+            cx,
+            "toolbar-start",
+            "Start recording, unavailable. Connecting to BroScribe Agent…",
+        );
         daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
         inspect(cx, "toolbar-start-recorder", "Start BroScribe Agent");
         agent.update(cx, |agent, cx| assert!(agent.start(cx)));
@@ -549,15 +846,48 @@ mod tests {
         });
         inspect(cx, "toolbar-capture-status", "Recording");
         inspect(cx, "toolbar-pause", "Pause");
-        assert_eq!(observed.get(), 1);
+        inspect(
+            cx,
+            "sidebar-recording",
+            "Recording · 0:00 · show recording controls",
+        );
+        inspect(cx, "toolbar-stop", "Stop and save recording");
+        daemon.update(cx, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().health.disk =
+                Some(broscribe_ipc::DiskHealth {
+                    free_bytes: 1000,
+                    headroom_s: 5.,
+                    level: DiskLevel::Warning,
+                });
+            cx.notify();
+        });
+        inspect(
+            cx,
+            "main-disk-warning",
+            crate::views::panel::disk_alert_text(DiskLevel::Warning).unwrap(),
+        );
+        let after_capture = observed.get();
+
         daemon.update(cx, |daemon, cx| {
             let state = daemon.panel.recording.as_mut().unwrap();
-            state.elapsed_s = 1.;
             state.title = Some("Synthetic meeting".into());
             daemon.panel.meters = [-30, -50];
             cx.notify();
         });
-        assert_eq!(observed.get(), 1);
+        assert_eq!(observed.get(), after_capture);
+        // No daemon event is needed for the visible elapsed time to advance.
+        daemon.update(cx, |daemon, _| {
+            daemon.panel.recording.as_mut().unwrap().elapsed_s = 1.;
+        });
+        let visual = VisualTestContext::from_window(window.into(), cx);
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        inspect(
+            cx,
+            "sidebar-recording",
+            "Recording · 0:01 · show recording controls",
+        );
+
         control.update(cx, |control, cx| {
             control.request(
                 Call::RecordPause {
@@ -569,11 +899,25 @@ mod tests {
         });
         cx.run_until_parked();
         daemon.update(cx, |daemon, cx| {
-            daemon.panel.recording = Some(recording("synthetic-b", "paused"));
+            let mut paused = recording("synthetic-b", "paused");
+            paused.elapsed_s = 763.;
+            daemon.panel.recording = Some(paused);
             cx.notify();
         });
         inspect(cx, "toolbar-capture-status", "Paused");
         inspect(cx, "toolbar-resume", "Resume");
+        inspect(
+            cx,
+            "toolbar-recording",
+            "Paused · 12:43 · show recording controls",
+        );
+        VisualTestContext::from_window(window.into(), cx).update(|window, cx| {
+            assert!(
+                crate::ui::a11y_tree::draw_and_read(window, cx)
+                    .all("sidebar-recording")
+                    .is_empty()
+            );
+        });
         control.update(cx, |control, cx| {
             control.request(
                 Call::RecordStop {
@@ -616,6 +960,7 @@ mod tests {
                 tags: vec![],
                 stopped_at: chrono::Utc::now(),
                 stop_reason: None,
+                frozen_journal_folder: None,
                 state: StoppedRecordingState::Running {
                     fraction: Some(0.42),
                 },

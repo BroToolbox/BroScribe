@@ -353,23 +353,61 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                 if roster.members.is_empty() {
                     continue;
                 }
-                merge_roster(&mut active.observed_roster, &roster.members);
+                let mut next_roster = active.observed_roster.clone();
+                merge_roster(&mut next_roster, &roster.members);
                 let union = broscribe_readers::RosterEvent {
                     observed_s: roster.observed_s,
-                    members: active.observed_roster.clone(),
+                    members: next_roster.clone(),
                 };
-                broscribe_core::fsutil::write_json_atomic(&dir.join("roster.json"), &union)
-                    .map_err(IpcError::from)?
+                let mark = broscribe_core::cleanup::write_journal_metadata_checked(
+                    &dir.join("roster.json"),
+                    &union,
+                    active.roster_mark.as_ref(),
+                )
+                .map_err(IpcError::from)?;
+                active.observed_roster = next_roster;
+                active.roster_mark = Some(mark);
             }
             ReaderEvent::Caption(_) | ReaderEvent::ActiveSpeaker(_) => {
                 if captions.is_none() {
-                    captions = Some(
-                        OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(dir.join("captions.jsonl"))
-                            .map_err(|_| IpcError::new("io", "opening reader journal"))?,
-                    );
+                    let path = dir.join("captions.jsonl");
+                    broscribe_core::cleanup::check_journal_metadata_proof(
+                        &path,
+                        active.captions_mark.as_ref(),
+                    )
+                    .map_err(IpcError::from)?;
+                    let mut options = OpenOptions::new();
+                    options.read(true).append(true);
+                    let mut file = if active.captions_mark.is_none() {
+                        options.create_new(true).open(&path).map_err(|error| {
+                            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                IpcError::new(
+                                    "already_exists",
+                                    format!("{} is unlisted or changed", path.display()),
+                                )
+                            } else {
+                                IpcError::new("io", "opening reader journal")
+                            }
+                        })?
+                    } else {
+                        if !broscribe_core::cleanup::regular_file(&path).map_err(IpcError::from)? {
+                            return Err(IpcError::new("io", "reader journal changed"));
+                        }
+                        options
+                            .open(&path)
+                            .map_err(|_| IpcError::new("io", "opening reader journal"))?
+                    };
+                    // Process now (a worker process) reads under a shared lock
+                    // so it sees the append and its proof as one revision.
+                    file.lock().map_err(|error| {
+                        IpcError::from(broscribe_core::Error::io_at(&path, error))
+                    })?;
+                    if let Some(prev) = &active.captions_mark
+                        && !prev.matches_handle(&path, &mut file).unwrap_or(false)
+                    {
+                        return Err(IpcError::new("io", "reader journal changed"));
+                    }
+                    captions = Some(file);
                 }
                 let file = captions.as_mut().expect("reader journal opened");
                 serde_json::to_writer(&mut *file, &event)
@@ -379,9 +417,19 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
             }
         }
     }
-    if let Some(file) = captions {
-        file.sync_data()
+    if let Some(mut file) = captions {
+        broscribe_core::fsutil::sync_file_data(&file)
             .map_err(|_| IpcError::new("io", "syncing reader journal"))?;
+        let path = dir.join("captions.jsonl");
+        let mark =
+            broscribe_core::ledger::full_handle_mark(&path, &mut file).map_err(IpcError::from)?;
+        broscribe_core::cleanup::record_journal_metadata_mark_checked(
+            &path,
+            active.captions_mark.as_ref(),
+            &mark,
+        )
+        .map_err(IpcError::from)?;
+        active.captions_mark = Some(mark);
     }
     drop(session);
     // Quiet heartbeats change nothing shown: no state event, no redraw.

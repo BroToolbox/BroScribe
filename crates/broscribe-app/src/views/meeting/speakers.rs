@@ -5,15 +5,12 @@ use crate::learning::{
     Focus, RecheckText, affected_links, recheck_failure, recheck_lines, recheck_outcome,
     recheck_phase, render_recheck,
 };
-use crate::ui::kit::{BadgeTone, OpenRowMenu};
+use crate::ui::kit::{BadgeTone, InSet as _, OpenRowMenu, SetSize as _};
 use crate::views::review::{ReviewKey, review_key, step};
 use crate::views::speaker_review::SampleControls;
 use gpui::base::TestSupportExt as _;
 use gpui::component::kbd::Kbd;
-use gpui::component::menu::PopupMenu;
-use gpui::{
-    ClickEvent, DismissEvent, FocusHandle, MouseButton, Pixels, Point, anchored, deferred, point,
-};
+use gpui::{ClickEvent, FocusHandle, MouseButton, Pixels, Point, point};
 
 gpui::actions!(
     speaker_list,
@@ -33,10 +30,7 @@ pub(super) type RecheckRevision = (JobId, u64, u64, Option<JobState>);
 pub(super) struct OpenSpeakerMenu {
     pub(super) speaker: SpeakerId,
     pub(super) fence: SpeakerFence,
-    menu: Entity<PopupMenu>,
-    position: Point<Pixels>,
-    opener: FocusHandle,
-    _dismiss: Subscription,
+    popup: kit::RowPopup,
 }
 
 #[derive(Clone)]
@@ -122,7 +116,7 @@ fn metadata(row: &SpeakerRow, spoken: bool) -> String {
             .members
             .iter()
             .copied()
-            .map(raw_label)
+            .map(voice_label)
             .collect::<Vec<_>>()
             .join(", ");
         match group.origin {
@@ -150,29 +144,29 @@ fn unavailable_audio(audio: &AudioSource) -> Option<&'static str> {
     })
 }
 
-fn speaker_count(rows: &[SpeakerRow]) -> String {
-    let count = rows.len();
-    let decisions = rows
-        .iter()
-        .filter(|row| Decision::of(row).needs_decision())
-        .count();
-    let status = match decisions {
-        0 if rows.iter().any(|row| {
-            row.review_dismissed
-                && row.assignment != Assignment::Auto
-                && row.assignment != Assignment::Confirmed
-        }) =>
-        {
-            "none need a decision".into()
-        }
-        0 => "all named".into(),
-        1 => "1 needs a decision".into(),
-        _ => format!("{decisions} need a decision"),
+fn speaker_count(data: &MeetingData) -> String {
+    let count = data.speakers.len();
+    let mut words = crate::ui::format::count(count as u64, "speaker", "speakers");
+    let Ok(review) = &data.voice_review else {
+        return words;
     };
-    format!(
-        "{count} {} · {status}",
-        crate::ui::format::plural(count as u64, "speaker", "speakers")
-    )
+    let status = match review.needs_names.len() {
+        0 if data
+            .speakers
+            .iter()
+            .all(|row| matches!(row.assignment, Assignment::Auto | Assignment::Confirmed)) =>
+        {
+            "all named".into()
+        }
+        0 => "none need a decision".into(),
+        1 => "1 needs a decision".into(),
+        decisions => format!("{decisions} need a decision"),
+    };
+    words.push_str(&format!(" · {status}"));
+    if !review.too_short.is_empty() {
+        words.push_str(&format!(" · {} too short to tell", review.too_short.len()));
+    }
+    words
 }
 
 fn shortcut(
@@ -285,7 +279,7 @@ impl MeetingView {
         )
         .ghost()
         .small()
-        .accessibility_label(if playing {
+        .tooltip(if playing {
             format!("Stop {label}'s sample")
         } else {
             format!("Play a sample of {label}")
@@ -305,7 +299,7 @@ impl MeetingView {
         let playable = matches!(data.audio, AudioSource::Available { .. });
         duplicates.peek()?;
         let theme = cx.theme();
-        let label = |id: SpeakerId| speaker_label(&data.meeting, Some(id), &data.people);
+        let label = |id: SpeakerId| speaker_label(&data.meeting, id, &data.people);
         let rows = duplicates.enumerate().map(|(ix, d)| {
             let (a, b) = (d.a, d.b);
             let (a_label, b_label) = (label(a), label(b));
@@ -326,7 +320,7 @@ impl MeetingView {
                 },
             )
             .small()
-            .accessibility_label(format!("Merge {b_label} into {a_label}"));
+            .accessibility_label(format!("Merge into {a_label}: {b_label}"));
             let not_same = button(
                 ("duplicate-not-same", ix),
                 "Not the same person",
@@ -338,7 +332,8 @@ impl MeetingView {
             )
             .ghost()
             .small()
-            .accessibility_label(format!("{b_label} and {a_label} are not the same person"));
+            .accessibility_label(format!("Not the same person · {b_label} and {a_label}"))
+            .tooltip(format!("{b_label} and {a_label} are not the same person"));
             div()
                 .id(("duplicate", ix))
                 .role(Role::ListItem)
@@ -415,15 +410,24 @@ impl MeetingView {
 
     fn reveal_speaker(&self, index: usize) {
         if let Some(bounds) = self.speaker_rows_bounds.bounds_for_item(index) {
-            let viewport = self.speaker_scroll.bounds();
-            let mut offset = self.speaker_scroll.offset();
+            let viewport = if self.stacked {
+                self.transcript_list.viewport_bounds()
+            } else {
+                self.enrichment_scroll.bounds()
+            };
+            let mut delta = gpui::Pixels::ZERO;
             if bounds.top() < viewport.top() {
-                offset.y += viewport.top() - bounds.top();
+                delta = viewport.top() - bounds.top();
             } else if bounds.bottom() > viewport.bottom() {
-                offset.y -=
-                    (bounds.bottom() - viewport.bottom()).min(bounds.top() - viewport.top());
+                delta = -((bounds.bottom() - viewport.bottom()).min(bounds.top() - viewport.top()));
             }
-            self.speaker_scroll.set_offset(offset);
+            if self.stacked {
+                self.place_transcript().scroll_by(-delta);
+            } else {
+                let mut offset = self.enrichment_scroll.offset();
+                offset.y += delta;
+                self.enrichment_scroll.set_offset(offset);
+            }
         }
     }
 
@@ -431,7 +435,12 @@ impl MeetingView {
         let Some(current) = self.speaker_rows_bounds.bounds_for_item(index) else {
             return step(index, last + 1, down);
         };
-        let page = self.speaker_scroll.bounds().size.height.max(px(1.));
+        let viewport = if self.stacked {
+            self.transcript_list.viewport_bounds()
+        } else {
+            self.enrichment_scroll.bounds()
+        };
+        let page = viewport.size.height.max(px(1.));
         let distance = |other| {
             self.speaker_rows_bounds
                 .bounds_for_item(other)
@@ -559,9 +568,7 @@ impl MeetingView {
 
     pub(super) fn close_speaker_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.speaker_menu.take() {
-            if open.menu.focus_handle(cx).contains_focused(window, cx) {
-                open.opener.focus(window, cx);
-            }
+            open.popup.restore_focus(window, cx);
             cx.notify();
         }
     }
@@ -587,7 +594,11 @@ impl MeetingView {
         } else {
             self.speaker_list_focus.clone()
         };
-        let viewport = self.speaker_scroll.bounds();
+        let viewport = if self.stacked {
+            self.transcript_list.viewport_bounds()
+        } else {
+            self.enrichment_scroll.bounds()
+        };
         let position = position.unwrap_or_else(|| {
             self.speaker_rows_bounds
                 .bounds_for_item(index)
@@ -621,7 +632,7 @@ impl MeetingView {
                 let view = view.clone();
                 let fence = fence.clone();
                 let opener = opener.clone();
-                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                move |window: &mut Window, cx: &mut App| {
                     let _ = view.update(cx, |this, cx| {
                         if this.tab == MeetingTab::Speakers
                             && this.shown_fence() == Some(fence.clone())
@@ -641,67 +652,119 @@ impl MeetingView {
                 }
             }
         };
-        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
-            menu.action_context(opener.clone())
-                .when(dismiss_speaker, |menu| {
+        let name = format!("More actions for {source_name}");
+        let popup = kit::RowPopup::open(
+            position,
+            &opener,
+            name,
+            window,
+            cx,
+            |menu| {
+                menu.when(dismiss_speaker, |menu| {
                     menu.item(
-                        PopupMenuItem::new("Can't tell").on_click(command(MenuCommand::Dismiss)),
+                        kit::MenuItem::new("Can't tell").on_click(command(MenuCommand::Dismiss)),
                     )
                 })
                 .when(!targets.is_empty(), |menu| {
                     let command = command.clone();
-                    menu.submenu("Merge into", window, cx, move |menu, _, _| {
+                    menu.submenu("Merge into", move |menu| {
                         targets.iter().fold(menu, |menu, (target, name, time)| {
                             let label = format!("{name} · {}", speech_time(*time, false));
-                            let aria = format!("Merge {source_name} into {name}");
                             let kept = *target;
                             menu.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    let aria = aria.clone();
-                                    div()
-                                        .id(("speaker-merge-target-label", kept.number() as usize))
-                                        .role(Role::Group)
-                                        .a11y_synthetic_children(move |builder| {
-                                            builder.parent_node().set_role(Role::GenericContainer);
-                                            if let Some(item) =
-                                                builder.ancestor_node(Role::MenuItem)
-                                            {
-                                                item.set_label(aria.clone());
-                                            }
-                                        })
-                                        .child(label.clone())
-                                })
-                                .on_click(command(
-                                    MenuCommand::Group(GroupingChange::Merge {
+                                kit::MenuItem::new(label)
+                                    .id(("speaker-merge-target-label", kept.number() as usize))
+                                    .accessible_name(format!("Merge {source_name} into {name}"))
+                                    .on_click(command(MenuCommand::Group(GroupingChange::Merge {
                                         kept,
                                         members: vec![speaker],
-                                    }),
-                                )),
+                                    }))),
                             )
                         })
                     })
                 })
                 .when_some(group, |menu, group| {
                     menu.item(
-                        PopupMenuItem::new("Unmerge").on_click(command(MenuCommand::Group(
+                        kit::MenuItem::new("Unmerge").on_click(command(MenuCommand::Group(
                             GroupingChange::Unmerge { group },
                         ))),
                     )
                 })
-        });
-        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
-            this.close_speaker_menu(window, cx);
-        });
-        menu.focus_handle(cx).focus(window, cx);
+            },
+            Self::close_speaker_menu,
+        );
         self.speaker_menu = Some(OpenSpeakerMenu {
             speaker,
             fence,
-            menu,
-            opener,
-            position,
-            _dismiss: dismiss,
+            popup,
         });
         cx.notify();
+    }
+
+    pub(super) fn toggle_speaker_details(
+        &mut self,
+        speaker: SpeakerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(opener) = self
+            .speaker_focus
+            .get(&(speaker, SpeakerControl::Details))
+            .cloned()
+        else {
+            return;
+        };
+        self.set_tab(MeetingTab::Speakers, cx);
+        self.select_speaker(speaker, cx);
+        if let Some((id, popover)) = self.speaker_details.as_ref()
+            && *id == speaker
+        {
+            popover.toggle(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some((_, popover)) = self.speaker_details.take() {
+            popover.dismiss(window, cx);
+        }
+        let popover = kit::KitPopover::new(opener, cx);
+        popover.toggle(window, cx);
+        self.speaker_details = Some((speaker, popover));
+        cx.notify();
+    }
+
+    pub(super) fn speaker_naming_trigger(
+        &self,
+        speaker: SpeakerId,
+        anchor: Option<ElementId>,
+        trigger: impl IntoElement,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if let Some(session) = self.naming.as_ref().filter(|session| {
+            session.target == NamingTarget::Speaker(speaker) && session.speaker_anchor == anchor
+        }) {
+            let id = speaker.number() as usize;
+            let voice = voice_label(speaker);
+            session.popover.render(
+                ("speaker-naming", id),
+                trigger,
+                voice.clone(),
+                kit::stack()
+                    .child(crate::ui::heading(
+                        ("speaker-naming-voice", id),
+                        voice.clone(),
+                    ))
+                    .child(crate::ui::naming_popover::scope_note(
+                        ("speaker-naming-scope", id),
+                        crate::ui::naming_popover::all_lines(&voice),
+                    ))
+                    .child(session.picker.clone()),
+                window,
+                cx,
+            )
+        } else {
+            trigger.into_any_element()
+        }
     }
 
     fn speaker_row(
@@ -709,6 +772,7 @@ impl MeetingView {
         row: &SpeakerRow,
         index: usize,
         data: &MeetingData,
+        total_speech: f64,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -720,7 +784,15 @@ impl MeetingView {
         let selection_focused = self.speaker_list_focus.contains_focused(window, cx);
         let focus = |control| &self.speaker_focus[&(speaker, control)];
         let decision = Decision::of(row);
-        let (tone, state) = decision.badge(row);
+        let (tone, state) = if data
+            .voice_review
+            .as_ref()
+            .is_ok_and(|review| review.too_short.contains(&speaker))
+        {
+            (BadgeTone::Outline, "Too short to tell".into())
+        } else {
+            decision.badge(row)
+        };
         let primary = |button: Button, control| {
             button.when(
                 selected && decision.primary_control() == control,
@@ -738,17 +810,10 @@ impl MeetingView {
             playable,
             tab_stop: selected,
             keyboard: Some(crate::views::speaker_review::SampleKeyboard {
-                focus: &self.speaker_list_focus,
-                window,
                 actions: [&PlaySample, &PreviousSample, &NextSample],
                 context: "SpeakerList",
             }),
         };
-        let picker = self
-            .naming
-            .as_ref()
-            .filter(|n| n.target == NamingTarget::Speaker(speaker))
-            .map(|n| n.picker.clone());
         let hint = |button, action: &dyn gpui::Action, tooltip: &str| {
             shortcut(
                 button,
@@ -762,11 +827,11 @@ impl MeetingView {
         let mut actions = div()
             .flex()
             .flex_wrap()
-            .gap_2()
-            .items_center()
-            .key_context("SpeakerActions");
-        if playable && !row.samples.is_empty() {
-            actions = actions.child(samples.buttons(
+            .min_w_0()
+            .gap(kit::SPACE_2)
+            .items_center();
+        let sample_controls = (playable && !row.samples.is_empty()).then(|| {
+            samples.buttons(
                 ("speaker-samples", id),
                 &self.sample_cursor,
                 &self.samples,
@@ -779,8 +844,8 @@ impl MeetingView {
                     this.select_speaker(speaker, cx);
                     this.step_sample(speaker, forward, cx);
                 },
-            ));
-        }
+            )
+        });
         if let Some(proposal) = row
             .proposal
             .as_ref()
@@ -791,7 +856,7 @@ impl MeetingView {
             let accept_name = if decision == Decision::Automatic {
                 format!("Accept {}, named automatically", proposal.name)
             } else {
-                format!("Accept {} for {}", proposal.name, raw_label(speaker))
+                format!("Accept {} for {}", proposal.name, voice_label(speaker))
             };
             let reject_tip = format!(
                 "BroScribe won't suggest {} for this speaker again",
@@ -839,21 +904,21 @@ impl MeetingView {
                     .accessibility_label(format!(
                         "Reject {} for {}",
                         proposal.name,
-                        raw_label(speaker)
+                        voice_label(speaker)
                     )),
                     &Reject,
                     &reject_tip,
                 ));
         }
-        if picker.is_none() && decision != Decision::Dismissed {
+        if decision != Decision::Dismissed {
             let named = matches!(decision, Decision::Confirmed | Decision::Automatic);
             let (visible, name) = if named {
                 (
                     "Change person…",
-                    format!("Name {label}'s speaker as someone else…"),
+                    format!("Change person… for {label}'s voice"),
                 )
             } else {
-                ("Name…", format!("Name {label}…"))
+                ("Name…", format!("Name… {label}"))
             };
             let name_button = button(
                 ("speaker-name", id),
@@ -866,15 +931,17 @@ impl MeetingView {
                 },
             )
             .small()
+            .accessibility_label(name)
             .tab_stop(selected)
             .track_focus(focus(SpeakerControl::Name))
-            .accessibility_label(name.clone())
             .when(decision != Decision::Unnamed, |button| button.ghost());
-            actions = actions.child(hint(
-                primary(name_button, SpeakerControl::Name),
-                &Name,
-                &name,
-            ));
+            let trigger = primary(name_button, SpeakerControl::Name).children(
+                selected
+                    .then(|| Kbd::binding_for_action_in(&Name, &self.speaker_list_focus, window))
+                    .flatten(),
+            );
+            actions =
+                actions.child(self.speaker_naming_trigger(speaker, None, trigger, window, cx));
         }
         if matches!(decision, Decision::Dismissed | Decision::Unnamed) {
             let restore = decision == Decision::Dismissed;
@@ -883,7 +950,7 @@ impl MeetingView {
             } else {
                 (
                     "Can't tell",
-                    format!("Dismiss {label} from review without naming it"),
+                    format!("Can't tell: dismiss {label} from review without naming it"),
                 )
             };
             let review_button = button(
@@ -958,15 +1025,72 @@ impl MeetingView {
                 .ghost()
                 .small()
                 .tab_stop(selected)
-                .accessibility_label(format!("Go to the transcript for {label}")),
+                .accessibility_label(format!("Go to transcript for {label}")),
             );
         }
+        let detail_popover = self
+            .speaker_details
+            .as_ref()
+            .filter(|(id, popover)| *id == speaker && popover.is_open(cx))
+            .map(|(_, popover)| popover);
+        let details = kit::text_action(
+            ("speaker-details", id),
+            label.clone(),
+            cx,
+            move |this, window, cx| this.toggle_speaker_details(speaker, window, cx),
+        )
+        .accessibility_label(if detail_popover.is_some() {
+            format!("Close voice controls for {label}")
+        } else {
+            format!("Open voice controls for {label}")
+        })
+        .track_focus(focus(SpeakerControl::Details))
+        .tab_stop(selected);
+        let controls = kit::stack()
+            .id(("speaker-controls", id))
+            .key_context("SpeakerActions")
+            .w_full()
+            .min_w_0()
+            .items_stretch()
+            .gap(kit::SPACE_1)
+            .children(sample_controls)
+            .child(actions);
+        let (heading, controls) = if let Some(popover) = detail_popover {
+            let heading = popover.render(
+                ("speaker-details-popover", id),
+                details,
+                format!("Voice controls for {label}"),
+                || {
+                    kit::stack()
+                        .child(crate::ui::heading(
+                            ("speaker-details-title", id),
+                            label.clone(),
+                        ))
+                        .child(controls)
+                        .children(samples.status(
+                            ("speaker-details-sample-status", id),
+                            &self.samples,
+                            cx,
+                        ))
+                        .children(samples.line(
+                            ("speaker-details-sample-line", id),
+                            &self.sample_cursor,
+                            cx,
+                        ))
+                        .into_any_element()
+                },
+                window,
+                cx,
+            );
+            (heading.into_any_element(), None)
+        } else {
+            (details.into_any_element(), Some(controls))
+        };
         let base = div()
             .id(("speaker", id))
             .role(Role::ListItem)
             .aria_label(aria)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(data.speakers.len())
+            .in_set(index, data.speakers.len())
             .when(selected && focused, |row| row.aria_active_descendant())
             .flex()
             .flex_col()
@@ -1008,24 +1132,39 @@ impl MeetingView {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
+                    .child(heading)
                     .child(kit::badge(tone, state, cx)),
             )
             .child(
                 div()
                     .id(("speaker-talk", id))
                     .spoken(Role::Label, metadata(row, true))
-                    .truncate()
+                    .whitespace_normal()
                     .text_role(TextRole::Caption)
                     .text_color(caption)
-                    .child(metadata(row, false)),
+                    .child(metadata(row, false))
+                    .test_support(),
             )
+            .when(total_speech > 0., |item| {
+                let share = crate::ui::format::percent(
+                    (row.talk_s.max(0.) * 100. / total_speech).round() as u8,
+                );
+                item.child(
+                    text_line(
+                        ("speaker-share", id),
+                        Role::Label,
+                        format!("{share} of speech"),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(caption),
+                )
+            })
             .children(row.identity_conflict.iter().map(|note| {
                 text_line(("speaker-identity-conflict", id), Role::Label, note.clone())
                     .text_role(TextRole::Caption)
                     .text_color(caption)
             }))
-            .child(actions)
+            .children(controls)
             .when(playable && row.samples.is_empty(), |row| {
                 row.child(
                     text_line(
@@ -1039,7 +1178,11 @@ impl MeetingView {
             })
             .children(samples.status(("speaker-sample-status", id), &self.samples, cx))
             .children(samples.line(("speaker-sample-line", id), &self.sample_cursor, cx))
-            .children(self.edit_line(&EditTarget::Speaker(speaker), ("speaker-status", id), cx))
+            .children(self.naming_edit_line(
+                EditTarget::Speaker(speaker),
+                ("speaker-status", id),
+                cx,
+            ))
             .children(
                 self.undo
                     .as_ref()
@@ -1060,8 +1203,7 @@ impl MeetingView {
                             undo.label
                         ))
                     }),
-            )
-            .children(picker);
+            );
         kit::selected_row(base, selected, selection_focused, cx)
     }
 
@@ -1149,10 +1291,17 @@ impl MeetingView {
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground)
         };
+        let total_speech = data
+            .speakers
+            .iter()
+            .chain(&data.speakers_without_evidence)
+            .map(|speaker| speaker.talk_s.max(0.))
+            .sum();
         let list = div()
             .id("speaker-list")
             .role(Role::List)
             .aria_label("Meeting speakers")
+            .set_size(data.speakers.len())
             .aria_keyshortcuts("Enter R N D ArrowUp ArrowDown ArrowLeft ArrowRight Space")
             .track_focus(&self.speaker_list_focus.clone().tab_index(0).tab_stop(true))
             .track_scroll(&self.speaker_rows_bounds)
@@ -1211,23 +1360,19 @@ impl MeetingView {
                 )
             })
             .children(data.speakers.iter().enumerate().map(|(index, row)| {
-                self.speaker_row(row, index, data, window, cx)
-                    .test_support()
+                kit::focus_target(
+                    self.speaker_row(row, index, data, total_speech, window, cx)
+                        .test_support(),
+                )
             }));
-        let menu = self.speaker_menu.as_ref().map(|open| {
-            deferred(
-                anchored()
-                    .position(open.position)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(open.menu.clone()),
-            )
-            .with_priority(gpui::base::POPUP_PRIORITY)
-        });
+        let menu = self.speaker_menu.as_ref().map(|open| open.popup.render());
         div()
             .id("speakers")
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
+            .min_w_0()
             .min_h_0()
             .child(
                 div()
@@ -1235,12 +1380,11 @@ impl MeetingView {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .gap_2()
                     .px_4()
                     .py_2()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.speaker_scroll)
                     .when_some(
                         unavailable_audio(&data.audio).filter(|_| !data.speakers.is_empty()),
                         |view, reason| {
@@ -1248,23 +1392,22 @@ impl MeetingView {
                         },
                     )
                     .when(!data.speakers.is_empty(), |view| {
-                        let decisions = data
-                            .speakers
-                            .iter()
-                            .filter(|row| Decision::of(row).needs_decision())
-                            .count();
+                        let can_identify = data
+                            .voice_review
+                            .as_ref()
+                            .is_ok_and(|review| review.needs_names.len() > 1);
                         view.child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_2()
-                                .child(caption(
-                                    "speakers-count",
-                                    Role::Status,
-                                    speaker_count(&data.speakers),
-                                ))
-                                .when(decisions > 1, |row| {
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    caption("speakers-count", Role::Status, speaker_count(data))
+                                        .min_w_0()
+                                        .max_w_full(),
+                                )
+                                .when(can_identify, |row| {
                                     let meeting = self.meeting_id.clone();
                                     row.child(
                                         button(
@@ -1286,7 +1429,6 @@ impl MeetingView {
                                 }),
                         )
                     })
-                    .child(self.speaker_history_buttons(cx))
                     .children(self.recheck_panel(cx))
                     .children(self.edit_line(&EditTarget::Speakers, "speakers-edit-status", cx))
                     .children(self.last_edit.iter().filter_map(|target| {
@@ -1397,11 +1539,16 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("duplicate-0")).1,
-            "Speaker 3 may be the same person as Speaker 1 · voice 0.86"
+            "Voice 3 may be the same person as Voice 1 · voice 0.86"
         );
         assert_eq!(
             tree.read(tree.find("duplicate-merge-0")),
-            ("Button", "Merge Speaker 3 into Speaker 1")
+            ("Button", "Merge into Voice 1: Voice 3")
+        );
+        let distinct = tree.assert_button_label("duplicate-not-same-0", "Not the same person");
+        assert_eq!(
+            distinct.description,
+            "Voice 3 and Voice 1 are not the same person"
         );
         assert!(
             tree.read(tree.find("duplicates-explanation"))
@@ -1486,18 +1633,15 @@ mod tests {
             })
             .unwrap();
         for n in [1, 3] {
-            assert_eq!(
-                tree.read(tree.find(&format!("speaker-name-{n}"))),
-                ("Button", "Name Ana Silva's speaker as someone else…")
-            );
+            let change = tree.assert_button_label(&format!("speaker-name-{n}"), "Change person…");
+            assert!(change.description.is_empty());
         }
-        assert_eq!(
-            tree.read(tree.find("speaker-name-4")),
-            ("Button", "Name Speaker 4…")
-        );
+        let name = tree.assert_button_label("speaker-name-4", "Name…");
+        assert_eq!(name.name, "Name… Voice 4");
+        assert!(name.description.is_empty());
         assert_eq!(
             tree.read(tree.find("speaker-accept-2")),
-            ("Button", "Accept José Pereira for Speaker 2")
+            ("Button", "Accept José Pereira for Voice 2")
         );
         assert_eq!(
             tree.read(tree.find("speaker-accept-3")),
@@ -1505,7 +1649,7 @@ mod tests {
         );
         assert_eq!(
             tree.read(tree.find("speaker-restore-5")),
-            ("Button", "Restore Speaker 5 to the review queue")
+            ("Button", "Restore Voice 5 to the review queue")
         );
         assert!(
             tree.all("speaker-dismiss-2").is_empty() && tree.all("speaker-dismiss-3").is_empty()
@@ -1514,7 +1658,62 @@ mod tests {
     }
 
     #[gpui::test]
-    fn metadata_uses_one_line_and_rows_align_in_talk_order(cx: &mut TestAppContext) {
+    fn selected_unnamed_speaker_has_a_primary_name_action(cx: &mut TestAppContext) {
+        let (handle, _, _, _, _dir) = open_edited(cx, |_, _| {});
+        speakers_tab(&handle, cx);
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(1280.), px(1100.)));
+        handle
+            .update(&mut visual, |view, _, cx| view.select_speaker(sid(1), cx))
+            .unwrap();
+        let primary = visual.update(kit::painted_primary_actions);
+        assert!(
+            primary.iter().any(|id| id == "speaker-name-1"),
+            "{primary:?}"
+        );
+        assert!(
+            !primary.iter().any(|id| id == "speaker-name-3"),
+            "{primary:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn speaker_details_open_voice_controls_and_escape_returns_to_the_row(cx: &mut TestAppContext) {
+        let (handle, _, _, _, _dir) = open_edited(cx, |_, _| {});
+        speakers_tab(&handle, cx);
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(1280.), px(1100.)));
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_speaker(sid(1), cx);
+                view.focus_about(super::super::about::Section::Speakers, window, cx);
+            })
+            .unwrap();
+        crate::ui::kit::dialog_gate::click(&mut visual, "speaker-details-1", Role::Button);
+        let tree = visual.update(draw_and_read);
+        let dialog = tree
+            .nodes
+            .iter()
+            .position(|node| node.role == "Dialog" && node.name == "Voice controls for Voice 1")
+            .unwrap();
+        assert!(tree.subtree(dialog).contains(&tree.find("speaker-name-1")));
+        visual.simulate_keystrokes("escape");
+        let tree = visual.update(draw_and_read);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.role == "Dialog" && node.name == "Voice controls for Voice 1")
+        );
+        handle
+            .update(&mut visual, |view, window, _| {
+                assert!(view.speaker_focus[&(sid(1), SpeakerControl::Details)].is_focused(window));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn metadata_wraps_and_rows_align_in_talk_order(cx: &mut TestAppContext) {
         use broscribe_core::config::ReadingSize;
         let (handle, app, _, _, _dir) = open_edited(cx, |meeting, _| {
             meeting.speakers[1].talk_s = 42.0;
@@ -1528,17 +1727,17 @@ mod tests {
         handle.update(cx, |view, _, _| {
             let rows = &view.data.as_ref().unwrap().speakers;
             assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [sid(2), sid(1)]);
-            assert_eq!(metadata(&rows[0], false), "52 s of speech · voice 0.70 · includes Speaker 3 · merged automatically · voice 0.93");
+            assert_eq!(metadata(&rows[0], false), "52 s of speech · voice 0.70 · includes Voice 3 · merged automatically · voice 0.93");
             let mut row = rows[0].clone();
             row.merged.as_mut().unwrap().origin = GroupOrigin::User;
-            assert_eq!(metadata(&row, false), "52 s of speech · voice 0.70 · includes Speaker 3, merged by you");
+            assert_eq!(metadata(&row, false), "52 s of speech · voice 0.70 · includes Voice 3, merged by you");
         }).unwrap();
         let named = spoken_nodes(&handle, cx);
         assert_eq!(
             node(&named, "speaker-talk-2"),
             (
                 Role::Label,
-                "52 seconds of speech, voice 0.70, includes Speaker 3, merged automatically, voice 0.93"
+                "52 seconds of speech, voice 0.70, includes Voice 3, merged automatically, voice 0.93"
             )
         );
         assert_eq!(
@@ -1557,9 +1756,10 @@ mod tests {
             let a = meeting_control_bounds(&mut visual, "speaker-2");
             let b = meeting_control_bounds(&mut visual, "speaker-1");
             let panel = meeting_control_bounds(&mut visual, "speakers-scroll");
-            let tabs = meeting_control_bounds(&mut visual, "meeting-tab-strip");
             assert_eq!((a.left(), a.right()), (b.left(), b.right()));
-            assert_eq!(a.left() - panel.left(), tabs.left() - panel.left());
+            assert!(a.left() >= panel.left() && a.right() <= panel.right());
+            let talk = meeting_control_bounds(&mut visual, "speaker-talk-2");
+            assert!(talk.right() <= a.right() && talk.bottom() <= a.bottom());
             assert!(a.top() < b.top());
         }
     }
@@ -1613,10 +1813,15 @@ mod tests {
         speakers_tab(&handle, cx);
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         visual.simulate_resize(gpui::size(px(900.), px(950.)));
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.focus_about(super::super::about::Section::Speakers, window, cx);
+            })
+            .unwrap();
         let tree = visual.update(draw_and_read);
         assert_eq!(
             tree.read(tree.find("speakers-count")).1,
-            "2 speakers · 2 need a decision"
+            "2 speakers · 1 needs a decision · 1 too short to tell"
         );
         assert_eq!(
             tree.read(tree.find("speaker-talk-1")).1,
@@ -1806,6 +2011,8 @@ mod tests {
         handle
             .update(&mut visual, |view, window, cx| {
                 window.focus_next(cx);
+                assert!(view.speaker_focus[&(sid(2), SpeakerControl::Details)].is_focused(window));
+                window.focus_next(cx);
                 assert!(view.speaker_focus[&(sid(2), SpeakerControl::Accept)].is_focused(window));
                 view.speaker_list_focus.focus(window, cx);
             })
@@ -1817,7 +2024,7 @@ mod tests {
             tree.read(tree.find("speaker-status-2")),
             (
                 "Status",
-                "Speaker 2: José Pereira rejected. BroScribe won't suggest them for this speaker again."
+                "Voice 2: José Pereira rejected. BroScribe won't suggest them for this speaker again."
             )
         );
         let saved = lib.load_meeting(&fixture.meeting).unwrap();
@@ -1913,7 +2120,7 @@ mod tests {
             assert!(
                 submenu
                     .iter()
-                    .any(|label| label == "Merge Speaker 2 into Speaker 1"),
+                    .any(|label| label == "Merge Voice 2 into Voice 1"),
                 "{submenu:?}"
             );
             visual.simulate_keystrokes("escape");

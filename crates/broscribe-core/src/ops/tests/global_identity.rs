@@ -223,13 +223,11 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
         dismiss_person_duplicate(tx, &PersonPair(pid(BIA), pid(CAI)))
     })
     .unwrap();
-    let from = lib.person_dir(&pid(BIA)).join("enrollment");
     let to = lib.person_dir(&pid(ANA)).join("enrollment");
-    fs::create_dir_all(&from).unwrap();
+    let sample = kept_enrollment(&lib, &pid(BIA), b"synthetic");
+    let another = kept_enrollment(&lib, &pid(BIA), b"another synthetic sample");
     fs::create_dir_all(&to).unwrap();
-    fs::write(from.join("sample.wav"), b"synthetic").unwrap();
-    fs::write(from.join("another.wav"), b"another synthetic sample").unwrap();
-    fs::write(to.join("sample.wav"), b"conflict").unwrap();
+    fs::write(to.join(&sample), b"conflict").unwrap();
     let row = person_duplicates(&lib, MODEL, None).unwrap().remove(0);
     assert_eq!(row.pair, PersonPair(pid(ANA), pid(BIA)));
     let request = MergePeople {
@@ -244,8 +242,8 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
         .is_err()
     );
     assert!(pending_person_merge(&lib).unwrap().is_none());
-    assert!(!to.join("another.wav").exists());
-    assert_eq!(fs::read(to.join("sample.wav")).unwrap(), b"conflict");
+    assert!(!to.join(&another).exists());
+    assert_eq!(fs::read(to.join(&sample)).unwrap(), b"conflict");
     assert!(
         crate::queue::Queue::open(lib.root())
             .unwrap()
@@ -258,7 +256,48 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
         lib.load_meeting(&mid(MB)).unwrap().speakers[0].person_id,
         Some(pid(BIA))
     );
-    fs::remove_file(to.join("sample.wav")).unwrap();
+    fs::remove_file(to.join(&sample)).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = _tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::remove_dir(&to).unwrap();
+        std::os::unix::fs::symlink(&outside, &to).unwrap();
+        let result = with_index(&lib, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        });
+        assert!(fs::read_dir(outside).unwrap().next().is_none());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains(&to.display().to_string())
+        );
+        fs::remove_file(&to).unwrap();
+        fs::create_dir(&to).unwrap();
+    }
+    let dest = to.join(&sample);
+    let late = dest.clone();
+    super::super::person_merge::BEFORE_ENROLLMENT_COPY.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            fs::write(late, b"restored sample").unwrap()
+        }));
+    });
+    let result = with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    });
+    assert_eq!(fs::read(&dest).unwrap(), b"restored sample");
+    assert_eq!(
+        fs::read(lib.person_dir(&pid(BIA)).join("enrollment").join(&sample)).unwrap(),
+        b"synthetic"
+    );
+    let canonical_dest = dest.canonicalize().unwrap();
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.contains(&canonical_dest.display().to_string()),
+        "{message}"
+    );
+    fs::remove_file(&dest).unwrap();
     let out = with_index(&lib, |tx, index| {
         merge_people(tx, index, &request, MODEL, None)
     })
@@ -270,8 +309,12 @@ fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclus
     assert_eq!(keep.aliases, ["Bia Example"]);
     assert_eq!(keep.emails, ["bia@example.test"]);
     assert!(notes.contains("Target notes") && notes.contains("Source notes"));
-    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 2);
-    assert_eq!(fs::read(to.join("sample.wav")).unwrap(), b"synthetic");
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 4);
+    assert_eq!(fs::read(to.join(&sample)).unwrap(), b"synthetic");
+    assert_eq!(
+        fs::read(to.join(&another)).unwrap(),
+        b"another synthetic sample"
+    );
     let b = lib.load_meeting(&mid(MB)).unwrap();
     assert_eq!(b.speakers[0].person_id, Some(pid(ANA)));
     assert_eq!(b.utterance_people[0].person_id, pid(ANA));
@@ -549,8 +592,8 @@ fn identification_history_restores_assignments_and_learning_as_one_edit() {
         tx.upsert_voiceprints(&pid(ANA), vec![later]).map(|_| ())
     })
     .unwrap();
-    let count = lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len();
-    assert_eq!(count, 3);
+    let before_undo = lib.load_voiceprints(&pid(ANA)).unwrap();
+    assert_eq!(before_undo.embeddings.len(), 3);
     edit.replay(&lib, false).unwrap();
     for id in [MA, MB] {
         assert_eq!(
@@ -572,10 +615,7 @@ fn identification_history_restores_assignments_and_learning_as_one_edit() {
             Some(&pid(ANA))
         );
     }
-    assert_eq!(
-        lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(),
-        count
-    );
+    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap(), before_undo);
 
     with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
     assert_eq!(
@@ -612,9 +652,13 @@ fn profile_merge_history_restores_the_original_profile_and_enrollment() {
         )
         .unwrap();
     }
-    fs::create_dir_all(&source).unwrap();
-    fs::write(source.join("sample.wav"), b"synthetic").unwrap();
-    let before = lib.load_voiceprints(&pid(BIA)).unwrap();
+    let sample = kept_enrollment(&lib, &pid(BIA), b"synthetic");
+    let voiceprints = |person| {
+        let mut prints = lib.load_voiceprints(&pid(person)).unwrap();
+        prints.embeddings.sort_by(|a, b| a.id.cmp(&b.id));
+        prints
+    };
+    let before = voiceprints(BIA);
     let request = MergePeople {
         keep: pid(ANA),
         source: pid(BIA),
@@ -631,7 +675,7 @@ fn profile_merge_history_restores_the_original_profile_and_enrollment() {
     .unwrap();
     let mut edit = edit.unwrap();
     assert!(lib.load_person(&pid(BIA)).is_err());
-    let merged = lib.load_voiceprints(&pid(ANA)).unwrap();
+    let merged = voiceprints(ANA);
 
     assert_eq!(
         resolve_merged_person(&lib, &pid(BIA)).unwrap().unwrap().id,
@@ -646,10 +690,10 @@ fn profile_merge_history_restores_the_original_profile_and_enrollment() {
         lib.load_meeting(&mid(MB)).unwrap().speakers[0].named_person(),
         Some(&pid(BIA))
     );
-    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), before);
+    assert_eq!(voiceprints(BIA), before);
     assert!(lib.load_person(&pid(ANA)).unwrap().aliases.is_empty());
-    assert_eq!(fs::read(source.join("sample.wav")).unwrap(), b"synthetic");
-    assert!(!keep.join("sample.wav").exists());
+    assert_eq!(fs::read(source.join(&sample)).unwrap(), b"synthetic");
+    assert!(!keep.join(&sample).exists());
 
     let mut later = meeting(MC, 3, vec![spk(1, None)]);
     lib.write(|tx| tx.create_meeting_dir(&later).map(|_| ()))
@@ -686,8 +730,8 @@ fn profile_merge_history_restores_the_original_profile_and_enrollment() {
     lib.write(|tx| tx.save_meeting(&later)).unwrap();
     edit.replay(&lib, true).unwrap();
     assert!(lib.load_person(&pid(BIA)).is_err());
-    assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap(), merged);
-    assert_eq!(fs::read(keep.join("sample.wav")).unwrap(), b"synthetic");
+    assert_eq!(voiceprints(ANA), merged);
+    assert_eq!(fs::read(keep.join(&sample)).unwrap(), b"synthetic");
     assert_eq!(
         lib.load_meeting(&mid(MB)).unwrap().speakers[0].named_person(),
         Some(&pid(ANA))
@@ -700,4 +744,176 @@ fn profile_merge_history_restores_the_original_profile_and_enrollment() {
     edit.replay(&lib, false).unwrap();
     with_index(&lib, |tx, index| forget_person(tx, index, BIA)).unwrap();
     assert!(resolve_merged_person(&lib, &pid(BIA)).unwrap().is_none());
+}
+
+#[test]
+fn explicit_merge_compares_profiles_without_voice_matches_and_fences_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let lib = Library::open(temp.path().join("library")).unwrap();
+    let mut me = Person::new(PersonId::random(), "Tess Fiction");
+    me.is_self = true;
+    let mut alias = Person::new(PersonId::random(), "Tess Example");
+    let save = |person: &Person| {
+        with_index(&lib, |tx, index| {
+            tx.save_person(person)?;
+            index.upsert_person(tx, person)
+        })
+        .unwrap();
+    };
+    save(&me);
+    save(&alias);
+    let pair = PersonPair::new(me.id.clone(), alias.id.clone());
+    let first = preview_person_merge(&lib, &pair, "example-model").unwrap();
+    assert!(first.keep_locked);
+    assert_eq!(first.keep, me.id);
+    assert!(
+        person_duplicates(&lib, "example-model", None)
+            .unwrap()
+            .is_empty()
+    );
+    alias.aliases.push("New saved alias".into());
+    save(&alias);
+    let persisted = lib.load_person(&alias.id).unwrap();
+    let mut spec = MergePeople {
+        keep: me.id.clone(),
+        source: alias.id.clone(),
+        revision: first.revision,
+    };
+    assert!(
+        with_index(&lib, |tx, index| merge_people(
+            tx,
+            index,
+            &spec,
+            "example-model",
+            None
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("These profiles changed")
+    );
+    assert!(lib.load_person(&alias.id).is_ok());
+    spec.revision = preview_person_merge(&lib, &pair, "example-model")
+        .unwrap()
+        .revision;
+    let (_, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, "example-model", |tx, index| {
+            merge_people(tx, index, &spec, "example-model", None)
+        })
+    })
+    .unwrap();
+    assert!(lib.load_person(&alias.id).is_err());
+    edit.unwrap().replay(&lib, false).unwrap();
+    assert_eq!(lib.load_person(&alias.id).unwrap(), persisted);
+}
+
+#[test]
+fn identifying_a_group_requeues_failed_search_at_the_original_destination() {
+    use crate::schema::{GroupOrigin, SpeakerGroup};
+    let mut a = meeting(MA, 1, vec![spk(1, Some(basis(0))), spk(2, Some(basis(0)))]);
+    a.speakers[1].assignment = Assignment::Auto;
+    a.speakers[1].person_id = Some(pid(BIA));
+    a.speaker_groups
+        .push(SpeakerGroup::new(sid(1), [sid(2)], GroupOrigin::User));
+    let b = meeting(MB, 2, vec![spk(1, Some(basis(0)))]);
+    let mut caption = new_voiceprint(
+        &pid(BIA),
+        MODEL,
+        &a,
+        &basis(0),
+        5.0,
+        7.0,
+        VoiceprintKind::Captions,
+        Strength::Weak,
+    );
+    caption.source.set_speaker(&a, sid(2));
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Rina Example"), vec![]),
+            (Person::new(pid(BIA), "Bia Example"), vec![]),
+        ],
+        vec![a, b],
+    );
+    lib.write(|tx| tx.upsert_voiceprints(&pid(BIA), vec![caption]))
+        .unwrap();
+    let batch = IdentifyBatch {
+        person: ANA.into(),
+        occurrences: groups(&lib)
+            .into_iter()
+            .flat_map(|group| group.occurrences)
+            .filter(|shown| shown.meeting_id == mid(MA))
+            .take(1)
+            .collect(),
+    };
+    seed_search_approval(&lib, &mid(MA), crate::queue::JobState::Failed);
+    let outcome = with_index(&lib, |tx, index| {
+        identify_batch(tx, index, &batch, MODEL, None)
+    })
+    .unwrap();
+    assert_eq!(outcome.named[0].separated.len(), 1);
+    assert_search_refresh_preserved(&lib, &mid(MA));
+}
+
+#[test]
+fn r61_person_merge_and_review_restore_leave_unlisted_enrollment_audio() {
+    let a = meeting(MA, 1, vec![named(1, ANA)]);
+    let b = meeting(MB, 2, vec![named(1, BIA)]);
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Ana Example"), vec![basis(0)]),
+            (Person::new(pid(BIA), "Bia Example"), vec![basis(0)]),
+        ],
+        vec![a, b],
+    );
+    let source_dir = lib.person_dir(&pid(BIA));
+    let source_enroll = source_dir.join("enrollment");
+    let keep_enroll = lib.person_dir(&pid(ANA)).join("enrollment");
+    let sample = kept_enrollment(&lib, &pid(BIA), b"listed sample");
+    let older = source_enroll.join("older-sample.wav");
+    fs::write(&older, b"unlisted older audio").unwrap();
+
+    let request = MergePeople {
+        keep: pid(ANA),
+        source: pid(BIA),
+        revision: person_duplicates(&lib, MODEL, None)
+            .unwrap()
+            .remove(0)
+            .revision,
+    };
+    let (merged, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, index| {
+            merge_people(tx, index, &request, MODEL, None)
+        })
+    })
+    .unwrap();
+    let mut edit = edit.unwrap();
+    assert!(lib.load_person(&pid(BIA)).is_err());
+    assert_eq!(merged.left_in_place, std::slice::from_ref(&older));
+    assert!(!keep_enroll.join("older-sample.wav").exists());
+    assert_eq!(
+        fs::read(keep_enroll.join(&sample)).unwrap(),
+        b"listed sample"
+    );
+    assert!(!source_enroll.join(&sample).exists());
+    assert_eq!(
+        fs::read(&older).unwrap(),
+        b"unlisted older audio",
+        "person merge must leave unlisted audio in place"
+    );
+
+    edit.replay(&lib, false).unwrap();
+    assert_eq!(
+        fs::read(source_enroll.join(&sample)).unwrap(),
+        b"listed sample"
+    );
+    assert!(!keep_enroll.join(&sample).exists());
+    assert_eq!(fs::read(&older).unwrap(), b"unlisted older audio");
+
+    edit.replay(&lib, true).unwrap();
+    assert!(lib.load_person(&pid(BIA)).is_err());
+    assert!(!source_enroll.join(&sample).exists());
+    assert_eq!(
+        fs::read(&older).unwrap(),
+        b"unlisted older audio",
+        "review restore redo must leave unlisted audio in place"
+    );
 }

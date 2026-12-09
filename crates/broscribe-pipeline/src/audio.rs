@@ -303,6 +303,10 @@ fn duration_mismatch(emitted: Option<f64>, container: Option<f64>) -> bool {
 /// Lowercase hex SHA-256 of the file's content (streamed) and its size.
 pub fn file_sha256(path: &Path) -> Result<(String, u64)> {
     let mut f = File::open(path).map_err(|e| Error::io_at(path, e))?;
+    hash_audio(&mut f, path)
+}
+
+pub(crate) fn hash_audio(f: &mut File, path: &Path) -> Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK];
     let mut bytes = 0u64;

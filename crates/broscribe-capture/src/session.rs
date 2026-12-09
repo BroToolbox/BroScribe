@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use broscribe_core::lifecycle::STALE_SESSION;
+use broscribe_core::schema::TrackPause;
 use broscribe_ipc::{
     CaptureEngine, CaptureEvents, CaptureHealth, CaptureNotice, CaptureOutputs, CaptureWarning,
     ChunkCutoff, DiskHealth, DiskLevel, LiveFrame, OrphanFailure, OrphanRecovery, RecordingStatus,
@@ -66,6 +67,7 @@ struct Health {
     tracks: [TrackHealth; 2],
     retry_at: [Option<Instant>; 2],
     disk: Option<DiskHealth>,
+    track_pauses: Vec<TrackPause>,
 }
 
 impl Health {
@@ -74,6 +76,7 @@ impl Health {
             tracks: Track::ALL.map(|track| TrackHealth::capturing(ipc_track(track))),
             retry_at: [None, None],
             disk: None,
+            track_pauses: Vec::new(),
         }
     }
 
@@ -91,7 +94,16 @@ impl Health {
         CaptureHealth {
             tracks,
             disk: self.disk,
+            track_pauses: self.track_pauses.clone(),
         }
+    }
+
+    fn set_track_state(&mut self, index: usize, state: TrackState) -> u64 {
+        let track = &mut self.tracks[index];
+        let revision = track.revision.get_or_insert(0);
+        *revision += 1;
+        track.state = state;
+        *revision
     }
 }
 
@@ -159,6 +171,12 @@ impl Recorder {
             std::process::id(),
         )?;
         journal.set_started_at(cfg.started_at.to_utc())?;
+        // The journal is this session's in this library: its ledger says so.
+        broscribe_core::ledger::Store::journal(&cfg.journal_root, &cfg.library_root).record(
+            &broscribe_core::ledger::Owner::Session(cfg.session_id.clone()),
+            journal.dir(),
+            broscribe_core::ledger::Kind::Journal,
+        )?;
         journal.defer_close_writes(MANIFEST_DELAY);
         journal.keep_closed_audio();
         let status = Arc::new(Mutex::new(SessionStatus {
@@ -644,7 +662,12 @@ impl Tracks {
 
     /// A restart finished: the track captures again, or waits for its next
     /// attempt.
-    fn started(&mut self, journal: &mut JournalWriter, started: Started) -> Result<()> {
+    fn started(
+        &mut self,
+        journal: &mut JournalWriter,
+        started: Started,
+        anchor: Instant,
+    ) -> Result<()> {
         let t = started.track.index();
         let run = &mut self.runs[t];
         if !run.starting || started.generation != run.generation {
@@ -663,15 +686,18 @@ impl Tracks {
                 let generation = run.generation;
                 let (id, device_name) = (device.id.clone(), device.name.clone());
                 run.device = Some((generation, device));
-                {
+                journal.track_resumed(started.track, ns(anchor))?;
+                let revision = {
                     let mut health = lock(&self.health);
-                    health.tracks[t].state = TrackState::Capturing;
                     health.retry_at[t] = None;
-                }
+                    health.track_pauses = journal.manifest().track_pauses();
+                    health.set_track_state(t, TrackState::Capturing)
+                };
                 self.health_notice.changed(true);
                 self.warn(CaptureWarning::TrackResumed {
                     track: ipc_track(started.track),
                     gap_s: gap,
+                    revision: Some(revision),
                 });
                 // Audio of this generation may have begun its segment first.
                 journal.set_device(
@@ -686,19 +712,20 @@ impl Tracks {
                 let wait = backoff(run.failures);
                 let at = Instant::now() + wait;
                 run.retry_at = Some(at);
-                {
+                let revision = {
                     let mut health = lock(&self.health);
                     let track = &mut health.tracks[t];
-                    track.state = TrackState::Waiting;
                     track.failures = run.failures;
                     track.last_error = Some(error.to_string());
                     health.retry_at[t] = Some(at);
-                }
+                    health.set_track_state(t, TrackState::Waiting)
+                };
                 self.health_notice.changed(true);
                 self.warn(CaptureWarning::TrackDown {
                     track: ipc_track(started.track),
                     error: error.to_string(),
                     retry_in_s: wait.as_secs_f64(),
+                    revision: Some(revision),
                 });
                 Ok(())
             }
@@ -706,7 +733,7 @@ impl Tracks {
     }
 
     /// Takes failed captures off their tracks and schedules their restarts.
-    fn check_failures(&mut self) {
+    fn check_failures(&mut self, journal: &mut JournalWriter, anchor: Instant) -> Result<()> {
         for track in Track::ALL {
             let t = track.index();
             let run = &mut self.runs[t];
@@ -723,22 +750,27 @@ impl Tracks {
             let wait = backoff(run.failures);
             run.since = Instant::now();
             run.retry_at = Some(run.since + wait);
-            {
+            let recorded = journal.track_down(track, ns(anchor));
+            let revision = {
                 let mut health = lock(&self.health);
                 let state = &mut health.tracks[t];
-                state.state = TrackState::Waiting;
                 state.failures = run.failures;
                 state.last_error = Some(reason.clone());
                 health.retry_at[t] = run.retry_at;
-            }
+                health.track_pauses = journal.manifest().track_pauses();
+                health.set_track_state(t, TrackState::Waiting)
+            };
             self.health_notice.changed(true);
             self.stop(capture);
+            recorded?;
             self.warn(CaptureWarning::TrackDown {
                 track: ipc_track(track),
                 error: reason,
                 retry_in_s: wait.as_secs_f64(),
+                revision: Some(revision),
             });
         }
+        Ok(())
     }
 
     /// Starts the restarts whose backoff is over; `false` when the device
@@ -757,7 +789,7 @@ impl Tracks {
             let generation = run.generation;
             {
                 let mut health = lock(&self.health);
-                health.tracks[t].state = TrackState::Restarting;
+                health.set_track_state(t, TrackState::Restarting);
                 health.retry_at[t] = None;
             }
             self.health_notice.changed(true);
@@ -932,7 +964,7 @@ impl Job {
                         stopped_reason = Some("start_failed".into());
                         start_error = Some(e);
                     }
-                } else if let Err(e) = tracks.started(&mut journal, started)
+                } else if let Err(e) = tracks.started(&mut journal, started, anchor)
                     && stopped_reason.is_none()
                 {
                     stopped_reason = Some(format!("journal_error: {e}"));
@@ -951,6 +983,9 @@ impl Job {
                 }
             }
             let batch = (|| -> Result<()> {
+                if stopped_reason.is_some() {
+                    return Ok(());
+                }
                 // Bound each drain so commands cannot starve under continuous input.
                 for _ in 0..AUDIO_QUEUE {
                     let Ok(audio) = audio_rx.try_recv() else {
@@ -970,7 +1005,7 @@ impl Job {
                     }
                 }
                 journal.flush_due()?;
-                publish(&mut journal, &feed, &mut emitted)?;
+                publish(&mut journal, &feed, &mut emitted, &*out.events);
                 Ok(())
             })();
             if let Err(e) = batch
@@ -982,8 +1017,9 @@ impl Job {
             // Supervision begins with admission: a first start is neither
             // restarted nor limited in time.
             if stopped_reason.is_none() && ready.is_none() {
-                tracks.check_failures();
-                if !tracks.retry_due() || tracks.all_down_too_long() {
+                if let Err(e) = tracks.check_failures(&mut journal, anchor) {
+                    stopped_reason = Some(format!("journal_error: {e}"));
+                } else if !tracks.retry_due() || tracks.all_down_too_long() {
                     stopped_reason = Some("capture_device_unavailable".into());
                 }
             }
@@ -1044,7 +1080,9 @@ impl Job {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    stopped_reason = Some("owner_gone".into());
+                    if stopped_reason.is_none() {
+                        stopped_reason = Some("owner_gone".into());
+                    }
                     None
                 }
             };
@@ -1061,7 +1099,7 @@ impl Job {
             }
             let explicit_stop = command.as_ref().is_some_and(|c| matches!(c.op, Op::Stop));
             if stopped_reason.is_some() || explicit_stop {
-                let reason = stopped_reason.clone().unwrap_or_else(|| "user".into());
+                let mut reason = stopped_reason.clone().unwrap_or_else(|| "user".into());
                 if let Some(ready) = ready.take() {
                     // The start failed before the session was admitted, so
                     // nothing of it is kept: the captures already open stop
@@ -1129,16 +1167,25 @@ impl Job {
                     }
                 }
                 let result = (|| -> Result<StoppedSession> {
-                    while let Ok(audio) = audio_rx.try_recv() {
-                        append(&mut journal, anchor, audio, &runs)?;
+                    // Leave room to close the journal when writing audio failed.
+                    if reason != "disk_low" && !reason.starts_with("journal_error:") {
+                        while let Ok(audio) = audio_rx.try_recv() {
+                            if let Err(error) = append(&mut journal, anchor, audio, &runs) {
+                                reason.clone_from(
+                                    stopped_reason
+                                        .get_or_insert_with(|| format!("journal_error: {error}")),
+                                );
+                                break;
+                            }
+                        }
                     }
-                    journal.rotate()?;
-                    publish(&mut journal, &feed, &mut emitted)?;
                     let now = ns(anchor);
                     report(&status, &journal, now);
                     let dir = journal.dir().to_path_buf();
                     let id = journal.manifest().session_id.clone();
-                    journal.finish(now, &reason)?;
+                    journal.finish_with(now, &reason, |journal| {
+                        publish(journal, &feed, &mut emitted, &*out.events);
+                    })?;
                     Ok(StoppedSession {
                         session_id: id,
                         journal_dir: dir,
@@ -1178,7 +1225,7 @@ impl Job {
                         Op::Language(language) => {
                             journal.set_language(now, &language)?;
                             lock(&status).language = Some(language);
-                            publish(&mut journal, &feed, &mut emitted)?;
+                            publish(&mut journal, &feed, &mut emitted, &*out.events);
                             return Ok(Reply::At(at));
                         }
                         Op::Bookmark(label) => {
@@ -1214,7 +1261,7 @@ impl Job {
                         }
                         Op::Cutoff => {
                             let cutoff = journal.rotate()?;
-                            publish(&mut journal, &feed, &mut emitted)?;
+                            publish(&mut journal, &feed, &mut emitted, &*out.events);
                             let mut chunks = std::collections::BTreeMap::new();
                             for track in Track::ALL {
                                 if let Some(seq) = cutoff.get(track) {
@@ -1228,7 +1275,7 @@ impl Job {
                         }
                         Op::Stop => unreachable!("handled above"),
                     }
-                    publish(&mut journal, &feed, &mut emitted)?;
+                    publish(&mut journal, &feed, &mut emitted, &*out.events);
                     Ok(Reply::Done)
                 })();
                 let _ = c.reply.send(result);
@@ -1379,7 +1426,8 @@ fn publish(
     writer: &mut JournalWriter,
     feed: &LiveFeed,
     emitted: &mut [Option<u64>; 2],
-) -> Result<()> {
+    events: &dyn CaptureEvents,
+) {
     for track in Track::ALL {
         let t = track.index();
         loop {
@@ -1395,27 +1443,33 @@ fn publish(
             else {
                 break;
             };
-            let sample_rate = journal
+            let rate = journal
                 .segments
                 .iter()
                 .find(|s| s.index == chunk.segment)
                 .map(|s| s.sample_rate)
-                .ok_or_else(|| Error::Internal("chunk has no segment".into()))?;
-            let start_s = writer.recording_s(chunk.host_start_ns);
-            let samples = match writer.take_closed_audio(track, chunk.seq) {
-                Some(samples) => samples,
-                None => journal::read_chunk(writer.dir(), track, &chunk)?,
-            };
-            feed.push(LiveAudio {
-                track,
-                start_s,
-                sample_rate,
-                samples,
-            });
+                .ok_or_else(|| Error::Internal("chunk has no segment".into()));
             emitted[t] = Some(chunk.seq);
+            match rate.and_then(|sample_rate| {
+                let samples = match writer.take_closed_audio(track, chunk.seq) {
+                    Some(samples) => samples,
+                    None => journal::read_chunk(writer.dir(), track, &chunk)?,
+                };
+                Ok(LiveAudio {
+                    track,
+                    start_s: writer.recording_s(chunk.host_start_ns),
+                    sample_rate,
+                    samples,
+                })
+            }) {
+                Ok(audio) => feed.push(audio),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "reading a chunk for live preview");
+                    events.notice(CaptureNotice::Warning(CaptureWarning::PreviewUnavailable));
+                }
+            }
         }
     }
-    Ok(())
 }
 
 /// One shared allocation controls shutdown and the startup notice fence.
@@ -1589,6 +1643,36 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn unreadable_preview_chunk_warns_and_later_audio_still_reaches_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = JournalWriter::create(
+            root.path(),
+            "synthetic-session",
+            SessionMeta::default(),
+            0.1,
+            1,
+        )
+        .unwrap();
+        writer.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        writer.append(Track::Mic, 0, &[0.25; 20]).unwrap();
+        std::fs::remove_file(journal::chunk_path(writer.dir(), Track::Mic, 0)).unwrap();
+
+        let feed = LiveFeed::new(1.0);
+        let events = Quiet::default();
+        let mut emitted = [None; 2];
+        publish(&mut writer, &feed, &mut emitted, &events);
+        publish(&mut writer, &feed, &mut emitted, &events);
+        assert!(matches!(
+            lock(&events.0).as_slice(),
+            [CaptureNotice::Warning(CaptureWarning::PreviewUnavailable)]
+        ));
+        assert!(matches!(
+            feed.pop_timeout(Duration::ZERO),
+            Some(LiveItem::Audio(audio)) if audio.start_s == 0.1
+        ));
     }
 
     #[test]
@@ -1873,6 +1957,12 @@ mod tests {
             refused
         });
         let health = waiting.unwrap();
+        let [open] = health.track_pauses.as_slice() else {
+            panic!("expected one open outage, got {:?}", health.track_pauses);
+        };
+        assert_eq!(open.track, broscribe_core::schema::TrackRole::System);
+        assert!(open.from_s > 0.0);
+        assert_eq!(open.to_s, None);
         assert_eq!(health.tracks[0].state, TrackState::Capturing);
         assert_eq!(
             health.tracks[1].retry_in_s.is_some(),
@@ -1902,6 +1992,12 @@ mod tests {
             }
             session.health().tracks[1].state == TrackState::Capturing
         });
+        let resumed = session.health();
+        assert_eq!(resumed.track_pauses.len(), 1, "retries share one outage");
+        let closed = resumed.track_pauses[0];
+        assert_eq!(closed.track, open.track);
+        assert_eq!(closed.from_s, open.from_s);
+        assert!(closed.to_s.unwrap() > closed.from_s);
         system.push(vec![0.75; 160]);
         push_mic();
         let stopped = Box::new(session).stop().unwrap();
@@ -1913,6 +2009,7 @@ mod tests {
         );
         let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
         assert_eq!(manifest.stop_reason.as_deref(), Some("user"));
+        assert_eq!(manifest.track_pauses(), [closed]);
         let frames =
             |t: &journal::TrackJournal| t.chunks.iter().filter_map(|c| c.frames).sum::<u64>();
         assert_eq!(frames(&manifest.mic), mic_frames);
@@ -2220,6 +2317,7 @@ mod tests {
                 observed_roster: Vec::new(),
                 expected_roster: Vec::new(),
                 tags: Vec::new(),
+                marks: Vec::new(),
                 auto_stop: None,
                 health: health.clone(),
                 reader: None,
@@ -2230,6 +2328,8 @@ mod tests {
             pending_notifications: Vec::new(),
             stopped: Vec::new(),
             saved: Vec::new(),
+            discard_left_in_place: Default::default(),
+            discard_receipts: Default::default(),
             journal_issues: Vec::new(),
             index: IndexState::default(),
             install: None,
@@ -2353,6 +2453,12 @@ mod tests {
         });
         disk.hold();
         disk.set(1);
+        // A pending block would try opening a new chunk after the gap. A
+        // create failure must not stop the existing journal closing.
+        let dir = root.path().join("synthetic-session");
+        let unowned = journal::chunk_path(&dir, Track::Mic, 1);
+        std::fs::write(&unowned, b"unowned").unwrap();
+        mic.push(vec![0.5; 160]);
         let (reply_tx, reply) = mpsc::channel();
         let pausing = thread::spawn({
             let session = session.clone();
@@ -2385,6 +2491,7 @@ mod tests {
         let stopped = session.stop().unwrap();
         let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
         assert_eq!(manifest.stop_reason.as_deref(), Some("disk_low"));
+        assert_eq!(std::fs::read(unowned).unwrap(), b"unowned");
         assert!(manifest.pauses.is_empty(), "the refused pause");
         assert!(manifest.bookmarks.is_empty(), "the refused bookmark");
         let frames: u64 = manifest.mic.chunks.iter().filter_map(|c| c.frames).sum();

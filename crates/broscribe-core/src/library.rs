@@ -12,7 +12,7 @@
 //! lists the meetings and people it changes in the index's pending-repair
 //! list before changing them (see [`crate::index::Index::repair_pending`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -30,17 +30,29 @@ use crate::schema::{
     self, Meeting, Person, RecordingState, SCHEMA_VERSION, VOICEPRINTS_SCHEMA_VERSION, Voiceprint,
     Voiceprints,
 };
-use crate::{Error, MeetingId, PersonId, Result, fsutil, paths};
+use crate::{Error, MeetingId, PersonId, Result, fsutil, ledger, paths};
 
 #[cfg(test)]
 thread_local! {
     /// Test hook: the next [`WriteTx::save_meeting`] on this thread stops
     /// right after writing `meeting.json`, as a crash there would.
-    static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_AFTER_MEETING_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MEETING_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PERSON_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn meeting_reads() -> usize {
+    MEETING_READS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn person_reads() -> usize {
+    PERSON_READS.get()
 }
 
 /// A file that could not be read and was left out of a listing.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SkippedFile {
     pub path: PathBuf,
     pub error: String,
@@ -50,6 +62,15 @@ pub struct SkippedFile {
 pub struct Library {
     root: PathBuf,
     lock_wait: Duration,
+    cleanup_profile: Option<PathBuf>,
+    pub(crate) cleanup_data_dir: Option<PathBuf>,
+    copied_profile: bool,
+    profile_binding: (bool, Option<crate::maintenance::ProfileLocation>),
+    queue_profile: Option<String>,
+    playback_destination: Option<String>,
+    pub(crate) playback_cache_root: Option<PathBuf>,
+    previous_playback_destinations: Vec<String>,
+    managed_media_roots: Vec<PathBuf>,
     // Library clones moved into background writers retain their profile admission.
     _mode_lease: Option<std::sync::Arc<crate::maintenance::ModeLease>>,
 }
@@ -67,13 +88,14 @@ impl Library {
     }
 
     /// Opens an existing library without creating anything; `not_found` when
-    /// `root` has neither `people/`, a meeting tree (`YYYY/`) nor `.index/`.
+    /// `root` has no people, meeting tree, index or library ledgers.
     /// Read-only commands should use this instead of [`Library::open`].
     pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         let exists = root.join(paths::PEOPLE_DIR).is_dir()
             || root.join(paths::INDEX_DIR).is_dir()
-            || subdirs(&root)?.iter().any(|d| is_digits(d, 4));
+            || subdirs(&root)?.iter().any(|d| is_digits(d, 4))
+            || has_library_ledgers(&root)?;
         if exists {
             Ok(Self::at(root))
         } else {
@@ -86,6 +108,15 @@ impl Library {
             root,
             lock_wait: LibraryLock::DEFAULT_WAIT,
             _mode_lease: None,
+            cleanup_profile: None,
+            cleanup_data_dir: None,
+            copied_profile: false,
+            profile_binding: (true, None),
+            queue_profile: None,
+            playback_destination: None,
+            playback_cache_root: None,
+            previous_playback_destinations: Vec::new(),
+            managed_media_roots: Vec::new(),
         }
     }
 
@@ -96,8 +127,246 @@ impl Library {
         admission: std::sync::Arc<crate::maintenance::ModeLease>,
     ) -> Result<Self> {
         admission.require_normal()?;
+        self = self.with_cleanup_profile(admission.data_dir());
         self._mode_lease = Some(admission);
         Ok(self)
+    }
+
+    pub fn with_cleanup_profile(mut self, data_dir: &Path) -> Self {
+        let path = crate::fsutil::stable_path(data_dir);
+        self.cleanup_data_dir = Some(path.clone());
+        let journals = crate::lifecycle::journal_root(&path);
+        self.copied_profile = journals != path.join(crate::lifecycle::JOURNAL_DIR);
+        self.profile_binding = crate::maintenance::profile_binding(&path).unwrap_or((false, None));
+        self.cleanup_profile = Some(journals);
+        self.queue_profile = crate::maintenance::profile_id(&path)
+            .ok()
+            .flatten()
+            .map(|id| crate::schema::sha256_hex(id.as_bytes()));
+        self.playback_destination = None;
+        self.playback_cache_root = None;
+        self.previous_playback_destinations.clear();
+        self
+    }
+
+    /// Binds playback to the cache's stable path, even if it is not created yet.
+    pub fn with_playback_cache(mut self, cache: &Path) -> Self {
+        self.playback_cache_root = Some(cache.to_owned());
+        if let Some(profile) = &self.queue_profile {
+            let destination = |path: &Path| {
+                let mut identity = profile.as_bytes().to_vec();
+                identity.extend_from_slice(path.as_os_str().as_encoded_bytes());
+                crate::schema::sha256_hex(&identity)
+            };
+            self.playback_destination = Some(destination(cache));
+            self.previous_playback_destinations = self
+                .profile_binding
+                .1
+                .iter()
+                .flat_map(|binding| binding.previous_locations(cache))
+                .map(|path| destination(&path))
+                .collect();
+        }
+        self
+    }
+
+    pub(crate) fn job_profile(&self) -> Option<&str> {
+        self.queue_profile.as_deref()
+    }
+
+    pub(crate) fn playback_destination(&self) -> Option<&str> {
+        self.playback_destination.as_deref().or(self.job_profile())
+    }
+
+    pub fn cleanup_data_dir(&self) -> Option<&Path> {
+        self.cleanup_data_dir.as_deref()
+    }
+
+    pub(crate) fn cleanup_profile(&self) -> Option<&Path> {
+        self.cleanup_profile.as_deref()
+    }
+
+    pub(crate) fn copied_profile(&self) -> bool {
+        self.copied_profile
+    }
+
+    pub fn profile_location_confirmed(&self) -> bool {
+        self.profile_binding.0
+    }
+
+    pub fn require_confirmed_profile_location(&self) -> Result<()> {
+        if self.profile_location_confirmed() {
+            return Ok(());
+        }
+        Err(crate::Error::Service {
+            code: "profile_location_unconfirmed",
+            message: "BroScribe couldn't confirm which folder owns these recordings. Restore access to the original profile, then restart BroScribe Agent.".into(),
+        })
+    }
+
+    pub(crate) fn profile_copied_at(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.profile_binding
+            .1
+            .as_ref()
+            .and_then(|binding| binding.copied_at)
+    }
+
+    /// Resolves an owned recording job against its current journal root.
+    /// Keep the original queue input intact so its ledger mark stays valid.
+    pub fn recording_job_journal(&self, job: &crate::queue::Job, session: &str) -> Option<PathBuf> {
+        if !self.can_run_job(job) {
+            return None;
+        }
+        self.resolve_recording_job_journal(job, session)
+    }
+
+    fn resolve_recording_job_journal(
+        &self,
+        job: &crate::queue::Job,
+        session: &str,
+    ) -> Option<PathBuf> {
+        let journal = job.recording_journal(session)?;
+        let Some(root) = self.cleanup_profile() else {
+            return Some(journal.to_owned());
+        };
+        if job.profile.is_some()
+            && let Some(binding) = &self.profile_binding.1
+        {
+            let current = root.join(session);
+            let mut stable = None;
+            if binding.previous_locations(&current).any(|old| {
+                old == journal || old == *stable.get_or_insert_with(|| fsutil::stable_path(journal))
+            }) {
+                return (fsutil::stable_path(&current) == current).then_some(current);
+            }
+        }
+        crate::cleanup::journal_in_profile(journal, root).then(|| journal.to_owned())
+    }
+
+    pub fn matches_recording_job_journal(
+        &self,
+        job: &crate::queue::Job,
+        session: &str,
+        dir: &Path,
+    ) -> bool {
+        self.recording_job_journal(job, session)
+            .is_some_and(|path| fsutil::stable_path(&path) == fsutil::stable_path(dir))
+    }
+
+    pub(crate) fn profile_claims_error(&self) -> Option<&'static str> {
+        self._mode_lease
+            .as_ref()
+            .and_then(|lease| lease.profile_claims_error())
+    }
+
+    pub(crate) fn previous_cleanup_profiles(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.profile_binding
+            .1
+            .iter()
+            .flat_map(|binding| {
+                self.cleanup_profile()
+                    .into_iter()
+                    .flat_map(|path| binding.previous_locations(path))
+            })
+            .filter(|journal| {
+                // Path-only records may use a proven former location only while
+                // it is vacant. A new profile there can have written new records.
+                let depth = if self.copied_profile() { 3 } else { 1 };
+                journal.ancestors().nth(depth).is_some_and(|root| {
+                    std::fs::symlink_metadata(root)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+            })
+    }
+
+    pub(crate) fn for_cleanup_journal(root: &Path, journal: &Path) -> Self {
+        let lib = Self::at(root.to_owned());
+        for data_dir in [journal.parent(), journal.ancestors().nth(3)]
+            .into_iter()
+            .flatten()
+        {
+            let data_dir_path = fsutil::stable_path(data_dir);
+            let expected = data_dir_path.join(journal.strip_prefix(data_dir).expect("ancestor"));
+            let bound = lib.clone().with_cleanup_profile(&data_dir_path);
+            if bound.cleanup_profile() == Some(&expected) && bound.profile_location_confirmed() {
+                return bound;
+            }
+        }
+        lib
+    }
+
+    /// Old recording jobs still name their owning journal. A non-copy
+    /// profile can resume other jobs that predate profile ownership.
+    pub fn can_run_job(&self, job: &crate::queue::Job) -> bool {
+        if !self.profile_location_confirmed()
+            || job
+                .profile
+                .as_deref()
+                .is_some_and(|owner| Some(owner) != self.job_profile())
+        {
+            return false;
+        }
+        // A playback key is meeting/hash[/destination]. The cache destination
+        // scopes the request independently of its owner.
+        if job.kind == crate::queue::PLAYBACK_KIND
+            && job.key.splitn(3, '/').nth(2).is_some_and(|destination| {
+                Some(destination) != self.playback_destination()
+                    && !(job.profile.is_some()
+                        && self
+                            .previous_playback_destinations
+                            .iter()
+                            .any(|old| old == destination))
+            })
+        {
+            return false;
+        }
+        if !matches!(
+            job.kind.as_str(),
+            crate::queue::RECORD_FINAL_KIND | crate::queue::RECORD_PROVISIONAL_KIND
+        ) {
+            return job.profile.is_some() || !self.copied_profile();
+        }
+        if self.cleanup_profile().is_none() {
+            return true;
+        }
+        job.input["session_id"]
+            .as_str()
+            .is_some_and(|session| self.resolve_recording_job_journal(job, session).is_some())
+    }
+
+    pub fn with_managed_media_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.managed_media_roots.extend(roots);
+        self
+    }
+
+    /// Media in a library or app storage can disappear during cleanup.
+    pub fn is_managed_media(&self, path: &Path) -> Result<bool> {
+        let path = path
+            .canonicalize()
+            .map_err(|error| Error::io_at(path, error))?;
+        for root in std::iter::once(&self.root).chain(&self.managed_media_roots) {
+            if crate::cleanup::canonical_if_present(root)?
+                .is_some_and(|root| path.starts_with(root))
+            {
+                return Ok(true);
+            }
+        }
+        // A closed library can still own the file while its index is being
+        // rebuilt. Look for its storage directories or durable records.
+        for parent in path.ancestors().skip(1) {
+            if [paths::PEOPLE_DIR, paths::QUEUE_DIR]
+                .iter()
+                .all(|dir| parent.join(dir).is_dir())
+                || has_library_ledgers(parent)?
+                || (parent.parent().is_some_and(|month| {
+                    is_digits(month, 2) && month.parent().is_some_and(|year| is_digits(year, 4))
+                }) && canonical_file_present(&parent.join(paths::MEETING_JSON))?)
+                || crate::maintenance::profile_id(parent)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How long [`Library::write`] waits for the lock (default 5 s).
@@ -127,8 +396,40 @@ impl Library {
         check: impl FnOnce() -> Result<()>,
         f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.write_admitted(check, |tx, ()| f(tx))
+    }
+
+    /// Admit a multi-step operation before it starts taking its own writer
+    /// transactions. The check is read-only and cannot take the writer again.
+    pub fn admit<A>(&self, check: impl FnOnce() -> Result<A>) -> Result<A> {
+        let _guard = LibraryLock::acquire(&self.root, self.lock_wait)?;
+        check()
+    }
+
+    /// Resolve writer admission before index bootstrap, then use that
+    /// exact snapshot in the transaction.
+    pub fn write_admitted<A, T>(
+        &self,
+        check: impl FnOnce() -> Result<A>,
+        f: impl FnOnce(&mut WriteTx<'_>, A) -> Result<T>,
+    ) -> Result<T> {
         let guard = LibraryLock::acquire(&self.root, self.lock_wait)?;
-        check()?;
+        self.write_locked(guard, check, f)
+    }
+
+    /// Take a batch turn without passing ordinary writers queued at .lock.
+    pub fn write_batch_turn<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
+        let guard = LibraryLock::acquire_batch_turn(&self.root, self.lock_wait)?;
+        self.write_locked(guard, || Ok(()), |tx, ()| f(tx))
+    }
+
+    fn write_locked<A, T>(
+        &self,
+        guard: LockGuard,
+        check: impl FnOnce() -> Result<A>,
+        f: impl FnOnce(&mut WriteTx<'_>, A) -> Result<T>,
+    ) -> Result<T> {
+        let admitted = check()?;
         // Bootstrap before the first mutation: opening after the first meeting
         // is saved would mistake a new library for a deleted-index recovery.
         // Existing meeting files still make a recreated index incomplete.
@@ -140,8 +441,15 @@ impl Library {
             _guard: guard,
             state: Mutex::new(TxState::default()),
             review_edit: None,
+            learning_search_confirmation: None,
         };
-        let out = f(&mut tx);
+        if let Err(error) = crate::ledger::migrate_library(&tx) {
+            tracing::warn!(
+                code = error.code(),
+                "couldn't build the library's file ledgers yet"
+            );
+        }
+        let out = f(&mut tx, admitted);
         tx.finish_index();
         out
     }
@@ -151,18 +459,43 @@ impl Library {
     /// Every meeting folder (`YYYY/MM/<name>/` containing `meeting.json`), sorted.
     pub fn list_meeting_dirs(&self) -> Result<Vec<PathBuf>> {
         let mut out = Vec::new();
+        for dir in self.list_meeting_folders()? {
+            if canonical_file_present(&dir.join(paths::MEETING_JSON))? {
+                out.push(dir);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The meeting tree's folders, sorted, including unpublished folders
+    /// and folders whose canonical file cannot be inspected.
+    pub fn list_meeting_folders(&self) -> Result<Vec<PathBuf>> {
+        let mut skipped = Vec::new();
+        let folders = self.scan_meeting_folders(&mut skipped)?;
+        skipped.into_iter().next().map_or(Ok(folders), Err)
+    }
+
+    /// Keep readable branches available for scoped lookups and retention.
+    pub fn scan_meeting_folders(&self, skipped: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
         for year in subdirs(&self.root)? {
             if !is_digits(&year, 4) {
                 continue;
             }
-            for month in subdirs(&year)? {
+            let months = match subdirs(&year) {
+                Ok(months) => months,
+                Err(error) => {
+                    skipped.push(error);
+                    continue;
+                }
+            };
+            for month in months {
                 if !is_digits(&month, 2) {
                     continue;
                 }
-                for dir in subdirs(&month)? {
-                    if dir.join(paths::MEETING_JSON).is_file() {
-                        out.push(dir);
-                    }
+                match subdirs(&month) {
+                    Ok(dirs) => out.extend(dirs),
+                    Err(error) => skipped.push(error),
                 }
             }
         }
@@ -192,16 +525,23 @@ impl Library {
     /// against `meeting.json`).
     pub fn meeting_dir(&self, id: &MeetingId) -> Result<PathBuf> {
         let suffix = format!("-{}", id.short_hex());
-        for dir in self.list_meeting_dirs()? {
+        let mut skipped = Vec::new();
+        for dir in self.scan_meeting_folders(&mut skipped)? {
             let matches_name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(&suffix));
-            if matches_name && self.load_meeting_at(&dir)?.id == *id {
+            if matches_name
+                && let Some(meeting) = self.load_meeting_candidate(&dir)?
+                && meeting.id == *id
+            {
                 return Ok(dir);
             }
         }
-        Err(Error::NotFound(format!("meeting {id}")))
+        Err(skipped
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Error::NotFound(format!("meeting {id}"))))
     }
 
     pub fn meeting_exists(&self, id: &MeetingId) -> Result<bool> {
@@ -212,8 +552,36 @@ impl Library {
         }
     }
 
+    /// Whether no meeting folder matching `id` exists on disk (even one
+    /// without `meeting.json`, e.g., mid-restore) and no calendar branch was
+    /// unreadable. Returns `Ok(false)` whenever the folder exists or absence
+    /// cannot be proved.
+    pub fn meeting_folder_absent(&self, id: &MeetingId) -> Result<bool> {
+        let mut skipped = Vec::new();
+        let folders = self.scan_meeting_folders(&mut skipped)?;
+        if !skipped.is_empty() {
+            return Ok(false);
+        }
+        Ok(!folders
+            .iter()
+            .any(|dir| crate::lifecycle::meeting_id_of_folder(dir).as_ref() == Some(id)))
+    }
+
     pub fn load_meeting(&self, id: &MeetingId) -> Result<Meeting> {
         self.load_meeting_at(&self.meeting_dir(id)?)
+    }
+
+    /// Reads a canonical meeting when present. An unpublished folder
+    /// returns `None`; a failure to inspect or read the record is an error.
+    pub fn load_meeting_candidate(&self, dir: &Path) -> Result<Option<Meeting>> {
+        if !canonical_file_present(&dir.join(paths::MEETING_JSON))? {
+            return Ok(None);
+        }
+        match self.load_meeting_at(dir) {
+            Ok(meeting) => Ok(Some(meeting)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads `meeting.json`, migrated in memory to the current schema;
@@ -221,6 +589,8 @@ impl Library {
     /// an invariant (a hand-edited file) are ignored with a review note,
     /// never an error (`ops::sanitize_overlay`).
     pub fn load_meeting_at(&self, dir: &Path) -> Result<Meeting> {
+        #[cfg(test)]
+        MEETING_READS.set(MEETING_READS.get() + 1);
         let mut meeting =
             schema::migrate_meeting(fsutil::read_json(&dir.join(paths::MEETING_JSON))?)?;
         crate::ops::sanitize_overlay(&mut meeting);
@@ -236,20 +606,42 @@ impl Library {
         })
     }
 
+    /// A repair must still be able to inspect candidates in accessible branches.
+    pub(crate) fn meeting_lookup_for_repair(
+        &self,
+        skipped: &mut Vec<Error>,
+    ) -> Result<MeetingLookup<'_>> {
+        Ok(MeetingLookup {
+            lib: self,
+            dirs: dirs_by_hex(self.scan_meeting_folders(skipped)?),
+        })
+    }
+
     /// A random meeting ID not used in this library: no meeting folder ends
-    /// with it and no deletion of a meeting with it is pending (its resume
-    /// would delete the new meeting).
+    /// with it, no older marker reserves it, and no readable pending entry
+    /// names it for deletion. A damaged pending list remains in Activity for
+    /// repair while new meetings can still be imported.
     pub fn new_meeting_id(&self) -> Result<MeetingId> {
         let used: Vec<String> = self
             .list_meeting_dirs()?
             .iter()
             .filter_map(|d| d.file_name()?.to_str().map(str::to_owned))
             .collect();
+        let pending = crate::cleanup::pending_entries(self.root()).unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "The pending removal list couldn't be read. Continuing with a new meeting."
+            );
+            Vec::new()
+        });
         loop {
             let id = MeetingId::random();
             let suffix = format!("-{}", id.short_hex());
             if !used.iter().any(|n| n.ends_with(&suffix))
-                && !crate::lifecycle::meeting_deleted(self, &id)
+                && !crate::lifecycle::legacy_deletion_pending(self.root(), &id)?
+                && !pending.iter().any(|entry| {
+                    matches!(&entry.target, crate::cleanup::Target::Meeting(reserved) if reserved == &id)
+                })
             {
                 return Ok(id);
             }
@@ -305,14 +697,15 @@ impl Library {
                 continue;
             };
             let path = dir.join(paths::PERSON_MD);
-            if path.is_file() {
-                match self.load_person(&id) {
-                    Ok(p) => out.push(p),
-                    Err(e) => skipped.push(SkippedFile {
-                        path,
-                        error: e.to_string(),
-                    }),
-                }
+            let person = canonical_file_present(&path)
+                .and_then(|present| present.then(|| self.load_person(&id)).transpose());
+            match person {
+                Ok(Some(person)) => out.push(person),
+                Ok(None) => {}
+                Err(error) => skipped.push(SkippedFile {
+                    path,
+                    error: error.to_string(),
+                }),
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -324,6 +717,8 @@ impl Library {
     }
 
     pub fn load_person_with_notes(&self, id: &PersonId) -> Result<(Person, String)> {
+        #[cfg(test)]
+        PERSON_READS.set(PERSON_READS.get() + 1);
         let path = self.person_dir(id).join(paths::PERSON_MD);
         let text = match fs::read_to_string(&path) {
             Ok(t) => t,
@@ -402,6 +797,50 @@ impl Library {
         Ok(PeopleLookup::new(self.list_people()?))
     }
 
+    /// Records predictable blockers to updating `meeting`'s canonical record.
+    pub fn preflight_meeting_record_update(
+        &self,
+        dir: &Path,
+        meeting: &Meeting,
+        removal: &mut crate::cleanup::Removal,
+    ) {
+        removal.prepare_meeting_index(meeting.id.clone());
+        let record = dir.join(paths::MEETING_JSON);
+        if let Err(error) = crate::ops::check_meeting_write(self, meeting)
+            .and_then(|()| {
+                crate::ops::check_overlay(meeting, None).map_err(|e| {
+                    Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
+                })
+            })
+            .and_then(|()| self.people_lookup().map(|_| ()))
+        {
+            removal.failed(&error, &record);
+        }
+        match crate::cleanup::StoreRoot::open(self.root()) {
+            Ok(Some(store)) => {
+                if let Err((path, reason)) = check_record_outputs(&store, dir) {
+                    removal.doubt(path, reason);
+                } else if !matches!(removal.target(), crate::cleanup::Target::Recording(_)) {
+                    // Person and voice removal still rewrite meetings after unlinking.
+                    for name in [paths::MEETING_JSON, paths::MEETING_MD] {
+                        let path = dir.join(name);
+                        if let Ok(Some(file)) = store.check(&path, fs::Metadata::is_file)
+                            && !fs::OpenOptions::new()
+                                .write(true)
+                                .open(file)
+                                .and_then(|file| file.metadata())
+                                .is_ok_and(|metadata| !metadata.permissions().readonly())
+                        {
+                            removal.doubt(path, crate::cleanup::Doubt::NotUpdated);
+                        }
+                    }
+                }
+            }
+            Ok(None) => removal.doubt(&record, crate::cleanup::Doubt::NotUpdated),
+            Err(error) => removal.failed(&error, &record),
+        }
+    }
+
     /// The folders the library writes atomically into, where interrupted
     /// writes leave temporaries ([`fsutil::orphan_temps`]): the library
     /// root (the re-resolution checkpoint), each meeting folder and its
@@ -437,6 +876,16 @@ pub struct MeetingLookup<'a> {
 }
 
 impl MeetingLookup<'_> {
+    /// Canonical-file candidates by directory suffix, before verifying their
+    /// contents. Repair fingerprints these even when it cannot read a meeting.
+    pub(crate) fn candidate_dirs(&self, id: &MeetingId) -> impl Iterator<Item = &Path> {
+        self.dirs
+            .get(id.short_hex())
+            .into_iter()
+            .flatten()
+            .map(PathBuf::as_path)
+    }
+
     /// The meeting as [`Library::load_meeting`] reads it: the listed
     /// folders whose names end with its short ID are read in order, and
     /// only one whose `meeting.json` holds this ID is returned (an
@@ -448,13 +897,13 @@ impl MeetingLookup<'_> {
 
     /// [`Self::load`] with the folder the meeting was read from.
     pub fn find(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
-        for dir in self.dirs.get(id.short_hex()).into_iter().flatten() {
-            if !dir.join(paths::MEETING_JSON).is_file() {
+        for dir in self.candidate_dirs(id) {
+            if !canonical_file_present(&dir.join(paths::MEETING_JSON))? {
                 continue;
             }
             let meeting = self.lib.load_meeting_at(dir)?;
             if meeting.id == *id {
-                return Ok((dir.clone(), meeting));
+                return Ok((dir.to_owned(), meeting));
             }
         }
         Err(Error::NotFound(format!("meeting {id}")))
@@ -469,6 +918,7 @@ pub struct WriteTx<'a> {
     _guard: LockGuard,
     state: Mutex<TxState>,
     pub(crate) review_edit: Option<crate::ops::ReviewCapture>,
+    pub(crate) learning_search_confirmation: Option<String>,
 }
 
 /// What a transaction remembers between its operations.
@@ -484,12 +934,25 @@ struct TxState {
     index_marked: BTreeSet<IndexItem>,
     /// Marked items indexed after their last change in this transaction.
     index_synced: BTreeSet<IndexItem>,
+    /// Canonical record mutations performed on disk during this transaction.
+    record_writes: usize,
 }
 
 /// Each `person.md`'s path, size and modification time, sorted.
 type PeopleStamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
 
 impl WriteTx<'_> {
+    /// Applies this publication's Search approval to every speaker learning
+    /// request made inside the write, including indirect sample edits.
+    pub fn bind_learning_search(&mut self, confirmation: &str) {
+        let bound = self
+            .learning_search_confirmation
+            .get_or_insert_with(|| confirmation.to_owned());
+        if bound != confirmation {
+            bound.clear();
+        }
+    }
+
     pub fn root(&self) -> &Path {
         self.lib.root()
     }
@@ -497,6 +960,22 @@ impl WriteTx<'_> {
     /// The read side, for lookups inside the transaction.
     pub fn library(&self) -> &Library {
         self.lib
+    }
+
+    /// Rechecks roster links resolved before this write. A completed forget
+    /// removes the profile, while the explicitly supplied roster text stays.
+    pub fn clear_missing_participant_links(
+        &self,
+        participants: &mut [schema::Participant],
+    ) -> Result<()> {
+        for participant in participants {
+            if let Some(id) = &participant.person_id
+                && !canonical_file_present(&self.lib.person_dir(id).join(paths::PERSON_MD))?
+            {
+                participant.person_id = None;
+            }
+        }
+        Ok(())
     }
 
     fn state(&self) -> MutexGuard<'_, TxState> {
@@ -507,7 +986,8 @@ impl WriteTx<'_> {
     /// without scanning every meeting folder on each call: the folders are
     /// listed once per transaction, and a listing that no longer finds the
     /// meeting is taken again before `not_found`. The folder found is
-    /// always verified against its `meeting.json`.
+    /// always verified against its `meeting.json`. A write transaction
+    /// refuses to choose between folders that could both hold that meeting.
     pub fn meeting_dir(&self, id: &MeetingId) -> Result<PathBuf> {
         Ok(self.find_meeting(id)?.0)
     }
@@ -521,11 +1001,14 @@ impl WriteTx<'_> {
     fn find_meeting(&self, id: &MeetingId) -> Result<(PathBuf, Meeting)> {
         let hex = id.short_hex();
         let mut fresh = false;
+        let mut skipped = Vec::new();
         loop {
             let candidates = {
                 let mut st = self.state();
                 if st.meeting_dirs.is_none() {
-                    st.meeting_dirs = Some(dirs_by_hex(self.lib.list_meeting_dirs()?));
+                    skipped.clear();
+                    st.meeting_dirs =
+                        Some(dirs_by_hex(self.lib.scan_meeting_folders(&mut skipped)?));
                     fresh = true;
                 }
                 st.meeting_dirs
@@ -534,17 +1017,31 @@ impl WriteTx<'_> {
                     .cloned()
                     .unwrap_or_default()
             };
+            let mut selected: Option<(PathBuf, Option<Meeting>)> = None;
             for dir in candidates {
-                if !dir.join(paths::MEETING_JSON).is_file() {
+                let meeting = self.lib.load_meeting_candidate(&dir)?;
+                if meeting.as_ref().is_some_and(|meeting| meeting.id != *id)
+                    || (meeting.is_none() && !crate::cleanup::present_or_unknown(&dir))
+                {
                     continue;
                 }
-                let meeting = self.lib.load_meeting_at(&dir)?;
-                if meeting.id == *id {
-                    return Ok((dir, meeting));
+                if let Some((first, _)) = &selected {
+                    return Err(Error::InvalidInput(format!(
+                        "meeting {id} has conflicting folders: {} and {}",
+                        first.display(),
+                        dir.display()
+                    )));
                 }
+                selected = Some((dir, meeting));
+            }
+            if let Some((dir, Some(meeting))) = selected {
+                return Ok((dir, meeting));
             }
             if fresh {
-                return Err(Error::NotFound(format!("meeting {id}")));
+                return Err(skipped
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| Error::NotFound(format!("meeting {id}"))));
             }
             self.state().meeting_dirs = None;
         }
@@ -567,15 +1064,38 @@ impl WriteTx<'_> {
     }
 
     /// Lists `item` in the index's pending-repair list before its files
-    /// change (once per transaction).
-    pub(crate) fn index_changed(&self, item: IndexItem) -> Result<()> {
+    /// change (once per transaction). Returns `true` when this call newly
+    /// added `item` to `.index/pending.json`.
+    pub(crate) fn index_changed(&self, item: IndexItem) -> Result<bool> {
         let mut st = self.state();
         st.index_synced.remove(&item);
         if !st.index_marked.contains(&item) {
-            crate::index::mark_pending(self.root(), &item)?;
+            let added = crate::index::mark_pending(self.root(), &item)?;
             st.index_marked.insert(item);
+            return Ok(added);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Rolls back a pending-repair mark that this transaction newly added when
+    /// the write failed before changing any canonical file.
+    pub(crate) fn index_unmark(&self, item: &IndexItem) {
+        {
+            let mut st = self.state();
+            st.index_marked.remove(item);
+            st.index_synced.remove(item);
+        }
+        let one = BTreeSet::from([item.clone()]);
+        if let Err(e) = crate::index::clear_pending(self.root(), &one) {
+            tracing::warn!(
+                code = e.code(),
+                "could not roll back the index's pending-repair list"
+            );
+        }
+    }
+
+    pub(crate) fn record_writes(&self) -> usize {
+        self.state().record_writes
     }
 
     /// `item`'s index rows now match its files: when the write ends it
@@ -631,6 +1151,12 @@ impl WriteTx<'_> {
             _ => Error::io_at(&dir, e),
         })?;
         fsutil::sync_dir(parent)?;
+        crate::ledger::Store::library(&self.lib.root).record_mark(
+            &crate::ledger::Owner::Meeting(meeting.id.clone()),
+            &dir,
+            crate::ledger::Kind::Folder,
+            crate::ledger::Mark::Folder,
+        )?;
         if let Some(dirs) = self.state().meeting_dirs.as_mut() {
             let found = dirs.entry(meeting.id.short_hex().to_owned()).or_default();
             found.push(dir.clone());
@@ -656,11 +1182,64 @@ impl WriteTx<'_> {
     /// An invalid speaker grouping overlay is never persisted: `internal`
     /// error, nothing written.
     pub fn save_meeting(&mut self, meeting: &Meeting) -> Result<()> {
-        crate::ops::check_meeting_write(self.lib, meeting)?;
-        crate::ops::check_overlay(meeting, None).map_err(|e| {
-            Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
-        })?;
-        let dir = self.meeting_dir(&meeting.id).or_else(|e| match e {
+        self.save_meeting_keeping_templates(meeting, None)
+    }
+
+    /// Collects conflicting template files into `kept` (or reports them in
+    /// Activity when `kept` is `None`) and leaves their bytes in place.
+    pub fn save_meeting_keeping_templates(
+        &mut self,
+        meeting: &Meeting,
+        kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
+    ) -> Result<()> {
+        let dir = self.save_dir(meeting)?;
+        self.write_meeting_at(meeting, dir, TemplateConflictPolicy::KeepAll, kept)
+    }
+
+    /// An explicit template run refuses a conflict at that template's path.
+    pub fn save_meeting_for_template(
+        &mut self,
+        meeting: &Meeting,
+        template_id: &str,
+    ) -> Result<()> {
+        let dir = self.save_dir(meeting)?;
+        self.write_meeting_at(
+            meeting,
+            dir,
+            TemplateConflictPolicy::Refuse(template_id),
+            None,
+        )
+    }
+
+    /// Loads the manual run's snapshot after checking its output before any provider call.
+    pub fn load_meeting_for_template(&self, id: &MeetingId, template_id: &str) -> Result<Meeting> {
+        crate::templates::validate_id(template_id)?;
+        let dir = self.meeting_dir(id)?;
+        let meeting = self.lib.load_meeting_at(&dir)?;
+        let templates = dir.join(paths::MEETING_TEMPLATES_DIR);
+        let store = crate::cleanup::StoreRoot::open(self.root())?
+            .ok_or_else(|| Error::NotFound(self.root().display().to_string()))?;
+        check_record_outputs(&store, &dir)
+            .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
+        let path = templates.join(format!("{template_id}.md"));
+        let files = ledger::Store::library(self.root());
+        files.relocate_meeting(id, &dir)?;
+        let before =
+            files.template_write_mark(&ledger::Owner::Meeting(id.clone()), &path, || {
+                Ok(ledger::prove_template_file(
+                    &store,
+                    &path,
+                    &meeting,
+                    template_id,
+                    &self.people_lookup()?,
+                ))
+            })?;
+        ledger::check_file_write(&path, before.as_ref())?;
+        Ok(meeting)
+    }
+
+    fn save_dir(&self, meeting: &Meeting) -> Result<PathBuf> {
+        self.meeting_dir(&meeting.id).or_else(|e| match e {
             // A folder created but not yet holding meeting.json.
             Error::NotFound(_) => {
                 let rel = paths::meeting_rel_dir(
@@ -672,6 +1251,33 @@ impl WriteTx<'_> {
                 if dir.is_dir() { Ok(dir) } else { Err(e) }
             }
             e => Err(e),
+        })
+    }
+
+    /// Publishes an interrupted save in its original folder, even after a title edit.
+    pub fn save_recovered_meeting(&mut self, meeting: &Meeting, dir: PathBuf) -> Result<()> {
+        let started = meeting.started_at.format("%Y-%m-%d-%H%M").to_string();
+        if self.lib.meeting_exists(&meeting.id)?
+            || crate::lifecycle::unpublished_meeting_dirs(self.root(), &meeting.id, Some(&started))?
+                != [dir.clone()]
+        {
+            return Err(Error::InvalidInput(
+                "the recovered meeting folder changed".into(),
+            ));
+        }
+        self.write_meeting_at(meeting, dir, TemplateConflictPolicy::KeepAll, None)
+    }
+
+    fn write_meeting_at(
+        &mut self,
+        meeting: &Meeting,
+        dir: PathBuf,
+        policy: TemplateConflictPolicy,
+        out_kept: Option<&mut Vec<crate::cleanup::LeftItem>>,
+    ) -> Result<()> {
+        crate::ops::check_meeting_write(self.lib, meeting)?;
+        crate::ops::check_overlay(meeting, None).map_err(|e| {
+            Error::Internal(format!("{}: invalid speaker grouping: {e}", meeting.id))
         })?;
         if let Some(edit) = &mut self.review_edit {
             edit.meeting(self.lib, &meeting.id, &dir)?;
@@ -689,6 +1295,59 @@ impl WriteTx<'_> {
         let people = self.people_lookup()?;
         let md = render_meeting_md(meeting, &people)?;
         let md_path = dir.join(paths::MEETING_MD);
+        let templates = dir.join(paths::MEETING_TEMPLATES_DIR);
+        let store = crate::cleanup::StoreRoot::open(self.root())?
+            .ok_or_else(|| Error::NotFound(self.root().display().to_string()))?;
+        check_record_outputs(&store, &dir)
+            .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
+        let owner = ledger::Owner::Meeting(meeting.id.clone());
+        let files = ledger::Store::library(self.root());
+        let outputs = meeting
+            .template_results
+            .iter()
+            .filter(|r| crate::templates::validate_id(&r.template_id).is_ok())
+            .map(|r| (templates.join(format!("{}.md", r.template_id)), r))
+            .collect::<BTreeMap<_, _>>();
+        if !outputs.is_empty()
+            && files
+                .read(&owner)?
+                .is_some_and(|l| l.meeting_folders().next().is_some())
+        {
+            files.relocate_meeting(&meeting.id, &dir)?;
+        }
+        let kept_reason = |path: &Path| -> Result<crate::cleanup::Left> {
+            let listed = files.read(&owner)?.is_some_and(|ledger| {
+                ledger
+                    .entries
+                    .iter()
+                    .any(|entry| files.resolve(entry) == path)
+            });
+            Ok(if listed {
+                crate::cleanup::Left::Changed
+            } else {
+                crate::cleanup::Left::Unlisted
+            })
+        };
+        let mut stored: Option<Option<Meeting>> = None;
+        let mut to_write = Vec::with_capacity(outputs.len());
+        let mut kept = Vec::new();
+        for (path, result) in outputs {
+            let keep_conflict = policy != TemplateConflictPolicy::Refuse(&result.template_id);
+            let before = files.template_write_mark(&owner, &path, || {
+                let saved = stored.get_or_insert_with(|| self.lib.load_meeting_at(&dir).ok());
+                Ok(saved.as_ref().and_then(|old| {
+                    ledger::prove_template_file(&store, &path, old, &result.template_id, &people)
+                }))
+            })?;
+            match ledger::check_file_write(&path, before.as_ref()) {
+                Ok(_) => to_write.push((path, result, before, keep_conflict)),
+                Err(Error::AlreadyExists(_)) if keep_conflict => {
+                    let reason = kept_reason(&path)?;
+                    kept.push(crate::cleanup::LeftItem { path, reason });
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let vouches_falsely = match read_meeting_md_identity(&md_path) {
             Ok(Some(old)) => !old.holds_for(&MeetingMdIdentity::of(meeting)),
             // Vouches for nothing already.
@@ -697,24 +1356,68 @@ impl WriteTx<'_> {
             // It may vouch for the old identity once readable again.
             Err(_) => true,
         };
-        self.index_changed(IndexItem::Meeting(meeting.id.clone()))?;
-        if vouches_falsely {
-            // The meeting as it still is, unless that cannot be read or
-            // rendered.
-            let pending = self
-                .lib
-                .load_meeting_at(&dir)
-                .and_then(|old| render_pending_meeting_md(&old, &people))
-                .or_else(|_| render_pending_meeting_md(meeting, &people))?;
-            fsutil::write_atomic(&md_path, pending.as_bytes())?;
+        let index_item = IndexItem::Meeting(meeting.id.clone());
+        let marked_index = self.index_changed(index_item.clone())?;
+        let mut wrote_record = false;
+        let write_result = (|| -> Result<()> {
+            if vouches_falsely {
+                // The meeting as it still is, unless that cannot be read or
+                // rendered.
+                let pending = self
+                    .lib
+                    .load_meeting_at(&dir)
+                    .and_then(|old| render_pending_meeting_md(&old, &people))
+                    .or_else(|_| render_pending_meeting_md(meeting, &people))?;
+                fsutil::write_atomic_tracked(&md_path, pending.as_bytes(), &mut wrote_record)?;
+            }
+            let record = dir.join(paths::MEETING_JSON);
+            if !crate::cleanup::present(&record)? {
+                crate::ledger::reserve_meeting_record(self.root(), &dir, &meeting.id)?;
+                wrote_record = true;
+            }
+            fsutil::write_json_atomic_tracked(&record, meeting, &mut wrote_record)?;
+            #[cfg(test)]
+            if FAIL_AFTER_MEETING_JSON.replace(false) {
+                return Err(Error::Internal("failpoint after meeting.json".into()));
+            }
+            fsutil::write_atomic(&md_path, md.as_bytes())?;
+            if !to_write.is_empty() {
+                fsutil::create_dir_durable(&templates)?;
+            }
+            for (path, result, before, keep_conflict) in to_write {
+                let text = crate::render::render_template_file(meeting, result, &people);
+                match fsutil::write_atomic_checked(&path, text.as_bytes(), || {
+                    ledger::check_file_write(&path, before.as_ref())
+                }) {
+                    Ok(()) => files.record_mark(
+                        &owner,
+                        &path,
+                        ledger::Kind::Record,
+                        ledger::full_bytes_mark(text.as_bytes()),
+                    )?,
+                    Err(Error::AlreadyExists(_)) if keep_conflict => {
+                        let reason = kept_reason(&path)?;
+                        kept.push(crate::cleanup::LeftItem { path, reason });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            ledger::list_meeting_files(&self.lib.root, &dir, meeting)?;
+            if !kept.is_empty() {
+                if let Some(out) = out_kept {
+                    out.extend(kept);
+                } else {
+                    publish_kept_templates(self.lib, &kept);
+                }
+            }
+            Ok(())
+        })();
+        if wrote_record {
+            self.state().record_writes += 1;
+        } else if write_result.is_err() && marked_index {
+            self.index_unmark(&index_item);
         }
-        fsutil::write_json_atomic(&dir.join(paths::MEETING_JSON), meeting)?;
-        #[cfg(test)]
-        if FAIL_AFTER_MEETING_JSON.replace(false) {
-            return Err(Error::Internal("failpoint after meeting.json".into()));
-        }
-        fsutil::write_atomic(&md_path, md.as_bytes())?;
-        write_template_files(&dir, meeting, &people)
+        write_result
     }
 
     /// Re-reads the meeting under the lock, applies `f`, bumps `updated_at`
@@ -748,9 +1451,19 @@ impl WriteTx<'_> {
         person.hue = Some(self.hue_to_store(&person)?);
         let text = render_person_md(&person, notes)?;
         let dir = self.lib.person_dir(&person.id);
-        self.index_changed(IndexItem::Person(person.id.clone()))?;
-        fsutil::create_dir_durable(&dir)?;
-        let saved = fsutil::write_atomic(&dir.join(paths::PERSON_MD), text.as_bytes());
+        let index_item = IndexItem::Person(person.id.clone());
+        let marked_index = self.index_changed(index_item.clone())?;
+        let mut wrote_record = false;
+        let saved = fsutil::create_dir_durable(&dir).and_then(|_| {
+            fsutil::write_atomic_tracked(
+                &dir.join(paths::PERSON_MD),
+                text.as_bytes(),
+                &mut wrote_record,
+            )
+        });
+        if !wrote_record && saved.is_err() && marked_index {
+            self.index_unmark(&index_item);
+        }
         self.state().people = None;
         saved
     }
@@ -771,23 +1484,110 @@ impl WriteTx<'_> {
         }
     }
 
-    /// Removes `people/<id>/` with its notes and voiceprints.
-    pub fn delete_person_dir(&mut self, id: &PersonId) -> Result<()> {
+    /// Before a removal ([`crate::cleanup::remove`]) takes `people/<id>/`:
+    /// what deleting it changes besides its files (Review's capture, the
+    /// index's pending repair).
+    pub(crate) fn person_dir_leaving(&mut self, id: &PersonId) -> Result<()> {
+        self.capture_review_person(id)?;
+        self.index_changed(IndexItem::Person(id.clone()))?;
+        Ok(())
+    }
+
+    /// After that removal: the people read before are stale.
+    pub(crate) fn person_dir_gone(&mut self) {
+        self.state().people = None;
+    }
+
+    /// Removes `people/<id>/` metadata and only the listed, marked enrollment
+    /// sample files; unlisted or modified entries (and therefore the folder)
+    /// stay in place and are returned.
+    pub fn delete_person_dir_listed(
+        &mut self,
+        id: &PersonId,
+        listed_enrollment: &[(std::ffi::OsString, crate::ledger::Mark)],
+    ) -> Result<Vec<PathBuf>> {
         self.capture_review_person(id)?;
         let dir = self.lib.person_dir(id);
-        if !dir.exists() {
+        // Not found only when it is not there: a folder that cannot be
+        // looked at is an error, never "already deleted".
+        if !crate::cleanup::present(&dir)? {
             return Err(Error::NotFound(format!("person {id}")));
         }
-        self.index_changed(IndexItem::Person(id.clone()))?;
-        let removed = match fs::remove_dir_all(&dir) {
+        let index_item = IndexItem::Person(id.clone());
+        let marked_index = self.index_changed(index_item.clone())?;
+        let store = match crate::cleanup::StoreRoot::open(&dir) {
+            Ok(Some(store)) => store,
+            Ok(None) => {
+                if marked_index {
+                    self.index_unmark(&index_item);
+                }
+                self.state().people = None;
+                return Err(Error::NotFound(format!("person {id}")));
+            }
+            Err(e) => {
+                if marked_index {
+                    self.index_unmark(&index_item);
+                }
+                return Err(e);
+            }
+        };
+        for name in [
+            paths::PERSON_MD,
+            paths::VOICEPRINTS_JSON,
+            crate::ops::PERSON_UNDO_FILE,
+            crate::ops::IDENTITY_CHECKS_FILE,
+        ] {
+            let path = dir.join(name);
+            if crate::cleanup::regular_file(&path)? {
+                store.remove_regular_file(&path)?;
+            }
+        }
+        let enrollment = dir.join(crate::ops::ENROLLMENT_DIR);
+        for (name, mark) in listed_enrollment {
+            if matches!(
+                Path::new(name).components().collect::<Vec<_>>().as_slice(),
+                [std::path::Component::Normal(_)]
+            ) {
+                let _ = store.remove_file(&enrollment.join(name), mark);
+            }
+        }
+        let _ = fs::remove_dir(&enrollment);
+        let mut left = Vec::new();
+        let removed = match fs::remove_dir(&dir) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                Err(Error::NotFound(format!("person {id}")))
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {
+                for entry in crate::cleanup::entries(&dir)? {
+                    let path = entry.path();
+                    if path == enrollment
+                        && let Ok(Some(checked)) = store.check(&path, fs::Metadata::is_dir)
+                        && let Ok(children) = crate::cleanup::entries(&checked)
+                        && !children.is_empty()
+                    {
+                        left.extend(
+                            children
+                                .into_iter()
+                                .map(|child| path.join(child.file_name())),
+                        );
+                    } else {
+                        left.push(path);
+                    }
+                }
+                left.sort();
+                tracing::info!(person = %id, kept = left.len(), "kept unlisted files in person folder");
+                Ok(())
             }
             Err(e) => Err(Error::io_at(&dir, e)),
         };
         self.state().people = None;
-        removed
+        removed?;
+        Ok(left)
+    }
+
+    /// Removes `people/<id>/` with its notes and voiceprints; never removes
+    /// unlisted files or audio samples.
+    pub fn delete_person_dir(&mut self, id: &PersonId) -> Result<()> {
+        self.delete_person_dir_listed(id, &[]).map(|_| ())
     }
 
     /// Removes the temporary files interrupted atomic writes left in
@@ -844,57 +1644,6 @@ impl WriteTx<'_> {
     }
 }
 
-/// Writes `<meeting>/templates/<id>.md` for each template result and removes
-/// copies whose result is gone; the folder exists only while results do.
-fn write_template_files(dir: &Path, meeting: &Meeting, people: &PeopleLookup) -> Result<()> {
-    let folder = dir.join(paths::MEETING_TEMPLATES_DIR);
-    let keep: Vec<String> = meeting
-        .template_results
-        .iter()
-        .filter(|r| crate::templates::validate_id(&r.template_id).is_ok())
-        .map(|r| format!("{}.md", r.template_id))
-        .collect();
-    if !keep.is_empty() {
-        fsutil::create_dir_durable(&folder)?;
-        for r in &meeting.template_results {
-            if crate::templates::validate_id(&r.template_id).is_err() {
-                continue;
-            }
-            let text = crate::render::render_template_file(meeting, r, people);
-            fsutil::write_atomic(
-                &folder.join(format!("{}.md", r.template_id)),
-                text.as_bytes(),
-            )?;
-        }
-    }
-    let entries = match fs::read_dir(&folder) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io_at(&folder, e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io_at(&folder, e))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let derived = name
-            .strip_suffix(".md")
-            .is_some_and(|id| crate::templates::validate_id(id).is_ok());
-        if derived && !keep.iter().any(|k| k == name) {
-            let path = entry.path();
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io_at(&path, e)),
-            }
-        }
-    }
-    if keep.is_empty() {
-        // Only when nothing else was put there.
-        let _ = fs::remove_dir(&folder);
-    }
-    Ok(())
-}
-
 /// Case folding for name and e-mail matching.
 fn fold(s: &str) -> String {
     s.trim().to_lowercase()
@@ -904,6 +1653,11 @@ fn is_digits(path: &Path, len: usize) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.len() == len && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_library_ledgers(root: &Path) -> Result<bool> {
+    Ok(root.join(crate::ledger::LIBRARY_DIR).is_dir()
+        && !crate::ledger::Store::library(root).owners()?.is_empty())
 }
 
 /// Meeting folders by the short hex ID their names end with (`-<6 hex>`),
@@ -939,6 +1693,54 @@ fn people_stamp(people: &Path) -> Result<PeopleStamp> {
     Ok(out)
 }
 
+/// Distinguishes missing canonical files from failed discovery.
+pub(crate) fn canonical_file_present(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::io_at(path, error)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplateConflictPolicy<'a> {
+    KeepAll,
+    Refuse(&'a str),
+}
+
+/// The one check of every path a meeting save writes in `dir`, shared by
+/// the writer (before its first write) and a removal's preflight (before
+/// its first unlink), so neither can miss an output the other writes.
+fn check_record_outputs(
+    store: &crate::cleanup::StoreRoot,
+    dir: &Path,
+) -> std::result::Result<(), (PathBuf, crate::cleanup::Doubt)> {
+    for name in [paths::MEETING_JSON, paths::MEETING_MD] {
+        store.check(&dir.join(name), fs::Metadata::is_file)?;
+    }
+    store.check(
+        &dir.join(paths::MEETING_TEMPLATES_DIR),
+        fs::Metadata::is_dir,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn publish_kept_templates(lib: &Library, kept: &[crate::cleanup::LeftItem]) {
+    if kept.is_empty() {
+        return;
+    }
+    if let Err(error) = crate::activity::CleanupReceipt::TemplateFiles.publish(
+        lib,
+        "Saved meeting; kept existing template files.".into(),
+        kept,
+    ) {
+        tracing::warn!(
+            code = error.code(),
+            "could not publish the kept template files receipt"
+        );
+    }
+}
+
 /// Child folders of `dir`, skipping hidden ones; empty if `dir` is missing.
 fn subdirs(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
@@ -972,6 +1774,281 @@ mod tests {
         Assignment, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource, encode_vector,
         voiceprint_id,
     };
+
+    #[test]
+    fn r65_template_save_preserves_unlisted_and_changed_markdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library"))
+            .unwrap()
+            .with_cleanup_profile(&tmp.path().join("data"));
+        let mut m = sample_meeting();
+        m.template_results.push(
+            serde_json::from_value(serde_json::json!({
+                "template_id": "notes", "template_name": "Notes", "instructions_sha256": "",
+                "provider": "synthetic", "created_at": m.started_at, "markdown": "Rendered notes",
+            }))
+            .unwrap(),
+        );
+        let dir = lib.write(|tx| tx.create_meeting_dir(&m)).unwrap();
+        let folder = dir.join(paths::MEETING_TEMPLATES_DIR);
+        fs::create_dir(&folder).unwrap();
+        let rendered = folder.join("notes.md");
+        let record = dir.join(paths::MEETING_JSON);
+        for listed in [false, true] {
+            if listed {
+                lib.write(|tx| tx.save_meeting(&m)).unwrap();
+            }
+            fs::write(&rendered, "Personal notes").unwrap();
+            let tag = if listed {
+                "edited-template"
+            } else {
+                "unlisted-template"
+            };
+            m.tags.push(tag.into());
+            lib.write(|tx| tx.save_meeting(&m)).unwrap();
+            assert_eq!(fs::read_to_string(&rendered).unwrap(), "Personal notes");
+            assert!(lib.load_meeting(&m.id).unwrap().tags.contains(&tag.into()));
+            let snap =
+                crate::activity::snapshot(&lib, &Probe(std::process::id()), schema::now()).unwrap();
+            assert!(
+                snap.cleanup_details
+                    .values()
+                    .any(|details| details.text.contains("notes.md"))
+            );
+
+            let before = fs::read(&record).unwrap();
+            let mut rerun = m.clone();
+            rerun.template_results[0].markdown = "Rerun notes".into();
+            let err = lib
+                .write(|tx| tx.save_meeting_for_template(&rerun, "notes"))
+                .unwrap_err();
+            assert!(matches!(err, Error::AlreadyExists(ref path) if path.contains("notes.md")));
+            assert_eq!(fs::read(&record).unwrap(), before);
+            assert_eq!(fs::read_to_string(&rendered).unwrap(), "Personal notes");
+            fs::remove_file(&rendered).unwrap();
+        }
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        let unrelated = folder.join("research.md");
+        assert!(rendered.is_file());
+        fs::write(&unrelated, "Personal notes").unwrap();
+
+        m.template_results.clear();
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert!(!rendered.exists());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "Personal notes");
+
+        fs::write(&rendered, "New personal notes").unwrap();
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_eq!(fs::read_to_string(rendered).unwrap(), "New personal notes");
+    }
+
+    #[test]
+    fn r67_migrated_template_proves_v030_speaker_wording_and_keeps_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        let data = tmp.path().join("data");
+        let mut m = sample_meeting();
+        let tpl = |id: &str, body: &str| {
+            serde_json::from_value(serde_json::json!({
+                "template_id": id,
+                "template_name": id,
+                "instructions_sha256": "",
+                "provider": "synthetic",
+                "created_at": m.started_at,
+                "markdown": body,
+            }))
+            .unwrap()
+        };
+        m.template_results = vec![
+            tpl(
+                "notes",
+                "{{S1}} opened the review. {{S2}} agreed to send the plan.",
+            ),
+            tpl("edited", "Original"),
+        ];
+        m.template_results[0].template_name = "Notes".into();
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        let dir = lib
+            .write(|tx| {
+                tx.save_person(&Person::new(
+                    PersonId::parse("p-a1a1a1").unwrap(),
+                    "Ana Synthetic",
+                ))?;
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let notes = dir.join(paths::MEETING_TEMPLATES_DIR).join("notes.md");
+        let edited = dir.join(paths::MEETING_TEMPLATES_DIR).join("edited.md");
+        fs::write(&edited, "Hand edited before upgrade").unwrap();
+
+        // Exact bytes written by the tagged v0.3.0 renderer.
+        fs::write(
+            &notes,
+            include_bytes!("../tests/fixtures/template-v030/notes.md"),
+        )
+        .unwrap();
+        // Simulate 0.3.0 upgrade (no .ledger directory).
+        fs::remove_dir_all(root.join(".ledger")).unwrap();
+        let lib = Library::open(&root).unwrap().with_cleanup_profile(&data);
+        m.title = Some("Renamed after upgrade".into());
+        m.tags.push("upgraded".into());
+        m.template_results[0].markdown = "Rendered notes v2".into();
+        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+        assert_eq!(
+            lib.load_meeting(&m.id).unwrap().title.as_deref(),
+            Some("Renamed after upgrade")
+        );
+        assert!(
+            fs::read_to_string(&notes)
+                .unwrap()
+                .contains("Rendered notes v2")
+        );
+        assert_eq!(
+            fs::read_to_string(&edited).unwrap(),
+            "Hand edited before upgrade"
+        );
+        assert!(matches!(
+            ledger::Store::library(&root).current_mark(
+                &ledger::Owner::Meeting(m.id.clone()),
+                &notes,
+                ledger::Kind::Record
+            ),
+            Some(ledger::Mark::FullFile { .. })
+        ));
+        struct Idle;
+        impl ProcessProbe for Idle {
+            fn is_alive(&self, _pid: u32) -> bool {
+                false
+            }
+            fn current_pid(&self) -> u32 {
+                std::process::id()
+            }
+        }
+        let snap = crate::activity::snapshot(&lib, &Idle, schema::now()).unwrap();
+        assert!(
+            snap.cleanup_details
+                .values()
+                .any(|d| d.text.contains("edited.md")),
+            "expected kept edited.md to be reported in Activity: {:?}",
+            snap.cleanup_details
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.text.as_str()))
+                .collect::<Vec<_>>()
+        );
+
+        // Simulate an already-migrated ledger whose entries still carry Mark::Rewritten.
+        let store = ledger::Store::library(&root);
+        let owner = ledger::Owner::Meeting(m.id.clone());
+        let mut led = store.read(&owner).unwrap().unwrap();
+        for entry in &mut led.entries {
+            if entry.kind == ledger::Kind::Record
+                && store.resolve(entry).parent() == Some(&dir.join(paths::MEETING_TEMPLATES_DIR))
+            {
+                entry.mark = ledger::Mark::Rewritten;
+            }
+        }
+        store.write(&led).unwrap();
+        m.title = Some("Renamed with rewritten mark".into());
+        m.template_results[0].markdown = "Rendered notes v3".into();
+        lib.write(|tx| tx.save_meeting_for_template(&m, "notes"))
+            .unwrap();
+        assert_eq!(
+            lib.load_meeting(&m.id).unwrap().title.as_deref(),
+            Some("Renamed with rewritten mark")
+        );
+        assert!(
+            fs::read_to_string(&notes)
+                .unwrap()
+                .contains("Rendered notes v3")
+        );
+        assert_eq!(
+            fs::read_to_string(&edited).unwrap(),
+            "Hand edited before upgrade"
+        );
+        assert!(matches!(
+            store.current_mark(&owner, &notes, ledger::Kind::Record),
+            Some(ledger::Mark::FullFile { .. })
+        ));
+
+        // Person rename across two meetings must not stop half-applied on an edited template.
+        let person = ana();
+        let mut m2 = sample_meeting();
+        m2.id = MeetingId::parse("m-8e4b3d").unwrap();
+        m2.title = Some("Second meeting".into());
+        for meeting in [&mut m, &mut m2] {
+            meeting.speakers[0].person_id = Some(person.id.clone());
+        }
+        let mut index = crate::index::Index::open(&root).unwrap();
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_meeting(&m)?;
+            tx.create_meeting_dir(&m2)?;
+            tx.save_meeting(&m2)?;
+            index.upsert_person(tx, &person)?;
+            index.upsert_meeting(tx, &m)?;
+            index.upsert_meeting(tx, &m2)
+        })
+        .unwrap();
+        let spec = crate::ops::PersonEditSpec {
+            name: Some("Ana Renamed".into()),
+            ..Default::default()
+        };
+        let out = lib
+            .write(|tx| crate::ops::edit_person(tx, &mut index, &person.id, &spec))
+            .unwrap();
+        assert_eq!(out.meetings_rerendered, 2);
+        assert_eq!(
+            fs::read_to_string(&edited).unwrap(),
+            "Hand edited before upgrade"
+        );
+        assert!(
+            fs::read_to_string(lib.meeting_dir(&m2.id).unwrap().join(paths::MEETING_MD))
+                .unwrap()
+                .contains("Ana Renamed")
+        );
+
+        // Forgetting the person must also keep a hand-edited current template and finish.
+        fs::write(&notes, "Hand edited current notes").unwrap();
+        let forgotten = lib
+            .write(|tx| crate::ops::forget_person(tx, &mut index, person.id.as_str()))
+            .unwrap();
+        assert_eq!(forgotten.meetings_changed.len(), 2);
+        assert_eq!(
+            fs::read_to_string(&notes).unwrap(),
+            "Hand edited current notes"
+        );
+        let snap = crate::activity::snapshot(&lib, &Idle, schema::now()).unwrap();
+        assert!(
+            snap.cleanup_details["template-files"]
+                .text
+                .contains("notes.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn af_core_save_refuses_a_linked_templates_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let m = sample_meeting();
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let unrelated = outside.join("research.md");
+        fs::write(&unrelated, "Personal notes").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(paths::MEETING_TEMPLATES_DIR)).unwrap();
+
+        assert!(lib.write(|tx| tx.save_meeting(&m)).is_err());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "Personal notes");
+    }
 
     fn ana() -> Person {
         let mut p = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana Example");
@@ -1013,6 +2090,43 @@ mod tests {
     }
 
     #[test]
+    fn r41_recognizes_storage_from_durable_library_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = Library::open(tmp.path().join("source")).unwrap();
+        let target = Library::open(tmp.path().join("target")).unwrap();
+        let meeting = sample_meeting();
+        source
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let audio = source.meeting_dir(&meeting.id).unwrap().join("audio.wav");
+        fs::write(&audio, b"synthetic recording").unwrap();
+        for dir in [paths::PEOPLE_DIR, paths::QUEUE_DIR, paths::INDEX_DIR] {
+            fs::remove_dir_all(source.root().join(dir)).unwrap();
+        }
+
+        let calendar = source.root().join("2026");
+        let parked = tmp.path().join("parked-calendar");
+        fs::rename(&calendar, &parked).unwrap();
+        let loose_audio = source.root().join("loose.wav");
+        fs::write(&loose_audio, b"synthetic staged track").unwrap();
+        assert!(Library::open_existing(source.root()).is_ok());
+        assert!(target.is_managed_media(&loose_audio).unwrap());
+
+        fs::rename(parked, calendar).unwrap();
+        fs::remove_dir_all(source.root().join(crate::ledger::LIBRARY_DIR)).unwrap();
+        assert!(target.is_managed_media(&audio).unwrap());
+
+        let external = tmp.path().join("external/2026/11/archive");
+        fs::create_dir_all(&external).unwrap();
+        let external_audio = external.join("external.wav");
+        fs::write(&external_audio, b"synthetic external track").unwrap();
+        assert!(!target.is_managed_media(&external_audio).unwrap());
+    }
+
+    #[test]
     fn create_save_load_and_update_rerenders() {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
@@ -1027,7 +2141,7 @@ mod tests {
         assert_eq!(lib.load_meeting(&m.id).unwrap(), m);
         let dir = lib.meeting_dir(&m.id).unwrap();
         let md = fs::read_to_string(dir.join(paths::MEETING_MD)).unwrap();
-        assert!(md.contains("] Speaker 1: Hello there."));
+        assert!(md.contains("] Voice 1: Hello there."));
 
         // Naming a person re-renders meeting.md on the next save.
         lib.write(|tx| {
@@ -1373,7 +2487,7 @@ mod tests {
         .unwrap();
         let md =
             fs::read_to_string(lib.meeting_dir(&m.id).unwrap().join(paths::MEETING_MD)).unwrap();
-        assert!(md.contains("Speaker 1: Hello there."), "{md}");
+        assert!(md.contains("Voice 1: Hello there."), "{md}");
     }
 
     #[test]
@@ -1510,5 +2624,396 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!dead.exists() && own.exists() && user.exists());
         assert_eq!(lib.load_meeting(&m.id).unwrap(), m);
+    }
+
+    #[test]
+    fn prop_fail_after_meeting_json_leaves_pending_repair_and_recovers_to_fresh_rebuild() {
+        use proptest::prelude::*;
+
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
+                    .ok()
+                    .is_some_and(|v| !v.is_empty() && v != "0");
+                if long { 256 } else { 64 }
+            });
+        let config = ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        };
+        let mut runner = proptest::test_runner::TestRunner::new(config);
+        let strategy = proptest::collection::vec((0..2usize, any::<bool>(), 0..5usize), 1..=3);
+        runner
+            .run(&strategy, |steps| {
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = Library::open(tmp.path()).unwrap();
+                let mut ids = Vec::new();
+                crate::ops::with_index(&lib, |tx, index| {
+                    for idx in 0..2usize {
+                        let mut m = sample_meeting();
+                        m.id = lib.new_meeting_id()?;
+                        m.title = Some(format!("Initial {idx}"));
+                        m.add_tag("seed");
+                        tx.create_meeting_dir(&m)?;
+                        tx.save_meeting(&m)?;
+                        index.upsert_meeting(tx, &m)?;
+                        ids.push(m.id);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let tags = ["alpha", "beta", "gamma", "delta", "epsilon"];
+                for (step_i, (slot, inject_crash, tag_idx)) in steps.into_iter().enumerate() {
+                    let id = &ids[slot];
+                    let new_title = format!("Step {step_i} Meeting {slot}");
+                    let tag = tags[tag_idx];
+                    if inject_crash {
+                        FAIL_AFTER_MEETING_JSON.set(true);
+                        let res = crate::ops::with_index(&lib, |tx, index| {
+                            let mut m = tx.load_meeting(id)?;
+                            m.set_user_title(Some(new_title.clone()));
+                            m.add_tag(tag);
+                            tx.save_meeting(&m)?;
+                            index.upsert_meeting(tx, &m)
+                        });
+                        prop_assert!(res.is_err(), "failpoint must abort after meeting.json");
+                        prop_assert!(!FAIL_AFTER_MEETING_JSON.get());
+                        let health = crate::index::Index::health_for(&lib).unwrap();
+                        prop_assert!(
+                            !health.is_current() && health.meetings.contains(id),
+                            "crash after meeting.json must leave meeting pending repair"
+                        );
+                    } else {
+                        crate::ops::with_index(&lib, |tx, index| {
+                            let mut m = tx.load_meeting(id)?;
+                            m.set_user_title(Some(new_title.clone()));
+                            m.add_tag(tag);
+                            tx.save_meeting(&m)?;
+                            index.upsert_meeting(tx, &m)
+                        })
+                        .unwrap();
+                    }
+                }
+                lib.write(|tx| crate::index::Index::repair_pending(tx).map(|_| ()))
+                    .unwrap();
+                prop_assert!(crate::index::Index::health_for(&lib).unwrap().is_current());
+
+                let repaired = {
+                    let idx = crate::index::Index::open_readonly(lib.root()).unwrap();
+                    (
+                        idx.search_meetings(&crate::index::SearchQuery::default())
+                            .unwrap(),
+                        idx.meeting_tags().unwrap(),
+                    )
+                };
+                fs::remove_dir_all(lib.root().join(crate::paths::INDEX_DIR)).unwrap();
+                lib.write(|tx| crate::index::Index::rebuild(tx).map(|_| ()))
+                    .unwrap();
+                let rebuilt = {
+                    let idx = crate::index::Index::open_readonly(lib.root()).unwrap();
+                    (
+                        idx.search_meetings(&crate::index::SearchQuery::default())
+                            .unwrap(),
+                        idx.meeting_tags().unwrap(),
+                    )
+                };
+                prop_assert_eq!(repaired, rebuilt);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    mod save_crash_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn config() -> ProptestConfig {
+            let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
+                && let Ok(parsed) = raw.parse::<u32>()
+            {
+                parsed
+            } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                256
+            } else {
+                64
+            };
+            ProptestConfig {
+                cases,
+                ..ProptestConfig::default()
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum SaveStep {
+            BumpDuration { crash_after_json: bool },
+            ChangeSourceId { tag: u8, crash_after_json: bool },
+            CleanSave,
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// Property 1, 5 & 6 under `FAIL_AFTER_MEETING_JSON`: crashes between
+            /// `meeting.json` and `meeting.md` never corrupt `meeting.json`, never leave
+            /// `meeting.md` vouching for stale identity, never touch outside files in the
+            /// meeting folder, and a subsequent clean save always restores full consistency.
+            #[test]
+            fn prop_fail_after_meeting_json_preserves_consistency_and_outside_files(
+                steps in prop::collection::vec(
+                    prop_oneof![
+                        any::<bool>().prop_map(|crash_after_json| SaveStep::BumpDuration { crash_after_json }),
+                        (0u8..8, any::<bool>()).prop_map(|(tag, crash_after_json)| SaveStep::ChangeSourceId { tag, crash_after_json }),
+                        Just(SaveStep::CleanSave),
+                    ],
+                    3..=15,
+                )
+            ) {
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = Library::open(tmp.path()).unwrap();
+                let mut m = sample_meeting();
+                let dir = lib
+                    .write(|tx| {
+                        let dir = tx.create_meeting_dir(&m)?;
+                        tx.save_meeting(&m)?;
+                        Ok(dir)
+                    })
+                    .unwrap();
+                let outside = dir.join("outside-note.txt");
+                let outside_bytes = b"outside user notes stay intact\n";
+                fs::write(&outside, outside_bytes).unwrap();
+
+                for step in steps {
+                    let prev_identity = MeetingMdIdentity::of(&m);
+                    let crash = match step {
+                        SaveStep::BumpDuration { crash_after_json } => {
+                            m.duration_s += 15.0;
+                            crash_after_json
+                        }
+                        SaveStep::ChangeSourceId { tag, crash_after_json } => {
+                            m.source_id = Some(format!("source-{tag}"));
+                            crash_after_json
+                        }
+                        SaveStep::CleanSave => false,
+                    };
+                    let new_identity = MeetingMdIdentity::of(&m);
+                    if crash {
+                        FAIL_AFTER_MEETING_JSON.set(true);
+                        let res = lib.write(|tx| tx.save_meeting(&m));
+                        FAIL_AFTER_MEETING_JSON.set(false);
+                        prop_assert!(res.is_err());
+                    } else {
+                        lib.write(|tx| tx.save_meeting(&m)).unwrap();
+                    }
+
+                    // Property 1: outside file in meeting folder is untouched.
+                    prop_assert_eq!(fs::read(&outside).unwrap(), outside_bytes);
+                    // Meeting record always loads cleanly with latest saved state.
+                    prop_assert_eq!(&lib.load_meeting(&m.id).unwrap(), &m);
+                    // `meeting.md` never vouches for an older mismatched identity.
+                    let md_id = read_meeting_md_identity(&dir.join(paths::MEETING_MD)).unwrap();
+                    if crash && !prev_identity.holds_for(&new_identity) {
+                        prop_assert_eq!(md_id, None);
+                    } else if !crash {
+                        prop_assert_eq!(md_id, Some(new_identity));
+                    }
+                }
+
+                // Final clean save always restores full consistency (no stuck state).
+                lib.write(|tx| tx.save_meeting(&m)).unwrap();
+                prop_assert_eq!(
+                    read_meeting_md_identity(&dir.join(paths::MEETING_MD)).unwrap(),
+                    Some(MeetingMdIdentity::of(&m))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r74_post_rename_sync_error_keeps_index_repair_mark_for_meeting_and_person() {
+        use crate::index::Index;
+        use crate::schema::Source;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.title = Some("Sync fault meeting".into());
+        let mut person = Person::new(lib.new_person_id(), "Nora Synthetic");
+        lib.write(|tx| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            tx.save_person(&person)?;
+            let mut idx = Index::open(tx.root())?;
+            idx.upsert_meeting(tx, &meeting)?;
+            idx.upsert_person(tx, &person)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(Index::health(lib.root()).unwrap().is_current());
+
+        // Inject a directory sync failure right after meeting.json rename.
+        meeting.tags.push("synced-tag".into());
+        fsutil::FAIL_DIR_SYNC_FOR.set(Some(paths::MEETING_JSON));
+        let err = lib.write(|tx| tx.save_meeting(&meeting)).unwrap_err();
+        assert!(fsutil::FAIL_DIR_SYNC_FOR.get().is_none(), "{err}");
+        assert_eq!(
+            lib.load_meeting(&meeting.id).unwrap().tags,
+            vec!["synced-tag".to_string()]
+        );
+        assert!(
+            !Index::health(lib.root()).unwrap().is_current(),
+            "post-rename sync failure must keep meeting index-repair mark"
+        );
+
+        // Repair the index, then inject the same post-rename failure on save_person.
+        lib.write(|tx| Index::repair_pending(tx).map(|_| ()))
+            .unwrap();
+        assert!(Index::health(lib.root()).unwrap().is_current());
+
+        person.name = "Nora Updated".into();
+        fsutil::FAIL_DIR_SYNC_FOR.set(Some(paths::PERSON_MD));
+        let err = lib.write(|tx| tx.save_person(&person)).unwrap_err();
+        assert!(fsutil::FAIL_DIR_SYNC_FOR.get().is_none(), "{err}");
+        assert_eq!(lib.load_person(&person.id).unwrap().name, "Nora Updated");
+        assert!(
+            !Index::health(lib.root()).unwrap().is_current(),
+            "post-rename sync failure must keep person index-repair mark"
+        );
+    }
+
+    #[test]
+    fn r74_post_rename_sync_error_during_recording_removal_stays_retry_only() {
+        use crate::cleanup::{self, Removal, Removed, Target};
+        use crate::index::Index;
+        use crate::schema::{Handling, Recording, RecordingState, Source};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.title = Some("Sync fault removal".into());
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&meeting)?;
+                let wav = dir.join("audio.wav");
+                fs::write(&wav, b"synthetic wav").unwrap();
+                meeting.recording = Some(Recording {
+                    path: "audio.wav".into(),
+                    bytes: 13,
+                    sha256: schema::sha256_hex(b"synthetic wav"),
+                    state: RecordingState::Available,
+                    handling: Handling::Copy,
+                    delete_after: None,
+                    retention_override: None,
+                    original_path: None,
+                    source_sha256: None,
+                    sources: Vec::new(),
+                });
+                tx.save_meeting(&meeting)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &meeting)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let wav = dir.join("audio.wav");
+        assert!(Index::health(lib.root()).unwrap().is_current());
+
+        let id = meeting.id.clone();
+        let removed = cleanup::fenced(lib.root(), || {
+            lib.write(|tx| {
+                let planned = cleanup::decide(|| {
+                    let mut r =
+                        Removal::new(Target::Recording(id.clone()), meeting.title.clone(), &dir);
+                    r.prepare_meeting_index(id.clone());
+                    r.file_in(tx.root(), &wav);
+                    r.order_by(|_| 1);
+                    Ok(r)
+                })?;
+                fsutil::FAIL_DIR_SYNC_FOR.set(Some(paths::MEETING_JSON));
+                cleanup::remove(tx, planned, |tx| {
+                    let mut updated = tx.library().load_meeting(&id)?;
+                    updated.recording.as_mut().unwrap().state = RecordingState::Deleted;
+                    tx.save_meeting(&updated)?;
+                    Index::open(tx.root())?.upsert_meeting(tx, &updated)
+                })
+            })
+        })
+        .unwrap();
+
+        assert!(fsutil::FAIL_DIR_SYNC_FOR.get().is_none());
+        assert!(
+            wav.is_file(),
+            "WAV must still exist after record-step error"
+        );
+        assert_eq!(
+            lib.load_meeting(&id).unwrap().recording.unwrap().state,
+            RecordingState::Deleted,
+            "rename already published Deleted to meeting.json"
+        );
+        assert!(
+            !Index::health(lib.root()).unwrap().is_current(),
+            "post-rename sync failure must keep the index repair mark"
+        );
+        let Removed::Pending { entry, files } = removed else {
+            panic!("expected pending removal, got {removed:?}");
+        };
+        assert_eq!(files, 0);
+        assert!(
+            !entry.untouched,
+            "post-rename write must not roll back untouched"
+        );
+        assert!(
+            !entry.can_dismiss(),
+            "partial deletion with Deleted record must be retry-only, not dismissible"
+        );
+    }
+
+    #[test]
+    fn r75_failed_store_pending_unmarks_newly_added_index_mark() {
+        use crate::cleanup::{self, Removal, Target};
+        use crate::index::Index;
+        use crate::schema::Source;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let mut meeting =
+            Meeting::new(lib.new_meeting_id().unwrap(), Source::Import, schema::now());
+        meeting.title = Some("Pending write failure".into());
+        let dir = lib
+            .write(|tx| {
+                let dir = tx.create_meeting_dir(&meeting)?;
+                fs::write(dir.join("audio.wav"), b"synthetic wav").unwrap();
+                tx.save_meeting(&meeting)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &meeting)?;
+                Ok(dir)
+            })
+            .unwrap();
+        let wav = dir.join("audio.wav");
+        assert!(Index::health(lib.root()).unwrap().is_current());
+
+        let id = meeting.id.clone();
+        let err = cleanup::fenced(lib.root(), || {
+            lib.write(|tx| {
+                let planned = cleanup::decide(|| {
+                    let mut r =
+                        Removal::new(Target::Recording(id.clone()), meeting.title.clone(), &dir);
+                    r.prepare_meeting_index(id.clone());
+                    r.file_in(tx.root(), &wav);
+                    r.order_by(|_| 1);
+                    Ok(r)
+                })?;
+                fsutil::FAIL_DIR_SYNC_FOR.set(Some(cleanup::PENDING_FILE));
+                cleanup::remove(tx, planned, |_| Ok(()))
+            })
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), cleanup::RECOVERY_UNWRITABLE, "{err}");
+        assert!(wav.is_file());
+        assert!(Index::health(lib.root()).unwrap().is_current());
     }
 }

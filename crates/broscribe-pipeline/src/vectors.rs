@@ -16,13 +16,17 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use broscribe_core::config::Config;
+use broscribe_core::config::{Config, ProviderConsent, SearchDestination};
+use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::{
     Index, PendingWindow, QueryVector, RebuildReport, SearchMode, SearchQuery, VectorCache,
 };
 use broscribe_core::{Error, Library, MeetingId, Result};
 use broscribe_models::llm::http::api_key_secret;
 use broscribe_models::llm::registry::{ProviderPurpose, ProviderRegistry};
+use broscribe_models::outbound::{
+    JobApproval, RequestScope, SearchApproval, SearchRevision, Selection,
+};
 use broscribe_models::text_embedding::{HttpEmbedder, MODEL2VEC_RUNTIME, Model2VecEmbedder};
 use broscribe_models::{
     ExecutionContext, ModelStore, Registry, Role, TRUST_STORE_UNAVAILABLE, TextEmbedder,
@@ -51,6 +55,56 @@ impl TextModel {
             TextModel::Unavailable { .. } => None,
         }
     }
+}
+
+/// Resolve the destination without credentials, model loads or requests.
+pub fn search_destination(config: &Config, data_dir: &Path) -> Result<SearchDestination> {
+    let id = config.profile.text_embedding.trim();
+    if id.is_empty() || Registry::load(data_dir)?.get(id).is_some() {
+        return Ok(SearchDestination::local());
+    }
+    let registry = ProviderRegistry::load(data_dir)?;
+    Ok(registry
+        .get(id)
+        .filter(|entry| entry.purpose == ProviderPurpose::TextEmbedding)
+        .and_then(|entry| SearchDestination::remote(&entry.name, config, id))
+        .unwrap_or_else(SearchDestination::local))
+}
+
+pub fn search_preview(config: &Config, data_dir: &Path) -> Result<Preview<Option<String>>> {
+    search_destination(config, data_dir)?.preview()
+}
+
+pub fn search_confirmation(config: &Config, data_dir: &Path) -> Result<String> {
+    Ok(search_preview(config, data_dir)?.token)
+}
+
+/// Writer-side admission of an explicitly disclosed Search destination.
+pub fn admit_search(config: &Config, data_dir: &Path, expected: Option<&str>) -> Result<String> {
+    Ok(confirmation::admit(expected, || search_preview(config, data_dir))?.token)
+}
+
+pub fn check_search_confirmation(
+    config: &Config,
+    data_dir: &Path,
+    expected: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = search_preview(config, data_dir)?;
+    // Coalesced operations with conflicting destinations permit local Search.
+    let matches = if expected.is_empty() {
+        current.label.is_none()
+    } else {
+        current.token == expected
+    };
+    if !matches {
+        return Err(Error::ConsentRequired(
+            "the Search destination or consent changed; preview the operation again".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolves `profile.text_embedding` to an embedder without loading model
@@ -108,16 +162,16 @@ pub fn text_model(
             "provider {id} is not a text-embedding provider"
         )));
     }
-    let Some(pc) = config.provider(id).filter(|p| p.is_consented()) else {
+    if ProviderConsent::capture(config, id, true).is_none() {
         return unavailable(format!(
             "provider {id} is not enabled; enable it and accept its consent text first"
         ));
-    };
+    }
     let key = match secrets.get(&api_key_secret(id)) {
         Ok(key) => key,
         Err(e) => return unavailable(format!("reading the API key of provider {id} failed: {e}")),
     };
-    match HttpEmbedder::new(entry, pc, key, execution) {
+    match HttpEmbedder::open(entry, config, data_dir, Selection::Search, key, execution) {
         Ok(e) => Ok(TextModel::Ready(Box::new(e))),
         Err(e) if e.code() == TRUST_STORE_UNAVAILABLE => unavailable(e.to_string()),
         Err(e) => Err(e),
@@ -141,24 +195,74 @@ pub struct VectorReport {
 /// has no vector for `embedder` yet. Inference runs outside the lock; each
 /// batch is stored in a short write transaction, only for meetings whose
 /// window revision is still the one read before embedding. Needs the index.
-pub fn embed_missing(
+#[cfg(test)]
+pub(crate) fn embed_missing(
     lib: &Library,
     embedder: &dyn TextEmbedder,
     meeting: Option<&MeetingId>,
 ) -> Result<VectorReport> {
-    let model = embedder.model_key().to_owned();
-    let (pending, revisions) = {
-        let index = Index::open_readonly(lib.root())?;
-        let pending = index.pending_windows(&model, meeting)?;
-        let mut revisions: HashMap<MeetingId, Option<String>> = HashMap::new();
-        for p in &pending {
-            if !revisions.contains_key(&p.meeting_id) {
-                let rev = index.window_revision(&p.meeting_id)?;
-                revisions.insert(p.meeting_id.clone(), rev);
-            }
+    embed_missing_bound(lib, embedder, meeting, EmbeddingApproval::default())
+}
+
+pub(crate) struct EmbeddingApproval<'a> {
+    pub publication: Option<SearchRevision<'a>>,
+    pub job: Option<JobApproval<'a>>,
+    pub approval: SearchApproval<'a>,
+}
+
+impl Default for EmbeddingApproval<'_> {
+    fn default() -> Self {
+        Self {
+            publication: None,
+            job: None,
+            approval: SearchApproval::LocalOnly,
         }
-        (pending, revisions)
-    };
+    }
+}
+
+pub(crate) fn embed_missing_bound(
+    lib: &Library,
+    embedder: &dyn TextEmbedder,
+    meeting: Option<&MeetingId>,
+    approval: EmbeddingApproval<'_>,
+) -> Result<VectorReport> {
+    let snapshot = PendingEmbeddings::read(lib, embedder.model_key(), meeting)?;
+    embed_pending(lib, embedder, snapshot, approval)
+}
+
+struct PendingEmbeddings {
+    windows: Vec<PendingWindow>,
+    revisions: HashMap<MeetingId, Option<String>>,
+}
+
+impl PendingEmbeddings {
+    fn read(lib: &Library, model: &str, meeting: Option<&MeetingId>) -> Result<Self> {
+        let index = Index::open_readonly(lib.root())?;
+        index.read_snapshot(|| {
+            let windows = index.pending_windows(model, meeting)?;
+            let mut revisions = HashMap::new();
+            for window in &windows {
+                if !revisions.contains_key(&window.meeting_id) {
+                    let revision = index.window_revision(&window.meeting_id)?;
+                    revisions.insert(window.meeting_id.clone(), revision);
+                }
+            }
+            Ok(Self { windows, revisions })
+        })
+    }
+}
+
+fn embed_pending(
+    lib: &Library,
+    embedder: &dyn TextEmbedder,
+    snapshot: PendingEmbeddings,
+    approval: EmbeddingApproval<'_>,
+) -> Result<VectorReport> {
+    let model = embedder.model_key().to_owned();
+    let PendingEmbeddings {
+        windows: pending,
+        revisions,
+    } = snapshot;
     let mut cache = VectorCache::open(lib.root())?;
     let present = cache.present(&model, pending.iter().map(|p| p.text_sha256.as_str()))?;
     let missing: Vec<PendingWindow> = pending
@@ -172,8 +276,19 @@ pub fn embed_missing(
         ..VectorReport::default()
     };
     for batch in missing.chunks(EMBED_BATCH) {
+        let batch_revisions = batch
+            .iter()
+            .map(|p| (p.meeting_id.clone(), revisions[&p.meeting_id].clone()))
+            .collect();
+        let scope = RequestScope::Windows {
+            library: lib,
+            revisions: &batch_revisions,
+            job: approval.job,
+            publication: approval.publication,
+            approval: approval.approval,
+        };
         let texts: Vec<String> = batch.iter().map(|p| p.text.clone()).collect();
-        let vectors = embedder.embed(&texts)?;
+        let vectors = embedder.embed_scoped(&texts, &scope)?;
         if vectors.len() != batch.len() {
             return Err(Error::Inference(format!(
                 "text model {model} returned {} vectors for {} texts",
@@ -211,21 +326,183 @@ pub fn embed_missing(
     Ok(report)
 }
 
-/// Search vectors for what queue work completed, outside the lock: every
-/// meeting after a resolved manifest batch, else the imported, recorded and
-/// reprocessed meetings. Nothing when the work completed none.
-pub fn embed_completed(
-    lib: &Library,
-    embedder: &dyn TextEmbedder,
-    summary: &crate::worker::WorkerSummary,
-) -> Result<()> {
-    if summary.batches_resolved {
-        return embed_missing(lib, embedder, None).map(|_| ());
+pub use broscribe_core::publication::TranscriptRevision as SearchPublication;
+
+/// Read the revision inside the write that published the indexed meeting.
+pub fn indexed_publication(
+    tx: &broscribe_core::WriteTx<'_>,
+    index: &Index,
+    meeting: &MeetingId,
+) -> Result<Option<SearchPublication>> {
+    index
+        .window_revision(meeting)?
+        .map(|_| SearchPublication::capture(&tx.load_meeting(meeting)?))
+        .transpose()
+}
+
+pub fn indexed_publications(
+    tx: &broscribe_core::WriteTx<'_>,
+    index: &Index,
+    meetings: &[MeetingId],
+) -> Result<Vec<SearchPublication>> {
+    let mut publications = Vec::new();
+    for meeting in meetings {
+        publications.extend(indexed_publication(tx, index, meeting)?);
     }
-    summary
-        .imported
-        .iter()
-        .try_for_each(|id| embed_missing(lib, embedder, Some(id)).map(|_| ()))
+    Ok(publications)
+}
+
+/// Completes Search work for the exact publication and grant captured by its
+/// originating operation. Older operations without a bound grant can run locally.
+pub fn refresh_publication(
+    lib: &Library,
+    publication: &SearchPublication,
+    config: &Config,
+    confirmation: &str,
+    data_dir: &Path,
+    secrets: &dyn SecretStore,
+    execution: &ExecutionContext,
+) -> Result<()> {
+    refresh_publication_with(lib, publication, config, confirmation, data_dir, || {
+        text_model(config, data_dir, secrets, execution)
+    })
+}
+
+fn refresh_publication_with(
+    lib: &Library,
+    publication: &SearchPublication,
+    config: &Config,
+    confirmation: &str,
+    data_dir: &Path,
+    load_model: impl FnOnce() -> Result<TextModel>,
+) -> Result<()> {
+    let run = || {
+        check_search_confirmation(config, data_dir, Some(confirmation))?;
+        let model = load_model()?;
+        if let Some(embedder) = model.embedder() {
+            embed_missing_bound(
+                lib,
+                embedder,
+                Some(publication.meeting()),
+                EmbeddingApproval {
+                    publication: Some(SearchRevision::Publication(publication)),
+                    job: None,
+                    approval: SearchApproval::Bound(confirmation),
+                },
+            )?;
+        }
+        Ok(())
+    };
+    match run() {
+        Err(Error::ConsentRequired(_)) => Ok(()),
+        result => result,
+    }
+}
+
+/// Refresh a set of exact revisions under the initiating configuration.
+pub fn refresh_publications(
+    lib: &Library,
+    publications: &[SearchPublication],
+    config: &Config,
+    data_dir: &Path,
+    secrets: &dyn SecretStore,
+    execution: &ExecutionContext,
+) -> Result<()> {
+    if publications.is_empty() {
+        return Ok(());
+    }
+    let confirmation = search_confirmation(config, data_dir)?;
+    refresh_publications_bound(
+        lib,
+        publications,
+        config,
+        &confirmation,
+        data_dir,
+        secrets,
+        execution,
+    )
+}
+
+pub fn refresh_publications_bound(
+    lib: &Library,
+    publications: &[SearchPublication],
+    config: &Config,
+    confirmation: &str,
+    data_dir: &Path,
+    secrets: &dyn SecretStore,
+    execution: &ExecutionContext,
+) -> Result<()> {
+    for publication in publications {
+        refresh_publication(
+            lib,
+            publication,
+            config,
+            confirmation,
+            data_dir,
+            secrets,
+            execution,
+        )?;
+    }
+    Ok(())
+}
+
+/// Deferred follow-ups can run after other workers have published revisions.
+pub fn refresh_completed(
+    lib: &Library,
+    summary: &crate::worker::WorkerSummary,
+    data_dir: &Path,
+    secrets: &dyn SecretStore,
+    execution: &ExecutionContext,
+) -> Result<()> {
+    refresh_completed_with(lib, summary, data_dir, |config| {
+        text_model(config, data_dir, secrets, execution)
+    })
+}
+
+pub(crate) fn refresh_completed_with(
+    lib: &Library,
+    summary: &crate::worker::WorkerSummary,
+    data_dir: &Path,
+    load_model: impl Fn(&Config) -> Result<TextModel>,
+) -> Result<()> {
+    for completed in &summary.search {
+        let config = Config::load(data_dir)?;
+        if completed
+            .model
+            .as_deref()
+            .is_none_or(|model| model == config.profile.text_embedding.trim())
+        {
+            refresh_publication_with(
+                lib,
+                &completed.publication,
+                &config,
+                &completed.confirmation,
+                data_dir,
+                || load_model(&config),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Follow-up of a synchronous reprocess, using the destination selected for it.
+pub fn refresh_reprocessed(
+    lib: &Library,
+    publication: &SearchPublication,
+    confirmation: &str,
+    data_dir: &Path,
+    secrets: &dyn SecretStore,
+    execution: &ExecutionContext,
+) -> Result<()> {
+    refresh_publication(
+        lib,
+        publication,
+        &Config::load(data_dir)?,
+        confirmation,
+        data_dir,
+        secrets,
+        execution,
+    )
 }
 
 /// What [`rebuild_index`] did.
@@ -241,19 +518,70 @@ pub struct RebuildOutcome {
 /// `index rebuild`: rebuilds the relational and FTS tables from the files in
 /// one transaction (no text model needed; unused cache entries are pruned),
 /// then fills missing vectors outside the lock when `embedder` is given.
-pub fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<RebuildOutcome> {
-    let index = lib.write(|tx| Index::rebuild(tx))?;
+#[cfg(test)]
+fn rebuild_index(lib: &Library, embedder: Option<&dyn TextEmbedder>) -> Result<RebuildOutcome> {
+    let (index, snapshot) = lib.write(|tx| rebuild_snapshot(tx, embedder))?;
+    Ok(complete_rebuild(
+        lib,
+        index,
+        embedder,
+        snapshot,
+        SearchApproval::LocalOnly,
+    ))
+}
+
+/// Resolve the choice in the same writer that rebuilds the index. The
+/// captured approval follows the snapshot to every outbound batch.
+pub fn rebuild_index_checked(
+    lib: &Library,
+    admit: impl FnOnce() -> Result<(Option<TextModel>, String)>,
+) -> Result<RebuildOutcome> {
+    let (index, snapshot, model, approval) =
+        lib.write_admitted(admit, |tx, (model, approval)| {
+            let (index, snapshot) =
+                rebuild_snapshot(tx, model.as_ref().and_then(TextModel::embedder))?;
+            Ok((index, snapshot, model, approval))
+        })?;
+    Ok(complete_rebuild(
+        lib,
+        index,
+        model.as_ref().and_then(TextModel::embedder),
+        snapshot,
+        SearchApproval::RebuildBound(&approval),
+    ))
+}
+
+fn rebuild_snapshot(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    embedder: Option<&dyn TextEmbedder>,
+) -> Result<(RebuildReport, Option<Result<PendingEmbeddings>>)> {
+    let index = Index::rebuild(tx)?;
+    let snapshot = embedder.map(|e| PendingEmbeddings::read(tx.library(), e.model_key(), None));
+    Ok((index, snapshot))
+}
+
+fn complete_rebuild(
+    lib: &Library,
+    index: RebuildReport,
+    embedder: Option<&dyn TextEmbedder>,
+    snapshot: Option<Result<PendingEmbeddings>>,
+    approval: SearchApproval<'_>,
+) -> RebuildOutcome {
     let mut out = RebuildOutcome {
         index,
         ..RebuildOutcome::default()
     };
-    if let Some(e) = embedder {
-        match embed_missing(lib, e, None) {
+    if let Some((e, snapshot)) = embedder.zip(snapshot) {
+        let approval = EmbeddingApproval {
+            approval,
+            ..Default::default()
+        };
+        match snapshot.and_then(|snapshot| embed_pending(lib, e, snapshot, approval)) {
             Ok(r) => out.vectors = Some(r),
             Err(err) => out.vectors_error = Some(err.to_string()),
         }
     }
-    Ok(out)
+    out
 }
 
 /// Prepares a search: picks the mode and embeds the query text.
@@ -314,10 +642,12 @@ pub fn prepare_search(
         }
     }
     if let Some(text) = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        let embedded = embedder.embed(&[text.to_owned()]).and_then(|mut v| {
-            v.pop()
-                .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
-        });
+        let embedded = embedder
+            .embed_scoped(&[text.to_owned()], &RequestScope::Direct)
+            .and_then(|mut v| {
+                v.pop()
+                    .ok_or_else(|| Error::Inference("the text model returned no vector".into()))
+            });
         let vector = match (embedded, requested) {
             (Ok(v), _) => v,
             // Auto mode never fails on the model: keyword results still come.
@@ -814,27 +1144,97 @@ mod tests {
     }
 
     #[test]
-    fn completed_work_embeds_its_meetings_or_the_whole_library() {
+    fn semantic_query_cannot_use_an_embedding_snapshot_after_search_switches() {
+        let (tmp, lib) = setup();
+        let data = tmp.path().join("config");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = Config::default();
+        let id = "openai-embeddings";
+        config.profile.text_embedding = id.into();
+        config.providers.insert(
+            id.into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("synthetic-search".into()),
+            },
+        );
+        config.save(&data).unwrap();
+        let model = text_model(
+            &config,
+            &data,
+            &FakeSecretStore::default(),
+            &crate::testutil::execution(),
+        )
+        .unwrap();
+        config.profile.text_embedding.clear();
+        config.save(&data).unwrap();
+        let mut query = SearchQuery {
+            text: Some("synthetic search phrase".into()),
+            ..Default::default()
+        };
+        let error =
+            prepare_search(&lib, &model, &mut query, Some(SearchMode::Semantic)).unwrap_err();
+        assert_eq!(error.code(), "consent_required");
+        assert!(query.query_vector.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn published_search_refuses_a_later_revision_with_the_same_windows() {
         let fake = FakeTextEmbedder::new("fake-text", 256);
         let (_tmp, lib) = setup();
-        let summary = crate::worker::WorkerSummary {
-            imported: vec![mid(MA)],
-            ..Default::default()
-        };
-        embed_completed(&lib, &fake, &summary).unwrap();
-        // Meeting A's windows only: B's two are still missing.
-        assert_eq!(embed_missing(&lib, &fake, None).unwrap().pending, 2);
+        let id = mid(MA);
+        let publication = SearchPublication::capture(&lib.load_meeting(&id).unwrap()).unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            meeting.bookmarks.push(broscribe_core::schema::Bookmark {
+                at_s: 1.0,
+                label: Some("A later synthetic bookmark".into()),
+            });
+            assert_eq!(
+                publication.windows(),
+                broscribe_core::index::meeting_window_revision(&meeting)
+            );
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        let error = embed_missing_bound(
+            &lib,
+            &fake,
+            Some(&id),
+            EmbeddingApproval {
+                publication: Some(SearchRevision::Publication(&publication)),
+                job: None,
+                approval: SearchApproval::LocalOnly,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "consent_required");
+    }
 
+    #[test]
+    fn published_search_scope_embeds_only_its_meeting() {
+        let fake = FakeTextEmbedder::new("fake-text", 256);
         let (_tmp, lib) = setup();
-        let summary = crate::worker::WorkerSummary {
-            batches_resolved: true,
-            ..Default::default()
-        };
-        embed_completed(&lib, &fake, &summary).unwrap();
-        assert_eq!(embed_missing(&lib, &fake, None).unwrap().pending, 0);
-        // Nothing completed: nothing embedded.
-        let (_tmp, lib) = setup();
-        embed_completed(&lib, &fake, &crate::worker::WorkerSummary::default()).unwrap();
-        assert_eq!(embed_missing(&lib, &fake, None).unwrap().pending, 5);
+        let id = mid(MA);
+        let publication = SearchPublication::capture(&lib.load_meeting(&id).unwrap()).unwrap();
+        embed_missing_bound(
+            &lib,
+            &fake,
+            Some(&id),
+            EmbeddingApproval {
+                publication: Some(SearchRevision::Publication(&publication)),
+                job: None,
+                approval: SearchApproval::LocalOnly,
+            },
+        )
+        .unwrap();
+        assert_eq!(embed_missing(&lib, &fake, None).unwrap().pending, 2);
     }
 }

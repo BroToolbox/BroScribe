@@ -34,6 +34,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Queue {
             action: QueueCmd::Status,
         }
+        | Command::Activity { watch: false }
         | Command::Templates {
             action:
                 TemplatesCmd::List { .. } | TemplatesCmd::Show { .. } | TemplatesCmd::Result { .. },
@@ -91,6 +92,7 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Library { .. }
         | Command::Record { .. }
         | Command::Detect { .. }
+        | Command::Calendar { .. }
         | Command::Readers { .. }
         | Command::Integrations { .. }
         | Command::AudioCheck { .. }
@@ -98,8 +100,10 @@ pub(crate) fn allowed(command: &Command) -> bool {
         | Command::Agents { .. }
         | Command::Update { .. }
         | Command::Queue { .. }
+        | Command::Activity { watch: true }
         | Command::Audio { .. }
         | Command::Retention { .. }
+        | Command::Cleanup { .. }
         | Command::Enrich { .. }
         | Command::Templates { .. }
         | Command::Actions { .. }
@@ -152,7 +156,11 @@ pub(crate) fn observation(data_dir: &Path) -> Value {
 
 pub(super) fn run(ctx: &mut Ctx<'_>, action: MaintenanceCmd) -> Result<()> {
     if matches!(action, MaintenanceCmd::Status) {
-        let lease = ModeLease::acquire(ctx.data_dir(), ModeLease::DEFAULT_WAIT)?;
+        let lease = ModeLease::acquire_with_claims(
+            ctx.data_dir(),
+            ModeLease::DEFAULT_WAIT,
+            Some(&ctx.deps.paths.profile_claims()),
+        )?;
         let value = json!({"configured_mode":lease.mode(), "agent":observation(ctx.data_dir()), "inventory":"unassessed"});
         return super::daemon::emit(ctx, value);
     }

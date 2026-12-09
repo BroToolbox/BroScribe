@@ -90,3 +90,25 @@ pub fn validate_provider_address(address: &str) -> Result<()> {
     parse_provider_address(address)?;
     Ok(())
 }
+
+/// The server a `base_url` names, as `scheme://host[:port]`: scheme and host
+/// lowercase, the scheme's default port omitted. Two base URLs with the same
+/// origin reach the same server.
+pub fn normalized_origin(base_url: &str) -> Result<String> {
+    let base = parse_provider_address(base_url)?;
+    let (scheme, default_port) = if base.https {
+        ("https", 443)
+    } else {
+        ("http", 80)
+    };
+    let host = base.host.to_ascii_lowercase();
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    Ok(match base.port.filter(|p| *p != default_port) {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}

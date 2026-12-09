@@ -31,8 +31,12 @@
 //! tab stop, as a native title bar's are not, so the bar takes no keyboard
 //! focus when its window opens.
 
+#[path = "../views/search/shell.rs"]
+pub(crate) mod search;
+
+use crate::ui::kit::Button;
 use gpui::base::TextSelection;
-use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::button::ButtonVariants as _;
 use gpui::component::{
     ActiveTheme as _, GlobalState, IconName, Sizable as _, TITLE_BAR_HEIGHT, window_corner_radii,
 };
@@ -79,7 +83,6 @@ const CLOSE: &str = "window-close";
 
 /// The space before the title, as in gpui-component's `TitleBar` off macOS.
 const TITLE_INSET: f32 = 12.;
-pub(super) const TOOLBAR_HEIGHT: gpui::Pixels = px(44.);
 
 /// Whether BroScribe has to draw `window`'s title bar: the window system
 /// left its decorations to the app.
@@ -130,33 +133,6 @@ pub(crate) fn framed(
     under(WindowBar::new(Controls::Window, title.into()), content)
 }
 
-/// An auxiliary window with a close handler that can await cleanup.
-pub(crate) fn framed_with_close(
-    title: impl Into<SharedString>,
-    content: impl IntoElement,
-    window: &Window,
-    close: impl Fn(&mut App) + 'static,
-) -> AnyElement {
-    if !client_decorated(window) {
-        return content.into_any_element();
-    }
-    let mut bar = WindowBar::new(Controls::Window, title.into());
-    bar.close = Some(Box::new(close));
-    under(bar, content)
-}
-
-/// Client-decorated main windows put the toolbar beside the named window
-/// controls in the same row. The title remains the drag target.
-pub(super) fn with_toolbar(
-    title: SharedString,
-    toolbar: AnyElement,
-    content: impl IntoElement,
-) -> AnyElement {
-    let mut bar = WindowBar::new(Controls::Window, title);
-    bar.toolbar = Some(toolbar);
-    under(bar, content)
-}
-
 /// The recording controls' root: `content` as it is under server-side
 /// decorations; under client-side ones, below a bar holding `title` and
 /// Close only.
@@ -191,16 +167,12 @@ enum Controls {
     PanelClose,
 }
 
-type CloseHandler = Box<dyn Fn(&mut App)>;
-
 /// The bar a client-decorated window shows above its content.
 #[derive(IntoElement)]
 struct WindowBar {
     controls: Controls,
     /// Built with the bar, so a render names the heading at once.
     title: Stateful<Div>,
-    toolbar: Option<AnyElement>,
-    close: Option<CloseHandler>,
 }
 
 impl WindowBar {
@@ -208,8 +180,6 @@ impl WindowBar {
         Self {
             controls,
             title: window_title(title),
-            toolbar: None,
-            close: None,
         }
     }
 }
@@ -279,10 +249,7 @@ impl RenderOnce for WindowBar {
             .debug_selector(|| DRAG.into())
             .window_control_area(WindowControlArea::Drag)
             .flex()
-            .when(self.toolbar.is_none(), |el| el.flex_1())
-            .when(self.toolbar.is_some(), |el| {
-                el.w(gpui::rems(6.)).flex_none()
-            })
+            .flex_1()
             .min_w_0()
             .h_full()
             .items_center()
@@ -310,13 +277,9 @@ impl RenderOnce for WindowBar {
                     window.show_window_menu(event.position)
                 })
             })
-            .child(
-                self.title
-                    .when(self.toolbar.is_some(), |title| title.max_w(gpui::rems(4.5))),
-            );
+            .child(self.title);
 
         bar_row(window, cx)
-            .when(self.toolbar.is_some(), |el| el.h(TOOLBAR_HEIGHT))
             .on_mouse_down_out(
                 window.listener_for(&drag, |state, _: &MouseDownEvent, _, _| {
                     state.armed = false;
@@ -324,7 +287,6 @@ impl RenderOnce for WindowBar {
             )
             .child(follow_drag(drag))
             .child(title_area)
-            .children(self.toolbar)
             .when(can_minimize, |bar| {
                 bar.child(control(
                     MINIMIZE,
@@ -351,15 +313,7 @@ impl RenderOnce for WindowBar {
                 } else {
                     PANEL_CLOSE_LABEL
                 },
-                // Only removes the window: for the recording controls,
-                // capture goes on without them.
-                move |window, cx| {
-                    if let Some(close) = &self.close {
-                        close(cx);
-                    } else {
-                        window.remove_window();
-                    }
-                },
+                super::windows::close_window_checked,
             ))
     }
 }

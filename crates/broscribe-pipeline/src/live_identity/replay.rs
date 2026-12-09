@@ -342,6 +342,7 @@ fn note(
         SpeakersEvent::Loading { .. }
         | SpeakersEvent::Ready { .. }
         | SpeakersEvent::Heartbeat { .. }
-        | SpeakersEvent::SessionSample { .. } => {}
+        | SpeakersEvent::SessionSample { .. }
+        | SpeakersEvent::Unavailable { .. } => {}
     }
 }

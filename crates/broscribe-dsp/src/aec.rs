@@ -94,22 +94,11 @@ pub fn erle_db(before: &[f32], after: &[f32], rate: u32, mask: &[bool]) -> Optio
 
 /// ERLE estimate without ground truth: median per-frame reduction (dB) over
 /// frames where the system track is active (`system_active`), the mic is
-/// above `min_mic_dbfs`, and at least `skip_s` have passed (AEC convergence).
+/// above `min_mic_dbfs`, and at least `skip_s` have passed (AEC convergence),
+/// together with its per-frame mask of the frames measured.
 /// A reduction is not proof of echo removal: AEC3's suppressor also removes
 /// near-end sound that it takes for echo, so the echo chain accepts the
 /// estimate only where the measured frames carry the system's sound.
-pub fn estimate_erle_db(
-    before: &[f32],
-    after: &[f32],
-    rate: u32,
-    system_active: &[bool],
-    skip_s: f64,
-    min_mic_dbfs: f32,
-) -> Option<f32> {
-    measured_erle_db(before, after, rate, system_active, skip_s, min_mic_dbfs).0
-}
-
-/// [`estimate_erle_db`] and its per-frame mask of the frames measured.
 pub(crate) fn measured_erle_db(
     before: &[f32],
     after: &[f32],

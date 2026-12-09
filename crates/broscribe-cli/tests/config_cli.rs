@@ -11,7 +11,7 @@ use std::path::Path;
 use broscribe_cli::{Deps, run};
 use broscribe_core::Library;
 use broscribe_core::config::Config;
-use broscribe_core::queue::{JobId, Queue, VECTORS_KIND};
+use broscribe_core::queue::{JobId, Queue};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
@@ -60,6 +60,44 @@ fn command(deps: &Deps, args: &[&str]) -> (i32, Value, String) {
     let value = serde_json::from_slice(&out)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out)));
     (code, value, String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn af_library_switch_reserves_app_startup_until_config_is_saved() {
+    use broscribe_core::config::CONFIG_LOCK_FILE;
+    use broscribe_core::lock::AppInstanceLock;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let deps = fixture(dir.path());
+    let data = dir.path().join("data");
+    let next = dir.path().join("next-library");
+    Config::update(&data, |_| Ok(())).unwrap();
+    let config_lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(data.join(CONFIG_LOCK_FILE))
+        .unwrap();
+    config_lock.try_lock().unwrap();
+    let switch = std::thread::spawn({
+        let next = next.clone();
+        move || command(&deps, &["library", "switch", next.to_str().unwrap()])
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !next.join(broscribe_core::paths::INDEX_DIR).is_dir() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(next.is_dir(), "the switch reached the config write");
+    assert_eq!(Config::load(&data).unwrap().library, None);
+    let app_was_blocked = AppInstanceLock::try_acquire(&data).unwrap().is_none();
+    config_lock.unlock().unwrap();
+    let (code, result, _) = switch.join().unwrap();
+    assert_eq!(code, 0, "{result}");
+    assert!(app_was_blocked, "an app could start with the old config");
+    let _app = AppInstanceLock::try_acquire(&data).unwrap().unwrap();
+    assert_eq!(
+        Config::load(&data).unwrap().library,
+        Some(next.canonicalize().unwrap())
+    );
 }
 
 #[test]
@@ -472,7 +510,13 @@ fn queue_status_ranks_every_job_from_one_snapshot() {
     let ids: Vec<JobId> = lib
         .write(|tx| {
             (0..4)
-                .map(|n| queue.enqueue(tx, VECTORS_KIND, &format!("synthetic-{n}"), json!({})))
+                .map(|n| {
+                    broscribe_core::queue::request_vectors(
+                        tx,
+                        &format!("m-{n:06x}").parse().unwrap(),
+                        None,
+                    )
+                })
                 .collect()
         })
         .unwrap();
@@ -746,7 +790,7 @@ fn parity_job_fraction_is_tied_to_a_standalone_worker_lease() {
     let queue = Queue::open(&root).unwrap();
     let mid = "m-000001";
     let id = lib
-        .write(|tx| queue.enqueue(tx, VECTORS_KIND, mid, json!({"meeting_id":mid})))
+        .write(|tx| broscribe_core::queue::request_vectors(tx, &mid.parse().unwrap(), None))
         .unwrap();
     let lease = queue
         .claim(&lib, &id, deps.process.as_ref())

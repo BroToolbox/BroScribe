@@ -29,18 +29,21 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use broscribe_core::ledger::{Mark, bytes_mark, full_bytes_mark, full_handle_mark};
+use broscribe_core::schema::{TrackPause, TrackRole};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
 
 /// The manifest file; core's lifecycle fences read the same name.
 pub const MANIFEST_FILE: &str = broscribe_core::lifecycle::SESSION_MANIFEST;
-pub const MANIFEST_VERSION: u32 = 1;
+pub use broscribe_core::lifecycle::SESSION_MANIFEST_VERSION as MANIFEST_VERSION;
 /// Default chunk length.
 pub const CHUNK_SECONDS: f64 = 5.0;
 /// A block that starts this much later than the open chunk's end starts a
@@ -159,10 +162,25 @@ pub struct ChunkEntry {
     /// Sized from its file by [`recover`] after a crash.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered: bool,
+    /// Created exclusively by this version's writer: listed only once that
+    /// creation succeeded. Older chunks lack it and are kept in place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
+    /// Identity of the file the writer created
+    /// ([`broscribe_core::cleanup::file_identity`]). Recovery marks an open
+    /// chunk only while that file and its content checkpoint still match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    /// Content mark taken through the writer's (or recovery's verified)
+    /// handle. Only an owned chunk with a matching mark is ever removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<Mark>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrackJournal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_mark: Option<Mark>,
     pub segments: Vec<Segment>,
     pub chunks: Vec<ChunkEntry>,
     /// Frames lost before reaching the journal (full queues).
@@ -236,6 +254,8 @@ pub struct SessionManifest {
     pub system: TrackJournal,
     #[serde(default)]
     pub pauses: Vec<PauseSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_pauses: Vec<TrackPauseSpan>,
     #[serde(default)]
     pub languages: Vec<LanguageSpan>,
     #[serde(default)]
@@ -244,6 +264,15 @@ pub struct SessionManifest {
     pub notes: Vec<Note>,
     #[serde(default)]
     pub participants: Vec<Participant>,
+}
+
+/// A single-device outage on the host clock. Only whole-recording pauses
+/// affect the time map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackPauseSpan {
+    pub track: Track,
+    pub from_ns: u64,
+    pub to_ns: Option<u64>,
 }
 
 impl SessionManifest {
@@ -265,6 +294,21 @@ impl SessionManifest {
         TimeMap {
             pauses: self.pauses.clone(),
         }
+    }
+
+    pub fn track_pauses(&self) -> Vec<TrackPause> {
+        let recording_s = |ns| recording_ns(&self.pauses, ns) as f64 / 1e9;
+        self.track_pauses
+            .iter()
+            .map(|span| TrackPause {
+                track: match span.track {
+                    Track::Mic => TrackRole::Mic,
+                    Track::System => TrackRole::System,
+                },
+                from_s: recording_s(span.from_ns),
+                to_s: span.to_ns.map(recording_s),
+            })
+            .collect()
     }
 
     /// The last closed (fsynced) chunk of each track.
@@ -435,8 +479,9 @@ pub fn library_blocked(code: &str) -> bool {
     matches!(code, LIBRARY_UNKNOWN | LIBRARY_MISMATCH)
 }
 
-/// Writes `session.json` atomically: temp file, fsync, rename, fsync of the
-/// directory. Compact JSON: the chunk lists grow all session long and the
+/// Writes `session.json` atomically: a temp file created exclusively under a
+/// unique name (an existing file is never opened, let alone truncated),
+/// fsync, rename, fsync of the directory. Compact JSON: the chunk lists grow all session long and the
 /// whole manifest is rewritten on every change.
 pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
     write_manifest_bytes(dir, manifest).map(|_| ())
@@ -445,15 +490,9 @@ pub fn write_manifest(dir: &Path, manifest: &SessionManifest) -> Result<()> {
 /// [`write_manifest`], returning the bytes written.
 fn write_manifest_bytes(dir: &Path, manifest: &SessionManifest) -> Result<u64> {
     let path = dir.join(MANIFEST_FILE);
-    let tmp = dir.join(format!("{MANIFEST_FILE}.tmp"));
     let bytes = serde_json::to_vec(manifest)
         .map_err(|e| Error::Internal(format!("serializing {}: {e}", path.display())))?;
-    let mut file = File::create(&tmp).map_err(|e| Error::io_at(&tmp, e))?;
-    file.write_all(&bytes).map_err(|e| Error::io_at(&tmp, e))?;
-    file.sync_all().map_err(|e| Error::io_at(&tmp, e))?;
-    drop(file);
-    fs::rename(&tmp, &path).map_err(|e| Error::io_at(&path, e))?;
-    broscribe_core::fsutil::sync_dir(dir)?;
+    broscribe_core::fsutil::write_atomic(&path, &bytes)?;
     Ok(bytes.len() as u64)
 }
 
@@ -554,9 +593,9 @@ fn removed(dir: &Path) -> bool {
 }
 
 /// Brings the journal of a session whose writer died into the `stopped`
-/// state: sizes open chunks from their files (dropping a torn trailing
-/// partial sample), drops listed chunks whose file never appeared, closes an
-/// open pause. Idempotent; a `stopped` session is returned unchanged.
+/// state: sizes open chunks from whole samples, trims torn bytes only from
+/// verified chunks, drops missing chunks and closes an open pause.
+/// Idempotent; a `stopped` session is returned unchanged.
 pub fn recover(dir: &Path) -> Result<SessionManifest> {
     recover_manifest(dir, load_manifest(dir)?)
 }
@@ -578,21 +617,28 @@ fn recover_manifest(dir: &Path, mut manifest: SessionManifest) -> Result<Session
         for mut chunk in journal.chunks.drain(..) {
             if chunk.frames.is_none() {
                 let path = chunk_path(dir, track, chunk.seq);
-                let len = match fs::metadata(&path) {
-                    Ok(m) => m.len(),
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io_at(&path, e)),
                 };
-                let whole = len - len % 4;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| Error::io_at(&path, e))?;
-                if whole != len {
-                    file.set_len(whole).map_err(|e| Error::io_at(&path, e))?;
-                }
-                file.sync_all().map_err(|e| Error::io_at(&path, e))?;
-                chunk.frames = Some(whole / 4);
+                // A crash can leave audio ahead of its checkpoint. Recover
+                // its usable frames but retain any file we cannot verify.
+                let frames = match recover_created_chunk(&path, &chunk, &meta)? {
+                    Some((frames, mark, checkpoint_mark)) => {
+                        chunk.mark = Some(mark);
+                        journal.checkpoint_mark = Some(checkpoint_mark);
+                        frames
+                    }
+                    None => {
+                        tracing::warn!(path = %path.display(), "retaining unverified open recording chunk");
+                        chunk.owned = false;
+                        chunk.file_id = None;
+                        chunk.mark = None;
+                        meta.len() / 4
+                    }
+                };
+                chunk.frames = Some(frames);
                 chunk.recovered = true;
             }
             let rate = rates
@@ -613,6 +659,9 @@ fn recover_manifest(dir: &Path, mut manifest: SessionManifest) -> Result<Session
             pause.to_ns = Some(last_ns.max(pause.from_ns));
         }
     }
+    for pause in &mut manifest.track_pauses {
+        pause.to_ns.get_or_insert(last_ns.max(pause.from_ns));
+    }
     manifest.state = SessionState::Stopped;
     manifest.stopped_at = Some(Utc::now());
     if manifest.stopped_ns.is_none() {
@@ -625,7 +674,76 @@ fn recover_manifest(dir: &Path, mut manifest: SessionManifest) -> Result<Session
     Ok(manifest)
 }
 
-/// Deletes a session's journal. Refuses while it is still recording.
+/// Recover the original open file once its checkpointed prefix is verified.
+fn recover_created_chunk(
+    path: &Path,
+    chunk: &ChunkEntry,
+    meta: &fs::Metadata,
+) -> Result<Option<(u64, Mark, Mark)>> {
+    let Some(expected) = chunk.file_id.as_deref().filter(|_| chunk.owned) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) => return Err(Error::io_at(path, e)),
+    };
+    let id = broscribe_core::cleanup::file_identity(&file).map_err(|e| Error::io_at(path, e))?;
+    if id != expected {
+        return Ok(None);
+    }
+    let proof = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+    let mut stamp = [0; 48];
+    if !broscribe_core::cleanup::regular_file(&proof).unwrap_or(false)
+        || File::open(proof)
+            .and_then(|mut proof| proof.read_exact(&mut stamp))
+            .is_err()
+        || stamp[..8] != chunk.seq.to_le_bytes()
+    {
+        return Ok(None);
+    }
+    let prefix_len = u64::from_le_bytes(stamp[8..16].try_into().expect("checkpoint length"));
+    let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
+    if prefix_len == 0 || !prefix_len.is_multiple_of(4) || prefix_len > len {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(len)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io_at(path, e))?;
+    if bytes.len() as u64 != len || stamp[16..] != Sha256::digest(&bytes[..prefix_len as usize])[..]
+    {
+        return Ok(None);
+    }
+    let frames = len / 4;
+    if !len.is_multiple_of(4) {
+        file.set_len(frames * 4)
+            .map_err(|e| Error::io_at(path, e))?;
+        bytes.truncate((frames * 4) as usize);
+    }
+    broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(path, e))?;
+    Ok(Some((frames, full_bytes_mark(&bytes), bytes_mark(&stamp))))
+}
+
+/// Removes the empty chunk file this writer created at `path`, only while
+/// the path still names it.
+fn remove_created(path: &Path, created: &File) {
+    let ours = broscribe_core::cleanup::file_identity(created).ok();
+    let now = File::open(path)
+        .ok()
+        .filter(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() == 0))
+        .and_then(|f| broscribe_core::cleanup::file_identity(&f).ok());
+    if ours.is_some() && ours == now {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Deletes a session's journal without touching unlisted or unowned chunks.
+/// Refuses while it is still recording.
 pub fn remove(dir: &Path) -> Result<()> {
     let manifest = load_manifest(dir)?;
     if manifest.state == SessionState::Recording {
@@ -634,7 +752,163 @@ pub fn remove(dir: &Path) -> Result<()> {
             manifest.session_id
         )));
     }
-    fs::remove_dir_all(dir).map_err(|e| Error::io_at(dir, e))
+    let Some(store) = broscribe_core::cleanup::StoreRoot::open(dir)? else {
+        return Ok(());
+    };
+    let mut kept_any = false;
+    for track in Track::ALL {
+        for chunk in &manifest.track(track).chunks {
+            let path = chunk_path(dir, track, chunk.seq);
+            // Only an owned chunk whose mark still matches is removed.
+            let removed = verify_chunk(&store, &path, chunk, true);
+            if !removed && broscribe_core::cleanup::present_or_unknown(&path) {
+                kept_any = true;
+            }
+        }
+        let track_dir = dir.join(track.as_str());
+        if !kept_any && let Some(mark) = &manifest.track(track).checkpoint_mark {
+            let _ = store.remove_file(
+                &track_dir.join(broscribe_core::cleanup::OPEN_CHUNK_PROOF),
+                mark,
+            );
+        }
+        match fs::remove_dir(&track_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => kept_any = true,
+            Err(e) => return Err(Error::io_at(&track_dir, e)),
+        }
+    }
+    if kept_any {
+        return Ok(());
+    }
+    for name in broscribe_core::cleanup::CAPTURE_METADATA
+        .into_iter()
+        .filter(|name| *name != MANIFEST_FILE)
+    {
+        let path = dir.join(name);
+        if broscribe_core::cleanup::present_or_unknown(&path)
+            && !remove_owned_metadata(&store, dir, name, true)?
+        {
+            tracing::warn!(path = %path.display(), "retaining unverified recording metadata");
+        }
+    }
+    if broscribe_core::cleanup::entries(dir)?.len() != 1 {
+        return Ok(());
+    }
+    store.remove_regular_file(&dir.join(MANIFEST_FILE))?;
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(Error::io_at(dir, e)),
+    }
+}
+
+/// Checks journal files for uninstall, which holds offline admission when applying.
+pub fn clean_offline_files(dir: &Path, discard_unsaved: bool, apply: bool) -> Result<Vec<PathBuf>> {
+    let mut verified = Vec::new();
+    let Some(store) = broscribe_core::cleanup::StoreRoot::open(dir)? else {
+        return Ok(verified);
+    };
+    if !broscribe_core::cleanup::regular_file(&dir.join(MANIFEST_FILE))? {
+        return Ok(verified);
+    }
+    let Ok(manifest) = load_manifest(dir) else {
+        return Ok(verified);
+    };
+    if dir.file_name().and_then(|name| name.to_str()) != Some(&manifest.session_id) {
+        return Ok(verified);
+    }
+    let mut chunks_left = false;
+    for track in Track::ALL {
+        for chunk in &manifest.track(track).chunks {
+            let path = chunk_path(dir, track, chunk.seq);
+            if discard_unsaved && verify_chunk(&store, &path, chunk, apply) {
+                verified.push(path);
+            } else if broscribe_core::cleanup::present_or_unknown(&path) {
+                chunks_left = true;
+            }
+        }
+        let proof = dir
+            .join(track.as_str())
+            .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+        if let Some(mark) = &manifest.track(track).checkpoint_mark
+            && store
+                .verify_or_remove_file(&proof, mark, None, apply)
+                .unwrap_or(false)
+        {
+            verified.push(proof);
+        }
+    }
+    for name in broscribe_core::cleanup::CAPTURE_METADATA
+        .into_iter()
+        .filter(|name| *name != MANIFEST_FILE)
+    {
+        let is_saved = name == broscribe_core::lifecycle::SAVED_JOURNAL;
+        // The saved marker keeps audio still in the journal out of recovery.
+        if is_saved && chunks_left && !discard_unsaved {
+            continue;
+        }
+        let path = dir.join(name);
+        if remove_owned_metadata(&store, dir, name, apply)? {
+            let proof = broscribe_core::cleanup::journal_proof_path(&path);
+            verified.extend([path, proof]);
+            if is_saved && apply && !chunks_left {
+                let _ = store.remove_regular_file(&dir.join(MANIFEST_FILE));
+            }
+        }
+    }
+    Ok(verified)
+}
+
+/// Removes (or with `apply` false, only verifies) metadata file `name` and
+/// its proof when [`broscribe_core::lifecycle::owned_journal_file`] proves it
+/// this capture's; anything else stays. Whether both were (or would be) removed.
+fn remove_owned_metadata(
+    store: &broscribe_core::cleanup::StoreRoot,
+    dir: &Path,
+    name: &str,
+    apply: bool,
+) -> Result<bool> {
+    let Ok(Some((mark, _))) = broscribe_core::lifecycle::owned_journal_file(dir, name) else {
+        return Ok(false);
+    };
+    let path = dir.join(name);
+    let proof = broscribe_core::cleanup::journal_proof_path(&path);
+    let expected = broscribe_core::cleanup::journal_proof_mark(&proof, &mark)?;
+    Ok(store
+        .verify_or_remove_file(&path, &mark, None, apply)
+        .unwrap_or(false)
+        && store
+            .verify_or_remove_file(&proof, &expected, None, apply)
+            .unwrap_or(false))
+}
+
+fn verify_chunk(
+    store: &broscribe_core::cleanup::StoreRoot,
+    path: &Path,
+    chunk: &ChunkEntry,
+    apply: bool,
+) -> bool {
+    let Some((mark, identity)) = chunk.mark.as_ref().zip(
+        chunk
+            .file_id
+            .as_deref()
+            .and_then(broscribe_core::cleanup::FileIdentity::from_journal),
+    ) else {
+        return false;
+    };
+    chunk.owned
+        && store
+            .verify_or_remove_file(path, mark, Some(identity), apply)
+            .unwrap_or(false)
 }
 
 /// Closed chunks per track whose samples [`JournalWriter::take_closed_audio`]
@@ -661,6 +935,7 @@ pub struct JournalStats {
 
 struct OpenChunk {
     file: File,
+    hasher: Sha256,
     seq: u64,
     frames: u64,
     max_frames: u64,
@@ -671,6 +946,7 @@ pub struct JournalWriter {
     dir: PathBuf,
     manifest: SessionManifest,
     open: [Option<OpenChunk>; 2],
+    proofs: [Option<File>; 2],
     next_seq: [u64; 2],
     /// The next chunk opened does not continue the previous one.
     next_after_gap: [bool; 2],
@@ -736,6 +1012,7 @@ impl JournalWriter {
             mic: TrackJournal::default(),
             system: TrackJournal::default(),
             pauses: Vec::new(),
+            track_pauses: Vec::new(),
             languages: Vec::new(),
             bookmarks: Vec::new(),
             notes: Vec::new(),
@@ -746,6 +1023,7 @@ impl JournalWriter {
             dir,
             manifest,
             open: [None, None],
+            proofs: [None, None],
             next_seq: [0, 0],
             next_after_gap: [false, false],
             expected_ns: [None, None],
@@ -950,6 +1228,19 @@ impl JournalWriter {
             open.file
                 .write_all(&self.bytes)
                 .map_err(|e| Error::io_at(&path, e))?;
+            open.hasher.update(&self.bytes);
+            let mut proof = [0; 48];
+            proof[..8].copy_from_slice(&open.seq.to_le_bytes());
+            proof[8..16].copy_from_slice(&((open.frames + n as u64) * 4).to_le_bytes());
+            proof[16..].copy_from_slice(&open.hasher.clone().finalize());
+            let checkpoint = self.proofs[t]
+                .as_mut()
+                .expect("open chunk has a checkpoint");
+            checkpoint
+                .rewind()
+                .and_then(|()| checkpoint.write_all(&proof))
+                .map_err(|e| Error::io_at(&path, e))?;
+            self.manifest.track_mut(track).checkpoint_mark = Some(bytes_mark(&proof));
             self.stats.audio_bytes += self.bytes.len() as u64;
             open.frames += n as u64;
             let full = open.frames >= open.max_frames;
@@ -977,6 +1268,33 @@ impl JournalWriter {
         let t = track.index();
         let seq = self.next_seq[t];
         let segment = self.segment(track).map_or(0, |s| s.index);
+        let path = chunk_path(&self.dir, track, seq);
+        let proof_path = path.with_file_name(broscribe_core::cleanup::OPEN_CHUNK_PROOF);
+        if self.proofs[t].is_none() {
+            self.proofs[t] = Some(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&proof_path)
+                    .map_err(|e| Error::io_at(&proof_path, e))?,
+            );
+        }
+        // Created exclusively before it is listed as owned: an existing file
+        // at the path is never adopted. Listed before any sample is written,
+        // so recovery always knows the start of a chunk's audio.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| Error::io_at(&path, e))?;
+        let file_id = match broscribe_core::cleanup::file_identity(&file) {
+            Ok(id) => id,
+            Err(e) => {
+                remove_created(&path, &file);
+                return Err(Error::io_at(&path, e));
+            }
+        };
         let after_gap = std::mem::take(&mut self.next_after_gap[t]);
         self.manifest.track_mut(track).chunks.push(ChunkEntry {
             seq,
@@ -985,21 +1303,23 @@ impl JournalWriter {
             frames: None,
             after_gap,
             recovered: false,
+            owned: true,
+            file_id: Some(file_id),
+            mark: None,
         });
-        // Listed before the file exists, so recovery always knows its start.
-        self.save()?;
-        let path = chunk_path(&self.dir, track, seq);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| Error::io_at(&path, e))?;
+        if let Err(e) = self.save() {
+            self.manifest.track_mut(track).chunks.pop();
+            self.next_after_gap[t] = after_gap;
+            remove_created(&path, &file);
+            return Err(e);
+        }
         let max_frames = ((self.manifest.chunk_seconds * f64::from(rate)).round() as u64).max(1);
         if self.keep_audio {
             self.open_audio[t] = Vec::with_capacity(max_frames as usize);
         }
         self.open[t] = Some(OpenChunk {
             file,
+            hasher: Sha256::new(),
             seq,
             frames: 0,
             max_frames,
@@ -1018,17 +1338,19 @@ impl JournalWriter {
         };
         let audio = std::mem::take(&mut self.open_audio[t]);
         let path = chunk_path(&self.dir, track, open.seq);
-        open.file.sync_all().map_err(|e| Error::io_at(&path, e))?;
+        let mut file = open.file;
+        broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(&path, e))?;
         self.stats.chunk_fsyncs += 1;
-        drop(open.file);
         let journal = self.manifest.track_mut(track);
         if open.frames == 0 {
             // Nothing was written: forget the chunk entirely.
             journal.chunks.retain(|c| c.seq != open.seq);
-            let _ = fs::remove_file(&path);
+            remove_created(&path, &file);
             self.next_seq[t] = open.seq;
         } else {
             if let Some(entry) = journal.chunks.iter_mut().find(|c| c.seq == open.seq) {
+                // The bytes this writer wrote, never whatever the path names now.
+                entry.mark = Some(full_handle_mark(&path, &mut file)?);
                 entry.frames = Some(open.frames);
             }
             if self.keep_audio {
@@ -1065,6 +1387,31 @@ impl JournalWriter {
         recording_ns(&self.manifest.pauses, host_ns) as f64 / 1e9
     }
 
+    pub(crate) fn track_down(&mut self, track: Track, from_ns: u64) -> Result<()> {
+        self.manifest.track_pauses.push(TrackPauseSpan {
+            track,
+            from_ns,
+            to_ns: None,
+        });
+        self.write_or_restore(|m| {
+            m.track_pauses.pop();
+        })
+    }
+
+    pub(crate) fn track_resumed(&mut self, track: Track, to_ns: u64) -> Result<()> {
+        let Some(index) = self
+            .manifest
+            .track_pauses
+            .iter()
+            .rposition(|span| span.track == track && span.to_ns.is_none())
+        else {
+            return Ok(());
+        };
+        let span = &mut self.manifest.track_pauses[index];
+        span.to_ns = Some(to_ns.max(span.from_ns));
+        self.write_or_restore(|m| m.track_pauses[index].to_ns = None)
+    }
+
     pub fn pause(&mut self, host_ns: u64) -> Result<()> {
         if self.paused {
             return Ok(());
@@ -1098,7 +1445,7 @@ impl JournalWriter {
             at_ns: host_ns,
             language: language.to_string(),
         });
-        self.save()
+        self.write_or_restore(|m| drop(m.languages.pop()))
     }
 
     pub fn bookmark(&mut self, host_ns: u64, label: Option<String>) -> Result<()> {
@@ -1106,7 +1453,7 @@ impl JournalWriter {
             at_ns: host_ns,
             label,
         });
-        self.save()
+        self.write_or_restore(|m| drop(m.bookmarks.pop()))
     }
 
     pub fn note(&mut self, host_ns: u64, text: &str) -> Result<()> {
@@ -1114,7 +1461,9 @@ impl JournalWriter {
             at_ns: host_ns,
             text: text.to_string(),
         });
-        self.save()
+        // A failed write keeps nothing: the caller's retry (or a later,
+        // unrelated save, which rewrites the whole manifest) writes it once.
+        self.write_or_restore(|m| drop(m.notes.pop()))
     }
 
     pub fn add_tag(&mut self, tag: &str) -> Result<()> {
@@ -1194,9 +1543,31 @@ impl JournalWriter {
 
     /// Closes the journal: fsyncs open chunks, ends an open pause and marks
     /// the session `stopped`.
-    pub fn finish(mut self, host_ns: u64, reason: &str) -> Result<SessionManifest> {
+    pub fn finish(self, host_ns: u64, reason: &str) -> Result<SessionManifest> {
+        self.finish_with(host_ns, reason, |_| {})
+    }
+
+    pub(crate) fn finish_with(
+        mut self,
+        host_ns: u64,
+        reason: &str,
+        closed: impl FnOnce(&mut Self),
+    ) -> Result<SessionManifest> {
         for track in Track::ALL {
             self.close(track)?;
+        }
+        // An earlier close can fail after consuming the open file handle.
+        // Leave that chunk recoverable instead of saving it as stopped.
+        if Track::ALL.iter().any(|&track| {
+            self.manifest
+                .track(track)
+                .chunks
+                .iter()
+                .any(|c| c.frames.is_none())
+        }) {
+            return Err(Error::Internal(
+                "a journal chunk could not be closed".into(),
+            ));
         }
         if let Some(span) = self.manifest.pauses.last_mut()
             && span.to_ns.is_none()
@@ -1204,18 +1575,37 @@ impl JournalWriter {
             span.to_ns = Some(host_ns.max(span.from_ns));
         }
         self.manifest.state = SessionState::Stopped;
+        for pause in &mut self.manifest.track_pauses {
+            pause.to_ns.get_or_insert(host_ns.max(pause.from_ns));
+        }
         self.manifest.stopped_at = Some(Utc::now());
         self.manifest.stopped_ns = Some(host_ns);
         self.manifest.stop_reason = Some(reason.to_string());
         self.save()?;
+        closed(&mut self);
         Ok(self.manifest)
     }
 }
 
-/// Reads one chunk's samples (at most its listed frame count).
+/// Reads one chunk's samples (at most its listed frame count), verifying
+/// marked chunks by content so a genuine backup restore still reads.
 pub fn read_chunk(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<Vec<f32>> {
     let path = chunk_path(dir, track, chunk.seq);
+    if chunk.mark.is_some() && !broscribe_core::cleanup::regular_file(&path)? {
+        return Err(Error::InvalidInput(format!(
+            "{} is not a regular recording chunk",
+            path.display()
+        )));
+    }
     let bytes = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
+    if let Some(mark) = &chunk.mark
+        && !mark.matches_bytes(&bytes)
+    {
+        return Err(Error::InvalidInput(format!(
+            "{} differs from the saved recording chunk",
+            path.display()
+        )));
+    }
     let frames = chunk.frames.unwrap_or((bytes.len() / 4) as u64) as usize;
     Ok(bytes
         .as_chunks::<4>()
@@ -1229,6 +1619,30 @@ pub fn read_chunk(dir: &Path, track: Track, chunk: &ChunkEntry) -> Result<Vec<f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r70_reads_only_verified_bytes_from_a_marked_chunk() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w =
+            JournalWriter::create(root.path(), "s1", SessionMeta::default(), 5.0, 0).unwrap();
+        w.begin_segment(Track::Mic, 0, None, 192_000, 0).unwrap();
+        w.append(Track::Mic, 0, &[0.25; 600_000]).unwrap();
+        let dir = w.dir().to_owned();
+        let manifest = w.finish(3_125_000_000, "user").unwrap();
+        let mut chunk = manifest.mic.chunks[0].clone();
+        let path = chunk_path(&dir, Track::Mic, chunk.seq);
+        let mut bytes = fs::read(&path).unwrap();
+        // This offset is outside both ends covered by a sampled mark.
+        let offset = bytes.len() / 2;
+        bytes[offset..offset + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert!(read_chunk(&dir, Track::Mic, &chunk).is_err());
+        chunk.mark = None;
+        assert_eq!(
+            read_chunk(&dir, Track::Mic, &chunk).unwrap()[offset / 4],
+            0.75
+        );
+    }
 
     fn writer(root: &Path) -> JournalWriter {
         JournalWriter::create(root, "s1", SessionMeta::default(), 1.0, 42).unwrap()
@@ -1267,6 +1681,45 @@ mod tests {
         assert!(on_disk.participants.is_empty());
         assert!(on_disk.meta.tags.is_empty());
         assert_eq!(on_disk.bookmarks.len(), 1);
+    }
+
+    /// R18A-5: a note, bookmark or language change whose write failed is
+    /// not kept in memory, so neither its retry nor an unrelated later save
+    /// writes a second copy.
+    #[cfg(unix)]
+    #[test]
+    fn failed_note_writes_are_written_once_on_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        let dir = w.dir().to_owned();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if File::create(dir.join("probe")).is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        // Two failed attempts in a row keep nothing either.
+        assert!(w.note(5, "Synthetic note").is_err());
+        assert!(w.note(5, "Synthetic note").is_err());
+        assert!(w.bookmark(6, Some("Synthetic mark".into())).is_err());
+        assert!(w.set_language(7, "pt").is_err());
+        assert!(w.manifest().notes.is_empty());
+        assert!(w.manifest().bookmarks.is_empty());
+        let languages = w.manifest().languages.len();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // An unrelated save carries none of them.
+        w.add_tag("synthetic").unwrap();
+        let on_disk = load_manifest(&dir).unwrap();
+        assert!(on_disk.notes.is_empty() && on_disk.bookmarks.is_empty());
+        assert_eq!(on_disk.languages.len(), languages);
+        // The retry writes exactly one of each.
+        w.note(5, "Synthetic note").unwrap();
+        w.bookmark(6, Some("Synthetic mark".into())).unwrap();
+        w.set_language(7, "pt").unwrap();
+        let on_disk = load_manifest(&dir).unwrap();
+        assert_eq!(on_disk.notes.len(), 1);
+        assert_eq!(on_disk.bookmarks.len(), 1);
+        assert_eq!(on_disk.languages.len(), languages + 1);
     }
 
     #[test]
@@ -1357,6 +1810,7 @@ mod tests {
         w.resume(2_000_000_000).unwrap();
         w.append(Track::Mic, 2_000_000_000, &ramp(20, 130.0))
             .unwrap();
+        w.track_down(Track::System, 2_100_000_000).unwrap();
         w.pause(2_200_000_000).unwrap();
         let dir = w.dir().to_path_buf();
         // Simulate a crash: the writer vanishes with chunk 2 open and the
@@ -1381,6 +1835,9 @@ mod tests {
             frames: None,
             after_gap: true,
             recovered: false,
+            owned: true,
+            file_id: None,
+            mark: None,
         });
         write_manifest(&dir, &crashed).unwrap();
 
@@ -1392,6 +1849,14 @@ mod tests {
         assert_eq!(last.frames, Some(19), "torn sample dropped");
         assert!(last.recovered);
         assert!(m.pauses.iter().all(|p| p.to_ns.is_some()));
+        assert_eq!(
+            m.track_pauses,
+            [TrackPauseSpan {
+                track: Track::System,
+                from_ns: 2_100_000_000,
+                to_ns: Some(2_190_000_000),
+            }]
+        );
         let samples: Vec<f32> = m
             .mic
             .chunks
@@ -1399,10 +1864,11 @@ mod tests {
             .flat_map(|c| read_chunk(&dir, Track::Mic, c).unwrap())
             .collect();
         assert_eq!(samples, ramp(149, 0.0));
-        // Idempotent, and removable once stopped.
+        // The torn file has no matching checkpoint. Its frames are readable,
+        // but even a stopped journal cannot delete the unverified bytes.
         assert_eq!(recover(&dir).unwrap(), m);
         remove(&dir).unwrap();
-        assert!(!dir.exists());
+        assert_eq!(fs::metadata(path).unwrap().len(), len - 2);
     }
 
     #[test]
@@ -1558,5 +2024,344 @@ mod tests {
             after.manifest_bytes - before.manifest_bytes,
             fs::metadata(w.dir().join(MANIFEST_FILE)).unwrap().len()
         );
+    }
+
+    #[test]
+    fn r59_recovery_never_trims_unowned_chunk_and_remove_keeps_unlisted_chunks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(3, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+
+        // Append 1 torn partial byte (13 bytes total) and mark chunk as unowned (pre-upgrade).
+        let chunk_file = chunk_path(&dir, Track::Mic, 0);
+        let mut bytes = fs::read(&chunk_file).unwrap();
+        bytes.push(0xAB);
+        fs::write(&chunk_file, &bytes).unwrap();
+        let mpath = dir.join(MANIFEST_FILE);
+        let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
+        raw["mic"]["chunks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("owned");
+        broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
+
+        let recovered = recover(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&chunk_file).unwrap().len(),
+            13,
+            "unowned chunk must never be trimmed"
+        );
+        assert_eq!(recovered.mic.chunks[0].frames, Some(3));
+        assert_eq!(
+            read_chunk(&dir, Track::Mic, &recovered.mic.chunks[0]).unwrap(),
+            ramp(3, 1.0)
+        );
+
+        // Now test a current-version stopped journal with an unlisted chunk dropped in.
+        let root2 = tempfile::tempdir().unwrap();
+        let mut w2 = writer(root2.path());
+        w2.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w2.append(Track::Mic, 0, &ramp(10, 0.0)).unwrap();
+        let dir2 = w2.dir().to_owned();
+        w2.finish(1_000_000_000, "user").unwrap();
+        let listed = chunk_path(&dir2, Track::Mic, 0);
+        let unlisted = chunk_path(&dir2, Track::Mic, 99);
+        fs::write(&unlisted, b"restored chunk").unwrap();
+        remove(&dir2).unwrap();
+        assert!(!listed.exists(), "listed chunk should be removed");
+        assert_eq!(
+            fs::read(&unlisted).unwrap(),
+            b"restored chunk",
+            "unlisted chunk must stay"
+        );
+        assert!(dir2.is_dir(), "folder with unlisted chunk must stay");
+    }
+
+    /// Every chunk entry of `track` as listed on disk.
+    fn r61_listed(dir: &Path) -> Vec<ChunkEntry> {
+        load_manifest(dir).unwrap().mic.chunks
+    }
+
+    #[test]
+    fn r61_a_restored_file_where_a_chunk_could_not_be_created_is_never_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        let dir = w.dir().to_owned();
+        let path = chunk_path(&dir, Track::Mic, 0);
+        let restored = [9u8; 13];
+        fs::write(&path, restored).unwrap();
+        assert!(w.append(Track::Mic, 0, &ramp(3, 1.0)).is_err());
+        std::mem::forget(w);
+
+        let m = recover(&dir).unwrap();
+        assert!(m.mic.chunks.iter().all(|c| !c.owned && c.mark.is_none()));
+        assert_eq!(fs::read(&path).unwrap(), restored, "never trimmed");
+        remove(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), restored, "never removed");
+    }
+
+    #[test]
+    fn r61_a_chunk_replaced_after_a_crash_is_never_trimmed_marked_or_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(3, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        let path = chunk_path(&dir, Track::Mic, 0);
+        assert!(r61_listed(&dir)[0].owned, "listed once created");
+        // A restore puts another file at the listed path.
+        fs::remove_file(&path).unwrap();
+        let restored = [5u8; 13];
+        fs::write(&path, restored).unwrap();
+
+        let m = recover(&dir).unwrap();
+        let chunk = &m.mic.chunks[0];
+        assert!(!chunk.owned && chunk.mark.is_none(), "{chunk:?}");
+        assert_eq!(fs::read(&path).unwrap(), restored, "never trimmed");
+        remove(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), restored, "never removed");
+    }
+
+    #[test]
+    fn r65_an_open_chunk_ahead_of_its_checkpoint_is_recovered_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(3, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        let path = chunk_path(&dir, Track::Mic, 0);
+        let mut torn = OpenOptions::new().append(true).open(&path).unwrap();
+        torn.write_all(&4.0_f32.to_le_bytes()).unwrap();
+        torn.write_all(&[1]).unwrap();
+        drop(torn);
+        let m = recover(&dir).unwrap();
+        let chunk = &m.mic.chunks[0];
+        assert!(chunk.owned && chunk.mark.is_some(), "{chunk:?}");
+        assert_eq!(chunk.frames, Some(4));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 16, "torn byte dropped");
+        remove(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn offline_metadata_cleanup_removes_only_the_matching_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = writer(root.path());
+        for track in Track::ALL {
+            writer.begin_segment(track, 0, None, 100, 0).unwrap();
+            writer.append(track, 0, &ramp(3, 1.0)).unwrap();
+        }
+        let dir = writer.dir().to_owned();
+        std::mem::forget(writer);
+        recover(&dir).unwrap();
+        let proof = |track: Track| {
+            dir.join(track.as_str())
+                .join(broscribe_core::cleanup::OPEN_CHUNK_PROOF)
+        };
+        let restored = b"restored checkpoint";
+        fs::write(proof(Track::System), restored).unwrap();
+
+        let expected = vec![proof(Track::Mic)];
+        assert_eq!(clean_offline_files(&dir, false, false).unwrap(), expected);
+        assert!(proof(Track::Mic).exists());
+        assert_eq!(clean_offline_files(&dir, false, true).unwrap(), expected);
+        assert!(!proof(Track::Mic).exists());
+        assert_eq!(fs::read(proof(Track::System)).unwrap(), restored);
+        for track in Track::ALL {
+            assert!(chunk_path(&dir, track, 0).exists());
+        }
+    }
+
+    #[test]
+    fn r61_an_entry_marked_owned_without_its_creation_record_is_never_adopted() {
+        // An earlier build listed `owned` before creating the file.
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(3, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        let mpath = dir.join(MANIFEST_FILE);
+        let mut raw: serde_json::Value = broscribe_core::fsutil::read_json(&mpath).unwrap();
+        raw["mic"]["chunks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("file_id");
+        broscribe_core::fsutil::write_json_atomic(&mpath, &raw).unwrap();
+        let path = chunk_path(&dir, Track::Mic, 0);
+        let restored = [3u8; 13];
+        fs::write(&path, restored).unwrap();
+
+        let m = recover(&dir).unwrap();
+        assert!(!m.mic.chunks[0].owned && m.mic.chunks[0].mark.is_none());
+        assert_eq!(fs::read(&path).unwrap(), restored);
+        remove(&dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), restored);
+    }
+
+    #[test]
+    fn r61_manifest_writes_never_truncate_an_existing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(root.path());
+        w.begin_segment(Track::Mic, 0, None, 100, 0).unwrap();
+        w.append(Track::Mic, 0, &ramp(3, 1.0)).unwrap();
+        let dir = w.dir().to_owned();
+        std::mem::forget(w);
+        // A restore left audio at the name the old writer used for its temp.
+        let old_temp = dir.join(format!("{MANIFEST_FILE}.tmp"));
+        fs::write(&old_temp, b"restored audio").unwrap();
+
+        recover(&dir).unwrap();
+        assert_eq!(fs::read(&old_temp).unwrap(), b"restored audio");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["mic", "session.json", "session.json.tmp", "system"],
+            "no temp left behind"
+        );
+    }
+
+    #[test]
+    fn r66_offline_cleanup_verifies_saved_marker_identity_and_proof() {
+        // Unverified / wrong-capture marker and proof must stay untouched.
+        let root = tempfile::tempdir().unwrap();
+        let w = writer(root.path());
+        let dir = w.dir().to_owned();
+        drop(w);
+        let saved = dir.join(".broscribe-saved.json");
+        let proof = broscribe_core::cleanup::journal_proof_path(&saved);
+        let wrong = broscribe_core::ledger::Mark::Capture {
+            session: "other-session".into(),
+            started_at: "2026-12-06T10:00:00Z".into(),
+            library: None,
+        };
+        broscribe_core::cleanup::write_journal_metadata(&saved, &wrong).unwrap();
+        assert!(clean_offline_files(&dir, false, false).unwrap().is_empty());
+        assert!(clean_offline_files(&dir, false, true).unwrap().is_empty());
+        assert!(saved.is_file());
+        assert!(proof.is_file());
+
+        // Matching capture identity + proof: verified in dry-run and removed on apply.
+        let mark = broscribe_core::ledger::capture_mark(&dir).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(&saved, &mark).unwrap();
+        let listed = clean_offline_files(&dir, false, false).unwrap();
+        assert!(
+            listed.contains(&saved),
+            "dry-run must verify saved marker: {listed:?}"
+        );
+        assert!(
+            listed.contains(&proof),
+            "dry-run must verify saved proof: {listed:?}"
+        );
+        assert!(saved.is_file() && proof.is_file());
+
+        let removed = clean_offline_files(&dir, false, true).unwrap();
+        assert!(
+            removed.contains(&saved),
+            "apply must remove saved marker: {removed:?}"
+        );
+        assert!(
+            removed.contains(&proof),
+            "apply must remove saved proof: {removed:?}"
+        );
+        assert!(!saved.exists());
+        assert!(!proof.exists());
+        assert!(
+            !dir.join(MANIFEST_FILE).exists(),
+            "apply must clear manifest alongside verified saved marker"
+        );
+    }
+
+    /// B42-2 / A42-4: a saved-session ledger proves the session finished, but
+    /// never makes another capture's marker and proof this journal's to delete.
+    #[test]
+    fn r67_offline_cleanup_keeps_foreign_marker_despite_saved_ledger() {
+        use broscribe_core::ledger::{Ledger, Mark, Owner, Store};
+        let root = tempfile::tempdir().unwrap();
+        let w = writer(root.path());
+        let dir = w.dir().to_owned();
+        drop(w);
+        let marker = dir.join(broscribe_core::lifecycle::SAVED_JOURNAL);
+        let proof = broscribe_core::cleanup::journal_proof_path(&marker);
+        let foreign = Mark::Capture {
+            session: "unrelated-session".into(),
+            started_at: "2026-12-01T10:00:00Z".into(),
+            library: None,
+        };
+        broscribe_core::cleanup::write_journal_metadata(&marker, &foreign).unwrap();
+        let mut saved = Ledger::new(Owner::Session("s1".into()));
+        saved.saved_capture = Some(broscribe_core::ledger::capture_mark(&dir).unwrap());
+        Store::journal(root.path(), &root.path().join("library"))
+            .write(&saved)
+            .unwrap();
+        assert!(broscribe_core::lifecycle::retained_journal_is_finished(&dir).unwrap());
+        for apply in [false, true] {
+            let verified = clean_offline_files(&dir, false, apply).unwrap();
+            assert!(!verified.contains(&marker) && !verified.contains(&proof));
+        }
+        assert!(marker.is_file() && proof.is_file());
+        assert!(dir.join(MANIFEST_FILE).is_file());
+    }
+
+    /// B42-1: uninstall removes journal evidence only with its proof; an
+    /// unproven or changed file stays for the generic pass to report.
+    #[test]
+    fn r67_offline_cleanup_removes_only_proven_journal_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let w = writer(root.path());
+        let dir = w.dir().to_owned();
+        drop(w);
+        let path = |name: &str| dir.join(name);
+        let proof = |name: &str| broscribe_core::cleanup::journal_proof_path(&dir.join(name));
+        broscribe_core::cleanup::write_journal_metadata(&path("roster.json"), &["owned"]).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(&path("calendar.json"), &["x"]).unwrap();
+        fs::write(path("calendar.json"), b"[\"y\"]").unwrap();
+        fs::write(path("captions.jsonl"), b"restored personal file").unwrap();
+        // A title and its valid proof copied from another capture's journal.
+        let other = JournalWriter::create(root.path(), "s2", SessionMeta::default(), 1.0, 42)
+            .unwrap()
+            .dir()
+            .to_owned();
+        let title = |dir: &Path| dir.join(broscribe_core::lifecycle::SESSION_TITLE);
+        broscribe_core::cleanup::write_journal_metadata(
+            &title(&other),
+            &broscribe_core::lifecycle::SessionTitle {
+                title: "Other capture".into(),
+                set_at: broscribe_core::schema::now(),
+            },
+        )
+        .unwrap();
+        for file in [
+            title(&other),
+            broscribe_core::cleanup::journal_proof_path(&title(&other)),
+        ] {
+            fs::copy(&file, dir.join(file.file_name().unwrap())).unwrap();
+        }
+        assert!(
+            broscribe_core::lifecycle::owned_journal_file(&dir, "title.json")
+                .unwrap()
+                .is_none()
+        );
+        let expected = vec![path("roster.json"), proof("roster.json")];
+        assert_eq!(clean_offline_files(&dir, false, false).unwrap(), expected);
+        assert_eq!(clean_offline_files(&dir, false, true).unwrap(), expected);
+        assert!(!path("roster.json").exists() && !proof("roster.json").exists());
+        assert_eq!(fs::read(path("calendar.json")).unwrap(), b"[\"y\"]");
+        assert!(proof("calendar.json").is_file());
+        assert_eq!(
+            fs::read(path("captions.jsonl")).unwrap(),
+            b"restored personal file"
+        );
+        assert!(path("title.json").is_file() && proof("title.json").is_file());
     }
 }

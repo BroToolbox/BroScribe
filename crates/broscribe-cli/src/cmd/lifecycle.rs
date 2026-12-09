@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use broscribe_core::cleanup::Doubt;
 use broscribe_core::lifecycle::{self, DeleteOptions};
 use broscribe_core::{Library, MeetingId, Result};
 use broscribe_ipc::Call;
@@ -80,7 +81,14 @@ pub(super) fn title(
 /// `delete <id> --dry-run | --yes`: the plan, or the deletion, as the core
 /// service reports it. Learned voice samples leave with the meeting, so a
 /// deletion that touched people kicks the agent's speaker recheck.
-pub(super) fn delete(ctx: &mut Ctx<'_>, meeting: &str, dry_run: bool) -> Result<()> {
+pub(super) fn delete(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    dry_run: bool,
+    record_refusal: bool,
+    expected: Option<&str>,
+    expected_library: Option<&str>,
+) -> Result<()> {
     let id = meeting_id(meeting)?;
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -89,21 +97,145 @@ pub(super) fn delete(ctx: &mut Ctx<'_>, meeting: &str, dry_run: bool) -> Result<
         cache_dir: Some(ctx.paths.cache_dir.clone()),
     };
     let probe = ctx.deps.process.as_ref();
-    let report = if dry_run {
+    let mut changed = false;
+    let check_library = || super::check_expected_library(lib.root(), expected_library);
+    let report = if record_refusal {
+        lifecycle::remember_delete_refusal(&lib, probe, &opts, &id)?
+    } else if dry_run {
         lifecycle::delete_plan(&lib, probe, &opts, &id)?
+    } else if let Some(expected) = expected {
+        check_library()?;
+        match lifecycle::confirm_delete_meeting_checked(
+            &lib,
+            probe,
+            &opts,
+            &id,
+            expected,
+            check_library,
+        ) {
+            Err(error) if error.code() == broscribe_core::confirmation::CHANGED_CODE => {
+                changed = true;
+                lifecycle::delete_plan(&lib, probe, &opts, &id)?
+            }
+            other => other?,
+        }
     } else {
-        lifecycle::delete_meeting(&lib, probe, &opts, &id)?
+        check_library()?;
+        lifecycle::delete_meeting_checked(&lib, probe, &opts, &id, check_library)?
     };
     let mut value = to_value(&report)?;
-    if !dry_run && report.people_affected > 0 {
+    if changed {
+        value["preview_changed"] = true.into();
+    }
+    if let Some(entry) = &report.pending {
+        describe_delete_pending(&mut value, &lib, &opts, entry);
+        if !report.left_in_place.is_empty() {
+            let extra = broscribe_core::cleanup::LeftItem::details(&report.left_in_place);
+            let combined = match value["pending_details"].as_str() {
+                Some(existing) if !existing.is_empty() => format!("{existing}\n{extra}"),
+                _ => extra,
+            };
+            value["pending_details"] = combined.into();
+        }
+    }
+    if !dry_run && report.people_affected > 0 && report.state == lifecycle::DeleteState::Deleted {
         value["agent_notified"] = json!(super::kick_recheck(ctx));
     }
+    add_left_in_place(&mut value, &report.left_in_place)?;
     let text = value.clone();
+    let cli = ctx.cli_hint(Some(&config));
+    let library_fp = super::library_fingerprint(lib.root());
     ctx.emit(value, |out| {
         super::write_value(out, &text, 0)?;
-        if dry_run {
-            writeln!(out, "Nothing was deleted; run again with --yes to delete.")?;
+        if report.state == lifecycle::DeleteState::Deleted && report.legacy_recording_kept.is_some()
+        {
+            writeln!(
+                out,
+                "{}",
+                broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+            )?;
+        }
+        if dry_run && report.deletion_started {
+            writeln!(out, "The meeting isn’t fully deleted.")?;
+        }
+        if text["dismiss_foreign"].is_array() {
+            let target = format!("meeting:{id}");
+            let dismiss = super::format_bound_removal_command(
+                &cli,
+                &library_fp,
+                &["cleanup", "dismiss", &target, "--from-other-profile"],
+            );
+            writeln!(
+                out,
+                "Dismiss the request for meeting:{id} with {dismiss}. Nothing will be deleted."
+            )?;
+        } else if let Some(token) = &report.preview_confirmation {
+            let confirm = super::format_bound_removal_command(
+                &cli,
+                &library_fp,
+                &["delete", id.as_str(), "--yes", "--expect-preview", token],
+            );
+            writeln!(out, "Review this plan before confirming with {confirm}.")?;
         }
         Ok(())
     })
+}
+
+pub(super) fn add_left_in_place(
+    value: &mut serde_json::Value,
+    items: &[broscribe_core::cleanup::LeftItem],
+) -> Result<()> {
+    if !items.is_empty() {
+        value["left_in_place"] = to_value(&items)?;
+        value["left_in_place_details"] = broscribe_core::cleanup::LeftItem::details(items).into();
+    }
+    Ok(())
+}
+
+/// Pending meeting details are shared by Delete meeting and its cleanup retry.
+pub(super) fn describe_delete_pending(
+    value: &mut serde_json::Value,
+    lib: &broscribe_core::Library,
+    opts: &DeleteOptions,
+    entry: &broscribe_core::cleanup::PendingEntry,
+) {
+    value["pending_summary"] = entry.summary().into();
+    value["pending_details"] = entry.details_for_profile(lib).into();
+    if entry.can_dismiss_foreign(lib)
+        && broscribe_core::cleanup::pending_entry(lib.root(), &entry.target)
+            .is_ok_and(|current| current.as_ref() == Some(entry))
+    {
+        value["dismiss_foreign"] = json!(entry.dismiss_args());
+        value["dismiss_legacy"] = json!(entry.check_profile(lib).is_ok());
+    }
+    if entry.ledger_repair_meeting_in(lib.root()).is_some() && entry.check_profile(lib).is_ok() {
+        value["show_folder"] = true.into();
+    }
+    if entry.check_profile(lib).is_ok()
+        && let Some(duplicate) = entry
+            .items
+            .iter()
+            .filter(|item| item.reason == Doubt::DuplicateMeeting)
+            .nth(1)
+    {
+        value["show_folder"] = true.into();
+        value["duplicate_folder"] = json!(duplicate.path);
+    }
+    if entry.check_profile(lib).is_ok()
+        && let Some(wait) = entry.wait_message()
+    {
+        value["pending_wait"] = json!(wait);
+        let recording = entry
+            .items
+            .iter()
+            .find(|item| item.reason == Doubt::RecordingInUse);
+        value["pending_recording"] = json!(recording.is_some());
+        if let Some(session) = recording.and_then(|item| {
+            let session = item.path.file_name()?.to_str()?;
+            let journal = lifecycle::session_dir(&opts.journal_root, session).ok()?;
+            (journal == item.path).then_some(session)
+        }) {
+            value["pending_recording_session"] = json!(session);
+        }
+    }
 }

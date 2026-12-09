@@ -237,6 +237,12 @@ pub(crate) struct UninstallArgs {
     pub keep_app: bool,
     #[arg(long, hide = true)]
     pub from_settings: bool,
+    #[arg(long, hide = true, requires = "yes")]
+    pub confirmation: Option<String>,
+    #[arg(long, hide = true, requires_all = ["confirmation", "report_file"])]
+    pub after_app_exit: Option<u32>,
+    #[arg(long, hide = true, requires = "after_app_exit")]
+    pub report_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -316,9 +322,18 @@ pub(crate) enum Command {
         /// Report what would be deleted; change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Remember a damaged-ledger refusal, or clear a repaired preview refusal.
+        #[arg(long, requires = "dry_run")]
+        record_refusal: bool,
         /// Delete (cannot be undone).
         #[arg(long)]
         yes: bool,
+        /// Apply only the plan disclosed by an earlier dry run.
+        #[arg(long, requires = "yes")]
+        expect_preview: Option<String>,
+        /// Refuse unless the selected library matches this fingerprint.
+        #[arg(long, requires = "yes")]
+        expect_library: Option<String>,
     },
     /// Speaker identity tools.
     Identity {
@@ -366,6 +381,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: DetectCmd,
     },
+    /// Upcoming calendar events and their recording policies.
+    Calendar {
+        #[command(subcommand)]
+        action: CalendarCmd,
+    },
     /// Calendar and directory sign-in.
     Integrations {
         #[command(subcommand)]
@@ -403,10 +423,22 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: QueueCmd,
     },
+    /// Show background activity in this library.
+    Activity {
+        /// Emit a new snapshot when activity changes (one JSON object per line with --json).
+        #[arg(long)]
+        watch: bool,
+    },
     /// Audio devices.
     Audio {
         #[command(subcommand)]
         action: AudioCmd,
+    },
+    /// Deletions, discards, retention and forgets that wait for attention:
+    /// list them, or run one again (Activity's Try again).
+    Cleanup {
+        #[command(subcommand)]
+        action: CleanupCmd,
     },
     /// Recording retention: apply the policy, or keep / delete one recording.
     Retention {
@@ -524,6 +556,12 @@ pub(crate) enum LibraryCmd {
         /// Repair.
         #[arg(long)]
         yes: bool,
+        /// Require the Search destination returned by the preview.
+        #[arg(long, requires = "yes")]
+        expect_search: Option<String>,
+        /// Require the consequences returned by the repair preview.
+        #[arg(long, requires = "yes")]
+        expect_preview: Option<String>,
     },
 }
 
@@ -538,8 +576,7 @@ pub(crate) enum RepairScopeArg {
     /// library, meeting, people, live, index, queue, deleting, discard and
     /// user-template folders (`lifecycle::sweep_orphan_temps`).
     Temps,
-    /// Finish deletions whose marker remains
-    /// (`lifecycle::finish_pending_deletions`).
+    /// List earlier deletion markers as pending removals.
     Deletions,
     /// Remove stored voice samples that do not decode (`ops::repair_identity`).
     Identity,
@@ -698,6 +735,21 @@ pub(crate) struct EnrichArgs {
     /// predates changes to the transcript).
     #[arg(long)]
     pub all: bool,
+    /// Leave existing summaries in place, including out-of-date summaries.
+    #[arg(long, requires = "all")]
+    pub missing_only: bool,
+    /// Count eligible meetings without sending text or writing summaries.
+    #[arg(long, requires = "missing_only", conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Require the Search destination returned by the preview.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub expect_search: Option<String>,
+    /// Require the summary destinations returned by the preview.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub expect_providers: Option<String>,
+    /// Require the consequences returned by the summary preview.
+    #[arg(long, requires_all = ["all", "missing_only"], conflicts_with = "dry_run")]
+    pub expect_preview: Option<String>,
     /// Use only this provider (default: the profile's llm list).
     #[arg(long, value_name = "ID")]
     pub provider: Option<String>,
@@ -792,11 +844,17 @@ pub(crate) enum TemplatesCmd {
     Delete {
         /// Template ID.
         id: String,
+        /// Definition digest from templates show.
+        #[arg(long)]
+        expect: Option<String>,
     },
     /// Restore a built-in template's own text.
     Reset {
         /// Template ID.
         id: String,
+        /// Definition digest from templates show.
+        #[arg(long)]
+        expect: Option<String>,
     },
     /// Templates that run after each meeting's summary.
     Auto {
@@ -812,6 +870,9 @@ pub(crate) enum TemplatesCmd {
         /// Use only this provider (default: the profile's llm list).
         #[arg(long, value_name = "ID")]
         provider: Option<String>,
+        /// Require the approved provider destination.
+        #[arg(long)]
+        expect_providers: Option<String>,
         /// Model for this run only (needs --provider).
         #[arg(long, value_name = "MODEL", requires = "provider")]
         model: Option<String>,
@@ -1136,6 +1197,9 @@ pub(crate) enum ProvidersCmd {
         /// Accept the consent text (required under --json or without a terminal).
         #[arg(long)]
         accept: bool,
+        /// Require the origin displayed in the consent dialog.
+        #[arg(long, requires = "accept")]
+        expect_origin: Option<String>,
     },
     /// Disable a provider and withdraw its consent.
     Disable { id: String },
@@ -1166,6 +1230,16 @@ pub(crate) struct ReprocessArgs {
     /// the meeting is `library_busy` either way.
     #[arg(long)]
     pub queue: bool,
+    /// App confirmation fence for the resolved speech models.
+    #[arg(long, hide = true, requires = "queue")]
+    pub expect_speech_profile: Option<String>,
+    /// Retention consequence shown before reprocessing was approved.
+    #[arg(long, requires = "queue")]
+    pub expect_retention: Option<String>,
+    /// Search destination shown before reprocessing was approved. An empty
+    /// value permits local Search only.
+    #[arg(long, requires = "queue")]
+    pub expect_search: Option<String>,
 }
 
 fn parse_retention_policy(
@@ -1176,8 +1250,14 @@ fn parse_retention_policy(
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum RetentionCmd {
+    /// Internal handoff from desktop speaker edits.
+    #[command(hide = true)]
+    ApplyPublications,
     /// Delete the recordings the retention policy marks as due.
     Apply {
+        /// Apply retention only to this meeting. Repeat for multiple IDs.
+        #[arg(long = "meeting", value_name = "ID", conflicts_with = "policy")]
+        meetings: Vec<String>,
         /// Report what would be deleted; change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -1191,6 +1271,12 @@ pub(crate) enum RetentionCmd {
             value_parser = parse_retention_policy
         )]
         policy: Option<broscribe_core::config::Retention>,
+        /// Refuse to apply a different rule than the one already previewed.
+        #[arg(long, conflicts_with = "dry_run", value_name = "POLICY", value_parser = parse_retention_policy)]
+        expect_policy: Option<broscribe_core::config::Retention>,
+        /// Require the consequences returned by the retention preview.
+        #[arg(long, conflicts_with = "dry_run")]
+        expect_preview: Option<String>,
     },
     /// Save the library's recording retention policy (`keep`, `processed`,
     /// `processed-and-named`, or `days:<N>` with `N` from 1 to 3,650).
@@ -1211,19 +1297,30 @@ pub(crate) enum RetentionCmd {
         /// Meeting ID (m-…).
         meeting: String,
     },
+    /// Clear this meeting's Keep choice so the library policy applies again.
+    StopKeeping {
+        /// Meeting ID (m-…).
+        meeting: String,
+    },
     /// Delete this meeting's recording now (transcript and names stay).
     /// `--dry-run` reports what would go, including a moved original that is
-    /// the only copy of the recording; `--yes` deletes it.
+    /// the only copy of the recording.
     #[command(group(ArgGroup::new("mode").required(true).args(["dry_run", "yes"])))]
     DeleteNow {
         /// Meeting ID (m-…).
         meeting: String,
-        /// Report what would be deleted; change nothing.
+        /// Report what would be deleted, without removing anything.
         #[arg(long)]
         dry_run: bool,
-        /// Delete (cannot be undone).
+        /// Save a blocked preview in Activity without scheduling deletion.
+        #[arg(long, requires = "dry_run")]
+        record_refusal: bool,
+        /// Confirm the previewed plan.
         #[arg(long)]
         yes: bool,
+        /// Refuse if the library, recording, request, or deletion outcome differs from the dry run.
+        #[arg(long, requires = "yes")]
+        expected_recording: Option<String>,
     },
     /// Why each recording is kept or due (`retention::explain`): verdict,
     /// due date, the shown speakers holding it back and the queue jobs using
@@ -1282,12 +1379,21 @@ pub(crate) enum SettingsCmd {
         #[command(subcommand)]
         preset: Option<SpeakerNamingCmd>,
     },
+    /// Report or set the minimum talk time in seconds for unnamed voices in Review.
+    ReviewMinSpeechS { value: Option<f64> },
     /// Report or change the library folder used on the next launch.
     LibraryFolder { path: Option<PathBuf> },
     /// Report or set the default meeting language. Use `auto` for detection.
     DefaultLanguage { value: Option<String> },
     /// Read the saved recognition words. Add words with `setup --words-file`.
     WordList,
+    /// Replace the saved recognition word list in one edit.
+    ReplaceWords {
+        /// Read JSON with "baseline" (the words returned by word-list) and
+        /// "words" (the full edited list). Use [] for "words" to clear the list.
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
     /// Remove a saved recognition word or phrase by its exact text.
     RemoveWord { word: String },
     /// Report the last Settings pane and saved window position.
@@ -1417,7 +1523,7 @@ pub(crate) struct ImportArgs {
     /// Detect the language instead of using the configured default.
     #[arg(long, conflicts_with_all = ["manifest", "lang"])]
     pub auto_language: bool,
-    /// Meeting title (default: the file name).
+    /// Title for a single recording (default: the file name).
     #[arg(long, conflicts_with_all = ["manifest", "spec_stdin"])]
     pub title: Option<String>,
     /// Start time: YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local) or RFC 3339.
@@ -1528,6 +1634,12 @@ pub(crate) struct SearchArgs {
     /// Only recorded or imported meetings.
     #[arg(long, value_enum)]
     pub source: Option<MeetingSourceArg>,
+    /// Only meetings with unresolved voices (use =false for the inverse).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub needs_names: Option<bool>,
+    /// Only meetings with a saved summary (use =false for the inverse).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub has_summary: Option<bool>,
     /// Meetings since: 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
     #[arg(long)]
     pub since: Option<String>,
@@ -1607,6 +1719,12 @@ pub(crate) struct MeetingsArgs {
     /// Only recorded or imported meetings.
     #[arg(long, value_enum)]
     pub source: Option<MeetingSourceArg>,
+    /// Only meetings with unresolved voices (use =false for the inverse).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub needs_names: Option<bool>,
+    /// Only meetings with a saved summary (use =false for the inverse).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub has_summary: Option<bool>,
     /// Meetings since: 30d, 12h, 2w, YYYY-MM-DD or RFC 3339.
     #[arg(long)]
     pub since: Option<String>,
@@ -1717,6 +1835,8 @@ pub(crate) enum PeopleCmd {
         #[arg(long, required = true)]
         spec_stdin: bool,
     },
+    /// Compare two profiles before a manual merge.
+    MergePreview { a: String, b: String },
     /// Apply a reviewed profile merge from a JSON spec.
     Merge {
         #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
@@ -1853,8 +1973,11 @@ pub(crate) enum SpeakersCmd {
         limit: Option<usize>,
         /// List only the speakers dismissed from review (restore with
         /// `speakers restore`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "too_short")]
         dismissed: bool,
+        /// List only voices below the Review talk-time threshold.
+        #[arg(long)]
+        too_short: bool,
     },
     /// The lines of a speaker worth playing to recognise the voice, best
     /// first (the app plays the same clips).
@@ -1871,6 +1994,18 @@ pub(crate) enum SpeakersCmd {
         speaker: String,
         /// As for `merge`.
         #[arg(long)]
+        fence_stdin: bool,
+    },
+    /// Preview or dismiss the short Review group without naming its voices.
+    DismissShort {
+        /// Show the exact occurrences and recording holds that could change.
+        #[arg(long, conflicts_with = "yes", required_unless_present = "yes")]
+        dry_run: bool,
+        /// Apply the dismissal with --fence-stdin using the reviewed dry-run JSON.
+        #[arg(long)]
+        yes: bool,
+        /// Read a JSON preview from stdin and act only on those revisions.
+        #[arg(long, requires = "yes")]
         fence_stdin: bool,
     },
     /// Undo `speakers dismiss`: the speaker returns to the review queue.
@@ -1996,6 +2131,12 @@ pub(crate) enum IdentityCmd {
         /// Print what would change, writing nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Require the Search destination returned by the preview.
+        #[arg(long, conflicts_with = "dry_run")]
+        expect_search: Option<String>,
+        /// Require the consequences returned by the recheck preview.
+        #[arg(long, conflicts_with = "dry_run")]
+        expect_preview: Option<String>,
     },
     /// The background speaker recheck that naming, correcting or
     /// forgetting someone requests: progress and the latest committed
@@ -2032,8 +2173,14 @@ pub(crate) enum ModelsCmd {
         /// Require verified files on disk before changing to a local model.
         #[arg(long)]
         require_installed: bool,
+        /// Search destination and grant token from the displayed choice.
+        #[arg(long)]
+        expect_search: Option<String>,
     },
     /// Remove the cached files of an unused model.
+    ///
+    /// Active models, their live-preview dependencies and downloads in progress
+    /// are protected. Unrelated files are kept.
     Remove {
         id: String,
         /// Confirm deletion of the downloaded files.
@@ -2056,11 +2203,56 @@ pub(crate) enum ModelsCmd {
 #[derive(Debug, Subcommand)]
 pub(crate) enum IndexCmd {
     /// Rebuild the index from the library files.
-    Rebuild,
+    Rebuild {
+        /// Show the configured remote Search destination without rebuilding.
+        #[arg(long)]
+        dry_run: bool,
+        /// Require the Search destination returned by the preview.
+        #[arg(long, conflicts_with = "dry_run")]
+        expect_search: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum CleanupCmd {
+    /// Every pending removal with its items, their reasons and the one
+    /// instruction.
+    List,
+    /// Run a pending removal again: the same deletion, discard, retention
+    /// or forget (`meeting:<id>`, `recording:<id>`, `session:<id>`,
+    /// `person:<id>`, `voice:<id>` or `readings:<id>`).
+    Retry {
+        /// The pending target, as `cleanup list` names it.
+        target: String,
+        /// Confirm the plan shown when reviewing an older discard request.
+        #[arg(long)]
+        confirm_discard: Option<String>,
+        /// Match the exact entry shown in Activity.
+        #[arg(long, hide = true)]
+        expect_entry: Option<String>,
+        /// Refuse unless the selected library matches this fingerprint.
+        #[arg(long)]
+        expect_library: Option<String>,
+    },
+    /// Dismiss a pending removal.
+    Dismiss {
+        /// The pending target, as `cleanup list` names it.
+        target: String,
+        /// Confirm dismissing a request from another profile. Surviving audio can be recovered.
+        #[arg(long)]
+        from_other_profile: bool,
+        #[arg(long, hide = true)]
+        expect_entry: Option<String>,
+        /// Refuse unless the selected library matches this fingerprint.
+        #[arg(long)]
+        expect_library: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum QueueCmd {
+    /// Retry a failed playback job from this BroScribe profile.
+    RetryPlayback { job: broscribe_core::queue::JobId },
     /// Cancel a queued or running generation without changing its result.
     Cancel {
         job: broscribe_core::queue::JobId,
@@ -2732,6 +2924,28 @@ pub(crate) enum ParticipantArg {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum CalendarCmd {
+    /// List the next events from BroScribe Agent’s local cache.
+    Upcoming {
+        #[arg(long, default_value_t = broscribe_integrations::upcoming::UPCOMING_DEFAULT)]
+        limit: usize,
+    },
+    /// Set a recording preference for an event ID returned by calendar upcoming.
+    Policy {
+        event: String,
+        #[arg(value_enum)]
+        policy: CalendarPolicyArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub(crate) enum CalendarPolicyArg {
+    Auto,
+    Ask,
+    Never,
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum DetectCmd {
     /// Show the agent’s meeting detection status and app policies.
     Status,
@@ -3031,6 +3245,11 @@ mod recording_args_tests {
             (
                 &["search", "--help"][..],
                 "auto, keyword, semantic or hybrid",
+            ),
+            (&["cleanup", "--help"][..], "Dismiss a pending removal"),
+            (
+                &["cleanup", "dismiss", "--help"][..],
+                "Dismiss a pending removal",
             ),
         ] {
             let Parsed::Display(help) = run_parse(args) else {

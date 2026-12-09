@@ -1,13 +1,13 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
-//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `add_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `install_agent_tools`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`.
+//! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
+//! The write tools are `edit_person`, `keep_identification`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `install_agent_tools`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
 //!
-//! - Reads open a short-lived read-only index connection per request (or read
-//!   the meeting files) and never take the library lock. `search_meetings`,
+//! - Reads use short-lived index connections or the meeting files. The
+//!   Review backfill can take a free library lock before a read. `search_meetings`,
 //!   `search_utterances` and `list_action_items` page with the index's
 //!   cursors (`page_size`, `cursor`); a semantic or hybrid page keeps the
 //!   exact query vector its cursor is bound to, so the next page is ranked
@@ -17,10 +17,9 @@
 //! - Writes go through core `ops` inside one [`Library::write_checked`],
 //!   with a writable index opened inside that transaction: a request
 //!   cancelled while it waited for the library lock is refused once the
-//!   lock is held, before anything changes. A forget purges cached photos on
-//!   its own blocking thread after the library is released and before that
-//!   work returns, so neither a cancelled request nor an ended connection
-//!   (whose pending handlers the runtime drops) skips it. The other
+//!   lock is held, before anything changes. A forget removes cached photos
+//!   in the admitted library write, which finishes even if the request is
+//!   cancelled or its connection ends. The other
 //!   follow-ups of a committed write (search vectors, retention, the speaker
 //!   recheck) run even when the request is cancelled meanwhile; what they
 //!   catch up on stays pending durably if the connection ends first.
@@ -52,13 +51,14 @@ use broscribe_core::index::{
     SearchHit, SearchMode, SearchQuery,
 };
 use broscribe_core::ops::{self, ConfirmationSample};
+use broscribe_core::publication::RetentionTarget;
 use broscribe_core::render::{self, PeopleLookup};
 use broscribe_core::schema::{ActionStatus, Meeting};
 use broscribe_core::transcript::{self, TranscriptFilter};
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
-use broscribe_integrations::PhotoPurgeStatus;
 use broscribe_models::{ExecutionContext, SpeakerEmbedder};
-use broscribe_pipeline::retention::{RetentionOptions, RetentionReport};
+use broscribe_pipeline::retention::RetentionReport;
+use broscribe_pipeline::vectors::{SearchPublication, indexed_publications};
 use broscribe_pipeline::{retention, vectors};
 use broscribe_platform::{SecretStore, resolve_paths};
 use chrono::{DateTime, Utc};
@@ -129,9 +129,10 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let admission = broscribe_core::maintenance::ModeLease::acquire(
+    let admission = broscribe_core::maintenance::ModeLease::acquire_with_claims(
         &data_dir,
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        Some(&deps.paths.profile_claims()),
     )?;
     serve_on_admitted(deps, library, &admission, reader, writer)
 }
@@ -156,9 +157,10 @@ where
         .root()
         .canonicalize()
         .map_err(|error| Error::io("resolving the BroScribe library", error))?;
-    let lib = Library::open_existing(canonical)?;
+    let lib = Library::open_existing(canonical)?.with_cleanup_profile(&data_dir);
     let (mut server, requests) = Server::new(deps, lib, data_dir);
     server.mode = admission.mode();
+    server.profile_claims_error = admission.profile_claims_error();
     // run joins the protocol thread, whose runtime waits for blocking work.
     // The admission therefore also covers disconnected and queued jobs.
     run(deps, server, requests, reader, writer)
@@ -229,17 +231,14 @@ where
                     );
                     let _ = job.reply.send(samples);
                 }
-                WorkerJob::Retention { meeting, reply } => {
+                WorkerJob::Retention { target, reply } => {
                     let result = resolve_paths(deps.paths.as_ref()).and_then(|paths| {
-                        retention::apply_current(
+                        retention::apply_targets(
                             &lib,
                             &data_dir,
                             deps.process.as_ref(),
-                            &RetentionOptions {
-                                meetings: Some(vec![meeting]),
-                                cache_dir: Some(paths.cache_dir),
-                                ..RetentionOptions::default()
-                            },
+                            std::slice::from_ref(&target),
+                            &paths.cache_dir,
                         )
                     });
                     let _ = reply.send(result);
@@ -369,7 +368,7 @@ enum WorkerJob {
     /// Retention after a committed naming (its follow-up, whatever happens
     /// to the request).
     Retention {
-        meeting: MeetingId,
+        target: RetentionTarget,
         reply: oneshot::Sender<Result<RetentionReport>>,
     },
 }
@@ -467,6 +466,10 @@ struct SearchFilters {
     /// Recorded or imported meetings.
     #[serde(default)]
     source: Option<crate::cli::MeetingSourceArg>,
+    /// Restrict to meetings with (true) or without (false) unresolved voices.
+    needs_names: Option<bool>,
+    /// Restrict to meetings with (true) or without (false) a saved summary.
+    has_summary: Option<bool>,
     /// Meetings that started at or after this: `30d`, `12h`, `2w`,
     /// `YYYY-MM-DD` or RFC 3339.
     #[serde(default)]
@@ -705,7 +708,7 @@ struct TranscriptParams {
     meeting_id: String,
     /// Only these lines: a speaker ID (`S2`; a merged member's ID selects
     /// its own lines), a person (ID, name, alias or e-mail: the lines they
-    /// said) or the name a line shows (`Speaker 2`).
+    /// said) or the name a line shows (`Voice 2`).
     #[serde(default)]
     speaker: Option<String>,
     /// Utterances ending after this offset (`hh:mm:ss`, `mm:ss` or seconds).
@@ -745,7 +748,10 @@ struct ReviewListParams {
     /// List dismissed speakers instead of the waiting queue.
     #[serde(default)]
     dismissed: bool,
-    /// Maximum number of primary rows. Voices without a transcript are returned separately.
+    /// List only short voices.
+    #[serde(default)]
+    too_short: bool,
+    /// Maximum primary rows (or short rows when too_short is true).
     limit: Option<usize>,
 }
 
@@ -897,6 +903,7 @@ struct Server {
     lib: Library,
     data_dir: PathBuf,
     mode: broscribe_core::maintenance::Mode,
+    profile_claims_error: Option<&'static str>,
     /// API keys of enabled providers (remote text embedding).
     secrets: Arc<dyn SecretStore>,
     /// Containment and TLS trust of every model the server runs.
@@ -947,9 +954,10 @@ impl Server {
     fn new(deps: &Deps, lib: Library, data_dir: PathBuf) -> (Self, mpsc::Receiver<WorkerJob>) {
         let (jobs, requests) = mpsc::channel(WORKER_QUEUE);
         let server = Self {
-            lib,
+            lib: lib.with_cleanup_profile(&data_dir),
             data_dir,
             mode: broscribe_core::maintenance::Mode::Normal,
+            profile_claims_error: None,
             secrets: Arc::clone(&deps.secrets),
             execution: deps.execution.clone(),
             jobs,
@@ -1005,12 +1013,14 @@ impl Server {
         Parameters(p): Parameters<SearchFilters>,
     ) -> CallToolResult {
         let now = self.now();
+        let cancel = Cancel::of(&ctx);
         reply(
-            self.gated(&ctx, move |lib, _| {
+            self.gated(&ctx, move |lib, config| {
                 let (page, at) = page_at(p.page_size, p.cursor.as_deref(), now)?;
                 let mut q = search_query(&p, None, page.is_some(), at)?;
                 q.meeting_order = p.order.map(Into::into).unwrap_or_default();
-                let index = Index::open_readonly(lib.root())?;
+                Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
+                let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
                 let row = |hit: MeetingHit| {
                     let mut v = crate::to_value(&hit)?;
                     v["transcript_uri"] = transcript_uri(&hit.meeting_id).into();
@@ -1159,7 +1169,7 @@ impl Server {
                     },
                     at,
                 )?;
-                let index = Index::open_readonly(lib.root())?;
+                let index = Index::open_readonly(lib.root())?.with_json_enrichment_labels(true);
                 match page {
                     None => Ok(json!({ "actions": index.list_actions(&q)? })),
                     Some(page) => {
@@ -1196,14 +1206,15 @@ impl Server {
                     },
                     now,
                 )?;
-                Ok(json!({ "decisions": Index::open_readonly(lib.root())?.list_decisions(&q)? }))
+                let index = Index::open_readonly(lib.root())?.with_json_enrichment_labels(true);
+                Ok(json!({ "decisions": index.list_decisions(&q)? }))
             })
             .await,
         )
     }
 
     #[tool(
-        description = "List speaker reviews across meetings. The waiting queue returns speakers, without_transcript and the total dismissed count. Set dismissed to list skipped speakers instead. Same fields as CLI speakers review --json.",
+        description = "List speaker reviews across meetings. The waiting queue returns speakers, without_transcript, too_short and the dismissed count. Set dismissed or too_short to filter.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_speaker_reviews(
@@ -1211,23 +1222,47 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<ReviewListParams>,
     ) -> CallToolResult {
+        let cancel = Cancel::of(&ctx);
+        let can_upgrade = self.mode == broscribe_core::maintenance::Mode::Normal;
         reply(
-            self.gated_local(&ctx, move |lib, _| {
+            self.gated_local(&ctx, move |lib, config| {
+                if p.dismissed && p.too_short {
+                    return Err(Error::InvalidInput("Choose dismissed or too_short.".into()));
+                }
+                if can_upgrade {
+                    Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
+                }
                 if p.dismissed {
-                    let mut rows = ops::dismissed_speakers(&lib)?;
+                    let mut rows =
+                        ops::dismissed_speakers_using(&lib, &mut ops::ReviewFiles::new(&lib))?;
                     let dismissed = rows.len();
                     rows.truncate(p.limit.unwrap_or(usize::MAX));
                     return Ok(json!({ "speakers": rows, "dismissed": dismissed }));
                 }
-                let (speakers, without_transcript): (Vec<_>, Vec<_>) =
-                    ops::review_queue(&lib, p.limit)?
-                        .into_iter()
-                        .partition(|entry| !entry.without_transcript);
-                Ok(json!({
-                    "speakers": speakers,
-                    "without_transcript": without_transcript,
-                    "dismissed": ops::review_dismissed_count(&lib)?,
-                }))
+                crate::to_value(&crate::cmd::review_listing(
+                    &lib,
+                    &config,
+                    p.limit,
+                    p.too_short,
+                )?)
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Preview the short voices across meetings and which recordings could become eligible for deletion if those reviews were dismissed.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn preview_short_speaker_reviews(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let cancel = Cancel::of(&ctx);
+        reply(
+            self.gated(&ctx, move |lib, config| {
+                Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
+                crate::to_value(&ops::preview_short_reviews(&lib, &config)?)
             })
             .await,
         )
@@ -1238,8 +1273,13 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        let cancel = Cancel::of(&ctx);
+        let can_upgrade = self.mode == broscribe_core::maintenance::Mode::Normal;
         reply(
             self.gated_local(&ctx, move |lib, config| {
+                if can_upgrade {
+                    Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
+                }
                 crate::cmd::identity_review::snapshot(&lib, &config)
             })
             .await,
@@ -1270,7 +1310,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check confirmed names against independent voice samples in the local library. Includes previous meetings, possible mismatches, and counts of comparable identifications and unreadable meetings.",
+        description = "Check confirmed names against independent voice samples in the local library. Returns mismatch alerts with their evidence, groups by person with distinct meeting counts and zero-based indices into alerts, and counts of comparable identifications and unreadable meetings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recheck_identifications(
@@ -1297,7 +1337,12 @@ impl Server {
     ) -> CallToolResult {
         reply(
             self.gated(&ctx, move |lib, config| {
-                crate::cmd::read::speaker_duplicates(&lib, &config, &p.meeting_id)
+                crate::cmd::read::speaker_duplicates(
+                    &lib,
+                    &config,
+                    &p.meeting_id,
+                    render::NameStyle::Json,
+                )
             })
             .await,
         )
@@ -1490,15 +1535,9 @@ impl Server {
                     person_id: broscribe_core::PersonId::parse(&p.person_id)?,
                     revision: p.revision,
                 };
-                let model = &config.profile.speaker_embedding;
                 lib.write(|tx| {
                     cancel.check()?;
-                    ops::keep_identification(
-                        tx,
-                        &decision,
-                        model,
-                        config.thresholds(model).as_ref(),
-                    )
+                    ops::keep_identification(tx, &decision, &config)
                 })?;
                 Ok(json!({"kept": decision}))
             })
@@ -1587,6 +1626,7 @@ impl Server {
                         Error::InvalidInput("expected due date in YYYY-MM-DD form".into())
                     })?,
                     clear_due: p.clear_due,
+                    ..Default::default()
                 };
                 let action = ops::with_index_checked(
                     &lib,
@@ -1976,6 +2016,7 @@ impl Server {
         .await?;
         progress.phase("asking BroScribe Agent").await;
         let data_dir = self.data_dir.clone();
+        let profile_claims_error = self.profile_claims_error;
         until_cancelled(
             ctx,
             self.gated(ctx, move |_, _| {
@@ -1986,7 +2027,7 @@ impl Server {
                 {
                     return Err(crate::cmd::maintenance::denied());
                 }
-                Ok(diagnostics::finish(local, &agent))
+                Ok(diagnostics::finish(local, &agent, profile_claims_error))
             }),
         )
         .await
@@ -2025,9 +2066,15 @@ impl Server {
         .await?;
         progress.phase("reading the index").await;
         let kept = Arc::clone(&self.query_vectors);
+        let cancel = Cancel::of(ctx);
         until_cancelled(
             ctx,
-            self.gated(ctx, move |lib, _| read_search(&lib, &kept, prepared)),
+            self.gated(ctx, move |lib, config| {
+                Index::try_upgrade_review_evidence(&lib, || cancel.check())?;
+                // Read the retained snapshot if the backfill was deferred.
+                let index = Index::open_unmigrated(lib.root())?.with_review_config(&config);
+                read_search(&index, &kept, prepared)
+            }),
         )
         .await
     }
@@ -2040,10 +2087,10 @@ impl Server {
         let id = meeting_id(&p.meeting_id)?;
         let speaker = speaker_id(&p.speaker_id)?;
         let meeting = id.clone();
-        let outcome = self
+        let (outcome, search_config) = self
             .gated_write(ctx, move |lib, config, cancel| {
                 let model = &config.profile.speaker_embedding;
-                ops::with_index_checked(
+                let outcome = ops::with_index_checked(
                     &lib,
                     || cancel.check(),
                     |tx, index| {
@@ -2057,25 +2104,27 @@ impl Server {
                             config.thresholds(model).as_ref(),
                         )
                     },
-                )
+                )?;
+                Ok((outcome, config))
             })
             .await?;
         let mut value = crate::to_value(&outcome)?;
         value["meeting_id"] = json!(id);
-        if let Some(code) = self.refresh_vectors(vec![id.clone()]).await {
-            value["vectors_error"] = code.into();
+        if let Some(target) = outcome.retention {
+            if let Some(code) = self
+                .refresh_vectors(vec![target.revision().clone()], search_config)
+                .await
+            {
+                value["vectors_error"] = code.into();
+            }
+            self.report_retention(target, &mut value).await?;
         }
-        self.report_retention(id, &mut value).await?;
         self.kick_agent().await;
         Ok(value)
     }
 
-    /// Forgets a person and purges their cached photos in one blocking work:
-    /// the purge starts once the forget committed and the library lock is
-    /// released (it takes the integrations' own locks), and ends before that
-    /// work returns, so a cancelled request or an ended connection cannot
-    /// skip it. A partial or refused purge is reported beside the forget,
-    /// never as its failure. Then the windows the forget changed are embedded
+    /// Forgets a person and their cached photos in one admitted write.
+    /// Then the windows the forget changed are embedded
     /// (`vectors_error`) and the speaker recheck it requested is kicked; if
     /// the connection ends first, those windows stay pending in the index and
     /// the recheck stays queued.
@@ -2086,10 +2135,11 @@ impl Server {
         voice_only: bool,
     ) -> Result<Value> {
         self.require_normal()?;
+        let data_dir = self.data_dir.clone();
         if !p.confirm {
             return self
                 .gated(ctx, move |lib, _| {
-                    crate::cmd::forget_preview(&lib, &p.person, voice_only)
+                    crate::cmd::forget_preview(&lib, &data_dir, &p.person, voice_only)
                 })
                 .await;
         }
@@ -2101,46 +2151,27 @@ impl Server {
                 "forgetting the person and purging cached photos"
             })
             .await;
-        let data_dir = self.data_dir.clone();
-        let (outcome, purge) = self
-            .gated_write(ctx, move |lib, _, cancel| {
-                let outcome = ops::with_index_checked(
+        let (outcome, publications, search_config) = self
+            .gated_write(ctx, move |lib, config, cancel| {
+                broscribe_integrations::with_forget(
                     &lib,
+                    &data_dir,
+                    broscribe_integrations::ForgetSubject::Reference(&p.person),
+                    voice_only,
                     || cancel.check(),
-                    |tx, index| {
-                        if voice_only {
-                            crate::cmd::forget_voice(tx, index, &p.person)
-                        } else {
-                            ops::forget_person(tx, index, &p.person)
-                        }
+                    |tx, index, outcome| {
+                        let publications =
+                            indexed_publications(tx, index, &outcome.meetings_changed)?;
+                        Ok((outcome, publications, config))
                     },
-                )?;
-                // Committed and the library released: no integration lock is
-                // taken under it.
-                let purge = (!voice_only).then(|| {
-                    broscribe_integrations::forget_person_photos(
-                        &data_dir,
-                        outcome.person_id.as_str(),
-                    )
-                });
-                Ok((outcome, purge))
+                )
             })
             .await?;
         // Committed: what follows runs even if the request is cancelled.
-        let mut value = crate::to_value(&outcome)?;
-        match purge {
-            Some(Ok(purge)) => value["photos"] = crate::to_value(&purge)?,
-            // Refused before touching any store: what remains is unknown, so
-            // it reads as partial; the error is sanitized (never a path).
-            Some(Err(e)) => {
-                value["photos"] = json!({ "status": PhotoPurgeStatus::Partial });
-                value["photos_error"] = crate::to_value(&e.public())?;
-            }
-            None => {}
-        }
+        let mut value = broscribe_integrations::forget_result(&outcome, voice_only)?;
         progress.phase("updating search vectors").await;
         if !outcome.meetings_changed.is_empty()
-            && let Some(code) = self.refresh_vectors(outcome.meetings_changed.clone()).await
+            && let Some(code) = self.refresh_vectors(publications, search_config).await
         {
             value["vectors_error"] = code.into();
         }
@@ -2161,22 +2192,25 @@ impl Server {
             .unwrap_or(false)
     }
 
-    /// Embeds the new windows of `meetings` with the configured text model
+    /// Embeds the published windows with the configured text model
     /// (a follow-up of a committed write); the error code when that failed.
-    async fn refresh_vectors(&self, meetings: Vec<MeetingId>) -> Option<&'static str> {
+    async fn refresh_vectors(
+        &self,
+        publications: Vec<SearchPublication>,
+        config: Config,
+    ) -> Option<&'static str> {
         let lib = self.lib.clone();
         let data_dir = self.data_dir.clone();
         let secrets = Arc::clone(&self.secrets);
         let execution = self.execution.clone();
         let result = blocking(move || {
-            let config = Config::load(&data_dir)?;
             crate::cmd::refresh_vectors(
                 &lib,
                 &config,
                 &data_dir,
                 secrets.as_ref(),
                 &execution,
-                Some(&meetings),
+                &publications,
             )
         })
         .await;
@@ -2214,11 +2248,11 @@ impl Server {
     }
 
     /// Retention after a committed naming or rejection, on the [`Deps`] thread.
-    async fn retention(&self, meeting: MeetingId) -> Result<RetentionReport> {
+    async fn retention(&self, target: RetentionTarget) -> Result<RetentionReport> {
         let (send, answer) = oneshot::channel();
         self.jobs
             .send(WorkerJob::Retention {
-                meeting,
+                target,
                 reply: send,
             })
             .await
@@ -2228,8 +2262,8 @@ impl Server {
             .map_err(|_| Error::Internal("the retention worker dropped the request".into()))?
     }
 
-    async fn report_retention(&self, meeting: MeetingId, value: &mut Value) -> Result<()> {
-        match self.retention(meeting).await {
+    async fn report_retention(&self, target: RetentionTarget, value: &mut Value) -> Result<()> {
+        match self.retention(target).await {
             Ok(report) => value["retention"] = crate::to_value(&report)?,
             Err(error) => value["retention_error"] = error.code().into(),
         }
@@ -2248,7 +2282,7 @@ impl Server {
         // if the speakers were regrouped meanwhile.
         let read = meeting.clone();
         let revision = p.revision.clone();
-        let (model, fence, kept) = self
+        let (model, fence, kept, search_config) = self
             .gated(ctx, move |lib, config| {
                 let m = lib.load_meeting(&read)?;
                 if let Some(expected) = revision {
@@ -2263,6 +2297,7 @@ impl Server {
                     config.profile.speaker_embedding.clone(),
                     ops::SpeakerFence::of(&m),
                     ops::effective_speaker(&m, speaker),
+                    config,
                 ))
             })
             .await?;
@@ -2273,7 +2308,7 @@ impl Server {
 
         progress.phase("saving the name").await;
         let saved = meeting.clone();
-        let mut value = self
+        let (mut value, target) = self
             .gated_write(ctx, move |lib, _, cancel| {
                 let outcome = ops::with_index_checked(
                     &lib,
@@ -2291,7 +2326,7 @@ impl Server {
                 let mut v = crate::to_value(&outcome)?;
                 v["meeting_id"] = saved.as_str().into();
                 v["person_name"] = person_name.into();
-                Ok(v)
+                Ok((v, outcome.retention))
             })
             .await?;
 
@@ -2299,13 +2334,16 @@ impl Server {
         progress.phase("updating search and retention").await;
         // Members separated from their group change what the transcript
         // shows: embed the new windows.
-        if value["separated"].as_array().is_some_and(|s| !s.is_empty())
-            && let Some(code) = self.refresh_vectors(vec![meeting.clone()]).await
-        {
-            value["vectors_error"] = code.into();
+        if let Some(target) = target {
+            if value["separated"].as_array().is_some_and(|s| !s.is_empty())
+                && let Some(code) = self
+                    .refresh_vectors(vec![target.revision().clone()], search_config)
+                    .await
+            {
+                value["vectors_error"] = code.into();
+            }
+            self.report_retention(target, &mut value).await?;
         }
-        // Retention follows the completed naming transaction, never inference.
-        self.report_retention(meeting, &mut value).await?;
         value["agent_notified"] = self.kick_agent().await.into();
         Ok(value)
     }
@@ -2326,6 +2364,7 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
         | "get_maintenance_status"
         | "get_daemon_status"
         | "get_queue_status"
+        | "list_activity"
         | "get_identity_status"
         | "show_meeting_record"
         | "find_transcript"
@@ -2503,7 +2542,13 @@ pub(crate) fn kick_library_agent(data_dir: &Path, library: &Path) -> Result<bool
 pub(crate) fn recording_call(ctx: &crate::Ctx<'_>, call: broscribe_ipc::Call) -> Result<Value> {
     use broscribe_platform_native::ipc::{CallError, CancelToken, Endpoint};
 
-    let Some(library) = &ctx.request_library else {
+    let mut library = ctx.request_library.as_ref();
+    if matches!(call, broscribe_ipc::Call::RecordDiscard { .. }) {
+        library = library
+            .or(ctx.library_flag.as_ref())
+            .or(ctx.paths.library_from_env.as_ref());
+    }
+    let Some(library) = library else {
         return crate::cmd::daemon::required_call(ctx, call);
     };
     ctx.check_request_cancelled()?;
@@ -2681,8 +2726,7 @@ fn prepare_search(
     Ok(PreparedSearch { q, page, note })
 }
 
-fn read_search(lib: &Library, kept: &QueryVectors, s: PreparedSearch) -> Result<Value> {
-    let index = Index::open_readonly(lib.root())?;
+fn read_search(index: &Index, kept: &QueryVectors, s: PreparedSearch) -> Result<Value> {
     let mut value = match &s.page {
         None => {
             let results: Vec<UtteranceHit> = index
@@ -2730,6 +2774,8 @@ fn search_query(
             topic: f.topic.as_deref(),
             app: f.app.as_deref(),
             source: f.source.map(Into::into),
+            needs_names: f.needs_names,
+            has_summary: f.has_summary,
             since: f.since.as_deref(),
             until: f.until.as_deref(),
             meeting,
@@ -2782,7 +2828,7 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
             let suggestion = s.suggestion.as_ref();
             json!({
                 "speaker_id": s.id.to_string(),
-                "name": render::speaker_label(m, Some(s.id), people),
+                "name": render::speaker_label_as(m, Some(s.id), people, render::NameStyle::Json),
                 "person_id": s.named_person(),
                 "assignment": s.assignment,
                 "revision": ops::speaker_revision(m, s),
@@ -2851,7 +2897,7 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
                 "meeting_id": meeting.id,
                 "segment_id": s.segment_id,
                 "speaker_id": s.speaker.map(|id| id.to_string()),
-                "speaker": s.speaker_label,
+                "speaker": s.json_speaker_label(&meeting, &people),
                 "start": s.start,
                 "end": s.end,
                 "at": render::format_hms(s.start),
@@ -2977,7 +3023,9 @@ mod tests {
             "set_consent_reminder",
             "disable_consent_reminder",
             "set_detection_policy",
+            "set_calendar_recording_policy",
             "accept_unverified_model_license",
+            "remove_model",
             "move_recording",
             "check_voice_reading",
             "delete_template",
@@ -3315,6 +3363,45 @@ mod tests {
             );
             client.call(4, "list_people", json!({})).await;
             assert_eq!(client.ok(4).await["people"][0]["name"], "Nora Fiction");
+        });
+    }
+
+    #[test]
+    fn short_speaker_reviews_are_listed_and_previewed_through_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let meeting_id = seed(&library);
+        let lib = Library::open_existing(&library).unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&meeting_id)?;
+            let speaker = meeting.speaker_mut(SpeakerId::new(2).unwrap()).unwrap();
+            speaker.talk_s = 1.0;
+            speaker.assignment = broscribe_core::schema::Assignment::None;
+            speaker.person_id = None;
+            speaker.suggestion = None;
+            speaker.centroid = None;
+            tx.save_meeting(&meeting)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        let deps = deps(dir.path());
+        let (server, requests) = Server::new(&deps, lib.clone(), dir.path().join("data"));
+        serve_script(&deps, server, requests, move |mut client| async move {
+            client
+                .call(1, "list_speaker_reviews", json!({"too_short": true}))
+                .await;
+            let rows = client.ok(1).await;
+            assert_eq!(rows["too_short"][0]["too_short"], true);
+            assert_eq!(rows["too_short"][0]["speaker_id"], "S2");
+            assert!(rows["speakers"].as_array().unwrap().is_empty());
+            client
+                .call(2, "preview_short_speaker_reviews", json!({}))
+                .await;
+            let preview = client.ok(2).await;
+            assert_eq!(preview["voices"], 1);
+            assert_eq!(preview["targets"][0]["meeting_id"], meeting_id.as_str());
+            assert_eq!(ops::review_dismissed_count(&lib).unwrap(), 0);
         });
     }
 

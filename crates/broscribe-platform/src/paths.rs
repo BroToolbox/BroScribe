@@ -43,6 +43,10 @@ pub trait AppPaths: Send + Sync {
         "the platform's data directory settings"
     }
     fn cache_dir(&self) -> PathBuf;
+    /// Common to all selected data folders on this host, outside profile cache cleanup.
+    fn profile_claims(&self) -> PathBuf {
+        self.cache_dir().with_extension("profile-claims")
+    }
     /// Library used when neither flag, environment nor config chooses one.
     fn default_library_dir(&self) -> PathBuf;
     /// The current user's platform Documents folder.

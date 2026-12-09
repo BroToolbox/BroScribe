@@ -1,0 +1,359 @@
+//! Cached agenda data and durable recording preferences, independent of provider I/O.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+use broscribe_core::{
+    PersonId,
+    calendar::{AccountRef, EventRecordingPolicy},
+    names::folded_name,
+    schema::{Person, sha256_hex},
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::{Attendee, CalendarCache, CalendarEvent};
+use crate::{
+    Capability, IntegrationId, Result,
+    store::{read_json_opt, write_json_private},
+};
+
+pub const UPCOMING_DEFAULT: usize = 10;
+pub const UPCOMING_MAX: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarCacheSource {
+    pub integration: IntegrationId,
+    pub account: Option<AccountRef>,
+    pub calendar_status: Capability,
+    /// Oldest last-success timestamp across the selected calendars, when all have one.
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcomingCalendar {
+    pub read_at: DateTime<Utc>,
+    pub sources: Vec<CalendarCacheSource>,
+    pub events: Vec<UpcomingEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcomingEvent {
+    /// Absent when the provider did not supply a stable occurrence identity.
+    pub event_id: Option<String>,
+    pub title: Option<String>,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub join_links: Vec<String>,
+    /// App linked by the cached event.
+    pub app: Option<String>,
+    pub meeting_app_detected: bool,
+    pub attendees: Vec<UpcomingAttendee>,
+    /// The user's choice, or the configured app default. Unknown without either.
+    pub policy: Option<EventRecordingPolicy>,
+    /// Configured app policy, before the event preference and detection rules.
+    #[serde(default)]
+    pub app_policy: Option<EventRecordingPolicy>,
+    pub policy_overridden: bool,
+    pub policy_applies: bool,
+    /// The policy of a matching detection or what would happen if one starts.
+    pub effective_policy: Option<EventRecordingPolicy>,
+    pub policy_label: String,
+}
+
+impl UpcomingEvent {
+    /// Whether this choice fits the configured app policy.
+    pub fn allows_policy(&self, choice: EventRecordingPolicy) -> bool {
+        use EventRecordingPolicy::{Ask, Auto, Never};
+
+        !matches!(
+            (self.app_policy, choice),
+            (Some(Ask), Auto) | (Some(Never), Auto | Ask)
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpcomingAttendee {
+    #[serde(flatten)]
+    pub attendee: Attendee,
+    pub person_id: Option<PersonId>,
+}
+
+impl CalendarEvent {
+    /// An occurrence starting at or after the read time with a positive duration.
+    pub fn is_upcoming(&self, now: DateTime<Utc>) -> bool {
+        self.start >= now && self.end > self.start
+    }
+
+    /// Hash both fields with a length prefix, so arbitrary calendar identifiers cannot
+    /// become path components or collide at a separator. Normalize the original start
+    /// to UTC without losing subsecond precision.
+    pub fn recording_policy_id(&self) -> Option<String> {
+        let uid = self
+            .ical_uid
+            .as_deref()
+            .filter(|uid| !uid.trim().is_empty())?;
+        let original = DateTime::parse_from_rfc3339(self.occurrence_id.as_deref()?).ok()?;
+        let mut key = Vec::with_capacity(uid.len() + 20);
+        key.extend_from_slice(&(uid.len() as u64).to_be_bytes());
+        key.extend_from_slice(uid.as_bytes());
+        key.extend_from_slice(&original.timestamp().to_be_bytes());
+        key.extend_from_slice(&original.timestamp_subsec_nanos().to_be_bytes());
+        Some(sha256_hex(&key))
+    }
+
+    /// This app could be the call for this event, including up to five minutes
+    /// before the scheduled start. Other eligible events can make the link ambiguous.
+    pub fn is_detection_candidate(&self, app: &str, at: DateTime<Utc>) -> bool {
+        let early = at
+            .checked_add_signed(TimeDelta::minutes(5))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        self.app.as_deref() == Some(app)
+            && self.start <= early
+            && at < self.end
+            && self.start < self.end
+    }
+}
+
+impl CalendarCache {
+    /// Upcoming starts in chronological order. Copies of one occurrence at the same
+    /// scheduled start are shown once. Conflicting start times remain visible.
+    pub fn upcoming(&self, now: DateTime<Utc>, limit: usize) -> Vec<&CalendarEvent> {
+        let mut upcoming: Vec<_> = self
+            .events
+            .iter()
+            .filter(|event| event.is_upcoming(now))
+            .collect();
+        upcoming.sort_by_key(|event| {
+            (
+                event.start,
+                event.app.is_none(),
+                event.integration,
+                event.id.as_str(),
+            )
+        });
+        let mut seen = BTreeSet::new();
+        upcoming.retain(|event| {
+            event
+                .recording_policy_id()
+                .is_none_or(|id| seen.insert((id, event.start)))
+        });
+        upcoming.truncate(limit);
+        upcoming
+    }
+
+    /// Link a detection only to a unique occurrence of the same app at this time.
+    /// Allow up to five minutes for joining early. Overlapping occurrences,
+    /// conflicting copies and events without a stable ID yield no policy match.
+    pub fn detection_event_id(&self, app: &str, at: DateTime<Utc>) -> Option<String> {
+        let mut matches = self
+            .events
+            .iter()
+            .filter(|event| event.is_detection_candidate(app, at));
+        let first = matches.next()?;
+        let id = first.recording_policy_id()?;
+        if !matches.all(|event| {
+            event.start == first.start
+                && event.end == first.end
+                && event.recording_policy_id().as_ref() == Some(&id)
+        }) {
+            return None;
+        }
+        // A second copy disagreeing on the app or time is also ambiguous.
+        if self.events.iter().any(|event| {
+            event.ical_uid == first.ical_uid
+                && (event.app != first.app || event.start != first.start || event.end != first.end)
+                && event.recording_policy_id().as_ref() == Some(&id)
+        }) {
+            return None;
+        }
+        Some(id)
+    }
+}
+
+fn policy_path(data_dir: &Path, id: &str) -> Result<PathBuf> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(broscribe_core::Error::InvalidInput(
+            "expected an event ID from calendar upcoming".into(),
+        )
+        .into());
+    }
+    Ok(data_dir
+        .join("calendar-policies")
+        .join(format!("{id}.json")))
+}
+
+pub fn event_policy(data_dir: &Path, id: &str) -> Result<Option<EventRecordingPolicy>> {
+    read_json_opt(&policy_path(data_dir, id)?)
+}
+
+pub fn set_event_policy(data_dir: &Path, id: &str, policy: EventRecordingPolicy) -> Result<()> {
+    write_json_private(&policy_path(data_dir, id)?, &policy)
+}
+
+/// Unique matches only. A supplied email takes priority; a name or alias alone
+/// cannot override a different known email or an ambiguous email match.
+pub struct AttendeeMatcher<'a> {
+    emails: BTreeMap<String, Option<&'a Person>>,
+    names: BTreeMap<String, Option<&'a Person>>,
+}
+
+impl<'a> AttendeeMatcher<'a> {
+    pub fn new(people: &'a [Person]) -> Self {
+        let mut matcher = Self {
+            emails: BTreeMap::new(),
+            names: BTreeMap::new(),
+        };
+        for person in people {
+            for email in &person.emails {
+                Self::index(
+                    &mut matcher.emails,
+                    email.trim().to_ascii_lowercase(),
+                    person,
+                );
+            }
+            for name in std::iter::once(&person.name).chain(&person.aliases) {
+                Self::index(&mut matcher.names, folded_name(name), person);
+            }
+        }
+        matcher
+    }
+
+    fn index(map: &mut BTreeMap<String, Option<&'a Person>>, key: String, person: &'a Person) {
+        if !key.is_empty() {
+            map.entry(key)
+                .and_modify(|entry| {
+                    if entry.is_some_and(|existing| existing.id != person.id) {
+                        *entry = None;
+                    }
+                })
+                .or_insert(Some(person));
+        }
+    }
+
+    pub fn person_id(&self, attendee: &Attendee) -> Option<PersonId> {
+        let email = attendee
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        if let Some(matched) = email.and_then(|email| self.emails.get(&email.to_ascii_lowercase()))
+        {
+            return matched.map(|person| person.id.clone());
+        }
+        let matched = self
+            .names
+            .get(&folded_name(attendee.name.as_deref()?))?
+            .as_ref()?;
+        (email.is_none() || matched.emails.is_empty()).then(|| matched.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attendees_match_unique_email_then_alias() {
+        let person = |id: &str, name| Person::new(PersonId::parse(id).unwrap(), name);
+        let mut casey = person("p-000001", "Casey Example");
+        casey.emails.push("casey@example.invalid".into());
+        let mut drew = person("p-000002", "Drew Example");
+        drew.aliases
+            .extend(["D. Example".into(), "Ambiguous".into()]);
+        let mut sam = person("p-000003", "Sam Example");
+        sam.aliases.push("Ambiguous".into());
+        let people = [casey, drew, sam];
+        let matcher = AttendeeMatcher::new(&people);
+        let matches = |name: &str, email: Option<&str>| {
+            matcher.person_id(&Attendee {
+                name: Some(name.into()),
+                email: email.map(str::to_owned),
+                is_self: false,
+            })
+        };
+        assert_eq!(
+            matches("D. Example", Some(" CASEY@example.invalid ")),
+            Some(people[0].id.clone())
+        );
+        assert_eq!(matches("D. EXAMPLE", None), Some(people[1].id.clone()));
+        assert_eq!(
+            matches("Casey Example", Some("other@example.invalid")),
+            None
+        );
+        assert_eq!(matches("Ambiguous", None), None);
+    }
+
+    #[test]
+    fn recurring_policy_is_private_and_bound_to_original_occurrence() {
+        let data = tempfile::tempdir().unwrap();
+        let start = "2026-11-30T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let event = CalendarEvent {
+            id: "provider-copy".into(),
+            integration: IntegrationId::Google,
+            title: None,
+            start,
+            end: start + TimeDelta::hours(1),
+            join_links: vec![],
+            app: Some("teams".into()),
+            attendees: vec![],
+            account_generation: None,
+            remote: None,
+            google: None,
+            ical_uid: Some("synthetic-series".into()),
+            occurrence_id: Some(start.to_rfc3339()),
+        };
+        let id = event.recording_policy_id().unwrap();
+        assert!(event.is_upcoming(start));
+        assert!(!event.is_upcoming(start + TimeDelta::nanoseconds(1)));
+        assert_eq!(event_policy(data.path(), &id).unwrap(), None);
+        set_event_policy(data.path(), &id, EventRecordingPolicy::Never).unwrap();
+        let mut moved = event.clone();
+        moved.start += TimeDelta::days(1);
+        moved.end += TimeDelta::days(1);
+        moved.occurrence_id = Some("2026-11-30T14:00:00+01:00".into());
+        assert_eq!(moved.recording_policy_id().as_deref(), Some(id.as_str()));
+        assert_eq!(
+            event_policy(data.path(), &moved.recording_policy_id().unwrap()).unwrap(),
+            Some(EventRecordingPolicy::Never)
+        );
+        let mut next = moved.clone();
+        next.occurrence_id = Some(next.start.to_rfc3339());
+        let next_id = next.recording_policy_id().unwrap();
+        assert_ne!(next_id, id);
+        assert_eq!(event_policy(data.path(), &next_id).unwrap(), None);
+        set_event_policy(data.path(), &next_id, EventRecordingPolicy::Ask).unwrap();
+        assert_eq!(
+            event_policy(data.path(), &id).unwrap(),
+            Some(EventRecordingPolicy::Never)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(policy_path(data.path(), &id).unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let mut cache = CalendarCache {
+            events: vec![next, moved.clone()],
+        };
+        assert_eq!(cache.detection_event_id("teams", moved.start), None);
+        cache.events.pop();
+        assert_eq!(
+            cache.detection_event_id("teams", moved.start).as_deref(),
+            Some(next_id.as_str())
+        );
+        assert_eq!(cache.detection_event_id("zoom", moved.start), None);
+        assert_eq!(cache.detection_event_id("teams", moved.end), None);
+    }
+}

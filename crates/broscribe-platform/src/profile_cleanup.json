@@ -1,11 +1,16 @@
 {
   "data": {
+    "profile_storage": "journal/.profiles",
     "files": [
+      "activity/receipts.lock",
+      "activity/cleanup-receipt-).json",
       ".broscribe-profile",
+      ".broscribe-profile-location",
+      ".broscribe-profile-location.lock",
       "config.toml",
+      "libraries.json",
       "config.lock",
       "daemon-start.lock",
-      "maintenance.lock",
       "ui-state.json",
       "detect.toml",
       "setup_rules.toml",
@@ -16,12 +21,10 @@
       "logs/broscribed.log",
       "logs/broscribe.log",
       "journal/.discard/*.json",
+      "journal/.discard/*.fence",
       "journal/*/session.json",
       "journal/*/session.json.tmp",
-      "journal/*/title.json",
       "journal/*/meeting-id",
-      "journal/*/mic/=.f32",
-      "journal/*/system/=.f32",
       "integrations/google/state.json",
       "integrations/google/state.lock",
       "integrations/google/refresh.lock",
@@ -54,23 +57,28 @@
       "integrations/microsoft-graph/accounts/*/photos/#/p-^.img",
       "mcp-registrations.json",
       "maintenance.request",
-      "journal/*/roster.json",
-      "journal/*/captions.jsonl",
-      "journal/*/calendar.json",
       "models/@.lock",
       "templates/+.md",
       "bench/&/set.json",
-      "bench/results/!.json"
+      "bench/results/!.json",
+      "journal/.ledger/[/*.json",
+      "journal/.ledger/[/meeting-m-^.repair",
+      "journal/.ledger/[/session-*.repair",
+      "journal/.ledger/[/.migrated"
     ],
     "dirs": [
+      "activity",
       "state",
       "logs",
       "journal",
+      "journal/.profiles",
+      "journal/.profiles/<",
       "journal/.discard",
       "journal/*",
       "journal/*/mic",
       "journal/*/system",
       "models",
+      ".model-replacements",
       "bench",
       "bench/results",
       "integrations",
@@ -91,15 +99,21 @@
       "models/@",
       "models/@/.partial",
       "templates",
-      "bench/&"
+      "bench/&",
+      "journal/.ledger",
+      "journal/.ledger/["
     ],
     "trees": [],
     "models": [
-      "models/@"
+      "models/@",
+      ".model-replacements/@"
     ],
     "atomic": [
+      "activity/cleanup-receipt-).json",
       ".broscribe-profile",
+      ".broscribe-profile-location",
       "config.toml",
+      "libraries.json",
       "ui-state.json",
       "detect.toml",
       "setup_rules.toml",
@@ -107,7 +121,8 @@
       "enrich-instructions.md",
       "uninstall-pending.json",
       "journal/.discard/*.json",
-      "journal/*/title.json",
+      "journal/.discard/*.fence",
+      "journal/*/session.json",
       "journal/*/meeting-id",
       "integrations/google/state.json",
       "integrations/google/calendar.json",
@@ -132,15 +147,18 @@
       "integrations/microsoft-graph/accounts/*/photos/#/p-^.img",
       "mcp-registrations.json",
       "maintenance.request",
-      "journal/*/roster.json",
-      "journal/*/calendar.json",
       "templates/+.md",
       "bench/&/set.json",
       "bench/results/!.json",
-      "models/@/.verified"
+      "models/@/.verified",
+      "journal/.ledger/[/*.json",
+      "journal/.ledger/[/meeting-m-^.repair",
+      "journal/.ledger/[/session-*.repair",
+      "journal/.ledger/[/.migrated"
     ]
   },
   "cache": {
+    "profile_storage": ".profiles",
     "files": [
       "setup-capture/*/sample.wav",
       "setup-capture/*/passage.wav",
@@ -149,6 +167,8 @@
       "setup-capture/*/words.txt",
       "helper-capture/*/sample.wav",
       "playback/~.wav",
+      "playback/?.wav",
+      "playback/(.wav",
       "playback/~-t0.caf",
       "playback/~-t1.caf",
       "playback/~.lock",
@@ -161,16 +181,23 @@
       "setup-capture-cli/#/broscribe-voice-*/try-input",
       "setup-capture-cli/#/broscribe-voice-*/setup-test.wav",
       "playback/?.part",
+      "playback/.broscribe-copy-|",
       "setup-capture/*/broscribe-voice-*/passage-input.:",
       "setup-capture/*/broscribe-voice-*/confirmation-input.:",
       "setup-capture/*/broscribe-voice-*/try-input.:",
       "setup-capture-cli/#/broscribe-voice-*/passage-input.:",
       "setup-capture-cli/#/broscribe-voice-*/confirmation-input.:",
       "setup-capture-cli/#/broscribe-voice-*/try-input.:",
-      "audio-check-$.wav"
+      "audio-check-$.wav",
+      "ledger/[/*.json",
+      "ledger/[/meeting-m-^.repair",
+      "ledger/[/session-*.repair",
+      "ledger/[/.migrated"
     ],
     "dirs": [
       "playback",
+      ".profiles",
+      ".profiles/<",
       "setup-capture",
       "setup-capture/*",
       "helper-capture",
@@ -178,14 +205,26 @@
       "setup-capture-cli",
       "setup-capture-cli/#",
       "setup-capture/*/broscribe-voice-*",
-      "setup-capture-cli/#/broscribe-voice-*"
+      "setup-capture-cli/#/broscribe-voice-*",
+      "ledger",
+      "ledger/["
     ],
     "trees": [],
     "atomic": [
       "setup-capture/*/words.txt",
       "setup-capture/*/broscribe-voice-*/setup-test.wav",
-      "setup-capture-cli/#/broscribe-voice-*/setup-test.wav"
+      "setup-capture-cli/#/broscribe-voice-*/setup-test.wav",
+      "ledger/[/*.json",
+      "ledger/[/meeting-m-^.repair",
+      "ledger/[/session-*.repair",
+      "ledger/[/.migrated"
     ]
+  },
+  "profile-claims": {
+    "files": [".lock", ".lock-waiters", "<"],
+    "dirs": [],
+    "trees": [],
+    "atomic": ["<"]
   },
   "run": {
     "files": [
@@ -248,6 +287,7 @@
     "library_root": true,
     "files": [
       ".lock",
+      ".lock-waiters",
       ".index/broscribe.sqlite",
       ".index/broscribe.sqlite-wal",
       ".index/broscribe.sqlite-shm",
@@ -257,6 +297,7 @@
       ".index/vectors.sqlite-wal",
       ".index/vectors.sqlite-shm",
       ".index/pending.json",
+      ".index/cleanup-receipt-).json",
       ".reresolve-in-flight.json",
       "people/p-^/person.md",
       "people/p-^/voiceprints.json",
@@ -284,7 +325,11 @@
       ".queue/j-[/audio.}",
       ".queue/j-[/audio.}.part",
       ".queue/.quarantine/]/audio.}",
-      ".queue/.quarantine/]/audio.}.part"
+      ".queue/.quarantine/]/audio.}.part",
+      ".ledger/*.json",
+      ".ledger/meeting-m-^.repair",
+      ".ledger/session-*.repair",
+      ".ledger/.migrated"
     ],
     "dirs": [
       ".index",
@@ -298,10 +343,13 @@
       ".queue/.quarantine",
       ".queue/j-[",
       ".queue/.quarantine/]",
+      ".queue/j-[/.broscribe-out-audio.}",
+      ".queue/.quarantine/]/.broscribe-out-audio.}",
       ";",
       ";/{",
       ".deleting",
-      ".deleted"
+      ".deleted",
+      ".ledger"
     ],
     "meetings": [
       ";/{/*",
@@ -310,6 +358,7 @@
     "trees": [],
     "atomic": [
       ".index/pending.json",
+      ".index/cleanup-receipt-).json",
       ".reresolve-in-flight.json",
       "people/p-^/person.md",
       "people/p-^/voiceprints.json",
@@ -332,7 +381,11 @@
       ".queue/.quarantine/]/move-conflict.json",
       "people/p-^/.edit-undo.json",
       "people/p-^/identity-checks.json",
-      ".deleting/m-^.json"
+      ".deleting/m-^.json",
+      ".ledger/*.json",
+      ".ledger/meeting-m-^.repair",
+      ".ledger/session-*.repair",
+      ".ledger/.migrated"
     ]
   },
   "meeting": {

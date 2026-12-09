@@ -1,0 +1,533 @@
+//! The last application-level boundary before handing data to a provider.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use broscribe_core::config::{Config, ProviderConsent};
+use broscribe_core::confirmation::Preview;
+use broscribe_core::index::{Index, meeting_window_revision};
+use broscribe_core::ops::attribution_revision;
+use broscribe_core::publication::TranscriptRevision;
+pub use broscribe_core::publication::transcript_revision;
+use broscribe_core::publication::{PROVIDER_APPROVAL_CHANGED, SEARCH_APPROVAL_CHANGED};
+use broscribe_core::queue::{JobId, LeaseHandle, Queue, VECTORS_KIND};
+use broscribe_core::schema::Meeting;
+use broscribe_core::{Error, Library, MeetingId, Result};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::llm::registry::{ProviderEntry, ProviderPurpose, ProviderRegistry, ProviderRuntime};
+
+/// IDs of the LLM providers enrichment may use, in order: `only` when
+/// given, else the profile's `llm` list, else every enabled provider; each
+/// must be an `llm` provider of the registry, enabled with recorded consent.
+/// Fails when none is left (nothing is ever sent without consent).
+pub fn llm_provider_ids(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Vec<String>> {
+    let usable = |id: &str| {
+        registry
+            .get(id)
+            .is_some_and(|e| e.purpose == ProviderPurpose::Llm)
+            && config.provider(id).is_some_and(|p| p.is_consented())
+    };
+    if let Some(id) = only {
+        registry.require(id)?.require_llm()?;
+        if !usable(id) {
+            return Err(Error::InvalidInput(format!(
+                "provider {id} is not enabled; run `broscribe providers enable {id}` and accept its consent text first"
+            )));
+        }
+        return Ok(vec![id.to_owned()]);
+    }
+    let ids: Vec<String> = if config.profile.llm.is_empty() {
+        config.providers.keys().cloned().collect()
+    } else {
+        config.profile.llm.clone()
+    };
+    let ids: Vec<String> = ids.into_iter().filter(|id| usable(id)).collect();
+    if ids.is_empty() {
+        return Err(Error::InvalidInput(
+            "no LLM provider is enabled with consent; run `broscribe providers list`, then \
+             `broscribe providers enable <id>` and accept its consent text"
+                .into(),
+        ));
+    }
+    Ok(ids)
+}
+
+/// Display labels and a binding to the ordered set of usable destinations.
+pub fn llm_confirmation(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<(Vec<String>, String)> {
+    let preview = llm_preview(config, registry, only)?;
+    Ok((preview.label, preview.token))
+}
+
+pub fn llm_preview(
+    config: &Config,
+    registry: &ProviderRegistry,
+    only: Option<&str>,
+) -> Result<Preview<Vec<String>>> {
+    let mut destinations = Vec::new();
+    for id in llm_provider_ids(config, registry, only)? {
+        let entry = registry.require(&id)?;
+        let Some(grant) = ProviderConsent::capture(
+            config,
+            &id,
+            entry.runtime == ProviderRuntime::OpenaiCompatibleHttp,
+        ) else {
+            continue;
+        };
+        let model = config
+            .provider(&id)
+            .and_then(|provider| provider.model.as_deref());
+        destinations.push((entry, grant, model));
+    }
+    if destinations.is_empty() {
+        return Err(Error::ConsentRequired(
+            "no LLM destination is configured with consent".into(),
+        ));
+    }
+    Preview::from_resolved(
+        &destinations,
+        |destinations| {
+            destinations
+                .iter()
+                .map(|(entry, grant, _)| match grant.origin() {
+                    Some(origin) => format!("{} ({origin})", entry.name),
+                    None => entry.name.clone(),
+                })
+                .collect()
+        },
+        ProviderConsent::fingerprint,
+    )
+}
+
+/// How the request selected its provider.
+#[derive(Clone, Copy)]
+pub enum Selection {
+    Search,
+    LlmProfile,
+    Explicit,
+}
+
+/// The destination and model configuration used to build a transport.
+#[derive(Debug)]
+pub struct OutboundProvider {
+    data_dir: PathBuf,
+    entry: ProviderEntry,
+    grant: ProviderConsent,
+    configured_model: Option<String>,
+    search: Option<String>,
+    llm: Option<Vec<String>>,
+    requested_model: Option<String>,
+}
+
+impl OutboundProvider {
+    pub fn capture(
+        data_dir: &Path,
+        config: &Config,
+        entry: &ProviderEntry,
+        selection: Selection,
+        requested_model: Option<&str>,
+    ) -> Result<Self> {
+        let grant = ProviderConsent::capture(
+            config,
+            &entry.id,
+            entry.runtime == ProviderRuntime::OpenaiCompatibleHttp,
+        )
+        .ok_or_else(|| denied("provider has no consented destination"))?;
+        Ok(Self {
+            data_dir: data_dir.to_owned(),
+            entry: entry.clone(),
+            grant,
+            configured_model: config.provider(&entry.id).and_then(|p| p.model.clone()),
+            search: matches!(selection, Selection::Search)
+                .then(|| config.profile.text_embedding.trim().to_owned()),
+            llm: matches!(selection, Selection::LlmProfile).then(|| config.profile.llm.clone()),
+            requested_model: requested_model.map(str::to_owned),
+        })
+    }
+
+    fn check(
+        &self,
+        model: Option<&str>,
+        auto: AutoApproval<'_>,
+        job: Option<JobApproval<'_>>,
+    ) -> Result<()> {
+        let registry = ProviderRegistry::load(&self.data_dir)?;
+        let current = Config::load(&self.data_dir)?;
+        if !self.grant.matches(&current) || registry.get(&self.entry.id) != Some(&self.entry) {
+            return Err(denied("provider consent or destination changed"));
+        }
+        if current
+            .provider(&self.entry.id)
+            .and_then(|p| p.model.as_ref())
+            != self.configured_model.as_ref()
+            || self.requested_model.as_deref() != model
+            || self
+                .search
+                .as_deref()
+                .is_some_and(|id| id != current.profile.text_embedding.trim())
+            || self
+                .llm
+                .as_ref()
+                .is_some_and(|ids| ids != &current.profile.llm)
+        {
+            return Err(denied("provider or requested model changed"));
+        }
+        if let Some(job) = job {
+            let only = job.input["provider"].as_str();
+            let requested = job.input["model"].as_str();
+            if only.is_some_and(|id| id != self.entry.id)
+                || requested.is_some_and(|requested| Some(requested) != model)
+                || job.input["provider_confirmation"]
+                    .as_str()
+                    .is_some_and(|expected| {
+                        !llm_confirmation(&current, &registry, only)
+                            .is_ok_and(|(_, confirmation)| confirmation == expected)
+                    })
+            {
+                return Err(denied(
+                    "the generation job's provider or model approval changed",
+                ));
+            }
+        }
+        if !matches!(auto, AutoApproval::Manual)
+            && (current.auto_enrich != broscribe_core::config::AutoEnrich::New
+                || matches!(auto, AutoApproval::Template(id) if !current.templates.auto.iter().any(|entry| entry == id)))
+        {
+            return Err(denied("automatic generation approval changed"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum AutoApproval<'a> {
+    Manual,
+    Summary,
+    Template(&'a str),
+}
+
+/// The approved input of a leased job, read again after waiting for the
+/// library and queue locks. The job's progress and heartbeat are independent.
+#[derive(Clone, Copy)]
+pub struct JobApproval<'a> {
+    pub lease: &'a LeaseHandle,
+    pub input: &'a Value,
+}
+
+/// Approval for sending meeting windows to Search.
+#[derive(Clone, Copy)]
+pub enum SearchApproval<'a> {
+    /// An explicit index rebuild accepted the selected destination.
+    RebuildBound(&'a str),
+    Bound(&'a str),
+    LocalOnly,
+}
+
+/// The revision of Search work scoped to one meeting.
+#[derive(Clone, Copy)]
+pub enum SearchRevision<'a> {
+    Publication(&'a TranscriptRevision),
+    Windows(&'a MeetingId, &'a str),
+}
+
+/// The source of a request's text. A direct request supplies its own text
+/// (a search query or a synthetic provider test).
+pub enum RequestScope<'a> {
+    Direct,
+    Windows {
+        library: &'a Library,
+        revisions: &'a HashMap<MeetingId, Option<String>>,
+        job: Option<JobApproval<'a>>,
+        publication: Option<SearchRevision<'a>>,
+        approval: SearchApproval<'a>,
+    },
+    Transcript {
+        library: &'a Library,
+        snapshot: &'a Meeting,
+        job: Option<JobApproval<'a>>,
+        auto: AutoApproval<'a>,
+        cancelled: Option<&'a AtomicBool>,
+    },
+}
+
+fn denied(message: &str) -> Error {
+    Error::ConsentRequired(message.into())
+}
+
+pub(crate) fn missing_scope() -> Error {
+    denied("provider requests require a text source and approval")
+}
+
+fn check_job(tx: &broscribe_core::WriteTx<'_>, job: &Option<JobApproval<'_>>) -> Result<()> {
+    if let Some(job) = job {
+        let current = job.lease.read_in(tx)?;
+        if current.state != broscribe_core::queue::JobState::Running || current.input != *job.input
+        {
+            return Err(denied("the job's approval changed"));
+        }
+    }
+    Ok(())
+}
+
+impl RequestScope<'_> {
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if let Self::Transcript {
+            cancelled: Some(flag),
+            ..
+        } = self
+            && flag.load(Ordering::SeqCst)
+        {
+            return Err(Error::Service {
+                code: "interrupted",
+                message: "generation was interrupted; nothing was saved".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub fn transcript_changed(snapshot: &Meeting, current: &Meeting) -> bool {
+    meeting_window_revision(current) != meeting_window_revision(snapshot)
+        || attribution_revision(current) != attribution_revision(snapshot)
+        || current.notes != snapshot.notes
+        || current.bookmarks != snapshot.bookmarks
+        || current.grouping_revision() != snapshot.grouping_revision()
+        || current.languages != snapshot.languages
+}
+
+/// One gate for every provider dispatch. Wait on source/approval locks
+/// first. Read the provider config last, then hand the prepared request
+/// directly to the transport. No lock is held for inference or the reply.
+pub(crate) fn dispatch<T>(
+    provider: Option<&OutboundProvider>,
+    model: Option<&str>,
+    scope: &RequestScope<'_>,
+    send: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let check_destination = |auto, job| {
+        scope.check_cancelled()?;
+        if let Some(provider) = provider {
+            provider.check(model, auto, job)?;
+        }
+        Ok(())
+    };
+    let search_gate_error = |error| match error {
+        Error::ConsentRequired(_) => denied(SEARCH_APPROVAL_CHANGED),
+        error => error,
+    };
+    match scope {
+        RequestScope::Direct => check_destination(AutoApproval::Manual, None)?,
+        RequestScope::Windows {
+            library,
+            revisions,
+            job,
+            publication,
+            approval,
+        } => {
+            let checked = library.write(|tx| {
+                check_job(tx, job)?;
+                if let Some(publication) = publication {
+                    let (id, approved) = match publication {
+                        SearchRevision::Publication(revision) => {
+                            revision.require_current(tx)?;
+                            (revision.meeting(), revision.windows())
+                        }
+                        SearchRevision::Windows(id, revision) => (*id, *revision),
+                    };
+                    if revisions.len() != 1
+                        || revisions.get(id).and_then(|revision| revision.as_deref())
+                            != Some(approved)
+                    {
+                        return Err(denied(
+                            "the Search window revision differs from the approved publication",
+                        ));
+                    }
+                }
+                let index = Index::open_unmigrated(tx.root())?;
+                for (id, revision) in *revisions {
+                    let current = tx.load_meeting(id)?;
+                    if revision.as_deref() != Some(&meeting_window_revision(&current))
+                        || index.window_revision(id)? != *revision
+                    {
+                        return Err(denied("the Search window revision changed"));
+                    }
+                }
+                if let Some(provider) = provider {
+                    if let SearchApproval::Bound(expected) = approval
+                        && job.is_none()
+                        && let Some(queue) = Queue::open_existing(tx.root())?
+                    {
+                        for id in revisions.keys() {
+                            match queue.get(&JobId::for_key(VECTORS_KIND, id.as_str())) {
+                                Ok(current)
+                                    if current.input["search_confirmation"]
+                                        .as_str()
+                                        .is_some_and(|approved| approved != *expected) =>
+                                {
+                                    return Err(denied(
+                                        "the current Search job has a narrower approval",
+                                    ));
+                                }
+                                Ok(_) | Err(Error::NotFound(_)) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    match approval {
+                        SearchApproval::RebuildBound(expected)
+                            if provider
+                                .grant
+                                .search_fingerprint(provider.configured_model.as_deref())?
+                                == *expected => {}
+                        SearchApproval::Bound(expected)
+                            if job.is_none_or(|job| {
+                                job.input["search_confirmation"].as_str() == Some(*expected)
+                                    && job.input["search_model"]
+                                        .as_str()
+                                        .is_none_or(|model| model == provider.entry.id)
+                            }) && provider
+                                .grant
+                                .search_fingerprint(provider.configured_model.as_deref())?
+                                == *expected => {}
+                        _ => {
+                            return Err(denied(
+                                "the Search destination is not approved for this revision",
+                            ));
+                        }
+                    }
+                }
+                check_destination(AutoApproval::Manual, None)
+            });
+            checked.map_err(search_gate_error)?;
+        }
+        RequestScope::Transcript {
+            library,
+            snapshot,
+            job,
+            auto,
+            ..
+        } => {
+            let checked = library.write(|tx| {
+                check_job(tx, job)?;
+                let current = tx.load_meeting(&snapshot.id)?;
+                if transcript_changed(snapshot, &current) || current.segments != snapshot.segments {
+                    return Err(broscribe_core::publication::stale_transcript());
+                }
+                if let Some(job) = job {
+                    if let Some(revision) = job.input.get("publication_revision") {
+                        let revision = TranscriptRevision::deserialize(revision)
+                            .map_err(|_| broscribe_core::publication::stale_transcript())?;
+                        if !revision.matches(snapshot)? {
+                            return Err(broscribe_core::publication::stale_transcript());
+                        }
+                    } else if provider.is_some()
+                        && job.input["transcript_revision"].as_str()
+                            != Some(&transcript_revision(snapshot)?)
+                    {
+                        return Err(broscribe_core::publication::stale_transcript());
+                    }
+                }
+                check_destination(*auto, *job)
+            });
+            checked.map_err(|error| match error {
+                Error::ConsentRequired(_) => denied(PROVIDER_APPROVAL_CHANGED),
+                error => error,
+            })?;
+        }
+    }
+    send()
+}
+
+pub(crate) fn provider_dispatch<T>(
+    provider: Option<&OutboundProvider>,
+    model: Option<&str>,
+    scope: Option<&RequestScope<'_>>,
+    send: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Unit tests of response parsing and command containment use unbound
+    // loopback servers or synthetic executables.
+    if cfg!(test) && provider.is_none() && scope.is_none() {
+        return dispatch(None, model, &RequestScope::Direct, send);
+    }
+    let provider = provider.ok_or_else(missing_scope)?;
+    dispatch(
+        Some(provider),
+        model,
+        scope.ok_or_else(missing_scope)?,
+        send,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broscribe_core::schema::{Source, now};
+
+    #[test]
+    fn changed_transcript_and_search_approval_have_distinct_refusals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mut meeting = Meeting::new(MeetingId::random(), Source::Import, now());
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let snapshot = meeting.clone();
+        let old_windows = meeting_window_revision(&meeting);
+        meeting.notes.push(broscribe_core::schema::Note {
+            at_s: 0.0,
+            text: "Synthetic revision.".into(),
+        });
+        library.write(|tx| tx.save_meeting(&meeting)).unwrap();
+
+        let error = dispatch(
+            None,
+            None,
+            &RequestScope::Transcript {
+                library: &library,
+                snapshot: &snapshot,
+                job: None,
+                auto: AutoApproval::Manual,
+                cancelled: None,
+            },
+            || -> Result<()> { panic!("stale transcript reached transport") },
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), broscribe_core::publication::STALE_TRANSCRIPT);
+        assert_eq!(
+            error.to_string(),
+            "The transcript changed. Summarise again."
+        );
+
+        let revisions = HashMap::from([(meeting.id.clone(), Some(old_windows))]);
+        let revision = TranscriptRevision::capture(&snapshot).unwrap();
+        let error = dispatch(
+            None,
+            None,
+            &RequestScope::Windows {
+                library: &library,
+                revisions: &revisions,
+                job: None,
+                publication: Some(SearchRevision::Publication(&revision)),
+                approval: SearchApproval::LocalOnly,
+            },
+            || -> Result<()> { panic!("stale Search approval reached transport") },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::ConsentRequired(message) if message == SEARCH_APPROVAL_CHANGED)
+        );
+    }
+}

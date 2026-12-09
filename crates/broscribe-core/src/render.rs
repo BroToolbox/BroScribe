@@ -48,6 +48,16 @@ pub fn speaker_label(
     speaker: Option<SpeakerId>,
     people: &PeopleLookup,
 ) -> String {
+    speaker_label_as(meeting, speaker, people, NameStyle::Raw)
+}
+
+/// Render a speaker reference with the vocabulary and escaping of its output format.
+pub fn speaker_label_as(
+    meeting: &Meeting,
+    speaker: Option<SpeakerId>,
+    people: &PeopleLookup,
+    style: NameStyle,
+) -> String {
     let Some(id) = speaker else {
         return "Unknown".to_owned();
     };
@@ -56,21 +66,65 @@ pub fn speaker_label(
         .speaker(id)
         .and_then(|s| s.named_person())
         .and_then(|p| people.display_name(p))
-        .map_or_else(|| unnamed_speaker_label(meeting, id), str::to_owned)
+        .map_or_else(
+            || {
+                if matches!(style, NameStyle::Json | NameStyle::JsonMarkdown) {
+                    machine_unnamed_speaker_label(Some(id), is_unnamed_microphone(meeting, id))
+                } else {
+                    unnamed_speaker_label(meeting, id)
+                }
+            },
+            |name| style.apply(name),
+        )
+}
+
+pub(crate) fn machine_unnamed_speaker_label(id: Option<SpeakerId>, microphone: bool) -> String {
+    if microphone {
+        "Unknown (mic)".to_owned()
+    } else {
+        id.map_or_else(
+            || "Unknown".to_owned(),
+            |id| format!("Speaker {}", id.number()),
+        )
+    }
+}
+
+/// Display name of a numbered voice before it has a person's name.
+pub fn voice_label(number: u32) -> String {
+    unnamed_voice_label(Some(number), false)
+}
+
+fn unnamed_voice_label(number: Option<u32>, microphone: bool) -> String {
+    let mut label = number.map_or_else(|| "Unknown".to_owned(), |number| format!("Voice {number}"));
+    if microphone {
+        label.push_str(" (mic)");
+    }
+    label
+}
+
+/// Display the numbered source of an unnamed microphone label in human-readable text.
+/// Keep the underlying label available for indexed data and machine output.
+pub fn display_speaker_label(label: &str, unnamed: Option<SpeakerId>, style: NameStyle) -> String {
+    match unnamed {
+        Some(id) if label == "Unknown (mic)" => unnamed_voice_label(Some(id.number()), true),
+        _ => style.apply(label),
+    }
 }
 
 /// Label of shown speaker `id` when it has no named person: `Unknown (mic)`
 /// for the paired microphone track outside room setups (`hybrid_room`,
-/// `in_person`), else `Speaker N`. The one fallback the transcript, the
-/// frontmatter, exports, the index and search share.
+/// `in_person`), else `Voice N`.
 pub fn unnamed_speaker_label(meeting: &Meeting, id: SpeakerId) -> String {
-    if meeting.speaker(id).is_some_and(|s| s.track == "mic")
-        && !matches!(meeting.setup.as_deref(), Some("hybrid_room" | "in_person"))
-    {
-        "Unknown (mic)".to_owned()
+    if is_unnamed_microphone(meeting, id) {
+        unnamed_voice_label(None, true)
     } else {
-        format!("Speaker {}", id.number())
+        voice_label(id.number())
     }
+}
+
+fn is_unnamed_microphone(meeting: &Meeting, id: SpeakerId) -> bool {
+    meeting.speaker(id).is_some_and(|s| s.track == "mic")
+        && !matches!(meeting.setup.as_deref(), Some("hybrid_room" | "in_person"))
 }
 
 /// How a name (a person's, a speaker label, a provider-written owner) is
@@ -80,8 +134,12 @@ pub fn unnamed_speaker_label(meeting: &Meeting, id: SpeakerId) -> String {
 /// rewritten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NameStyle {
-    /// As stored: JSON values, the app's plain fields, the index.
+    /// Unescaped display names for the app's plain fields and the index.
     Raw,
+    /// Raw names with the stable machine-format speaker fallbacks.
+    Json,
+    /// Escape names in Markdown embedded in a JSON export.
+    JsonMarkdown,
     /// One line: every [`crate::names::is_name_control`] character becomes
     /// a space, then the name is trimmed. Plain-text output.
     Plain,
@@ -94,9 +152,9 @@ pub enum NameStyle {
 impl NameStyle {
     pub fn apply(self, name: &str) -> String {
         match self {
-            Self::Raw => name.to_owned(),
+            Self::Raw | Self::Json => name.to_owned(),
             Self::Plain => plain_name(name),
-            Self::Markdown => markdown_name(&plain_name(name)),
+            Self::Markdown | Self::JsonMarkdown => markdown_name(&plain_name(name)),
         }
     }
 }
@@ -218,7 +276,7 @@ pub fn substitute_speakers_as(
 ) -> String {
     map_placeholders(text, |inner| {
         let name = if let Ok(id) = SpeakerId::parse(inner) {
-            speaker_label(meeting, Some(id), people)
+            return Some(speaker_label_as(meeting, Some(id), people, style));
         } else if is_line_label(inner) {
             line_label_name(line_people, inner, people)
         } else {
@@ -239,14 +297,25 @@ pub fn enrichment_who(
     name: Option<&str>,
     people: &PeopleLookup,
 ) -> Option<String> {
+    enrichment_who_as(meeting, line_people, speaker, name, people, NameStyle::Raw)
+}
+
+pub(crate) fn enrichment_who_as(
+    meeting: &Meeting,
+    line_people: &BTreeMap<String, PersonId>,
+    speaker: Option<SpeakerId>,
+    name: Option<&str>,
+    people: &PeopleLookup,
+    style: NameStyle,
+) -> Option<String> {
     if let Some(id) = speaker {
-        return Some(speaker_label(meeting, Some(id), people));
+        return Some(speaker_label_as(meeting, Some(id), people, style));
     }
     let name = name.map(str::trim).filter(|n| !n.is_empty())?;
     Some(if is_line_label(name) {
-        line_label_name(line_people, name, people)
+        style.apply(&line_label_name(line_people, name, people))
     } else {
-        substitute_speakers(meeting, line_people, name, people)
+        substitute_speakers_as(meeting, line_people, name, people, style)
     })
 }
 
@@ -406,17 +475,46 @@ pub const MEETING_MD_IDENTITY_LIMIT: u64 = 1 << 20;
 pub fn read_meeting_md_identity(
     path: &std::path::Path,
 ) -> std::io::Result<Option<MeetingMdIdentity>> {
-    meeting_md_identity_from(std::fs::File::open(path)?)
+    Ok(meeting_md_header_from(std::fs::File::open(path)?)?
+        .filter(|header| !header.pending)
+        .map(|header| header.identity))
+}
+
+/// Whether `path` holds BroScribe's own `pending` `meeting.md` for `id`
+/// (written right before `meeting.json` when a save changes the meeting's
+/// identity, such as promoting a provisional recording to final).
+pub fn is_pending_meeting_md(
+    path: &std::path::Path,
+    id: &crate::MeetingId,
+    started_at: chrono::DateTime<chrono::FixedOffset>,
+) -> std::io::Result<bool> {
+    Ok(meeting_md_header_from(std::fs::File::open(path)?)?
+        .is_some_and(|header| header.pending && header.id == *id && header.started == started_at))
+}
+
+/// Hints for reporting retained playback copies after the canonical record is lost.
+pub(crate) fn read_meeting_md_playback_key(
+    path: &std::path::Path,
+    id: &crate::MeetingId,
+) -> std::io::Result<Option<(chrono::DateTime<chrono::FixedOffset>, String)>> {
+    let header = meeting_md_header_from(std::fs::File::open(path)?)?;
+    Ok(header
+        .filter(|header| !header.pending && header.id == *id)
+        .and_then(|header| Some((header.started, header.identity.recording_sha256?))))
+}
+
+struct MeetingMdHeader {
+    id: crate::MeetingId,
+    started: chrono::DateTime<chrono::FixedOffset>,
+    pending: bool,
+    identity: MeetingMdIdentity,
 }
 
 /// [`read_meeting_md_identity`] of what `source` holds: whole lines, at
 /// most [`MEETING_MD_IDENTITY_LIMIT`] bytes, stopping after the first line
 /// when it does not open a frontmatter, after the line that closes it, or
-/// at a line cut short (end of file or of the limit). What was read is
-/// judged by [`parse_meeting_md_identity`] alone.
-fn meeting_md_identity_from(
-    source: impl std::io::Read,
-) -> std::io::Result<Option<MeetingMdIdentity>> {
+/// at a line cut short (end of file or of the limit).
+fn meeting_md_header_from(source: impl std::io::Read) -> std::io::Result<Option<MeetingMdHeader>> {
     use std::io::BufRead;
     let mut reader = std::io::BufReader::new(source.take(MEETING_MD_IDENTITY_LIMIT));
     let mut head = Vec::new();
@@ -433,7 +531,7 @@ fn meeting_md_identity_from(
             break;
         }
     }
-    Ok(parse_meeting_md_identity(&head))
+    Ok(parse_meeting_md_header(&head))
 }
 
 /// Reads back only the identities from the start of a `meeting.md` (`head`
@@ -445,13 +543,16 @@ fn meeting_md_identity_from(
 /// identity change may have reached `meeting.json` but not this file, so
 /// not even its recording hash still holds).
 pub fn parse_meeting_md_identity(head: &[u8]) -> Option<MeetingMdIdentity> {
+    parse_meeting_md_header(head)
+        .filter(|header| !header.pending)
+        .map(|header| header.identity)
+}
+
+fn parse_meeting_md_header(head: &[u8]) -> Option<MeetingMdHeader> {
     #[derive(Deserialize)]
     struct Read {
-        // Required, never used: only a meeting's frontmatter counts.
-        #[serde(rename = "id")]
-        _id: crate::MeetingId,
-        #[serde(rename = "started")]
-        _started: chrono::DateTime<chrono::FixedOffset>,
+        id: crate::MeetingId,
+        started: chrono::DateTime<chrono::FixedOffset>,
         #[serde(default)]
         recording: Option<ReadRecording>,
         #[serde(default)]
@@ -488,17 +589,26 @@ pub fn parse_meeting_md_identity(head: &[u8]) -> Option<MeetingMdIdentity> {
     }
     let yaml = std::str::from_utf8(&rest[..end?]).ok()?;
     let read: Read = serde_saphyr::from_str(yaml).ok()?;
-    let provenance = match read.provenance {
-        None => None,
-        Some(p) if p.pending || p.version != MEETING_PROVENANCE_VERSION => return None,
-        Some(p) => Some(MeetingMdProvenance {
-            source_sha256: p.source_sha256,
-            source_id_sha256: p.source_id_sha256,
-        }),
+    let (pending, provenance) = match read.provenance {
+        None => (false, None),
+        Some(p) if p.version != MEETING_PROVENANCE_VERSION => return None,
+        Some(p) if p.pending => (true, None),
+        Some(p) => (
+            false,
+            Some(MeetingMdProvenance {
+                source_sha256: p.source_sha256,
+                source_id_sha256: p.source_id_sha256,
+            }),
+        ),
     };
-    Some(MeetingMdIdentity {
-        recording_sha256: read.recording.map(|r| r.sha256),
-        provenance,
+    Some(MeetingMdHeader {
+        id: read.id,
+        started: read.started,
+        pending,
+        identity: MeetingMdIdentity {
+            recording_sha256: read.recording.map(|r| r.sha256),
+            provenance,
+        },
     })
 }
 
@@ -707,10 +817,14 @@ pub struct Turn {
 
 impl Turn {
     pub(crate) fn display_name(&self, style: NameStyle) -> String {
+        let unnamed = self
+            .speaker
+            .filter(|_| self.person_id.is_none() && !self.overlapping_speech);
+        let label = display_speaker_label(&self.name, unnamed, style);
         crate::transcript::display_label(
-            &self.name,
+            &label,
             self.overlapping_speech && self.person_id.is_some(),
-            style,
+            NameStyle::Raw,
         )
     }
 }
@@ -723,6 +837,15 @@ pub fn transcript_turns(
     meeting: &Meeting,
     attribution: &[crate::ops::SegmentAttribution],
     people: &PeopleLookup,
+) -> Vec<Turn> {
+    transcript_turns_as(meeting, attribution, people, NameStyle::Raw)
+}
+
+pub(crate) fn transcript_turns_as(
+    meeting: &Meeting,
+    attribution: &[crate::ops::SegmentAttribution],
+    people: &PeopleLookup,
+    style: NameStyle,
 ) -> Vec<Turn> {
     let mut segments: Vec<_> = meeting
         .segments
@@ -761,10 +884,10 @@ pub fn transcript_turns(
                     if overlapping_speech {
                         crate::transcript::OVERLAP_LABEL.to_owned()
                     } else {
-                        speaker_label(meeting, first.speaker, people)
+                        speaker_label_as(meeting, first.speaker, people, style)
                     }
                 },
-                str::to_owned,
+                |name| style.apply(name),
             );
         let speaker = shown(first);
         let person_id = who.line_person().cloned().or_else(|| {
@@ -811,14 +934,26 @@ pub fn render_template_file(
     result: &TemplateResult,
     people: &PeopleLookup,
 ) -> String {
-    let mut out = format!(
-        "# {}\n\n",
-        NameStyle::Markdown.apply(result.template_name.trim())
-    );
+    render_template_file_as(meeting, result, people, NameStyle::Markdown)
+}
+
+pub(crate) fn render_template_file_as(
+    meeting: &Meeting,
+    result: &TemplateResult,
+    people: &PeopleLookup,
+    style: NameStyle,
+) -> String {
+    let mut out = format!("# {}\n\n", style.apply(result.template_name.trim()));
     if crate::ops::template_is_stale(meeting, result) {
         out.push_str("> This result predates changes to the transcript.\n\n");
     }
-    out.push_str(&template_result_md(meeting, result, people));
+    out.push_str(&substitute_speakers_as(
+        meeting,
+        &result.line_people,
+        result.markdown.trim(),
+        people,
+        style,
+    ));
     out.push('\n');
     out
 }
@@ -942,7 +1077,7 @@ mod tests {
             lines,
             vec![
                 "[00:00:01] Ana Example: Hello there. Shall we start?",
-                "[01:01:01] Speaker 2: Yes.",
+                "[01:01:01] Voice 2: Yes.",
             ]
         );
     }
@@ -951,7 +1086,7 @@ mod tests {
     fn unknown_person_and_self_labels() {
         let mut m = sample_meeting();
         let md = render_meeting_md(&m, &PeopleLookup::default()).unwrap();
-        assert!(md.contains("[00:00:01] Speaker 1: Hello there."));
+        assert!(md.contains("[00:00:01] Voice 1: Hello there."));
 
         let mut me = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "");
         me.is_self = true;
@@ -982,7 +1117,7 @@ mod tests {
         assert_eq!(v["duration_min"], 2);
         assert_eq!(v["participants"][0]["talk_share"], 0.6);
         assert_eq!(v["participants"][0]["email"], "ana@example.com");
-        assert_eq!(v["participants"][1]["name"], "Speaker 2");
+        assert_eq!(v["participants"][1]["name"], "Voice 2");
         assert_eq!(v["languages"][0]["to"], "02:05");
     }
 
@@ -1096,11 +1231,30 @@ mod tests {
         let (front, body) = md.split_at(close);
         assert!(body.contains("## Transcript"), "{body}");
         assert_eq!(
-            meeting_md_identity_from(Only(front.as_bytes())).unwrap(),
+            meeting_md_header_from(Only(front.as_bytes()))
+                .unwrap()
+                .map(|header| header.identity),
             Some(expected.clone())
         );
         // Not a frontmatter: nothing past the first line is read.
-        assert_eq!(meeting_md_identity_from(Only(b"# Notes\n")).unwrap(), None);
+        assert!(
+            meeting_md_header_from(Only(b"# Notes\n"))
+                .unwrap()
+                .is_none()
+        );
+
+        let pending_dir = tempfile::tempdir().unwrap();
+        let pending_path = pending_dir.path().join(crate::paths::MEETING_MD);
+        let pending = render_pending_meeting_md(&m, &PeopleLookup::new([ana()])).unwrap();
+        std::fs::write(&pending_path, &pending).unwrap();
+        assert_eq!(read_meeting_md_identity(&pending_path).unwrap(), None);
+        assert!(is_pending_meeting_md(&pending_path, &m.id, m.started_at).unwrap());
+        let other_id = crate::MeetingId::parse("m-abcdef").unwrap();
+        assert!(!is_pending_meeting_md(&pending_path, &other_id, m.started_at).unwrap());
+        std::fs::write(&pending_path, &md).unwrap();
+        assert!(!is_pending_meeting_md(&pending_path, &m.id, m.started_at).unwrap());
+        std::fs::write(&pending_path, "# Unrelated\n").unwrap();
+        assert!(!is_pending_meeting_md(&pending_path, &m.id, m.started_at).unwrap());
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(crate::paths::MEETING_MD);
@@ -1216,7 +1370,7 @@ mod tests {
             "a current enrichment is not stale"
         );
         assert!(
-            body.contains("Ana Example asked Speaker 2 and Speaker 9 about {{X}} {{S0}}."),
+            body.contains("Ana Example asked Voice 2 and Voice 9 about {{X}} {{S0}}."),
             "{body}"
         );
         assert!(
@@ -1224,9 +1378,7 @@ mod tests {
             "{body}"
         );
         assert!(
-            body.contains(
-                "- [ ] Speaker 2 sends the notes — Speaker 2, due 2026-11-20, 01:01:01\n"
-            ),
+            body.contains("- [ ] Voice 2 sends the notes — Voice 2, due 2026-11-20, 01:01:01\n"),
             "{body}"
         );
         assert!(
@@ -1274,7 +1426,7 @@ mod tests {
             "{md}"
         );
         assert!(
-            md.contains("- [ ] ~~Speaker 2 sends the notes~~ (dropped) — "),
+            md.contains("- [ ] ~~Voice 2 sends the notes~~ (dropped) — "),
             "{md}"
         );
         let yaml = md
@@ -1324,7 +1476,7 @@ mod tests {
             vec![
                 "[00:00:01] Ana Example: Hello there.",
                 "[00:00:03] Bo Example: Shall we start?",
-                "[01:01:01] Speaker 2: Yes.",
+                "[01:01:01] Voice 2: Yes.",
             ]
         );
         // A correction whose text no longer matches applies nowhere.
@@ -1472,10 +1624,7 @@ mod name_safety_tests {
             )),
             "{body}"
         );
-        assert!(
-            body.contains(&format!("{SHOWN} asked Speaker 2.")),
-            "{body}"
-        );
+        assert!(body.contains(&format!("{SHOWN} asked Voice 2.")), "{body}");
         assert!(
             body.contains(&format!("- [00:00:03] Start now ({SHOWN})\n")),
             "{body}"
@@ -1597,7 +1746,7 @@ mod name_safety_tests {
         assert_eq!(s2.assignment, Assignment::None);
         let people = PeopleLookup::default();
         let md = render_meeting_md(&m, &people).unwrap();
-        assert!(md.contains("[01:01:01] Unknown (mic): Yes."), "{md}");
+        assert!(md.contains("[01:01:01] Voice 2 (mic): Yes."), "{md}");
         let yaml = md
             .strip_prefix("---\n")
             .unwrap()
@@ -1614,9 +1763,9 @@ mod name_safety_tests {
         m.setup = Some("in_person".into());
         assert_eq!(
             unnamed_speaker_label(&m, SpeakerId::new(2).unwrap()),
-            "Speaker 2"
+            "Voice 2"
         );
         let md = render_meeting_md(&m, &people).unwrap();
-        assert!(md.contains("[01:01:01] Speaker 2: Yes."), "{md}");
+        assert!(md.contains("[01:01:01] Voice 2: Yes."), "{md}");
     }
 }

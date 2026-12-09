@@ -2,11 +2,9 @@
 //! each journal segment from its (skew-corrected) device rate to the common
 //! timeline rate, and by the daemon to feed 16 kHz to the live preview.
 //!
-//! Windowed sinc (Blackman) read from an oversampled table with linear
-//! interpolation between phases. The kernel is centred on each output
+//! Windowed sinc (Blackman) read from an oversampled polyphase table with
+//! linear interpolation between phases. The kernel is centred on each output
 //! instant, so resampling adds no delay. An exact 1:1 ratio is a copy.
-
-use std::collections::VecDeque;
 
 /// Zero crossings of the sinc on each side.
 const ZERO_CROSSINGS: usize = 16;
@@ -17,12 +15,16 @@ pub struct Resampler {
     /// Input samples per output sample.
     step: f64,
     passthrough: bool,
-    /// Kernel half-width in input samples.
+    /// Kernel half-width in input samples (`taps = 2 * half`).
     half: usize,
-    /// Kernel at `t = -half + k / PHASES`, `k = 0..=2·half·PHASES`.
-    table: Vec<f32>,
-    buf: VecDeque<f32>,
-    /// Absolute input index of `buf[0]`.
+    /// Polyphase kernel rows of length `2 * half`: row `q` (`0..=PHASES`)
+    /// holds the weights for fractional sample offset `1 - q / PHASES`, so
+    /// every output sample runs a contiguous multiply-accumulate over slices.
+    poly: Vec<f32>,
+    buf: Vec<f32>,
+    /// Index of the first live sample in `buf`.
+    head: usize,
+    /// Absolute input index of `buf[head]`.
     buf_start: u64,
     /// Input samples received.
     fed: u64,
@@ -44,12 +46,19 @@ impl Resampler {
         } else {
             (ZERO_CROSSINGS as f64 / fc).ceil() as usize
         };
-        let table = if passthrough {
+        let taps = 2 * half;
+        let poly = if passthrough {
             Vec::new()
         } else {
-            (0..=2 * half * PHASES)
-                .map(|k| {
-                    let t = k as f64 / PHASES as f64 - half as f64;
+            let max_idx = taps * PHASES;
+            let mut poly = vec![0.0f32; (PHASES + 1) * taps];
+            for k in 0..taps {
+                for q in 0..=PHASES {
+                    let idx = k * PHASES + q;
+                    if idx >= max_idx {
+                        continue;
+                    }
+                    let t = idx as f64 / PHASES as f64 - half as f64;
                     let x = fc * t;
                     let sinc = if x.abs() < 1e-12 {
                         1.0
@@ -60,16 +69,18 @@ impl Resampler {
                     let window = 0.42
                         + 0.5 * (std::f64::consts::PI * u).cos()
                         + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
-                    (fc * sinc * window) as f32
-                })
-                .collect()
+                    poly[q * taps + k] = (fc * sinc * window) as f32;
+                }
+            }
+            poly
         };
         Self {
             step,
             passthrough,
             half,
-            table,
-            buf: VecDeque::new(),
+            poly,
+            buf: Vec::new(),
+            head: 0,
             buf_start: 0,
             fed: 0,
             produced: 0,
@@ -82,6 +93,7 @@ impl Resampler {
     /// for the same rates.
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.head = 0;
         self.buf_start = 0;
         self.fed = 0;
         self.produced = 0;
@@ -115,7 +127,7 @@ impl Resampler {
     }
 
     pub fn push(&mut self, input: &[f32]) {
-        self.buf.extend(input);
+        self.buf.extend_from_slice(input);
         self.fed += input.len() as u64;
     }
 
@@ -128,66 +140,106 @@ impl Resampler {
     /// the count.
     pub fn pull(&mut self, out: &mut [f32]) -> usize {
         if self.passthrough {
-            let n = out.len().min(self.buf.len());
-            for (o, s) in out.iter_mut().zip(self.buf.drain(..n)) {
-                *o = s;
-            }
+            let avail = self.buf.len() - self.head;
+            let n = out.len().min(avail);
+            out[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
+            self.head += n;
             self.buf_start += n as u64;
             self.produced += n as u64;
+            self.compact();
             return n;
         }
         let half = self.half as i64;
+        let taps = 2 * self.half;
+        let slice = &self.buf[self.head..];
+        let buf_start = self.buf_start as i64;
+        let buf_end = buf_start + slice.len() as i64;
+        let fed = self.fed as i64;
         let mut n = 0;
         while n < out.len() {
             let p = self.produced as f64 * self.step;
             let base = p.floor() as i64;
-            let frac = p - base as f64;
-            if !self.ended && base + half >= self.fed as i64 {
+            if !self.ended && base + half >= fed {
                 break;
             }
-            let mut acc = 0.0f32;
-            for j in (1 - half)..=half {
-                let w = self.kernel(j as f64 - frac);
-                if w != 0.0 {
-                    acc += w * self.sample(base + j);
+            let frac = p - base as f64;
+            let u = ((1.0 - frac) * PHASES as f64).clamp(0.0, PHASES as f64);
+            let q = u.floor() as usize;
+            let first = base + 1 - half;
+            let (lo, hi) = if first >= buf_start && first + taps as i64 <= buf_end {
+                (0, taps)
+            } else {
+                (
+                    (buf_start - first).clamp(0, taps as i64) as usize,
+                    (buf_end - first).clamp(0, taps as i64) as usize,
+                )
+            };
+            let acc = if lo < hi {
+                let off = (first + lo as i64 - buf_start) as usize;
+                let window = &slice[off..off + (hi - lo)];
+                if q >= PHASES {
+                    dot(window, &self.poly[PHASES * taps + lo..PHASES * taps + hi])
+                } else {
+                    let f = (u - q as f64) as f32;
+                    dot_lerp(
+                        window,
+                        &self.poly[q * taps + lo..q * taps + hi],
+                        &self.poly[(q + 1) * taps + lo..(q + 1) * taps + hi],
+                        f,
+                    )
                 }
-            }
+            } else {
+                0.0
+            };
             out[n] = acc;
             n += 1;
             self.produced += 1;
         }
         // Forget input no future output can reach.
         let keep_from = (self.produced as f64 * self.step).floor() as i64 - half;
-        if keep_from > self.buf_start as i64 {
-            let drop = ((keep_from as u64 - self.buf_start) as usize).min(self.buf.len());
-            self.buf.drain(..drop);
+        if keep_from > buf_start {
+            let drop = ((keep_from - buf_start) as usize).min(self.buf.len() - self.head);
+            self.head += drop;
             self.buf_start += drop as u64;
+            self.compact();
         }
         n
     }
 
-    fn sample(&self, index: i64) -> f32 {
-        if index < self.buf_start as i64 {
-            return 0.0;
+    fn compact(&mut self) {
+        if self.head == 0 {
+            return;
         }
-        self.buf
-            .get((index - self.buf_start as i64) as usize)
-            .copied()
-            .unwrap_or(0.0)
+        if self.head >= self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= 4096 && self.head * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
     }
+}
 
-    fn kernel(&self, t: f64) -> f32 {
-        let x = (t + self.half as f64) * PHASES as f64;
-        if x < 0.0 {
-            return 0.0;
-        }
-        let i = x.floor() as usize;
-        if i + 1 >= self.table.len() {
-            return 0.0;
-        }
-        let f = (x - i as f64) as f32;
-        self.table[i] * (1.0 - f) + self.table[i + 1] * f
+#[inline]
+fn dot(samples: &[f32], weights: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    for (&s, &w) in samples.iter().zip(weights) {
+        acc += s * w;
     }
+    acc
+}
+
+#[inline]
+fn dot_lerp(samples: &[f32], w0: &[f32], w1: &[f32], f: f32) -> f32 {
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    for ((&s, &c0), &c1) in samples.iter().zip(w0).zip(w1) {
+        a0 += s * c0;
+        a1 += s * c1;
+    }
+    a0 * (1.0 - f) + a1 * f
 }
 
 /// Resamples a whole buffer. Converting many blocks at one rate, keep a
@@ -278,5 +330,111 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(err < 0.01, "max error {err}");
+    }
+
+    /// Reference implementation of the original table-indexed windowed-sinc
+    /// resampler, used to verify the polyphase slice loop keeps outputs identical.
+    fn direct_reference(input: &[f32], in_rate: f64, out_rate: f64) -> Vec<f32> {
+        let step = in_rate / out_rate;
+        let fc = 0.95 * (1.0 / step).min(1.0);
+        let half = (ZERO_CROSSINGS as f64 / fc).ceil() as usize;
+        let table: Vec<f32> = (0..=2 * half * PHASES)
+            .map(|k| {
+                let t = k as f64 / PHASES as f64 - half as f64;
+                let x = fc * t;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                };
+                let u = t / half as f64;
+                let window = 0.42
+                    + 0.5 * (std::f64::consts::PI * u).cos()
+                    + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
+                (fc * sinc * window) as f32
+            })
+            .collect();
+        let len = (input.len() as f64 / step).round() as usize;
+        let half_i = half as i64;
+        (0..len)
+            .map(|n| {
+                let p = n as f64 * step;
+                let base = p.floor() as i64;
+                let frac = p - base as f64;
+                let mut acc = 0.0f32;
+                for j in (1 - half_i)..=half_i {
+                    let t = j as f64 - frac;
+                    let x = (t + half as f64) * PHASES as f64;
+                    if x >= 0.0 {
+                        let i = x.floor() as usize;
+                        if i + 1 < table.len() {
+                            let f = (x - i as f64) as f32;
+                            let w = table[i] * (1.0 - f) + table[i + 1] * f;
+                            let idx = base + j;
+                            if idx >= 0 && (idx as usize) < input.len() {
+                                acc += w * input[idx as usize];
+                            }
+                        }
+                    }
+                }
+                acc
+            })
+            .collect()
+    }
+
+    #[test]
+    fn polyphase_matches_direct_sinc_across_ratios_and_bounded_streaming() {
+        for (in_rate, out_rate, n) in [
+            (48_000.0, 16_000.0, 4_800),
+            (44_100.0, 16_000.0, 4_410),
+            (48_004.8, 48_000.0, 4_800),
+            (16_000.0, 48_000.0, 1_600),
+            (48_000.0, 16_000.0, 7),
+        ] {
+            let x = sine(in_rate, 440.0, n);
+            let got = resample(&x, in_rate, out_rate);
+            let want = direct_reference(&x, in_rate, out_rate);
+            assert_eq!(got.len(), want.len(), "{in_rate}->{out_rate} ({n})");
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "{in_rate}->{out_rate} ({n}): max_diff = {max_diff}"
+            );
+        }
+
+        // Streaming across many compaction cycles matches one-shot bit-for-bit
+        // and keeps the internal buffer bounded.
+        let x = sine(48_000.0, 330.0, 96_000);
+        let one_shot = resample(&x, 48_000.0, 16_000.0);
+        let mut r = Resampler::new(48_000.0, 16_000.0);
+        let mut streamed = Vec::with_capacity(one_shot.len());
+        let mut scratch = [0.0f32; 173];
+        for chunk in x.chunks(509) {
+            r.push(chunk);
+            loop {
+                let n = r.pull(&mut scratch);
+                if n == 0 {
+                    break;
+                }
+                streamed.extend_from_slice(&scratch[..n]);
+            }
+            assert!(
+                r.buf.len() < 10_000,
+                "streaming buffer should stay bounded, got {}",
+                r.buf.len()
+            );
+        }
+        r.finish();
+        while streamed.len() < one_shot.len() {
+            let take = (one_shot.len() - streamed.len()).min(scratch.len());
+            let n = r.pull(&mut scratch[..take]);
+            assert!(n > 0);
+            streamed.extend_from_slice(&scratch[..n]);
+        }
+        assert_eq!(streamed, one_shot);
     }
 }

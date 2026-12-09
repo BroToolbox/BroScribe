@@ -541,3 +541,34 @@ fn detached_runner_persists_secondary_update_state_warnings() {
     );
     assert_eq!(RunnerReport::load(&world.data_dir()).unwrap(), Some(report));
 }
+
+#[test]
+fn runner_refuses_a_profile_that_differs_from_its_environment() {
+    let temp = tempfile::tempdir().unwrap();
+    let selected = temp.path().join("selected");
+    let other = temp.path().join("other");
+    let run = |profile: Option<&Path>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_broscribe-update-runner"));
+        command.arg("--data-dir").arg(&selected).env(
+            broscribe_platform::paths::ENV_LIBRARY,
+            temp.path().join("library"),
+        );
+        let data_dir = broscribe_platform::paths::ENV_DATA_DIR;
+        if let Some(profile) = profile {
+            command.env(data_dir, profile);
+        } else {
+            command.env_remove(data_dir);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    for profile in [None, Some(other.as_path())] {
+        let refused = run(profile);
+        assert!(
+            refused.contains("set BROSCRIBE_DATA_DIR to match --data-dir"),
+            "{refused}"
+        );
+    }
+    assert!(run(Some(&selected)).contains("no update was handed over"));
+}

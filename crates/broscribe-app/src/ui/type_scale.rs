@@ -22,6 +22,14 @@ pub enum TextRole {
 }
 
 impl TextRole {
+    /// Design-system name for the heading role.
+    #[allow(non_upper_case_globals)]
+    pub const Heading: Self = Self::Title;
+
+    /// Design-system name for the subheading role.
+    #[allow(non_upper_case_globals)]
+    pub const Subheading: Self = Self::Section;
+
     fn metrics(self) -> (f32, f32, FontWeight, Option<&'static str>) {
         match self {
             Self::Display => (2.25, 2.5, FontWeight::SEMIBOLD, Some(fonts::DISPLAY)),
@@ -54,6 +62,24 @@ pub trait TextRoleExt: Styled + Sized {
 }
 
 impl<T: Styled> TextRoleExt for T {}
+
+/// Compact initials inside the design-system avatar sizes.
+pub(super) fn avatar_text<T: Styled>(element: T, size: gpui::Rems) -> T {
+    element
+        .font_family(fonts::SANS)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(size)
+        .line_height(size)
+}
+
+/// The compact mouth of the visor artwork, scaled with its eyes.
+pub(super) fn visor_art_text<T: Styled>(element: T) -> T {
+    element
+        .font_family(fonts::SANS)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(rems(0.5625))
+        .line_height(rems(0.625))
+}
 
 /// Align changing numbers without switching them to a different family.
 pub(crate) fn tabular<T: Styled>(element: T) -> T {
@@ -90,14 +116,14 @@ pub(crate) mod tests {
                 Some(fonts::DISPLAY),
             ),
             (
-                TextRole::Title,
+                TextRole::Heading,
                 22.,
                 28.,
                 FontWeight::SEMIBOLD,
                 Some(fonts::DISPLAY),
             ),
             (
-                TextRole::Section,
+                TextRole::Subheading,
                 16.,
                 22.,
                 FontWeight::SEMIBOLD,

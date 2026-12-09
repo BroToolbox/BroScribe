@@ -8,11 +8,10 @@ use std::time::{Duration, Instant};
 
 use broscribe_platform::DialogButtonOrder;
 use broscribe_platform_native::NativePlatform;
-use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::button::ButtonVariants as _;
 use gpui::component::dialog::{Cancel, DialogEntrance};
 use gpui::component::empty::Empty;
 use gpui::component::progress::Progress;
-use gpui::component::radio::Radio;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -27,80 +26,53 @@ use super::assets;
 use super::brand::brand;
 use super::type_scale::{TextRole, TextRoleExt as _};
 
-pub const CONTROL_GAP: Rems = rems(0.5);
-pub const GROUP_GAP: Rems = rems(0.75);
+mod actions;
+mod controls;
+mod date_field;
+#[cfg(test)]
+mod focus_harness;
+#[cfg(test)]
+mod focus_probe_tests;
+mod focus_ring;
+mod focus_scroll;
+mod layers;
+mod layout;
+mod list_tab;
+mod menu;
+mod people;
+#[cfg(test)]
+mod redesign_tests;
+mod surfaces;
+
+pub use actions::*;
+pub use controls::{Button, Checkbox, Input, Switch, Textarea};
+pub(crate) use date_field::{DateField, DateFieldEvent};
+#[cfg(test)]
+pub(crate) use focus_harness::{
+    assert_named_choices, assert_owned_region, assert_tab_region, assert_tab_region_after,
+    assert_tab_region_at_both_sizes, assert_tab_stops, assert_text_region, resize, root_window,
+    tab_to, use_text_size, wheel_to_edge,
+};
+pub(crate) use focus_ring::{control_focus_ring, focus_ring};
+pub(crate) use focus_scroll::{
+    LIST_OVERDRAW, RING_OUTSET, ScrollArea, focus_context, focus_list_item, focus_target,
+    list_state, reveal_active_row_start, scroll_y, show_list_item, virtual_list, virtual_rows,
+};
+pub use layers::*;
+pub use layout::*;
+pub(crate) use list_tab::{a11y_host, layered, name_enclosing, named_layer as popover_layer};
+#[cfg(test)]
+pub(crate) use menu::assert_menu_scrollbar_is_painted;
+pub use menu::{
+    ContextMenuArea, Menu, MenuButton, MenuItem, MenuItems, OpensContextMenu, OpensMenu, RowPopup,
+};
+pub use people::*;
+pub use surfaces::*;
+
+pub const CONTROL_GAP: Rems = SPACE_2;
+pub const GROUP_GAP: Rems = SPACE_3;
 
 gpui::actions!(rows, [OpenRowMenu]);
-
-/// A row's popup with the same anchored presentation for keyboard and pointer.
-pub(crate) struct RowPopup {
-    menu: gpui::Entity<gpui::component::menu::PopupMenu>,
-    origin: gpui::Point<gpui::Pixels>,
-    menu_focus: FocusHandle,
-    opener: FocusHandle,
-    _dismiss: Subscription,
-}
-
-impl RowPopup {
-    pub(crate) fn open<V: 'static>(
-        origin: gpui::Point<gpui::Pixels>,
-        opener: &FocusHandle,
-        window: &mut Window,
-        cx: &mut Context<V>,
-        items: impl FnOnce(gpui::component::menu::PopupMenu) -> gpui::component::menu::PopupMenu,
-        dismiss: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    ) -> Self {
-        use gpui::Focusable as _;
-
-        let menu = gpui::component::menu::PopupMenu::build(window, cx, |menu, _, _| {
-            items(menu.action_context(opener.clone()))
-        });
-        let subscription = cx.subscribe_in(
-            &menu,
-            window,
-            move |view, _, _: &gpui::DismissEvent, window, cx| {
-                dismiss(view, window, cx);
-            },
-        );
-        let menu_focus = menu.focus_handle(cx);
-        menu_focus.focus(window, cx);
-        Self {
-            menu,
-            origin,
-            menu_focus,
-            opener: opener.clone(),
-            _dismiss: subscription,
-        }
-    }
-
-    pub(crate) fn restore_focus(self, window: &mut Window, cx: &mut App) {
-        if self.menu_focus.contains_focused(window, cx) {
-            self.opener.focus(window, cx);
-        }
-    }
-
-    pub(crate) fn render<V: 'static>(
-        &self,
-        id: &'static str,
-        cx: &Context<V>,
-        dismiss: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
-    ) -> impl IntoElement {
-        gpui::deferred(
-            gpui::anchored()
-                .position(self.origin)
-                .snap_to_window_with_margin(px(8.))
-                .child(
-                    div()
-                        .id(id)
-                        .on_mouse_down_out(
-                            cx.listener(move |view, _, window, cx| dismiss(view, window, cx)),
-                        )
-                        .child(self.menu.clone()),
-                ),
-        )
-        .with_priority(gpui::base::POPUP_PRIORITY)
-    }
-}
 
 pub fn stack() -> Div {
     div().flex().flex_col().items_start().gap(CONTROL_GAP)
@@ -116,12 +88,24 @@ pub fn button<V: 'static>(
     cx: &Context<V>,
     on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Button {
-    disable_action(Button::new(id).label(label).self_start(), !enabled, cx).on_click(cx.listener(
-        move |this, _, window, cx| {
+    on_button_press(
+        disable_action(Button::new(id).label(label), !enabled, cx),
+        cx,
+        on_press,
+    )
+}
+
+fn on_button_press<V: 'static>(
+    button: Button,
+    cx: &Context<V>,
+    on_press: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Button {
+    button
+        .self_start()
+        .on_click(cx.listener(move |this, _, window, cx| {
             on_press(this, window, cx);
             cx.stop_propagation();
-        },
-    ))
+        }))
 }
 
 /// The one primary action of a region: violet, carrying the primary shadow
@@ -138,6 +122,11 @@ pub fn primary(button: Button, disabled: bool, cx: &App) -> Button {
             button.shadow(brand(cx).primary_shadow())
         }
     })
+}
+
+// The solid danger style is for the action inside a confirmation.
+fn confirm_danger_style(button: Button) -> Button {
+    button.danger()
 }
 
 /// The record dot a Start recording button carries before its label: the
@@ -164,8 +153,14 @@ pub fn record_dot(on_primary: bool, disabled: bool, cx: &App) -> Div {
 /// unless GPUI's element-level tab stop is set explicitly.
 pub fn disable_action(button: Button, disabled: bool, cx: &App) -> Button {
     button.disabled(disabled).when(disabled, |button| {
-        gpui::InteractiveElement::tab_index(button, 0).focus_visible(focus_halo(cx.theme().ring))
+        gpui::InteractiveElement::tab_index(button, 0)
+            .focus_visible(disabled_action_focus(cx.theme().ring))
     })
+}
+
+/// A borderless disabled button still needs a painted edge when reached by Tab.
+fn disabled_action_focus(ring: Hsla) -> impl Fn(gpui::StyleRefinement) -> gpui::StyleRefinement {
+    move |style| style.border_1().border_color(ring)
 }
 
 /// Preserve a disabled action's explanation on hover and in its accessible description.
@@ -257,6 +252,23 @@ pub(crate) fn radio_option<V: 'static>(
     .disabled(!enabled)
 }
 
+/// The space between radios that stand side by side: clearly more than
+/// between a radio's circle and its own label (`SPACE_2`), so each circle
+/// reads as its own label's. With less, the circle before "Standard" read
+/// as if it were Small's (round 15, council: Fable #3).
+pub(crate) const OPTION_GAP: Rems = SPACE_6;
+
+/// The layout of a [`ChoiceGroup`] whose options stand side by side,
+/// wrapping onto further lines when the row is full.
+pub(crate) fn choice_row() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap_x(OPTION_GAP)
+        .gap_y(SPACE_2)
+}
+
 #[derive(IntoElement)]
 pub(crate) struct ChoiceGroup {
     id: ElementId,
@@ -264,6 +276,7 @@ pub(crate) struct ChoiceGroup {
     label: SharedString,
     options: Vec<ChoiceOption>,
     fit_options: bool,
+    segmented: bool,
 }
 
 impl ChoiceGroup {
@@ -283,12 +296,20 @@ impl ChoiceGroup {
             label,
             options: Vec::new(),
             fit_options: false,
+            segmented: false,
         }
     }
 
     /// Give every option room in one row, allowing its label to wrap.
     pub(crate) fn fit_options(mut self) -> Self {
         self.fit_options = true;
+        self
+    }
+
+    /// Present short, mutually exclusive choices as adjacent toggle buttons.
+    /// Use the same radio semantics and roving focus as the ordinary group.
+    pub(crate) fn segmented(mut self) -> Self {
+        self.segmented = true;
         self
     }
 
@@ -315,40 +336,38 @@ impl RenderOnce for ChoiceGroup {
             self.options
                 .into_iter()
                 .enumerate()
-                .map(|(index, option)| {
+                .map(|(index, mut option)| {
                     let focus = window
                         .use_keyed_state(option.id.clone(), cx, |_, cx| {
-                            option.focus.unwrap_or_else(|| cx.focus_handle())
+                            option.focus.take().unwrap_or_else(|| cx.focus_handle())
                         })
                         .read(cx)
                         .clone();
                     if !option.disabled {
-                        enabled.push((index, focus, option.choose.clone()));
+                        enabled.push((index, focus.clone(), option.choose.clone()));
                     }
-                    let radio = Radio::new(option.id)
-                        .label(option.label)
-                        .when(self.fit_options, |radio| radio.flex_1().min_w_0())
-                        .children(option.details)
-                        .checked(option.checked)
-                        .when_some(option.accessibility_label, |radio, label| {
-                            radio.accessibility_label(label)
-                        })
-                        .disabled(option.disabled)
-                        .tab_stop(tab_stop == Some(index))
-                        .aria_position_in_set(index + 1)
-                        .aria_size_of_set(size)
-                        .on_change(move |checked, window, cx| {
-                            if *checked {
-                                (option.choose)(window, cx);
-                            }
-                        })
-                        .render(window, cx)
-                        .into_any_element();
+                    if self.segmented {
+                        return segmented_choice(option, &focus, index, size, tab_stop, cx);
+                    }
+                    let radio = choice_radio(
+                        option.id.clone(),
+                        &mut option,
+                        &focus,
+                        (index, size),
+                        tab_stop == Some(index),
+                        self.fit_options,
+                        cx,
+                    );
+                    let radio = focus_target(radio).into_any_element();
                     if let Some(trailing) = option.trailing {
+                        // No wider than the group: the label wraps before the
+                        // trailing control runs past the surface's edge.
                         div()
                             .flex()
                             .items_center()
                             .gap(CONTROL_GAP)
+                            .min_w_0()
+                            .max_w_full()
                             .child(radio)
                             .child(trailing)
                             .into_any_element()
@@ -360,6 +379,16 @@ impl RenderOnce for ChoiceGroup {
         });
         let group = self
             .group
+            .set_size(size)
+            .when(self.segmented, |group| {
+                group
+                    .gap(SPACE_HALF)
+                    .p(SPACE_HALF)
+                    .rounded(RADIUS_CONTROL)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(brand(cx).card)
+            })
             .on_key_down(move |event, window, cx| {
                 radio_keys(event, &enabled, tab_stop, window, cx);
             })
@@ -368,6 +397,143 @@ impl RenderOnce for ChoiceGroup {
         let group = gpui::base::TestSupportExt::test_support(group);
         group.into_any_element()
     }
+}
+
+/// One option of a [`ChoiceGroup`]: the headless radio with the design's
+/// indicator and its label beside it. The label takes the room the
+/// indicator leaves and wraps there. (The toolkit's radio set its label in
+/// a column as wide as the whole radio, beside the indicator; GPUI measures
+/// text unwrapped at its smallest, so the column could not shrink and a long
+/// label ran past the radio by the indicator's width, cut at a narrow
+/// surface's edge: "BroScribe learns th".) Its focus is the kit ring.
+fn choice_radio(
+    id: ElementId,
+    option: &mut ChoiceOption,
+    focus: &FocusHandle,
+    (index, size): (usize, usize),
+    tab_stop: bool,
+    fit: bool,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let checked = option.checked;
+    let disabled = option.disabled;
+    let (border, fill) = if checked {
+        (theme.primary, theme.primary)
+    } else {
+        (theme.input, theme.background)
+    };
+    let (border, fill) = if disabled {
+        (border.opacity(0.5), fill.opacity(0.5))
+    } else {
+        (border, fill)
+    };
+    let indicator = div()
+        .flex_none()
+        .size(rems(1.))
+        // Centred on the label's first line, as it wraps.
+        .mt(rems(0.125))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |dot| {
+            dot.child(
+                gpui::component::Icon::new(gpui::component::IconName::Check)
+                    .size(rems(0.75))
+                    .text_color(theme.primary_foreground),
+            )
+        });
+    let label = option.label.clone();
+    let choose = option.choose.clone();
+    let radio = gpui::base::Radio::new(id)
+        .accessibility_label(
+            option
+                .accessibility_label
+                .clone()
+                .unwrap_or_else(|| option.label.clone()),
+        )
+        .checked(checked)
+        .disabled(disabled)
+        .track_focus(focus)
+        .tab_stop(tab_stop)
+        // From 0, as AccessKit counts (see `InSet`).
+        .set_position(index, size)
+        .on_change(move |_, _, window, cx| choose(window, cx))
+        .flex()
+        .items_start()
+        .gap_2()
+        .min_w_0()
+        // The toolkit radio's size: body text.
+        .text_role(TextRole::Body)
+        .rounded(RADIUS_SMALL)
+        .when(fit, |radio| radio.flex_1())
+        .when(!fit, |radio| radio.max_w_full())
+        .child(indicator)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .debug_selector(move || format!("choice-label: {label}"))
+                        .when(disabled, |label| label.text_color(theme.muted_foreground))
+                        .child(option.label.clone()),
+                )
+                .children(option.details.take()),
+        );
+    focus_ring(focus, radio)
+        .rounded(RADIUS_SMALL)
+        .into_any_element()
+}
+
+fn segmented_choice(
+    option: ChoiceOption,
+    focus: &FocusHandle,
+    index: usize,
+    size: usize,
+    tab_stop: Option<usize>,
+    cx: &App,
+) -> AnyElement {
+    let colours = brand(cx);
+    let theme = cx.theme();
+    let hover = theme.muted;
+    let radio = gpui::base::Radio::new(option.id)
+        .accessibility_label(
+            option
+                .accessibility_label
+                .unwrap_or_else(|| option.label.clone()),
+        )
+        .checked(option.checked)
+        .disabled(option.disabled)
+        .track_focus(focus)
+        .tab_stop(tab_stop == Some(index))
+        // From 0, as AccessKit counts (see `InSet`), though gpui-base's
+        // documentation says one-based.
+        .set_position(index, size)
+        .on_change(move |_, _, window, cx| (option.choose)(window, cx))
+        .flex()
+        .items_center()
+        .min_h(CONTROL_SM)
+        .px(SPACE_3)
+        .rounded(RADIUS_SMALL)
+        .text_role(TextRole::Label)
+        .hover(move |style| style.bg(hover))
+        .when(option.checked, |radio| {
+            radio
+                .bg(colours.selected)
+                .text_color(colours.selected_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(option.label);
+    // Focus is a ring; the fill is the chosen option's.
+    focus_target(focus_ring(focus, radio).rounded(RADIUS_SMALL)).into_any_element()
 }
 
 impl ChoiceGroup {
@@ -438,14 +604,94 @@ fn radio_keys(
     cx.stop_propagation();
 }
 
-/// Keyboard focus treatment for custom focusable elements. GPUI components
-/// apply their own theme-backed ring.
-pub fn focus_halo(ring: Hsla) -> impl Fn(gpui::StyleRefinement) -> gpui::StyleRefinement {
-    move |style| {
-        style.border_color(ring).shadow(vec![
-            gpui::BoxShadow::new(px(0.), px(0.), ring.opacity(0.5)).spread_radius(px(3.)),
-        ])
+/// Run `reveal` when `focus` arrives by keyboard (Tab, Shift+Tab, a
+/// shortcut that moves focus): a list box that acts on its selection shows
+/// it then, so Enter never acts out of view (round 14, R14B-1). A press on
+/// a row focuses the list too, but it chooses the row it lands on;
+/// revealing the old selection then scrolled the list under the pointer
+/// between press and release, and the click opened nothing (round 15,
+/// council: Fable #1).
+pub(crate) fn on_keyboard_focus<V: 'static>(
+    focus: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    mut reveal: impl FnMut(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Subscription {
+    cx.on_focus(focus, window, move |this, window, cx| {
+        if window.last_input_was_keyboard() {
+            reveal(this, window, cx);
+        }
+    })
+}
+
+/// An item's place in its list, group or tab list for assistive technology.
+/// `index` counts from 0: GPUI hands it to AccessKit as is, and AccessKit's
+/// position is an index, which its Linux and Windows adapters turn into the
+/// 1-based number a screen reader speaks (passing 1-based positions made the
+/// first row "2", the last one past the end). Those adapters read the set's
+/// size from the container, not the item: give the container
+/// [`SetSize::set_size`] too.
+pub(crate) trait InSet: gpui::StatefulInteractiveElement + Sized {
+    fn in_set(self, index: usize, count: usize) -> Self {
+        self.aria_position_in_set(index).aria_size_of_set(count)
     }
+}
+
+impl<E: gpui::StatefulInteractiveElement + Sized> InSet for E {}
+
+/// The number of items in the list, group or tab list this container owns
+/// (see [`InSet`]).
+pub(crate) trait SetSize: gpui::StatefulInteractiveElement + Sized {
+    fn set_size(self, count: usize) -> Self {
+        self.aria_size_of_set(count)
+    }
+}
+
+impl<E: gpui::StatefulInteractiveElement + Sized> SetSize for E {}
+
+/// Keyboard focus on a custom focusable element tints its own border; the
+/// ring around it is [`focus_ring`]'s (or [`control_focus_ring`]'s). Never a
+/// shadow or a background: GPUI paints a box shadow under the whole
+/// element, so on one with no opaque fill the focus colour filled it and
+/// read as a selection. GPUI components apply their own theme-backed ring.
+pub fn focus_halo(ring: Hsla) -> impl Fn(gpui::StyleRefinement) -> gpui::StyleRefinement {
+    move |style| style.border_color(ring)
+}
+
+/// Marks that [`bind_text_keys`] ran (the Tab-through harness checks it).
+pub(crate) struct TextKeysBound;
+impl gpui::Global for TextKeysBound {}
+
+/// Multi-line fields take no indentation key: Tab and Shift+Tab leave the
+/// field through the root's focus traversal (and any modal focus trap), as
+/// in a single-line field (WCAG 2.1.2). Every multi-line input in the app is
+/// a prompt or a word list, where a tab character means nothing. Call after
+/// `gpui::init`, which binds the toolkit's indentation keys: an unbinding
+/// only removes bindings registered before it. Also binds Tab in kit
+/// virtual lists, which move it through items that are not drawn.
+pub(crate) fn bind_text_keys(cx: &mut App) {
+    cx.set_global(TextKeysBound);
+    use gpui::Action as _;
+    use gpui::component::input::{Indent, IndentInline, Outdent, OutdentInline};
+
+    let (indent, outdent) = if cx.platform_info().is_mac() {
+        ("cmd-]", "cmd-[")
+    } else {
+        ("ctrl-]", "ctrl-[")
+    };
+    list_tab::bind_keys(cx);
+    menu::bind_keys(cx);
+    cx.bind_keys(
+        [
+            ("tab", IndentInline.name()),
+            ("shift-tab", OutdentInline.name()),
+            (indent, Indent.name()),
+            (outdent, Outdent.name()),
+        ]
+        .map(|(key, action)| {
+            gpui::KeyBinding::new(key, gpui::Unbind(action.into()), Some("Input"))
+        }),
+    );
 }
 
 pub fn title_tooltip(
@@ -507,7 +753,7 @@ pub(crate) fn tabs_with_content<E: IntoElement>(
                 .enumerate()
                 .map(|(index, (content, name))| {
                     let on_select = on_select.clone();
-                    gpui::base::Tab::new(("tab", index))
+                    let tab = gpui::base::Tab::new(("tab", index))
                         .accessibility_label(name)
                         .selected(index == selected)
                         .px_3()
@@ -518,7 +764,9 @@ pub(crate) fn tabs_with_content<E: IntoElement>(
                         .styles(|styles| styles.selected(|style| style.bg(selected_fill)))
                         .focus_visible(focus_halo(cx.theme().ring))
                         .child(content)
-                        .on_click(move |_, window, cx| on_select(&index, window, cx))
+                        .on_click(move |_, window, cx| on_select(&index, window, cx));
+                    // Focus is a ring; the fill is the selected tab's.
+                    control_focus_ring(tab).rounded(theme.radius)
                 }),
         )
 }
@@ -540,15 +788,13 @@ pub fn as_card<E: gpui::Styled>(element: E, cx: &App) -> E {
         .bg(colours.card)
         .border_1()
         .border_color(cx.theme().border)
-        .rounded(super::brand::RADIUS_CARD)
+        .rounded(RADIUS_CARD)
         .shadow(colours.card_shadow())
 }
 
 /// Gives an existing element the inset look: a box inside a card.
 pub fn as_inset<E: gpui::Styled>(element: E, cx: &App) -> E {
-    element
-        .bg(brand(cx).surface_inset)
-        .rounded(cx.theme().radius_lg)
+    element.bg(brand(cx).surface_inset).rounded(RADIUS_INSET)
 }
 
 /// What an AI provider wrote, apart from the transcript: an inset box with
@@ -558,7 +804,7 @@ pub fn as_inset<E: gpui::Styled>(element: E, cx: &App) -> E {
 pub fn as_ai_result<E: gpui::Styled + gpui::ParentElement>(element: E, cx: &App) -> E {
     let theme = cx.theme();
     let rule = brand(cx).ai_border;
-    let radius = theme.radius_lg;
+    let radius = RADIUS_INSET;
     as_inset(element, cx)
         .relative()
         .border_1()
@@ -590,7 +836,7 @@ pub fn inset_box(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
 }
 
 /// How far cards sit from the window edge.
-pub const DESK_PADDING: Rems = rems(1.5);
+pub const DESK_PADDING: Rems = SPACE_6;
 
 /// A padded card for a standalone form, group or result.
 pub fn card(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
@@ -607,7 +853,7 @@ pub fn sidebar_item(row: Stateful<Div>, selected: bool, focused: bool, cx: &App)
     let hover = theme.secondary_hover;
     let active = theme.secondary_active;
     let ring = theme.list_active_border;
-    let radius = theme.radius;
+    let radius = RADIUS_CONTROL;
     row.relative()
         .rounded(radius)
         .aria_selected(selected)
@@ -819,7 +1065,7 @@ fn field_layout(
         .flex_col()
         .gap_1()
         .child(label)
-        .child(control)
+        .child(focus_target(control))
         .when_some(help, |field, (id, text)| {
             field.child(
                 super::text_line(id, Role::Label, text)
@@ -865,7 +1111,12 @@ pub fn field_row<C: IntoElement>(
         .when(vertical, |row| row.flex_col().items_start())
         .when(!vertical, |row| row.flex_wrap().items_center())
         .child(leading)
-        .child(div().flex_none().max_w_full().child(control(label)))
+        .child(
+            div()
+                .flex_none()
+                .max_w_full()
+                .child(focus_target(control(label))),
+        )
 }
 
 pub const EMPTY_MASCOT_SIZE: f32 = 128.;
@@ -914,9 +1165,21 @@ pub fn disclosure<V: 'static>(
     cx: &Context<V>,
     toggle: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> Button {
+    let title = title.into();
+    disclosure_button(id, title.clone(), open, cx, toggle).label(title)
+}
+
+fn disclosure_button<V: 'static>(
+    id: impl Into<ElementId>,
+    name: SharedString,
+    open: bool,
+    cx: &Context<V>,
+    toggle: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Button {
     use super::icons;
-    button(id, title, true, cx, toggle)
+    on_button_press(Button::new(id), cx, toggle)
         .ghost()
+        .accessibility_label(name)
         .icon(icons::icon(if open {
             icons::DISCLOSURE_OPEN
         } else {
@@ -927,7 +1190,7 @@ pub fn disclosure<V: 'static>(
 
 /// Who a disc stands for. Only the disc carries a person's colour; names
 /// stay in the foreground ink.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Disc {
     /// A known person: a solid disc in their stored hue (1 to 7).
     Person(u8),
@@ -936,7 +1199,7 @@ pub(crate) enum Disc {
     /// A suggested person, not confirmed: a transparent dashed ring.
     Suggested,
     /// A voice nobody named: a dashed ring, with its letter where it has one.
-    Voice(Option<char>),
+    Voice(Option<SharedString>),
 }
 
 impl Disc {
@@ -951,69 +1214,25 @@ impl Disc {
 }
 
 /// The disc's ground, initials colour and whether its edge is dashed.
-fn disc_style(disc: Disc, cx: &App) -> (Option<Hsla>, Hsla, bool) {
+fn disc_style(disc: &Disc, cx: &App) -> (Option<Hsla>, Hsla, bool) {
     let colours = brand(cx);
     match disc {
-        Disc::Person(hue) => (Some(colours.person_hue(hue)), colours.on_person, false),
+        Disc::Person(hue) => (Some(colours.person_hue(*hue)), colours.on_person, false),
         Disc::Me => (Some(colours.me), colours.on_person, false),
         Disc::Suggested | Disc::Voice(_) => (None, cx.theme().foreground, true),
     }
 }
 
-/// Gives `element` a disc's ground, ring and initials colour.
-fn as_disc(element: Div, disc: Disc, cx: &App) -> Div {
-    let (ground, ink, dashed) = disc_style(disc, cx);
-    element
-        .flex_none()
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(ink)
-        .when_some(ground, |el, ground| el.bg(ground))
-        .when(dashed, |el| {
-            el.border_1().border_dashed().border_color(cx.theme().input)
-        })
-}
-
-/// A decorative photo, or a disc with initials (a letter for an unnamed
-/// voice). The surrounding row names the person. Initials use the Caption
-/// role, which stays above 10 px at every text size.
-pub(crate) fn avatar(
-    name: &str,
-    disc: Disc,
-    photo: Option<&std::sync::Arc<gpui::Image>>,
-    size: f32,
-    cx: &App,
-) -> Div {
-    use gpui::StyledImage as _;
-    let frame = div().size(gpui::px(size)).overflow_hidden();
-    if let Some(photo) = photo {
-        return frame.flex_none().rounded_full().child(
-            gpui::img(photo.clone())
-                .size_full()
-                .object_fit(gpui::ObjectFit::Cover),
-        );
-    }
-    let initials: String = match disc {
-        Disc::Voice(letter) => letter.map(String::from).unwrap_or_default(),
-        _ => name
-            .split_whitespace()
-            .take(2)
-            .filter_map(|word| word.chars().next())
-            .flat_map(char::to_uppercase)
-            .collect(),
-    };
-    as_disc(frame, disc, cx)
-        .text_role(TextRole::Caption)
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(initials)
-}
-
-/// The 1 rem disc before a speaker's name in a transcript: colour only, no
-/// initials (the name beside it says who).
+/// The 1 rem disc before a speaker's name in a transcript. The surrounding
+/// line names the speaker.
 pub(crate) fn speaker_disc(disc: Disc, cx: &App) -> Div {
-    as_disc(div().size(rems(1.)), disc, cx)
+    people::avatar_visual(
+        div().size(rems(1.)),
+        &disc,
+        RADIUS_CONTROL,
+        SPACE_HALF / 2.,
+        cx,
+    )
 }
 
 /// How a badge reads beside a transcript line or a speaker.
@@ -1032,6 +1251,18 @@ pub enum BadgeTone {
     Attention,
     /// Provisional: *Preview*.
     Outline,
+    /// A preview from the live transcription.
+    Preview,
+    /// Overlapping speech or another unresolved identity.
+    Unresolved,
+    /// A voice with a stable number or letter.
+    Voice,
+    /// A confirmed identity.
+    Named,
+    /// A subdued fact.
+    Quiet,
+    /// A probable match awaiting confirmation.
+    Likely,
 }
 
 /// A small pill of words (decorative: the caller's row already carries the
@@ -1041,31 +1272,54 @@ pub fn badge(tone: BadgeTone, text: impl Into<SharedString>, cx: &App) -> Div {
     let colours = brand(cx);
     let (bg, fg, border) = match tone {
         BadgeTone::Neutral => (theme.muted, theme.foreground, theme.muted),
-        BadgeTone::Strong => (
+        BadgeTone::Preview => (theme.muted, theme.foreground, theme.input),
+        BadgeTone::Strong | BadgeTone::Named => (
             colours.success_soft,
             colours.success,
             colours.success_border,
         ),
         BadgeTone::Suggested => (gpui::transparent_black(), theme.foreground, theme.input),
-        BadgeTone::Attention => (colours.warning_soft, theme.warning, theme.warning),
+        BadgeTone::Attention | BadgeTone::Unresolved => {
+            (colours.warning_soft, theme.warning, theme.warning)
+        }
         BadgeTone::Outline => (theme.background, theme.muted_foreground, theme.input),
+        BadgeTone::Voice => (gpui::transparent_black(), theme.foreground, theme.input),
+        BadgeTone::Quiet => (
+            gpui::transparent_black(),
+            theme.muted_foreground,
+            theme.border,
+        ),
+        BadgeTone::Likely => (colours.selected, colours.selected_foreground, theme.input),
     };
+    let dashed = matches!(
+        tone,
+        BadgeTone::Outline
+            | BadgeTone::Suggested
+            | BadgeTone::Preview
+            | BadgeTone::Unresolved
+            | BadgeTone::Voice
+            | BadgeTone::Likely
+    );
     div()
         .flex_none()
         .max_w_full()
-        .overflow_hidden()
-        .min_h(rems(1.25))
+        .min_h(CONTROL_XS)
         .py_0p5()
         .px_2()
         .flex()
         .items_center()
         .rounded_full()
         .border_1()
-        .when(
-            matches!(tone, BadgeTone::Outline | BadgeTone::Suggested),
-            |badge| badge.border_dashed(),
-        )
-        .border_color(border)
+        .border_color(if dashed {
+            gpui::transparent_black()
+        } else {
+            border
+        })
+        .when(dashed, |badge| {
+            badge
+                .relative()
+                .child(layout::dashed_pill(border, SPACE_HALF / 2.))
+        })
         .bg(bg)
         .text_color(fg)
         .text_role(TextRole::Micro)
@@ -1082,7 +1336,7 @@ pub fn badge(tone: BadgeTone, text: impl Into<SharedString>, cx: &App) -> Div {
                     .text_color(fg),
             )
         })
-        .child(div().min_w_0().truncate().child(text.into()))
+        .child(div().min_w_0().whitespace_normal().child(text.into()))
 }
 
 /// A sidebar count of decisions waiting (the Review count): amber with dark
@@ -1474,7 +1728,6 @@ pub fn banner(
 ) -> Div {
     let text = text.into();
     let theme = cx.theme();
-    let (fill, edge) = banner_colours(kind, cx);
     let line = if role == Role::Note {
         super::text_line(id, Role::Note, text).text_role(TextRole::Caption)
     } else {
@@ -1489,17 +1742,29 @@ pub fn banner(
     .min_w_0();
     #[cfg(test)]
     let line = gpui::base::TestSupportExt::test_support(line);
+    banner_frame(kind, line, false, cx)
+}
+
+fn banner_frame(kind: StatusKind, line: impl IntoElement, app_wide: bool, cx: &App) -> Div {
+    let (fill, edge) = banner_colours(kind, cx);
     div()
         .w_full()
         .flex()
         .flex_wrap()
         .items_center()
-        .justify_between()
         .gap(CONTROL_GAP)
-        .px_3()
-        .py_2()
-        .rounded(theme.radius)
-        .border_1()
+        .py(SPACE_2)
+        .when_else(
+            app_wide,
+            |banner| banner.px(SPACE_4).border_b_1(),
+            |banner| {
+                banner
+                    .justify_between()
+                    .px(SPACE_3)
+                    .rounded(cx.theme().radius)
+                    .border_1()
+            },
+        )
         .border_color(edge)
         .bg(fill)
         .child(line)
@@ -1691,31 +1956,17 @@ pub fn confirm_box(tone: ConfirmTone, cx: &App) -> Div {
 /// assignment stays with the caller so Cancel remains focused regardless of
 /// visual order.
 pub fn confirm_actions(safe: Button, act: Button, _cx: &App) -> Div {
-    let row = h_flex().justify_end().gap(GROUP_GAP);
+    // At large text in a narrow window the pair wraps rather than pushing
+    // a button past the window's edge.
+    let row = h_flex()
+        .flex_wrap()
+        .max_w_full()
+        .justify_end()
+        .gap(GROUP_GAP);
     match NativePlatform::dialog_button_order() {
         DialogButtonOrder::CancelFirst => row.child(safe).child(act),
         DialogButtonOrder::ActionFirst => row.child(act).child(safe),
     }
-}
-
-/// SHL-13 uses the platform confirmation so macOS can attach a sheet to
-/// the main window. The only button with native key semantics is Cancel.
-pub fn native_confirm_dialog<const N: usize>(
-    message: &str,
-    detail: &str,
-    actions: [&str; N],
-    window: &mut Window,
-    cx: &mut App,
-) -> futures::channel::oneshot::Receiver<usize> {
-    let mut buttons = actions.map(gpui::PromptButton::new).to_vec();
-    buttons.push(gpui::PromptButton::cancel("Cancel"));
-    window.prompt(
-        gpui::PromptLevel::Warning,
-        message,
-        Some(detail),
-        &buttons,
-        cx,
-    )
 }
 
 pub type ConfirmLine = (ElementId, SharedString);
@@ -1731,9 +1982,11 @@ type ConfirmRecovery = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct ConfirmSpec {
     pub title: ConfirmLine,
+    pub scroll_title: bool,
     pub body_id: &'static str,
     pub footer_id: &'static str,
     pub cancel_id: &'static str,
+    pub cancel_label: &'static str,
     pub action: ConfirmLine,
     pub warning: Option<ConfirmLine>,
     pub goes: Vec<ConfirmLine>,
@@ -1745,7 +1998,9 @@ pub struct ConfirmSpec {
     pub irreversible: bool,
     pub irreversible_id: &'static str,
     pub status: Option<(ConfirmLine, StatusKind)>,
-    pub recovery: Option<(ConfirmLine, ConfirmRecovery)>,
+    pub status_wait_clock: bool,
+    pub recovery: Vec<(ConfirmLine, ConfirmRecovery)>,
+    pub copy_details: Option<SharedString>,
     pub action_enabled: bool,
     pub action_visible: bool,
     pub success_focus: Option<FocusHandle>,
@@ -1762,9 +2017,11 @@ impl ConfirmSpec {
     ) -> Self {
         Self {
             title,
+            scroll_title: false,
             body_id,
             footer_id,
             cancel_id,
+            cancel_label: "Cancel",
             action,
             warning: None,
             goes: Vec::new(),
@@ -1776,7 +2033,9 @@ impl ConfirmSpec {
             irreversible: true,
             irreversible_id: "confirmation-irreversible",
             status: None,
-            recovery: None,
+            status_wait_clock: true,
+            recovery: Vec::new(),
+            copy_details: None,
             action_enabled: true,
             action_visible: true,
             success_focus: None,
@@ -1784,18 +2043,75 @@ impl ConfirmSpec {
         }
     }
 
+    /// Whether the dialog says its action was refused: a failure, with the
+    /// action unavailable or gone. The consequences (the warning, what goes,
+    /// changes and stays, the caveat, that it can't be undone) describe that
+    /// action, so a refusal states none of them: "Nothing was deleted" over
+    /// "This can't be undone" contradicted itself (round 15, K7). While the
+    /// action is offered or under way, they stay.
+    fn refused(&self) -> bool {
+        matches!(self.status, Some((_, StatusKind::Failed)))
+            && (!self.action_enabled || !self.action_visible)
+    }
+
     fn description(&self) -> String {
-        self.warning
+        let consequences = !self.refused();
+        let lines = consequences.then_some(
+            self.warning
+                .iter()
+                .chain(&self.goes)
+                .chain(&self.changes)
+                .chain(&self.stays)
+                .chain(&self.caveat),
+        );
+        self.status
             .iter()
-            .chain(&self.goes)
-            .chain(&self.changes)
-            .chain(&self.stays)
-            .chain(&self.caveat)
+            .map(|(line, _)| line)
+            .chain(lines.into_iter().flatten())
             .map(|(_, text)| text.as_ref())
-            .chain(self.irreversible.then_some("This can't be undone."))
+            .chain((consequences && self.irreversible).then_some("This can't be undone."))
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// The heading of a dialog the toolkit draws (`open_dialog`,
+/// `open_alert_dialog`), which also names that dialog. The toolkit's Dialog
+/// and AlertDialog take no accessible name, so a screen reader announced
+/// the run options, the import and the shortcuts as "dialog" and nothing
+/// more (round 15, K6). A dialog something else already named keeps its
+/// name.
+pub(crate) fn dialog_heading(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let title = title.into();
+    described_dialog_heading(super::heading(id, title.clone()), title, None)
+}
+
+/// [`dialog_heading`] for a `heading` of any level, with the `description`
+/// a screen reader reads when the dialog opens.
+pub(crate) fn described_dialog_heading<E: gpui::StatefulInteractiveElement>(
+    heading: E,
+    name: impl Into<SharedString>,
+    description: Option<String>,
+) -> E {
+    let name = name.into();
+    heading.a11y_synthetic_children(move |builder| {
+        let role = if builder.ancestor_node(Role::AlertDialog).is_some() {
+            Role::AlertDialog
+        } else {
+            Role::Dialog
+        };
+        if let Some(dialog) = builder.ancestor_node(role)
+            && dialog.label().is_none()
+        {
+            dialog.set_label(name.to_string());
+            if let Some(description) = description {
+                dialog.set_description(description);
+            }
+        }
+    })
 }
 
 fn cancel_on_secondary_dot(ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -1817,6 +2133,7 @@ pub fn confirm_dialog(
 ) {
     opener.focus(window, cx);
     let cancel_focus = cx.focus_handle();
+    let action_focus = cx.focus_handle();
     let initial_focus = std::cell::Cell::new(true);
     window.open_alert_dialog(cx, move |alert, window, cx| {
         // BroScribe's dialogs stand on the popover ground, not the desk.
@@ -1828,21 +2145,73 @@ pub fn confirm_dialog(
             cancel_focus.focus(window, cx);
         }
         let description = spec.description();
+        let consequences = !spec.refused();
+        let (warning, lists, caveat) = if consequences {
+            (
+                spec.warning,
+                [
+                    ("What goes", spec.goes),
+                    ("What changes", spec.changes),
+                    ("What stays", spec.stays),
+                ],
+                spec.caveat,
+            )
+        } else {
+            (
+                None,
+                [
+                    ("What goes", Vec::new()),
+                    ("What changes", Vec::new()),
+                    ("What stays", Vec::new()),
+                ],
+                None,
+            )
+        };
+        // Give the recovery labels room before they need another row.
+        let dialog_width = if spec.copy_details.is_some() {
+            (window.rem_size() * 25.)
+                .min(window.viewport_size().width - SPACE_3.to_pixels(window.rem_size()))
+        } else {
+            // The design's dialog width, 27.5 rem: in pixels the text at
+            // Largest had half the room (the window caps it).
+            window.rem_size() * 27.5
+        };
+        let disabled_reason = spec.status.as_ref().map(|((_, words), _)| words.clone());
         let title = spec.title.1.clone();
-        let heading =
-            super::heading(spec.title.0, spec.title.1).a11y_synthetic_children(move |builder| {
-                if let Some(node) = builder.ancestor_node(Role::AlertDialog) {
-                    node.set_label(title.to_string());
-                    node.set_description(description);
-                }
-            });
+        use gpui::base::TestTextExt as _;
+        let scroll_title_id = spec.title.0.clone();
+        let heading = described_dialog_heading(
+            super::heading(spec.title.0, spec.title.1)
+                .when(spec.scroll_title, |heading| {
+                    heading
+                        .flex_none()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .debug_selector(move || scroll_title_id.to_string())
+                })
+                .when(!spec.scroll_title, |heading| {
+                    heading
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .tooltip(title_tooltip(title.clone()))
+                })
+                .test_text(title.clone()),
+            title,
+            Some(description),
+        );
+        let (header, scroll_heading) = if spec.scroll_title {
+            (None, Some(heading))
+        } else {
+            (Some(heading), None)
+        };
         let body = div()
             .id(spec.body_id)
             .flex()
             .flex_col()
             .gap(CONTROL_GAP)
             .on_key_down(cancel_on_secondary_dot)
-            .when_some(spec.warning, |el, (id, words)| {
+            .children(scroll_heading)
+            .when_some(warning, |el, (id, words)| {
                 el.child(status_line_role(
                     id,
                     StatusKind::Attention,
@@ -1852,48 +2221,43 @@ pub fn confirm_dialog(
                 ))
             })
             .children(
-                [
-                    ("What goes", spec.goes),
-                    ("What changes", spec.changes),
-                    ("What stays", spec.stays),
-                ]
-                .into_iter()
-                .zip(spec.headings)
-                .filter(|((_, lines), _)| !lines.is_empty())
-                .map(|((title, lines), id)| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(super::heading(id, title))
-                        .children(lines.into_iter().map(|(id, words)| {
-                            super::text_line(id, Role::Label, words).text_role(TextRole::Body)
-                        }))
-                }),
+                lists
+                    .into_iter()
+                    .zip(spec.headings)
+                    .filter(|((_, lines), _)| !lines.is_empty())
+                    .map(|((title, lines), id)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(super::heading(id, title))
+                            .children(lines.into_iter().map(|(id, words)| {
+                                super::text_line(id, Role::Label, words).text_role(TextRole::Body)
+                            }))
+                    }),
             )
-            .when_some(spec.caveat, |el, (id, words)| {
+            .when_some(caveat, |el, (id, words)| {
+                let selector = id.to_string();
                 el.child(
                     super::text_line(id, Role::Label, words)
+                        .debug_selector(move || selector.clone())
                         .text_role(TextRole::Caption)
                         .text_color(cx.theme().muted_foreground),
                 )
             })
             .when_some(spec.status, |el, ((id, words), kind)| {
-                el.child(status_line(id, kind, words, cx))
+                let selector = id.to_string();
+                let status = if spec.status_wait_clock {
+                    status_line(id, kind, words, cx)
+                } else {
+                    status_without_wait_clock(id, kind, words, cx)
+                };
+                el.child(status.debug_selector(move || selector.clone()))
             })
-            .when_some(spec.recovery, |el, ((id, words), recover)| {
-                el.child(
-                    div().child(
-                        Button::new(id)
-                            .label(words)
-                            .outline()
-                            .on_click(move |_, window, cx| recover(window, cx)),
-                    ),
-                )
-            })
-            .when(spec.irreversible, |body| {
+            .when(consequences && spec.irreversible, |body| {
                 body.child(
                     super::text_line(spec.irreversible_id, Role::Label, "This can't be undone.")
+                        .debug_selector(move || spec.irreversible_id.into())
                         .text_role(TextRole::Body),
                 )
             });
@@ -1906,9 +2270,9 @@ pub fn confirm_dialog(
         let cancel_id = spec.cancel_id;
         let safe = Button::new(cancel_id)
             .debug_selector(move || cancel_id.to_owned())
-            .label("Cancel")
+            .label(spec.cancel_label)
             .outline()
-            .track_focus(&cancel_focus)
+            .track_focus(&cancel_focus.clone().tab_stop(spec.cancel_enabled))
             .map(|button| disable_action(button, !spec.cancel_enabled, cx))
             .on_click(move |_, window, cx| {
                 if on_cancel(window, cx) {
@@ -1920,6 +2284,7 @@ pub fn confirm_dialog(
         let action = Button::new(spec.action.0)
             .debug_selector(move || action_id.clone())
             .label(spec.action.1)
+            .track_focus(&action_focus.clone().tab_stop(spec.action_enabled))
             .map(|button| {
                 if spec.primary_action {
                     self::primary(button, !spec.action_enabled, cx)
@@ -1927,7 +2292,10 @@ pub fn confirm_dialog(
                     button.danger()
                 }
             })
-            .map(|button| disable_action(button, !spec.action_enabled, cx))
+            .map(|button| match disabled_reason {
+                Some(reason) => disable_with_reason(button, !spec.action_enabled, reason, cx),
+                None => disable_action(button, !spec.action_enabled, cx),
+            })
             .on_click(move |_, window, cx| {
                 if on_confirm(window, cx) {
                     window.close_dialog(cx);
@@ -1940,18 +2308,54 @@ pub fn confirm_dialog(
             h_flex().justify_end().child(safe)
         };
         alert
-            .width(px(440.))
+            .width(dialog_width)
             .entrance(DialogEntrance::None)
             .keyboard(true)
             .on_ok(|_, _, _| false)
             .on_cancel(move |_, window, cx| on_escape(window, cx))
             .on_close(move |_, window, cx| opener_on_close.focus(window, cx))
-            .title(heading)
-            .child(body)
+            .when_some(header, |alert, heading| alert.title(heading))
+            // The body explains; its actions stay in the footer. A long
+            // explanation is one Tab stop that the keyboard scrolls.
+            .scroll_text_body("confirm-dialog-body", "Explanation", None, body)
             .footer(
                 div()
                     .id(spec.footer_id)
+                    .flex()
+                    .flex_col()
+                    .gap(SPACE_2)
                     .on_key_down(cancel_on_secondary_dot)
+                    // Keep the recovery action reachable when the explanation scrolls.
+                    .when(
+                        !spec.recovery.is_empty() || spec.copy_details.is_some(),
+                        |el| {
+                            el.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap(SPACE_2)
+                                    .children(spec.recovery.into_iter().map(
+                                        |((id, words), recover)| {
+                                            Button::new(id)
+                                                .label(words)
+                                                .outline()
+                                                .on_click(move |_, window, cx| recover(window, cx))
+                                        },
+                                    ))
+                                    .children(spec.copy_details.map(|details| {
+                                        Button::new("confirm-copy-details")
+                                            .label("Copy details")
+                                            .outline()
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        details.to_string(),
+                                                    ),
+                                                );
+                                            })
+                                    })),
+                            )
+                        },
+                    )
                     .child(footer),
             )
     });
@@ -1986,6 +2390,7 @@ pub(crate) enum MeterState {
     Paused,
     Retrying,
     NoAccess,
+    Unknown,
     Disconnected,
 }
 
@@ -1998,6 +2403,28 @@ pub(crate) fn level_meter(
     state: MeterState,
     cx: &App,
 ) -> Stateful<Div> {
+    track_meter(id, track, dbfs, state, false, cx)
+}
+
+/// Recording controls show the track's measured level alongside its state.
+pub(crate) fn recording_meter(
+    id: impl Into<ElementId>,
+    track: Track,
+    dbfs: f32,
+    state: MeterState,
+    cx: &App,
+) -> Stateful<Div> {
+    track_meter(id, track, dbfs, state, true, cx)
+}
+
+fn track_meter(
+    id: impl Into<ElementId>,
+    track: Track,
+    dbfs: f32,
+    state: MeterState,
+    show_level: bool,
+    cx: &App,
+) -> Stateful<Div> {
     let colours = brand(cx);
     let (label, lit_colour) = match track {
         Track::Me => ("Me", colours.meter_me),
@@ -2008,12 +2435,15 @@ pub(crate) fn level_meter(
     } else {
         -60.
     };
-    let (lit, has_sound) = meter_readout(dbfs);
+    let segments = if show_level { 24 } else { METER_SEGMENTS };
+    let (_, has_sound) = meter_readout(dbfs);
+    let lit = (meter_fraction(dbfs) * segments as f32).round() as usize;
     let activity = match state {
         MeterState::Recording => "recording",
         MeterState::Paused => "paused",
         MeterState::Retrying => "retrying",
         MeterState::NoAccess => "no access",
+        MeterState::Unknown => "capture status unavailable",
         MeterState::Disconnected => "not connected",
     };
     let words = if state == MeterState::Recording {
@@ -2032,18 +2462,22 @@ pub(crate) fn level_meter(
         .when(state == MeterState::Disconnected, |el| el.opacity(0.5))
         .flex()
         .items_center()
-        .gap_2()
+        .flex_wrap()
+        .gap_x(SPACE_2)
+        .gap_y(SPACE_1)
         .text_role(TextRole::Label)
-        .child(div().min_w(px(52.)).flex_none().child(label))
+        .child(div().min_w(rems(3.25)).flex_none().child(label))
         .child(
             div()
                 .flex()
-                .gap(px(2.))
-                .flex_shrink_0()
-                .children((0..METER_SEGMENTS).map(|segment| {
+                .gap(SPACE_HALF)
+                .flex_1()
+                .flex_basis(if show_level { rems(3.) } else { rems(6.25) })
+                .min_w_0()
+                .children((0..segments).map(|segment| {
                     div()
-                        .w(px(5.))
-                        .h(px(10.))
+                        .flex_1()
+                        .h(SPACE_3)
                         .rounded_full()
                         .bg(if segment < lit {
                             lit_colour
@@ -2052,17 +2486,40 @@ pub(crate) fn level_meter(
                         })
                 })),
         )
+        .when(show_level, |meter| {
+            meter.child(
+                super::type_scale::tabular(div())
+                    .min_w(rems(3.25))
+                    .flex_none()
+                    .text_right()
+                    .text_role(TextRole::Mono)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if state == MeterState::Recording {
+                        format!("{} dB", (dbfs.round() as i16).to_string().replace('-', "−"))
+                    } else {
+                        "—".into()
+                    }),
+            )
+        })
         .child(
             super::type_scale::tabular(div())
                 .text_role(TextRole::Caption)
                 .text_color(cx.theme().muted_foreground)
-                .child(activity),
+                .child(if state == MeterState::Recording && !has_sound {
+                    "silent"
+                } else {
+                    activity
+                }),
         )
 }
 
 /// The visor's face, the way the mascot's face shows its state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Face {
+    /// Eyes and a smile: ready to record.
+    Ready,
+    /// Eyes and an accent exclamation mark: recording is unavailable.
+    CantRecord,
     /// Eyes and the recording dot: audio is being captured.
     Recording,
     /// Eyes and a flat line.
@@ -2081,71 +2538,67 @@ pub enum Face {
     Saved,
 }
 
-/// The visor's face, 44 by 36 points: two eyes and the state's mouth.
+/// The visor's face, 44 by 36 points at Standard: two eyes and the state's mouth.
 pub fn visor_face(face: Face, cx: &App) -> Div {
     let colours = brand(cx);
     let eye = || {
         div()
             .debug_selector(|| "visor-eye".into())
-            .w(px(5.))
-            .h(px(13.))
-            .rounded(px(2.5))
+            .w(rems(0.3125))
+            .h(rems(0.8125))
+            .rounded(rems(0.15625))
             .bg(colours.visor_foreground)
     };
     let mouth = match face {
         Face::Recording => div()
-            .size(px(8.))
+            .size(rems(0.5))
             .rounded_full()
             .bg(colours.visor_recording)
             .into_any_element(),
         Face::Paused => div()
-            .w(px(10.))
-            .h(px(3.))
+            .w(rems(0.625))
+            .h(rems(0.1875))
             .rounded_full()
             .bg(colours.visor_accent)
             .into_any_element(),
-        Face::Waiting => div().h(px(8.)).into_any_element(),
-        Face::Working => div()
+        Face::Waiting => div().h(rems(0.5)).into_any_element(),
+        Face::Working => super::type_scale::visor_art_text(div())
             .debug_selector(|| "visor-mouth-glyph".into())
-            .text_size(px(9.))
-            .line_height(px(10.))
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(colours.visor_accent)
             .child("Bro_")
             .into_any_element(),
-        Face::Attention | Face::Failed => div()
-            .debug_selector(|| "visor-mouth-glyph".into())
-            .text_size(px(9.))
-            .line_height(px(10.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if face == Face::Failed {
-                colours.visor_recording
-            } else {
-                colours.visor_accent
-            })
-            .child("!")
-            .into_any_element(),
-        Face::Saved => svg()
+        Face::Attention | Face::CantRecord | Face::Failed => {
+            super::type_scale::visor_art_text(div())
+                .debug_selector(|| "visor-mouth-glyph".into())
+                .text_color(if face == Face::Failed {
+                    colours.visor_recording
+                } else {
+                    colours.visor_accent
+                })
+                .child("!")
+                .into_any_element()
+        }
+        Face::Saved | Face::Ready => svg()
             .path(assets::VISOR_SMILE)
-            .w(px(14.))
-            .h(px(6.))
+            .w(rems(0.875))
+            .h(rems(0.375))
             .text_color(colours.visor_accent)
             .into_any_element(),
     };
     div()
         .flex_none()
-        .w(px(44.))
-        .h(px(36.))
+        .w(rems(2.75))
+        .h(rems(2.25))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(4.))
-        .child(div().flex().gap(px(6.)).child(eye()).child(eye()))
+        .gap(rems(0.25))
+        .child(div().flex().gap(rems(0.375)).child(eye()).child(eye()))
         .child(
             div()
                 .debug_selector(|| "visor-mouth".into())
-                .h(px(10.))
+                .h(rems(0.625))
                 .flex()
                 .items_center()
                 .child(mouth),
@@ -2156,20 +2609,104 @@ pub fn visor_face(face: Face, cx: &App) -> Div {
 /// shows its state. The caller adds the words (its own named nodes) as
 /// children beside the face; they read in `visor-foreground`.
 pub fn visor(face: Face, cx: &App) -> Div {
+    visor_shell(cx).child(visor_face(face, cx))
+}
+
+/// The visor ground, for layouts that need the face to wrap with its text.
+pub(crate) fn visor_shell(cx: &App) -> Div {
     let colours = brand(cx);
     div()
         .flex()
         .items_center()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .rounded(px(28.))
+        .gap(SPACE_3)
+        .px(SPACE_4)
+        .py(SPACE_2)
+        .min_h(rems(4.))
+        .rounded(RADIUS_VISOR)
         .border_2()
         .border_color(colours.visor_rim)
         .bg(colours.visor)
         .text_color(colours.visor_foreground)
         .text_role(TextRole::Visor)
-        .child(visor_face(face, cx))
+}
+
+/// The design-system visor with its state in words, including the two
+/// Today phases (DS-1). Use `None` for the phase's standard title.
+pub fn visor_status(
+    id: impl Into<ElementId>,
+    face: Face,
+    title: Option<SharedString>,
+    description: Option<SharedString>,
+    actions: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> Div {
+    let title = title.unwrap_or_else(|| {
+        match face {
+            Face::Ready => "Ready to record",
+            Face::CantRecord => "Can’t record",
+            Face::Recording => "Recording",
+            Face::Paused => "Paused",
+            Face::Waiting => "Waiting",
+            Face::Working => "Transcribing",
+            Face::Attention => "Needs attention",
+            Face::Failed => "Recording failed",
+            Face::Saved => "Recording saved",
+        }
+        .into()
+    });
+    let label = description
+        .as_ref()
+        .map_or_else(|| title.clone(), |meta| format!("{title}. {meta}").into());
+    let role = if matches!(face, Face::Failed | Face::CantRecord) {
+        Role::Alert
+    } else {
+        Role::Status
+    };
+    let mut actions = actions.into_iter().peekable();
+    visor_shell(cx)
+        .flex_wrap()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_3)
+                .flex_basis(rems(10.))
+                .flex_grow(1.)
+                .flex_shrink(1.)
+                .min_w_0()
+                .max_w_full()
+                .child(visor_face(face, cx))
+                .child(
+                    div()
+                        .id(id)
+                        .spoken(role, label)
+                        .flex()
+                        .flex_col()
+                        .gap(SPACE_HALF)
+                        .min_w_0()
+                        .child(div().whitespace_normal().child(title))
+                        .when_some(description, |text, description| {
+                            text.child(
+                                div()
+                                    .text_role(TextRole::Caption)
+                                    .text_color(brand(cx).visor_foreground.opacity(0.8))
+                                    .whitespace_normal()
+                                    .child(description),
+                            )
+                        }),
+                ),
+        )
+        .when(actions.peek().is_some(), |visor| {
+            visor.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .max_w_full()
+                    .children(actions),
+            )
+        })
 }
 
 /// The mascot drawing at `size` points (decorative: no node; the view's
@@ -2369,6 +2906,298 @@ mod tests {
 
     use super::*;
 
+    /// Round 14, part 4 (K2): keyboard focus filled the meeting title, the
+    /// combined Actions list and the shortcuts text region with violet, the
+    /// selection treatment. `focus_halo` drew its ring as a box shadow, and
+    /// GPUI paints a box shadow under the whole element: on one with no
+    /// opaque fill of its own the shadow showed through as a fill. Every
+    /// custom focus style comes from `focus_halo` (a source check holds
+    /// it), so it may only tint the element's own border; the ring outside
+    /// it is painted by `focus_ring`, and the Tab harness checks a focused
+    /// region or heading shows that ring.
+    #[test]
+    fn focus_halo_never_fills() {
+        let ring = gpui::hsla(0.75, 0.6, 0.55, 1.);
+        let style = focus_halo(ring)(gpui::StyleRefinement::default());
+        assert!(
+            style.box_shadow.as_ref().is_none_or(Vec::is_empty),
+            "a shadow fills an element with no fill of its own: {:?}",
+            style.box_shadow
+        );
+        assert!(style.background.is_none(), "{:?}", style.background);
+        assert_eq!(style.border_color, Some(ring));
+    }
+
+    /// A confirmation's body scrolls between its title and footer and holds
+    /// only text; the recovery action sits in the fixed footer with Cancel
+    /// and Delete. With many lines at both sizes in a short window, Tab
+    /// reaches all three footer actions unclipped and, while the text
+    /// overflows, the body itself as one region the keys scroll (round 14:
+    /// before, the keyboard could not scroll it).
+    #[gpui::test]
+    fn confirm_dialog_body_tab_reveals_its_recovery_action(cx: &mut TestAppContext) {
+        struct Opener(FocusHandle);
+        impl Render for Opener {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    Button::new("confirm-opener")
+                        .label("Delete")
+                        .track_focus(&self.0),
+                )
+            }
+        }
+        let (opener, visual) = root_window(cx, 520., 420., |_, cx| {
+            cx.new(|cx| Opener(cx.focus_handle()))
+        });
+        visual.update(|window, cx| {
+            let focus = opener.read(cx).0.clone();
+            confirm_dialog(
+                focus,
+                window,
+                cx,
+                |_| {
+                    let mut spec = ConfirmSpec::new(
+                        (
+                            "confirm-probe-title".into(),
+                            "Delete the synthetic meeting?".into(),
+                        ),
+                        "confirm-probe-body",
+                        "confirm-probe-footer",
+                        "confirm-probe-cancel",
+                        ("confirm-probe-delete".into(), "Delete".into()),
+                    );
+                    spec.goes = (0..12)
+                        .map(|i| {
+                            (
+                                ElementId::from(("confirm-probe-goes", i as usize)),
+                                SharedString::from(format!("Synthetic file {i} on this computer")),
+                            )
+                        })
+                        .collect();
+                    spec.recovery.push((
+                        ("confirm-probe-recover".into(), "Open the folder".into()),
+                        std::rc::Rc::new(|_: &mut Window, _: &mut App| {}),
+                    ));
+                    Some(spec)
+                },
+                |_, _| true,
+                |_, _| true,
+            );
+        });
+        // The recovery action sits in the fixed footer with Cancel and
+        // Delete, so the scrolling body holds only text.
+        let mut overflowed = false;
+        for size in [
+            broscribe_core::config::ReadingSize::Standard,
+            broscribe_core::config::ReadingSize::Largest,
+        ] {
+            use_text_size(visual, size);
+            let context = format!("Confirmation at {size:?}");
+            overflowed |=
+                assert_text_region(visual, &context, "confirm-dialog-body", "Explanation");
+            assert_tab_stops(visual, &context, &["Open the folder", "Cancel", "Delete"]);
+        }
+        assert!(overflowed, "the explanation overflows at Largest");
+    }
+
+    /// Round 16 (focus part 6): a confirmation was 440 pixels wide at every
+    /// text size, so at Largest its text had half its room, a few words to
+    /// a line. It is 27.5 rem wide, as the design's dialogs, and the window
+    /// keeps it inside.
+    #[gpui::test]
+    fn r16_a_confirmation_keeps_its_room_at_largest(cx: &mut TestAppContext) {
+        struct Opener(FocusHandle);
+        impl Render for Opener {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    Button::new("confirm-opener")
+                        .label("Delete")
+                        .track_focus(&self.0),
+                )
+            }
+        }
+        let (opener, visual) = root_window(cx, 1440., 900., |_, cx| {
+            cx.new(|cx| Opener(cx.focus_handle()))
+        });
+        let width = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let cancel = visual
+                .debug_bounds("confirm-width-cancel")
+                .expect("Cancel is drawn");
+            let delete = visual
+                .debug_bounds("confirm-width-delete")
+                .expect("Delete is drawn");
+            // The footer's buttons end at the dialog's inner edge; the
+            // dialog is centred, so twice the distance from the window's
+            // centre to that edge is its inner width.
+            let centre = visual.update(|window, _| window.viewport_size().width / 2.);
+            (cancel.right().max(delete.right()) - centre) * 2.
+        };
+        let mut widths = Vec::new();
+        for size in [
+            broscribe_core::config::ReadingSize::Standard,
+            broscribe_core::config::ReadingSize::Largest,
+        ] {
+            use_text_size(visual, size);
+            visual.update(|window, cx| {
+                let focus = opener.read(cx).0.clone();
+                confirm_dialog(
+                    focus,
+                    window,
+                    cx,
+                    |_| {
+                        Some(ConfirmSpec::new(
+                            (
+                                "confirm-width-title".into(),
+                                "Delete the synthetic meeting?".into(),
+                            ),
+                            "confirm-width-body",
+                            "confirm-width-footer",
+                            "confirm-width-cancel",
+                            ("confirm-width-delete".into(), "Delete".into()),
+                        ))
+                    },
+                    |_, _| true,
+                    |_, _| true,
+                );
+            });
+            visual.run_until_parked();
+            widths.push(width(visual));
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+        }
+        assert!(
+            widths[1] > widths[0] * 1.9,
+            "the dialog grows with its text: {widths:?}"
+        );
+    }
+
+    /// Round 15 (K7): the refused deletion said "Nothing was deleted" and,
+    /// under it, "This can't be undone." A confirmation's consequences
+    /// (what goes, changes and stays, and that it can't be undone) describe
+    /// its action: they show while that action is offered or under way, and
+    /// never once the dialog says the action was refused (a failure, with
+    /// the action unavailable or gone), in its text or in what the alert
+    /// says when it opens.
+    #[gpui::test]
+    fn r15_a_refused_confirmation_states_no_consequences(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum State {
+            Offered,
+            UnderWay,
+            Refused,
+            RefusedWithoutAction,
+        }
+        struct Opener(FocusHandle);
+        impl Render for Opener {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    Button::new("confirm-opener")
+                        .label("Delete")
+                        .track_focus(&self.0),
+                )
+            }
+        }
+        let state = std::rc::Rc::new(std::cell::Cell::new(State::Offered));
+        let (opener, visual) = root_window(cx, 960., 720., |_, cx| {
+            cx.new(|cx| Opener(cx.focus_handle()))
+        });
+        let shown = state.clone();
+        visual.update(|window, cx| {
+            let focus = opener.read(cx).0.clone();
+            confirm_dialog(
+                focus,
+                window,
+                cx,
+                move |_| {
+                    let mut spec = ConfirmSpec::new(
+                        confirm_line("refusal-probe-title", "Delete the synthetic meeting?"),
+                        "refusal-probe-body",
+                        "refusal-probe-footer",
+                        "refusal-probe-cancel",
+                        confirm_line("refusal-probe-delete", "Delete meeting"),
+                    );
+                    spec.goes = vec![confirm_line("refusal-probe-goes", "Removes 1 recording.")];
+                    spec.stays = vec![confirm_line("refusal-probe-stays", "The people stay.")];
+                    match shown.get() {
+                        State::Offered => {}
+                        State::UnderWay => {
+                            spec.action_enabled = false;
+                            spec.status = Some((
+                                confirm_line("refusal-probe-status", "Deleting the meeting…"),
+                                StatusKind::Pending,
+                            ));
+                        }
+                        State::Refused | State::RefusedWithoutAction => {
+                            spec.title.1 = "Nothing was deleted".into();
+                            spec.action_enabled = false;
+                            spec.action_visible = shown.get() == State::Refused;
+                            spec.status = Some((
+                                confirm_line(
+                                    "refusal-probe-status",
+                                    "A synthetic record could not be read.",
+                                ),
+                                StatusKind::Failed,
+                            ));
+                        }
+                    }
+                    Some(spec)
+                },
+                |_, _| true,
+                |_, _| true,
+            );
+        });
+        for case in [
+            State::Offered,
+            State::UnderWay,
+            State::Refused,
+            State::RefusedWithoutAction,
+        ] {
+            state.set(case);
+            visual.update(|window, _| window.refresh());
+            dialog_gate::draw(visual);
+            let (texts, description) = visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let alert = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.role == "AlertDialog")
+                    .expect("the confirmation is open");
+                // What the dialog says: its lines and headings.
+                let texts: Vec<String> = tree
+                    .nodes
+                    .iter()
+                    .filter(|node| matches!(node.role.as_str(), "Label" | "Heading"))
+                    .map(|node| node.name.clone())
+                    .collect();
+                (texts, alert.description.clone())
+            });
+            let offered = matches!(case, State::Offered | State::UnderWay);
+            for consequence in [
+                "This can't be undone.",
+                "What goes",
+                "Removes 1 recording.",
+                "What stays",
+            ] {
+                assert_eq!(
+                    texts.iter().any(|text| text == consequence),
+                    offered,
+                    "{case:?}: {consequence:?} shown: {texts:?}"
+                );
+            }
+            assert_eq!(
+                description.contains("This can't be undone."),
+                offered,
+                "{case:?}: the alert's description {description:?}"
+            );
+            assert_eq!(
+                description.contains("Removes 1 recording."),
+                offered,
+                "{case:?}: the alert's description {description:?}"
+            );
+        }
+    }
+
     /// A primary action is violet; disabled, it is muted (not a faded
     /// violet) and keeps the same full focus ring an enabled one has.
     #[gpui::test]
@@ -2451,8 +3280,7 @@ mod tests {
             let mut suggested = badge(BadgeTone::Suggested, "Suggested", cx);
             let style = suggested.style();
             assert_eq!(style.background, Some(gpui::transparent_black().into()));
-            assert_eq!(style.border_color, Some(theme.input));
-            assert_eq!(style.border_style, Some(gpui::BorderStyle::Dashed));
+            assert_eq!(style.border_color, Some(gpui::transparent_black()));
             assert_eq!(style.text.color, Some(theme.foreground));
             let mut unresolved = badge(BadgeTone::Attention, "Unresolved", cx);
             let style = unresolved.style();
@@ -2543,16 +3371,16 @@ mod tests {
             crate::ui::theme::init(cx);
             let colours = brand(cx);
             assert_eq!(
-                disc_style(Disc::Person(3), cx),
+                disc_style(&Disc::Person(3), cx),
                 (Some(colours.person_hue(3)), colours.on_person, false)
             );
             assert_eq!(
-                disc_style(Disc::Me, cx),
+                disc_style(&Disc::Me, cx),
                 (Some(colours.me), colours.on_person, false)
             );
-            for unconfirmed in [Disc::Suggested, Disc::Voice(Some('A'))] {
+            for unconfirmed in [Disc::Suggested, Disc::Voice(Some("A".into()))] {
                 assert_eq!(
-                    disc_style(unconfirmed, cx),
+                    disc_style(&unconfirmed, cx),
                     (None, cx.theme().foreground, true)
                 );
             }
@@ -2814,12 +3642,12 @@ mod tests {
 
     #[test]
     fn review_rows_have_no_outer_bordered_frame() {
-        let source = include_str!("../views/review.rs");
+        let source = include_str!("../views/review/render.rs");
         let list = source
             .split_once("let list = div()")
             .unwrap()
             .1
-            .split_once(".children(rows)")
+            .split_once(".children(content)")
             .unwrap()
             .0;
         assert!(!list.contains(".border_"));
@@ -2978,7 +3806,7 @@ mod tests {
 
     #[gpui::test]
     fn checkbox_activation_updates_the_checked_state(cx: &mut TestAppContext) {
-        use gpui::component::checkbox::Checkbox;
+        use crate::ui::kit::Checkbox;
         struct Probe(bool);
         impl Render for Probe {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3154,7 +3982,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().child(
                     banner("tip", StatusKind::Info, Role::Note, crate::ui::TRAY_TIP, cx).child(
-                        gpui::component::button::Button::new("tip-dismiss")
+                        crate::ui::kit::Button::new("tip-dismiss")
                             .label("Dismiss")
                             .ghost(),
                     ),
@@ -3513,6 +4341,70 @@ mod tests {
         cx.simulate_window_visibility_change(window.into(), gpui::WindowVisibility::Visible);
         cx.run_until_parked();
         assert!(clock.read_with(cx, |clock, _| clock.ticker.is_some()));
+    }
+
+    #[gpui::test]
+    fn a_long_confirmation_keeps_recovery_and_footer_actions_visible(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Probe;
+        impl gpui::Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(crate::ui::theme::init);
+        let window = cx.add_window(|window, cx| {
+            let probe = cx.new(|_| Probe);
+            gpui::component::Root::new(probe, window, cx)
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(960.), px(640.)));
+        visual.update(|window, cx| {
+            window.set_rem_size(px(32.));
+            confirm_dialog(
+                cx.focus_handle(),
+                window,
+                cx,
+                |_| {
+                    let mut spec = ConfirmSpec::new(
+                        confirm_line("long-title", "Delete synthetic meetings?"),
+                        "long-body",
+                        "long-footer",
+                        "long-cancel",
+                        confirm_line("long-confirm", "Delete"),
+                    );
+                    spec.goes = (0usize..40)
+                        .map(|index| {
+                            confirm_line(
+                                ("synthetic-item", index),
+                                format!("Synthetic meeting number {index}"),
+                            )
+                        })
+                        .collect();
+                    spec.recovery.push((
+                        confirm_line("long-recovery", "Open meeting"),
+                        std::rc::Rc::new(|_, _| {}),
+                    ));
+                    Some(spec)
+                },
+                |_, _| true,
+                |_, _| true,
+            );
+        });
+        dialog_gate::draw(&mut visual);
+        assert!(assert_text_region(
+            &mut visual,
+            "long confirmation",
+            "confirm-dialog-body",
+            "Explanation"
+        ));
+        assert_tab_stops(
+            &mut visual,
+            "long confirmation",
+            &["Cancel", "Delete", "Open meeting"],
+        );
     }
 
     #[gpui::test]

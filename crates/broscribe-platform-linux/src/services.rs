@@ -3,9 +3,8 @@ use broscribe_platform::system::{Notification, NotificationAction, NotificationD
 use futures::channel::oneshot;
 use futures::{FutureExt, StreamExt};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{
@@ -21,6 +20,7 @@ use broscribe_platform::secret::TIMEOUT_CODE;
 use broscribe_platform::{
     AgentServiceStatus, AppPaths, Autostart, BrowserLauncher, Error, HostPlatform, LoginJob,
     LoginRegistrationGuard, Notifier, Result, SecretStore, SettingsPane, SystemSettingsOpener,
+    write_atomic_with_mode,
 };
 use broscribe_platform_unix::dirs::open_login_registration_lock;
 
@@ -1613,29 +1613,7 @@ fn write_config(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| Error::InvalidInput("config path has no parent".into()))?;
     fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".broscribe-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| crate::platform_error("reading clock", e))?
-            .as_nanos()
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    write_atomic_with_mode(path, bytes, Some(0o600))
 }
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {

@@ -81,7 +81,7 @@ fn voice_scores_are_labelled_and_never_percentages() {
                 };
                 !label.ends_with("voice ")
                     && !label.ends_with("voice similarity ")
-                    && !(path == "views/setup.rs"
+                    && !(path == "views/setup/mod.rs"
                         && (label.ends_with(" · needed ") || label.ends_with(", needed ")))
             })
         },
@@ -97,7 +97,7 @@ fn prose_has_no_commands_variables_or_filenames() {
             let verbatim = matches!(
                 (path, words),
                 ("ui.rs", "broscribe maintenance disable")
-                | ("views/update.rs", "broscribe update settings set --spec-stdin")
+                | ("views/settings/update.rs", "broscribe update settings set --spec-stdin")
                 // A Rust compiler note and an export format's file extension.
                 | ("jobs.rs", "await `finished` when cleanup must wait for the reaping")
                 | ("views/export.rs", "JSON (.json)")
@@ -364,7 +364,10 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
                 .into_iter()
                 .skip(1)
                 .any(|word| word.starts_with(char::is_uppercase));
-            if first_person || glyph || title_case {
+            // The People brief specifies this label as the user's explicit action.
+            let requested_first_person =
+                path == "views/people/own_voice.rs" && label == "Use my voice from a meeting";
+            if (first_person && !requested_first_person) || glyph || title_case {
                 findings.push(format!("{path}:{line}: {label} (first person {first_person}, glyph {glyph}, capitalisation {title_case})"));
             }
         }

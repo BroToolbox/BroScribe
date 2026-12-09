@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broscribe_platform::{Error, MicUser, Result};
 use serde::{Deserialize, Serialize};
@@ -173,6 +173,15 @@ impl RulesFile {
         {
             return Err(Error::InvalidInput(format!(
                 "{what}: unsupported version {v} (expected 1)"
+            )));
+        }
+        if let Some(seconds) = file.timing.cooldown_s
+            && Instant::now()
+                .checked_add(Duration::from_secs(seconds))
+                .is_none()
+        {
+            return Err(Error::InvalidInput(format!(
+                "{what}: cooldown_s is too large"
             )));
         }
         let mut seen = std::collections::HashSet::new();
@@ -542,6 +551,22 @@ policy = "auto"
             DetectRules::load(dir.path()).unwrap(),
             DetectRules::builtin().unwrap()
         );
+    }
+
+    #[test]
+    fn cooldown_override_must_fit_the_monotonic_clock() {
+        let mut rules = DetectRules::builtin().unwrap();
+        let result = rules.apply_override("[timing]\ncooldown_s = 9223372036854775807", "test");
+        let cooldown = Duration::from_secs(i64::MAX as u64);
+        if Instant::now().checked_add(cooldown).is_some() {
+            result.unwrap();
+            assert_eq!(rules.timing().cooldown, cooldown);
+        } else {
+            assert!(
+                matches!(result, Err(Error::InvalidInput(message)) if message.contains("cooldown_s"))
+            );
+            assert_eq!(rules, DetectRules::builtin().unwrap());
+        }
     }
 
     #[test]

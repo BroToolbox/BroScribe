@@ -22,6 +22,13 @@ pub fn local_date_time(at: &DateTime<FixedOffset>) -> String {
     date_time(&at.with_timezone(&Local), Local::now().date_naive())
 }
 
+pub(crate) fn recording_from(at: &DateTime<FixedOffset>) -> String {
+    format!(
+        "Recording from {}",
+        at.with_timezone(&Local).format("%b %-d, %Y at %H:%M")
+    )
+}
+
 pub fn local_time(at: &DateTime<FixedOffset>) -> String {
     at.with_timezone(&Local).format("%H:%M").to_string()
 }
@@ -102,6 +109,10 @@ pub(crate) fn spoken_length(seconds: f64) -> String {
     spoken_duration(broscribe_core::display_units::displayed_length_seconds(
         seconds,
     ))
+}
+
+pub(crate) fn voice_label(id: broscribe_core::SpeakerId) -> String {
+    broscribe_core::render::voice_label(id.number())
 }
 
 /// Clock position: `m:ss` under one hour, `h:mm:ss` from one hour on (MTG-17).
@@ -315,5 +326,215 @@ mod tests {
         assert_eq!(progress_percent(0.425).as_deref(), Some("43%"));
         assert_eq!(progress_percent(1.2).as_deref(), Some("100%"));
         assert_eq!(progress_percent(f64::NAN), None);
+    }
+}
+
+#[cfg(test)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn prop_config(long_cases: u32) -> ProptestConfig {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
+                    .ok()
+                    .is_some_and(|v| !v.is_empty() && v != "0");
+                if long { long_cases } else { 64 }
+            });
+        ProptestConfig {
+            cases,
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        }
+    }
+
+    fn naive_date_strategy() -> impl Strategy<Value = NaiveDate> {
+        // Range covering leap years, century boundaries, normal years, and extremes.
+        prop_oneof![
+            Just(NaiveDate::MIN),
+            Just(NaiveDate::MAX),
+            Just(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
+            Just(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+            Just(NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()),
+            (1970i32..=2100i32, 1u32..=366u32).prop_filter_map("valid ordinal date", |(y, ord)| {
+                NaiveDate::from_yo_opt(y, ord)
+            }),
+        ]
+    }
+
+    fn any_f64_special() -> impl Strategy<Value = f64> {
+        prop_oneof![
+            Just(f64::NAN),
+            Just(f64::INFINITY),
+            Just(f64::NEG_INFINITY),
+            Just(0.0),
+            Just(-0.0),
+            Just(-42.5),
+            Just(0.9),
+            Just(59.9),
+            Just(60.0),
+            Just(3599.9),
+            Just(3600.0),
+            Just(f64::MAX),
+            Just(f64::MIN),
+            0.0f64..=100_000.0f64,
+            any::<f64>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(prop_config(4000))]
+
+        #[test]
+        fn prop_plural_and_count_follow_singular_for_one_only(n in any::<u64>()) {
+            let w = plural(n, "item", "items");
+            if n == 1 {
+                prop_assert_eq!(w, "item");
+                prop_assert_eq!(count(n, "item", "items"), "1 item");
+                prop_assert_eq!(spoken_seconds(n), "1 second");
+            } else {
+                prop_assert_eq!(w, "items");
+                prop_assert_eq!(count(n, "item", "items"), format!("{n} items"));
+                prop_assert_eq!(spoken_seconds(n), format!("{n} seconds"));
+            }
+        }
+
+        #[test]
+        fn prop_format_clock_and_spoken_position_match_precision(secs in any_f64_special()) {
+            let clock = format_clock(secs);
+            let spoken = spoken_position(secs);
+            prop_assert!(!clock.is_empty() && !spoken.is_empty());
+            let t = clock_seconds(secs);
+            let parts: Vec<&str> = clock.split(':').collect();
+            if t >= 3600 {
+                prop_assert_eq!(parts.len(), 3, "clock >= 1h must be h:mm:ss, got {:?}", clock);
+                prop_assert_eq!(parts[1].len(), 2);
+                prop_assert_eq!(parts[2].len(), 2);
+            } else {
+                prop_assert_eq!(parts.len(), 2, "clock < 1h must be m:ss, got {:?}", clock);
+                prop_assert_eq!(parts[1].len(), 2);
+            }
+            // Spoken duration singular/plural checks.
+            prop_assert!(!spoken.contains(" 1 hours") && !spoken.starts_with("1 hours"));
+            prop_assert!(!spoken.contains(" 1 minutes") && !spoken.starts_with("1 minutes"));
+            prop_assert!(!spoken.contains(" 1 seconds") && !spoken.starts_with("1 seconds"));
+            prop_assert!(!spoken.contains("0 second "));
+        }
+
+        #[test]
+        fn prop_spoken_length_and_estimate_never_panic_and_match_units(secs in any_f64_special()) {
+            let len_s = spoken_length(secs);
+            let est_s = spoken_estimate(secs);
+            prop_assert!(!len_s.is_empty());
+            prop_assert!(!est_s.is_empty());
+            if broscribe_core::display_units::estimated_seconds(secs) == 0 {
+                prop_assert_eq!(est_s, "under 1 minute");
+            } else {
+                prop_assert!(est_s.starts_with("about "));
+            }
+        }
+
+        #[test]
+        fn prop_dates_and_due_dates_follow_design_words(
+            day in naive_date_strategy(),
+            today in naive_date_strategy(),
+            overdue in any::<bool>(),
+        ) {
+            let short = date(day, today);
+            let spoken = spoken_day(day, today);
+            let heading = date_heading(day, today);
+            let (due_shown, due_spoken) = due(day, today, overdue);
+
+            prop_assert!(!short.is_empty() && !spoken.is_empty() && !heading.is_empty());
+            prop_assert!(due_spoken.starts_with("Due "));
+            prop_assert_eq!(due_spoken.ends_with(", overdue"), overdue);
+
+            if day == today {
+                prop_assert_eq!(short, "Today");
+                prop_assert_eq!(spoken, "today");
+                prop_assert_eq!(heading, "Today");
+                prop_assert_eq!(due_shown, "Today");
+            } else if today.pred_opt() == Some(day) {
+                prop_assert_eq!(short, "Yesterday");
+                prop_assert_eq!(spoken, "yesterday");
+                prop_assert_eq!(heading, "Yesterday");
+                prop_assert_eq!(due_shown, "Yesterday");
+            } else {
+                let year = day.year().to_string();
+                if day.year() == today.year() {
+                    prop_assert!(!short.contains(&year), "same-year short date must omit year: {short:?}");
+                    prop_assert!(!spoken.contains(&year), "same-year spoken date must omit year: {spoken:?}");
+                } else {
+                    prop_assert!(short.contains(&year), "other-year short date must include year: {short:?}");
+                    prop_assert!(spoken.contains(&year), "other-year spoken date must include year: {spoken:?}");
+                }
+                if today.succ_opt() == Some(day) {
+                    prop_assert_eq!(due_shown, "Tomorrow");
+                    prop_assert!(due_spoken.starts_with("Due tomorrow"));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_progress_percent_and_threshold_never_panic(
+            fraction in any_f64_special(),
+            thresh in prop_oneof![Just(f32::NAN), Just(f32::INFINITY), 0.0f32..=1.0f32, any::<f32>()],
+        ) {
+            match progress_value(fraction) {
+                None => {
+                    prop_assert!(!fraction.is_finite());
+                    prop_assert_eq!(progress_percent(fraction), None);
+                }
+                Some(pct) => {
+                    prop_assert!(fraction.is_finite());
+                    prop_assert!(pct <= 100);
+                    prop_assert_eq!(progress_percent(fraction), Some(format!("{pct}%")));
+                }
+            }
+            let tp = threshold_percent(thresh);
+            prop_assert!(tp.ends_with('%'));
+        }
+
+        #[test]
+        fn prop_language_name_handles_arbitrary_tags(tag in "\\PC{0,40}") {
+            let name = language_name(&tag);
+            prop_assert!(!name.is_empty());
+            if tag.is_empty() || tag.eq_ignore_ascii_case("auto") {
+                prop_assert_eq!(name, "Detect automatically");
+            }
+        }
+
+        #[test]
+        fn prop_refusal_text_never_panics_and_strips_paths(
+            prefix in "[a-zA-Z0-9 ,.-]{0,30}",
+            dir in "[a-z0-9_-]{1,12}",
+            subdir in "[a-z0-9_-]{1,12}",
+            file in "[a-z0-9_-]{1,12}\\.toml",
+            raw in "\\PC{0,100}",
+        ) {
+            // Arbitrary UTF-8 never panics.
+            let _ = crate::jobs::refusal_text(&raw);
+
+            // Absolute Unix, home, and Windows paths are shortened so private parent directories never leak.
+            let secret_dir = format!("private_{dir}_{subdir}");
+            for path in [
+                format!("/{secret_dir}/{file}"),
+                format!("~/{secret_dir}/{file}"),
+                format!("C:\\{secret_dir}\\{file}"),
+            ] {
+                let msg = format!("{prefix} {path} failed");
+                let sanitized = crate::jobs::refusal_text(&msg);
+                prop_assert!(
+                    !sanitized.contains(&secret_dir),
+                    "refusal_text leaked private directory {:?} from {:?} in {:?}",
+                    secret_dir,
+                    path,
+                    sanitized
+                );
+            }
+        }
     }
 }

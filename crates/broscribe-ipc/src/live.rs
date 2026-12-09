@@ -565,6 +565,13 @@ pub enum SpeakersEvent {
     Warning {
         message: String,
     },
+    /// Terminal: the worker cannot run for this recording (diarization or
+    /// speaker-embedding models are missing, or its config or profile is
+    /// invalid) and exits after this line. The daemon shows speaker analysis
+    /// unavailable for `reason` and never restarts it in a loop.
+    Unavailable {
+        reason: crate::protocol::WorkerProblem,
+    },
 }
 
 impl SpeakersEvent {
@@ -708,6 +715,9 @@ pub enum LiveIdentityStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiveSnapshot {
     pub session_id: String,
+    /// Device outages on either capture track, in recording time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_pauses: Vec<broscribe_core::schema::TrackPause>,
     pub identity: LiveIdentityState,
     pub evidence: String,
     /// In the order the agent published them, oldest first: the order it
@@ -861,6 +871,15 @@ mod tests {
             serde_json::json!({"type":"loading","diarizer":"d","embedder":"e","elapsed_ms":3000})
         );
         assert_eq!(SpeakersEvent::parse(&line).unwrap(), speakers);
+        let unavailable = SpeakersEvent::Unavailable {
+            reason: crate::protocol::WorkerProblem::ModelMissing,
+        };
+        let line = unavailable.to_line().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"type":"unavailable","reason":"model_missing"})
+        );
+        assert_eq!(SpeakersEvent::parse(&line).unwrap(), unavailable);
         let off = LiveIdentityState {
             status: LiveIdentityStatus::Disabled,
             epoch: 0,

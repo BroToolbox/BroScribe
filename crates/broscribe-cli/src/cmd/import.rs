@@ -130,10 +130,12 @@ fn add_participants(
         return Ok(());
     }
     ops::with_index(lib, |tx, index| {
+        let mut participants = participants.to_vec();
+        tx.clear_missing_participant_links(&mut participants)?;
         for id in meetings {
             let mut m = tx.library().load_meeting(id)?;
             let before = m.participants.len();
-            for p in participants {
+            for p in &participants {
                 if !m.participants.iter().any(|q| same_participant(q, p)) {
                     m.participants.push(p.clone());
                 }
@@ -182,23 +184,44 @@ fn outcome_line(o: &ImportOutcome) -> String {
             o.source_path.display()
         );
     }
+    let kept_note = if o.kept_job_folders.is_empty() {
+        String::new()
+    } else {
+        let count = o.kept_job_folders.len();
+        let suffix = if count == 1 { "" } else { "s" };
+        format!(
+            ". Kept {count} finished import folder{suffix} in place ({})",
+            o.kept_job_folders[0].reason
+        )
+    };
     format!(
-        "Imported {}  {}  {}: {} segments, {} speakers ({} named automatically, {} suggested)",
+        "Imported {}  {}  {}: {} segments, {} speakers ({} named automatically, {} suggested){}{}",
         o.meeting_id,
         o.title.as_deref().unwrap_or("(untitled)"),
         format_hms(o.duration_s),
         o.segments,
         o.speakers,
         o.auto_named,
-        o.suggested
+        o.suggested,
+        if o.copied_from_managed_storage {
+            ". Copied into the library from BroScribe storage."
+        } else {
+            ""
+        },
+        kept_note,
     )
 }
 
 fn completed_move_line(r: &MoveRecovery) -> Option<String> {
     r.meeting_id.as_ref().map(|id| {
         format!(
-            "Completed the interrupted move of {}: imported as {id}",
-            r.source.display()
+            "Finished the interrupted import of {}: imported as {id}{}",
+            r.source.display(),
+            if r.source_kept_in_managed_storage {
+                ". The original stayed in BroScribe storage."
+            } else {
+                ""
+            },
         )
     })
 }
@@ -214,17 +237,57 @@ pub(super) fn follow_up_completed_moves(
     config: &Config,
     moves: &[MoveRecovery],
 ) -> Value {
-    let ids: Vec<MeetingId> = moves.iter().filter_map(|r| r.meeting_id.clone()).collect();
-    if ids.is_empty() {
-        return Value::Null;
-    }
-    super::after_identity(ctx, lib, config, Some(&ids));
-    let single: Vec<MeetingId> = moves
+    let publications: Vec<_> = moves
         .iter()
-        .filter(|r| !r.folder)
-        .filter_map(|r| r.meeting_id.clone())
+        .filter_map(|recovery| recovery.publication.clone())
         .collect();
-    super::enrich::queue_after_import(ctx, lib, config, &single, false)
+    for publication in &publications {
+        refresh_recovered_search(ctx, lib, config, publication);
+    }
+    super::retain_publications(ctx, lib, &publications);
+    let single: Vec<_> = moves
+        .iter()
+        .filter(|r| !r.folder && r.enrichment_allowed)
+        .filter_map(|r| r.publication.clone())
+        .collect();
+    super::enrich::queue_after_import(ctx, lib, config, &single, None, false)
+}
+
+pub(super) fn refresh_import_search(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    publications: &[broscribe_core::publication::TranscriptRevision],
+) {
+    if let Err(error) = super::refresh_vectors(
+        lib,
+        config,
+        ctx.data_dir(),
+        ctx.deps.secrets.as_ref(),
+        &ctx.deps.execution,
+        publications,
+    ) {
+        ctx.note(format!("note: search vectors not updated: {error}"));
+    }
+}
+
+fn refresh_recovered_search(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    publication: &broscribe_pipeline::vectors::SearchPublication,
+) {
+    if let Err(error) = broscribe_pipeline::vectors::refresh_publication(
+        lib,
+        publication,
+        config,
+        "",
+        ctx.data_dir(),
+        ctx.deps.secrets.as_ref(),
+        &ctx.deps.execution,
+    ) {
+        ctx.note(format!("note: search vectors not updated: {error}"));
+    }
 }
 
 /// Both enrichment results of one import (`Null`: none tried), each as
@@ -281,12 +344,7 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
         let mut recordings = Vec::new();
         let mut skipped = Vec::new();
         for m in &manifest.meetings {
-            let has_audio = if !mcp && !m.sources.is_empty() {
-                m.sources.iter().all(|source| source.path.is_file())
-            } else {
-                manifest_has_audio(m, eligible)
-            };
-            if has_audio {
+            if manifest_has_audio(m, eligible) {
                 recordings.push(m.audio_path.clone());
             } else {
                 skipped.push(m.audio_path.clone());
@@ -353,6 +411,11 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
 }
 
 pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
+    if a.title.is_some() && a.path.as_deref().is_some_and(Path::is_dir) {
+        return Err(Error::InvalidInput(
+            "Choose a single recording to specify a title.".into(),
+        ));
+    }
     let mcp = ctx.request_library.is_some();
     let mut handling = a.handling.map(|h| match h {
         HandlingArg::Copy => Handling::Copy,
@@ -374,12 +437,13 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
         return preview(ctx, &a);
     }
     let deps = ctx.deps;
-    if a.enrich {
-        // Refuse before importing: without an LLM provider enabled with
-        // consent the queued enrich jobs could only fail later.
+    // Pin the destination before a requested import begins.
+    let requested_confirmation = if a.enrich {
         let providers = ProviderRegistry::load(ctx.data_dir())?;
-        broscribe_pipeline::enrich::llm_provider_ids(&config, &providers, None)?;
-    }
+        Some(broscribe_pipeline::enrich::llm_confirmation(&config, &providers, None)?.1)
+    } else {
+        None
+    };
     let lib = if mcp {
         ctx.library_existing(&config)?
     } else {
@@ -399,6 +463,11 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
                 "manifest audio paths must name supported audio or video files".into(),
             ));
         }
+        let existing = if a.enrich {
+            super::enrich::unenriched_manifest_meetings(&lib, &manifest)?
+        } else {
+            Vec::new()
+        };
         let mut models = deps.models.load(&config.profile)?;
         let run_manifest = if mcp {
             broscribe_pipeline::batch::import_manifest_without_decode_details
@@ -418,13 +487,33 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
         for n in &summary.notes {
             ctx.note(n);
         }
-        // Any manifest meeting may have changed: vectors and retention for
-        // the whole library.
-        super::after_identity(ctx, &lib, &config, None);
+        refresh_import_search(ctx, &lib, &config, &summary.search);
+        let retention = broscribe_pipeline::retention::apply_targets(
+            &lib,
+            ctx.data_dir(),
+            ctx.deps.process.as_ref(),
+            &summary.retention,
+            &ctx.paths.cache_dir,
+        );
+        super::report_retention(ctx, retention.as_ref());
         let mut value = to_value(&summary)?;
         if a.enrich {
-            let ids = super::enrich::unenriched_manifest_meetings(&lib, &manifest)?;
-            value["enrichment"] = super::enrich::queue_after_import(ctx, &lib, &config, &ids, true);
+            let mut revisions = summary.search;
+            let published: std::collections::HashSet<_> =
+                revisions.iter().map(|rev| rev.meeting().clone()).collect();
+            revisions.extend(
+                existing
+                    .into_iter()
+                    .filter(|rev| !published.contains(rev.meeting())),
+            );
+            value["enrichment"] = super::enrich::queue_after_import(
+                ctx,
+                &lib,
+                &config,
+                &revisions,
+                requested_confirmation.as_deref(),
+                true,
+            );
         }
         return ctx.emit(value.clone(), |out| write_value(out, &value, 0));
     }
@@ -473,11 +562,6 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
         } else {
             import_folder(&env, &mut models, path, &opts)?
         };
-        let ids: Vec<MeetingId> = report
-            .imported
-            .iter()
-            .map(|o| o.meeting_id.clone())
-            .collect();
         let existing: Vec<MeetingId> = report
             .imported
             .iter()
@@ -485,18 +569,45 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
             .map(|o| o.meeting_id.clone())
             .collect();
         add_participants(&lib, &existing, &participants)?;
-        super::after_identity(ctx, &lib, &config, Some(&ids));
+        let publications: Vec<_> = report
+            .imported
+            .iter()
+            .filter(|outcome| !outcome.recovered && outcome.enrichment_allowed)
+            .filter_map(|outcome| outcome.publication.clone())
+            .collect();
+        for publication in report
+            .imported
+            .iter()
+            .filter(|outcome| outcome.recovered || !outcome.enrichment_allowed)
+            .filter_map(|outcome| outcome.publication.as_ref())
+        {
+            refresh_recovered_search(ctx, &lib, &config, publication);
+        }
+        refresh_import_search(ctx, &lib, &config, &publications);
+        let completed: Vec<_> = report
+            .imported
+            .iter()
+            .filter_map(|outcome| outcome.publication.clone())
+            .collect();
+        super::retain_publications(ctx, &lib, &completed);
         let moved = follow_up_completed_moves(ctx, &lib, &config, &report.completed_moves);
         let mut value = to_value(&report)?;
         let mut enrichment = Value::Null;
         if a.enrich {
-            let new: Vec<MeetingId> = report
+            let new: Vec<_> = report
                 .imported
                 .iter()
-                .filter(|o| !o.already_exists)
-                .map(|o| o.meeting_id.clone())
+                .filter(|o| o.enrichment_allowed)
+                .filter_map(|o| o.publication.clone())
                 .collect();
-            enrichment = super::enrich::queue_after_import(ctx, &lib, &config, &new, true);
+            enrichment = super::enrich::queue_after_import(
+                ctx,
+                &lib,
+                &config,
+                &new,
+                requested_confirmation.as_deref(),
+                false,
+            );
         }
         let enrichment = merge_enrichment(enrichment, moved);
         if a.enrich || !enrichment.is_null() {
@@ -552,23 +663,26 @@ pub(super) fn import(ctx: &mut Ctx<'_>, a: ImportArgs) -> Result<()> {
                 &participants,
             )?;
         }
-        super::after_identity(
-            ctx,
-            &lib,
-            &config,
-            Some(std::slice::from_ref(&outcome.meeting_id)),
-        );
+        if outcome.recovered || !outcome.enrichment_allowed {
+            if let Some(publication) = &outcome.publication {
+                refresh_recovered_search(ctx, &lib, &config, publication);
+            }
+        } else {
+            refresh_import_search(ctx, &lib, &config, outcome.publication.as_slice());
+        }
+        super::retain_publications(ctx, &lib, outcome.publication.as_slice());
         let moved = follow_up_completed_moves(ctx, &lib, &config, &completed);
         let mut value = to_value(&outcome)?;
-        let enrichment = if outcome.already_exists {
+        let enrichment = if !outcome.enrichment_allowed {
             Value::Null
         } else {
             super::enrich::queue_after_import(
                 ctx,
                 &lib,
                 &config,
-                std::slice::from_ref(&outcome.meeting_id),
-                a.enrich,
+                outcome.publication.as_slice(),
+                requested_confirmation.as_deref(),
+                false,
             )
         };
         if !outcome.already_exists || !moved.is_null() {

@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::process::ExitCode;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use broscribe_app::daemon::{DaemonClient, DaemonEvent};
@@ -33,6 +33,7 @@ use broscribe_app::ui::windows;
 use broscribe_app::ui_state;
 use broscribe_app::views::about;
 use broscribe_app::views::panel::{self, PanelReason, PanelWindow};
+use broscribe_app::views::people;
 use broscribe_app::views::setup::{self, SetupDeps, SetupRuns};
 use broscribe_platform::overlay::RecordingOverlay;
 use broscribe_platform::shell::DockCommand;
@@ -45,6 +46,7 @@ use gpui::{App, AppContext as _, Entity, WindowHandle};
 
 /// What the menu-bar item, the menu bar and the Dock's reopen act on.
 struct Shell {
+    owner: Weak<RefCell<Option<Shell>>>,
     state: Entity<AppState>,
     deps: SetupDeps,
     window: Option<WindowHandle<Root>>,
@@ -56,14 +58,15 @@ struct Shell {
     notifications: Entity<NotificationHost>,
     agent: Entity<AgentStarter>,
     quit_prompt: Rc<std::cell::Cell<bool>>,
-    pending_dock_recording: Option<DockCommand>,
+    panel_after_quit: Option<PanelReason>,
+    pending_dock_recording: Option<(DockCommand, bool)>,
     _update_checks: gpui::Task<()>,
 }
 
 impl Shell {
     fn app_command(&mut self, command: AppCommand, cx: &mut App) {
         match command {
-            AppCommand::Quit => self.request_quit(cx),
+            AppCommand::Quit => self.request_quit(Self::try_finish_quit, cx),
             AppCommand::TextSize(change) => menu::apply_text_size(&self.state, change, cx),
             AppCommand::About => self.show_about(cx),
             AppCommand::Diagnostics | AppCommand::Licences => {
@@ -75,8 +78,10 @@ impl Shell {
             AppCommand::OpenMain => self.show(None, cx),
             AppCommand::Search
             | AppCommand::Import { .. }
+            | AppCommand::Today
             | AppCommand::Library
             | AppCommand::ReviewQueue
+            | AppCommand::ActionItems
             | AppCommand::People => {
                 self.show(None, cx);
                 if let Some(window) = self.window {
@@ -104,6 +109,7 @@ impl Shell {
                 }
             }
             AppCommand::Record(action) => self.recording_command(action, cx),
+            AppCommand::MenuRefused(reason) => self.menu_refused(reason, cx),
             AppCommand::StartAgent => self.start_agent(cx),
             AppCommand::CopyAgentRecovery => self
                 .agent
@@ -111,48 +117,122 @@ impl Shell {
         }
     }
 
-    fn dock_command(&mut self, command: DockCommand, cx: &mut App) {
+    fn dock_command(&mut self, command: DockCommand, cold_launch: bool, cx: &mut App) {
         let action = match command {
             DockCommand::ReviewQueue => AppCommand::ReviewQueue,
             DockCommand::ShowRecordingControls => AppCommand::RecordingControlsFromStatus,
-            recording => {
+            DockCommand::RefreshRecordingMenu => {
+                AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED)
+            }
+            DockCommand::StartRecording(_) | DockCommand::StopRecording(_) => {
                 let daemon = self.daemon.read(cx);
-                if daemon.is_connecting() {
-                    self.pending_dock_recording = Some(recording);
+                if daemon.is_connecting() && !daemon.connected {
+                    self.pending_dock_recording = Some((command, cold_launch));
                     return;
                 }
-                if !daemon.connected {
-                    self.show_panel(PanelReason::Explicit, cx);
-                    return;
-                }
-                AppCommand::Record(match recording {
-                    DockCommand::StartRecording => menu::RecordingMenuAction::Start,
-                    _ => menu::RecordingMenuAction::Stop,
-                })
+                menu::dock_recording_command(command, daemon, cold_launch).map_or(
+                    AppCommand::MenuRefused(menu::RECORDING_MENU_CHANGED),
+                    AppCommand::Record,
+                )
             }
         };
         self.app_command(action, cx);
     }
 
-    fn request_quit(&mut self, cx: &mut App) {
-        if self.quit_prompt.get() {
+    fn menu_refused(&mut self, reason: &'static str, cx: &mut App) {
+        if self.panel.as_ref().is_some_and(|panel| {
+            panel.handle.is_active(cx) == Some(true) && panel.show_menu_refusal(reason, cx)
+        }) {
             return;
         }
-        let Some(recording) = self.daemon.read(cx).panel.recording.clone() else {
-            cx.quit();
+        if let Some(main) = self.window
+            && menu::show_menu_refusal(main.into(), reason, cx)
+        {
+            let _ = main.update(cx, |_, window, cx| {
+                if !window.is_window_active() {
+                    cx.activate(true);
+                    window.activate_window();
+                }
+            });
             return;
-        };
+        }
+        self.show_panel(PanelReason::Command, cx);
+        if !self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.show_menu_refusal(reason, cx))
+        {
+            self.notifications.update(cx, |host, cx| {
+                host.post_menu_refusal(reason, cx);
+            });
+        }
+    }
+
+    fn request_quit(&mut self, finish: fn(&mut App) -> bool, cx: &mut App) {
+        if self.quit_prompt.get()
+            || !ui::settings_window::prepare_to_quit(
+                |_, cx| cx.defer(|cx| cx.dispatch_action(&menu::QuitApp)),
+                cx,
+            )
+            || !people::prepare_to_quit(|cx| cx.dispatch_action(&menu::QuitApp), cx)
+            || !panel::prepare_to_quit(|cx| cx.dispatch_action(&menu::QuitApp), cx)
+        {
+            return;
+        }
+        let library_switch = ui::settings_window::hold_library_switch_for_quit(cx);
+        if self.daemon.read(cx).panel.recording.is_none() && library_switch.is_none() {
+            finish(cx);
+            return;
+        }
         self.show(None, cx);
         if let Some(window) = self.window {
-            windows::confirm_recording_quit(
+            if let Some(panel) = self.panel.take() {
+                self.panel_after_quit = panel.reopen_reason(cx);
+                // Closing notifies the shell's window observer synchronously.
+                cx.defer(move |cx| {
+                    let _ =
+                        gpui::AnyWindowHandle::from(panel.handle).update(cx, |_, window, cx| {
+                            windows::close_window_checked(window, cx);
+                        });
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                });
+            }
+            let owner = self.owner.clone();
+            windows::confirm_quit(
                 window,
-                recording,
+                library_switch,
                 self.daemon.clone(),
                 self.quit_prompt.clone(),
-                |cx| cx.quit(),
+                move |accepted, cx| {
+                    if accepted && finish(cx) {
+                        return true;
+                    }
+                    if let Some(owner) = owner.upgrade()
+                        && let Some(shell) = owner.borrow_mut().as_mut()
+                        && let Some(reason) = shell.panel_after_quit.take()
+                    {
+                        shell.show_panel(reason, cx);
+                    }
+                    false
+                },
                 cx,
             );
+        } else if let Some(switch) = library_switch {
+            switch.resume(cx);
         }
+    }
+
+    fn try_finish_quit(cx: &mut App) -> bool {
+        if ui::settings_window::prepare_to_quit(
+            |_, cx| cx.defer(|cx| cx.dispatch_action(&menu::QuitApp)),
+            cx,
+        ) && people::prepare_to_quit(|cx| cx.dispatch_action(&menu::QuitApp), cx)
+            && panel::prepare_to_quit(|cx| cx.dispatch_action(&menu::QuitApp), cx)
+        {
+            cx.quit();
+            return true;
+        }
+        false
     }
 
     fn show(&mut self, route: Option<Route>, cx: &mut App) {
@@ -169,34 +249,40 @@ impl Shell {
         }
     }
 
-    fn recording_command(&mut self, action: menu::RecordingMenuAction, cx: &mut App) {
-        let daemon = self.daemon.read(cx);
-        if !daemon.connected
-            || (action == menu::RecordingMenuAction::Start
-                && (daemon.record_start_pending() || menu::update_waiting(cx)))
-        {
+    fn recording_command(&mut self, command: menu::RecordingCommand, cx: &mut App) {
+        use menu::RecordingCommand;
+        if !command.is_current(self.daemon.read(cx), cx) {
+            self.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
             return;
         }
-        if action == menu::RecordingMenuAction::Bookmark
+        if let RecordingCommand::Note(target) = &command {
+            self.show_panel(PanelReason::Command, cx);
+            if let Some(panel) = &self.panel {
+                panel.focus_note(&target.session_id, cx);
+            }
+            return;
+        }
+        if let RecordingCommand::Bookmark(target) = &command
             && let Some(panel) = &self.panel
             && panel
                 .handle
                 .update(cx, |_, window, cx| {
                     panel
                         .panel
-                        .update(cx, |panel, cx| panel.bookmark(window, cx))
+                        .update(cx, |panel, cx| {
+                            panel.bookmark(&target.session_id, window, cx)
+                        })
                         .is_ok()
                 })
                 .unwrap_or(false)
         {
             return;
         }
-        let call = action.call(self.daemon.read(cx).panel.recording.as_ref());
-        if let Some(call) = call {
+        if let Some(call) = command.call() {
             self.daemon.update(cx, |daemon, cx| daemon.send(call, cx));
             if matches!(
-                action,
-                menu::RecordingMenuAction::Start | menu::RecordingMenuAction::Stop
+                command,
+                RecordingCommand::Start(_) | RecordingCommand::Stop(_)
             ) {
                 self.show_panel(PanelReason::Automatic, cx);
             }
@@ -208,6 +294,12 @@ impl Shell {
     }
 
     fn show_panel(&mut self, reason: PanelReason, cx: &mut App) {
+        if self.quit_prompt.get() {
+            if reason != PanelReason::Automatic || self.panel_after_quit.is_none() {
+                self.panel_after_quit = Some(reason);
+            }
+            return;
+        }
         let main = self
             .window
             .and_then(|main| main.update(cx, |_, window, _| window.bounds()).ok());
@@ -518,6 +610,7 @@ fn launched(
     ui::install_announcer(NativePlatform::announcer(), cx);
     let mac = NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs;
     let state = cx.new(|cx| AppState::new(init, cx));
+    state.update(cx, |state, cx| state.check_index_upgrade(cx));
     windows::install_presence(
         accessory,
         mac && !state.read(cx).config().show_status_item(),
@@ -529,6 +622,11 @@ fn launched(
     // (SHL-39).
     ui_state::install(&state.read(cx).paths().data_dir.clone(), cx);
     if let Some(section) = ui_state::main_window_section(cx) {
+        // Search text is session-only. Actions has no saved destination yet.
+        let section = match section {
+            ui_state::Section::Search | ui_state::Section::Actions => ui_state::Section::Meetings,
+            section => section,
+        };
         state.update(cx, |state, cx| state.navigate(section.route(), cx));
     }
     let daemon = DaemonClient::attach(
@@ -554,6 +652,7 @@ fn launched(
     notifications.update(cx, |host, cx| host.follow_update_offers(&state, cx));
     // Finished generations the user started are announced locally.
     state.update(cx, |state, _| {
+        state.attach_notifications(&notifications);
         let notifications = notifications.clone();
         state.set_generation_sink(Rc::new(move |request, cx| {
             notifications.update(cx, |host, cx| host.post_local(request, cx))
@@ -591,11 +690,14 @@ fn launched(
     // Capture folders of earlier processes only; an assistant of this one
     // may already be writing its own, so the sweep can run off the UI loop.
     let cache_dir = state.read(cx).paths().cache_dir.clone();
+    let data_dir = state.read(cx).paths().data_dir.clone();
+    let library = state.read(cx).library().clone();
     let cleanup_admission = state.read(cx).cli().admission();
     cx.background_executor()
         .spawn(async move {
             let _admission = cleanup_admission;
-            setup::remove_orphan_capture_dirs(&cache_dir)
+            setup::remove_orphan_capture_dirs(&cache_dir);
+            broscribe_integrations::sweep_profile_caches(&library, &data_dir, &cache_dir);
         })
         .detach();
     state.read(cx).discard_abandoned_setup_imports(cx);
@@ -643,6 +745,7 @@ fn launched(
         cx.activate(true);
     }
     *shell.borrow_mut() = Some(Shell {
+        owner: Rc::downgrade(shell),
         state: state.clone(),
         deps,
         window,
@@ -654,6 +757,7 @@ fn launched(
         agent: agent.clone(),
         _update_checks: broscribe_app::views::update::start_automatic_checks(&state, cx),
         quit_prompt: Rc::new(std::cell::Cell::new(false)),
+        panel_after_quit: None,
         pending_dock_recording: None,
     });
     observe_shell_window_close(shell, NativePlatform::host_platform(), cx);
@@ -697,7 +801,7 @@ fn launched(
                     HandoffRequest::Show | HandoffRequest::Dock(_) => {
                         if let Some(shell) = shell.borrow_mut().as_mut() {
                             if let HandoffRequest::Dock(command) = handoff.request {
-                                shell.dock_command(command, cx);
+                                shell.dock_command(command, false, cx);
                             } else {
                                 shell.show(None, cx);
                             }
@@ -787,7 +891,7 @@ fn launched(
     if let Some(command) = args.dock_action
         && let Some(shell) = shell.borrow_mut().as_mut()
     {
-        shell.dock_command(command, cx);
+        shell.dock_command(command, true, cx);
     }
 
     cx.subscribe(&state, {
@@ -805,6 +909,16 @@ fn launched(
                     broscribe_app::state::AppEvent::OpenSettings(page) => {
                         shell.show_settings(*page, cx)
                     }
+                    broscribe_app::state::AppEvent::OpenSummarySettings(section) => {
+                        if let Err(error) = ui::settings_window::show_summary_section(
+                            &shell.state,
+                            &shell.deps,
+                            *section,
+                            cx,
+                        ) {
+                            tracing::error!(%error, "cannot open summary settings");
+                        }
+                    }
                     broscribe_app::state::AppEvent::OpenWordList => {
                         if let Err(error) =
                             ui::settings_window::show_word_list(&shell.state, &shell.deps, cx)
@@ -814,6 +928,14 @@ fn launched(
                     }
                     broscribe_app::state::AppEvent::OpenRecordingControls => {
                         shell.show_panel(PanelReason::Automatic, cx);
+                    }
+                    broscribe_app::state::AppEvent::OpenRecordingSession(session) => {
+                        if shell.daemon.read(cx).can_show_recording_session(session) {
+                            shell.show_panel(PanelReason::Command, cx);
+                            if let Some(panel) = &shell.panel {
+                                panel.show_recording_session(session, cx);
+                            }
+                        }
                     }
                     broscribe_app::state::AppEvent::OpenRecordingSetup => {
                         if let Err(error) =
@@ -871,7 +993,7 @@ fn launched(
                 if let Some(shell) = shell.borrow_mut().as_mut()
                     && shell.pending_dock_recording.take().is_some()
                 {
-                    shell.show_panel(PanelReason::Explicit, cx);
+                    shell.menu_refused(menu::RECORDING_MENU_CHANGED, cx);
                 }
             }
             if matches!(
@@ -883,9 +1005,9 @@ fn launched(
             }
             if let DaemonEvent::Received(broscribe_ipc::Event::State(snapshot)) = event {
                 if let Some(shell) = shell.borrow_mut().as_mut()
-                    && let Some(command) = shell.pending_dock_recording.take()
+                    && let Some((command, cold_launch)) = shell.pending_dock_recording.take()
                 {
-                    shell.dock_command(command, cx);
+                    shell.dock_command(command, cold_launch, cx);
                 }
                 if !recheck_synced {
                     recheck_synced = true;
@@ -930,7 +1052,7 @@ fn launched(
                         shell.show_panel(PanelReason::Automatic, cx)
                     }
                     NotificationEvent::OpenPanel => shell.show_panel(PanelReason::Explicit, cx),
-                    NotificationEvent::OpenLibrary => shell.show(Some(Route::library()), cx),
+                    NotificationEvent::OpenLibrary => shell.show(Some(Route::Meetings), cx),
                     NotificationEvent::OpenRecording(session) => {
                         if shell
                             .daemon
@@ -953,7 +1075,7 @@ fn launched(
                                 return;
                             }
                         }
-                        shell.show(Some(Route::library()), cx);
+                        shell.show(Some(Route::Meetings), cx);
                     }
                     NotificationEvent::OpenMainWindow => shell.show(None, cx),
                     NotificationEvent::OpenUpdates => shell.app_command(AppCommand::Updates, cx),
@@ -965,6 +1087,20 @@ fn launched(
                             cx,
                         ) {
                             tracing::error!(%error, "cannot open calendar settings");
+                        }
+                    }
+                    NotificationEvent::FinalMeetingUnavailable(reason) => {
+                        shell.show(None, cx);
+                        if let Some(window) = shell.window {
+                            let _ = window.update(cx, |root, _, cx| {
+                                let view = root.view().clone();
+                                ui::MainWindow::show_command_notice(
+                                    view,
+                                    "Couldn't open the transcript.",
+                                    *reason,
+                                    cx,
+                                );
+                            });
                         }
                     }
                     NotificationEvent::OpenMeeting(id) => {
@@ -1121,7 +1257,7 @@ mod tests {
     use super::*;
     use broscribe_app::daemon::{EventStream, Transport};
     use broscribe_core::{Library, config::Config, maintenance::ModeLease};
-    use broscribe_ipc::{Call, IpcError};
+    use broscribe_ipc::{Call, Event, IpcError};
     use broscribe_platform::{
         HostPlatform,
         fakes::{FakeMicCapture, FakeNotifier, FakePaths, FakeStatusIconPlace, FakeSystemInfo},
@@ -1211,7 +1347,9 @@ mod tests {
             let agent = cx.new(|cx| AgentStarter::new(state.clone(), daemon.clone(), cx));
             let notifications =
                 NotificationHost::attach(daemon.clone(), Box::new(notifier), dir.into(), cx);
-            Rc::new(RefCell::new(Some(Shell {
+            let shell = Rc::new(RefCell::new(None));
+            *shell.borrow_mut() = Some(Shell {
+                owner: Rc::downgrade(&shell),
                 state: state.clone(),
                 deps: SetupDeps {
                     mic: Arc::new(FakeMicCapture::new(16_000)),
@@ -1225,10 +1363,653 @@ mod tests {
                 notifications,
                 agent,
                 quit_prompt: Rc::default(),
+                panel_after_quit: None,
                 pending_dock_recording: None,
                 _update_checks: gpui::Task::ready(()),
-            })))
+            });
+            shell
         })
+    }
+
+    #[gpui::test]
+    fn r75_people_draft_blocks_quit(cx: &mut TestAppContext) {
+        use broscribe_core::{PersonId, schema::Person};
+
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        let person = Person::new(PersonId::random(), "Aster Example");
+        let main = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell
+                .state
+                .read(cx)
+                .library()
+                .write(|tx| tx.save_person(&person))
+                .unwrap();
+            shell.show(
+                Some(Route::People {
+                    person: Some(person.id.clone()),
+                }),
+                cx,
+            );
+            shell.window.unwrap()
+        });
+        let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
+        visual.simulate_resize(windows::px_size((1250., 900.)));
+        visual.run_until_parked();
+        let click = |visual: &mut gpui::VisualTestContext, label: &str| {
+            let center = visual.update(|window, cx| {
+                window.activate_a11y_for_tests();
+                window.draw(cx).clear(cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.path().last().is_some_and(|id| id.to_string() == label)
+                            || (node.role() == Some(gpui::Role::TextInput)
+                                && node.label() == Some(label))
+                    })
+                    .expect(label)
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(center, gpui::Modifiers::none());
+            visual.run_until_parked();
+        };
+        click(&mut visual, "person-edit");
+        click(&mut visual, "Name");
+        visual.simulate_input(" Draft");
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|node| {
+                        node.label() == Some("Name")
+                            && node.value().is_some_and(|value| value.contains("Draft"))
+                    }),
+                "the People draft is open"
+            );
+        });
+        assert!(!visual.update(|_, cx| Shell::try_finish_quit(cx)));
+        click(&mut visual, "person-keep-editing");
+        let finish = |_: &mut App| panic!("the People draft must be resolved first");
+        visual.update(|_, cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            let imports = broscribe_app::views::import_sheet::ImportRuns::global(cx);
+            assert!(broscribe_app::views::settings::library_switch_busy(
+                shell.state.read(cx),
+                imports.read(cx),
+                cx
+            ));
+            shell.daemon.update(cx, |daemon, _| {
+                daemon.panel.recording = Some(
+                    serde_json::from_value(json!({
+                        "session_id": "s-synthetic", "status": "recording",
+                        "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
+                        "health": { "tracks": [] }
+                    }))
+                    .unwrap(),
+                );
+            });
+            shell.request_quit(finish, cx);
+            assert!(!shell.quit_prompt.get());
+        });
+        click(&mut visual, "person-discard-changes");
+    }
+
+    #[gpui::test]
+    fn r65_app_summary_draft_blocks_library_switch_and_quit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        cx.update(|cx| {
+            let slot = shell.borrow();
+            let current = slot.as_ref().unwrap();
+            let commands = shell.clone();
+            menu::install_app_menu(
+                Some(&current.state),
+                move |command, cx| {
+                    commands
+                        .borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .app_command(command, cx);
+                },
+                cx,
+            );
+            current.show_settings(
+                Some(broscribe_app::state::SettingsPage::SummariesAndTemplates),
+                cx,
+            );
+        });
+        let settings = cx.windows()[0];
+        let mut visual = gpui::VisualTestContext::from_window(settings, cx);
+        visual.simulate_resize(gpui::size(gpui::px(900.), gpui::px(1200.)));
+        let tree = |window: &mut gpui::Window, cx: &mut App| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            serde_json::from_str::<Value>(&window.debug_a11y_tree_json().unwrap()).unwrap()
+        };
+        assert!(
+            (0..32).any(|_| {
+                let frame = visual.update(tree);
+                if frame["gpui_focus"].as_str().is_some_and(|id| {
+                    frame["nodes"][id]["aria"]["label"] == "What should summaries focus on?"
+                }) {
+                    return true;
+                }
+                visual.simulate_keystrokes("tab");
+                false
+            }),
+            "the summary instructions are keyboard reachable"
+        );
+        visual.simulate_input("Synthetic summary instructions");
+        assert!(visual.update(tree).to_string().contains("Unsaved changes"));
+        cx.update(|cx| {
+            let slot = shell.borrow();
+            let imports = broscribe_app::views::import_sheet::ImportRuns::global(cx);
+            let state = slot.as_ref().unwrap().state.read(cx);
+            assert!(broscribe_app::views::settings::library_switch_busy(
+                state,
+                imports.read(cx),
+                cx,
+            ));
+        });
+        cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
+        let mut visual = gpui::VisualTestContext::from_window(settings, cx);
+        assert!(
+            visual
+                .update(tree)
+                .to_string()
+                .contains("Save the summary instructions?")
+        );
+    }
+
+    #[gpui::test]
+    fn r65_app_quit_checks_recording_drafts_before_asking_to_stop(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
+        let panel = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let current = slot.as_mut().unwrap();
+            current.daemon.update(cx, |daemon, _| {
+                daemon.panel.recording = Some(
+                    serde_json::from_value(json!({
+                        "session_id": "s-synthetic", "status": "recording",
+                        "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
+                        "health": { "tracks": [] }
+                    }))
+                    .unwrap(),
+                );
+            });
+            let commands = shell.clone();
+            menu::install_app_menu(
+                Some(&current.state),
+                move |command, cx| {
+                    commands
+                        .borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .app_command(command, cx);
+                },
+                cx,
+            );
+            current.show_panel(PanelReason::Command, cx);
+            let panel = current.panel.as_ref().unwrap();
+            panel.focus_note("s-synthetic", cx);
+            panel.handle
+        });
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(panel.into(), cx);
+        visual.simulate_resize(windows::px_size((420., 900.)));
+        let tree = |window: &mut gpui::Window, cx: &mut App| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        };
+        visual.update(tree);
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.update(tree);
+        visual.simulate_input("Synthetic recording note");
+        cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
+        visual.run_until_parked();
+        assert!(
+            visual
+                .update(tree)
+                .contains("Discard unsaved recording edits?")
+        );
+        assert!(shell.borrow().as_ref().unwrap().window.is_none());
+        visual.simulate_keystrokes("escape");
+        assert!(!cx.update(Shell::try_finish_quit));
+        assert!(
+            visual
+                .update(tree)
+                .contains("Discard unsaved recording edits?")
+        );
+        assert!(agent.0.lock().unwrap().is_empty());
+        cx.update(|cx| {
+            let shell = shell.borrow();
+            let shell = shell.as_ref().unwrap();
+            shell
+                .daemon
+                .update(cx, |daemon, _| daemon.panel.recording = None);
+            let imports = broscribe_app::views::import_sheet::ImportRuns::global(cx);
+            assert!(broscribe_app::views::settings::library_switch_busy(
+                shell.state.read(cx),
+                imports.read(cx),
+                cx,
+            ));
+        });
+    }
+
+    fn pending_library_switch_quit(cx: &mut TestAppContext, choice: &str, recording: bool) {
+        #[derive(Default)]
+        struct QuitRequests(usize);
+        impl gpui::Global for QuitRequests {}
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let prior = dir.path().join("lib");
+        let restarts = Rc::new(std::cell::Cell::new(0));
+        let seen = restarts.clone();
+        let _watch = cx.update(|cx| cx.on_app_restart(move |_| seen.set(seen.get() + 1)));
+        let (data, settings, panel) = cx.update(|cx| {
+            cx.set_global(QuitRequests::default());
+            let mut slot = shell.borrow_mut();
+            let current = slot.as_mut().unwrap();
+            let data = current.state.read(cx).paths().data_dir.clone();
+            Config::update(&data, |config| {
+                config.library = Some(prior.clone());
+                Ok(())
+            })
+            .unwrap();
+            if recording {
+                current.daemon.update(cx, |daemon, _| {
+                    daemon.panel.recording = Some(
+                        serde_json::from_value(json!({
+                            "session_id": "s-synthetic", "status": "recording",
+                            "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
+                            "health": { "tracks": [] }
+                        }))
+                        .unwrap(),
+                    );
+                });
+            }
+            current.state.update(cx, |state, cx| {
+                state.attach_daemon(current.daemon.clone(), cx);
+                if !recording {
+                    state.daemon_progress(
+                        &serde_json::from_value(json!({
+                            "job_id": "synthetic", "kind": "import", "phase": "started"
+                        }))
+                        .unwrap(),
+                        cx,
+                    );
+                }
+            });
+            let commands = shell.clone();
+            menu::install_app_menu(
+                Some(&current.state),
+                move |command, cx| {
+                    assert_eq!(command, AppCommand::Quit);
+                    commands.borrow_mut().as_mut().unwrap().request_quit(
+                        |cx| {
+                            cx.global_mut::<QuitRequests>().0 += 1;
+                            Shell::try_finish_quit(cx)
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            );
+            current.show_settings(Some(broscribe_app::state::SettingsPage::Storage), cx);
+            let settings = cx.windows()[0];
+            if recording {
+                current.show_panel(PanelReason::Automatic, cx);
+            }
+            observe_shell_window_close(&shell, HostPlatform::MacOs, cx);
+            (
+                data,
+                settings,
+                current.panel.as_ref().map(|panel| panel.handle.into()),
+            )
+        });
+        let mut visual = gpui::VisualTestContext::from_window(settings, cx);
+        visual.simulate_resize(windows::px_size((1000., 1050.)));
+        let click = |visual: &mut gpui::VisualTestContext, label| {
+            let point = visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.label() == Some(label))
+                    .unwrap_or_else(|| panic!("missing button {label}"))
+                    .bounds()
+                    .center()
+            });
+            visual.simulate_click(point, Default::default());
+            visual.run_until_parked();
+        };
+        click(&mut visual, "Change…");
+        visual.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+        visual.run_until_parked();
+        click(&mut visual, "Switch and restart");
+        assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+        cx.update(|cx| cx.dispatch_action(&menu::QuitApp));
+        cx.run_until_parked();
+        let main = shell.borrow().as_ref().unwrap().window.unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(main.into(), cx);
+        let tree = |window: &mut gpui::Window, cx: &mut App| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().unwrap()
+        };
+        assert!(visual.update(tree).contains("A library switch is pending"));
+        if let Some(panel) = panel {
+            assert!(
+                !cx.windows().contains(&panel),
+                "Recording controls cover the prompt"
+            );
+            assert!(visual.update(tree).contains("recording continues"));
+        }
+        assert!(
+            visual
+                .update(tree)
+                .contains("the next time BroScribe opens")
+        );
+        let cancel = choice == "Cancel switch and keep working";
+        if cancel {
+            cx.update(|cx| {
+                let mut slot = shell.borrow_mut();
+                let current = slot.as_mut().unwrap();
+                current.show_panel(PanelReason::Automatic, cx);
+                assert!(
+                    current.panel.is_none(),
+                    "a new event reopened Recording controls"
+                );
+            });
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            let restored = shell
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .panel
+                .as_ref()
+                .unwrap()
+                .handle;
+            assert!(
+                cx.windows().contains(&restored.into()),
+                "Recording controls should return"
+            );
+            assert!(!visual.update(tree).contains("A library switch is pending"));
+            assert_eq!(Config::load(&data).unwrap().library, Some(target.clone()));
+            visual.update(|window, cx| window.dispatch_action(Box::new(menu::QuitApp), cx));
+            visual.run_until_parked();
+
+            // Work may finish while the choice is on screen.
+            cx.update(|cx| {
+                let slot = shell.borrow();
+                let current = slot.as_ref().unwrap();
+                current
+                    .daemon
+                    .update(cx, |daemon, _| daemon.panel.recording = None);
+                let imports = broscribe_app::views::import_sheet::ImportRuns::global(cx);
+                imports.update(cx, |_, cx| cx.notify());
+            });
+            Config::update(&data, |config| {
+                config.app.open_at_login = Some(false);
+                Ok(())
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(restarts.get(), 0);
+        }
+        if cancel {
+            assert!((0..8).any(|_| {
+                let focused = visual.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    gpui::base::test_support::snapshots(window)
+                        .iter()
+                        .any(|node| node.label() == Some(choice) && node.focused() == Some(true))
+                });
+                if !focused {
+                    visual.simulate_keystrokes("tab");
+                }
+                focused
+            }));
+            let keystroke = gpui::Keystroke::parse("space").unwrap();
+            visual.simulate_event(gpui::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        } else if choice == "Quit after recording starts" {
+            cx.update(|cx| {
+                let slot = shell.borrow();
+                slot.as_ref().unwrap().daemon.update(cx, |daemon, cx| {
+                    daemon.panel.recording = Some(
+                        serde_json::from_value(json!({
+                            "session_id": "s-late", "status": "recording",
+                            "started_at": "2026-11-23T09:00:00Z", "elapsed_s": 4.,
+                            "health": { "tracks": [] }
+                        }))
+                        .unwrap(),
+                    );
+                    cx.notify();
+                });
+            });
+            click(&mut visual, "Quit now");
+            assert_eq!(cx.update(|cx| cx.global::<QuitRequests>().0), 0);
+            click(&mut visual, "Quit and keep recording");
+        } else {
+            click(&mut visual, choice);
+        }
+        assert!(!visual.update(tree).contains("A library switch is pending"));
+        assert_eq!(
+            cx.update(|cx| cx.global::<QuitRequests>().0),
+            usize::from(!cancel)
+        );
+        assert_eq!(restarts.get(), 0);
+        let saved = Config::load(&data).unwrap();
+        assert_eq!(saved.library, Some(if cancel { prior } else { target }));
+        if cancel {
+            assert!(!saved.open_at_login());
+        }
+        let calls = agent.0.lock().unwrap();
+        let mut stops = calls.iter().filter_map(|call| match call {
+            Call::RecordStop { session_id } => Some(session_id.as_str()),
+            _ => None,
+        });
+        if choice == "Stop and save, then quit" {
+            assert_eq!(stops.next(), Some("s-synthetic"));
+        }
+        assert_eq!(stops.next(), None);
+    }
+
+    #[gpui::test]
+    fn r70_quit_can_cancel_the_pending_library_switch(cx: &mut TestAppContext) {
+        pending_library_switch_quit(cx, "Cancel switch and keep working", true);
+    }
+
+    #[gpui::test]
+    fn r70_quit_can_leave_the_switch_for_next_launch(cx: &mut TestAppContext) {
+        pending_library_switch_quit(cx, "Quit now", false);
+    }
+
+    #[gpui::test]
+    fn r70_quit_can_leave_the_switch_and_recording_running(cx: &mut TestAppContext) {
+        pending_library_switch_quit(cx, "Quit and keep recording", true);
+    }
+
+    #[gpui::test]
+    fn r70_quit_can_stop_the_recording_and_leave_the_switch_pending(cx: &mut TestAppContext) {
+        pending_library_switch_quit(cx, "Stop and save, then quit", true);
+    }
+
+    #[gpui::test]
+    fn r71_quit_now_asks_about_a_recording_that_started_after_the_prompt(cx: &mut TestAppContext) {
+        pending_library_switch_quit(cx, "Quit after recording starts", false);
+    }
+
+    #[gpui::test]
+    fn stale_tray_menu_uses_recording_controls_when_the_main_window_is_closed(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_platform::{AnnouncementPriority, fakes::FakeAnnouncer};
+        use gpui::{VisualTestContext, px, size};
+
+        let announcer = Arc::new(FakeAnnouncer::new());
+        cx.update(|cx| ui::install_announcer(announcer.clone(), cx));
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), agent.clone(), FakeNotifier::default());
+        let reason = "The status menu changed. Open it again to see the current commands.";
+        let panel = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.app_command(AppCommand::MenuRefused(reason), cx);
+            assert!(shell.window.is_none());
+            ui::apply_reading_size(broscribe_core::config::ReadingSize::Largest, cx);
+            shell.panel.as_ref().unwrap().handle
+        });
+        let mut visual = VisualTestContext::from_window(panel.into(), cx);
+        visual.simulate_resize(size(px(420.), px(900.)));
+        let expected = format!("Menu command unavailable. {reason}");
+        visual.update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            let tree: Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+            let notice = tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|node| node["element_id"] == r#"Name("command-notice")"#)
+                .expect("recording controls show the refusal");
+            assert_eq!(notice["aria"]["role"], "Alert");
+            assert_eq!(notice["aria"]["label"], expected);
+        });
+        let banner = visual.debug_bounds("command-notice-banner").unwrap();
+        assert!(
+            banner.right() <= px(420.) && banner.bottom() <= px(900.),
+            "{banner:?}"
+        );
+        assert!(!visual.has_pending_prompt());
+        visual.run_until_parked();
+        assert!(announcer.take().iter().any(|(words, priority)| {
+            words == &expected && *priority == AnnouncementPriority::High
+        }));
+        assert!(agent.0.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn r21_stale_tray_menu_uses_the_key_recording_controls_over_visible_main(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        let (main, panel) = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(None, cx);
+            shell.show_panel(PanelReason::Command, cx);
+            (shell.window.unwrap(), shell.panel.as_ref().unwrap().handle)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(panel.into()));
+        main.update(cx, |_, window, _| assert!(window.is_visible()))
+            .unwrap();
+        cx.update(|cx| {
+            shell
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .menu_refused("Try the current menu.", cx)
+        });
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(panel.into()));
+        gpui::VisualTestContext::from_window(panel.into(), cx).update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .unwrap()
+                    .contains("Try the current menu.")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn r21_stale_tray_menu_raises_background_main(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = shell_fixture(
+            cx,
+            dir.path(),
+            Arc::new(Agent::default()),
+            FakeNotifier::default(),
+        );
+        let (main, other) = cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.show(None, cx);
+            let other = cx
+                .open_window(gpui::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| gpui::Empty)
+                })
+                .unwrap();
+            other
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            (shell.window.unwrap(), other)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(other.into()));
+        cx.update(|cx| {
+            shell
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .menu_refused("Try the current menu.", cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.active_window()), Some(main.into()));
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            shell.menu_refused("Try the main menu again.", cx);
+            assert!(shell.panel.is_none());
+        });
+        gpui::VisualTestContext::from_window(main.into(), cx).update(|window, cx| {
+            window.activate_a11y_for_tests();
+            window.draw(cx).clear(cx);
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .unwrap()
+                    .contains("Try the main menu again.")
+            );
+        });
     }
 
     #[gpui::test]
@@ -1444,12 +2225,117 @@ mod tests {
     }
 
     #[gpui::test]
+    fn r20_a_cold_taskbar_start_uses_the_connected_idle_agent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
+        cx.update(|cx| {
+            let mut slot = shell.borrow_mut();
+            let shell = slot.as_mut().unwrap();
+            let generation = shell
+                .daemon
+                .read(cx)
+                .recording_menu_generation()
+                .wrapping_add(1);
+            shell.dock_command(DockCommand::StartRecording(generation), true, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| matches!(call, Call::RecordStart(_))),
+            "a Start recording task published by an earlier process must work at cold launch",
+        );
+    }
+
+    #[gpui::test]
+    fn r19_a_forwarded_taskbar_stop_cannot_target_a_replacement(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::FakeJumpList;
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(Agent::default());
+        let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
+        let daemon = shell.borrow().as_ref().unwrap().daemon.clone();
+        let jump_list = FakeJumpList::default();
+        cx.update(|cx| {
+            menu::install_dock_menu(false, Some(Box::new(jump_list.clone())), &daemon, cx)
+        });
+        let set_recording = |cx: &mut TestAppContext, session_id| {
+            let snapshot = serde_json::from_value(json!({
+                "pid": 42, "version": "test", "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": "/synthetic/library",
+                "recording": {
+                    "session_id": session_id, "status": "recording",
+                    "started_at": "2026-11-23T09:00:00Z",
+                    "elapsed_s": 14., "health": { "tracks": [] }
+                },
+                "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+                "preview": { "state": "off" }
+            }))
+            .unwrap();
+            daemon.update(cx, |daemon, cx| {
+                daemon.received(Event::State(Box::new(snapshot)), cx);
+            });
+            cx.run_until_parked();
+        };
+        let latest = || {
+            jump_list
+                .0
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .iter()
+                .find(|item| item.label == "Stop and save recording")
+                .unwrap()
+                .command
+        };
+        let forward = |command, cx: &mut TestAppContext| {
+            let line = HandoffRequest::Dock(command).word();
+            let Some(HandoffRequest::Dock(command)) = HandoffRequest::parse(&line) else {
+                panic!("expected a forwarded jump-list action");
+            };
+            cx.update(|cx| {
+                shell
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .dock_command(command, false, cx)
+            });
+            cx.run_until_parked();
+        };
+        set_recording(cx, "synthetic-a");
+        let old = latest();
+        set_recording(cx, "synthetic-b");
+        forward(old, cx);
+        assert!(
+            transport
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| !matches!(call, Call::RecordStop { .. }))
+        );
+        forward(latest(), cx);
+        assert!(transport.0.lock().unwrap().contains(&Call::RecordStop {
+            session_id: "synthetic-b".into()
+        }));
+    }
+
+    #[gpui::test]
     fn shell_open_preserves_route_and_menu_recording_keeps_focus(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let transport = Arc::new(Agent::default());
         let shell = shell_fixture(cx, dir.path(), transport.clone(), FakeNotifier::default());
         let shell = cx.update(|cx| {
-            let state = shell.borrow().as_ref().unwrap().state.clone();
+            let (state, daemon) = {
+                let current = shell.borrow();
+                let current = current.as_ref().unwrap();
+                (current.state.clone(), current.daemon.clone())
+            };
+            state.update(cx, |state, cx| state.attach_daemon(daemon, cx));
             let commands = shell.clone();
             menu::install_app_menu(
                 Some(&state),
@@ -1516,16 +2402,26 @@ mod tests {
             .unwrap()
             .daemon
             .update(cx, |daemon, _| daemon.panel.recording = Some(recording));
-        cx.update(|cx| cx.dispatch_action(&menu::StopAndSaveRecording));
+        cx.update(|cx| {
+            let mut shell = shell.borrow_mut();
+            let shell = shell.as_mut().unwrap();
+            let command = menu::dock_recording_command(
+                DockCommand::StopRecording(shell.daemon.read(cx).recording_menu_generation()),
+                shell.daemon.read(cx),
+                false,
+            )
+            .unwrap();
+            shell.app_command(AppCommand::Record(command), cx);
+        });
         cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.active_window()), active);
         let calls = transport.0.lock().unwrap();
-        assert!(matches!(calls.first(), Some(Call::RecordStart(_))));
-        assert_eq!(
-            calls.last(),
-            Some(&Call::RecordStop {
-                session_id: "s-synthetic".into()
-            })
-        );
+        let recording_calls: Vec<_> = calls
+            .iter()
+            .filter(|call| matches!(call, Call::RecordStart(_) | Call::RecordStop { .. }))
+            .collect();
+        assert!(matches!(recording_calls.as_slice(),
+            [Call::RecordStart(_), Call::RecordStop { session_id }]
+                if session_id == "s-synthetic"));
     }
 }

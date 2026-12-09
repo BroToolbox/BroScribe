@@ -24,6 +24,19 @@ fn export_format(f: ExportFormatArg) -> ExportFormat {
     }
 }
 
+fn outside_profile_parent(data_dir: &Path, library: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let data_dir = data_dir
+        .canonicalize()
+        .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;
+    Ok(outside_library_parent(library, path).filter(|parent| !parent.starts_with(data_dir)))
+}
+
+pub(super) fn export_path_text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        Error::InvalidInput("Choose an export destination with a valid UTF-8 path.".into())
+    })
+}
+
 /// MCP file writers share the same destination policy.
 pub(super) fn mcp_export_path(
     data_dir: &Path,
@@ -50,12 +63,7 @@ pub(super) fn mcp_export_path(
     {
         return Err(destination_error());
     }
-    let data_dir = data_dir
-        .canonicalize()
-        .map_err(|e| Error::io("resolving the BroScribe data folder", e))?;
-    let parent = outside_library_parent(library, path)
-        .filter(|parent| !parent.starts_with(&data_dir))
-        .ok_or_else(destination_error)?;
+    let parent = outside_profile_parent(data_dir, library, path)?.ok_or_else(destination_error)?;
     Ok(parent.join(name))
 }
 
@@ -83,15 +91,17 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
     }
     match a.out.filter(|p| p.as_os_str() != "-") {
         Some(path) => {
+            let path_text = export_path_text(&path)?;
             let destination = if let Some(destination) = mcp_destination {
                 destination
             } else {
-                outside_library_parent(lib.root(), &path)
+                outside_profile_parent(ctx.data_dir(), lib.root(), &path)?
                     .zip(path.file_name())
                     .map(|(parent, name)| parent.join(name))
                     .ok_or_else(|| {
                         Error::InvalidInput(
-                            "Choose an existing folder outside the BroScribe library.".into(),
+                            "Choose an existing folder outside the BroScribe library and data folder."
+                                .into(),
                         )
                     })?
             };
@@ -105,8 +115,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: ExportArgs) -> Result<()> {
                 write_export(&destination, &doc.content)?;
             }
             ctx.emit(
-                json!({ "path": path, "sections": doc.sections, "omitted": doc.omitted }),
-                |out| writeln!(out, "Exported {id} to {}", path.display()),
+                json!({ "path": path_text, "sections": doc.sections, "omitted": doc.omitted }),
+                |out| writeln!(out, "Exported {id} to {path_text}"),
             )
         }
         None => ctx.emit(

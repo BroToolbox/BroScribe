@@ -25,8 +25,12 @@ fn daemon_unavailable() -> Error {
     Error::DaemonUnavailable("BroScribe Agent isn't running; run `broscribe daemon start`".into())
 }
 
-/// `session`, or the active recording's session ID.
-fn session_or_active(data_dir: &Path, session: Option<String>) -> Result<String> {
+/// `session`, or the active recording's session ID resolved from the agent.
+fn resolve_session(
+    data_dir: &Path,
+    session: Option<String>,
+    missing: impl FnOnce() -> Error,
+) -> Result<String> {
     if let Some(session) = session {
         return Ok(session);
     }
@@ -35,9 +39,14 @@ fn session_or_active(data_dir: &Path, session: Option<String>) -> Result<String>
     state["recording"]["session_id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| {
-            Error::InvalidInput("no active recording; name a stopped one with --session".into())
-        })
+        .ok_or_else(missing)
+}
+
+/// `session`, or the active recording's session ID.
+fn session_or_active(data_dir: &Path, session: Option<String>) -> Result<String> {
+    resolve_session(data_dir, session, || {
+        Error::InvalidInput("no active recording; name a stopped one with --session".into())
+    })
 }
 
 /// The session a recording command is fenced to: `--session`, or the
@@ -45,15 +54,9 @@ fn session_or_active(data_dir: &Path, session: Option<String>) -> Result<String>
 /// with `stale_session` if another session replaced it meanwhile, so the
 /// command never lands on a newer recording.
 fn fenced_session(data_dir: &Path, session: SessionArg) -> Result<String> {
-    if let Some(session) = session.session {
-        return Ok(session);
-    }
-    let state = super::daemon::optional_call(data_dir, Call::RecordStatus)?
-        .ok_or_else(daemon_unavailable)?;
-    state["recording"]["session_id"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| Error::NotFound("no recording is running".into()))
+    resolve_session(data_dir, session.session, || {
+        Error::NotFound("no recording is running".into())
+    })
 }
 
 /// `record.live` for `session` (default: the active recording): the live
@@ -216,6 +219,8 @@ fn resolve_journal(
         crate::mcp::check_library_path(requested, &library_root)?;
     }
     if dry_run {
+        let root = broscribe_core::lifecycle::journal_root(ctx.data_dir());
+        let folder = broscribe_core::lifecycle::session_dir(&root, &session)?;
         let preview = json!({
             "dry_run": true, "session_id": session, "resolution": resolution, "library": library_root,
         });
@@ -225,7 +230,11 @@ fn resolve_journal(
                     writeln!(out, "Would save {session} in {}.", library_root.display())
                 }
                 JournalResolution::Discard => {
-                    writeln!(out, "Would permanently discard the journal for {session}.")
+                    writeln!(
+                        out,
+                        "Would discard the journal for {session} if its session ledger verifies it. Audio from older versions stays on disk in {}.",
+                        folder.display()
+                    )
                 }
             }?;
             Ok(())
@@ -241,9 +250,22 @@ fn resolve_journal(
             confirmed: yes,
         },
     )?;
+    let retained = value["status"] == "left_in_place";
+    let folder = value["folder"].as_str().map(str::to_owned);
     ctx.emit(value, |out| {
         match resolution {
             JournalResolution::Adopt => writeln!(out, "Recording adopted into the open library."),
+            JournalResolution::Discard if retained => {
+                writeln!(
+                    out,
+                    "{}",
+                    broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE
+                )?;
+                if let Some(folder) = &folder {
+                    writeln!(out, "Recording folder: {folder}")?;
+                }
+                Ok(())
+            }
             JournalResolution::Discard => writeln!(out, "Recording journal discard requested."),
         }?;
         Ok(())
@@ -274,6 +296,7 @@ enum Step {
 /// `window` turns, the oldest shown dropped first, as the agent drops them.
 struct Follow {
     session_id: String,
+    track_pauses: Vec<broscribe_core::schema::TrackPause>,
     /// The revision shown per turn ID, oldest shown first.
     shown: VecDeque<(String, u64)>,
     /// Turns the agent keeps (`LiveIdentitySettings::max_turns`), or more
@@ -285,6 +308,7 @@ impl Follow {
     fn new(session_id: String) -> Self {
         Self {
             session_id,
+            track_pauses: Vec::new(),
             shown: VecDeque::new(),
             window: LiveIdentitySettings::default().max_turns,
         }
@@ -299,6 +323,7 @@ impl Follow {
             return Ok(Step::End("stale_session"));
         }
         self.window = self.window.max(snapshot.turns.len());
+        self.track_pauses = snapshot.track_pauses;
         self.shown.clear();
         self.shown
             .extend(snapshot.turns.into_iter().map(|t| (t.turn_id, t.revision)));
@@ -313,7 +338,25 @@ impl Follow {
         let session = &self.session_id;
         match event {
             Event::State(state) => match &state.recording {
-                Some(r) if r.session_id == *session => Step::Skip,
+                Some(r) if r.session_id == *session => {
+                    let incoming = &r.health.track_pauses;
+                    // The State queued before the first snapshot can arrive
+                    // afterwards. Outages append or acquire an end time.
+                    if *incoming == self.track_pauses
+                        || incoming.len() < self.track_pauses.len()
+                        || self.track_pauses.iter().zip(incoming).any(|(shown, new)| {
+                            shown.track != new.track
+                                || shown.from_s != new.from_s
+                                || shown.to_s.is_some() && shown.to_s != new.to_s
+                        })
+                    {
+                        return Step::Skip;
+                    }
+                    self.track_pauses.clone_from(incoming);
+                    Step::Line(
+                        json!({"type": "track_pauses", "session_id": session, "track_pauses": incoming}),
+                    )
+                }
                 _ => Step::End("session_ended"),
             },
             Event::LiveTurn(turn) => {
@@ -764,6 +807,40 @@ mod tests {
             Step::End("session_ended")
         );
         assert_eq!(follow.on_event(Event::ShowMainWindow), Step::Skip);
+    }
+
+    #[test]
+    fn follow_emits_open_and_closed_track_outages_without_replaying_old_state() {
+        let state = |pauses: Value| {
+            let mut health = json!(broscribe_ipc::CaptureHealth::starting());
+            health["track_pauses"] = pauses;
+            let state = json!({
+                "pid": 1, "version": "0", "protocol": broscribe_ipc::PROTOCOL_VERSION,
+                "library": "/synthetic",
+                "jobs": {"running": null, "waiting": 0, "deferred": 0},
+                "preview": {"state": "off"},
+                "recording": {
+                    "session_id": "s-a", "status": "recording",
+                    "started_at": "2026-11-30T10:00:00Z", "elapsed_s": 8.0,
+                    "health": health,
+                }
+            });
+            Event::State(Box::new(serde_json::from_value(state).unwrap()))
+        };
+        let mut follow = Follow::new("s-a".into());
+        follow.snapshot(snapshot("s-a", Vec::new())).unwrap();
+        let open = json!([{"track": "system", "from_s": 6.0}]);
+        let closed = json!([{"track": "system", "from_s": 6.0, "to_s": 8.0}]);
+        for pauses in [&open, &closed] {
+            let Step::Line(line) = follow.on_event(state(pauses.clone())) else {
+                panic!("expected track pauses");
+            };
+            assert_eq!(line["type"], "track_pauses");
+            assert_eq!(line["track_pauses"], *pauses);
+        }
+        assert_eq!(follow.on_event(state(open)), Step::Skip);
+        assert_eq!(follow.on_event(state(closed)), Step::Skip);
+        assert_eq!(follow.on_event(state(json!([]))), Step::Skip);
     }
 
     #[test]

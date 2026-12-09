@@ -29,7 +29,7 @@ use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,8 +49,8 @@ pub const CURSOR_MISMATCH: &str = "cursor_mismatch";
 /// Error code: the cursor is not one this index issued.
 pub const INVALID_CURSOR: &str = "invalid_cursor";
 
-/// Version of the encoded cursor record (2: with the first page's anchor).
-const CURSOR_FORMAT: u8 = 2;
+/// Version of the encoded cursor record (3: precise meeting dates).
+const CURSOR_FORMAT: u8 = 3;
 /// Hex digits of an index or vector-cache instance.
 const INSTANCE_HEX: usize = 32;
 /// Hex digits of a query fingerprint.
@@ -201,18 +201,24 @@ pub(super) enum PageKind {
 #[serde(tag = "k", rename_all = "snake_case")]
 pub(super) enum PageKey {
     /// Meetings without text: newest first.
-    Meeting { started: i64, id: MeetingId },
+    Meeting {
+        #[serde(default, rename = "started_key")]
+        started: String,
+        id: MeetingId,
+    },
     /// Meetings matched by text: bm25, newest first, `meetings_fts` row.
     RankedMeeting {
         score: u64,
-        started: i64,
+        #[serde(default, rename = "started_key")]
+        started: String,
         id: MeetingId,
         row: i64,
     },
     /// Utterances listed without text: newest meeting first, transcript
     /// order, utterance row.
     Utterance {
-        started: i64,
+        #[serde(default, rename = "started_key")]
+        started: String,
         meeting: MeetingId,
         start: u64,
         segment: i64,
@@ -221,7 +227,8 @@ pub(super) enum PageKey {
     /// Utterances matched by keyword: bm25, then as [`PageKey::Utterance`].
     RankedUtterance {
         score: u64,
-        started: i64,
+        #[serde(default, rename = "started_key")]
+        started: String,
         meeting: MeetingId,
         start: u64,
         segment: i64,
@@ -236,7 +243,8 @@ pub(super) enum PageKey {
     },
     /// Actions: newest meeting first, meeting order.
     Action {
-        started: i64,
+        #[serde(default, rename = "started_key")]
+        started: String,
         meeting: MeetingId,
         ord: i64,
     },
@@ -246,25 +254,39 @@ impl PageKey {
     fn is_valid(&self) -> bool {
         let finite = |bits: &u64| f64::from_bits(*bits).is_finite();
         let segment = |s: &i64| u32::try_from(*s).is_ok();
+        let date = |key: &str| {
+            key.split_once('.').is_some_and(|(seconds, nanos)| {
+                seconds.len() == 20
+                    && nanos.len() == 10
+                    && seconds
+                        .bytes()
+                        .chain(nanos.bytes())
+                        .all(|b| b.is_ascii_digit())
+            })
+        };
         match self {
-            PageKey::Meeting { .. } => true,
-            PageKey::RankedMeeting { score, .. } => finite(score),
+            PageKey::Meeting { started, .. } => date(started),
+            PageKey::RankedMeeting { score, started, .. } => finite(score) && date(started),
             PageKey::Utterance {
-                start, segment: s, ..
-            } => finite(start) && segment(s),
-            PageKey::RankedUtterance {
-                score,
+                started,
                 start,
                 segment: s,
                 ..
-            } => finite(score) && finite(start) && segment(s),
+            } => date(started) && finite(start) && segment(s),
+            PageKey::RankedUtterance {
+                score,
+                started,
+                start,
+                segment: s,
+                ..
+            } => finite(score) && date(started) && finite(start) && segment(s),
             PageKey::Window {
                 score,
                 best,
                 window,
                 ..
             } => finite(score) && *best >= 1 && is_hex(window, WINDOW_HEX),
-            PageKey::Action { ord, .. } => *ord >= 0,
+            PageKey::Action { started, ord, .. } => date(started) && *ord >= 0,
         }
     }
 }
@@ -305,6 +327,9 @@ impl CursorState {
             .map_err(|_| invalid("it is not URL-safe base64"))?;
         let state: Self =
             serde_json::from_slice(&bytes).map_err(|_| invalid("it is not a page cursor"))?;
+        if state.v == 2 {
+            return Err(stale());
+        }
         let identity_ok =
             |r: &IndexRevision| r.instance.is_empty() || is_hex(&r.instance, INSTANCE_HEX);
         if state.v != CURSOR_FORMAT
@@ -391,6 +416,10 @@ impl QueryFingerprint {
     pub(super) fn int(&mut self, name: &str, value: Option<i64>) {
         let bytes = value.map(i64::to_le_bytes);
         self.field(name, bytes.as_ref().map(<[u8; 8]>::as_slice));
+    }
+
+    pub(super) fn date(&mut self, name: &str, value: Option<&DateTime<FixedOffset>>) {
+        self.text(name, value.map(schema::start_key).as_deref());
     }
 
     pub(super) fn floats(&mut self, name: &str, values: &[f32]) {
@@ -578,7 +607,9 @@ mod tests {
             ),
             key: PageKey::RankedUtterance {
                 score: (-1.25f64).to_bits(),
-                started: 1_700_000_000,
+                started: schema::start_key(
+                    &DateTime::parse_from_rfc3339("2023-11-14T22:13:20.123456789Z").unwrap(),
+                ),
                 meeting: MeetingId::parse("m-000001").unwrap(),
                 start: 4.5f64.to_bits(),
                 segment: 3,
@@ -629,7 +660,7 @@ mod tests {
             "A".repeat(MAX_CURSOR_LEN + 1),
             URL_SAFE_NO_PAD.encode("{}"),
             with("v", serde_json::json!(1)),
-            with("v", serde_json::json!(3)),
+            with("v", serde_json::json!(CURSOR_FORMAT + 1)),
             with("anchor", serde_json::json!("yesterday")),
             with("anchor", serde_json::json!(1_700_000_000)),
             with("query", serde_json::json!("short")),
@@ -645,5 +676,16 @@ mod tests {
             let err = PageCursor::parse(&text).unwrap_err();
             assert_eq!(err.code(), INVALID_CURSOR, "{text}");
         }
+    }
+
+    #[test]
+    fn whole_second_cursors_are_stale() {
+        let mut old = serde_json::to_value(state()).unwrap();
+        old["v"] = serde_json::json!(2);
+        let key = old["key"].as_object_mut().unwrap();
+        key.remove("started_key");
+        key.insert("started".into(), serde_json::json!(1_700_000_000));
+        let cursor = URL_SAFE_NO_PAD.encode(old.to_string());
+        assert_eq!(PageCursor::parse(&cursor).unwrap_err().code(), CURSOR_STALE);
     }
 }

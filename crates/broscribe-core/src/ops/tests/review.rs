@@ -73,7 +73,9 @@ fn wordless_review_uses_saved_ranges_only_with_available_audio() {
     m.recording.as_mut().unwrap().state = RecordingState::Deleted;
     lib.write(|tx| tx.save_meeting(&m)).unwrap();
     assert!(hidden());
+    let reads_before = crate::library::meeting_reads();
     assert_eq!(review_naming_count(&lib).unwrap(), 1);
+    assert_eq!(crate::library::meeting_reads() - reads_before, 1);
 }
 
 #[test]
@@ -251,7 +253,7 @@ fn dismissing_leaves_both_queue_groups_with_no_identity_effect() {
     assert_eq!(pending(&lib), vec![sid(1), sid(2), sid(3)]);
     assert_eq!(review_naming_count(&lib).unwrap(), 2);
     assert_eq!(
-        review_naming_counts(&lib).unwrap(),
+        review_naming_counts(&lib, &crate::config::Config::default()).unwrap(),
         BTreeMap::from([(mid(MA), 2)])
     );
     let before = lib.load_meeting(&mid(MA)).unwrap();
@@ -265,7 +267,7 @@ fn dismissing_leaves_both_queue_groups_with_no_identity_effect() {
     assert_eq!(pending(&lib), vec![sid(3)]);
     assert_eq!(review_naming_count(&lib).unwrap(), 1);
     assert_eq!(
-        review_naming_counts(&lib).unwrap(),
+        review_naming_counts(&lib, &crate::config::Config::default()).unwrap(),
         BTreeMap::from([(mid(MA), 1)])
     );
     assert_eq!(dismissed(&lib), vec![sid(1), sid(2)]);
@@ -501,4 +503,372 @@ fn automatic_grouping_never_hides_a_pending_speaker() {
     assert!(!review_dismissed(&m, kept));
     assert_eq!(pending(&lib), vec![kept, sid(3)]);
     assert!(dismissed(&lib).is_empty());
+}
+
+fn brief(n: u32, seconds: f64, voice: Option<Vec<f32>>) -> Speaker {
+    let mut speaker = spk(n, voice);
+    speaker.talk_s = seconds;
+    speaker
+}
+
+#[test]
+fn short_review_classifies_before_grouping_and_counts_each_actionable_voice_once() {
+    use crate::schema::Suggestion;
+    let mut placeholder = Person::new(pid(ANA), "Rina Example");
+    placeholder.needs_review = true;
+    let mut automatic = brief(5, 0.5, None);
+    automatic.assignment = Assignment::Auto;
+    automatic.person_id = Some(placeholder.id.clone());
+    let mut suggested = brief(4, 0.7, None);
+    suggested.assignment = Assignment::Suggested;
+    suggested.suggestion = Some(Suggestion {
+        person_id: placeholder.id.clone(),
+        score: 0.7,
+    });
+    let mut conflict = brief(6, 0.5, None);
+    conflict.identity_conflict = Some(IdentityConflict {
+        candidate: Some(placeholder.id.clone()),
+        lines: Vec::new(),
+        rejected: true,
+        unlinked_caption: None,
+    });
+    let mut a = meeting(
+        MA,
+        10,
+        vec![
+            brief(1, 2.999, None),
+            brief(2, 3.0, None),
+            brief(3, 1.4, Some(basis(0))),
+            suggested,
+            automatic,
+            conflict,
+            brief(7, 0.1, None),
+        ],
+    );
+    a.segments.retain(|segment| segment.speaker != Some(sid(7)));
+    let b = meeting(MB, 12, vec![brief(1, 1.6, Some(basis(0)))]);
+    let (_tmp, lib) = setup(vec![(placeholder, Vec::new())], vec![a, b]);
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    assert_eq!(queue.entries.last().unwrap().item.speaker_id, sid(1));
+    let flags: Vec<_> = queue
+        .entries
+        .iter()
+        .filter(|row| row.item.meeting_id == mid(MA))
+        .map(|row| (row.item.speaker_id, row.too_short, row.without_transcript))
+        .collect();
+    for id in 2..=6 {
+        assert!(flags.contains(&(sid(id), false, false)), "{flags:?}");
+    }
+    assert!(flags.contains(&(sid(1), true, false)));
+    assert!(flags.contains(&(sid(7), false, true)));
+    assert!(
+        queue
+            .groups
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|group| group.talk_s == 3.0 && group.occurrences.len() == 2)
+    );
+    assert_eq!(review_decision_count(&queue, 0, 0, false, 0), 5);
+    assert_eq!(review_count(&lib, &config).unwrap(), 5);
+    config.set_review_min_speech_s(3.01).unwrap();
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    assert_eq!(queue.entries.iter().filter(|row| row.too_short).count(), 4);
+}
+
+fn with_recording(mut meeting: Meeting) -> Meeting {
+    meeting.recording = Some(Recording {
+        state: RecordingState::Available,
+        handling: Handling::Copy,
+        path: "audio.m4a".into(),
+        original_path: None,
+        sha256: "ab".repeat(32),
+        bytes: 9,
+        source_sha256: None,
+        sources: Vec::new(),
+        retention_override: None,
+        delete_after: None,
+    });
+    meeting
+}
+
+#[test]
+fn bulk_short_review_freezes_revisions_and_discloses_recording_grace() {
+    use crate::config::Retention;
+    use crate::schema::Suggestion;
+    let a = with_recording(meeting(
+        MA,
+        10,
+        vec![brief(1, 1.0, None), brief(2, 0.5, None)],
+    ));
+    let b = with_recording(meeting(
+        MB,
+        12,
+        vec![brief(1, 1.0, None), brief(2, 3.0, None)],
+    ));
+    let person = Person::new(pid(ANA), "Rina Example");
+    let (_tmp, lib) = setup(vec![(person, Vec::new())], vec![a, b]);
+    let mut config = Config::default();
+    config.retention = Retention::DeleteImmediately {
+        wait_until_named: true,
+    };
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    assert_eq!(
+        (preview.voices, preview.meetings, preview.targets.len()),
+        (3, 2, 3)
+    );
+    assert_eq!(preview.recordings.len(), 1);
+    assert_eq!(preview.recordings[0].meeting_id, mid(MA));
+    assert_eq!(
+        preview.recordings[0].eligible_after_s,
+        crate::retention::DISMISS_GRACE.num_seconds()
+    );
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+    lib.write(|tx| {
+        let mut a = tx.load_meeting(&mid(MA))?;
+        let speaker = a.speaker_mut(sid(2)).unwrap();
+        speaker.assignment = Assignment::Suggested;
+        speaker.suggestion = Some(Suggestion {
+            person_id: pid(ANA),
+            score: 0.8,
+        });
+        tx.save_meeting(&a)
+    })
+    .unwrap();
+    let stale = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .err()
+        .expect("stale preview must be refused");
+    assert_eq!(stale.code(), crate::confirmation::CHANGED_CODE);
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    assert!(preview.recordings.is_empty());
+    let (outcome, mut undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(outcome.changed.len(), 2);
+    assert!(outcome.skipped.is_empty());
+    assert!(!review_dismissed(
+        &lib.load_meeting(&mid(MA)).unwrap(),
+        sid(2)
+    ));
+    let a = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(matches!(
+        crate::retention::eligible(
+            &a,
+            &config,
+            schema::now() + crate::retention::DISMISS_GRACE,
+            false
+        ),
+        crate::retention::Verdict::Keep(crate::retention::KeepReason::WaitingForNames)
+    ));
+
+    // An intervening single Restore is preserved while the other meeting is undone.
+    with_index(&lib, |tx, index| {
+        let fence = SpeakerFence::of(&tx.load_meeting(&mid(MA))?);
+        restore_review(tx, index, &mid(MA), sid(1), &fence)?;
+        Ok(())
+    })
+    .unwrap();
+    let (restored, mut redo) = undo.replay(&lib, &config, false).unwrap();
+    assert_eq!(restored.changed[0].meeting_id, mid(MB));
+    assert_eq!(restored.skipped[0].target.meeting_id, mid(MA));
+    assert!(undo.is_empty());
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+    let (redone, _) = redo.replay(&lib, &config, true).unwrap();
+    assert_eq!(redone.changed.len(), 1);
+    assert!(review_dismissed(
+        &lib.load_meeting(&mid(MB)).unwrap(),
+        sid(1)
+    ));
+    assert!(!review_dismissed(
+        &lib.load_meeting(&mid(MA)).unwrap(),
+        sid(1)
+    ));
+}
+
+#[test]
+fn bulk_short_review_undo_retries_only_the_busy_meeting() {
+    let a = meeting(MA, 10, vec![brief(1, 1.0, None)]);
+    let b = meeting(MB, 11, vec![brief(1, 1.0, None)]);
+    let (_tmp, lib) = setup(Vec::new(), vec![a, b]);
+    let config = Config::default();
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    let (outcome, mut undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(outcome.changed.len(), 2);
+
+    let queue = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| queue.enqueue(tx, crate::queue::ENRICH_KIND, MB, serde_json::Value::Null))
+        .unwrap();
+    let (first, redo) = undo.replay(&lib, &config, false).unwrap();
+    assert_eq!(first.changed.len(), 1);
+    assert_eq!(first.changed[0].meeting_id, mid(MA));
+    assert_eq!(first.skipped.len(), 1);
+    assert_eq!(first.skipped[0].target.meeting_id, mid(MB));
+    assert_eq!(first.skipped[0].reason, "library_busy");
+    assert!(first.skipped[0].retryable);
+    assert!(!undo.is_empty());
+    assert!(!redo.is_empty());
+    assert!(review_dismissed(
+        &lib.load_meeting(&mid(MB)).unwrap(),
+        sid(1)
+    ));
+
+    let run = queue.get(&job).unwrap().generation_run.unwrap();
+    lib.write(|tx| queue.cancel_generation(tx, &job, &run))
+        .unwrap();
+    let (retried, redo) = undo.replay(&lib, &config, false).unwrap();
+    assert_eq!(retried.changed.len(), 1);
+    assert_eq!(retried.changed[0].meeting_id, mid(MB));
+    assert!(retried.skipped.is_empty());
+    assert!(undo.is_empty());
+    assert!(!redo.is_empty());
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+}
+
+#[test]
+fn bulk_short_review_undo_preserves_unrelated_speaker_grouping_decisions() {
+    let m = meeting(
+        MA,
+        10,
+        vec![
+            brief(1, 1.0, None),
+            brief(2, 3.0, None),
+            brief(3, 3.0, None),
+        ],
+    );
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let config = Config::default();
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    assert_eq!(preview.targets.len(), 1);
+    assert_eq!(preview.targets[0].speaker_id, sid(1));
+    let (dismissed, mut undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(dismissed.changed, preview.targets);
+
+    with_index(&lib, |tx, idx| {
+        mark_not_same(tx, idx, &mid(MA), sid(2), sid(3), &fence(&lib))
+    })
+    .unwrap();
+    let (restored, mut redo) = undo.replay(&lib, &config, false).unwrap();
+    assert_eq!(restored.changed, preview.targets);
+    assert!(restored.skipped.is_empty());
+    let m = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(!review_dismissed(&m, sid(1)));
+    assert_eq!(m.not_same, vec![[sid(2), sid(3)]]);
+
+    let (redone, mut undo) = redo.replay(&lib, &config, true).unwrap();
+    assert_eq!(redone.changed, preview.targets);
+    lib.write(|tx| {
+        let mut m = tx.load_meeting(&mid(MA))?;
+        m.speaker_groups
+            .push(SpeakerGroup::new(sid(2), [sid(1)], GroupOrigin::User));
+        tx.save_meeting(&m)
+    })
+    .unwrap();
+    let (restored, _) = undo.replay(&lib, &config, false).unwrap();
+    assert!(restored.changed.is_empty());
+    assert_eq!(restored.skipped[0].reason, "voice_changed");
+    let m = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(m.speaker(sid(1)).unwrap().review_dismissed_at.is_some());
+    assert!(m.speaker(sid(2)).unwrap().review_dismissed_at.is_none());
+    assert_eq!(m.not_same, vec![[sid(2), sid(3)]]);
+}
+
+#[test]
+fn bulk_short_review_reports_partial_io_and_retries_a_fresh_preview_safely() {
+    for failed_after_publication in [false, true] {
+        let meetings = [(MA, 10), (MB, 11), (MC, 12)]
+            .into_iter()
+            .map(|(id, day)| meeting(id, day, vec![brief(1, 1.0, None)]))
+            .collect();
+        let (_tmp, lib) = setup(Vec::new(), meetings);
+        let config = Config::default();
+        let preview = preview_short_reviews(&lib, &config).unwrap();
+        let (outcome, mut undo) = lib
+            .write(|tx| {
+                short_review::apply(tx, &config, &preview, |tx, meeting| {
+                    if meeting.id != mid(MB) || failed_after_publication {
+                        tx.save_meeting(meeting)?;
+                    }
+                    if meeting.id == mid(MB) {
+                        return Err(Error::io(
+                            "short review test",
+                            std::io::Error::other("injected write failure"),
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let saved = 1 + usize::from(failed_after_publication);
+        assert_eq!(outcome.changed.len(), saved);
+        assert_eq!(outcome.incomplete.len(), 3 - saved);
+        assert_eq!(outcome.error, Some("io"));
+        let stale = lib
+            .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+            .err()
+            .expect("stale preview must be refused");
+        assert_eq!(stale.code(), crate::confirmation::CHANGED_CODE);
+        assert_eq!(review_dismissed_count(&lib).unwrap(), saved);
+
+        let refreshed = preview_short_reviews(&lib, &config).unwrap();
+        assert_eq!(refreshed.targets.len(), 3 - saved);
+        let (retry, mut undo_retry) = lib
+            .write(|tx| dismiss_short_reviews(tx, &config, &refreshed))
+            .unwrap();
+        assert_eq!(retry.changed.len(), 3 - saved);
+        assert!(retry.skipped.is_empty());
+        assert_eq!(review_dismissed_count(&lib).unwrap(), 3);
+        assert_eq!(
+            undo_retry
+                .replay(&lib, &config, false)
+                .unwrap()
+                .0
+                .changed
+                .len(),
+            3 - saved
+        );
+        assert_eq!(
+            undo.replay(&lib, &config, false).unwrap().0.changed.len(),
+            saved
+        );
+        assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+    }
+}
+
+#[test]
+fn bulk_short_review_requires_a_new_preview_if_a_recording_would_lose_its_hold() {
+    let meeting = with_recording(meeting(MA, 10, vec![brief(1, 1.0, None)]));
+    let (_tmp, lib) = setup(Vec::new(), vec![meeting]);
+    let mut config = Config::default();
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    assert!(preview.recordings.is_empty());
+    config.retention = crate::config::Retention::DeleteImmediately {
+        wait_until_named: true,
+    };
+    let stale = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .err()
+        .expect("stale preview must be refused");
+    assert_eq!(stale.code(), crate::confirmation::CHANGED_CODE);
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
+
+    let preview = preview_short_reviews(&lib, &config).unwrap();
+    let (_, mut undo) = lib
+        .write(|tx| dismiss_short_reviews(tx, &config, &preview))
+        .unwrap();
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 1);
+    assert_eq!(
+        undo.replay(&lib, &config, false).unwrap().0.changed.len(),
+        1
+    );
+    assert_eq!(review_dismissed_count(&lib).unwrap(), 0);
 }

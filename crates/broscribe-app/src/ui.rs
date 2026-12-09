@@ -1,5 +1,4 @@
-//! The main window shell: a sidebar (Library, Review queue (N), People,
-//! and a Settings button), the main area for the current [`Route`], a job-progress footer
+//! The main window shell: toolbar, sidebar, banners, the current [`Route`], Activity
 //! and a drop target for files anywhere on the window; and the window a
 //! launch that cannot start shows instead ([`open_startup_error_window`]).
 //!
@@ -11,7 +10,7 @@
 //! root is the window's one `Role::Main` region.
 //!
 //! The shell repaints only when what it shows itself (route, review count,
-//! footer lines) changes; views follow the state on their own.
+//! banner text) changes; views follow the state on their own.
 //!
 //! Settings changed by another process (`broscribe config …`) are read again
 //! off the UI thread whenever the window becomes active
@@ -31,6 +30,7 @@ pub mod format;
 pub(crate) mod icons;
 pub(crate) mod keymap;
 pub mod kit;
+pub(crate) mod naming_popover;
 pub(crate) mod once;
 // Written by `scripts/palette.py --theme-json`; rustfmt would
 // make it differ from what `--check-generated` expects.
@@ -39,16 +39,22 @@ mod palette_gen;
 mod record_control;
 pub(crate) mod rich_text;
 pub(crate) mod select;
+#[path = "views/settings/window.rs"]
 pub mod settings_window;
+#[path = "views/setup/window.rs"]
 pub(crate) mod setup_window;
 pub(crate) mod terms;
 pub mod type_scale;
 use type_scale::{TextRole, TextRoleExt as _, tabular};
+#[cfg(test)]
+mod scroll_regions;
+#[cfg(test)]
+mod tab_stop_rules;
 pub mod theme;
 #[cfg(test)]
 mod transient_editors;
 #[cfg(test)]
-mod u56_tests;
+pub(crate) mod u56_tests;
 pub mod windows;
 
 use std::collections::{HashMap, VecDeque};
@@ -56,18 +62,20 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::ui::kit::Button;
+use crate::ui::kit::DialogBody as _;
+use crate::ui::kit::Input;
+use crate::ui::kit::{InSet as _, SetSize as _};
 use broscribe_core::MeetingId;
 use broscribe_core::config::{Config, ReadingSize};
+#[cfg(test)]
 use broscribe_core::learning::REIDENTIFY_KIND;
-use broscribe_core::queue::kind_label;
 use broscribe_platform::{AnnouncementPriority, Announcer, HostPlatform, StatusIconPlace};
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::menu::PopupMenu;
-use gpui::component::popover::Popover;
-use gpui::component::resizable::{h_resizable, resizable_panel};
-use gpui::component::{
-    ActiveTheme as _, Disableable as _, Root, Sizable as _, Theme, WindowExt as _,
-};
+use gpui::base::ElementExt as _;
+use gpui::base::Selectable as _;
+use gpui::component::button::ButtonVariants as _;
+use gpui::component::input::{InputEvent, InputState};
+use gpui::component::{ActiveTheme as _, Disableable as _, Root, Theme, WindowExt as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Div, Element, ElementId,
@@ -78,25 +86,62 @@ use gpui::{
     div, px, size,
 };
 
-use crate::jobs::{FailedJob, WorkerState, core_user_text, failure_text, stored_error};
+#[cfg(test)]
+use crate::jobs::FailedJob;
+use crate::jobs::WorkerState;
 use crate::launch::StartupFailure;
 use crate::state::{AppState, Route};
-use crate::views::import_sheet::{
-    ImportRuns, ImportSheet, accepts_drop, dropped_paths, file_label,
-};
-use crate::views::library::{LibraryEvent, LibraryView};
-use crate::views::meeting::MeetingView;
+use crate::views::import_sheet::{ImportRuns, ImportSheet, accepts_drop, dropped_paths};
+use crate::views::library::{LibraryEvent, LibraryPlace, LibraryView};
+use crate::views::meeting::{MeetingView, MeetingWriteResult};
 use crate::views::people::PeopleView;
 use crate::views::review::ReviewView;
 use crate::views::setup::{self, SetupDeps};
 
-const SIDEBAR_WIDTH: f32 = 200.;
-/// The Library list pane: 300 px of list plus the desk around its card
-/// (24 px leading, 8 px trailing).
-const LIST_WIDTH: f32 = 332.;
-const LIST_MIN_WIDTH: f32 = 292.;
-const LIST_MAX_WIDTH: f32 = 472.;
+const SIDEBAR_WIDTH: gpui::Rems = gpui::rems(12.5);
+const SIDEBAR_OVERLAY_BREAKPOINT: f32 = 62.5;
+const TOOLBAR_SEARCH_LABEL: &str = "Search what was said, people, tags";
+const TOOLBAR_SEARCH_WIDTH: gpui::Rems = gpui::rems(21.5);
 
+#[derive(Clone, Copy)]
+enum SidebarPlace {
+    Today,
+    Meetings,
+    People,
+    Review,
+}
+
+impl SidebarPlace {
+    const ALL: [Self; 4] = [Self::Today, Self::Meetings, Self::People, Self::Review];
+
+    fn route(self) -> Route {
+        match self {
+            Self::Today => Route::Today,
+            Self::Meetings => Route::Meetings,
+            Self::People => Route::people(),
+            Self::Review => Route::Review,
+        }
+    }
+
+    fn labels(self) -> (&'static str, &'static str, gpui::assets::IconName) {
+        match self {
+            Self::Today => ("nav-today", "Today", gpui::assets::IconName::Sun),
+            Self::Meetings => ("nav-meetings", "Meetings", icons::LIBRARY),
+            Self::People => ("nav-people", "People", icons::PEOPLE),
+            Self::Review => ("nav-review", "Review", icons::REVIEW_QUEUE),
+        }
+    }
+
+    fn for_route(route: &Route) -> Option<usize> {
+        match crate::ui_state::Section::of(route) {
+            crate::ui_state::Section::Today => Some(Self::Today as usize),
+            crate::ui_state::Section::Meetings => Some(Self::Meetings as usize),
+            crate::ui_state::Section::People => Some(Self::People as usize),
+            crate::ui_state::Section::Review => Some(Self::Review as usize),
+            crate::ui_state::Section::Search | crate::ui_state::Section::Actions => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaneLayout {
     Single,
@@ -112,25 +157,12 @@ impl PaneLayout {
     fn at_width(rems: f32) -> Self {
         if rems < 47.5 {
             Self::Single
-        } else if rems < 62.5 {
+        } else if rems < SIDEBAR_OVERLAY_BREAKPOINT {
             Self::Split
         } else {
             Self::Wide
         }
     }
-}
-
-/// One row in the background-processing footer: a live status/alert label
-/// (the job's name and state) and optional non-live trailing counts and
-/// detail (the percentage) that never trigger live announcements (ACC-18).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct JobLine {
-    id: SharedString,
-    text: String,
-    /// A running job's progress text when it counts something (the speaker
-    /// recheck's committed meetings), shown after the name.
-    counts: Option<String>,
-    percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,23 +171,14 @@ enum WorkerNotice {
     Unavailable { crashes: Option<u32> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct JobFailureLine {
-    job_id: String,
-    meeting: Option<MeetingId>,
-    text: String,
-    needs_model: bool,
-}
-
 /// What the shell itself shows from the app state.
 #[derive(Clone, Debug, PartialEq)]
 struct ShellSnapshot {
     route: Route,
     review_count: Option<usize>,
     review_count_error: Option<String>,
-    running_jobs: Vec<JobLine>,
+    index_upgrade_progress: Option<&'static str>,
     worker_notice: Option<WorkerNotice>,
-    job_failure: Option<JobFailureLine>,
     setup_incomplete: bool,
     setup_progress: Option<usize>,
 }
@@ -166,7 +189,7 @@ impl ShellSnapshot {
             route: state.route().clone(),
             review_count: state.review_count(),
             review_count_error: state.review_count_error().map(str::to_owned),
-            running_jobs: running_jobs(state),
+            index_upgrade_progress: state.index_upgrade().progress(),
             worker_notice: match state.jobs().worker {
                 WorkerState::Restarting { crashes } => Some(WorkerNotice::Restarting {
                     attempt: crashes + 1,
@@ -176,18 +199,6 @@ impl ShellSnapshot {
                 }
                 _ => None,
             },
-            job_failure: state.shown_job_failure().map(|failed| JobFailureLine {
-                job_id: failed.job_id.clone(),
-                meeting: failed
-                    .meeting_id
-                    .clone()
-                    .filter(|id| state.job_meeting_title(id).is_some()),
-                text: failed_job_text(state, failed),
-                needs_model: matches!(
-                    failed.message.as_deref().and_then(stored_error),
-                    Some(broscribe_core::Error::ModelMissing(_))
-                ),
-            }),
             setup_progress: state
                 .config()
                 .setup
@@ -223,10 +234,13 @@ impl ToolbarChrome {
     }
 }
 
-struct OpenMainMenu {
-    view: Entity<PopupMenu>,
-    return_focus: gpui::FocusHandle,
-    _dismiss: Subscription,
+struct HistoryEntry {
+    route: Route,
+    list: Option<LibraryPlace>,
+}
+
+fn is_meeting_list(route: &Route) -> bool {
+    matches!(route, Route::Meetings | Route::LibraryPerson { .. })
 }
 
 pub struct MainWindow {
@@ -234,36 +248,49 @@ pub struct MainWindow {
     deps: SetupDeps,
     library: Entity<LibraryView>,
     meeting: Option<(MeetingId, Entity<MeetingView>)>,
-    meeting_title: Option<Subscription>,
+    retry_confirmations: VecDeque<(MeetingId, Option<serde_json::Value>)>,
+    recording_confirmation_results: VecDeque<(String, MeetingWriteResult)>,
+    meeting_subscriptions: Option<[Subscription; 2]>,
+    library_index_banner: crate::views::library::IndexBannerState,
     imports: Entity<ImportRuns>,
     import: Option<gpui::WeakEntity<ImportSheet>>,
     import_drop: Option<bool>,
     import_drag_paths: Vec<PathBuf>,
     people: Option<Entity<PeopleView>>,
     review: Option<Entity<ReviewView>>,
+    actions: crate::views::actions::Surface,
+    activity: crate::views::activity::Surface,
+    search: crate::views::search::Surface,
+    today: crate::views::today::Surface,
     last_route: Option<Route>,
-    back: VecDeque<Route>,
-    forward: VecDeque<Route>,
-    history_target: Option<Route>,
+    back: VecDeque<HistoryEntry>,
+    forward: VecDeque<HistoryEntry>,
+    history_target: Option<HistoryEntry>,
+    last_meetings_place: Option<LibraryPlace>,
     list_selection: bool,
     keep_sidebar_focus: bool,
     sidebar_visible: bool,
     sidebar_open_narrow: bool,
+    identify_navigation: bool,
     sidebar_cursor: usize,
-    sidebar_rows: [gpui::FocusHandle; 3],
+    sidebar_rows: [gpui::FocusHandle; SidebarPlace::ALL.len()],
     sidebar_toggle_focus: gpui::FocusHandle,
     pane_layout: PaneLayout,
     toolbar_focus: gpui::FocusHandle,
-    recording_toolbar_focus: gpui::FocusHandle,
     recording_control: Entity<record_control::RecordControl>,
+    sidebar_recording: Entity<record_control::SidebarRecording>,
+    recording_banners: Entity<record_control::RecordBanners>,
     host: HostPlatform,
     main_menu_focus: gpui::FocusHandle,
-    main_menu: Option<OpenMainMenu>,
-    search_expanded: bool,
+    main_menu: Option<kit::RowPopup>,
+    /// Where the Main menu's button is, for the menu below it.
+    main_menu_bounds: Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    toolbar_search: Entity<InputState>,
+    toolbar_search_button: gpui::FocusHandle,
     sidebar_focus: gpui::FocusHandle,
     content_focus: gpui::FocusHandle,
-    status_focus: gpui::FocusHandle,
-    last_area_focus: [Option<gpui::WeakFocusHandle>; 5],
+    last_area_focus: [Option<gpui::WeakFocusHandle>; 4],
+    command_notice: Option<(&'static str, SharedString)>,
     tray_notice: Option<(&'static str, &'static str)>,
     tray_place: StatusIconPlace,
     /// What was last rendered from the state.
@@ -272,6 +299,22 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
+    pub fn show_command_notice(
+        view: gpui::AnyView,
+        title: &'static str,
+        detail: impl Into<SharedString>,
+        cx: &mut App,
+    ) -> bool {
+        let Ok(view) = view.downcast::<Self>() else {
+            return false;
+        };
+        view.update(cx, |view, cx| {
+            view.command_notice = Some((title, detail.into()));
+            cx.notify();
+        });
+        true
+    }
+
     pub fn new(
         state: Entity<AppState>,
         deps: SetupDeps,
@@ -287,9 +330,56 @@ impl MainWindow {
         let imports = ImportRuns::global(cx);
         let updates = crate::views::update::UpdateView::shared(&state, cx);
         let update_banner = std::cell::RefCell::new(updates.read(cx).banner_state(cx));
-        let downloads = state.read(cx).model_downloads().clone();
+        let toolbar_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(TOOLBAR_SEARCH_LABEL));
+        let recording_control = cx.new(|cx| record_control::RecordControl::new(state.clone(), cx));
+        let sidebar_recording =
+            cx.new(|cx| record_control::SidebarRecording::new(&recording_control, cx));
+        let recording_banners =
+            cx.new(|cx| record_control::RecordBanners::new(recording_control.clone(), cx));
+        let mut capturing = recording_control.read(cx).in_capture();
         let subscriptions = vec![
-            cx.observe(&downloads, |_, _, cx| cx.notify()),
+            cx.on_blur(
+                &toolbar_search.read(cx).focus_handle(cx),
+                window,
+                |_, _, cx| {
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(&toolbar_search, window, |this, input, event, window, cx| {
+                let value = input.read(cx).value();
+                let query = value.trim();
+                let submit = matches!(event, InputEvent::PressEnter { .. });
+                if query.is_empty() {
+                    let cleared = matches!(event, InputEvent::Change)
+                        && matches!(this.state.read(cx).route(), Route::Search { .. });
+                    if submit || cleared {
+                        this.clear_toolbar_search(window, cx);
+                    }
+                } else if submit {
+                    let route = Route::Search {
+                        query: query.to_owned(),
+                    };
+                    if this.state.read(cx).route() != &route {
+                        this.go(route, cx);
+                    }
+                }
+            }),
+            cx.observe(&library, |this, library, cx| {
+                let banner = library.read(cx).index_banner_state(cx);
+                if this.library_index_banner != banner {
+                    this.library_index_banner = banner;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&recording_control, move |_, control, cx| {
+                let next = control.read(cx).in_capture();
+                if capturing != next {
+                    capturing = next;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&recording_banners, |_, _, cx| cx.notify()),
             cx.observe(&updates, move |_, updates, cx| {
                 let next = updates.read(cx).banner_state(cx);
                 if next != *update_banner.borrow() {
@@ -329,22 +419,82 @@ impl MainWindow {
                 &state,
                 window,
                 |this, _, event: &crate::state::AppEvent, window, cx| {
+                    if let crate::state::AppEvent::ConfirmRetriedDeletion { id, recording_plan } =
+                        event
+                    {
+                        let fence = recording_plan
+                            .as_ref()
+                            .and_then(|plan| plan["recording_fence"].as_str());
+                        if !this.retry_confirmations.iter().any(|(queued_id, queued)| {
+                            queued_id == id
+                                && queued
+                                    .as_ref()
+                                    .and_then(|plan| plan["recording_fence"].as_str())
+                                    == fence
+                        }) && !this.meeting.as_ref().is_some_and(|(shown, view)| {
+                            shown == id
+                                && fence.is_some()
+                                && view.read(cx).recording_confirmation_fence() == fence
+                        }) {
+                            this.retry_confirmations
+                                .push_back((id.clone(), recording_plan.clone()));
+                            cx.notify();
+                        }
+                    }
+                    if let crate::state::AppEvent::OpenMeetingLine { id, segment } = event {
+                        this.sync_route(window, cx);
+                        if let Some((shown, meeting)) = &this.meeting
+                            && shown == id
+                        {
+                            let snippet = this
+                                .state
+                                .read(cx)
+                                .search()
+                                .transcript_match(id)
+                                .filter(|hit| hit.segment == Some(*segment))
+                                .map(|hit| hit.snippet.clone())
+                                .unwrap_or_default();
+                            meeting.update(cx, |view, cx| {
+                                view.open_library_match(*segment, &snippet, true, window, cx)
+                            });
+                        }
+                    }
+                    if let crate::state::AppEvent::PreviewPeopleMerge(pair) = event {
+                        this.sync_route(window, cx);
+                        if let Some(review) = &this.review {
+                            review
+                                .update(cx, |view, cx| view.preview_people_merge(pair.clone(), cx));
+                        }
+                    }
                     if let crate::state::AppEvent::MeetingDeleted(id) = event
                         && this.state.read(cx).route().selected_meeting() == Some(id)
                     {
-                        let next = this.library.update(cx, |library, cx| {
-                            library.select_after_deleting(id, window, cx)
+                        this.library.update(cx, |library, cx| {
+                            library.select_after_deleting(id, cx);
                         });
-                        this.list_selection = true;
-                        let route = if this.pane_layout == PaneLayout::Single {
-                            Route::library()
+                        this.back
+                            .retain(|entry| entry.route.selected_meeting() != Some(id));
+                        this.forward
+                            .retain(|entry| entry.route.selected_meeting() != Some(id));
+                        let entry = if this.back.back().is_some_and(|entry| {
+                            is_meeting_list(&entry.route)
+                                || matches!(entry.route, Route::Search { .. })
+                        }) {
+                            let mut entry = this.back.pop_back().expect("list history");
+                            if let Some(place) = &mut entry.list {
+                                place.replace_deleted_selection(id, this.library.read(cx));
+                            }
+                            entry
                         } else {
-                            next.map_or_else(Route::library, Route::meeting)
+                            HistoryEntry {
+                                route: Route::Meetings,
+                                list: None,
+                            }
                         };
+                        let route = entry.route.clone();
+                        this.history_target = Some(entry);
                         this.go(route, cx);
                         this.sync_route(window, cx);
-                        this.library
-                            .update(cx, |library, cx| library.focus_list(window, cx));
                     }
                     if matches!(event, crate::state::AppEvent::MeetingDeleted(_)) {
                         this.library.update(cx, |_, cx| cx.notify());
@@ -361,49 +511,35 @@ impl MainWindow {
                 &library,
                 window,
                 |this, _, event: &LibraryEvent, window, cx| {
-                    let LibraryEvent::SelectMeeting {
-                        id,
-                        enter,
-                        preview,
-                        segment,
-                        action,
-                    } = event;
-                    let single = this.pane_layout == PaneLayout::Single;
-                    if !single || !preview {
-                        let route = Route::meeting(id.clone());
-                        if this.state.read(cx).route() != &route {
-                            this.list_selection = true;
-                            this.go(route, cx);
-                            this.sync_route(window, cx);
+                    let (id, segment, action) = match event {
+                        LibraryEvent::SelectMeeting {
+                            id,
+                            segment,
+                            action,
+                        } => (id, segment, action),
+                        LibraryEvent::FocusSearch => {
+                            this.focus_toolbar_search(window, cx);
+                            return;
                         }
-                        if let Some((shown, meeting)) = &this.meeting
-                            && shown == id
-                        {
+                    };
+                    let opening = this.state.read(cx).route().selected_meeting() != Some(id);
+                    this.list_selection = opening;
+                    if let (None, Some(segment)) = (action, segment) {
+                        this.state.update(cx, |state, cx| {
+                            state.open_meeting_at_line(id.clone(), *segment, cx)
+                        });
+                    } else {
+                        this.state
+                            .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
+                        this.sync_route(window, cx);
+                        if let Some((_, meeting)) = &this.meeting {
                             if let Some(action) = action {
                                 meeting.update(cx, |view, cx| {
                                     view.open_library_command(*action, window, cx)
                                 });
-                            } else if let Some(segment) = segment {
-                                let snippet = this
-                                    .state
-                                    .read(cx)
-                                    .search()
-                                    .transcript_match(id)
-                                    .map(|hit| hit.snippet.clone())
-                                    .unwrap_or_default();
-                                meeting.update(cx, |view, cx| {
-                                    view.open_library_match(
-                                        *segment,
-                                        &snippet,
-                                        *enter || single,
-                                        window,
-                                        cx,
-                                    )
-                                });
+                            } else {
+                                this.focus_detail_next_frame(window, cx);
                             }
-                        }
-                        if action.is_none() && segment.is_none() && (*enter || single) {
-                            this.focus_detail_next_frame(window, cx);
                         }
                     }
                 },
@@ -435,42 +571,58 @@ impl MainWindow {
             &state.read(cx).paths().data_dir,
             cx,
         );
-        let (sidebar_visible, _, _) = crate::ui_state::main_panes(cx);
+        let sidebar_visible = crate::ui_state::sidebar_visible(cx);
         let mut this = Self {
             state: state.clone(),
             deps,
+            library_index_banner: library.read(cx).index_banner_state(cx),
             library,
             meeting: None,
-            meeting_title: None,
+            retry_confirmations: VecDeque::new(),
+            recording_confirmation_results: VecDeque::new(),
+            meeting_subscriptions: None,
             imports,
             import: None,
             import_drop: None,
             import_drag_paths: Vec::new(),
             people: None,
             review: None,
+            actions: crate::views::actions::Surface::new(&state, window, cx),
+            activity: crate::views::activity::Surface::new(
+                &state,
+                recording_control.read(cx).focus.clone(),
+                cx,
+            ),
+            search: crate::views::search::Surface::new(&state, window, cx),
+            today: crate::views::today::Surface::new(&state, window, cx),
             last_route: None,
             back: VecDeque::new(),
             forward: VecDeque::new(),
             history_target: None,
+            last_meetings_place: None,
             list_selection: false,
             keep_sidebar_focus: false,
             sidebar_visible,
             sidebar_open_narrow: false,
+            identify_navigation: false,
             sidebar_cursor: 0,
             sidebar_rows: std::array::from_fn(|_| cx.focus_handle()),
             sidebar_toggle_focus: cx.focus_handle(),
             pane_layout: PaneLayout::for_window(window),
             toolbar_focus: cx.focus_handle(),
-            recording_toolbar_focus: cx.focus_handle(),
-            recording_control: cx.new(|cx| record_control::RecordControl::new(state.clone(), cx)),
+            recording_control,
+            sidebar_recording,
+            recording_banners,
             host: broscribe_platform_native::NativePlatform::host_platform(),
             main_menu_focus: cx.focus_handle(),
             main_menu: None,
-            search_expanded: false,
+            main_menu_bounds: Rc::default(),
+            toolbar_search,
+            toolbar_search_button: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
             content_focus: cx.focus_handle(),
-            status_focus: cx.focus_handle(),
             last_area_focus: std::array::from_fn(|_| None),
+            command_notice: None,
             tray_notice,
             tray_place,
             shown,
@@ -484,6 +636,11 @@ impl MainWindow {
     #[cfg(test)]
     pub(crate) fn meeting_view(&self) -> Option<&Entity<MeetingView>> {
         self.meeting.as_ref().map(|(_, view)| view)
+    }
+
+    /// The Actions page the shell shows.
+    pub(crate) fn actions_surface(&self) -> &crate::views::actions::Surface {
+        &self.actions
     }
 
     /// The embedded Library list.
@@ -528,13 +685,20 @@ impl MainWindow {
                     focus.focus(window, cx);
                 }
                 let title = form.read(cx).heading();
+                // The design's Import dialog is 36 rem wide, so its text
+                // has room at every size (the window caps it).
                 dialog
-                    .width(px(560.))
+                    .width(window.rem_size() * 36.)
                     .entrance(gpui::component::dialog::DialogEntrance::None)
                     .overlay_closable(false)
                     .close_button(false)
-                    .title(crate::ui::title("import-dialog-title", title))
-                    .child(
+                    .title(crate::ui::kit::described_dialog_heading(
+                        crate::ui::title("import-dialog-title", title.clone()),
+                        title,
+                        None,
+                    ))
+                    .scroll_body(
+                        "import-dialog-body",
                         div()
                             .h(window.viewport_size().height * 0.7)
                             .child(form.clone()),
@@ -566,59 +730,69 @@ impl MainWindow {
         if self.last_route.as_ref() == Some(&route) {
             return;
         }
+        self.identify_navigation = false;
         let previous = self.last_route.clone();
-        let traversing = self.history_target.take().as_ref() == Some(&route);
+        let target = self
+            .history_target
+            .take()
+            .filter(|entry| entry.route == route);
+        let traversing = target.is_some();
         let selecting = std::mem::take(&mut self.list_selection);
         let keep_sidebar_focus = std::mem::take(&mut self.keep_sidebar_focus);
-        if !traversing && let Some(previous) = &previous {
-            let replace = selecting
-                && self.pane_layout != PaneLayout::Single
-                && matches!(
-                    previous,
-                    Route::Library { .. } | Route::LibraryPerson { .. }
-                );
-            if !replace {
-                let previous = if matches!(previous, Route::People { .. }) {
-                    Route::People {
-                        person: self
-                            .people
-                            .as_ref()
-                            .and_then(|people| people.read(cx).selected_person().cloned()),
-                    }
-                } else {
-                    previous.clone()
-                };
-                push_history(&mut self.back, previous);
+        if let Some(previous) = &previous {
+            let entry = self.history_entry(previous, cx);
+            if *previous == Route::Meetings {
+                self.last_meetings_place = entry.list.clone();
             }
-            self.forward.clear();
+            if !traversing {
+                push_history(&mut self.back, entry);
+                self.forward.clear();
+            }
         }
-        self.sidebar_cursor = match route {
-            Route::ReviewQueue => 1,
-            Route::People { .. } => 2,
-            _ => 0,
-        };
-        self.last_route = Some(route.clone());
-        let state = self.state.clone();
-        if !matches!(&route, Route::Library { .. } | Route::LibraryPerson { .. }) {
+        if self.last_meetings_place.is_none() && matches!(route, Route::LibraryPerson { .. }) {
+            self.last_meetings_place = Some(self.library.read(cx).place(cx));
+        }
+        let restore = target.and_then(|entry| entry.list).or_else(|| {
+            if route == Route::Meetings {
+                self.last_meetings_place.clone()
+            } else {
+                None
+            }
+        });
+        let restored = restore.is_some();
+        if let Some(place) = restore {
             self.library
-                .update(cx, |library, _| library.cancel_pending_selection());
+                .update(cx, |view, cx| view.restore_place(place, window, cx));
         }
-        if !matches!(&route, Route::Library { selected: Some(id) } if self.meeting.as_ref().is_some_and(|(m, _)| m == id))
+        if let Some(index) = SidebarPlace::for_route(&route) {
+            self.sidebar_cursor = index;
+        }
+        self.last_route = Some(route.clone());
+        let query = match &route {
+            Route::Search { query } => query.as_str(),
+            _ => "",
+        };
+        if self.toolbar_search.read(cx).value().as_ref() != query {
+            self.toolbar_search
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+        }
+        let state = self.state.clone();
+        if !matches!(&route, Route::Meeting { id } if self.meeting.as_ref().is_some_and(|(m, _)| m == id))
         {
             self.meeting = None;
-            self.meeting_title = None;
+            self.meeting_subscriptions = None;
         }
         if route.selected_meeting().is_none() {
             window.set_window_title(&windows::title_for(self.host, history_destination(&route)));
         }
+        self.actions.sync(&route, window, cx);
+        self.activity.sync(&route, window, cx);
+        self.search.sync(&route, window, cx);
+        self.today.sync(&route, window, cx);
         match route {
-            Route::Library { selected: Some(id) } => {
-                if !selecting {
-                    self.library
-                        .update(cx, |view, cx| view.reveal_meeting(&id, window, cx));
-                    if !keep_sidebar_focus && previous.is_some() {
-                        self.focus_detail_next_frame(window, cx);
-                    }
+            Route::Meeting { id } => {
+                if !selecting && !keep_sidebar_focus && previous.is_some() {
+                    self.focus_detail_next_frame(window, cx);
                 }
                 if self.meeting.is_none() {
                     let view =
@@ -627,15 +801,29 @@ impl MainWindow {
                         self.host,
                         &view.read(cx).window_title(),
                     ));
-                    self.meeting_title =
-                        Some(cx.observe_in(&view, window, |this, view, window, cx| {
+                    self.meeting_subscriptions = Some([
+                        cx.observe_in(&view, window, |this, view, window, cx| {
                             let title =
                                 windows::title_for(this.host, &view.read(cx).window_title());
                             if window.window_title() != title {
                                 window.set_window_title(&title);
                             }
                             this.publish_menu(window, cx);
-                        }));
+                            if !this.retry_confirmations.is_empty() {
+                                cx.notify();
+                            }
+                        }),
+                        cx.subscribe_in(&view, window, |this, view, result, _, cx| {
+                            let view = view.read(cx);
+                            // A confirmation for this same meeting can clear
+                            // its inline recording result before the next opens.
+                            if !this.retry_confirmations.is_empty() {
+                                this.recording_confirmation_results
+                                    .push_back((view.window_title(), result.clone()));
+                                cx.notify();
+                            }
+                        }),
+                    ]);
                     self.meeting = Some((id, view));
                 }
             }
@@ -643,6 +831,7 @@ impl MainWindow {
                 if self.people.is_none() {
                     let deps = self.deps.clone();
                     let people = cx.new(|cx| PeopleView::new(state, window, cx).embedded(deps));
+                    crate::views::people::track_open_editor(&people, window, cx);
                     let mut pane = None;
                     self._subscriptions.push(cx.observe_in(
                         &people,
@@ -669,7 +858,7 @@ impl MainWindow {
                     people.focus_handle(cx).focus(window, cx);
                 }
             }
-            Route::ReviewQueue => {
+            Route::Review | Route::Identify { .. } => {
                 let review = match &self.review {
                     Some(review) => review.clone(),
                     None => {
@@ -688,20 +877,22 @@ impl MainWindow {
                 }
             }
             Route::LibraryPerson { person } => {
-                self.library.update(cx, |view, cx| {
-                    view.show_person_meetings(&person, window, cx);
-                    view.focus_list(window, cx);
-                });
-            }
-            Route::Library { selected: None } => {
-                if !keep_sidebar_focus
-                    && previous.is_some()
-                    && !self.library.read(cx).search_has_focus(window, cx)
-                {
-                    self.library
-                        .update(cx, |view, cx| view.focus_list(window, cx));
+                // Returning from a meeting keeps the live list and its scroll.
+                if !restored {
+                    self.library.update(cx, |view, cx| {
+                        view.show_person_meetings(&person, window, cx);
+                    });
+                }
+                if !keep_sidebar_focus {
+                    self.library.read(cx).list_focus().focus(window, cx);
                 }
             }
+            Route::Meetings => {
+                if !keep_sidebar_focus && previous.is_some() {
+                    self.library.read(cx).list_focus().focus(window, cx);
+                }
+            }
+            Route::Today | Route::Search { .. } | Route::Actions => {}
         }
     }
 
@@ -719,10 +910,8 @@ impl MainWindow {
 
     fn focus_on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.shown.route {
-            Route::Library { .. } | Route::LibraryPerson { .. } => {
-                if self.pane_layout == PaneLayout::Single && self.meeting.is_some() {
-                    self.focus_detail_next_frame(window, cx);
-                } else if self.library.read(cx).has_meetings()
+            Route::Meetings | Route::LibraryPerson { .. } => {
+                if self.library.read(cx).has_meetings()
                     || self.state.read(cx).search().loading().is_some()
                 {
                     self.library
@@ -733,7 +922,13 @@ impl MainWindow {
                     self.sidebar_toggle_focus.focus(window, cx);
                 }
             }
-            Route::ReviewQueue | Route::People { .. } => {
+            Route::Search { .. } => self.search.focus_handle(cx).focus(window, cx),
+            Route::Meeting { .. } => self.focus_detail_next_frame(window, cx),
+            Route::Review
+            | Route::Identify { .. }
+            | Route::People { .. }
+            | Route::Today
+            | Route::Actions => {
                 self.focus_next_area(false, window, cx);
             }
         }
@@ -753,49 +948,105 @@ impl MainWindow {
     }
 
     fn go(&mut self, route: Route, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| state.navigate(route, cx));
+        self.state.update(cx, |state, cx| match route {
+            Route::Review => state.open_review(cx),
+            Route::People {
+                person: Some(person),
+            } => state.open_person(person, cx),
+            route => state.navigate(route, cx),
+        });
     }
 
-    fn focus_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_expanded = true;
-        self.library
-            .update(cx, |view, cx| view.focus_search(window, cx));
-        let library = self.library.clone();
-        window.on_next_frame(move |window, cx| {
-            library.update(cx, |view, cx| view.focus_search(window, cx));
-        });
+    fn clear_toolbar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state.read(cx).route(), Route::Search { .. }) {
+            self.go(Route::Meetings, cx);
+            self.sync_route(window, cx);
+        } else {
+            self.toolbar_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.focus_toolbar_search(window, cx);
+    }
+
+    fn toolbar_search_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape" || event.keystroke.modifiers.modified() {
+            return;
+        }
+        if !self.toolbar_search.read(cx).value().is_empty()
+            || matches!(self.state.read(cx).route(), Route::Search { .. })
+        {
+            self.clear_toolbar_search(window, cx);
+        } else if self.compact_toolbar_search(window, cx) {
+            self.toolbar_search_button.focus(window, cx);
+        } else if is_meeting_list(self.state.read(cx).route()) {
+            self.library.read(cx).list_focus().focus(window, cx);
+        } else {
+            self.content_focus.focus(window, cx);
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+
+    fn focus_toolbar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search = self.toolbar_search.clone();
+        let focus = move |window: &mut Window, cx: &mut App| {
+            search.update(cx, |input, cx| {
+                input.focus_handle(cx).focus(window, cx);
+                input.select_all(window, cx);
+            });
+        };
+        if self.shows_navigation() {
+            focus(window, cx);
+        } else {
+            self.identify_navigation = true;
+            window.on_next_frame(focus);
+        }
         cx.notify();
     }
 
     fn history_destination(&self, forward: bool, cx: &App) -> Option<&'static str> {
-        if !forward
-            && self.pane_layout == PaneLayout::Single
-            && self.shown.route.selected_meeting().is_some()
-            && !matches!(
-                self.back.back(),
-                Some(Route::People { .. } | Route::LibraryPerson { .. })
-            )
-        {
-            Some("Library")
-        } else if self.people_history_target(cx) == Some(!forward) {
-            Some("People")
-        } else {
-            let routes = if forward { &self.forward } else { &self.back };
-            routes.back().map(history_destination)
+        if self.people_history_target(cx) == Some(!forward) {
+            return Some("People");
         }
+        let routes = if forward { &self.forward } else { &self.back };
+        routes
+            .back()
+            .map(|entry| history_destination(&entry.route))
+            .or_else(|| {
+                if forward {
+                    return None;
+                }
+                match self.shown.route {
+                    Route::Meeting { .. } => Some("Meetings"),
+                    Route::Identify { .. } => Some("Review"),
+                    _ => None,
+                }
+            })
     }
 
-    fn publish_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn menu_state(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> crate::menu::MainMenuState {
+        let dialog = window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx);
         let view = self.meeting.as_ref().map(|(_, meeting)| meeting.read(cx));
-        let dialog = view.is_some_and(MeetingView::dialog_open);
+        let dialog = dialog || view.is_some_and(MeetingView::dialog_open);
         let meeting = view.and_then(|view| view.menu_state_for_focus(window, cx));
-        let menu = crate::menu::MainMenuState {
+        crate::menu::MainMenuState {
             back: self.history_destination(false, cx).is_some(),
             forward: self.history_destination(true, cx).is_some(),
-            sidebar: self.show_sidebar(self.pane_layout != PaneLayout::Wide),
+            sidebar: self.shows_navigation()
+                && self.show_sidebar(self.pane_layout != PaneLayout::Wide),
             fullscreen: window.is_fullscreen(),
             meeting,
-            review_undo: self.shown.route == Route::ReviewQueue
+            target: Some(self.menu_target(window, cx)),
+            review_undo: self.shown.route.is_review()
                 && self
                     .review
                     .as_ref()
@@ -805,14 +1056,99 @@ impl MainWindow {
                     .people
                     .as_ref()
                     .is_some_and(|people| people.read(cx).can_undo_for_focus(window, cx)),
+            actions_undo: self.actions.undo_generation(cx),
             find: meeting.is_some()
                 || matches!(
                     self.shown.route,
-                    Route::Library { .. } | Route::LibraryPerson { .. } | Route::People { .. }
+                    Route::Meetings
+                        | Route::LibraryPerson { .. }
+                        | Route::Search { .. }
+                        | Route::People { .. }
+                        | Route::Actions
                 ),
             matches: meeting.is_some_and(|meeting| meeting.find_matches),
             dialog,
-        };
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn menu_target(&self, window: &Window, cx: &App) -> crate::menu::MainMenuTarget {
+        let state = self.state.read(cx);
+        let view = self.meeting.as_ref().map(|(_, view)| view.read(cx));
+        crate::menu::MainMenuTarget {
+            view: crate::menu::ViewMenuTarget {
+                window: window.window_handle().window_id(),
+                library: state.library().root().to_path_buf(),
+                route: state.route().clone(),
+            },
+            recording: view.and_then(|view| view.data()?.meeting.recording.clone()),
+            person: self
+                .people
+                .as_ref()
+                .and_then(|people| people.read(cx).selected_person().cloned()),
+        }
+    }
+
+    pub(crate) fn menu_transcript_line<'a>(
+        &self,
+        window: &Window,
+        cx: &'a App,
+    ) -> Option<(usize, &'a broscribe_core::transcript::TranscriptLine)> {
+        let view = self.meeting.as_ref()?.1.read(cx);
+        let index = view.focused_transcript_row(window)?;
+        Some((index, view.data()?.lines.get(index)?))
+    }
+
+    pub(crate) fn apply_menu_history(
+        view: &Entity<Self>,
+        redo: bool,
+        id: u64,
+        window: &Window,
+        cx: &mut App,
+    ) -> bool {
+        view.read(cx)
+            .meeting
+            .as_ref()
+            .map(|(_, view)| view.clone())
+            .is_some_and(|meeting| {
+                meeting.update(cx, |view, cx| view.apply_menu_history(redo, id, window, cx))
+            })
+    }
+
+    pub(crate) fn apply_menu_retention(
+        view: &Entity<Self>,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let meeting = view.read(cx).meeting.as_ref().map(|(_, view)| view.clone());
+        if let Some(meeting) = meeting {
+            meeting.update(cx, |view, cx| {
+                view.set_recording_keep_choice(keep, window, cx)
+            });
+        }
+    }
+
+    pub(crate) fn apply_menu_playback(
+        view: &Entity<Self>,
+        pause: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let meeting = view.read(cx).meeting.as_ref().map(|(_, view)| view.clone());
+        if let Some(meeting) = meeting {
+            meeting.update(cx, |view, cx| view.apply_menu_playback(pause, window, cx));
+        }
+    }
+
+    pub(crate) fn menu_dispatch_focus(&self, window: &Window, cx: &App) -> gpui::FocusHandle {
+        window
+            .focused(cx)
+            .unwrap_or_else(|| self.content_focus.clone())
+    }
+
+    pub(crate) fn publish_menu(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.menu_state(window, cx);
         crate::menu::publish_main_menu(window.window_handle().window_id(), menu, cx);
     }
 
@@ -822,6 +1158,7 @@ impl MainWindow {
     ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
         cx.listener(move |this, _: &A, window, cx| {
             if let Some((_, meeting)) = &this.meeting
+                && meeting.read(cx).on_current_meeting(cx)
                 && !(window.root::<Root>().flatten().is_some() && window.has_active_dialog(cx))
             {
                 meeting.update(cx, |view, cx| run(view, window, cx));
@@ -853,43 +1190,59 @@ impl MainWindow {
             cx.notify();
             return;
         }
-        if self.pane_layout == PaneLayout::Single
-            && self.shown.route.selected_meeting().is_some()
-            && !forward
-            && !matches!(
-                self.back.back(),
-                Some(
-                    Route::Library { selected: None }
-                        | Route::LibraryPerson { .. }
-                        | Route::People { .. }
-                )
-            )
-        {
-            push_history(&mut self.forward, self.shown.route.clone());
-            let route = Route::library();
-            self.history_target = Some(route.clone());
-            self.go(route, cx);
-            return;
-        }
+        let current = self.history_entry(&self.shown.route, cx);
         let library = self.state.read(cx).library();
         let (source, destination) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
             (&mut self.back, &mut self.forward)
         };
-        while let Some(route) = source.pop_back() {
-            if route
+        while let Some(entry) = source.pop_back() {
+            if entry
+                .route
                 .selected_meeting()
                 .is_some_and(|id| matches!(library.meeting_exists(id), Ok(false)))
+                || entry.route == current.route
             {
                 continue;
             }
-            push_history(destination, self.shown.route.clone());
-            self.history_target = Some(route.clone());
+            push_history(destination, current);
+            let route = entry.route.clone();
+            self.history_target = Some(entry);
             self.go(route, cx);
             return;
         }
+        if !forward {
+            let fallback = match current.route {
+                Route::Meeting { .. } => Some(Route::Meetings),
+                Route::Identify { .. } => Some(Route::Review),
+                _ => None,
+            };
+            if let Some(route) = fallback {
+                push_history(destination, current);
+                self.history_target = Some(HistoryEntry {
+                    route: route.clone(),
+                    list: None,
+                });
+                self.go(route, cx);
+            }
+        }
         cx.notify();
+    }
+
+    fn history_entry(&self, route: &Route, cx: &App) -> HistoryEntry {
+        let route = if matches!(route, Route::People { .. }) {
+            Route::People {
+                person: self
+                    .people
+                    .as_ref()
+                    .and_then(|people| people.read(cx).selected_person().cloned()),
+            }
+        } else {
+            route.clone()
+        };
+        let list = is_meeting_list(&route).then(|| self.library.read(cx).place(cx));
+        HistoryEntry { route, list }
     }
 
     fn show_sidebar(&self, narrow: bool) -> bool {
@@ -898,6 +1251,10 @@ impl MainWindow {
         } else {
             self.sidebar_visible
         }
+    }
+
+    fn shows_navigation(&self) -> bool {
+        !matches!(self.shown.route, Route::Identify { .. }) || self.identify_navigation
     }
 
     fn toggle_sidebar(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -925,22 +1282,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let route = match index {
-            0 => self
-                .library
-                .read(cx)
-                .selected_meeting()
-                .cloned()
-                .map_or_else(Route::library, |id| {
-                    if self.pane_layout == PaneLayout::Single {
-                        Route::library()
-                    } else {
-                        Route::meeting(id)
-                    }
-                }),
-            1 => Route::ReviewQueue,
-            _ => Route::people(),
-        };
+        let route = SidebarPlace::ALL[index].route();
+        self.sidebar_cursor = index;
         let closing = self.sidebar_open_narrow && !arrow;
         if closing {
             self.toggle_sidebar(true, window, cx);
@@ -952,6 +1295,7 @@ impl MainWindow {
             self.keep_sidebar_focus = arrow || closing;
             self.go(route, cx);
         }
+        cx.notify();
     }
 
     fn sidebar_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -960,11 +1304,12 @@ impl MainWindow {
         {
             return;
         }
+        let count = SidebarPlace::ALL.len();
         let (index, arrow) = match event.keystroke.key.as_str() {
-            "up" => ((self.sidebar_cursor + 2) % 3, true),
-            "down" => ((self.sidebar_cursor + 1) % 3, true),
+            "up" => ((self.sidebar_cursor + count - 1) % count, true),
+            "down" => ((self.sidebar_cursor + 1) % count, true),
             "home" => (0, true),
-            "end" => (2, true),
+            "end" => (count - 1, true),
             "enter" | "space" => (self.sidebar_cursor, false),
             _ => return,
         };
@@ -975,12 +1320,14 @@ impl MainWindow {
     }
 
     fn focus_next_area(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut areas = vec![(
+        let mut areas = Vec::new();
+        areas.push((
             0,
             self.toolbar_focus.clone(),
-            Some(self.sidebar_toggle_focus.clone()),
-        )];
-        if self.show_sidebar(self.pane_layout != PaneLayout::Wide) {
+            self.shows_navigation()
+                .then(|| self.sidebar_toggle_focus.clone()),
+        ));
+        if self.shows_navigation() && self.show_sidebar(self.pane_layout != PaneLayout::Wide) {
             areas.push((
                 1,
                 self.sidebar_focus.clone(),
@@ -988,12 +1335,22 @@ impl MainWindow {
             ));
         }
         match self.shown.route {
-            Route::Library { .. } | Route::LibraryPerson { .. } => {
-                if (self.pane_layout != PaneLayout::Single || self.meeting.is_none())
-                    && self.library.read(cx).has_meetings()
-                {
-                    areas.push((2, self.library.focus_handle(cx), None));
-                }
+            Route::Meetings | Route::LibraryPerson { .. } => {
+                let library = self.library.read(cx);
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    library.has_meetings().then(|| library.focus_handle(cx)),
+                ));
+            }
+            Route::Search { .. } => {
+                areas.push((
+                    2,
+                    self.content_focus.clone(),
+                    Some(self.search.focus_handle(cx)),
+                ));
+            }
+            Route::Meeting { .. } => {
                 if let Some((_, meeting)) = &self.meeting {
                     areas.push((
                         3,
@@ -1013,26 +1370,18 @@ impl MainWindow {
                     }
                 }
             }
-            Route::ReviewQueue => {
+            Route::Review | Route::Identify { .. } => {
                 if let Some(review) = &self.review {
                     areas.push((2, self.content_focus.clone(), Some(review.focus_handle(cx))));
                 }
             }
-        }
-        if !self.shown.running_jobs.is_empty()
-            || self.shown.job_failure.is_some()
-            || self.imports.read(cx).progress().is_some()
-        {
-            areas.push((4, self.status_focus.clone(), None));
+            Route::Today | Route::Actions => {
+                areas.push((2, self.content_focus.clone(), None));
+            }
         }
         let current = areas
             .iter()
-            .position(|(_, focus, _)| focus.contains_focused(window, cx))
-            .or_else(|| {
-                self.recording_toolbar_focus
-                    .contains_focused(window, cx)
-                    .then_some(0)
-            });
+            .position(|(_, focus, _)| focus.contains_focused(window, cx));
         if let Some(index) = current {
             self.last_area_focus[areas[index].0] =
                 window.focused(cx).map(|focus| focus.downgrade());
@@ -1054,63 +1403,57 @@ impl MainWindow {
             .focus(window, cx);
     }
 
-    fn nav_item(
-        &self,
-        id: &'static str,
-        label: SharedString,
-        index: usize,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn nav_item(&self, index: usize, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let selected = index == self.sidebar_cursor;
-        let focused = selected && self.sidebar_rows[index].is_focused(window);
+        let (id, label, icon) = SidebarPlace::ALL[index].labels();
+        let selected = SidebarPlace::for_route(&self.shown.route) == Some(index);
+        let tab_stop = index == self.sidebar_cursor;
+        let focused = self.sidebar_rows[index].is_focused(window);
+        let progress = (index == SidebarPlace::Review as usize)
+            .then_some(self.shown.index_upgrade_progress)
+            .flatten();
         let (spoken, badge, error) = match (
             index,
             self.shown.review_count,
             &self.shown.review_count_error,
+            progress,
         ) {
-            (1, _, Some(error)) => (
-                "Review queue, count unavailable".into(),
+            (_, _, _, Some(progress)) => (format!("Review, {progress}").into(), None, None),
+            (i, _, Some(error), _) if i == SidebarPlace::Review as usize => (
+                "Review, count unavailable".into(),
                 None,
                 Some(format!(
-                    "Couldn't count speakers to review. {}",
+                    "Couldn't count decisions to review. {}",
                     crate::jobs::sentence(error)
                 )),
             ),
-            (1, Some(count), _) if count > 0 => (
+            (i, Some(count), _, _) if i == SidebarPlace::Review as usize && count > 0 => (
                 format!(
-                    "Review queue, {} to review",
-                    crate::ui::format::count(count as u64, "speaker", "speakers")
+                    "Review, {}",
+                    crate::views::review::ReviewCountLabel::Decisions.text(count)
                 )
                 .into(),
                 Some(count),
                 None,
             ),
-            _ => (label.clone(), None, None),
+            _ => (SharedString::from(label), None, None),
         };
-        let icon = [icons::LIBRARY, icons::REVIEW_QUEUE, icons::PEOPLE][index];
-        let row = div()
-            .id(id)
-            .w_full()
-            .min_h(gpui::rems(2.))
-            .flex()
-            .gap(kit::GROUP_GAP);
+        let row = div().id(id).w_full().flex();
         kit::sidebar_item(row, selected, focused, cx)
             .role(Role::ListItem)
             .aria_label(spoken)
-            .aria_position_in_set(index + 1)
-            .aria_size_of_set(3)
+            .in_set(index, SidebarPlace::ALL.len())
+            .aria_selected(selected)
             .track_focus(
                 &self.sidebar_rows[index]
                     .clone()
-                    .tab_index(if selected { 0 } else { -1 })
-                    .tab_stop(selected),
+                    .tab_index(if tab_stop { 0 } else { -1 })
+                    .tab_stop(tab_stop),
             )
-            .min_h(gpui::rems(2.))
+            .min_h(kit::CONTROL_MD)
             .flex_none()
-            .py_1()
-            .px_3()
+            .py(kit::SPACE_1)
+            .px(kit::SPACE_2)
             .flex()
             .items_center()
             .text_role(TextRole::Label)
@@ -1119,19 +1462,28 @@ impl MainWindow {
                     this.choose_section(index, false, window, cx)
                 }),
             )
-            .gap(px(8.))
+            .gap(kit::SPACE_2)
             .child(
                 div()
                     .debug_selector(move || format!("{id}-icon"))
-                    .size(px(16.))
+                    .size(gpui::rems(1.))
                     .flex_none()
                     .child(
                         icons::icon(icon)
-                            .size(px(16.))
+                            .size(gpui::rems(1.))
                             .text_color(kit::sidebar_icon_colour(selected, cx)),
                     ),
             )
-            .child(div().flex_1().min_w_0().whitespace_normal().child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .child(label)
+                    .when_some(progress, |el, progress| {
+                        el.child(div().text_role(TextRole::Caption).child(progress))
+                    }),
+            )
             .when_some(badge, |el, count| {
                 el.child(kit::count_badge(count, cx).debug_selector(|| "nav-review-badge".into()))
             })
@@ -1143,18 +1495,19 @@ impl MainWindow {
 
     fn sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
-            .id("sidebar")
+        kit::scroll_y("sidebar")
             .debug_selector(|| "main-sidebar".into())
             .role(Role::Navigation)
             .aria_label("Sections")
             .track_focus(&self.sidebar_focus)
+            .tab_index(2)
+            .tab_group()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.sidebar_key(event, window, cx)
             }))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(kit::SPACE_2)
             .w_full()
             .h_full()
             .p_2()
@@ -1163,51 +1516,70 @@ impl MainWindow {
             .border_color(theme.sidebar_border)
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .px(kit::SPACE_2)
+                    .py(kit::SPACE_3)
+                    .child(kit::glyph(
+                        assets::WAVEFORM,
+                        kit::sidebar_icon_colour(true, cx),
+                    ))
+                    .child(heading("sidebar-brand", "BroScribe")),
+            )
+            .child(
+                div()
                     .id("sidebar-sections")
                     .role(Role::List)
                     .aria_label("Main sections")
+                    .set_size(SidebarPlace::ALL.len())
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(self.nav_item("nav-library", "Library".into(), 0, window, cx))
-                    .child(self.nav_item("nav-review", "Review queue".into(), 1, window, cx))
-                    .child(self.nav_item("nav-people", "People".into(), 2, window, cx)),
+                    .flex_none()
+                    .gap(kit::SPACE_HALF)
+                    .children(
+                        (0..SidebarPlace::ALL.len())
+                            .map(|index| kit::focus_target(self.nav_item(index, window, cx))),
+                    ),
             )
             .child(div().flex_1())
-            .when_some(self.shown.setup_progress, |el, completed| {
-                el.child(
-                    div()
-                        .debug_selector(|| "finish-setup-hit-area".into())
-                        .child(
-                            Button::new("finish-setup")
-                                .tab_stop(true)
-                                .w_full()
-                                .label(format!(
-                                    "Finish setup · {completed} of {}",
-                                    setup::ESSENTIAL_SETUP_COUNT
-                                ))
-                                .ghost()
-                                .child(kit::glyph(assets::STATUS_PENDING, theme.muted_foreground))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(error) =
-                                        setup_window::show(&this.state, &this.deps, cx)
-                                    {
-                                        tracing::error!(%error, "cannot open the setup assistant");
-                                    }
-                                })),
-                        ),
-                )
-            })
+            .child(self.sidebar_recording.clone())
             .child(
                 Button::new("nav-settings")
                     .tab_stop(true)
-                    .label("Settings")
-                    .icon(gpui::component::IconName::Settings)
+                    .flex_none()
+                    .accessibility_label(crate::menu::SETTINGS_LABEL)
                     .ghost()
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(crate::menu::OpenSettings), cx)
-                    }),
+                    .px(kit::SPACE_2)
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .items_center()
+                            .gap(kit::SPACE_2)
+                            .text_role(TextRole::Label)
+                            .child(
+                                icons::icon(gpui::assets::IconName::SlidersHorizontal)
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(text_line(
+                                "nav-settings-text",
+                                Role::Label,
+                                crate::menu::SETTINGS_LABEL,
+                            )),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_sidebar_overlay(window, cx);
+                        window.dispatch_action(Box::new(crate::menu::OpenSettings), cx);
+                    })),
             )
+    }
+
+    fn close_sidebar_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open_narrow {
+            self.toggle_sidebar(true, window, cx);
+            self.sidebar_toggle_focus.focus(window, cx);
+        }
     }
 
     fn toggle_main_menu(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1220,74 +1592,156 @@ impl MainWindow {
 
     fn close_main_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(open) = self.main_menu.take() {
-            if open.view.focus_handle(cx).contains_focused(window, cx) {
-                open.return_focus.focus(window, cx);
-            }
+            open.restore_focus(window, cx);
             cx.notify();
         }
     }
 
     fn open_main_menu(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let return_focus = if keyboard {
-            window
-                .focused(cx)
-                .unwrap_or_else(|| self.main_menu_focus.clone())
-        } else {
-            self.main_menu_focus.clone()
-        };
-        let reading = self.state.read(cx).config().appearance.reading_size;
-        let updates = crate::views::update::UpdateNotices::global(cx);
-        let updates = updates
-            .read(cx)
-            .menu_state(self.recording_control.read(cx).in_capture());
-        let can_import = !window.has_active_dialog(cx);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            crate::menu::toolbar_menu(
-                menu.action_context(return_focus.clone()),
-                reading,
-                can_import,
-                updates,
+        // F10 goes back where it was pressed; the button to the button.
+        let previous_focus = window.focused(cx);
+        let return_focus = previous_focus
+            .clone()
+            .filter(|_| keyboard)
+            .unwrap_or_else(|| self.main_menu_focus.clone());
+        // The text context belongs to the opener's rendered frame. The native
+        // menu leaves text editing to AppKit and is also published before draw.
+        let mut menu_state = self.menu_state(window, cx);
+        menu_state.edit_text = window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("Input"));
+        menu_state.copy_selection = crate::menu::has_copyable_selection(window, cx);
+        menu_state.popup_line = self
+            .menu_transcript_line(window, cx)
+            .map(|(index, line)| (index, line.clone()));
+        let items = crate::menu::toolbar_menu(self.state.read(cx), menu_state, self.host, cx);
+        self.main_menu = Some(
+            kit::RowPopup::open_below(
+                (self.main_menu_bounds.clone(), gpui::base::Align::End),
+                &return_focus,
+                "Main menu",
+                window,
+                cx,
+                |_| items,
+                Self::close_main_menu,
             )
-        });
-        let dismiss = cx.subscribe_in(
-            &menu,
-            window,
-            |this, _, _: &gpui::DismissEvent, window, cx| {
-                this.close_main_menu(window, cx);
-            },
+            .protect_anchor(cx)
+            .dispatch_from(previous_focus, cx),
         );
-        let focus = menu.focus_handle(cx);
-        self.main_menu = Some(OpenMainMenu {
-            view: menu,
-            return_focus,
-            _dismiss: dismiss,
-        });
-        if keyboard {
-            window.on_next_frame(move |window, cx| {
-                if focus.contains_focused(window, cx) {
-                    focus.dispatch_action(&gpui::base::actions::SelectDown, window, cx);
-                }
-            });
-        }
         cx.notify();
     }
 
-    fn search_is_compact(window: &Window) -> bool {
-        window.viewport_size().width < window.rem_size() * 58.
+    fn toolbar_title(&self) -> &'static str {
+        match &self.shown.route {
+            Route::Search { .. } => "Search",
+            route if is_meeting_list(route) => "Meetings",
+            route => history_destination(&crate::ui_state::Section::of(route).route()),
+        }
     }
 
-    fn recording_controls_need_row(window: &Window) -> bool {
-        window.viewport_size().width < window.rem_size() * 30.
+    fn compact_toolbar_search(&self, window: &Window, cx: &App) -> bool {
+        let width = window.viewport_size().width / window.rem_size();
+        width < 58. || (width < 74. && self.recording_control.read(cx).in_capture())
     }
 
-    fn recording_toolbar_row(&self) -> impl IntoElement {
+    fn search_field(&self, inline: bool, cx: &Context<Self>) -> impl IntoElement {
         div()
-            .id("recording-toolbar-row")
-            .track_focus(&self.recording_toolbar_focus)
+            .debug_selector(|| "toolbar-search-field".into())
+            .flex_none()
+            .when(inline, |field| field.w(TOOLBAR_SEARCH_WIDTH))
+            .when(!inline, |field| field.w_full().min_w_0())
+            .capture_key_down(cx.listener(Self::toolbar_search_key))
+            .child(
+                Input::new(&self.toolbar_search)
+                    .prefix(icons::icon(icons::SEARCH).text_color(cx.theme().muted_foreground))
+                    .aria_label(TOOLBAR_SEARCH_LABEL)
+                    .bg(brand::brand(cx).field)
+                    .cleanable(true),
+            )
+    }
+
+    fn main_menu_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if crate::menu::has_global_menu_bar(self.host) {
+            return None;
+        }
+        let open = self.main_menu.is_some();
+        let track = self.main_menu_bounds.clone();
+        Some(
+            div()
+                .id("toolbar-main-menu")
+                .flex()
+                .child(
+                    Button::new("toolbar-more")
+                        .icon(icons::MAIN_MENU)
+                        .label("Menu")
+                        .ghost()
+                        .selected(open)
+                        .aria_expanded(open)
+                        .track_focus(&self.main_menu_focus)
+                        .debug_selector(|| "toolbar-more".into())
+                        .accessibility_label("Main menu")
+                        .tooltip("Main menu (F10)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.main_menu.is_some() {
+                                this.close_main_menu(window, cx);
+                            } else {
+                                this.open_main_menu(false, window, cx);
+                            }
+                        })),
+                )
+                .on_prepaint(move |bounds, _, _| track.set(bounds))
+                .children(self.main_menu.as_ref().map(|menu| menu.render()))
+                .into_any_element(),
+        )
+    }
+
+    /// Keep the main window's controls available above the Identify view
+    /// while leaving its navigation out of the focused layout.
+    fn identify_toolbar(
+        &self,
+        chrome: ToolbarChrome,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let controls = div()
+            .id("identify-toolbar")
+            .debug_selector(|| "identify-toolbar".into())
+            .role(Role::Toolbar)
+            .aria_label("BroScribe controls")
+            .track_focus(&self.toolbar_focus)
+            .tab_index(0)
+            .tab_group()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(kit::CONTROL_GAP)
             .w_full()
-            .px_2()
-            .py_1()
+            .min_w_0()
+            .px(kit::SPACE_4)
+            .py(kit::SPACE_HALF)
+            .bg(brand::brand(cx).chrome)
             .child(self.recording_control.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(kit::CONTROL_GAP)
+                    .child(self.activity.render_toolbar(window, cx))
+                    .children(self.main_menu_control(cx)),
+            );
+        if chrome == ToolbarChrome::Unified {
+            gpui::component::TitleBar::new()
+                .h_auto()
+                .min_h(gpui::rems(2.5))
+                .bg(brand::brand(cx).chrome)
+                .child(controls.flex_1().w_auto())
+                .into_any_element()
+        } else {
+            controls.into_any_element()
+        }
     }
 
     fn toolbar(
@@ -1297,112 +1751,142 @@ impl MainWindow {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let width = window.viewport_size().width;
-        let separate_recording_controls = Self::recording_controls_need_row(window);
-        let search_collapsed = Self::search_is_compact(window);
-        let hide_import = width < window.rem_size() * 45.;
         let sidebar_label = if self.show_sidebar(narrow) {
             "Hide sidebar"
         } else {
             "Show sidebar"
         };
-        let section = crate::ui_state::Section::of(&self.shown.route);
-        let mut bar = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_1()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .when(chrome == ToolbarChrome::Native, |bar| {
-                bar.h(chrome::TOOLBAR_HEIGHT)
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(cx.theme().title_bar_border)
-                    .bg(cx.theme().title_bar)
-            })
-            .child(
-                Button::new("toggle-sidebar")
-                    .track_focus(&self.sidebar_toggle_focus)
-                    .icon(icons::SIDEBAR)
-                    .accessibility_label(sidebar_label)
-                    .tooltip_with_action(
-                        sidebar_label,
-                        &crate::menu::ToggleSidebar,
-                        Some("BroScribeMain"),
-                    )
-                    .ghost()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_sidebar(narrow, window, cx)
-                    })),
+        let capturing = self.recording_control.read(cx).in_capture();
+        let inline_minimum = match (capturing, chrome) {
+            (true, ToolbarChrome::Unified) => 66.,
+            (true, _) => 62.,
+            (false, _) => 36.,
+        };
+        let width = window.viewport_size().width / window.rem_size();
+        let wrap = width < inline_minimum;
+        let compact_search = self.compact_toolbar_search(window, cx);
+        let search_focus = self.toolbar_search.read(cx).focus_handle(cx);
+        let show_search_row = compact_search
+            && (matches!(self.shown.route, Route::Search { .. })
+                || search_focus.is_focused(window)
+                || self
+                    .main_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.dispatches_from(&search_focus, cx)));
+        let sidebar = Button::new("toggle-sidebar")
+            .track_focus(&self.sidebar_toggle_focus)
+            .icon(icons::SIDEBAR)
+            .accessibility_label(sidebar_label)
+            .tooltip_with_action(
+                sidebar_label,
+                &crate::menu::ToggleSidebar,
+                Some("BroScribeMain"),
             )
+            .ghost()
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.toggle_sidebar(narrow, window, cx)),
+            );
+        let label = self.toolbar_title();
+        let search_in_navigation = wrap && width >= 28.;
+        let search_button = || {
+            Button::new("toolbar-show-search")
+                .track_focus(&self.toolbar_search_button)
+                .debug_selector(|| "toolbar-show-search".into())
+                .icon(icons::SEARCH)
+                .label("Search")
+                .selected(show_search_row)
+                .ghost()
+                .tooltip_with_action("Search meetings", &crate::menu::SearchMeetings, None)
+                .on_click(cx.listener(|this, _, window, cx| this.focus_toolbar_search(window, cx)))
+        };
+        // When the actions do not fit beside the page's name, they move to
+        // a line of their own below it, whole, as in the narrow layout.
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(kit::SPACE_HALF)
+            .child(sidebar)
             .child(self.history_button(false, cx))
             .child(self.history_button(true, cx))
-            .when(chrome != ToolbarChrome::Client, |bar| {
-                let label = history_destination(&section.route());
-                bar.child(
-                    heading("toolbar-title", label)
-                        .aria_level(1)
-                        .min_w_0()
-                        .truncate()
-                        .tooltip(kit::title_tooltip(label)),
-                )
+            .child(
+                // The page's name keeps its width: it is a section's short
+                // name, and the actions after it wrap (or, narrower, move to
+                // their own row) before it would be cut. Left to shrink, it
+                // read "Meeti…" at Largest in a short window, and Search's
+                // disappeared.
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_baseline()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        heading("toolbar-title", label)
+                            .debug_selector(|| "toolbar-title".into())
+                            .aria_level(1)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .tooltip(kit::title_tooltip(label)),
+                    )
+                    .when(
+                        !compact_search && matches!(self.shown.route, Route::Today),
+                        |title| {
+                            title.child(
+                                text_line(
+                                    "toolbar-today-date",
+                                    Role::Label,
+                                    chrono::Local::now().format("%A %-d %B").to_string(),
+                                )
+                                .min_w_0()
+                                .truncate()
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                        },
+                    ),
+            )
+            .when(compact_search && search_in_navigation, |bar| {
+                bar.child(search_button())
             })
-            .when(search_collapsed && !self.search_expanded, |bar| {
-                bar.child(
-                    Button::new("toolbar-search")
-                        .icon(icons::SEARCH)
-                        .accessibility_label("Search meetings")
-                        .tooltip_with_action("Search meetings", &crate::menu::SearchMeetings, None)
-                        .ghost()
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(crate::menu::SearchMeetings), cx)
-                        }),
-                )
+            .when(wrap, |bar| bar.children(self.main_menu_control(cx)));
+        let end = div()
+            .id("toolbar-actions")
+            .debug_selector(|| "main-toolbar-actions".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::CONTROL_GAP)
+            .min_w_0()
+            .when(!compact_search, |end| {
+                end.child(self.search_field(true, cx))
             })
+            .when(compact_search && !search_in_navigation, |end| {
+                end.child(search_button())
+            })
+            .child(self.activity.render_toolbar(window, cx))
             .child(crate::views::library::LibraryToolbar {
                 library: self.library.clone(),
-                hide_import,
-                hide_search: search_collapsed,
-            });
-        if !crate::menu::has_global_menu_bar(self.host) {
-            let main = cx.weak_entity();
-            let open = self.main_menu.as_ref().map(|open| open.view.clone());
-            let mut popover = Popover::new("toolbar-main-menu")
-                .anchor(gpui::Anchor::TopRight)
-                .appearance(false)
-                .open(open.is_some())
-                .trigger(
-                    Button::new("toolbar-more")
-                        .icon(icons::MAIN_MENU)
-                        .ghost()
-                        .track_focus(&self.main_menu_focus)
-                        .accessibility_label("Main menu")
-                        .tooltip("Main menu (F10)"),
-                )
-                .on_open_change(move |open, window, cx| {
-                    let _ = main.update(cx, |this, cx| {
-                        if *open {
-                            this.open_main_menu(false, window, cx);
-                        } else {
-                            this.close_main_menu(window, cx);
-                        }
-                    });
-                });
-            if let Some(open) = open {
-                popover = popover
-                    .track_focus(&open.focus_handle(cx))
-                    .content(move |_, _, _| open.clone());
-            }
-            bar = bar.child(popover);
-        }
-        let bar = bar.when(!separate_recording_controls, |bar| {
-            bar.child(self.recording_control.clone())
-        });
+                hide_import: false,
+                hide_search: true,
+            })
+            .child(self.recording_control.clone())
+            .when(!wrap, |end| end.children(self.main_menu_control(cx)));
+        let (bar, extra) = if wrap {
+            (bar, Some(end))
+        } else {
+            (bar.child(end.max_w_full()), None)
+        };
         let navigation = if chrome == ToolbarChrome::Unified {
             gpui::component::TitleBar::new()
-                .h(gpui::rems(3.25))
+                .h_auto()
+                .min_h(gpui::rems(3.25))
+                .pr(kit::SPACE_4)
+                // When the actions take a line of their own below the
+                // page's name, room above and below for the focus rings.
+                .py(kit::SPACE_1)
+                .bg(brand::brand(cx).chrome)
                 .child(bar)
                 .into_any_element()
         } else {
@@ -1410,22 +1894,43 @@ impl MainWindow {
         };
         div()
             .id("main-toolbar")
+            .debug_selector(|| "main-toolbar".into())
             .role(Role::Toolbar)
             .aria_label("BroScribe controls")
             .track_focus(&self.toolbar_focus)
+            .tab_index(0)
+            .tab_group()
+            .flex_none()
+            .w_full()
             .flex()
             .flex_col()
-            .when(chrome == ToolbarChrome::Client, |bar| {
-                bar.flex_1().min_w_0()
+            .gap(kit::SPACE_1)
+            .bg(brand::brand(cx).chrome)
+            .when(chrome != ToolbarChrome::Unified, |bar| {
+                bar.px(kit::SPACE_4)
+                    .py(kit::SPACE_2)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
             })
-            .when(chrome != ToolbarChrome::Client, |bar| {
-                bar.flex_none().w_full()
-            })
-            .child(navigation)
-            .when(
-                separate_recording_controls && chrome != ToolbarChrome::Client,
-                |bar| bar.child(self.recording_toolbar_row()),
+            .child(
+                div()
+                    .debug_selector(|| "main-toolbar-navigation".into())
+                    .child(navigation),
             )
+            .children(extra.map(|actions| {
+                actions.when(chrome == ToolbarChrome::Unified, |row| {
+                    row.px(kit::SPACE_4).pb(kit::SPACE_1)
+                })
+            }))
+            .when(show_search_row, |toolbar| {
+                toolbar.child(
+                    div()
+                        .when(chrome == ToolbarChrome::Unified, |row| {
+                            row.px(kit::SPACE_4).pb(kit::SPACE_2)
+                        })
+                        .child(self.search_field(false, cx)),
+                )
+            })
             .into_any_element()
     }
 
@@ -1453,85 +1958,19 @@ impl MainWindow {
             )
     }
 
-    fn content(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let view = match &self.shown.route {
-            Route::Library { .. } | Route::LibraryPerson { .. } => {
-                // The meetings list is a card on the desk; the meeting beside
-                // it puts its own header on the desk and its content in a card.
-                let split = self.pane_layout != PaneLayout::Single;
-                let list = div()
-                    .id("library-desk")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .pl(kit::DESK_PADDING)
-                    .py(kit::DESK_PADDING)
-                    .map(|desk| {
-                        if split {
-                            desk.pr_2()
-                        } else {
-                            desk.pr(kit::DESK_PADDING)
-                        }
-                    })
-                    .child(
-                        kit::desk_card("library-card", cx)
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .child(self.library.clone()),
-                    )
-                    .into_any_element();
-                let detail = self.meeting.as_ref().map_or_else(
-                    || {
-                        kit::empty_state(
-                            "meeting-detail-empty",
-                            "No meeting selected",
-                            text_line(
-                                "meeting-detail-guidance",
-                                Role::Label,
-                                "Select a meeting to see its transcript and summary.",
-                            ),
-                            false,
-                            None,
-                            None,
-                            cx,
-                        )
-                        .into_any_element()
-                    },
-                    |(_, view)| view.clone().into_any_element(),
-                );
-                let detail = div()
-                    .id("meeting-detail-pane")
-                    .debug_selector(|| "main-detail-pane".into())
-                    .track_focus(&self.content_focus)
-                    .size_full()
-                    .child(detail);
-                Some(if self.pane_layout != PaneLayout::Single {
-                    content_split("library-split", list, detail.into_any_element(), window, cx)
-                } else if self.meeting.is_some() {
-                    detail.into_any_element()
-                } else {
-                    list
-                })
-            }
-            Route::People { .. } => self.people.clone().map(|v| v.into_any_element()),
-            Route::ReviewQueue => self.review.clone().map(|v| {
-                div()
-                    .id("review-content")
-                    .track_focus(&self.content_focus)
-                    .size_full()
-                    .child(v)
-                    .into_any_element()
-            }),
-        };
-        // `sync_route` runs before the repaint that shows a new route.
-        view.unwrap_or_else(|| {
-            div()
-                .id("main")
-                .role(Role::Main)
-                .flex_1()
-                .into_any_element()
-        })
+    fn content(&self, cx: &Context<Self>) -> AnyElement {
+        use crate::views::{actions, library, meeting, people, review, search, today};
+
+        match &self.shown.route {
+            Route::Actions => actions::Surface::render(&self.actions, cx),
+            Route::Search { .. } => search::Surface::render(&self.search, cx),
+            Route::Today => today::Surface::render(&self.today, cx),
+            Route::Meetings | Route::LibraryPerson { .. } => library::render(&self.library, cx),
+            Route::Meeting { .. } => meeting::render(self.meeting.as_ref().map(|(_, view)| view)),
+            Route::People { .. } => people::render(self.people.as_ref()),
+            Route::Review => review::render(self.review.as_ref()),
+            Route::Identify { .. } => review::render_identify(self.review.as_ref()),
+        }
     }
 
     fn processing_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1605,207 +2044,31 @@ impl MainWindow {
                 .into_any_element(),
         )
     }
-
-    fn processing_status(&self, cx: &Context<Self>) -> impl IntoElement {
-        use gpui::component::status_bar::StatusBar;
-        let running = &self.shown.running_jobs;
-        let mut status = StatusBar::new()
-            .text_role(TextRole::Caption)
-            .h(gpui::rems(1.75))
-            .py_0()
-            .overflow_hidden();
-        let downloads = self.state.read(cx).model_downloads();
-        if let Some(percent) = downloads.read(cx).percent() {
-            let download = downloads.clone();
-            status = status
-                .left(kit::status_line(
-                    "main-model-download",
-                    kit::StatusKind::Pending,
-                    format!("Downloading speech models · {}", format::percent(percent)),
-                    cx,
-                ))
-                .left(
-                    Button::new("main-model-download-cancel")
-                        .xsmall()
-                        .ghost()
-                        .label("Cancel")
-                        .disabled(downloads.read(cx).stopping())
-                        .on_click(move |_, _, cx| {
-                            download.update(cx, setup::ModelDownloads::cancel)
-                        }),
-                );
-        }
-        if let Some((position, total, run)) = self.imports.read(cx).progress() {
-            let words = if run.is_manifest() {
-                "The manifest’s meetings are queued.".to_owned()
-            } else {
-                format!(
-                    "Importing {position} of {total} · {}",
-                    file_label(&run.path)
-                )
-            };
-            status = status
-                .left(kit::status_line(
-                    "main-import-status",
-                    kit::StatusKind::Pending,
-                    words,
-                    cx,
-                ))
-                .left(
-                    Button::new("main-show-import")
-                        .label("Show")
-                        .xsmall()
-                        .ghost()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.go(Route::library(), cx);
-                            this.library
-                                .update(cx, |view, cx| view.focus_imports(window, cx));
-                        })),
-                );
-        }
-        if let Some(first) = running.first() {
-            status = status.left(job_status_line(first, true, cx));
-        }
-        if running.len() > 1 {
-            let all_jobs = running.clone();
-            status = status.left(
-                Popover::new("jobs-popover")
-                    .anchor(gpui::Anchor::BottomRight)
-                    .trigger(
-                        Button::new("jobs-more")
-                            .label(format!("+{} more", running.len() - 1))
-                            .xsmall()
-                            .ghost(),
-                    )
-                    .content(move |_, _, cx| {
-                        div()
-                            .id("jobs")
-                            .role(Role::Group)
-                            .aria_label("Background jobs")
-                            .max_w(gpui::rems(26.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(all_jobs.iter().map(|job| job_status_line(job, false, cx)))
-                    }),
-            );
-        }
-        if let Some(failure) = &self.shown.job_failure {
-            let id = failure.job_id.clone();
-            status = status.right(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1()
-                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(
-                        kit::status_line(
-                            "jobs-failure",
-                            kit::StatusKind::Failed,
-                            failure.text.clone(),
-                            cx,
-                        ),
-                    ))
-                    .when_some(failure.meeting.clone(), |row, id| {
-                        row.child(
-                            Button::new("jobs-failure-open")
-                                .label("Open meeting")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.go(Route::meeting(id.clone()), cx)
-                                })),
-                        )
-                    })
-                    .when(failure.needs_model, |row| {
-                        row.child(
-                            Button::new("jobs-failure-models")
-                                .label("Open model settings")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |_, cx| {
-                                        cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                                            crate::state::SettingsPage::Transcription,
-                                        )));
-                                    })
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("jobs-failure-dismiss")
-                            .label("Dismiss")
-                            .xsmall()
-                            .ghost()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |state, cx| {
-                                    state.dismiss_job_failure(id.clone(), cx);
-                                })
-                            })),
-                    ),
-            );
-        }
-        div()
-            .id("status-area")
-            .role(Role::Group)
-            .aria_label("Background jobs")
-            .debug_selector(|| "main-status-bar".into())
-            .track_focus(&self.status_focus)
-            .flex_none()
-            .child(status)
-    }
 }
 
-fn push_history(history: &mut VecDeque<Route>, route: Route) {
-    if history.back() != Some(&route) {
+fn push_history(history: &mut VecDeque<HistoryEntry>, entry: HistoryEntry) {
+    if history
+        .back()
+        .is_none_or(|previous| previous.route != entry.route)
+    {
         if history.len() == 50 {
             history.pop_front();
         }
-        history.push_back(route);
+        history.push_back(entry);
     }
 }
 
 fn history_destination(route: &Route) -> &'static str {
     match route {
-        Route::Library { selected: None } | Route::LibraryPerson { .. } => "Library",
-        Route::ReviewQueue => "Review queue",
+        Route::Today => "Today",
+        Route::Meetings | Route::LibraryPerson { .. } => "Meetings",
+        Route::Meeting { .. } => "the meeting",
         Route::People { .. } => "People",
-        Route::Library { selected: Some(_) } => "the meeting",
+        Route::Review => "Review",
+        Route::Identify { .. } => "Identify voices",
+        Route::Search { .. } => "Search",
+        Route::Actions => "Actions",
     }
-}
-
-/// The Library and People share the same saved list width, in Standard points.
-pub(crate) fn content_split(
-    id: &'static str,
-    list: AnyElement,
-    detail: AnyElement,
-    window: &Window,
-    cx: &App,
-) -> AnyElement {
-    let scale = f32::from(window.rem_size()) / 16.;
-    let (_, _, saved_width) = crate::ui_state::main_panes(cx);
-    h_resizable((id, f32::from(window.rem_size()).to_bits() as u64))
-        .child(
-            resizable_panel()
-                .size(px(saved_width
-                    .unwrap_or(LIST_WIDTH)
-                    .clamp(LIST_MIN_WIDTH, LIST_MAX_WIDTH)
-                    * scale))
-                .size_range(px(LIST_MIN_WIDTH * scale)..px(LIST_MAX_WIDTH * scale))
-                .fixed()
-                .child(list),
-        )
-        .child(
-            resizable_panel()
-                .size_range(px(420. * scale)..px(f32::MAX))
-                .child(detail),
-        )
-        .on_resize(move |state, _, cx| {
-            if let Some(width) = state.read(cx).sizes().first() {
-                crate::ui_state::remember_library_width(f32::from(*width) / scale, cx);
-            }
-        })
-        .into_any_element()
 }
 
 /// Reads the saved settings again on the background executor and gives them
@@ -1918,144 +2181,54 @@ fn saved_reading_size(state: &Entity<AppState>, cx: &App) -> ReadingSize {
     state.read(cx).config().appearance.reading_size
 }
 
-/// What the footer calls a job of `kind`: the core's label, naming the
-/// template of a template job the user started from here (progress events
-/// carry only the kind).
-pub fn job_label(state: &AppState, job_id: &str, kind: Option<&str>) -> String {
-    let Some(kind) = kind else {
-        return "Background job".to_owned();
-    };
-    let input = match state.generations().template_name(job_id) {
-        Some(name) => serde_json::json!({ "template_name": name }),
-        None => serde_json::Value::Null,
-    };
-    kind_label(kind, &input)
-}
-
-fn failed_job_text(state: &AppState, failed: &FailedJob) -> String {
-    let label = job_label(state, &failed.job_id, failed.kind.as_deref());
-    let title = failed
-        .meeting_id
-        .as_ref()
-        .and_then(|id| state.job_meeting_title(id));
-    let what = match title {
-        Some(title) if label != "Background job" => {
-            let subject = match failed.kind.as_deref() {
-                Some(broscribe_core::queue::ENRICH_KIND) => "generating the summary".into(),
-                _ => {
-                    let mut label = label;
-                    if let Some(first) = label.get_mut(..1) {
-                        first.make_ascii_lowercase();
-                    }
-                    label
-                }
-            };
-            format!("Couldn't finish {subject} for “{title}”.")
-        }
-        _ => "Couldn't finish a background job.".to_owned(),
-    };
-    let error = failed.message.as_deref().and_then(stored_error);
-    let cause = error
-        .as_ref()
-        .map(core_user_text)
-        .unwrap_or_else(|| "Something went wrong.".into());
-    failure_text(&what, &cause, "")
-}
-
-/// The bar shows running jobs only. A job's key follows it when a different
-/// job finishes, and progress numbers have their own non-live node.
-fn running_jobs(state: &AppState) -> Vec<JobLine> {
-    let jobs = state.jobs();
-    let mut lines: Vec<_> = jobs
-        .active
-        .iter()
-        .map(|job| {
-            let mut text = job_label(state, &job.job_id, job.kind.as_deref());
-            if let Some(title) = job
-                .meeting_id
-                .as_ref()
-                .and_then(|id| state.job_meeting_title(id))
-            {
-                text.push_str(" · ");
-                text.push_str(title);
-            }
-            let counting = job.kind.as_deref() == Some(REIDENTIFY_KIND);
-            let counts = job.message.clone().filter(|_| counting);
-            if let Some(message) = job
-                .message
-                .as_deref()
-                .filter(|message| !counting && !message.trim().is_empty())
-            {
-                text.push_str(" · ");
-                text.push_str(message.trim());
-            }
-            let percent = job.fraction.and_then(format::progress_value);
-            if !counting && percent.is_none() && !text.contains(" · ") {
-                text.push('…');
-            }
-            JobLine {
-                id: format!("jobs-active-{}", job.job_id).into(),
-                text,
-                counts,
-                percent,
-            }
-        })
-        .collect();
-    if jobs.worker == WorkerState::Running && lines.is_empty() {
-        lines.push(JobLine {
-            id: "jobs-worker-working".into(),
-            text: "Starting background jobs…".into(),
-            counts: None,
-            percent: None,
-        });
-    }
-    lines
-}
-
-fn job_status_line(item: &JobLine, one_line: bool, cx: &App) -> Div {
-    let kind = kit::StatusKind::Pending;
-    let status = kit::status_without_wait_clock(item.id.clone(), kind, item.text.clone(), cx);
-    div()
-        .flex()
-        .when_else(
-            one_line,
-            |row| row.min_w_0().overflow_hidden().whitespace_nowrap(),
-            |row| row.flex_wrap(),
-        )
-        .items_center()
-        .gap_1()
-        .child(status)
-        .when_some(item.counts.as_deref(), |el, counts| {
-            el.child(tabular(text_line(
-                SharedString::from(format!("{}-counts", item.id)),
-                Role::Label,
-                format!("· {counts}"),
-            )))
-        })
-        .when_some(item.percent, |el, percent| {
-            el.child(tabular(text_line(
-                format!("{}-detail", item.id),
-                Role::Label,
-                format!("· {}", format::percent(percent)),
-            )))
-        })
-}
-
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Reading the modal state here schedules a redraw when it closes.
+        // Wait to change routes as well, so the existing dialog can finish.
+        if !self.retry_confirmations.is_empty() && !window.has_active_dialog(cx) {
+            let this = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if window.has_active_dialog(cx) {
+                        return;
+                    }
+                    let Some((id, plan)) = this.retry_confirmations.front().cloned() else {
+                        return;
+                    };
+                    if this.state.read(cx).route().selected_meeting() != Some(&id) {
+                        if this
+                            .meeting
+                            .as_ref()
+                            .is_some_and(|(_, view)| view.read(cx).write_in_flight())
+                        {
+                            return;
+                        }
+                        this.state
+                            .update(cx, |state, cx| state.open_meeting(id, cx));
+                    }
+                    this.sync_route(window, cx);
+                    // Presentation is synchronous. Leave the head in place
+                    // while the meeting is loading or has a write in flight.
+                    if let Some((_, meeting)) = &this.meeting
+                        && meeting.update(cx, |view, cx| {
+                            if let Some(plan) = &plan {
+                                view.confirm_recording_retry(plan, window, cx)
+                            } else {
+                                view.confirm_meeting_retry(window, cx)
+                            }
+                        })
+                    {
+                        this.retry_confirmations.pop_front();
+                        cx.notify();
+                    }
+                });
+            });
+        }
         // Reading size can change without a window resize.
         self.sync_pane_layout(window, cx);
         self.publish_menu(window, cx);
         let narrow = self.pane_layout != PaneLayout::Wide;
-        let (_, saved_sidebar, _) = crate::ui_state::main_panes(cx);
-        // Persist widths in Standard points so an existing layout follows
-        // Reading size without changing the remembered proportions.
-        let scale = f32::from(window.rem_size()) / 16.;
-        let scaled = move |points| px(points * scale);
-        let sidebar_width = scaled(saved_sidebar.unwrap_or(SIDEBAR_WIDTH).clamp(180., 280.));
-        self.library.update(cx, |library, cx| {
-            library.set_compact(self.pane_layout != PaneLayout::Single, cx)
-        });
+        let navigation = self.shows_navigation();
         // A platform drag end invalidates the window even when the pointer is
         // no longer over a hitbox (for example, another app took the drag).
         if self.import_drop.is_some() && !cx.has_active_drag() {
@@ -2063,114 +2236,115 @@ impl Render for MainWindow {
             self.import_drag_paths.clear();
         }
         let theme = cx.theme();
-        let content = self.content(window, cx);
-        let body = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .h_full()
-            .min_w_0()
-            .children(self.processing_notice(cx))
-            .child(
-                div()
-                    .id("content-area")
-                    .when(
-                        self.pane_layout == PaneLayout::Single && self.meeting.is_some(),
-                        |area| area.role(Role::Main).aria_label("Library"),
-                    )
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(content)
-                    .when_some(self.import_drop, |area, accepted| {
-                        area.child(
-                            div()
-                                .absolute()
-                                .inset_2()
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_1()
-                                        .p_4()
-                                        .rounded_lg()
-                                        .border_2()
-                                        .border_color(theme.foreground)
-                                        .bg(theme.popover)
-                                        .child(if accepted {
-                                            text_line(
-                                                "drop-hint-title",
-                                                Role::Status,
-                                                "Drop to import",
-                                            )
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        } else {
-                                            kit::status_line(
-                                                "drop-hint-title",
-                                                kit::StatusKind::Failed,
-                                                "BroScribe can't import these files.",
-                                                cx,
-                                            )
-                                        })
-                                        .when(accepted, |card| {
-                                            card.child(
-                                                text_line(
-                                                    "drop-hint-body",
-                                                    Role::Label,
-                                                    "Recordings, folders or an import manifest",
-                                                )
-                                                .text_role(TextRole::Label)
-                                                .text_color(theme.muted_foreground),
-                                            )
-                                        }),
-                                ),
-                        )
-                    }),
-            )
-            .child(self.processing_status(cx));
-        let panes = if !narrow && self.show_sidebar(false) {
-            h_resizable(("main-panes", f32::from(window.rem_size()).to_bits() as u64))
-                .child(
-                    resizable_panel()
-                        .size(sidebar_width)
-                        .size_range(scaled(180.)..scaled(280.))
-                        .fixed()
-                        .child(self.sidebar(window, cx)),
-                )
-                .child(resizable_panel().child(body))
-                .on_resize(move |state, _, cx| {
-                    if let Some(width) = state.read(cx).sizes().first() {
-                        crate::ui_state::remember_sidebar_width(f32::from(*width) / scale, cx);
-                    }
-                })
-                .into_any_element()
-        } else {
+        let content = self.content(cx);
+        let body = div().flex().flex_col().w_full().h_full().min_w_0().child(
             div()
-                .id("main-content-with-sidebar-overlay")
+                .id("content-area")
+                .track_focus(&self.content_focus)
+                .tab_index(3)
+                .tab_group()
+                .when(self.meeting.is_some(), |area| {
+                    area.role(Role::Main).aria_label("Meeting")
+                })
+                .when(
+                    matches!(self.shown.route, Route::Today | Route::Actions),
+                    |area| {
+                        area.role(Role::Main)
+                            .aria_label(history_destination(&self.shown.route))
+                    },
+                )
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
                 .relative()
-                .size_full()
-                .child(body)
-                .when(narrow && self.sidebar_open_narrow, |body| {
-                    body.child(
+                .child(content)
+                .when_some(self.import_drop, |area, accepted| {
+                    area.child(
                         div()
-                            .id("sidebar-overlay")
                             .absolute()
-                            .top_0()
-                            .left_0()
-                            .bottom_0()
-                            .w(sidebar_width)
+                            .inset_2()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_4()
+                                    .rounded_lg()
+                                    .border_2()
+                                    .border_color(theme.foreground)
+                                    .bg(theme.popover)
+                                    .child(if accepted {
+                                        text_line("drop-hint-title", Role::Status, "Drop to import")
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    } else {
+                                        kit::status_line(
+                                            "drop-hint-title",
+                                            kit::StatusKind::Failed,
+                                            "BroScribe can't import these files.",
+                                            cx,
+                                        )
+                                    })
+                                    .when(accepted, |card| {
+                                        card.child(
+                                            text_line(
+                                                "drop-hint-body",
+                                                Role::Label,
+                                                "Recordings, folders or an import manifest",
+                                            )
+                                            .text_role(TextRole::Label)
+                                            .text_color(theme.muted_foreground),
+                                        )
+                                    }),
+                            ),
+                    )
+                }),
+        );
+        let sidebar = (navigation && self.show_sidebar(narrow)).then(|| {
+            div()
+                .id("sidebar-pane")
+                .flex_none()
+                .h_full()
+                .w(SIDEBAR_WIDTH)
+                .max_w_full()
+                .child(self.sidebar(window, cx))
+        });
+        let panes = div()
+            .id("main-panes")
+            .relative()
+            .size_full()
+            .flex()
+            // Keep the sidebar before the content in focus order, including as an overlay.
+            .when(!narrow, |panes| panes.children(sidebar))
+            .child(div().flex_1().min_w_0().min_h_0().child(body));
+        let panes = panes.when(navigation && narrow && self.sidebar_open_narrow, |panes| {
+            panes.child(
+                div()
+                    .id("sidebar-overlay")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        if event.position().x >= window.rem_size() * 12.5 {
+                            this.close_sidebar_overlay(window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .id("sidebar-overlay-panel")
+                            .h_full()
+                            .w(SIDEBAR_WIDTH)
+                            .max_w_full()
+                            .occlude()
                             .shadow_lg()
                             .child(self.sidebar(window, cx)),
-                    )
-                })
-                .into_any_element()
-        };
+                    ),
+            )
+        });
         let shell = div()
             .id("main-window")
             .text_role(TextRole::Body)
@@ -2179,11 +2353,15 @@ impl Render for MainWindow {
             .min_h_0()
             .flex()
             .flex_row()
-            .bg(theme.background)
+            .bg(brand::brand(cx).chrome)
             .text_color(theme.foreground)
             .child(panes);
         let chrome = ToolbarChrome::for_window(self.host, chrome::client_decorated(window));
-        let toolbar = self.toolbar(narrow, chrome, window, cx);
+        let toolbar = if navigation {
+            self.toolbar(narrow, chrome, window, cx)
+        } else {
+            self.identify_toolbar(chrome, window, cx)
+        };
         use crate::menu::*;
         let layout = div()
             .size_full()
@@ -2266,6 +2444,29 @@ impl Render for MainWindow {
                 cx,
                 |view, _, cx| view.copy_summary(cx),
             ))
+            .on_action(Self::meeting_command::<crate::menu::IdentifyMeetingVoices>(
+                cx,
+                |view, _, cx| view.identify_meeting_voices(cx),
+            ))
+            .on_action(Self::meeting_command::<crate::menu::RetranscribeMeeting>(
+                cx,
+                MeetingView::offer_transcribe_again,
+            ))
+            .on_action(Self::meeting_command::<crate::menu::PreviousMeeting>(
+                cx,
+                |view, _, cx| view.open_neighbour(false, cx),
+            ))
+            .on_action(Self::meeting_command::<crate::menu::NextMeeting>(
+                cx,
+                |view, _, cx| view.open_neighbour(true, cx),
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::menu::ShowActionItems, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.navigate(Route::Actions, cx));
+                    cx.stop_propagation();
+                }),
+            )
             .on_action(Self::meeting_command::<DeleteMeeting>(
                 cx,
                 MeetingView::present_delete,
@@ -2301,31 +2502,37 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::FindInView, window, cx| {
-                    if matches!(this.shown.route, Route::People { .. })
+                    if matches!(this.shown.route, Route::Actions) {
+                        this.actions.focus_words(window, cx);
+                    } else if matches!(this.shown.route, Route::People { .. })
                         && let Some(people) = &this.people
                     {
                         people.update(cx, |people, cx| people.focus_search(window, cx));
-                    } else if this
-                        .library
-                        .read(cx)
-                        .focus_handle(cx)
-                        .contains_focused(window, cx)
-                    {
-                        this.focus_library_search(window, cx);
                     } else if let Some((_, meeting)) = &this.meeting {
                         meeting.update(cx, |view, cx| view.open_find(window, cx));
                     } else if matches!(
                         this.shown.route,
-                        Route::Library { .. } | Route::LibraryPerson { .. }
+                        Route::Meetings | Route::LibraryPerson { .. } | Route::Search { .. }
                     ) {
-                        this.focus_library_search(window, cx);
+                        this.focus_toolbar_search(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &gpui::component::input::Undo, window, cx| {
+                    if matches!(this.shown.route, Route::Actions)
+                        && let Some(generation) = this.actions.undo_generation(cx)
+                        && !window.has_focused_input(cx)
+                    {
+                        this.actions.undo_shown(generation, window, cx);
+                    } else {
+                        cx.propagate();
                     }
                 }),
             )
             .on_action(
                 cx.listener(|this, _: &crate::menu::SearchMeetings, window, cx| {
-                    this.go(Route::library(), cx);
-                    this.focus_library_search(window, cx);
+                    this.focus_toolbar_search(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -2352,7 +2559,18 @@ impl Render for MainWindow {
             )
             .on_action(
                 cx.listener(move |this, _: &crate::menu::ToggleSidebar, window, cx| {
-                    this.toggle_sidebar(narrow, window, cx);
+                    if this.shows_navigation() {
+                        this.toggle_sidebar(narrow, window, cx);
+                    } else {
+                        this.identify_navigation = true;
+                        if this.show_sidebar(narrow) {
+                            let focus = this.sidebar_rows[this.sidebar_cursor].clone();
+                            window.on_next_frame(move |window, cx| focus.focus(window, cx));
+                            cx.notify();
+                        } else {
+                            this.toggle_sidebar(narrow, window, cx);
+                        }
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -2387,71 +2605,192 @@ impl Render for MainWindow {
                     window.prevent_default();
                     return;
                 }
-                if event.keystroke.key == "escape" && this.main_menu.is_none() {
-                    if this.sidebar_open_narrow {
-                        this.toggle_sidebar(true, window, cx);
-                        this.sidebar_toggle_focus.focus(window, cx);
-                        cx.stop_propagation();
-                        window.prevent_default();
-                    } else if this.search_expanded
-                        && !this.library.read(cx).search_has_focus(window, cx)
-                        && !this
-                            .library
-                            .read(cx)
-                            .focus_handle(cx)
-                            .contains_focused(window, cx)
-                    {
-                        this.search_expanded = false;
-                        cx.notify();
-                    }
+                if event.keystroke.key == "escape"
+                    && this.main_menu.is_none()
+                    && this.shows_navigation()
+                    && this.sidebar_open_narrow
+                {
+                    this.close_sidebar_overlay(window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
                 }
             }));
-        let body =
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .when(
-                    chrome == ToolbarChrome::Client && Self::recording_controls_need_row(window),
-                    |body| body.child(self.recording_toolbar_row()),
-                )
-                .when(
-                    Self::search_is_compact(window) && self.search_expanded,
-                    |body| {
-                        body.child(div().px_3().py_1().child(
-                            crate::views::library::LibraryToolbar {
-                                library: self.library.clone(),
-                                hide_import: true,
-                                hide_search: false,
-                            },
-                        ))
-                    },
-                )
-                .child(crate::views::update::UpdateBanner(
-                    crate::views::update::UpdateView::shared(&self.state, cx),
-                ))
-                .when_some(self.tray_notice, |shell, (id, text)| {
-                    shell.child(
-                        kit::banner(id, kit::StatusKind::Info, Role::Note, text, cx).child(
-                            Button::new("dismiss-tray-notice")
+        // On a short desk, reserve the height of one large action and its
+        // focus ring for notices, and give the rest to the page below them.
+        let height = window.viewport_size().height;
+        let rem = window.rem_size();
+        let banner_height = if height < rem * 30. {
+            kit::CONTROL_LG.to_pixels(rem) + 2. * kit::RING_OUTSET
+        } else {
+            height / 3.
+        };
+        let (recording_banner, recording_controls) =
+            self.recording_banners.read(cx).banner_presence(cx);
+        let update_banner = crate::views::update::UpdateView::shared(&self.state, cx)
+            .read(cx)
+            .banner_state(cx);
+        // Per the scroll-region rules, an area with controls never becomes a
+        // stop itself; when banners are text-only, it is a named text region.
+        let banner_controls = !self.recording_confirmation_results.is_empty()
+            || self.command_notice.is_some()
+            || recording_controls
+            || self.shown.setup_progress.is_some()
+            || update_banner
+                .as_ref()
+                .is_some_and(crate::views::update::UpdateBannerState::has_controls)
+            || self.library_index_banner.has_controls()
+            || self.shown.worker_notice.is_some()
+            || self.tray_notice.is_some();
+        let has_banners = banner_controls
+            || recording_banner
+            || update_banner.is_some()
+            || self.library_index_banner.is_shown();
+        let body = self
+            .activity
+            .track_content(div(), cx)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                kit::scroll_y("app-banners")
+                    .debug_selector(|| "app-banners".into())
+                    .when(!banner_controls, |el| el.text_region("Notices"))
+                    // Room for the focus ring the text region paints outside its edge.
+                    .when(!banner_controls && has_banners, |el| el.m(kit::RING_OUTSET))
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .max_h(banner_height)
+                    .when_some(
+                        self.recording_confirmation_results.front().cloned(),
+                        |shell, (title, result)| {
+                            let dismiss = Button::new("dismiss-meeting-write-result")
                                 .label("Dismiss")
                                 .ghost()
-                                .self_start()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.tray_notice = None;
+                                    this.recording_confirmation_results.pop_front();
                                     cx.notify();
-                                })),
-                        ),
+                                }));
+                            let copy = result.details.map(|details| {
+                                Button::new("copy-meeting-write-result")
+                                    .label("Copy details")
+                                    .ghost()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            details.clone(),
+                                        ));
+                                    })
+                                    .into_any_element()
+                            });
+                            shell.child(kit::app_banner(
+                                "meeting-write-result",
+                                result.kind,
+                                title,
+                                result.words,
+                                std::iter::once(dismiss.into_any_element()).chain(copy),
+                                cx,
+                            ))
+                        },
                     )
-                })
-                .child(shell);
+                    .when_some(self.command_notice.clone(), |shell, (title, detail)| {
+                        shell.child(
+                            kit::app_banner(
+                                "command-notice",
+                                kit::StatusKind::Failed,
+                                title,
+                                detail,
+                                [Button::new("dismiss-command-notice")
+                                    .label("Dismiss")
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.command_notice = None;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()],
+                                cx,
+                            )
+                            .id("command-notice-banner")
+                            // Leave room either side for floating Recording controls.
+                            .max_w(gpui::rems(32.))
+                            .mx_auto()
+                            .debug_selector(|| "command-notice-banner".into()),
+                        )
+                    })
+                    .child(self.recording_banners.clone())
+                    .when_some(self.shown.setup_progress, |el, completed| {
+                        el.child(
+                            kit::banner(
+                                "setup-banner",
+                                kit::StatusKind::Attention,
+                                Role::Status,
+                                format!(
+                                    "Setup unfinished · {completed} of {} essentials completed",
+                                    setup::ESSENTIAL_SETUP_COUNT
+                                ),
+                                cx,
+                            )
+                            .child(
+                                Button::new("finish-setup")
+                                    .label("Finish setup")
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(error) =
+                                        setup_window::show(&this.state, &this.deps, cx)
+                                    {
+                                        tracing::error!(%error, "cannot open the setup assistant");
+                                    }
+                                })),
+                            ),
+                        )
+                    })
+                    .child(crate::views::update::UpdateBanner(
+                        crate::views::update::UpdateView::shared(&self.state, cx),
+                    ))
+                    .child(crate::views::library::IndexBanner(self.library.clone()))
+                    .children(self.processing_notice(cx))
+                    .when_some(self.tray_notice, |shell, (id, text)| {
+                        shell.child(
+                            kit::banner(id, kit::StatusKind::Info, Role::Note, text, cx).child(
+                                Button::new("dismiss-tray-notice")
+                                    .label("Dismiss")
+                                    .ghost()
+                                    .self_start()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.tray_notice = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
+                    .map(|banners| {
+                        div()
+                            .tab_index(1)
+                            .tab_stop(false)
+                            .tab_group()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .child(banners)
+                    }),
+            )
+            .child(shell);
         if chrome == ToolbarChrome::Client {
-            layout.child(chrome::with_toolbar(
-                history_destination(&crate::ui_state::Section::of(&self.shown.route).route())
-                    .into(),
-                toolbar,
-                body,
+            layout.child(chrome::framed(
+                windows::title_for(
+                    self.host,
+                    &self.meeting.as_ref().map_or_else(
+                        || history_destination(&self.shown.route).into(),
+                        |(_, view)| view.read(cx).window_title(),
+                    ),
+                ),
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(body),
+                window,
             ))
         } else {
             layout.child(toolbar).child(body)
@@ -2530,14 +2869,12 @@ impl Render for StartupErrorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let path = self.failure.path.clone();
-        let view = div()
-            .id("startup-error")
+        let view = kit::scroll_y("startup-error")
             .key_context(keymap::STARTUP_ERROR)
             .text_role(TextRole::Body)
             .role(Role::Main)
             .aria_label("BroScribe startup problem")
             .size_full()
-            .overflow_y_scroll()
             .p_4()
             .flex()
             .flex_col()
@@ -2657,13 +2994,11 @@ impl Render for MaintenanceView {
         const RESUME: &str = "To leave maintenance mode, quit BroScribe and BroScribe Agent, then run this command for this data folder:";
         const COMMAND: &str = "broscribe maintenance disable";
         let folder: SharedString = format!("Data folder: {}", self.data_dir.display()).into();
-        let view = div()
-            .id("maintenance")
+        let view = kit::scroll_y("maintenance")
             .text_role(TextRole::Body)
             .role(Role::Main)
             .aria_label("BroScribe maintenance")
             .size_full()
-            .overflow_y_scroll()
             .p_4()
             .flex()
             .flex_col()
@@ -2786,12 +3121,10 @@ impl AlreadyRunningView {
 
 impl Render for AlreadyRunningView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = div()
-            .id("already-running")
+        let view = kit::scroll_y("already-running")
             .role(Role::Main)
             .aria_label(ALREADY_RUNNING_TITLE)
             .size_full()
-            .overflow_y_scroll()
             .p_4()
             .flex()
             .flex_col()
@@ -2964,6 +3297,7 @@ fn open_main_window_with_focus(
     let mut options = main_window_options(cx);
     options.focus = focus;
     let handle = cx.open_window(options, |window, cx| {
+        windows::register_close_guard(window, cx, crate::views::people::prepare_to_close);
         theme::follow_appearance(window, cx);
         let view = cx.new(|cx| MainWindow::new(main_state, main_deps, window, cx));
         if focus {
@@ -3031,7 +3365,7 @@ fn main_window_options(cx: &App) -> WindowOptions {
         window_min_size: Some(windows::px_size(windows::MAIN_MIN)),
         app_owns_titlebar_drag: unified,
         titlebar: Some(TitlebarOptions {
-            title: Some(windows::title("Library").into()),
+            title: Some(windows::title("Meetings").into()),
             appears_transparent: unified,
             traffic_light_position: unified.then(|| gpui::point(px(20.), px(18.))),
         }),
@@ -3089,8 +3423,7 @@ pub fn main_window_command(
             };
             view.update(cx, |this, cx| match command {
                 AppCommand::Search => {
-                    this.go(Route::library(), cx);
-                    this.focus_library_search(window, cx);
+                    this.focus_toolbar_search(window, cx);
                 }
                 AppCommand::Import { folder } if !window.has_active_dialog(cx) => {
                     this.library.update(cx, |library, cx| {
@@ -3101,27 +3434,35 @@ pub fn main_window_command(
                         }
                     });
                 }
-                AppCommand::Library | AppCommand::ReviewQueue | AppCommand::People => {
-                    let index = match command {
-                        AppCommand::Library => 0,
-                        AppCommand::ReviewQueue => 1,
-                        _ => 2,
+                AppCommand::ActionItems => this
+                    .state
+                    .update(cx, |state, cx| state.navigate(Route::Actions, cx)),
+                AppCommand::Today
+                | AppCommand::Library
+                | AppCommand::ReviewQueue
+                | AppCommand::People => {
+                    let place = match command {
+                        AppCommand::Today => SidebarPlace::Today,
+                        AppCommand::Library => SidebarPlace::Meetings,
+                        AppCommand::ReviewQueue => SidebarPlace::Review,
+                        _ => SidebarPlace::People,
                     };
-                    this.choose_section(index, false, window, cx);
+                    this.choose_section(place as usize, false, window, cx);
                     let view = cx.weak_entity();
                     window.on_next_frame(move |window, cx| {
-                        let _ = view.update(cx, |this, cx| match index {
-                            0 => this.focus_on_open(window, cx),
-                            1 => {
+                        let _ = view.update(cx, |this, cx| match place {
+                            SidebarPlace::Meetings => this.focus_on_open(window, cx),
+                            SidebarPlace::Review => {
                                 if let Some(review) = &this.review {
                                     review.focus_handle(cx).focus(window, cx);
                                 }
                             }
-                            _ => {
+                            SidebarPlace::People => {
                                 if let Some(people) = &this.people {
                                     people.focus_handle(cx).focus(window, cx);
                                 }
                             }
+                            SidebarPlace::Today => this.content_focus.focus(window, cx),
                         });
                     });
                 }
@@ -3573,6 +3914,10 @@ pub(crate) mod a11y_tree {
         pub level: Option<u64>,
         /// The actions it supports (`Debug` of `accesskit::Action`).
         pub actions: Vec<String>,
+        /// Its place in its set as handed to AccessKit (from 0), and the
+        /// set's size.
+        pub position_in_set: Option<u64>,
+        pub size_of_set: Option<u64>,
         pub parent: Option<usize>,
         pub children: Vec<usize>,
     }
@@ -3617,6 +3962,19 @@ pub(crate) mod a11y_tree {
     }
 
     impl Tree {
+        pub(crate) fn assert_button_label(&self, id: &str, visible_label: &str) -> &Node {
+            let node = &self.nodes[self.find(id)];
+            assert_eq!(node.role, "Button", "{id}");
+            assert!(
+                node.name
+                    .to_lowercase()
+                    .contains(&visible_label.to_lowercase()),
+                "{id}: accessible name {:?} must include the visible label {visible_label:?}",
+                node.name
+            );
+            node
+        }
+
         pub(crate) fn assert_title(&self, expected: &str) {
             let titles: Vec<_> = self
                 .nodes
@@ -3661,6 +4019,8 @@ pub(crate) mod a11y_tree {
                             .flatten()
                             .filter_map(|action| action.as_str().map(str::to_owned))
                             .collect(),
+                        position_in_set: aria["position_in_set"].as_u64(),
+                        size_of_set: aria["size_of_set"].as_u64(),
                         parent: None,
                         children: Vec::new(),
                     }
@@ -3681,6 +4041,108 @@ pub(crate) mod a11y_tree {
         pub(crate) fn all(&self, id: &str) -> Vec<usize> {
             (0..self.nodes.len())
                 .filter(|&ix| self.nodes[ix].element_id.as_deref() == Some(id))
+                .collect()
+        }
+
+        /// The set the container `id` owns, as a screen reader on Linux or
+        /// Windows hears it: AccessKit's adapters add 1 to an item's
+        /// position and read the set's size from the container. The
+        /// container has `count`; every item under it is at a place from 0
+        /// below `count`, no two alike; the drawn ones are `drawn`
+        /// (`None`: all of them, `0..count`).
+        pub(crate) fn assert_set(&self, id: &str, count: u64, drawn: Option<std::ops::Range<u64>>) {
+            let list = self.find(id);
+            assert_eq!(
+                self.nodes[list].size_of_set,
+                Some(count),
+                "{id}: the set's size"
+            );
+            let mut places: Vec<u64> = self
+                .subtree(list)
+                .into_iter()
+                .filter(|&ix| ix != list)
+                .filter_map(|ix| self.nodes[ix].position_in_set)
+                .collect();
+            places.sort_unstable();
+            let expected: Vec<u64> = drawn.unwrap_or(0..count).collect();
+            assert_eq!(places, expected, "{id}: the items' places, from 0");
+        }
+
+        /// The open menu named `name` as a screen reader hears it, and its
+        /// commands' names in order (round 16). Every open menu is named;
+        /// this one's commands are named, placed from 0 in order, and the
+        /// menu has their count; a line between groups is a separator,
+        /// (AccessKit's `Splitter`, read as a separator on Linux and
+        /// Windows), never a command with no name. A submenu is its own menu.
+        pub(crate) fn assert_menu(&self, name: &str) -> Vec<String> {
+            const ITEMS: &[&str] = &["MenuItem", "MenuItemCheckBox", "MenuItemRadio"];
+            let menus: Vec<usize> = (0..self.nodes.len())
+                .filter(|&ix| self.nodes[ix].role == "Menu")
+                .collect();
+            for &menu in &menus {
+                assert!(
+                    !self.nodes[menu].name.trim().is_empty(),
+                    "an open menu has no accessible name: {self:?}"
+                );
+            }
+            let menu = *menus
+                .iter()
+                .find(|&&menu| self.nodes[menu].name == name)
+                .unwrap_or_else(|| {
+                    let names: Vec<_> = menus.iter().map(|&m| &self.nodes[m].name).collect();
+                    panic!("no open menu named {name:?}; open menus: {names:?}")
+                });
+            // The menu's own entries in reading order, not a submenu's.
+            let mut entries = Vec::new();
+            let mut stack: Vec<usize> = self.nodes[menu].children.iter().rev().copied().collect();
+            while let Some(ix) = stack.pop() {
+                let node = &self.nodes[ix];
+                if ITEMS.contains(&node.role.as_str()) || node.role == "Splitter" {
+                    entries.push(ix);
+                } else if node.role != "Menu" {
+                    stack.extend(node.children.iter().rev());
+                }
+            }
+            let items: Vec<usize> = entries
+                .iter()
+                .copied()
+                .filter(|&ix| ITEMS.contains(&self.nodes[ix].role.as_str()))
+                .collect();
+            let count = items.len() as u64;
+            assert_eq!(
+                self.nodes[menu].size_of_set,
+                Some(count),
+                "menu {name:?}: the menu holds its commands' count"
+            );
+            for (place, &ix) in items.iter().enumerate() {
+                let node = &self.nodes[ix];
+                assert!(
+                    !node.name.trim().is_empty(),
+                    "menu {name:?}: command {place} has no accessible name ({:?})",
+                    node.element_id
+                );
+                assert_eq!(
+                    node.position_in_set,
+                    Some(place as u64),
+                    "menu {name:?}: {:?} is placed from 0 in order",
+                    node.name
+                );
+            }
+            for &ix in &menus {
+                for n in self.subtree(ix) {
+                    let node = &self.nodes[n];
+                    assert!(
+                        !(ITEMS.contains(&node.role.as_str()) && node.name.trim().is_empty()),
+                        "menu {:?}: a {} with no name ({:?}): a line between groups is a separator (AccessKit Splitter)",
+                        self.nodes[ix].name,
+                        node.role,
+                        node.element_id
+                    );
+                }
+            }
+            items
+                .into_iter()
+                .map(|ix| self.nodes[ix].name.clone())
                 .collect()
         }
 
@@ -4134,6 +4596,8 @@ pub(crate) mod spoken_log {
 #[cfg(test)]
 mod tests {
     mod copy_gates;
+    #[path = "../../views/search/shell_tests.rs"]
+    mod search_tests;
 
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -4146,6 +4610,7 @@ mod tests {
 
     use super::*;
 
+    use crate::views::activity::{failed_job_text, job_label};
     use crate::views::setup::ASSISTANT_DONE;
 
     #[gpui::test]
@@ -4180,7 +4645,7 @@ mod tests {
                 this.meeting_view().unwrap().downgrade()
             })
             .unwrap();
-        state.update(cx, |s, cx| s.navigate(Route::library(), cx));
+        state.update(cx, |s, cx| s.navigate(Route::Meetings, cx));
         cx.run_until_parked();
         window
             .update(cx, |this, _, _| assert!(this.meeting_view().is_none()))
@@ -4316,7 +4781,7 @@ mod tests {
         // enough), centred, with its minimum.
         let options = cx.update(|cx| main_window_options(cx));
         assert_eq!(options.window_min_size, Some(size(px(600.), px(420.))));
-        let default = Bounds::new(gpui::point(px(400.), px(180.)), size(px(1120.), px(720.)));
+        let default = Bounds::new(gpui::point(px(320.), px(140.)), size(px(1280.), px(800.)));
         assert_eq!(options.window_bounds, Some(WindowBounds::Windowed(default)));
         let window = cx.update(|cx| open_main_window(&state, &deps, cx)).unwrap();
         assert_eq!(bounds_of(window, cx), WindowBounds::Windowed(default));
@@ -4334,7 +4799,7 @@ mod tests {
             .expect("the main window was remembered");
         assert_eq!(saved.section(), Some(Section::People));
         assert!(saved.sidebar_visible);
-        let left = Bounds::new(gpui::point(px(400.), px(180.)), size(px(900.), px(600.)));
+        let left = Bounds::new(gpui::point(px(320.), px(140.)), size(px(900.), px(600.)));
         assert_eq!(
             saved.window.as_ref().unwrap().window_bounds(),
             WindowBounds::Windowed(left)
@@ -4623,17 +5088,19 @@ mod tests {
     pub(super) fn shell_state(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<AppState> {
         let mut config = Config::default();
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
-        cx.new(|cx| {
+        let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
                     resolve_paths(&FakePaths::new(dir)).unwrap(),
                     config,
                     Library::open(dir.join("lib")).unwrap(),
-                    dir.join("no-such-cli"),
+                    crate::test_support::native_cli_path(&dir.join("no-such-cli")),
                 ),
                 cx,
             )
-        })
+        });
+        crate::test_support::open_meetings(&state, cx);
+        state
     }
 
     #[gpui::test]
@@ -4711,7 +5178,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shell_toolbar_and_library_each_paint_their_own_primary(cx: &mut TestAppContext) {
+    fn library_action_stays_primary_and_toolbar_start_keeps_its_record_dot(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
@@ -4727,13 +5196,287 @@ mod tests {
                     .update(cx, |control, cx| control.mark_connected(cx));
             })
             .unwrap();
-        let mut painted = cx
+        let painted = cx
             .update_window(window.into(), |_, window, cx| {
-                kit::painted_primary_actions(window, cx)
+                let painted = kit::painted_primary_actions(window, cx);
+                let scale = window.scale_factor();
+                let dot: gpui::Background = brand::brand(cx).recording.into();
+                let size = (window.rem_size() / 2.).scale(scale);
+                assert!(window.painted_quads().iter().any(|quad| {
+                    quad.background == dot && quad.bounds.size == gpui::size(size, size)
+                }));
+                painted
             })
             .unwrap();
-        painted.sort();
-        assert_eq!(painted, ["library-choose", "toolbar-start"]);
+        assert_eq!(painted, ["library-choose"]);
+    }
+
+    #[gpui::test]
+    fn shell_capture_dots_use_the_recording_role_in_both_themes(cx: &mut TestAppContext) {
+        use gpui::component::{Theme, ThemeMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.recording_control
+                .update(cx, |control, cx| control.set_capture_for_test(true, cx));
+        });
+        visual.simulate_resize(size(px(1440.), px(900.)));
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            visual.update(|window, cx| {
+                Theme::change(mode, None, cx);
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let diameter = (window.rem_size() / 2.).scale(scale);
+                let recording = brand::brand(cx).recording.into();
+                let snapshots = gpui::base::test_support::snapshots(window);
+                for id in ["toolbar-recording", "sidebar-recording"] {
+                    let button = snapshots
+                        .iter()
+                        .find(|node| {
+                            node.path()
+                                .last()
+                                .is_some_and(|part| part.to_string() == id)
+                        })
+                        .unwrap_or_else(|| panic!("missing {id}"));
+                    let bounds = button.bounds().scale(scale);
+                    assert!(
+                        window.painted_quads().iter().any(|quad| {
+                            quad.background == recording
+                                && quad.bounds.size == size(diameter, diameter)
+                                && bounds.contains(&quad.bounds.center())
+                        }),
+                        "{id} in {mode:?}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// Round 14, part 4 (K4): in the capture's short window (1170 × 530) at
+    /// Largest the toolbar cut the page's name to "Meeti…", and on Search it
+    /// disappeared. The name keeps the width it has in a wide window and the
+    /// actions make room for it, on Meetings and on Search.
+    #[gpui::test]
+    fn toolbar_title_keeps_its_width_in_a_short_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        let saved = save_reading_size(&data, ReadingSize::Largest);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        for route in [
+            Route::Meetings,
+            Route::Search {
+                query: "lantern".into(),
+            },
+        ] {
+            state.update(visual, |state, cx| state.navigate(route.clone(), cx));
+            let mut widths = Vec::new();
+            for (width, height) in [(1920., 1080.), (1170., 530.)] {
+                visual.simulate_resize(size(px(width), px(height)));
+                visual.run_until_parked();
+                kit::dialog_gate::draw(visual);
+                let title = visual
+                    .debug_bounds("toolbar-title")
+                    .expect("the toolbar names the page");
+                if let Some(actions) = visual.debug_bounds("main-toolbar-actions") {
+                    assert!(
+                        !title.intersects(&actions),
+                        "{route:?} at {width}×{height}: the title {title:?} runs into the \
+                         actions {actions:?}"
+                    );
+                }
+                widths.push(title.size.width);
+            }
+            assert!(
+                (widths[0] - widths[1]).abs() <= px(0.5),
+                "{route:?}: the title is {:?} wide in the short window, {:?} in a wide one",
+                widths[1],
+                widths[0]
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn toolbar_search_placeholder_fits_at_standard_and_largest(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        visual.simulate_resize(size(px(1440.), px(900.)));
+
+        let check_placeholder = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let field = gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| node.placeholder() == Some(TOOLBAR_SEARCH_LABEL))
+                    .expect("search field is visible");
+                let run = gpui::TextRun {
+                    len: TOOLBAR_SEARCH_LABEL.len(),
+                    font: gpui::font(cx.theme().font_family.clone()),
+                    color: cx.theme().muted_foreground,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let width = window
+                    .text_system()
+                    .shape_line(
+                        TOOLBAR_SEARCH_LABEL.into(),
+                        window.rem_size() * 0.875,
+                        &[run],
+                        None,
+                    )
+                    .width;
+                assert!(
+                    field.bounds().size.width >= width,
+                    "{field:?}, text width {width}"
+                );
+            });
+        };
+        check_placeholder(visual);
+
+        let saved = save_reading_size(&data, ReadingSize::Largest);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("toolbar-search-field").is_none());
+        let search = visual.debug_bounds("toolbar-show-search").unwrap();
+        let navigation = visual.debug_bounds("main-toolbar-navigation").unwrap();
+        let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+        // The idle toolbar has one row at the capture size.
+        assert!(search.bottom() <= navigation.bottom());
+        assert!(toolbar.size.height <= px(108.), "{toolbar:?}");
+
+        visual.simulate_click(search.center(), Default::default());
+        visual.run_until_parked();
+        check_placeholder(visual);
+        visual.update(|window, cx| {
+            assert!(
+                main.read(cx)
+                    .toolbar_search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("toolbar-search-field").is_none());
+        visual.update(|window, cx| {
+            assert!(main.read(cx).toolbar_search_button.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn largest_recording_toolbar_keeps_the_menu_with_search(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            main.recording_control.update(cx, |control, cx| {
+                control.set_capture_for_test(true, cx);
+            });
+            cx.notify();
+        });
+        visual.update(|window, _| window.set_rem_size(px(32.)));
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        kit::dialog_gate::draw(visual);
+
+        let search = visual.debug_bounds("toolbar-show-search").unwrap();
+        let menu = visual.debug_bounds("toolbar-more").unwrap();
+        let actions = visual.debug_bounds("main-toolbar-actions").unwrap();
+        let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+        assert_eq!(search.center().y, menu.center().y, "{search:?}, {menu:?}");
+        assert!(search.right() <= menu.left() && menu.right() <= toolbar.right());
+        assert!(menu.bottom() <= actions.top());
+    }
+
+    #[gpui::test]
+    fn unified_toolbar_is_flush_and_wraps_before_caption_controls_clip(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        visual.update(|_, cx| {
+            main.update(cx, |main, cx| {
+                main.host = HostPlatform::MacOs;
+                cx.notify();
+            })
+        });
+        let rem = visual.update(|window, _| window.rem_size());
+        for (capturing, width, wrapped) in [
+            (false, rem * 60., false),
+            (true, rem * 60., true),
+            (true, rem * 70., false),
+        ] {
+            visual.update(|_, cx| {
+                main.read(cx)
+                    .recording_control
+                    .clone()
+                    .update(cx, |control, cx| {
+                        control.set_capture_for_test(capturing, cx);
+                    });
+            });
+            visual.simulate_resize(size(width, px(760.)));
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+            let navigation = visual.debug_bounds("main-toolbar-navigation").unwrap();
+            let actions = visual.debug_bounds("main-toolbar-actions").unwrap();
+            assert_eq!(toolbar.origin, navigation.origin);
+            assert_eq!(toolbar.size.width, navigation.size.width);
+            assert!(actions.right() <= toolbar.right());
+            assert!(actions.bottom() <= toolbar.bottom());
+            if wrapped {
+                assert!(
+                    actions.top() >= navigation.bottom(),
+                    "{actions:?} overlaps {navigation:?}"
+                );
+            } else {
+                assert!(
+                    actions.top() < navigation.bottom(),
+                    "{actions:?} is below {navigation:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn mac_toolbar_uses_the_native_menu_bar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        visual.update(|_, cx| {
+            main.update(cx, |main, cx| {
+                main.host = HostPlatform::MacOs;
+                let bindings = crate::ui::keymap::key_bindings_for(HostPlatform::MacOs, cx);
+                cx.bind_keys(bindings);
+                cx.notify();
+            })
+        });
+        visual.simulate_keystrokes("f10");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("main-toolbar")),
+                ("Toolbar", "BroScribe controls")
+            );
+            assert!(!tree.nodes.iter().any(|node| node.name == "Main menu"));
+            assert!(main.read(cx).main_menu.is_none());
+        });
     }
 
     #[gpui::test]
@@ -4796,23 +5539,23 @@ mod tests {
         visual.simulate_keystrokes("f10");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            for label in [
-                "Import recordings…",
-                "Import folder…",
-                "Search meetings",
-                "Show recording controls",
-                "Settings",
-                "Setup assistant",
-                "Check for updates",
-                "Larger text",
-                "Smaller text",
-                "Standard text size",
-                "Keyboard shortcuts",
-                "About BroScribe",
-                "Quit BroScribe",
-            ] {
-                assert!(tree.nodes.iter().any(|node| node.name == label), "{label}");
-            }
+            assert_eq!(
+                tree.assert_menu("Main menu"),
+                [
+                    "File",
+                    "Edit",
+                    "View",
+                    "Go",
+                    "Meeting",
+                    "Recording",
+                    "Help",
+                    "About BroScribe",
+                    "Settings",
+                    "Check for updates",
+                    "Setup assistant",
+                    "Quit BroScribe",
+                ]
+            );
             assert!(!focus.is_focused(window));
         });
         visual.simulate_keystrokes("escape");
@@ -4831,64 +5574,450 @@ mod tests {
         });
     }
 
+    /// Round 16 (focus part 6): the Main menu (Windows and Linux) is a
+    /// menu named "Main menu" whether F10 or its button opens it; its
+    /// commands are counted from 0, its group lines are separators,
+    /// Home and End reach its ends, and Tab closes it where focus was.
     #[gpui::test]
-    fn search_meetings_opens_library_search_from_other_routes_at_both_widths(
-        cx: &mut TestAppContext,
-    ) {
+    fn r17_main_menu_opens_groups_in_place_and_returns_to_its_opener(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        split_meeting(&state, "Synthetic calendar review", cx);
-        let main = cx.update(|cx| {
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.appearance.reading_size = broscribe_core::config::ReadingSize::Largest;
+            state.set_config(config, cx);
+        });
+        cx.set_platform_info(gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Linux,
+            target: gpui::PlatformTarget::Native,
+        });
+        let main_handle = Rc::new(std::cell::Cell::new(None));
+        cx.update(|cx| {
             crate::ui::theme::init(cx);
-            open_main_window_at_login(
-                &state,
-                &SetupDeps {
-                    mic: Arc::new(FakeMicCapture::new(16_000)),
-                    system: Arc::new(FakeSystemInfo::default()),
+            let main_handle = main_handle.clone();
+            crate::menu::install_app_menu(
+                Some(&state),
+                move |command, cx| {
+                    if let Some(handle) = main_handle.get() {
+                        main_window_command(handle, command, cx);
+                    }
                 },
                 cx,
-            )
-            .unwrap()
-        });
-        for (width, from) in [(700., Route::people()), (1120., Route::ReviewQueue)] {
-            cx.simulate_window_resize(main.into(), size(px(width), px(720.)));
-            state.update(cx, |state, cx| state.navigate(from, cx));
-            cx.run_until_parked();
-            cx.update(|cx| main_window_command(main, crate::menu::AppCommand::Search, cx));
-            cx.run_until_parked();
-            assert_eq!(
-                state.read_with(cx, |state, _| state.route().clone()),
-                Route::library()
             );
-            cx.update_window(main.into(), |root, window, cx| {
-                let root = root.downcast::<Root>().unwrap();
-                let view = root
-                    .read(cx)
-                    .view()
-                    .clone()
-                    .downcast::<MainWindow>()
-                    .unwrap();
-                assert!(view.read(cx).search_expanded);
-                window.draw(cx).clear(cx);
-            })
-            .unwrap();
-            cx.run_until_parked();
-            cx.update_window(main.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
-                assert!(
-                    window
-                        .context_stack()
-                        .iter()
-                        .any(|context| context.contains("Input")),
-                    "the search input has focus at {width}"
+            cx.bind_keys(crate::ui::keymap::key_bindings_for(HostPlatform::Linux, cx));
+        });
+        let main_slot: Rc<std::cell::RefCell<Option<Entity<MainWindow>>>> = Rc::default();
+        let slot = main_slot.clone();
+        let (_, visual) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut main = MainWindow::new(
+                    state,
+                    SetupDeps {
+                        mic: Arc::new(FakeMicCapture::new(16_000)),
+                        system: Arc::new(FakeSystemInfo::default()),
+                    },
+                    window,
+                    cx,
                 );
-            })
-            .unwrap();
-        }
+                main.host = HostPlatform::Linux;
+                main
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        main_handle.set(Some(
+            visual.update(|window, _| window.window_handle().downcast::<Root>().unwrap()),
+        ));
+        let main = main_slot.borrow().clone().unwrap();
+        let commands = [
+            "File",
+            "Edit",
+            "View",
+            "Go",
+            "Meeting",
+            "Recording",
+            "Help",
+            "About BroScribe",
+            "Settings",
+            "Check for updates",
+            "Setup assistant",
+            "Quit BroScribe",
+        ];
+        let assert_open = |visual: &mut gpui::VisualTestContext, how: &str| {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.assert_menu("Main menu"), commands, "{how}");
+                assert_eq!(
+                    tree.nodes
+                        .iter()
+                        .filter(|node| node.role == "Splitter")
+                        .count(),
+                    2,
+                    "{how}: {tree:?}"
+                );
+            });
+        };
+        kit::resize(visual, 1440., 900.);
+        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        let focus = visual.update(|window, cx| {
+            a11y_tree::draw_and_read(window, cx);
+            let focus = main.read(cx).toolbar_focus.clone();
+            focus.focus(window, cx);
+            focus
+        });
+        visual.simulate_keystrokes("f10");
+        assert_open(visual, "F10");
+        kit::assert_menu_scrollbar_is_painted(visual);
+        let anchor = visual.debug_bounds("kit-menu").unwrap();
+        visual.simulate_keystrokes("right");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.assert_menu("Main menu · File"),
+                [
+                    "Main menu",
+                    "Import recordings…",
+                    "Import folder…",
+                    "Export meeting…",
+                    "Close window",
+                ]
+            );
+            let export = tree
+                .nodes
+                .iter()
+                .find(|node| node.name == "Export meeting…")
+                .unwrap();
+            assert_eq!(export.description, "Requires an open meeting");
+        });
+        visual.simulate_keystrokes("left down down down right");
+        let assert_group = |visual: &mut gpui::VisualTestContext| {
+            let tree = visual.update(a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.nodes.iter().filter(|node| node.role == "Menu").count(),
+                1
+            );
+            assert_eq!(
+                tree.assert_menu("Main menu · Go"),
+                [
+                    "Main menu",
+                    "Back",
+                    "Forward",
+                    "Today",
+                    "Meetings",
+                    "People",
+                    "Review",
+                    "Action items",
+                ]
+            );
+            assert_eq!(
+                visual.debug_bounds("kit-menu").unwrap().right(),
+                anchor.right()
+            );
+        };
+        assert_group(visual);
+        visual.simulate_keystrokes("left");
+        assert_open(visual, "Left from Go");
+        visual.simulate_keystrokes("enter");
+        assert_group(visual);
+        visual.simulate_keystrokes("escape");
+        assert_open(visual, "Escape from Go");
+        visual.simulate_keystrokes("right enter");
+        assert_open(visual, "choosing Main menu");
+        visual.simulate_keystrokes("right tab");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(!tree.nodes.iter().any(|node| node.role == "Menu"));
+            assert!(
+                focus.is_focused(window),
+                "Tab closes the menu where focus was"
+            );
+        });
+        visual.simulate_keystrokes("f10 down down down right end up up enter");
+        visual.run_until_parked();
+        assert_eq!(
+            main.read_with(visual, |main, _| main.shown.route.clone()),
+            Route::people()
+        );
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        assert_open(visual, "its button");
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            assert!(main.read(cx).main_menu_focus.is_focused(window));
+        });
+
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| main.focus_toolbar_search(window, cx));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let search = main.read(cx).toolbar_search.clone();
+            search.update(cx, |input, cx| {
+                input.set_value("Synthetic edit", window, cx);
+                input.select_all(window, cx);
+            });
+            assert!(search.read(cx).focus_handle(cx).is_focused(window));
+        });
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        visual.simulate_keystrokes("home down right down down down enter");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(main.read(cx).toolbar_search.read(cx).value().as_ref(), "");
+        });
     }
 
     #[gpui::test]
-    fn sidebar_names_its_selected_section_and_offers_setup_above_settings(cx: &mut TestAppContext) {
+    fn r18_find_opens_its_own_menu_with_the_in_window_shortcuts(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.appearance.reading_size = broscribe_core::config::ReadingSize::Largest;
+            state.set_config(config, cx);
+        });
+        cx.set_platform_info(gpui::PlatformInfo {
+            os: gpui::OperatingSystem::Linux,
+            target: gpui::PlatformTarget::Native,
+        });
+        let (main, visual) = split_shell(&state, cx);
+        visual.update(|_, cx| {
+            main.update(cx, |main, _| main.host = HostPlatform::Linux);
+            cx.bind_keys(crate::ui::keymap::key_bindings_for(HostPlatform::Linux, cx));
+        });
+        kit::resize(visual, 1440., 900.);
+        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        visual.simulate_keystrokes("home down right end");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.assert_menu("Main menu · Edit"),
+                [
+                    "Main menu",
+                    "Undo",
+                    "Redo",
+                    "Cut",
+                    "Copy",
+                    "Paste",
+                    "Select all",
+                    "Find"
+                ]
+            );
+        });
+        visual.simulate_keystrokes("right");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.assert_menu("Find"),
+                [
+                    "Search BroScribe",
+                    "Find in this view",
+                    "Find next",
+                    "Find previous"
+                ]
+            );
+            let text = gpui::base::test_support::texts(window);
+            for binding in ["ctrl-e", "ctrl-f", "f3", "shift-f3"] {
+                let keys =
+                    gpui::component::kbd::Kbd::format(&gpui::Keystroke::parse(binding).unwrap());
+                assert!(
+                    text.iter()
+                        .any(|node| node.visible() && node.text() == keys),
+                    "{binding}"
+                );
+            }
+        });
+        visual.simulate_keystrokes("left");
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.name == "Main menu · Edit")
+        );
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name == "Find" && node.role == "Menu")
+        );
+    }
+
+    #[test]
+    fn r21_neon_search_has_no_current_sidebar_destination() {
+        assert_eq!(
+            SidebarPlace::for_route(&Route::Search {
+                query: "orbit".into()
+            }),
+            None
+        );
+        assert!(SidebarPlace::for_route(&Route::Meetings).is_some());
+    }
+
+    #[gpui::test]
+    fn clearing_toolbar_search_restores_meetings(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::click;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        split_meeting(&state, "Synthetic orbit", cx);
+        split_meeting(&state, "Synthetic garden", cx);
+        let (main, visual) = split_shell(&state, cx);
+
+        let assert_route = |visual: &mut gpui::VisualTestContext, query: Option<&str>| {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.nodes
+                        .iter()
+                        .filter(|n| n.role == "TextInput" && n.name == TOOLBAR_SEARCH_LABEL)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    tree.nodes
+                        .iter()
+                        .any(|n| { n.role == "TextInput" && n.name == "Search within filters" }),
+                    query.is_none()
+                );
+                assert_eq!(
+                    main.read(cx).toolbar_search.read(cx).value().as_ref(),
+                    query.unwrap_or("")
+                );
+                let expected = query.map_or(Route::Meetings, |query| Route::Search {
+                    query: query.into(),
+                });
+                assert_eq!(state.read(cx).route(), &expected);
+                assert_eq!(state.read(cx).search().query().text, None);
+                assert_eq!(state.read(cx).search().results().len(), 2);
+                if let Some(query) = query {
+                    let search = main.read(cx).search.test_view().read(cx);
+                    assert_eq!(search.test_query(), query);
+                    assert_eq!(search.test_meeting_ids().len(), 1);
+                }
+            });
+        };
+        let submit = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                main.read(cx)
+                    .library
+                    .read(cx)
+                    .list_focus()
+                    .focus(window, cx);
+                window.draw(cx).clear(cx);
+            });
+            visual.dispatch_action(crate::menu::FindInView);
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    main.read(cx)
+                        .toolbar_search
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            });
+            visual.simulate_input("orbit");
+            visual.simulate_keystrokes("enter");
+        };
+
+        assert_route(visual, None);
+        submit(visual);
+        assert_route(visual, Some("orbit"));
+        click(visual, "clean", Role::Button);
+        assert_route(visual, None);
+        click(visual, "history-back", Role::Button);
+        assert_route(visual, Some("orbit"));
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            assert!(
+                main.read(cx)
+                    .toolbar_search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        visual.simulate_input("   ");
+        visual.simulate_keystrokes("enter");
+        assert_route(visual, None);
+
+        submit(visual);
+        state.update(visual, |state, cx| state.navigate(Route::Today, cx));
+        visual.update(|_, cx| assert!(main.read(cx).toolbar_search.read(cx).value().is_empty()));
+        click(visual, "history-back", Role::Button);
+        assert_route(visual, Some("orbit"));
+    }
+
+    #[gpui::test]
+    fn toolbar_search_runs_meeting_search_and_restores_its_query(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Synthetic orbit", cx);
+        let second = split_meeting(&state, "Synthetic garden", cx);
+        let (main, visual) = split_shell(&state, cx);
+        for (width, query, expected) in [(700., "orbit", first), (1120., "garden", second)] {
+            visual.simulate_resize(size(px(width), px(760.)));
+            visual.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                main.read(cx).sidebar_toggle_focus.clone().focus(window, cx);
+                window.draw(cx).clear(cx);
+            });
+            visual.dispatch_action(crate::menu::SearchMeetings);
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.name == TOOLBAR_SEARCH_LABEL)
+                );
+                assert!(
+                    main.read(cx)
+                        .toolbar_search
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            });
+            visual.simulate_input(query);
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                let search = main.read(cx).search.test_view().read(cx);
+                let state = state.read(cx);
+                assert_eq!(
+                    state.route(),
+                    &Route::Search {
+                        query: query.into()
+                    }
+                );
+                assert_eq!(search.test_query(), query);
+                assert_eq!(search.test_meeting_ids(), [&expected]);
+            });
+        }
+        visual.dispatch_action(crate::menu::NavigateBack);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(
+                main.read(cx).toolbar_search.read(cx).value().as_ref(),
+                "orbit"
+            );
+            assert_eq!(
+                main.read(cx).search.test_view().read(cx).test_query(),
+                "orbit"
+            );
+        });
+        visual.dispatch_action(crate::menu::NavigateForward);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(
+                main.read(cx).search.test_view().read(cx).test_query(),
+                "garden"
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn sidebar_names_its_sections_and_setup_is_in_the_banner_slot(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
@@ -4901,59 +6030,41 @@ mod tests {
         .unwrap()
         .0;
         state.update(cx, |state, cx| state.set_config(config, cx));
-        cx.update(crate::ui::theme::init);
-        let (main, visual) = cx.add_window_view(|window, cx| {
-            MainWindow::new(
-                state.clone(),
-                SetupDeps {
-                    mic: Arc::new(FakeMicCapture::new(16_000)),
-                    system: Arc::new(FakeSystemInfo::default()),
-                },
-                window,
-                cx,
-            )
-        });
-        let names = visual.update(|window, cx| {
+        let (_, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1200.), px(760.)));
+        visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            let sidebar = tree.find("sidebar");
             let sections = tree.find("sidebar-sections");
-            assert_eq!(tree.parent(sections), Some(sidebar));
-            assert_eq!(tree.nodes[sections].name, "Main sections");
-            tree.nodes[sections]
+            assert_eq!(tree.parent(sections), Some(tree.find("sidebar")));
+            let names: Vec<_> = tree.nodes[sections]
                 .children
                 .iter()
-                .chain(
-                    tree.nodes[sidebar]
-                        .children
-                        .iter()
-                        .filter(|index| **index != sections),
-                )
-                .map(|&index| tree.nodes[index].name.clone())
-                .collect::<Vec<_>>()
+                .map(|&index| tree.nodes[index].name.as_str())
+                .collect();
+            assert_eq!(names, ["Today", "Meetings", "People", "Review"]);
+            assert_eq!(
+                tree.read(tree.find("finish-setup")),
+                ("Button", "Finish setup")
+            );
+            assert_eq!(tree.read(tree.find("sidebar-brand")).1, "BroScribe");
+            assert_eq!(tree.read(tree.find("nav-settings")).1, "Settings");
+            assert!(
+                tree.read(tree.find("setup-banner"))
+                    .1
+                    .starts_with("Setup unfinished")
+            );
         });
-        assert_eq!(
-            names,
-            [
-                "Library",
-                "Review queue",
-                "People",
-                "Finish setup · 2 of 4",
-                "Settings"
-            ]
-        );
-        for id in ["nav-library-icon", "nav-review-icon", "nav-people-icon"] {
-            let icon = visual.debug_bounds(id).expect(id);
-            assert_eq!(icon.size, size(px(16.), px(16.)));
+        for id in [
+            "nav-today-icon",
+            "nav-meetings-icon",
+            "nav-review-icon",
+            "nav-people-icon",
+        ] {
+            assert_eq!(
+                visual.debug_bounds(id).expect(id).size,
+                size(px(16.), px(16.))
+            );
         }
-        visual.update(|window, cx| {
-            main.update(cx, |main, cx| main.sidebar_rows[0].focus(window, cx));
-        });
-        visual.simulate_keystrokes("down end home");
-        let setup = visual.debug_bounds("finish-setup-hit-area").unwrap();
-        visual.simulate_click(setup.center(), gpui::Modifiers::default());
-        visual.run_until_parked();
-        assert!(!Config::load(&data).unwrap().setup.defer_assistant);
-        assert!(main.read_with(visual, |main, _| main.shown.setup_progress.is_none()));
     }
 
     pub(super) fn split_shell<'a>(
@@ -5000,62 +6111,213 @@ mod tests {
     }
 
     #[gpui::test]
-    fn library_selection_and_links_reveal_the_same_meeting_after_reload(cx: &mut TestAppContext) {
-        use broscribe_core::schema::Source;
+    fn meetings_scroll_restores_beyond_the_second_page(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let id = split_meeting(&state, "Synthetic orbit review", cx);
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        let start = broscribe_core::schema::now() - chrono::TimeDelta::minutes(5);
+        for n in 0..233 {
+            use broscribe_core::paths::{MEETING_JSON, meeting_rel_dir};
+            use broscribe_core::schema::{Meeting, Source};
+
+            let mut meeting = Meeting::new(
+                MeetingId::random(),
+                Source::Import,
+                start + chrono::TimeDelta::seconds(n),
+            );
+            meeting.title = Some(if n == 232 {
+                "Synthetic orbit".into()
+            } else {
+                format!("Synthetic meeting {n}")
+            });
+            // Seed canonical files directly and rebuild once. This regression
+            // exercises list paging, so it needs no per-meeting write journal.
+            let path = library.root().join(meeting_rel_dir(
+                &meeting.started_at,
+                meeting.title.as_deref(),
+                &meeting.id,
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join(MEETING_JSON),
+                serde_json::to_vec(&meeting).unwrap(),
+            )
+            .unwrap();
+        }
+        library
+            .write(|tx| broscribe_core::index::Index::rebuild(tx))
+            .unwrap();
+        let (main, visual) = split_shell(&state, cx);
+        visual.simulate_resize(size(px(1100.), px(640.)));
+        visual.run_until_parked();
+        let scroll = main.read_with(visual, |main, cx| {
+            main.library.read(cx).test_scroll().clone()
+        });
+        let mut load_page = |expected| {
+            state.update(visual, |state, cx| assert!(state.load_more_meetings(cx)));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                assert_eq!(state.read(cx).search().results().len(), expected);
+                scroll.max_offset().y
+            })
+        };
+        let second_page_end = load_page(200);
+        let third_page_end = load_page(233);
+        let offset = gpui::point(px(0.), -third_page_end + px(37.));
+        assert!(-offset.y > second_page_end);
+        visual.update(|window, cx| {
+            scroll.set_offset(offset);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert_eq!(scroll.offset(), offset);
+        });
+
+        state.update(visual, |state, cx| {
+            state.navigate(
+                Route::Search {
+                    query: "orbit".into(),
+                },
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                main.read(cx)
+                    .search
+                    .test_view()
+                    .read(cx)
+                    .test_meeting_ids()
+                    .len(),
+                1
+            );
+            assert_eq!(state.read(cx).search().results().len(), 233);
+            main.update(cx, |main, cx| main.navigate_history(false, window, cx));
+            window.draw(cx).clear(cx);
+            assert_eq!(state.read(cx).search().results().len(), 233);
+            assert_eq!(scroll.offset(), offset);
+        });
+
+        // The global Search route keeps Meetings mounted. A person route
+        // changes its query, so Back must reload pages before restoring.
+        state.update(visual, |state, cx| {
+            state.navigate(
+                Route::LibraryPerson {
+                    person: broscribe_core::PersonId::random(),
+                },
+                cx,
+            )
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(state.read(cx).search().results().is_empty());
+            main.update(cx, |main, cx| main.navigate_history(false, window, cx));
+            window.draw(cx).clear(cx);
+            assert!(state.read(cx).search().results().is_empty());
+            assert_eq!(scroll.offset().y, px(0.));
+        });
+
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(state.read(cx).search().results().len(), 233);
+            assert_eq!(scroll.offset(), offset);
+        });
+    }
+
+    #[gpui::test]
+    fn meetings_back_restores_filter_selection_and_scroll_even_after_deletion(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::lifecycle::{DeleteOptions, delete_meeting};
+        use broscribe_core::schema::Source;
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        for row in 0..30 {
+            split_meeting(&state, &format!("Synthetic meeting {row}"), cx);
+        }
         let (main, visual) = split_shell(&state, cx);
         visual.simulate_resize(size(px(1200.), px(760.)));
+        let list = main.read_with(visual, |main, _| main.library.clone());
+        visual.update(|_, cx| {
+            list.update(cx, |view, cx| {
+                view.set_source_filter(Some(Source::Import), cx)
+            })
+        });
         visual.run_until_parked();
-        let library = main.read_with(visual, |main, _| main.library.clone());
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             tree.find("library-meetings");
-            tree.find("meeting-detail-empty");
-            library.update(cx, |view, cx| view.focus_list(window, cx));
+            assert!(main.read(cx).meeting.is_none());
+            list.update(cx, |view, cx| view.focus_list(window, cx));
         });
-        visual.simulate_keystrokes("down");
-        let executor = visual.update(|_, cx| cx.background_executor().clone());
-        executor.advance_clock(std::time::Duration::from_millis(150));
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            assert_eq!(state.read(cx).route().selected_meeting(), Some(&id));
-            assert!(library.focus_handle(cx).is_focused(window));
-            assert!(main.read(cx).back.is_empty());
-            library.update(cx, |view, cx| {
-                view.set_source_filter(Some(Source::Recording), cx)
-            });
+        for _ in 0..10 {
+            visual.simulate_keystrokes("down");
+        }
+        let (id, saved_offset) = visual.update(|window, cx| {
+            a11y_tree::draw_and_read(window, cx);
+            let list = list.read(cx);
+            let offset = list.test_scroll().offset();
+            assert!(offset.y < px(0.));
+            assert_eq!(state.read(cx).route(), &Route::Meetings);
+            (list.selected_meeting().unwrap().clone(), offset)
         });
-        visual.run_until_parked();
-        state.update(visual, |state, cx| state.navigate(Route::ReviewQueue, cx));
-        state.update(visual, |state, cx| {
-            state.navigate(Route::meeting(id.clone()), cx)
-        });
+        let assert_list = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                tree.find("library-meetings");
+                assert!(main.read(cx).meeting.is_none());
+                let view = list.read(cx);
+                assert_eq!(view.filters(cx).source, Some(Source::Import));
+                assert_eq!(view.test_scroll().offset(), saved_offset);
+                view.selected_meeting().cloned()
+            })
+        };
+        visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(
-                tree.read(tree.find("library-filters-cleared")),
-                ("Status", "Filters cleared to show this meeting.")
-            );
-            assert_eq!(library.read(cx).selected_meeting(), Some(&id));
+            assert!(tree.all("library-meetings").is_empty());
+            assert_eq!(tree.read(tree.find("toolbar-title")).1, "Meetings");
             assert_eq!(state.read(cx).route().selected_meeting(), Some(&id));
-            assert!(main.read(cx).content_focus.contains_focused(window, cx));
-            state.update(cx, |state, cx| state.rerun_search(cx));
+        });
+        visual.dispatch_action(crate::menu::NavigateBack);
+        visual.run_until_parked();
+        assert_eq!(assert_list(visual).as_ref(), Some(&id));
+        visual.dispatch_action(crate::menu::NavigateForward);
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let lib = state.read(cx).library().clone();
+            let opts = DeleteOptions {
+                journal_root: dir.path().join("journal"),
+                cache_dir: None,
+            };
+            delete_meeting(&lib, &FakeProcessProbe::new(1), &opts, &id).unwrap();
+            state.update(cx, |state, cx| {
+                state.meeting_deleted(id.clone(), "Synthetic meeting", 0, None, cx);
+                state.rerun_search(cx);
+            });
         });
         visual.run_until_parked();
+        let next = assert_list(visual).expect("selected a neighbouring meeting");
+        assert_ne!(next, id);
         assert_eq!(
-            library.read_with(visual, |view, _| view.selected_meeting().cloned()),
-            Some(id)
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Meetings
         );
     }
 
     #[gpui::test]
-    fn split_breakpoints_overlay_history_and_area_keys_preserve_focus(cx: &mut TestAppContext) {
+    fn sidebar_overlay_and_tab_groups_follow_width(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let id = split_meeting(&state, "Synthetic planning", cx);
+        split_meeting(&state, "Synthetic planning", cx);
         let (main, visual) = split_shell(&state, cx);
         visual.simulate_resize(size(px(1000.), px(760.)));
         visual.run_until_parked();
@@ -5064,18 +6326,46 @@ mod tests {
             assert_eq!(shell.pane_layout, PaneLayout::Wide);
             shell.sidebar_toggle_focus.clone().focus(window, cx);
         });
+        visual.update(|window, cx| {
+            let mut visited = Vec::new();
+            for _ in 0..24 {
+                window.draw(cx).clear(cx);
+                let shell = main.read(cx);
+                let area = if shell.toolbar_focus.contains_focused(window, cx) {
+                    Some(0)
+                } else if shell.sidebar_focus.contains_focused(window, cx) {
+                    Some(1)
+                } else if shell.content_focus.contains_focused(window, cx) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(area) = area
+                    && visited.last() != Some(&area)
+                {
+                    visited.push(area);
+                    if area == 2 {
+                        break;
+                    }
+                }
+                window.focus_next(cx);
+            }
+            assert_eq!(visited, [0, 1, 2]);
+            main.read(cx).sidebar_toggle_focus.clone().focus(window, cx);
+        });
         visual.simulate_keystrokes("f6");
-        visual.update(|window, cx| assert!(main.read(cx).sidebar_rows[0].is_focused(window)));
+        visual.update(|window, cx| {
+            assert!(main.read(cx).sidebar_rows[SidebarPlace::Meetings as usize].is_focused(window))
+        });
         visual.simulate_keystrokes("f6");
         visual.update(|window, cx| {
             assert!(main.read(cx).library.focus_handle(cx).is_focused(window))
         });
         visual.simulate_keystrokes("shift-f6 end");
         visual.update(|window, cx| {
-            assert!(main.read(cx).sidebar_rows[2].is_focused(window));
-            assert_eq!(state.read(cx).route(), &Route::people());
+            assert!(main.read(cx).sidebar_rows[SidebarPlace::Review as usize].is_focused(window));
+            assert_eq!(state.read(cx).route(), &Route::Review);
         });
-        visual.simulate_keystrokes("home");
         visual.simulate_resize(size(px(999.), px(760.)));
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -5088,32 +6378,619 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("main-sidebar").is_some());
         visual.simulate_keystrokes("escape");
-        visual.update(|window, cx| assert!(main.read(cx).sidebar_toggle_focus.is_focused(window)));
-        visual.simulate_resize(size(px(759.), px(760.)));
-        visual.run_until_parked();
         visual.update(|window, cx| {
-            assert_eq!(main.read(cx).pane_layout, PaneLayout::Single);
-            let library = main.read(cx).library.clone();
-            library.update(cx, |library, cx| library.focus_list(window, cx));
+            let main = main.read(cx);
+            assert!(!main.activity.opener(cx).is_focused(window));
+            assert!(main.toolbar_focus.contains_focused(window, cx));
         });
-        visual.simulate_keystrokes("down enter");
-        visual.run_until_parked();
-        assert!(visual.debug_bounds("main-detail-pane").is_some());
-        visual.dispatch_action(crate::menu::NavigateBack);
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            let shell = main.read(cx);
-            assert!(shell.library.focus_handle(cx).is_focused(window));
-            assert_eq!(shell.library.read(cx).selected_meeting(), Some(&id));
-            assert_eq!(state.read(cx).route(), &Route::library());
-        });
-        visual.dispatch_action(crate::menu::NavigateForward);
-        assert_eq!(
-            state.read_with(visual, |state, _| state.route().selected_meeting().cloned()),
-            Some(id)
-        );
+        assert!(visual.debug_bounds("main-sidebar").is_none());
         assert_eq!(PaneLayout::at_width(760. / 16.), PaneLayout::Split);
         assert_eq!(PaneLayout::at_width(1000. / 24.), PaneLayout::Single);
+    }
+
+    #[gpui::test]
+    fn showing_a_persons_meetings_opens_the_filtered_list(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let person = broscribe_core::PersonId::random();
+        state.update(cx, |state, cx| state.open_person(person.clone(), cx));
+        let (main, visual) = split_shell(&state, cx);
+        let list = main.read_with(visual, |main, _| main.library.clone());
+        state.update(visual, |state, cx| {
+            state.navigate(
+                Route::LibraryPerson {
+                    person: person.clone(),
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            list.read_with(visual, |view, cx| view.filters(cx).person),
+            person.to_string()
+        );
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
+        visual.run_until_parked();
+        assert!(list.read_with(visual, |view, cx| view.filters(cx).person.is_empty()));
+    }
+
+    #[gpui::test]
+    fn r18_edit_copy_needs_an_editor_or_a_focused_transcript_line(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let meeting = split_meeting(&state, "Synthetic copy", cx);
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        state.update(visual, |state, cx| state.open_meeting(meeting, cx));
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        visual.simulate_keystrokes("home down right");
+        let copy_reason = |visual: &mut gpui::VisualTestContext| {
+            visual
+                .update(a11y_tree::draw_and_read)
+                .nodes
+                .into_iter()
+                .find(|node| node.name == "Copy" && node.role == "MenuItem")
+                .unwrap()
+                .description
+        };
+        assert_eq!(copy_reason(visual), "Nothing is selected");
+        visual.simulate_keystrokes("tab");
+
+        visual.update(|window, cx| {
+            cx.bind_keys(crate::ui::keymap::key_bindings_for(HostPlatform::Linux, cx));
+            let input = main.read(cx).toolbar_search.clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Synthetic copy selection", window, cx);
+                input.focus(window, cx);
+                input.set_selected_range(0..0, cx);
+            });
+        });
+        kit::dialog_gate::draw(visual);
+        visual.simulate_keystrokes("f10 home down right");
+        assert_eq!(copy_reason(visual), "Nothing is selected");
+        visual.simulate_keystrokes("tab");
+
+        visual.update(|window, cx| {
+            let input = main.read(cx).toolbar_search.clone();
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_selected_range(0..9, cx);
+            });
+        });
+        kit::dialog_gate::draw(visual);
+        visual.simulate_keystrokes("f10 home down right");
+        assert_eq!(copy_reason(visual), "");
+        visual.simulate_keystrokes("home down down down down enter");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("Synthetic".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn r18_meeting_menu_cannot_delete_a_replacement_meeting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Synthetic first meeting", cx);
+        let second = split_meeting(&state, "Synthetic second meeting", cx);
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        visual.update(|_, cx| crate::menu::install_app_menu(Some(&state), |_, _| {}, cx));
+        state.update(visual, |state, cx| state.open_meeting(first, cx));
+        visual.run_until_parked();
+
+        let select_delete = |visual: &mut gpui::VisualTestContext| {
+            kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+            visual.simulate_keystrokes("home down down down down right end");
+            let tree = visual.update(a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.assert_menu("Main menu · Meeting").last().unwrap(),
+                "Delete meeting"
+            );
+        };
+        select_delete(visual);
+        visual.update(|window, cx| {
+            state.update(cx, |state, cx| state.open_meeting(second.clone(), cx));
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+        });
+        visual.run_until_parked();
+        let replacement_has_prompt = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|_, cx| {
+                let (id, meeting) = main.read(cx).meeting.as_ref().unwrap();
+                assert_eq!(id, &second);
+                meeting.read(cx).delete_prompt().is_some()
+            })
+        };
+        assert!(!replacement_has_prompt(visual));
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert_eq!(tree.nodes[tree.find("command-notice")].role, "Alert");
+        assert!(!visual.has_pending_prompt());
+        kit::dialog_gate::click(visual, "dismiss-command-notice", Role::Button);
+        select_delete(visual);
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(replacement_has_prompt(visual));
+    }
+
+    #[gpui::test]
+    fn r18_recording_menu_cannot_stop_a_replacement_session(cx: &mut TestAppContext) {
+        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use broscribe_ipc::{Call, IpcError, RecordingState};
+        use serde_json::{Value, json};
+
+        #[derive(Default)]
+        struct Agent(std::sync::Mutex<Vec<Call>>);
+
+        impl Transport for Agent {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached test agent")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                self.0.lock().unwrap().push(call);
+                Ok(json!({}))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let agent = Arc::new(Agent::default());
+        let announcer = Arc::new(broscribe_platform::fakes::FakeAnnouncer::new());
+        let daemon = cx.update(|cx| {
+            install_announcer(announcer.clone(), cx);
+            DaemonClient::detached(agent.clone(), cx)
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            apply_reading_size(ReadingSize::Largest, cx);
+            let handle = window.window_handle();
+            let daemon = daemon.clone();
+            crate::menu::install_app_menu(
+                Some(&state),
+                move |command, cx| match command {
+                    crate::menu::AppCommand::Record(action) => {
+                        if let Some(call) = action.call() {
+                            daemon.update(cx, |daemon, cx| daemon.send(call, cx));
+                        }
+                    }
+                    crate::menu::AppCommand::MenuRefused(reason) => {
+                        assert!(crate::menu::show_menu_refusal(handle, reason, cx));
+                    }
+                    _ => {}
+                },
+                cx,
+            );
+        });
+        let recording = |session_id| {
+            serde_json::from_value::<RecordingState>(json!({
+                "session_id": session_id, "status": "recording", "elapsed_s": 63.,
+                "started_at": "2026-11-23T00:00:00Z",
+                "health": broscribe_ipc::CaptureHealth::starting(),
+            }))
+            .unwrap()
+        };
+        let set_recording = |visual: &mut gpui::VisualTestContext, session_id| {
+            daemon.update(visual, |daemon, cx| {
+                daemon.connected = true;
+                daemon.panel.recording = Some(recording(session_id));
+                cx.notify();
+            });
+        };
+        let stop_command = |visual: &mut gpui::VisualTestContext| {
+            kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+            visual.simulate_keystrokes("home down down down down down right down down down");
+            let tree = visual.update(a11y_tree::draw_and_read);
+            assert!(
+                tree.assert_menu("Main menu · Recording")
+                    .contains(&"Stop and save recording".into())
+            );
+        };
+        set_recording(visual, "synthetic-a");
+        stop_command(visual);
+        set_recording(visual, "synthetic-b");
+        announcer.take();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(
+            agent.0.lock().unwrap().is_empty(),
+            "old menu stopped the replacement recording"
+        );
+        let tree = visual.update(a11y_tree::draw_and_read);
+        let notice = &tree.nodes[tree.find("command-notice")];
+        let expected = "Menu command unavailable. The recording changed. Open the menu again to see the current controls.";
+        assert_eq!(notice.role, "Alert");
+        assert_eq!(notice.name, expected);
+        let banner = visual.debug_bounds("command-notice-banner").unwrap();
+        assert!(
+            banner.right() <= px(1440.) && banner.bottom() <= px(900.),
+            "{banner:?}"
+        );
+        assert!(!visual.has_pending_prompt());
+        visual.run_until_parked();
+        assert!(announcer.take().iter().any(|(words, priority)| {
+            words == expected && *priority == AnnouncementPriority::High
+        }));
+        stop_command(visual);
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(matches!(agent.0.lock().unwrap().as_slice(),
+            [Call::RecordStop { session_id }] if session_id == "synthetic-b"));
+    }
+
+    #[gpui::test]
+    fn r19_native_meeting_choice_cannot_clear_a_different_retention_override(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::schema::RetentionOverride;
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Synthetic first meeting", cx);
+        let second = split_meeting(&state, "Synthetic second meeting", cx);
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        let recording: broscribe_core::schema::Recording =
+            serde_json::from_value(serde_json::json!({
+                "state": "available", "handling": "copy", "path": "synthetic.wav",
+                "bytes": 44, "sha256": "synthetic", "retention_override": "keep"
+            }))
+            .unwrap();
+        for id in [&first, &second] {
+            broscribe_core::ops::with_index(&library, |tx, index| {
+                let mut meeting = tx.load_meeting(id)?;
+                meeting.recording = Some(recording.clone());
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            std::fs::write(
+                library.meeting_dir(id).unwrap().join("synthetic.wav"),
+                [0; 44],
+            )
+            .unwrap();
+        }
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.update(|_, cx| crate::menu::install_app_menu(Some(&state), |_, _| {}, cx));
+        state.update(visual, |state, cx| state.open_meeting(first.clone(), cx));
+        visual.run_until_parked();
+        let choose = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|_, cx| {
+                cx.get_menus()
+                    .unwrap()
+                    .into_iter()
+                    .find(|menu| menu.name.as_ref() == "Meeting")
+                    .unwrap()
+                    .items
+                    .into_iter()
+                    .find_map(|item| match item {
+                        gpui::OwnedMenuItem::Action {
+                            name,
+                            action,
+                            disabled: false,
+                            ..
+                        } if name.eq_ignore_ascii_case("Stop keeping this recording") => {
+                            Some(action)
+                        }
+                        _ => None,
+                    })
+                    .expect("the native menu offers stopping the current retention override")
+            })
+        };
+        let old = choose(visual);
+        state.update(visual, |state, cx| state.open_meeting(second.clone(), cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.dispatch_action(old, cx));
+        visual.run_until_parked();
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert_eq!(tree.nodes[tree.find("command-notice")].role, "Alert");
+        assert!(!visual.has_pending_prompt());
+        kit::dialog_gate::click(visual, "dismiss-command-notice", Role::Button);
+        let kept = |id| {
+            library
+                .load_meeting(id)
+                .unwrap()
+                .recording
+                .unwrap()
+                .retention_override
+        };
+        assert_eq!(kept(&first), Some(RetentionOverride::Keep));
+        assert_eq!(kept(&second), Some(RetentionOverride::Keep));
+        let current = choose(visual);
+        visual.update(|window, cx| window.dispatch_action(current, cx));
+        visual.run_until_parked();
+        assert_eq!(kept(&second), None);
+    }
+
+    #[gpui::test]
+    fn r19_in_window_settings_survives_a_recording_change(cx: &mut TestAppContext) {
+        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use broscribe_ipc::{Call, IpcError, RecordingState};
+        use serde_json::{Value, json};
+
+        #[derive(Default)]
+        struct Agent(std::sync::Mutex<Vec<Call>>);
+
+        impl Transport for Agent {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached test agent")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                self.0.lock().unwrap().push(call);
+                Ok(json!({}))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let agent = Arc::new(Agent::default());
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        let opened = Rc::new(std::cell::Cell::new(false));
+        visual.update(|_, cx| {
+            let opened = opened.clone();
+            crate::menu::install_app_menu(
+                Some(&state),
+                move |command, _| {
+                    if command == crate::menu::AppCommand::Settings {
+                        opened.set(true);
+                    }
+                },
+                cx,
+            );
+        });
+        let recording = |session_id| {
+            serde_json::from_value::<RecordingState>(json!({
+                "session_id": session_id, "status": "recording", "elapsed_s": 63.,
+                "started_at": "2026-11-23T00:00:00Z",
+                "health": broscribe_ipc::CaptureHealth::starting(),
+            }))
+            .unwrap()
+        };
+        let set_recording = |visual: &mut gpui::VisualTestContext, session_id| {
+            daemon.update(visual, |daemon, cx| {
+                daemon.connected = true;
+                daemon.panel.recording = Some(recording(session_id));
+                cx.notify();
+            });
+        };
+        set_recording(visual, "synthetic-a");
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        visual.simulate_keystrokes("end up up up");
+        set_recording(visual, "synthetic-b");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert!(
+            opened.get(),
+            "an unrelated recording change blocked Settings"
+        );
+    }
+
+    #[gpui::test]
+    fn focused_identify_keeps_recording_activity_and_main_menu_reachable(cx: &mut TestAppContext) {
+        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use broscribe_ipc::{Call, IpcError, RecordingState};
+        use serde_json::{Value, json};
+
+        #[derive(Default)]
+        struct Agent(std::sync::Mutex<Vec<Call>>);
+
+        impl Transport for Agent {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached test agent")
+            }
+
+            fn call(&self, call: Call) -> Result<Value, IpcError> {
+                self.0.lock().unwrap().push(call);
+                Ok(json!({}))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let agent = Arc::new(Agent::default());
+        let daemon = cx.update(|cx| DaemonClient::detached(agent.clone(), cx));
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        main.update(visual, |main, cx| {
+            main.host = HostPlatform::Linux;
+            cx.notify();
+        });
+        state.update(visual, |state, cx| state.open_identify(None, cx));
+        daemon.update(visual, |daemon, cx| {
+            daemon.connected = true;
+            daemon.panel.recording = Some(
+                serde_json::from_value::<RecordingState>(json!({
+                    "session_id": "synthetic-identify",
+                    "status": "recording",
+                    "elapsed_s": 63.,
+                    "started_at": "2026-11-23T00:00:00Z",
+                    "health": broscribe_ipc::CaptureHealth::starting(),
+                }))
+                .unwrap(),
+            );
+            cx.notify();
+        });
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: "synthetic-background-job".into(),
+                    kind: "record-final".into(),
+                    phase: "progress".into(),
+                    meeting_id: None,
+                    fraction: Some(0.42),
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            );
+        });
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        visual.update(|window, _| window.set_rem_size(px(32.)));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("toggle-sidebar").is_empty());
+            assert_eq!(
+                tree.read(tree.find("toolbar-recording")),
+                ("Button", "Recording · 1:03 · show recording controls")
+            );
+            assert_eq!(tree.read(tree.find("toolbar-pause")), ("Button", "Pause"));
+            assert_eq!(
+                tree.read(tree.find("toolbar-stop")),
+                ("Button", "Stop and save recording")
+            );
+            tree.find("toolbar-activity");
+            tree.find("toolbar-more");
+        });
+        let strip = visual.debug_bounds("identify-toolbar").unwrap();
+        let heading = visual.debug_bounds("identify-title").unwrap();
+        assert!(strip.bottom() <= heading.top());
+        visual.update(|window, _| {
+            let controls = gpui::base::test_support::snapshots(window);
+            for id in [
+                "toolbar-recording",
+                "toolbar-pause",
+                "toolbar-stop",
+                "toolbar-activity",
+                "toolbar-more",
+            ] {
+                let control = controls
+                    .iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == id)
+                    })
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                let bounds = control.bounds();
+                assert!(
+                    strip.contains(&bounds.origin) && strip.contains(&bounds.bottom_right()),
+                    "{id}: {bounds:?} outside {strip:?}"
+                );
+            }
+        });
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        visual.simulate_keystrokes("home down down down down down right");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("toggle-sidebar").is_empty());
+            assert!(
+                tree.assert_menu("Main menu · Recording")
+                    .contains(&"Show recording window".to_owned())
+            );
+            assert!(
+                tree.assert_menu("Main menu · Recording")
+                    .contains(&"Add note".to_owned())
+            );
+            let note = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "MenuItem" && node.name == "Add note")
+                .unwrap();
+            assert!(note.actions.iter().any(|action| action == "Click"));
+        });
+        kit::dialog_gate::click(visual, "toolbar-more", Role::Button);
+        let stop_position = |visual: &mut gpui::VisualTestContext| {
+            kit::dialog_gate::draw(visual);
+            visual.update(|window, _| {
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|part| part.to_string() == "toolbar-stop")
+                    })
+                    .unwrap()
+                    .bounds()
+                    .center()
+            })
+        };
+        let stop = stop_position(visual);
+        visual.simulate_mouse_down(stop, gpui::MouseButton::Left, Default::default());
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().session_id = "synthetic-next".into();
+            cx.notify();
+        });
+        let stop = stop_position(visual);
+        visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert!(
+            agent.0.lock().unwrap().is_empty(),
+            "a held stop reached the replacement recording"
+        );
+
+        visual.simulate_mouse_down(stop, gpui::MouseButton::Left, Default::default());
+        daemon.update(visual, |daemon, cx| {
+            daemon.panel.recording.as_mut().unwrap().status =
+                broscribe_ipc::RecordingStatus::Paused;
+            cx.notify();
+        });
+        let stop = stop_position(visual);
+        visual.simulate_mouse_up(stop, gpui::MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        assert!(
+            agent.0.lock().unwrap().is_empty(),
+            "a held stop survived the change to paused controls"
+        );
+
+        kit::dialog_gate::click(visual, "toolbar-stop", Role::Button);
+        assert!(matches!(
+            agent.0.lock().unwrap().as_slice(),
+            [Call::RecordStop { session_id }] if session_id == "synthetic-next"
+        ));
+    }
+
+    #[gpui::test]
+    fn identify_history_restores_its_meeting_scope(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let id = split_meeting(&state, "Synthetic planning", cx);
+        let (main, visual) = split_shell(&state, cx);
+        let focused = |visual: &gpui::VisualTestContext| {
+            main.read_with(visual, |main, cx| {
+                main.review
+                    .as_ref()
+                    .is_some_and(|review| review.read(cx).focused_mode().is_some())
+            })
+        };
+        state.update(visual, |state, cx| state.open_review(cx));
+        state.update(visual, |state, cx| {
+            state.open_identify(Some(id.clone()), cx)
+        });
+        visual.run_until_parked();
+        assert!(focused(visual));
+        visual.dispatch_action(crate::menu::NavigateBack);
+        visual.run_until_parked();
+        assert!(!focused(visual));
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Review
+        );
+        visual.dispatch_action(crate::menu::NavigateForward);
+        visual.run_until_parked();
+        assert!(focused(visual));
+        assert_eq!(
+            state.read_with(visual, |state, _| state.route().clone()),
+            Route::Identify { meeting: Some(id) }
+        );
     }
 
     #[gpui::test]
@@ -5127,10 +7004,10 @@ mod tests {
         };
         assert_eq!(visual.update(read_history), "Back");
         for _ in 0..60 {
-            state.update(visual, |state, cx| state.navigate(Route::ReviewQueue, cx));
+            state.update(visual, |state, cx| state.navigate(Route::Review, cx));
             state.update(visual, |state, cx| state.navigate(Route::people(), cx));
         }
-        assert_eq!(visual.update(read_history), "Back to Review queue");
+        assert_eq!(visual.update(read_history), "Back to Review");
         assert_eq!(main.read_with(visual, |main, _| main.back.len()), 50);
         for _ in 0..50 {
             visual.update(|window, cx| {
@@ -5141,7 +7018,7 @@ mod tests {
             main.read_with(visual, |main, _| (main.back.len(), main.forward.len())),
             (0, 50)
         );
-        state.update(visual, |state, cx| state.navigate(Route::library(), cx));
+        state.update(visual, |state, cx| state.navigate(Route::Meetings, cx));
         assert!(main.read_with(visual, |main, _| main.forward.is_empty()));
     }
 
@@ -5157,7 +7034,7 @@ mod tests {
             assert_eq!(role, "ListItem");
             words.to_owned()
         };
-        assert_eq!(visual.update(review_label), "Review queue");
+        assert_eq!(visual.update(review_label), "Review");
         assert!(visual.debug_bounds("nav-review-badge").is_none());
         visual.update(|_, cx| {
             main.update(cx, |main, cx| {
@@ -5165,10 +7042,7 @@ mod tests {
                 cx.notify();
             })
         });
-        assert_eq!(
-            visual.update(review_label),
-            "Review queue, 3 speakers to review"
-        );
+        assert_eq!(visual.update(review_label), "Review, 3 decisions to review");
         // The count is amber, because it counts decisions waiting.
         let badge = visual.debug_bounds("nav-review-badge").unwrap();
         visual.update(|window, cx| {
@@ -5180,14 +7054,23 @@ mod tests {
         });
         visual.update(|_, cx| {
             main.update(cx, |main, cx| {
-                main.shown.review_count_error = Some("The index is unavailable".into());
+                main.shown.index_upgrade_progress = crate::state::IndexUpgrade::Updating.progress();
                 cx.notify();
             })
         });
         assert_eq!(
             visual.update(review_label),
-            "Review queue, count unavailable"
+            "Review, Updating the library index…"
         );
+        assert!(visual.debug_bounds("nav-review-badge").is_none());
+        visual.update(|_, cx| {
+            main.update(cx, |main, cx| {
+                main.shown.index_upgrade_progress = None;
+                main.shown.review_count_error = Some("The index is unavailable".into());
+                cx.notify();
+            })
+        });
+        assert_eq!(visual.update(review_label), "Review, count unavailable");
         assert!(visual.debug_bounds("nav-review-badge").is_none());
     }
 
@@ -5244,57 +7127,503 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dragged_pane_widths_round_trip_and_restore_after_reopen(cx: &mut TestAppContext) {
+    fn sidebar_uses_its_fixed_rem_width_with_legacy_pane_widths(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("ui-state.json"),
+            br#"{"main_window":{"sidebar_width":235,"library_width":350}}"#,
+        )
+        .unwrap();
         let state = shell_state(cx, dir.path());
         cx.update(|cx| crate::ui_state::install(dir.path(), cx));
         let (_, visual) = split_shell(&state, cx);
         visual.simulate_resize(size(px(1250.), px(720.)));
         visual.run_until_parked();
-        let drag = |visual: &mut gpui::VisualTestContext, x: Pixels, change: f32| {
-            let from = gpui::point(x - px(2.), px(500.));
-            let to = gpui::point(x + px(change), from.y);
-            let button = gpui::MouseButton::Left;
-            visual.simulate_mouse_move(from, None, gpui::Modifiers::default());
-            visual.simulate_mouse_down(from, button, gpui::Modifiers::default());
-            visual.simulate_mouse_move(
-                gpui::point(x + px(10.), from.y),
-                button,
-                gpui::Modifiers::default(),
-            );
-            visual.simulate_mouse_move(to, button, gpui::Modifiers::default());
-            visual.simulate_mouse_up(to, button, gpui::Modifiers::default());
-            visual.run_until_parked();
-        };
-        let sidebar = visual.debug_bounds("main-sidebar").unwrap();
-        let detail = visual.debug_bounds("main-detail-pane").unwrap();
-        assert_eq!(sidebar.size.width, px(200.));
-        assert_eq!(detail.origin.x - sidebar.right(), px(LIST_WIDTH));
-        drag(visual, sidebar.right(), 36.);
-        let detail = visual.debug_bounds("main-detail-pane").unwrap();
-        drag(visual, detail.origin.x, 500.);
-        let (sidebar, list) = visual.update(|_, cx| {
-            let (_, sidebar, list) = crate::ui_state::main_panes(cx);
-            (sidebar.unwrap(), list.unwrap())
+        assert_eq!(
+            visual.debug_bounds("main-sidebar").unwrap().size.width,
+            px(200.)
+        );
+        visual.update(|_, cx| {
+            assert!(crate::ui_state::sidebar_visible(cx));
         });
-        assert!((230. ..=240.).contains(&sidebar), "{sidebar}");
-        assert_eq!(list, LIST_MAX_WIDTH);
-        visual.update(|window, _| window.remove_window());
-        cx.run_until_parked();
-        let path = dir.path().join("ui-state.json");
-        let saved = crate::ui_state::UiState::load(&path).main_window.unwrap();
+        let saved = crate::ui_state::UiState::load(&dir.path().join("ui-state.json"))
+            .main_window
+            .unwrap();
         assert_eq!(
             (saved.sidebar_width, saved.library_width),
-            (Some(sidebar), Some(list))
+            (Some(235.), Some(350.))
         );
-        cx.update(|cx| crate::ui_state::install(dir.path(), cx));
-        let (_, visual) = split_shell(&state, cx);
-        visual.simulate_resize(size(px(1250.), px(720.)));
+    }
+
+    #[gpui::test]
+    fn r53_activity_retry_names_the_meeting_in_the_delete_confirmation(cx: &mut TestAppContext) {
+        use broscribe_core::cleanup::{self, Doubt, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let id = split_meeting(&state, "Synthetic planning", cx);
+        let target = Target::Meeting(id.clone());
+        let retry = serde_json::json!({"target": target.key(), "state": "confirm_meeting"});
+        let reply = serde_json::json!({"state": "planned", "preview_confirmation": "fresh-token"});
+        crate::test_support::write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup retry {}'*) echo '{retry}';; *'delete {id} --dry-run'*) echo '{reply}';; esac",
+                target.key()
+            ),
+            &format!(
+                "if ($all -clike '*cleanup retry {}*') {{fx_print {}}} elseif ($all -clike '*delete {id} --dry-run*') {{fx_print {}}}",
+                target.key(),
+                crate::test_support::ps_str(&retry.to_string()),
+                crate::test_support::ps_str(&reply.to_string())
+            ),
+        );
+        state.update(cx, |state, cx| {
+            let entry = serde_json::json!({
+                "target": target, "title": "Old synthetic title",
+                "items": [{"path": "synthetic/meeting.json", "reason": Doubt::Unreadable}],
+                "advice": cleanup::ADVICE, "at": broscribe_core::schema::now(),
+                "untouched": true, "preview_only": true,
+            });
+            state
+                .library()
+                .write(|tx| cleanup::put_pending(tx, &serde_json::from_value(entry).unwrap()))
+                .unwrap();
+            state.refresh_activity(cx);
+        });
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-try-again", Role::Button);
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("delete-meeting-title")),
+                ("Heading", "Delete “Synthetic planning” permanently?")
+            );
+            assert_eq!(
+                tree.read(tree.find("delete-meeting-confirm")).1,
+                "Delete meeting"
+            );
+            assert!(state.read(cx).library().meeting_exists(&id).unwrap());
+        });
+    }
+
+    #[gpui::test]
+    fn r55_activity_can_dismiss_a_refused_meeting_preview(cx: &mut TestAppContext) {
+        r55_meeting_preview_activity(cx, false);
+    }
+
+    #[gpui::test]
+    fn r55_activity_retry_then_cancel_leaves_the_meeting_and_clears_the_row(
+        cx: &mut TestAppContext,
+    ) {
+        r55_meeting_preview_activity(cx, true);
+    }
+
+    fn r55_meeting_preview_activity(cx: &mut TestAppContext, retry: bool) {
+        use crate::test_support::{ps_path, ps_str, write_cli};
+        use broscribe_core::{
+            cleanup,
+            ledger::{Owner, Store},
+            lifecycle::{DeleteOptions, remember_delete_refusal},
+        };
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let id = split_meeting(&state, "Synthetic planning", cx);
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let ledger = Store::library(lib.root()).file(&Owner::Meeting(id.clone()));
+        let backup = std::fs::read(&ledger).unwrap();
+        std::fs::write(&ledger, b"{ damaged").unwrap();
+        let opts = DeleteOptions {
+            journal_root: dir.path().join("journal"),
+            cache_dir: None,
+        };
+        let refused = remember_delete_refusal(&lib, &FakeProcessProbe::new(1), &opts, &id).unwrap();
+        assert!(refused.pending.unwrap().preview_only);
+        let pending = lib.root().join(cleanup::PENDING_FILE);
+        let target = format!("meeting:{id}");
+        let plan = r#"{"state":"planned","preview_confirmation":"fresh-token"}"#;
+        let (verb, reply) = if retry {
+            std::fs::write(&ledger, &backup).unwrap();
+            (
+                "retry",
+                serde_json::json!({"state": "confirm_meeting", "target": target}).to_string(),
+            )
+        } else {
+            ("dismiss", r#"{"state":"dismissed"}"#.into())
+        };
+        write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup {verb} {target}'*) rm '{}'; echo '{reply}';; *) echo '{plan}';; esac",
+                pending.display()
+            ),
+            &format!(
+                "if ($all -clike '*cleanup {verb} {target}*') {{Remove-Item -LiteralPath {}; fx_echo {}}} else {{fx_echo {}}}",
+                ps_path(&pending),
+                ps_str(&reply),
+                ps_str(plan)
+            ),
+        );
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        open_activity(visual);
+        if retry {
+            kit::dialog_gate::click(visual, "job-try-again", Role::Button);
+            kit::dialog_gate::click(visual, "delete-meeting-cancel", Role::Button);
+        } else {
+            kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        }
         visual.run_until_parked();
-        let reopened = visual.debug_bounds("main-sidebar").unwrap();
-        let detail = visual.debug_bounds("main-detail-pane").unwrap();
-        assert_eq!(reopened.size.width, px(sidebar));
-        assert_eq!(detail.origin.x - reopened.right(), px(list));
+        assert!(!pending.exists());
+        assert!(lib.meeting_exists(&id).unwrap());
+        visual.update(|_, cx| {
+            let feed = state.read(cx).activity().read(cx);
+            assert!(
+                feed.pending_removals()
+                    .all(|row| row.id != format!("cleanup-{target}"))
+            );
+        });
+        let expected = if retry {
+            backup.as_slice()
+        } else {
+            b"{ damaged"
+        };
+        assert_eq!(std::fs::read(&ledger).unwrap(), expected);
+    }
+
+    #[gpui::test]
+    fn r33_recording_confirmations_keep_their_order(cx: &mut TestAppContext) {
+        r33_recording_confirmations(cx, false);
+    }
+
+    #[gpui::test]
+    fn r33_recording_confirmation_waits_for_a_meeting_write(cx: &mut TestAppContext) {
+        r33_recording_confirmations(cx, true);
+    }
+
+    #[gpui::test]
+    fn r41_queued_recording_confirmations_keep_the_in_flight_write_result(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Lunar planning", cx);
+        let second = split_meeting(&state, "Observatory review", cx);
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        state.update(visual, |s, cx| s.open_meeting(first.clone(), cx));
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let view = main.read(cx).meeting_view().unwrap().clone();
+            view.update(cx, |view, cx| {
+                view.set_recording_confirmation_test_busy(true, cx)
+            });
+            state.update(cx, |state, cx| {
+                for id in [&first, &second] {
+                    let meeting = state.library().load_meeting(id).unwrap();
+                    let plan = serde_json::json!({
+                        "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
+                        "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
+                    });
+                    assert!(state.open_cleanup_retry_confirmation(
+                        &serde_json::json!({
+                            "target": format!("recording:{id}"),
+                            "state": "confirm_recording",
+                            "recording_preview": plan,
+                        }),
+                        cx,
+                    ));
+                }
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::meeting(first.clone()));
+            assert!(!window.has_active_dialog(cx));
+            let view = main.read(cx).meeting_view().unwrap().clone();
+            view.update(cx, |view, cx| {
+                view.set_recording_confirmation_test_busy(false, cx);
+                cx.emit(MeetingWriteResult {
+                    kind: kit::StatusKind::Failed,
+                    words: "The recording deletion could not be saved.".into(),
+                    details: Some("Synthetic recording cleanup details".into()),
+                });
+            });
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::meeting(first.clone()));
+            assert!(window.has_active_dialog(cx));
+        });
+        kit::dialog_gate::click(visual, "delete-recording-cancel", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(state.read(cx).route(), &Route::meeting(second));
+            assert!(window.has_active_dialog(cx));
+        });
+        kit::dialog_gate::click(visual, "delete-recording-cancel", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let words = tree.read(tree.find("meeting-write-result")).1;
+            assert!(words.contains("Lunar planning"), "{words}");
+            assert!(
+                words.contains("The recording deletion could not be saved."),
+                "{words}"
+            );
+        });
+        kit::dialog_gate::click(visual, "copy-meeting-write-result", Role::Button);
+        visual.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("Synthetic recording cleanup details".into())
+            );
+        });
+        kit::dialog_gate::click(visual, "dismiss-meeting-write-result", Role::Button);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("meeting-write-result").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn r41_layout_wraps_the_long_title_and_keeps_actions_reachable(cx: &mut TestAppContext) {
+        let title: String = "Planning and rehearsal "
+            .repeat(9)
+            .chars()
+            .take(200)
+            .collect();
+        assert!(broscribe_core::ops::validate_title(&title).is_ok());
+        r36_layout_recording_confirmation(cx, &title, |visual, _, _| {
+            let scroll = visual.debug_bounds("kit-dialog-text-scroll").unwrap();
+            let action = visual.debug_bounds("delete-recording-confirm").unwrap();
+            let subject = visual.debug_bounds("delete-recording-title").unwrap();
+            assert!(subject.size.height > px(80.) && subject.top() >= scroll.top());
+            assert!(scroll.size.height >= px(64.), "{scroll:?}");
+            assert!(scroll.bottom() <= action.top() && action.bottom() <= px(420.));
+            assert!(kit::assert_text_region(
+                visual,
+                "Delete recording with a long title at Largest",
+                "confirm-dialog-body",
+                "Explanation",
+            ));
+            visual.simulate_keystrokes("end");
+            kit::dialog_gate::draw(visual);
+            let irreversible = visual.debug_bounds("confirmation-irreversible").unwrap();
+            assert!(irreversible.top() >= scroll.top());
+            assert!(irreversible.bottom() <= scroll.bottom());
+        });
+    }
+
+    #[gpui::test]
+    fn r43_changed_recording_plan_names_the_retained_file_once(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        state.update(cx, |state, cx| {
+            let saved = save_reading_size(&state.paths().data_dir, ReadingSize::Largest);
+            state.set_config(saved, cx);
+        });
+        let title: String = "Planning and rehearsal for the community lantern walk "
+            .repeat(4)
+            .chars()
+            .take(198)
+            .collect();
+        let id = split_meeting(&state, &title, cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        kit::resize(visual, 600., 420.);
+        kit::use_text_size(visual, ReadingSize::Largest);
+        state.update(visual, |state, cx| {
+            let meeting = state.library().load_meeting(&id).unwrap();
+            assert!(state.open_cleanup_retry_confirmation(
+                &serde_json::json!({
+                    "target": format!("recording:{id}"),
+                    "state": "confirm_recording",
+                    "recording_preview": {
+                        "verdict": "delete", "reason": "override", "recording_fence": "changed",
+                        "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
+                        "preview_changed": true, "audio_stays": true, "items_to_remove": 2,
+                        "left_in_place": [{"path": "audio.m4a", "reason": "changed"}],
+                    },
+                }),
+                cx,
+            ));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let dialog = tree
+                .nodes
+                .iter()
+                .position(|node| node.role == "AlertDialog")
+                .unwrap();
+            let notice = tree.find("delete-recording-plan-changed");
+            assert!(tree.subtree(dialog).contains(&notice));
+            assert_eq!(
+                tree.read(notice).1,
+                "The deletion plan changed. Review it before confirming again."
+            );
+            assert_eq!(
+                tree.read(tree.find("delete-recording-retained")).1,
+                "The recording file “audio.m4a” will stay in place because it changed since BroScribe created it."
+            );
+            assert!(
+                tree.read(tree.find("delete-recording-keep-override"))
+                    .1
+                    .contains("Choose Stop keeping to use the Storage rule again.")
+            );
+            assert!(tree.all("delete-recording-effect").is_empty());
+            assert_eq!(
+                tree.read(tree.find("delete-recording-removes")).1,
+                "2 related files or folders will be removed."
+            );
+        });
+        assert!(kit::tab_to(visual, "Explanation"));
+        visual.simulate_keystrokes("end");
+        kit::dialog_gate::draw(visual);
+        let scroll = visual.debug_bounds("kit-dialog-text-scroll").unwrap();
+        let footer = visual.debug_bounds("delete-recording-confirm").unwrap();
+        let notice = visual
+            .debug_bounds("delete-recording-plan-changed")
+            .unwrap();
+        assert!(
+            notice.top() >= scroll.top() && notice.bottom() <= scroll.bottom(),
+            "notice {notice:?} outside scroll body {scroll:?}"
+        );
+        assert!(
+            notice.bottom() <= footer.top(),
+            "{notice:?} overlaps {footer:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn r36_layout_queued_confirmation_names_an_untitled_recording_by_start_time(
+        cx: &mut TestAppContext,
+    ) {
+        r36_layout_recording_confirmation(cx, " ", |visual, state, id| {
+            let started = state.read_with(visual, |s, _| {
+                s.library().load_meeting(id).unwrap().started_at
+            });
+            let local = started.with_timezone(&chrono::Local);
+            let expected = format!(
+                "Delete the recording of “Recording from {}”?",
+                local.format("%b %-d, %Y at %H:%M")
+            );
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("delete-recording-title")).1, expected);
+            });
+        });
+    }
+
+    fn r36_layout_recording_confirmation(
+        cx: &mut TestAppContext,
+        title: &str,
+        check: impl FnOnce(&mut gpui::VisualTestContext, &Entity<AppState>, &MeetingId),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        state.update(cx, |state, cx| {
+            let saved = save_reading_size(&state.paths().data_dir, ReadingSize::Largest);
+            state.set_config(saved, cx);
+        });
+        let id = split_meeting(&state, title, cx);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(600.), px(420.)));
+        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        state.update(visual, |state, cx| {
+            let meeting = state.library().load_meeting(&id).unwrap();
+            assert!(state.open_cleanup_retry_confirmation(
+                &serde_json::json!({
+                    "target": format!("recording:{id}"),
+                    "state": "confirm_recording",
+                    "recording_preview": {
+                        "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
+                        "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
+                    },
+                }),
+                cx,
+            ));
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        if !title.trim().is_empty() {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                let expected = format!("Delete the recording of “{title}”?");
+                assert_eq!(tree.read(tree.find("delete-recording-title")).1, expected);
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.role == "AlertDialog" && node.name == expected)
+                );
+            });
+        }
+        check(visual, &state, &id);
+    }
+
+    fn r33_recording_confirmations(cx: &mut TestAppContext, busy: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let first = split_meeting(&state, "Lunar planning", cx);
+        let second = split_meeting(&state, "Observatory review", cx);
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        state.update(visual, |s, cx| s.open_meeting(first.clone(), cx));
+        visual.run_until_parked();
+        let meeting = visual.update(|window, cx| {
+            window.open_alert_dialog(cx, |dialog, _, _| {
+                dialog.title(crate::ui::heading("r33-blocking-dialog", "Existing dialog"))
+            });
+            let meeting = main.read(cx).meeting.as_ref().unwrap().1.clone();
+            meeting.update(cx, |view, cx| view.set_recording_confirmation_test_busy(busy, cx));
+            state.update(cx, |state, cx| {
+                for id in [&first, &second, &first] {
+                    let meeting = state.library().load_meeting(id).unwrap();
+                    assert!(state.open_cleanup_retry_confirmation(
+                        &serde_json::json!({
+                            "target": format!("recording:{id}"),
+                            "state": "confirm_recording",
+                            "recording_preview": {
+                                "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
+                                "meeting_title": meeting.title, "meeting_started_at": meeting.started_at,
+                            },
+                        }),
+                        cx,
+                    ));
+                }
+            });
+            meeting
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            a11y_tree::draw_and_read(window, cx).find("r33-blocking-dialog");
+            window.close_dialog(cx);
+        });
+        visual.run_until_parked();
+        if busy {
+            visual.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                assert_eq!(main.read(cx).retry_confirmations.len(), 2);
+                meeting.update(cx, |view, cx| {
+                    view.set_recording_confirmation_test_busy(false, cx)
+                });
+            });
+            visual.run_until_parked();
+        }
+        for (id, name) in [(first, "Lunar planning"), (second, "Observatory review")] {
+            visual.update(|window, cx| {
+                assert_eq!(state.read(cx).route(), &Route::meeting(id));
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("delete-recording-title")).1,
+                    format!("Delete the recording of “{name}”?"),
+                );
+            });
+            kit::dialog_gate::click(visual, "delete-recording-cancel", Role::Button);
+            visual.run_until_parked();
+        }
+        visual.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     }
 
     #[gpui::test]
@@ -5311,9 +7640,9 @@ mod tests {
         ] {
             visual.update(|_, cx| main.update(cx, |main, _| main.host = host));
             for (route, title) in [
-                (Route::ReviewQueue, "Review queue"),
+                (Route::Review, "Review"),
                 (Route::people(), "People"),
-                (Route::library(), "Library"),
+                (Route::Meetings, "Meetings"),
                 (Route::meeting(meeting.clone()), "Synthetic lunar planning"),
                 (Route::meeting(untitled.clone()), "Untitled meeting"),
             ] {
@@ -5372,28 +7701,1005 @@ mod tests {
         })
     }
 
+    fn open_activity(visual: &mut gpui::VisualTestContext) {
+        kit::dialog_gate::draw(visual);
+        let trigger = visual.debug_bounds("toolbar-activity").unwrap();
+        visual.simulate_click(trigger.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    }
+
+    fn legacy_discard_state(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<AppState> {
+        use broscribe_core::cleanup::{self, Doubt, Target};
+
+        let reply = r#"{"target":"session:s-0000a2","discard_preview":{"files":["synthetic/track.f32"],"token":"synthetic-preview"}}"#;
+        crate::test_support::write_cli(
+            &dir.join("no-such-cli"),
+            &format!("printf '%s\\n' '{reply}'"),
+            &format!("fx_print {}", crate::test_support::ps_str(reply)),
+        );
+        let state = shell_state(cx, dir);
+        state.update(cx, |state, cx| {
+            let entry = serde_json::json!({
+                "target": Target::Session("s-0000a2".into()), "title": "Synthetic recording",
+                "items": [{"path": "synthetic/track.f32", "reason": Doubt::ConfirmDiscard}],
+                "advice": cleanup::DISCARD_CONFIRM_ADVICE, "at": broscribe_core::schema::now(),
+            });
+            state
+                .library()
+                .write(|tx| cleanup::put_pending(tx, &serde_json::from_value(entry).unwrap()))
+                .unwrap();
+            state.refresh_activity(cx);
+        });
+        state
+    }
+
     #[gpui::test]
-    fn status_bar_stays_one_line_and_more_opens_every_job(cx: &mut TestAppContext) {
+    fn r52_cancel_review_discard_restores_activity_and_button_focus(cx: &mut TestAppContext) {
+        use gpui::component::WindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = legacy_discard_state(cx, dir.path());
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        visual.run_until_parked();
+        open_activity(visual);
+        let label = "Review discard for Synthetic recording, Discard needs confirmation";
+        let bounds = job_button(visual, label).unwrap();
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+        kit::dialog_gate::click(visual, "cleanup-dismiss-cancel", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            window.draw(cx).clear(cx);
+            let button = gpui::base::test_support::snapshots(window)
+                .into_iter()
+                .find(|node| node.label() == Some(label))
+                .expect("Review discard is visible in Activity again");
+            assert_eq!(button.focused(), Some(true));
+        });
+    }
+
+    #[gpui::test]
+    fn r52_activity_presents_discard_as_needing_confirmation(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = legacy_discard_state(cx, dir.path());
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.read(tree.find("toolbar-activity"))
+                    .1
+                    .contains("1 needs your confirmation")
+            );
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|node| node.name.contains("Discard needs confirmation"))
+            );
+            assert!(
+                !tree
+                    .nodes
+                    .iter()
+                    .any(|node| node.role == "Alert" && node.name.contains("Discard"))
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn r45_activity_asks_to_restore_an_unreadable_person_profile(cx: &mut TestAppContext) {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = shell_state(cx, &root);
+        let library = state.read_with(cx, |state, _| state.library().clone());
+        let id = library.new_person_id();
+        let person = broscribe_core::schema::Person::new(id.clone(), "Synthetic Person");
+        library.write(|tx| tx.save_person(&person)).unwrap();
+        let profile = library.person_dir(&id).join("person.md");
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = broscribe_core::ops::with_index(&library, |tx, index| {
+            broscribe_core::ops::forget_person(tx, index, id.as_str())
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), "cleanup_pending");
+        assert!(profile.is_file());
+
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = split_shell(&state, cx);
+        visual.run_until_parked();
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let words = tree.read(tree.find("job-failure")).1;
+            assert!(
+                words.contains("Restore access to the person profile, then choose Try again."),
+                "{words}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn r42_activity_opens_with_only_the_copied_profile_notice(cx: &mut TestAppContext) {
+        use broscribe_core::maintenance::{PROFILE_MARKER, profile_id};
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let copy = dir.path().join("copy");
+        let original_data = resolve_paths(&FakePaths::new(&original)).unwrap().data_dir;
+        let copy_data = resolve_paths(&FakePaths::new(&copy)).unwrap().data_dir;
+        let _original = crate::test_support::admission(&original_data);
+        std::fs::create_dir_all(&copy_data).unwrap();
+        for file in [PROFILE_MARKER, ".broscribe-profile-location"] {
+            std::fs::copy(original_data.join(file), copy_data.join(file)).unwrap();
+        }
+        let state = shell_state(cx, &copy);
+        assert_ne!(
+            profile_id(&original_data).unwrap(),
+            profile_id(&copy_data).unwrap()
+        );
+        state.update(cx, |state, cx| {
+            state.navigate(crate::state::Route::Today, cx);
+            state.refresh_activity(cx);
+        });
+        let (_, visual) = split_shell(&state, cx);
+        visual.run_until_parked();
+        state.read_with(visual, |state, cx| {
+            let [item] = state.activity().read(cx).items() else {
+                panic!("expected one Activity row");
+            };
+            assert_eq!(item.id, "profile-copy");
+        });
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-job-profile-copy")),
+                ("ListItem", "Opened a copy of this profile")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn r69_activity_shows_captions_kept_during_speaker_recheck(cx: &mut TestAppContext) {
+        use broscribe_core::learning;
+        use broscribe_core::queue::Queue;
+        use broscribe_core::schema::{self, Meeting, ProcessingStatus, Source};
+        use broscribe_pipeline::reresolve::{self, ReresolveAdmission};
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        for confirmed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = shell_state(cx, dir.path());
+            let (lib, data) = state.read_with(cx, |state, _| {
+                (state.library().clone(), state.paths().data_dir.clone())
+            });
+            let config = Config::load(&data).unwrap();
+            let id = lib.new_meeting_id().unwrap();
+            let mut meeting = Meeting::new(id.clone(), Source::Import, schema::now());
+            meeting.processing.status = ProcessingStatus::Done;
+            lib.write(|tx| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+            let captions = lib.meeting_dir(&id).unwrap().join("captions.jsonl");
+            std::fs::write(&captions, b"synthetic unproven captions").unwrap();
+            if confirmed {
+                let (plans, _, _) = reresolve::re_resolve_confirmed(&lib, || {
+                    let preview = reresolve::preview(
+                        &lib,
+                        &config.profile.speaker_embedding,
+                        None,
+                        &config.live,
+                    )?;
+                    assert!(preview.meetings.is_empty());
+                    Ok(ReresolveAdmission {
+                        config,
+                        search: String::new(),
+                        preview: Some(preview),
+                    })
+                })
+                .unwrap();
+                assert!(plans.is_empty());
+            } else {
+                let request = lib
+                    .write(|tx| learning::request(tx, &config.profile.speaker_embedding, None))
+                    .unwrap();
+                let lease = Queue::open(lib.root())
+                    .unwrap()
+                    .claim(&lib, &request.job_id, &FakeProcessProbe::new(1))
+                    .unwrap()
+                    .unwrap();
+                let result =
+                    broscribe_pipeline::reidentify::run(&lib, &lease, &data, 2, &mut |_| {})
+                        .unwrap();
+                lease.release(&lib).unwrap();
+                assert!(!result.continues);
+                assert!(result.changed.is_empty());
+            }
+            assert_eq!(
+                std::fs::read(&captions).unwrap(),
+                b"synthetic unproven captions"
+            );
+
+            state.update(cx, |state, cx| state.refresh_activity(cx));
+            let (_, visual) = split_shell(&state, cx);
+            visual.run_until_parked();
+            open_activity(visual);
+            let tree = visual.update(a11y_tree::draw_and_read);
+            let row = tree.find("activity-job-saved-captions");
+            assert!(tree.subtree(row).into_iter().any(|ix| {
+                tree.nodes[ix]
+                    .name
+                    .contains("Kept captions.jsonl in place without using it.")
+            }));
+        }
+    }
+
+    #[gpui::test]
+    fn r38_activity_opens_with_only_completed_retention_results(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
-        let deps = SetupDeps {
-            mic: Arc::new(FakeMicCapture::new(16_000)),
-            system: Arc::new(FakeSystemInfo::default()),
-        };
-        let window = cx.update(|cx| {
-            theme::init(cx);
-            open_main_window(&state, &deps, cx).unwrap()
+        let (_, visual) = split_shell(&state, cx);
+        let activity = state.read_with(visual, |state, _| state.activity().clone());
+        activity.update(visual, |feed, cx| {
+            for name in ["Planning", "Check-in"] {
+                feed.removal_completed(
+                    format!("Retention · {name}"),
+                    crate::views::removal_result::LeftInPlace {
+                        words: format!("These items were left in place. {name}.wav."),
+                        details: format!("/synthetic/{name}.wav"),
+                        folder: None,
+                    },
+                    cx,
+                );
+            }
         });
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            for name in ["Planning", "Check-in"] {
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.name == format!("Retention · {name}"))
+                );
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.name.contains(&format!("{name}.wav")))
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn r26_today_summary_tooltip_fits_and_stays_behind_activity(cx: &mut TestAppContext) {
+        let clock = cx.executor().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (data_dir, library) = state.read_with(cx, |state, _| {
+            (state.paths().data_dir.clone(), state.library().clone())
+        });
+        let now = chrono::Utc::now().fixed_offset();
+        let id = MeetingId::random();
+        let mut meeting = broscribe_core::schema::Meeting::new(
+            id.clone(),
+            broscribe_core::schema::Source::Import,
+            now,
+        );
+        meeting.title = Some("Synthetic observatory report".into());
+        meeting.enrichment = Some(serde_json::from_value(serde_json::json!({
+            "provider": "synthetic",
+            "created_at": now,
+            "summary": "Volunteers will compare the telescope measurements at sunrise and send the resulting charts. ".repeat(3),
+        })).unwrap());
+        broscribe_core::ops::with_index(&library, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
+        state.update(cx, |state, cx| {
+            state.set_config(saved, cx);
+            state.navigate(Route::Today, cx);
+        });
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        kit::resize(visual, 1440., 900.);
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: "j-synthetic".into(),
+                    kind: "record-final".into(),
+                    meeting_id: None,
+                    phase: "started".into(),
+                    fraction: None,
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            )
+        });
+        kit::dialog_gate::draw(visual);
+        let card_bounds = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                crate::ui::a11y_tree::draw_and_read(window, cx);
+                gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.label().is_some_and(|label| {
+                            label.starts_with("Open Synthetic observatory report")
+                        })
+                    })
+                    .unwrap()
+                    .bounds()
+            })
+        };
+        let page = visual.debug_bounds("today-page").unwrap();
+        let card = card_bounds(visual);
+        if card.center().y > page.bottom() - px(20.) {
+            visual.simulate_event(gpui::ScrollEvent {
+                position: page.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    px(0.),
+                    page.center().y - card.center().y,
+                )),
+                ..Default::default()
+            });
+            kit::dialog_gate::draw(visual);
+        }
+        let card = card_bounds(visual);
+        let hover = gpui::point(card.right() - px(2.), card.center().y);
+        let tooltips = |visual: &mut gpui::VisualTestContext| {
+            visual.simulate_mouse_move(hover, None, gpui::Modifiers::none());
+            visual.run_until_parked();
+            clock.advance_clock(std::time::Duration::from_secs(2));
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.nodes.into_iter().any(|node| node.role == "Tooltip")
+            })
+        };
+        assert!(
+            tooltips(visual),
+            "hovering {hover:?} in card {card:?} and page {page:?} must show the summary"
+        );
+        let tip = visual.debug_bounds("meeting-preview-tooltip").unwrap();
+        let viewport =
+            visual.update(|window, _| Bounds::new(Default::default(), window.viewport_size()));
+        assert_eq!(viewport.intersect(&tip), tip);
+        assert!(tip.size.height > px(64.), "summary must wrap: {tip:?}");
+        open_activity(visual);
+        assert!(visual.update(|_, cx| main.read(cx).activity.is_open(cx)));
+        assert!(
+            !tooltips(visual),
+            "a background summary must not cover Activity"
+        );
+        visual.simulate_keystrokes("escape");
+        assert!(
+            tooltips(visual),
+            "closing Activity restores the summary tooltip"
+        );
+        visual.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.host = HostPlatform::Linux;
+                main.open_main_menu(true, window, cx);
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("meeting-preview-tooltip").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn r27_activity_names_the_target_and_kind_of_each_removal(cx: &mut TestAppContext) {
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let name = "Synthetic person";
+        let other_name = "Synthetic colleague";
+        let person = broscribe_core::PersonId::parse("p-000001").unwrap();
+        let other = broscribe_core::PersonId::parse("p-000002").unwrap();
+        state.update(cx, |state, cx| {
+            let lib = state.library();
+            for (target, name, reason) in [
+                (Target::Person(person.clone()), name, Doubt::Unreadable),
+                (Target::Readings(person.clone()), name, Doubt::InUse),
+                (Target::Person(other), other_name, Doubt::Unreadable),
+            ] {
+                let entry = PendingEntry {
+                    target,
+                    title: Some(name.into()),
+                    items: vec![PendingItem {
+                        path: lib.root().join("synthetic"),
+                        reason,
+                    }],
+                    advice: cleanup::ADVICE.into(),
+                    at: broscribe_core::schema::now(),
+                    profile: None,
+                    origin_profile: None,
+                    dismissed_at: None,
+                    identity: Default::default(),
+                    capture_files: None,
+                    delete_now: false,
+                    untouched: false,
+                    preview_only: false,
+                };
+                lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+            }
+            state
+                .activity()
+                .update(cx, |feed, cx| feed.refresh(lib, cx));
+        });
+        let (_, visual) = split_shell(&state, cx);
         visual.run_until_parked();
-        let idle = visual.debug_bounds("main-status-bar").unwrap();
-        assert_eq!(idle.size.height, px(28.));
-        assert!(job_button(&mut visual, "+2 more").is_none());
+        open_activity(visual);
+        for (name, operation) in [
+            (name, "Forgetting a person needs attention"),
+            (name, "Kept voice readings removal waiting"),
+            (other_name, "Forgetting a person needs attention"),
+        ] {
+            for action in ["Try again", "Copy details"] {
+                assert!(job_button(visual, &format!("{action} for {name}, {operation}")).is_some());
+            }
+            assert!(job_button(visual, &format!("Dismiss for {name}, {operation}")).is_none());
+        }
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let waits: usize = tree
+                .all("job-progress-words")
+                .into_iter()
+                .map(|node| {
+                    tree.read(node)
+                        .1
+                        .matches("Waiting for the job to finish.")
+                        .count()
+                })
+                .sum();
+            assert_eq!(waits, 1);
+            for node in tree.all("job-failure") {
+                assert!(
+                    tree.read(node)
+                        .1
+                        .contains("Some items may already have been removed.")
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn r25_activity_dismisses_the_request_and_shows_a_later_occurrence(cx: &mut TestAppContext) {
+        use crate::test_support::{ps_path, ps_str, write_cli};
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join("lib").join(cleanup::PENDING_FILE);
+        let reply = r#"{"state":"dismissed"}"#;
+        let cli = write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup dismiss person:p-000001'*) rm '{}';; esac\necho '{reply}'",
+                pending.display()
+            ),
+            &format!(
+                "if ($all -clike '*cleanup dismiss person:p-000001*') {{Remove-Item -LiteralPath {}}}; fx_echo {}",
+                ps_path(&pending),
+                ps_str(reply),
+            ),
+        );
+        assert!(cli.is_file());
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let path = lib.root().join("synthetic");
+        std::fs::write(&path, "keep").unwrap();
+        let mut entry = PendingEntry {
+            target: Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
+            title: Some("Synthetic person".into()),
+            items: vec![PendingItem {
+                path: path.clone(),
+                reason: Doubt::Unreadable,
+            }],
+            advice: cleanup::ADVICE.into(),
+            at: broscribe_core::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: true,
+            preview_only: false,
+        };
+        lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = split_shell(&state, cx);
+        visual.run_until_parked();
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        assert!(!pending.is_file(), "Dismiss must drop the pending request");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                ("Status", "Removal request dismissed. Nothing was removed.")
+            );
+        });
+        entry.at += std::time::Duration::from_secs(2);
+        lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        for action in ["Try again", "Dismiss"] {
+            assert!(
+                job_button(
+                    visual,
+                    &format!("{action} for Synthetic person, Forgetting a person needs attention")
+                )
+                .is_some()
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn r58_activity_reports_storage_receipt_dismissal(cx: &mut TestAppContext) {
+        use crate::test_support::{ps_path, ps_str, write_cli};
+        use broscribe_core::activity::CleanupReceipt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        CleanupReceipt::publish_scheduled_storage(
+            &lib,
+            "Synthetic stop".into(),
+            "".into(),
+            true,
+            &(),
+        )
+        .unwrap();
+        let receipt_dir = lib.cleanup_data_dir().map_or_else(
+            || lib.root().join(broscribe_core::paths::INDEX_DIR),
+            |data| data.join(CleanupReceipt::DIR),
+        );
+        let receipt = std::fs::read_dir(receipt_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .unwrap();
+        let reply = r#"{"state":"dismissed","target":"scheduled-storage"}"#;
+        write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup dismiss scheduled-storage'*) rm '{}'; echo '{reply}';; esac",
+                receipt.display()
+            ),
+            &format!(
+                "if ($all -clike '*cleanup dismiss scheduled-storage*') {{Remove-Item -LiteralPath {}; fx_echo {}}}",
+                ps_path(&receipt),
+                ps_str(reply)
+            ),
+        );
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = split_shell(&state, cx);
+        visual.run_until_parked();
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        assert!(!receipt.exists());
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                ("Status", "Storage rule receipt dismissed.")
+            );
+            assert!(tree.all("job-dismiss").is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn r62_activity_older_recordings_notice_opens_library_and_ok_dismisses_forever(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::test_support::{ps_path, ps_str, write_cli};
+        use broscribe_core::{
+            config::{Config, Retention},
+            ledger::{Kind, Owner, Store, older},
+            schema::{
+                self, Handling, Meeting, ProcessingStatus, Recording, RecordingState, Source,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (lib, data_dir) = state.read_with(cx, |state, _| {
+            (state.library().clone(), state.paths().data_dir.clone())
+        });
+        for title in ["Legacy one", "Legacy two"] {
+            let id = lib.new_meeting_id().unwrap();
+            let mut meeting = Meeting::new(id.clone(), Source::Import, schema::now());
+            meeting.title = Some(title.into());
+            meeting.processing.status = ProcessingStatus::Done;
+            meeting.recording = Some(Recording {
+                path: std::path::PathBuf::from("audio.m4a"),
+                handling: Handling::Copy,
+                state: RecordingState::Available,
+                original_path: None,
+                sha256: "a".repeat(64),
+                source_sha256: None,
+                bytes: 64,
+                retention_override: None,
+                delete_after: None,
+                sources: Vec::new(),
+            });
+            let meeting_dir = lib
+                .write(|tx| {
+                    let dir = tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)?;
+                    Ok(dir)
+                })
+                .unwrap();
+            let audio = meeting_dir.join("audio.m4a");
+            std::fs::write(&audio, b"synthetic legacy audio").unwrap();
+            let store = Store::library(lib.root());
+            let owner = Owner::Meeting(id);
+            store.record(&owner, &audio, Kind::Recording).unwrap();
+            store
+                .update(&owner, |ledger| {
+                    ledger
+                        .entries
+                        .iter_mut()
+                        .for_each(|entry| entry.legacy = Some(true));
+                })
+                .unwrap();
+        }
+        let mut config = Config::default();
+        config.library = Some(lib.root().to_path_buf());
+        config.retention = Retention::DeleteAfterDays { days: 30 };
+        config.save(&data_dir).unwrap();
+
+        let activity_dir = data_dir.join(broscribe_core::activity::CleanupReceipt::DIR);
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = split_shell(&state, cx);
+        visual.run_until_parked();
+        let notice_file = std::fs::read_dir(&activity_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("cleanup-receipt-older-recordings-")
+            })
+            .expect("notice state file written in profile data dir");
+        let dismissed_json = r#"{"shown":true,"dismissed":true}"#;
+        let reply = format!(r#"{{"state":"dismissed","target":"{}"}}"#, older::ROW);
+        write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup dismiss {}'*) printf '%s' '{}' > '{}'; echo '{}';; esac",
+                older::ROW,
+                dismissed_json,
+                notice_file.display(),
+                reply,
+            ),
+            &format!(
+                "if ($all -clike '*cleanup dismiss {}*') {{Set-Content -LiteralPath {} -Value {}; fx_echo {}}}",
+                older::ROW,
+                ps_path(&notice_file),
+                ps_str(dismissed_json),
+                ps_str(&reply),
+            ),
+        );
+
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.nodes.iter().any(|node| {
+                node.name.contains(
+                    "Your Storage rule applies to recordings made after you updated BroScribe. 2 older recordings stay on your disk; delete them yourself if you no longer need them.",
+                )
+            }));
+            assert_eq!(
+                tree.read(tree.find("job-show-folder")),
+                ("Button", "Show folder, Older recordings")
+            );
+            assert_eq!(
+                tree.read(tree.find("job-ok")),
+                ("Button", "OK, Older recordings")
+            );
+            assert!(tree.all("job-copy-details").is_empty());
+            assert!(tree.all("job-review").is_empty());
+            assert!(tree.all("job-not-now").is_empty());
+        });
+
+        // Show folder opens the library folder.
+        let _ = crate::views::export::take_last_file_action();
+        kit::dialog_gate::click(visual, "job-show-folder", Role::Button);
+        visual.run_until_parked();
+        assert_eq!(
+            crate::views::export::take_last_file_action(),
+            Some(crate::views::export::LastFileAction::OpenWithSystem(
+                lib.root().to_path_buf(),
+            ))
+        );
+
+        // OK dismisses the notice forever.
+        kit::dialog_gate::click(visual, "job-ok", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                ("Status", "Older recordings notice dismissed.")
+            );
+            assert!(tree.all("job-ok").is_empty());
+            assert!(tree.all("job-show-folder").is_empty());
+        });
+        visual.update(|_window, cx| {
+            state.update(cx, |state, cx| state.refresh_activity(cx));
+        });
+        visual.run_until_parked();
+        visual.update(|_window, cx| {
+            assert!(
+                !state
+                    .read(cx)
+                    .activity()
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .any(|item| item.id == older::ROW)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn r27_activity_keeps_the_last_removal_retry_result(cx: &mut TestAppContext) {
+        assert_removal_retry_feedback(cx, false);
+    }
+
+    #[gpui::test]
+    fn r43_activity_foreign_dismiss_cancel_restores_the_row_at_standard(cx: &mut TestAppContext) {
+        r31_activity_foreign_dismiss(cx, ReadingSize::Standard, false);
+    }
+
+    #[gpui::test]
+    fn r43_activity_foreign_dismiss_cancel_restores_the_row_at_largest(cx: &mut TestAppContext) {
+        r31_activity_foreign_dismiss(cx, ReadingSize::Largest, true);
+    }
+
+    fn r31_activity_foreign_dismiss(cx: &mut TestAppContext, size: ReadingSize, discard: bool) {
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"state":"dismissed"}"#;
+        crate::test_support::write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!("printf '%s\\n' '{reply}'"),
+            &format!("fx_print {}", crate::test_support::ps_str(reply)),
+        );
+        let state = shell_state(cx, dir.path());
+        let id = broscribe_core::MeetingId::parse("m-000001").unwrap();
+        state.update(cx, |state, cx| {
+            let saved = save_reading_size(&state.paths().data_dir, size);
+            state.set_config(saved, cx);
+            let lib = state
+                .library()
+                .clone()
+                .with_cleanup_profile(&dir.path().join("other-profile"));
+            let entry = PendingEntry {
+                target: if discard {
+                    Target::Session("s-1234".into())
+                } else {
+                    Target::Meeting(id)
+                },
+                title: Some("Synthetic meeting".into()),
+                items: vec![PendingItem {
+                    path: lib.root().join("synthetic"),
+                    reason: Doubt::Unreadable,
+                }],
+                advice: cleanup::ADVICE.into(),
+                at: broscribe_core::schema::now(),
+                profile: None,
+                origin_profile: None,
+                dismissed_at: None,
+                identity: Default::default(),
+                capture_files: None,
+                delete_now: false,
+                untouched: true,
+                preview_only: false,
+            };
+            lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+            state.refresh_activity(cx);
+        });
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        kit::use_text_size(visual, size);
+        visual.run_until_parked();
+        open_activity(visual);
+        if !discard {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("toolbar-activity")).1,
+                    "Activity, 1 needs attention, expanded"
+                );
+            });
+        }
+        let kind = if discard {
+            Target::Session("s-1234".into()).heading()
+        } else {
+            "Meeting deletion needs attention"
+        };
+        let expected =
+            format!("Dismiss request from another profile for Synthetic meeting, {kind}");
+        let button = job_button(visual, &expected).expect("named dismissal action");
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("cleanup-dismiss-title")).1,
+                if discard {
+                    "Dismiss the recording discard request for “Synthetic meeting”?"
+                } else {
+                    "Dismiss the meeting deletion request for “Synthetic meeting”?"
+                }
+            );
+            assert_eq!(
+                tree.read(tree.find("cleanup-dismiss-explanation")).1,
+                "Nothing will be deleted."
+            );
+            assert!(tree.all("confirmation-irreversible").is_empty());
+            if discard {
+                assert!(
+                    tree.read(tree.find("cleanup-dismiss-keeps"))
+                        .1
+                        .contains("kept so BroScribe can transcribe it and save it as a meeting")
+                );
+            }
+        });
+        assert!(
+            !visual.update(|_, cx| main.read(cx).activity.is_open(cx)),
+            "{size:?}"
+        );
+        let viewport =
+            visual.update(|window, _| Bounds::new(Default::default(), window.viewport_size()));
+        for id in ["cleanup-dismiss-cancel", "cleanup-dismiss-confirm"] {
+            let control = visual.debug_bounds(id).expect(id);
+            assert_eq!(viewport.intersect(&control), control, "{size:?} {id}");
+        }
+        if discard {
+            visual.simulate_keystrokes("escape");
+            kit::dialog_gate::draw(visual);
+        } else {
+            kit::dialog_gate::click(visual, "cleanup-dismiss-cancel", Role::Button);
+        }
+        assert!(
+            !visual.update(|window, cx| window.has_active_dialog(cx)),
+            "{size:?}"
+        );
+        assert!(visual.update(|_, cx| main.read(cx).activity.is_open(cx)));
+        assert!(job_button(visual, &expected).is_some());
+        let enter = visual.update(|_, cx| {
+            gpui::Keystroke::parse_with_os("enter", cx.platform_info().os).unwrap()
+        });
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        kit::dialog_gate::draw(visual);
+        assert!(visual.update(|window, cx| window.has_active_dialog(cx)));
+        kit::dialog_gate::click(visual, "cleanup-dismiss-confirm", Role::Button);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")).1,
+                "Removal request dismissed. Nothing was removed."
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn r27_activity_removal_retry_wait_has_no_clock(cx: &mut TestAppContext) {
+        assert_removal_retry_feedback(cx, true);
+    }
+
+    fn assert_removal_retry_feedback(cx: &mut TestAppContext, waiting: bool) {
+        use crate::test_support::{ps_path, ps_str, write_cli};
+        use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join("lib").join(cleanup::PENDING_FILE);
+        let wait_message = "Waiting for the job to finish.";
+        let reply = if waiting {
+            serde_json::json!({"state": "in_use", "waiting": wait_message})
+        } else {
+            serde_json::json!({"state": "deleted"})
+        };
+        let reply = reply.to_string();
+        let (remove_pending, ps_remove_pending) = if waiting {
+            (String::new(), String::new())
+        } else {
+            (
+                format!("rm '{}'; ", pending.display()),
+                format!("Remove-Item -LiteralPath {}; ", ps_path(&pending)),
+            )
+        };
+        write_cli(
+            &dir.path().join("no-such-cli"),
+            &format!(
+                "case \"$*\" in *'cleanup retry person:p-000001'*) {remove_pending}echo '{reply}';; esac"
+            ),
+            &format!(
+                "if ($all -clike '*cleanup retry person:p-000001*') {{{ps_remove_pending}fx_echo {}}}",
+                ps_str(&reply),
+            ),
+        );
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let entry = PendingEntry {
+            target: Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
+            title: Some("Synthetic person".into()),
+            items: vec![PendingItem {
+                path: lib.root().join("synthetic"),
+                reason: Doubt::InUse,
+            }],
+            advice: "Try again when it finishes.".into(),
+            at: broscribe_core::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: None,
+            delete_now: false,
+            untouched: true,
+            preview_only: false,
+        };
+        lib.write(|tx| cleanup::put_pending(tx, &entry)).unwrap();
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let clock = cx.executor().clone();
+        let (_, visual) = split_shell(&state, cx);
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-try-again", Role::Button);
+        assert_eq!(pending.is_file(), waiting);
+        clock.advance_clock(std::time::Duration::from_secs(3));
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                ("Status", if waiting { wait_message } else { "Deleted." })
+            );
+            assert!(tree.all("pending-elapsed").is_empty());
+        });
+        if !waiting {
+            kit::dialog_gate::click(visual, "activity-close", Role::Button);
+            assert!(visual.debug_bounds("toolbar-activity").is_none());
+        }
+    }
+
+    #[gpui::test]
+    fn activity_is_hidden_when_idle_and_opens_every_job_from_the_toolbar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (main, visual) = split_shell(&state, cx);
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("toolbar-activity").is_none());
+        assert!(visual.debug_bounds("main-status-bar").is_none());
         for (idx, kind) in ["enrich", "refresh-vectors", "record-final"]
             .into_iter()
             .enumerate()
         {
-            state.update(&mut visual, |state, cx| {
+            state.update(visual, |state, cx| {
                 state.daemon_progress(
                     &broscribe_ipc::JobProgress {
                         job_id: format!("synthetic-{idx}"),
@@ -5401,44 +8707,1109 @@ mod tests {
                         phase: "progress".into(),
                         meeting_id: None,
                         fraction: Some(0.42),
+                        failure_attempt: None,
                         message: None,
                     },
                     cx,
-                )
+                );
             });
         }
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-jobs").is_empty());
             assert_eq!(
-                tree.read(tree.find("jobs-active-synthetic-0")),
-                ("Status", "Generating summary")
+                tree.read(tree.find("toolbar-activity")),
+                ("Button", "Activity, 3 running, collapsed")
             );
-            assert!(tree.all("jobs-active-synthetic-1").is_empty());
+            window.focus(&main.read(cx).activity.opener(cx), cx);
         });
-        assert_eq!(visual.debug_bounds("main-status-bar").unwrap(), idle);
-        let more = job_button(&mut visual, "+2 more").unwrap();
-        visual.simulate_click(more.center(), gpui::Modifiers::default());
+        super::transient_editors::check::press(visual, "enter");
         visual.run_until_parked();
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            assert_eq!(tree.all("jobs-active-synthetic-0").len(), 2);
-            for (idx, label) in [(1, "Refreshing search"), (2, "Transcribing a recording")] {
-                assert_eq!(
-                    tree.read(tree.find(&format!("jobs-active-synthetic-{idx}"))),
-                    ("Status", label)
+            assert_eq!(
+                tree.read(tree.find("activity-jobs")),
+                ("List", "Background jobs")
+            );
+            for (idx, label) in [
+                (0, "Generating summary"),
+                (1, "Refreshing search"),
+                (2, "Transcribing a recording"),
+            ] {
+                let row = tree.find(&format!("activity-job-synthetic-{idx}"));
+                assert_eq!(tree.read(row), ("ListItem", label));
+                assert!(
+                    tree.subtree(row)
+                        .into_iter()
+                        .any(|i| { tree.read(i) == ("Label", "42% complete") })
                 );
             }
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|node| node.role == "Dialog" && node.name == "Activity")
+            );
+            window.focus_next(cx);
+        });
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| {
+            assert!(main.read(cx).activity.close_focus(cx).is_focused(window))
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert!(main.read(cx).activity.opener(cx).is_focused(window));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("activity-jobs").is_empty());
         });
     }
 
     #[gpui::test]
-    fn job_lines_use_middle_dots_for_reported_facts(cx: &mut TestAppContext) {
+    fn activity_counts_use_neutral_warning_and_failure_colours(cx: &mut TestAppContext) {
+        use broscribe_core::activity::{
+            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+        };
+        use gpui::component::ActiveTheme as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_, visual) = split_shell(&state, cx);
+        let activity = state.read_with(visual, |state, _| state.activity().clone());
+        for (status, count, words) in [
+            (ActivityState::Running, 1, "1 running"),
+            (ActivityState::Queued, 1, "1 waiting"),
+            (ActivityState::DoneWithProblems, 1, "1 needs attention"),
+            (ActivityState::DoneWithProblems, 2, "2 need attention"),
+            (ActivityState::Failed, 1, "1 failed"),
+        ] {
+            activity.update(visual, |feed, cx| {
+                let rows = (0..count)
+                    .map(|id| ActivityItem {
+                        id: format!("synthetic-{id}"),
+                        kind: ActivityKind::Other,
+                        label: "Synthetic activity".into(),
+                        meeting: None,
+                        state: status,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: String::new(),
+                        },
+                        started_at: broscribe_core::schema::now(),
+                        failure_attempt: None,
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                    })
+                    .collect();
+                feed.set_local_items("synthetic", rows, cx);
+            });
+            kit::dialog_gate::draw(visual);
+            let indicator = visual.debug_bounds("activity-count-indicator").unwrap();
+            assert_eq!(
+                visual.debug_bounds("activity-failed-indicator").is_some(),
+                status == ActivityState::Failed,
+            );
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("toolbar-activity")).1,
+                    format!("Activity, {words}, collapsed")
+                );
+                let indicator = indicator.scale(window.scale_factor());
+                let (fill, border) = match status {
+                    ActivityState::DoneWithProblems => {
+                        (brand::brand(cx).warning_soft, cx.theme().warning)
+                    }
+                    ActivityState::Failed => (cx.theme().background, cx.theme().danger),
+                    _ => (cx.theme().muted, cx.theme().muted),
+                };
+                let quads = window.painted_quads();
+                let mut badge = quads.iter().filter(|quad| quad.bounds == indicator);
+                assert!(
+                    badge.clone().any(|quad| quad.background == fill.into()),
+                    "{status:?} fill"
+                );
+                assert!(
+                    badge.any(|quad| quad.border_color == border),
+                    "{status:?} border"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn r14_activity_dismisses_one_partial_run_and_keeps_the_next(cx: &mut TestAppContext) {
+        use broscribe_core::activity::{
+            ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
+        state.update(cx, |state, cx| state.set_config(saved, cx));
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        kit::use_text_size(visual, ReadingSize::Largest);
+        let activity = state.read_with(visual, |state, _| state.activity().clone());
+        let set_run = |visual: &mut gpui::VisualTestContext, attempt: &str| {
+            activity.update(visual, |feed, cx| {
+                feed.set_local_items(
+                    "synthetic-index-rebuild",
+                    vec![ActivityItem {
+                        id: "synthetic-index-rebuild".into(),
+                        kind: ActivityKind::SearchRefresh,
+                        label: "Index rebuilt · some updates skipped".into(),
+                        meeting: None,
+                        state: ActivityState::DoneWithProblems,
+                        progress: ActivityProgress {
+                            fraction: None,
+                            words: "Permission denied.".into(),
+                        },
+                        started_at: broscribe_core::schema::now(),
+                        failure_attempt: Some(attempt.into()),
+                        actions: Vec::new(),
+                        expires_at: None,
+                        related_meetings: Vec::new(),
+                        import_path: None,
+                    }],
+                    cx,
+                );
+            });
+        };
+        set_run(visual, "1");
+        open_activity(visual);
+        let dismiss = job_button(visual, "Dismiss, Index rebuilt · some updates skipped").unwrap();
+        let row = visual
+            .debug_bounds("activity-row-synthetic-index-rebuild")
+            .unwrap();
+        assert!(
+            row.contains(&dismiss.origin)
+                && dismiss.right() <= row.right()
+                && dismiss.bottom() <= row.bottom(),
+            "Dismiss {dismiss:?} must fit in the Activity row {row:?}"
+        );
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        assert!(visual.debug_bounds("toolbar-activity").is_none());
+        set_run(visual, "2");
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("job-progress-words")).1,
+                "Permission denied."
+            );
+            assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
+    }
+
+    #[gpui::test]
+    fn r14_activity_double_click_waits_for_durable_retry_and_cancel_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::test_support::{ps_str, write_cli};
+        use broscribe_core::queue::{ENRICH_KIND, JobState, Queue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let cli = write_cli(
+            &dir.path().join("synthetic-cli"),
+            &format!(
+                "printf '%s\n' \"$*\" >> '{}'\nprintf '%s\n' '{{}}'\n",
+                calls.display()
+            ),
+            &format!(
+                "fx_log_args {}; fx_echo '{{}}'",
+                ps_str(&calls.to_string_lossy())
+            ),
+        );
+        let lib = Library::open(dir.path().join("lib")).unwrap();
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    lib.clone(),
+                    cli,
+                ),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+        crate::test_support::open_meetings(&state, cx);
+        let meeting = split_meeting(&state, "Synthetic telescope review", cx);
+        let queue = Queue::open(lib.root()).unwrap();
+        let id = lib
+            .write(|tx| {
+                let job = queue.enqueue(
+                    tx,
+                    ENRICH_KIND,
+                    meeting.as_str(),
+                    serde_json::json!({"meeting_id": meeting, "interactive": true}),
+                )?;
+                queue.set_state(tx, &job, JobState::Failed, Some("synthetic failure".into()))?;
+                Ok(job)
+            })
+            .unwrap();
+        let (_, visual) = split_shell(&state, cx);
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        let refresh = |visual: &mut gpui::VisualTestContext| {
+            feed.update(visual, |feed, cx| feed.refresh(&lib, cx));
+            visual.run_until_parked();
+        };
+        refresh(visual);
+        open_activity(visual);
+        let count = |command: &str| {
+            std::fs::read_to_string(&calls)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(command))
+                .count()
+        };
+        let click = |visual: &mut gpui::VisualTestContext, label: &str| {
+            let button = job_button(visual, label).unwrap_or_else(|| panic!("missing {label}"));
+            visual.simulate_click(button.center(), gpui::Modifiers::default());
+            visual.run_until_parked();
+        };
+        let click_twice = |visual: &mut gpui::VisualTestContext, label: &str| {
+            click(visual, label);
+            // The fake CLI answered, but the queue still reports the old run.
+            click(visual, label);
+        };
+        click_twice(
+            visual,
+            "Try again, Summary failed · Synthetic telescope review",
+        );
+        assert_eq!(count("enrich"), 1);
+
+        // A new queue run enables its own cancellation. Its successful answer
+        // is guarded too while the durable row continues to offer Cancel.
+        lib.write(|tx| {
+            queue.restart_finished(
+                tx,
+                ENRICH_KIND,
+                meeting.as_str(),
+                serde_json::json!({"meeting_id": meeting}),
+            )
+        })
+        .unwrap();
+        refresh(visual);
+        click_twice(
+            visual,
+            "Cancel, Generating summary · Synthetic telescope review",
+        );
+        assert_eq!(count("queue cancel"), 1);
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(5));
+        visual.run_until_parked();
+        click(
+            visual,
+            "Cancel, Generating summary · Synthetic telescope review",
+        );
+        assert_eq!(count("queue cancel"), 2, "the receipt times out");
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Queued);
+    }
+
+    #[gpui::test]
+    fn activity_double_click_retries_a_partial_import_once_and_keeps_open(cx: &mut TestAppContext) {
+        use crate::test_support::{ps_str, write_cli};
+        use crate::views::import_sheet::{ImportRequest, ImportRuns};
+
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = broscribe_core::MeetingId::random();
+        let report = serde_json::json!({
+            "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
+            "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
+        });
+        let cli = write_cli(
+            &dir.path().join("import-cli"),
+            &format!("cat >/dev/null\nprintf '%s\n' '{report}'\n"),
+            &format!(
+                "[Console]::In.ReadToEnd() | Out-Null; fx_echo {}",
+                ps_str(&report.to_string())
+            ),
+        );
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    cli,
+                ),
+                cx,
+            )
+        });
+        crate::test_support::open_meetings(&state, cx);
+        let runs = cx.update(ImportRuns::global);
+        let (_, visual) = split_shell(&state, cx);
+        let folder = dir.path().join("synthetic-folder");
+        state.update(visual, |state, cx| {
+            state.start_imports(
+                vec![ImportRequest {
+                    path: folder,
+                    handling: broscribe_core::schema::Handling::Copy,
+                    language: None,
+                    title: None,
+                    date: None,
+                    participants: Vec::new(),
+                    manifest: false,
+                }],
+                &runs,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let original = runs.read_with(visual, |runs, _| runs.runs()[0].id);
+        open_activity(visual);
+        let retry = job_button(
+            visual,
+            "Try again, Import finished · some recordings skipped · Synthetic meeting",
+        )
+        .unwrap();
+        // Deliver both clicks before another frame. Both hit the original
+        // button, even if a replacement would take its place on the next draw.
+        visual.update(|window, cx| {
+            let position = retry.center();
+            for click_count in [1, 2] {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        position,
+                        modifiers: Default::default(),
+                        button: gpui::MouseButton::Left,
+                        click_count,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position,
+                        modifiers: Default::default(),
+                        button: gpui::MouseButton::Left,
+                        click_count,
+                    }),
+                    cx,
+                );
+            }
+        });
+        visual.run_until_parked();
+        runs.read_with(visual, |runs, _| assert_eq!(runs.runs().len(), 2));
+        if visual.debug_bounds("kit-popover-panel").is_none() {
+            open_activity(visual);
+        }
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let row = tree.find(&format!("activity-job-import-sheet:{original}"));
+            let names: Vec<_> = tree
+                .subtree(row)
+                .into_iter()
+                .map(|id| tree.read(id).1)
+                .collect();
+            assert!(
+                names.contains(&"Open meeting Synthetic meeting"),
+                "{names:?}"
+            );
+            assert!(
+                names.iter().all(|name| !name.starts_with("Try again")),
+                "{names:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn dismissing_the_meetings_summary_keeps_the_unfinished_manifest_retry(
+        cx: &mut TestAppContext,
+    ) {
+        unfinished_manifest_retry(
+            cx,
+            broscribe_pipeline::batch::BatchSummary {
+                meetings: 1,
+                busy: 1,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_manifest_whose_hints_changed_is_unfinished_and_can_be_retried(cx: &mut TestAppContext) {
+        unfinished_manifest_retry(cx, broscribe_pipeline::batch::BatchSummary {
+            meetings: 1,
+            rerun_requested: true,
+            notes: vec!["job synthetic: hints changed in another manifest; rerun this manifest to regenerate its checkpoint".into()],
+            ..Default::default()
+        });
+    }
+
+    fn unfinished_manifest_retry(
+        cx: &mut TestAppContext,
+        report: broscribe_pipeline::batch::BatchSummary,
+    ) {
+        use crate::test_support::{ps_str, write_cli};
+        use crate::views::import_sheet::{ImportRequest, ImportRuns};
+
+        let dir = tempfile::tempdir().unwrap();
+        let report = serde_json::to_string(&report).unwrap();
+        let cli = write_cli(
+            &dir.path().join("import-cli"),
+            &format!("cat >/dev/null\nprintf '%s\n' '{report}'\n"),
+            &format!(
+                "[Console]::In.ReadToEnd() | Out-Null; fx_echo {}",
+                ps_str(&report)
+            ),
+        );
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    config,
+                    Library::open(dir.path().join("lib")).unwrap(),
+                    cli,
+                ),
+                cx,
+            )
+        });
+        crate::test_support::open_meetings(&state, cx);
+        let runs = cx.update(ImportRuns::global);
+        let (_, visual) = split_shell(&state, cx);
+        let path = dir.path().join("synthetic.json");
+        state.update(visual, |state, cx| {
+            state.start_imports(
+                vec![ImportRequest {
+                    path: path.clone(),
+                    handling: broscribe_core::schema::Handling::Copy,
+                    language: None,
+                    title: None,
+                    date: None,
+                    participants: Vec::new(),
+                    manifest: true,
+                }],
+                &runs,
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let original = runs.read_with(visual, |runs, _| runs.runs()[0].id);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("library-import-summary")),
+                ("Status", "Import unfinished")
+            );
+        });
+        kit::dialog_gate::click(visual, "library-import-dismiss", Role::Button);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("library-import-summary").is_empty());
+        });
+
+        open_activity(visual);
+        assert!(job_button(visual, "Show import synthetic.json").is_none());
+        let retry = job_button(visual, "Try again synthetic.json").unwrap();
+        visual.simulate_click(retry.center(), Default::default());
+        visual.run_until_parked();
+        runs.read_with(visual, |runs, _| {
+            assert_eq!(runs.runs().len(), 2);
+            assert_eq!(runs.runs()[0].id, original);
+            assert!(!runs.runs()[0].can_retry());
+            let visible = runs.summary_runs().collect::<Vec<_>>();
+            assert_eq!(visible.len(), 1);
+            assert_ne!(visible[0].id, original);
+            assert_eq!(visible[0].path, path);
+        });
+    }
+
+    #[gpui::test]
+    fn activity_generation_rows_keep_the_transcript_recovery_from_queue_and_events(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::publication::TRANSCRIPT_CHANGED;
+        use broscribe_core::queue::{ENRICH_KIND, JobState, Queue, TEMPLATE_KIND};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        let (_, visual) = split_shell(&state, cx);
+        for (kind, title, heading, expected) in [
+            (
+                ENRICH_KIND,
+                "Summary failed",
+                "Summary failed.",
+                TRANSCRIPT_CHANGED,
+            ),
+            (
+                TEMPLATE_KIND,
+                "Template failed",
+                "Template failed.",
+                "The transcript changed. Run the template again.",
+            ),
+        ] {
+            let job = lib
+                .write(|tx| {
+                    let id =
+                        queue.enqueue(tx, kind, kind, serde_json::json!({"interactive": true}))?;
+                    queue.set_state(tx, &id, JobState::Failed, Some(TRANSCRIPT_CHANGED.into()))?;
+                    Ok(id)
+                })
+                .unwrap();
+            let row_id = format!("activity-job-{job}");
+            let assert_recovery = |visual: &mut gpui::VisualTestContext, prefix: &str| {
+                let tree = visual.update(a11y_tree::draw_and_read);
+                let row = tree.find(&row_id);
+                assert_eq!(tree.read(row), ("ListItem", title));
+                let progress = tree
+                    .subtree(row)
+                    .into_iter()
+                    .find_map(|ix| {
+                        let node = &tree.nodes[ix];
+                        (node.element_id.as_deref() == Some("job-failure")).then_some(&node.name)
+                    })
+                    .expect("Activity row has failure text");
+                assert!(
+                    progress.starts_with(prefix) && progress.ends_with(expected),
+                    "{progress}"
+                );
+            };
+            {
+                let feed = state.read_with(visual, |state, _| state.activity().clone());
+                feed.update(visual, |feed, cx| feed.refresh(&lib, cx));
+            }
+            visual.run_until_parked();
+            if kind == ENRICH_KIND {
+                open_activity(visual);
+            }
+            assert_recovery(visual, heading);
+
+            state.update(visual, |state, cx| {
+                state.daemon_progress(
+                    &broscribe_ipc::JobProgress {
+                        job_id: job.to_string(),
+                        kind: kind.into(),
+                        phase: "failed".into(),
+                        meeting_id: None,
+                        fraction: None,
+                        failure_attempt: queue.get(&job).unwrap().failure_attempt(),
+                        message: Some(TRANSCRIPT_CHANGED.into()),
+                    },
+                    cx,
+                );
+            });
+            visual.run_until_parked();
+            assert_recovery(visual, "Couldn't finish");
+        }
+
+        // An event can reach Activity before the corresponding queue snapshot.
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: "synthetic-search".into(),
+                    kind: broscribe_core::queue::VECTORS_KIND.into(),
+                    phase: "failed".into(),
+                    meeting_id: None,
+                    fraction: None,
+                    failure_attempt: Some("synthetic-transient-attempt".into()),
+                    message: None,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        let tree = visual.update(a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("activity-job-synthetic-search")),
+            ("ListItem", "Search refresh failed")
+        );
+    }
+
+    #[gpui::test]
+    fn activity_recheck_row_uses_the_same_result_as_review(cx: &mut TestAppContext) {
+        use broscribe_core::learning::{self, AffectedMeeting};
+        use broscribe_core::queue::{PLAYBACK_KIND, Queue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        // A recently finished row is visible while other work keeps Activity open.
+        lib.write(|tx| queue.enqueue(tx, PLAYBACK_KIND, "synthetic", serde_json::json!({})))
+            .unwrap();
+        let (_, visual) = split_shell(&state, cx);
+        for (model, changed) in [("synthetic-no-changes", false), ("synthetic-changes", true)] {
+            let request = lib.write(|tx| learning::request(tx, model, None)).unwrap();
+            let row_id = format!("activity-job-{}", request.job_id);
+            let assert_progress = |visual: &mut gpui::VisualTestContext, expected: &str| {
+                let tree = visual.update(a11y_tree::draw_and_read);
+                let row = tree.find(&row_id);
+                let progress = tree
+                    .subtree(row)
+                    .into_iter()
+                    .find_map(|ix| {
+                        let node = &tree.nodes[ix];
+                        (node.element_id.as_deref() == Some("job-progress-words"))
+                            .then_some(&node.name)
+                    })
+                    .expect("Activity row has progress text");
+                assert!(progress.ends_with(expected), "{progress}");
+            };
+            if !changed {
+                state.update(visual, |state, cx| {
+                    state.daemon_progress(
+                        &broscribe_ipc::JobProgress {
+                            job_id: request.job_id.to_string(),
+                            kind: learning::REIDENTIFY_KIND.into(),
+                            phase: "progress".into(),
+                            meeting_id: None,
+                            fraction: None,
+                            failure_attempt: None,
+                            message: Some(
+                                broscribe_core::learning::LearningReport::default().summary(),
+                            ),
+                        },
+                        cx,
+                    );
+                });
+                visual.run_until_parked();
+                open_activity(visual);
+                assert_progress(visual, "In progress");
+            }
+            let meetings = if changed {
+                vec![AffectedMeeting {
+                    meeting_id: broscribe_core::MeetingId::parse("m-012abc").unwrap(),
+                    source: false,
+                    newly_named: 1,
+                    replaced: 0,
+                    demoted: 0,
+                    suggested: 0,
+                    cleared: 0,
+                    changes: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            finish_recheck(&lib, &request.job_id, meetings);
+            let feed = state.read_with(visual, |state, _| state.activity().clone());
+            feed.update(visual, |feed, cx| feed.refresh(&lib, cx));
+            visual.run_until_parked();
+            let expected = if changed {
+                "Other meetings: 1 named automatically."
+            } else {
+                "Other meetings: nothing changed."
+            };
+            assert_progress(visual, expected);
+        }
+    }
+
+    /// The launch windows scroll as a whole. In a small window at Largest,
+    /// Tab and Shift+Tab reveal every action of the startup problem, the
+    /// maintenance notice and the second-launch notice.
+    #[gpui::test]
+    fn r13_launch_windows_tab_reveal_their_actions(cx: &mut TestAppContext) {
+        use crate::launch::StartupStage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let failure = StartupFailure::new(
+            StartupStage::Config,
+            Some(PathBuf::from("/synthetic/config.toml")),
+        );
+        let (_, visual) = crate::ui::kit::root_window(cx, 480., 360., |_, cx| {
+            cx.new(|cx| StartupErrorView::new(failure, Rc::new(|_: &mut App| {}), cx))
+        });
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Startup problem",
+            "startup-error",
+            &["Copy details", "Quit BroScribe", "Try again"],
+        );
+        let data_dir = dir.path().join("data");
+        let (_, visual) = crate::ui::kit::root_window(cx, 480., 360., |_, cx| {
+            cx.new(|_| MaintenanceView {
+                data_dir,
+                copied: false,
+            })
+        });
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Maintenance",
+            "maintenance",
+            &["Copy command", "Quit BroScribe"],
+        );
+        let (_, visual) = crate::ui::kit::root_window(cx, 480., 260., |_, cx| {
+            cx.new(|_| AlreadyRunningView {
+                place: StatusIconPlace::MenuBar,
+                on_close: Rc::new(|_: &mut App| {}),
+            })
+        });
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Already running",
+            "already-running",
+            &["Close"],
+        );
+    }
+
+    /// The import dialog's body scrolls around the import form, which
+    /// scrolls its own fields: Tab reveals controls through both, in the
+    /// shell at Largest in a short window.
+    #[gpui::test]
+    fn r13_import_dialog_tab_reveals_the_form_through_both_scroll_areas(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let path = dir.path().join("synthetic.wav");
+        std::fs::write(&path, []).unwrap();
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(900.), px(560.)));
+        visual.update(|_, cx| ImportRuns::request_dialog(vec![path], cx));
+        visual.run_until_parked();
+        for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+            let saved = save_reading_size(&data, reading);
+            state.update(visual, |state, cx| state.set_config(saved, cx));
+            crate::ui::kit::use_text_size(visual, reading);
+            for scope in ["import-dialog-body", "import-sheet-body"] {
+                crate::ui::kit::assert_tab_region(
+                    visual,
+                    &format!("Import dialog at {reading:?}"),
+                    scope,
+                    &["Add files…", "Title", "Cancel import", "Start import"],
+                );
+            }
+        }
+    }
+
+    /// Search results are a virtual list. With many results at both sizes,
+    /// Tab reveals the list's controls; the moments move with the arrows.
+    #[gpui::test]
+    fn r13_search_results_keep_tab_focus_visible(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        for number in 0..24 {
+            split_meeting(&state, &format!("Synthetic telescope plan {number}"), cx);
+        }
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1024.), px(560.)));
+        state.update(visual, |state, cx| {
+            state.navigate(
+                Route::Search {
+                    query: "telescope".into(),
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+            let saved = save_reading_size(&data, reading);
+            state.update(visual, |state, cx| state.set_config(saved, cx));
+            crate::ui::kit::use_text_size(visual, reading);
+            // The results move with the arrow keys from the page.
+            crate::ui::kit::assert_owned_region(
+                visual,
+                &format!("Search results at {reading:?}"),
+                "search-rows",
+                "Search results",
+                &["end"],
+                &["home"],
+            );
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("Search page at {reading:?}"),
+                "search-view",
+                &[],
+            );
+        }
+    }
+
+    /// Round 13: the banner stack has its own scroll area. With
+    /// several banners at Largest in a short window, Tab and Shift+Tab reveal
+    /// every banner action; the sidebar does the same for its sections.
+    #[gpui::test]
+    fn r13_banner_stack_and_sidebar_tab_reveal_their_controls(cx: &mut TestAppContext) {
+        use broscribe_platform::fakes::FakeStatusIconPlace;
+
+        let _place = FakeStatusIconPlace::new(StatusIconPlace::NoTrayHost);
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let (config, ()) = Config::update(&data, |config| {
+            config.setup.defer_assistant = true;
+            Ok(())
+        })
+        .unwrap();
+        state.update(cx, |state, cx| state.set_config(config, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(900.), px(560.)));
+        for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+            // The shell follows the saved reading size.
+            let saved = save_reading_size(&data, reading);
+            state.update(visual, |state, cx| state.set_config(saved, cx));
+            crate::ui::kit::use_text_size(visual, reading);
+            let context = format!("Banner stack at {reading:?}");
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &context,
+                "app-banners",
+                &["Finish setup", "Dismiss"],
+            );
+            // The sidebar shows beside the content in a wide window; at
+            // Largest it opens over the content.
+            visual.simulate_resize(size(px(1440.), px(560.)));
+            main.update(visual, |main, cx| {
+                main.sidebar_open_narrow = reading == ReadingSize::Largest;
+                cx.notify();
+            });
+            let context = format!("Sidebar at {reading:?}");
+            // One section is the Tab stop; arrow keys move between sections.
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &context,
+                "sidebar",
+                &["Meetings", "Settings"],
+            );
+            visual.simulate_resize(size(px(900.), px(560.)));
+        }
+    }
+
+    #[gpui::test]
+    fn r101_low_disk_banner_scrolls_by_keyboard_at_largest(cx: &mut TestAppContext) {
+        use crate::daemon::{DaemonClient, EventStream, Transport};
+        use broscribe_ipc::{Call, DiskHealth, DiskLevel, IpcError, RecordingState};
+        use broscribe_platform::fakes::FakeStatusIconPlace;
+        use serde_json::{Value, json};
+
+        struct DetachedAgent;
+        impl Transport for DetachedAgent {
+            fn subscribe(&self) -> Result<Box<dyn EventStream>, IpcError> {
+                unreachable!("detached test agent")
+            }
+
+            fn call(&self, _: Call) -> Result<Value, IpcError> {
+                Ok(json!({}))
+            }
+        }
+
+        let _place = FakeStatusIconPlace::new(StatusIconPlace::MenuBar);
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        split_meeting(&state, "Synthetic planning", cx);
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let daemon = cx.update(|cx| DaemonClient::detached(Arc::new(DetachedAgent), cx));
+        daemon.update(cx, |daemon, cx| {
+            let mut recording = serde_json::from_value::<RecordingState>(json!({
+                "session_id": "synthetic-disk",
+                "status": "recording",
+                "elapsed_s": 63.,
+                "started_at": "2026-11-23T00:00:00Z",
+                "health": broscribe_ipc::CaptureHealth::starting(),
+            }))
+            .unwrap();
+            recording.health.disk = Some(DiskHealth {
+                free_bytes: 1000,
+                headroom_s: 5.,
+                level: DiskLevel::Warning,
+            });
+            daemon.connected = true;
+            daemon.panel.recording = Some(recording);
+            cx.notify();
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(600.), px(560.)));
+        let saved = save_reading_size(&data, ReadingSize::Largest);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        kit::use_text_size(visual, ReadingSize::Largest);
+
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            let (role, label) = tree.read(tree.find("main-disk-warning"));
+            assert_eq!(role, "Alert");
+            assert!(
+                label.ends_with("free some space to keep going."),
+                "unexpected warning text: {label:?}"
+            );
+            assert!(tree.all("setup-banner").is_empty());
+            assert!(tree.all("no-tray").is_empty());
+        });
+
+        // At 600 × 560 and Largest the compact banner cap clips the third line,
+        // so the text-only banner stack becomes a named keyboard scroll target.
+        assert!(
+            kit::assert_text_region(
+                visual,
+                "Low-disk banner at 600 × 560 Largest",
+                "app-banners",
+                "Notices",
+            ),
+            "expected the low-disk alert to overflow at 600 × 560 Largest"
+        );
+
+        // Keyboard scrolling reveals the clipped end of the warning, then Tab
+        // leaves Notices and continues into the page.
+        assert!(kit::tab_to(visual, "Notices"));
+        visual.simulate_keystrokes("home");
+        kit::dialog_gate::draw(visual);
+        let viewport = visual.debug_bounds("app-banners").unwrap();
+        let before = visual.debug_bounds("main-disk-warning").unwrap();
+        assert!(
+            before.bottom() > viewport.bottom(),
+            "last line should start clipped below {viewport:?}, got {before:?}"
+        );
+        visual.simulate_keystrokes("end");
+        kit::dialog_gate::draw(visual);
+        let after = visual.debug_bounds("main-disk-warning").unwrap();
+        assert!(
+            after.bottom() <= viewport.bottom() + px(0.5),
+            "End must reveal the last line inside {viewport:?}, got {after:?}"
+        );
+        visual.simulate_keystrokes("tab");
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| {
+            assert!(
+                main.read(cx).content_focus.contains_focused(window, cx),
+                "Tab after Notices should continue into the page"
+            );
+        });
+
+        // At Standard text size the alert fits, so the stack adds no Tab stop.
+        let saved = save_reading_size(&data, ReadingSize::Standard);
+        state.update(visual, |state, cx| state.set_config(saved, cx));
+        kit::use_text_size(visual, ReadingSize::Standard);
+        assert!(
+            !kit::assert_text_region(
+                visual,
+                "Low-disk banner at 600 × 560 Standard",
+                "app-banners",
+                "Notices",
+            ),
+            "fitting alert should not add a Tab stop at Standard"
+        );
+    }
+
+    #[gpui::test]
+    fn activity_keeps_progress_and_keyboard_scrolling_at_200_percent(cx: &mut TestAppContext) {
+        use broscribe_core::activity::{
+            ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
+            ActivityVerb,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let saved = save_reading_size(&data_dir, ReadingSize::Largest);
+        state.update(cx, |state, cx| state.set_config(saved, cx));
+        let (main, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        let feed = state.read_with(visual, |state, _| state.activity().clone());
+        feed.update(visual, |feed, cx| {
+            let start = broscribe_core::schema::now();
+            let mut items: Vec<_> = (0..12)
+                .map(|i| ActivityItem {
+                    id: format!("fixture-{i}"),
+                    kind: ActivityKind::Import,
+                    label: format!("Importing the synthetic telescope recording {i}"),
+                    meeting: None,
+                    state: ActivityState::Queued,
+                    progress: ActivityProgress {
+                        fraction: None,
+                        words: "Queued · 2 jobs ahead".into(),
+                    },
+                    failure_attempt: None,
+                    started_at: start,
+                    actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
+                    expires_at: None,
+                    related_meetings: Vec::new(),
+                    import_path: None,
+                })
+                .collect();
+            items.push(ActivityItem {
+                id: "manifest-import-busy".into(),
+                kind: ActivityKind::Import,
+                label: "Import unfinished".into(),
+                meeting: None,
+                state: ActivityState::DoneWithProblems,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "0 imported · 1 still being processed · Run it again later.".into(),
+                },
+                failure_attempt: None,
+                started_at: start,
+                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: Some("synthetic-busy.json".into()),
+            });
+            feed.set_local_items("activity-layout-fixture", items, cx);
+        });
+        visual.run_until_parked();
+        open_activity(visual);
+        for (width, height) in [(1440., 900.), (760., 640.)] {
+            visual.simulate_resize(size(px(width), px(height)));
+            kit::dialog_gate::draw(visual);
+            let toolbar = visual.debug_bounds("main-toolbar").unwrap();
+            let panel = visual.debug_bounds("kit-popover-panel").unwrap();
+            assert!(
+                panel.top() >= toolbar.bottom(),
+                "{panel:?} overlaps {toolbar:?}"
+            );
+            assert!(
+                panel.left() >= px(0.) && panel.right() <= px(width),
+                "{panel:?}"
+            );
+            assert!(panel.bottom() <= px(height), "{panel:?}");
+        }
+        let first = visual.debug_bounds("activity-row-fixture-0").unwrap();
+        visual.simulate_keystrokes("pagedown");
+        kit::dialog_gate::draw(visual);
+        let scrolled = visual.debug_bounds("activity-row-fixture-0").unwrap();
+        assert!(scrolled.top() < first.top(), "{first:?} -> {scrolled:?}");
+        visual.simulate_keystrokes("pageup");
+        kit::dialog_gate::draw(visual);
+        assert_eq!(
+            visual.debug_bounds("activity-row-fixture-0").unwrap(),
+            first
+        );
+        visual.update(|window, cx| {
+            assert_eq!(window.rem_size(), px(32.));
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-counts")),
+                ("Label", "12 waiting · 1 needs attention")
+            );
+            assert!(tree.nodes.iter().any(|node| {
+                node.role == "Button"
+                    && node.name == "Cancel, Importing the synthetic telescope recording 0"
+            }));
+            assert!(main.read(cx).activity.is_open(cx));
+        });
+        let labels = (0..12)
+            .map(|i| format!("Cancel, Importing the synthetic telescope recording {i}"))
+            .collect::<Vec<_>>();
+        let mut required = labels.iter().map(String::as_str).collect::<Vec<_>>();
+        required.push("Try again synthetic-busy.json");
+        kit::assert_tab_region(visual, "Activity", "activity-popover-panel", &required);
+    }
+
+    #[gpui::test]
+    fn activity_rows_show_known_progress_steps_meetings_and_worker_startup(
+        cx: &mut TestAppContext,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let id = split_meeting(&state, "Synthetic orbit check", cx);
-        let (main, visual) = split_shell(&state, cx);
-        let show =
+        let (_, visual) = split_shell(&state, cx);
+        let publish =
             |visual: &mut gpui::VisualTestContext, meeting_id, message: Option<&str>, fraction| {
                 state.update(visual, |state, cx| {
                     state.daemon_progress(
@@ -5448,31 +9819,32 @@ mod tests {
                             meeting_id,
                             phase: "started".into(),
                             fraction,
+                            failure_attempt: None,
                             message: message.map(str::to_owned),
                         },
                         cx,
-                    )
+                    );
                 });
                 visual.run_until_parked();
-                main.read_with(visual, |main, _| main.shown.running_jobs[0].clone())
             };
-        let bare = show(visual, None, None, None);
-        assert_eq!(bare.text, "Transcribing a recording…");
-        assert_eq!(bare.percent, None);
-        let step = show(visual, None, Some("chunk 3 of 9"), None);
-        assert_eq!(step.text, "Transcribing a recording · chunk 3 of 9");
-        assert_eq!(step.percent, None);
-        let titled = show(visual, Some(id), None, Some(0.42));
-        assert_eq!(
-            titled.text,
-            "Transcribing a recording · Synthetic orbit check"
-        );
-        assert_eq!(titled.percent, Some(42));
+        let progress = |visual: &mut gpui::VisualTestContext, words: &str| {
+            visual.update(|window, cx| {
+                let tree = a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.read(tree.find("job-progress-words")), ("Label", words));
+            });
+        };
+        publish(visual, None, None, None);
+        open_activity(visual);
+        progress(visual, "In progress");
+        publish(visual, None, Some("Chunk 3 of 9"), None);
+        progress(visual, "Chunk 3 of 9");
+        publish(visual, Some(id), None, Some(0.42));
+        progress(visual, "42% complete");
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
-                tree.read(tree.find("jobs-active-format-test-detail")),
-                ("Label", "· 42%")
+                tree.read(tree.find("job-meeting")),
+                ("Label", "Synthetic orbit check")
             );
         });
         state.update(visual, |state, cx| {
@@ -5484,15 +9856,20 @@ mod tests {
                     meeting_id: None,
                     phase: "done".into(),
                     fraction: None,
+                    failure_attempt: None,
                     message: None,
                 },
                 cx,
             );
         });
-        assert_eq!(
-            main.read_with(visual, |main, _| main.shown.running_jobs[0].text.clone()),
-            "Starting background jobs…"
-        );
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("job-title")),
+                ("Label", "Starting background jobs…")
+            );
+        });
     }
 
     #[gpui::test]
@@ -5500,47 +9877,149 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = shell_state(cx, dir.path());
         let id = split_meeting(&state, "Synthetic telescope review", cx);
-        let (_, visual) = split_shell(&state, cx);
+        let (main, visual) = split_shell(&state, cx);
         let event = broscribe_ipc::JobProgress {
             job_id: "synthetic-failure".into(),
             kind: "enrich".into(),
             meeting_id: Some(id.clone()),
             phase: "failed".into(),
             fraction: None,
+            failure_attempt: None,
             message: Some("inference error: /synthetic/private/response".into()),
         };
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
+        open_activity(visual);
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
-            let alert = tree.find("jobs-failure");
+            let alert = tree.find("activity-announcement-synthetic-failure");
             let (role, text) = tree.read(alert);
             assert_eq!(role, "Alert");
             assert!(text.starts_with(
                 "Couldn't finish generating the summary for “Synthetic telescope review”."
             ));
             assert!(!text.contains("/synthetic/private"));
-            assert!(tree.subtree(tree.find("status-area")).contains(&alert));
+            assert!(
+                tree.subtree(tree.find("activity-jobs"))
+                    .contains(&tree.find("job-failure"))
+            );
         });
-        kit::dialog_gate::click(visual, "jobs-failure-open", Role::Button);
+        kit::dialog_gate::click(visual, "job-open-meeting", Role::Button);
         assert_eq!(
             state.read_with(visual, |state, _| state.route().selected_meeting().cloned()),
             Some(id)
         );
-        // A Linux session without a tray can also show a Dismiss button.
-        kit::dialog_gate::click(visual, "jobs-failure-dismiss", Role::Button);
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::draw(visual);
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        // Linux waits for the accessibility tree to publish before restoring focus.
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let main = main.read(cx);
+            assert!(!main.activity.opener(cx).is_focused(window));
+            assert!(main.toolbar_focus.contains_focused(window, cx));
+            assert!(main.recording_control.read(cx).focus.is_focused(window));
+        });
         assert!(state.read_with(visual, |state, _| state.shown_job_failure().is_none()));
         state.update(visual, |state, cx| state.daemon_progress(&event, cx));
         visual.run_until_parked();
         let assert_dismissed = |visual: &mut gpui::VisualTestContext| {
             visual.update(|window, cx| {
                 let tree = a11y_tree::draw_and_read(window, cx);
-                assert!(tree.all("jobs-failure-dismiss").is_empty());
+                assert!(tree.all("toolbar-activity").is_empty());
             });
         };
         assert_dismissed(visual);
         let (_, visual) = split_shell(&state, cx);
         assert_dismissed(visual);
+
+        state.update(visual, |state, cx| {
+            let started = broscribe_ipc::JobProgress {
+                phase: "started".into(),
+                message: None,
+                ..event.clone()
+            };
+            state.daemon_progress(&started, cx);
+            state.daemon_progress(&event, cx);
+        });
+        visual.run_until_parked();
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
+    }
+
+    #[gpui::test]
+    fn dismissing_a_summary_failure_keeps_the_next_failure_visible(cx: &mut TestAppContext) {
+        use broscribe_core::queue::{ENRICH_KIND, Queue};
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let meeting = split_meeting(&state, "Synthetic constellation notes", cx);
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        let (_, visual) = split_shell(&state, cx);
+        let fail = || {
+            let job = lib
+                .write(|tx| {
+                    queue.restart_finished(
+                        tx,
+                        ENRICH_KIND,
+                        meeting.as_str(),
+                        serde_json::json!({ "meeting_id": meeting, "interactive": true }),
+                    )
+                })
+                .unwrap();
+            let lease = queue
+                .claim(&lib, &job, &FakeProcessProbe::new(100))
+                .unwrap()
+                .unwrap();
+            lease.fail(&lib, "synthetic failure").unwrap();
+            let failure_attempt = queue.get(&job).unwrap().failure_attempt();
+            lease.release(&lib).unwrap();
+            assert_eq!(queue.get(&job).unwrap().failure_attempt(), failure_attempt);
+            broscribe_ipc::JobProgress {
+                job_id: job.to_string(),
+                kind: ENRICH_KIND.into(),
+                meeting_id: Some(meeting.clone()),
+                phase: "failed".into(),
+                fraction: None,
+                failure_attempt,
+                message: Some("synthetic failure".into()),
+            }
+        };
+        let publish = |visual: &mut gpui::VisualTestContext, event: &broscribe_ipc::JobProgress| {
+            state.update(visual, |state, cx| state.daemon_progress(event, cx));
+            visual.run_until_parked();
+        };
+        let first = fail();
+        assert!(first.failure_attempt.is_some());
+        publish(visual, &first);
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        publish(visual, &first);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("toolbar-activity").is_empty());
+        });
+
+        let second = fail();
+        assert_eq!(first.job_id, second.job_id);
+        assert_ne!(first.failure_attempt, second.failure_attempt);
+        publish(visual, &second);
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
     }
 
     #[gpui::test]
@@ -5552,7 +10031,7 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             let notice = tree.find("jobs-worker");
             assert!(notice < tree.find("library"));
-            assert!(notice < tree.find("status-area"));
+            assert!(tree.all("status-area").is_empty());
             let (role, text) = tree.read(notice);
             (role.to_owned(), text.to_owned())
         };
@@ -5703,7 +10182,13 @@ mod tests {
         report_client_decorations(cx);
         let (main, error, maintenance) = launch_windows(cx, &dir.path().join("client"));
         let windows = [main.into(), error.into(), maintenance.into()];
-        assert_eq!(title_heading(main, cx).as_deref(), Some("Library"));
+        assert_eq!(
+            title_heading(main, cx),
+            Some(windows::title_for(
+                broscribe_platform_native::NativePlatform::host_platform(),
+                "Meetings"
+            ))
+        );
         assert_eq!(
             title_heading(error, cx).as_deref(),
             Some("BroScribe can't start")
@@ -5715,11 +10200,7 @@ mod tests {
         );
         for (window, focused_without) in windows.into_iter().zip(focused_without) {
             let shown = chrome(window, cx);
-            if window == main.into() {
-                shown.assert_first_with_height(chrome::TOOLBAR_HEIGHT);
-            } else {
-                shown.assert_first();
-            }
+            shown.assert_first();
             // The recording controls' Close-only bar is theirs alone.
             assert_eq!(
                 shown.control_labels(),
@@ -5750,6 +10231,61 @@ mod tests {
         })
         .map(|(config, ())| config)
         .unwrap()
+    }
+
+    fn assert_first_frame_at_largest(
+        cx: &mut TestAppContext,
+        appearance: broscribe_core::config::ThemeChoice,
+        previous_mode: gpui::component::ThemeMode,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        Config::update(&data, |config| {
+            config.appearance.reading_size = ReadingSize::Largest;
+            config.appearance.theme = appearance;
+            config.setup.completed_steps.push(ASSISTANT_DONE.into());
+            Ok(())
+        })
+        .unwrap();
+        let saved = Config::load(&data).unwrap();
+        state.update(cx, |state, cx| state.set_config(saved, cx));
+        let deps = SetupDeps {
+            mic: Arc::new(FakeMicCapture::new(16_000)),
+            system: Arc::new(FakeSystemInfo::default()),
+        };
+        cx.update(|cx| {
+            theme::init(cx);
+            Theme::change(previous_mode, None, cx);
+            follow_reading_size(&state, cx);
+            let handle = open_main_window(&state, &deps, cx).unwrap();
+            // open_window has already painted synchronously. Inspect its
+            // scale before the global theme observer can repair anything.
+            handle
+                .update(cx, |_, window, cx| {
+                    assert_eq!(cx.theme().is_dark(), !previous_mode.is_dark());
+                    assert_eq!(window.rem_size(), px(32.));
+                })
+                .unwrap();
+        });
+    }
+
+    #[gpui::test]
+    fn dark_launch_paints_at_saved_largest_before_theme_observers(cx: &mut TestAppContext) {
+        assert_first_frame_at_largest(
+            cx,
+            broscribe_core::config::ThemeChoice::Dark,
+            gpui::component::ThemeMode::Light,
+        );
+    }
+
+    #[gpui::test]
+    fn light_launch_paints_at_saved_largest_before_theme_observers(cx: &mut TestAppContext) {
+        assert_first_frame_at_largest(
+            cx,
+            broscribe_core::config::ThemeChoice::Light,
+            gpui::component::ThemeMode::Dark,
+        );
     }
 
     #[gpui::test]
@@ -6203,15 +10739,15 @@ mod tests {
     }
 
     /// Speaker rechecks while their meeting's Speakers tab is open: the
-    /// footer names the job live once; its counts there and every line of
+    /// Activity names the job live once; its counts there and every line of
     /// the tab's recheck box are non-live, so further count updates speak
-    /// nothing on either surface. When the job succeeds the footer drops
+    /// nothing on either surface. When the job succeeds the Activity drops
     /// its line without a word and the tab's one Status says the recheck
     /// finished, once on both surfaces together; redraws say nothing. For a
     /// later recheck, a failed read (the tab's Alert) and the job's failure
-    /// (the footer's Alert) each speak once.
+    /// (the Activity's Alert) each speak once.
     #[gpui::test]
-    fn recheck_counts_stay_quiet_in_the_footer_and_the_speakers_tab(cx: &mut TestAppContext) {
+    fn recheck_counts_stay_quiet_in_activity_and_the_speakers_tab(cx: &mut TestAppContext) {
         use broscribe_core::learning;
 
         let SpeakersTab {
@@ -6240,6 +10776,7 @@ mod tests {
                         meeting_id: None,
                         phase: phase.into(),
                         fraction: None,
+                        failure_attempt: None,
                         message: message.map(Into::into),
                     },
                     cx,
@@ -6258,8 +10795,8 @@ mod tests {
         let named = |cx: &mut TestAppContext| {
             window
                 .update(cx, |_, window, cx| {
-                    let footer = shell.update(cx, |view, cx| {
-                        spoken_log::while_building(|| Render::render(view, window, cx)).1
+                    let activity = shell.update(cx, |view, cx| {
+                        spoken_log::while_building(|| view.activity.render_for_test(window, cx)).1
                     });
                     let tab = meeting.update(cx, |view, cx| {
                         spoken_log::while_building(|| Render::render(view, window, cx)).1
@@ -6270,7 +10807,10 @@ mod tests {
                             .filter(|(id, _, _)| id.starts_with(prefix))
                             .collect::<Vec<_>>()
                     };
-                    (keep(footer, "jobs-"), keep(tab, "speaker-recheck"))
+                    (
+                        keep(activity, "activity-announcement-"),
+                        keep(tab, "speaker-recheck"),
+                    )
                 })
                 .unwrap()
         };
@@ -6283,8 +10823,8 @@ mod tests {
         };
 
         draw(cx);
-        let (footer, tab) = named(cx);
-        assert!(footer.is_empty(), "{footer:?}");
+        let (activity, tab) = named(cx);
+        assert!(activity.is_empty(), "{activity:?}");
         assert_eq!(
             tab,
             [node(
@@ -6294,7 +10834,7 @@ mod tests {
             )]
         );
 
-        // The job starts and counts its first meeting: the footer names it
+        // The job starts and counts its first meeting: the Activity names it
         // once; the counts are labels on both surfaces.
         progress("started", None, cx);
         progress("progress", Some(&counts(1)), cx);
@@ -6309,21 +10849,14 @@ mod tests {
         for n in [2, 3] {
             progress("progress", Some(&counts(n)), cx);
             assert!(draw(cx).is_empty(), "counts {n} stay quiet");
-            let (footer, tab) = named(cx);
+            let (activity, tab) = named(cx);
             assert_eq!(
-                footer,
-                [
-                    node(
-                        &format!("jobs-active-{}", request.job_id),
-                        Role::Status,
-                        "Checking other speakers"
-                    ),
-                    node(
-                        &format!("jobs-active-{}-counts", request.job_id),
-                        Role::Label,
-                        &format!("· {}", counts(n))
-                    ),
-                ]
+                activity,
+                [node(
+                    &format!("activity-announcement-{}", request.job_id),
+                    Role::Status,
+                    "Checking other speakers"
+                )]
             );
             assert_eq!(
                 tab,
@@ -6338,15 +10871,15 @@ mod tests {
         // The job succeeds, as the queue worker would leave it: every
         // request processed, a report with nothing changed.
         let job_file = finish_recheck(&lib, &request.job_id, Vec::new());
-        // The footer's line goes without a word; the tab says the end once.
+        // The Activity's line goes without a word; the tab says the end once.
         progress("done", Some("synthetic summary"), cx);
         let finished = crate::learning::FINISHED;
         assert_eq!(
             draw(cx),
             [(finished.to_owned(), AnnouncementPriority::Medium)]
         );
-        let (footer, tab) = named(cx);
-        assert!(footer.is_empty(), "{footer:?}");
+        let (activity, tab) = named(cx);
+        assert!(activity.is_empty(), "{activity:?}");
         assert_eq!(
             tab,
             [
@@ -6370,7 +10903,7 @@ mod tests {
         assert!(draw(cx).is_empty());
 
         // A later naming asks again: the box goes back to checking without
-        // a word, and the footer names the job again once it starts.
+        // a word, and the Activity names the job again once it starts.
         let again = lib
             .write(|tx| learning::request(tx, &model, Some(&s.meeting)))
             .unwrap();
@@ -6425,7 +10958,7 @@ mod tests {
         progress("progress", Some(&counts(5)), cx);
         assert!(draw(cx).is_empty());
 
-        // The job fails: the footer's alert speaks once.
+        // The job fails: the Activity's alert speaks once.
         progress("failed", Some("synthetic failure"), cx);
         assert_eq!(
             draw(cx),
@@ -6444,6 +10977,7 @@ mod tests {
             job_id: "synthetic-job".into(),
             kind: Some(broscribe_core::queue::RECORD_FINAL_KIND.into()),
             meeting_id: None,
+            failure_attempt: None,
             message: Some("model missing: synthetic-model is not installed".into()),
         };
         fixture.state.read_with(cx, |state, _| {
@@ -6707,7 +11241,7 @@ mod tests {
         // Opening Review: no end Status there either and nothing about the
         // recheck is said, only the queue's own loading and waiting-count
         // lines, as on any opening; the counts are shown.
-        state.update(cx, |st, cx| st.navigate(Route::ReviewQueue, cx));
+        state.update(cx, |st, cx| st.navigate(Route::Review, cx));
         cx.run_until_parked();
         assert_eq!(
             draw(cx),
@@ -6733,8 +11267,8 @@ mod tests {
         assert!(draw(cx).is_empty());
     }
 
-    /// Any other job's footer line is its name and step, live, with its
-    /// percentage in a non-live label beside it: a moving percentage says
+    /// Any other job's Activity announcement is its name and step, live, with its
+    /// percentage in a non-live popover label: a moving percentage says
     /// nothing, and the line speaks again only when the step changes.
     #[gpui::test]
     fn a_job_speaks_again_for_a_new_step_not_for_its_percentage(cx: &mut TestAppContext) {
@@ -6779,6 +11313,7 @@ mod tests {
                         meeting_id: None,
                         phase: "progress".into(),
                         fraction: Some(fraction),
+                        failure_attempt: None,
                         message: Some(message.into()),
                     },
                     cx,
@@ -6802,29 +11337,36 @@ mod tests {
                 "{fraction} stays quiet"
             );
         }
-        let footer = window
+        window
+            .update(cx, |_, window, cx| {
+                shell.update(cx, |main, cx| main.activity.toggle_for_test(window, cx));
+            })
+            .unwrap();
+        let activity = window
             .update(cx, |_, window, cx| {
                 shell.update(cx, |view, cx| {
-                    spoken_log::while_building(|| Render::render(view, window, cx)).1
+                    spoken_log::while_building(|| view.activity.render_for_test(window, cx)).1
                 })
             })
             .unwrap();
-        let footer: Vec<_> = footer
+        let activity: Vec<_> = activity
             .into_iter()
-            .filter(|(id, _, _)| id.starts_with("jobs-"))
+            .filter(|(id, _, _)| {
+                id == "activity-announcement-j-synthetic" || id == "job-progress-words"
+            })
             .collect();
         assert_eq!(
-            footer,
+            activity,
             [
                 (
-                    "jobs-active-j-synthetic".to_owned(),
+                    "activity-announcement-j-synthetic".to_owned(),
                     Role::Status,
                     "Generating summary · Reading the transcript".to_owned()
                 ),
                 (
-                    "jobs-active-j-synthetic-detail".to_owned(),
+                    "job-progress-words".to_owned(),
                     Role::Label,
-                    "· 70%".to_owned()
+                    "Reading the transcript · 70% complete".to_owned()
                 ),
             ]
         );
@@ -6868,6 +11410,10 @@ mod tests {
                     "test_support.rs"
                         | "ui/tests/copy_gates.rs"
                         | "ui/transient_editors.rs"
+                        | "ui/scroll_regions.rs"
+                        | "ui/tab_stop_rules.rs"
+                        | "ui/kit/focus_harness.rs"
+                        | "ui/kit/focus_probe_tests.rs"
                         | "ui/u56_tests.rs"
                 ) {
                     return None;
@@ -6875,6 +11421,47 @@ mod tests {
                 Some((name, std::fs::read_to_string(&path).unwrap()))
             })
             .collect()
+    }
+
+    #[test]
+    fn app_window_removal_uses_the_checked_close_path() {
+        let mut removed = 0;
+        for (path, source) in interface_sources() {
+            let source = strip_comments_and_strings(&shipping_text(&source));
+            let outside = if path == "ui/windows.rs" {
+                let (before, helper) = source.split_once("fn close_window_checked(").unwrap();
+                let (helper, after) = helper.split_once("\n}").unwrap();
+                removed += helper.matches(".remove_window(").count();
+                format!("{before}{after}")
+            } else {
+                source
+            };
+            let compact: String = outside.chars().filter(|ch| !ch.is_whitespace()).collect();
+            assert!(
+                !compact.contains(".remove_window(") && !compact.contains("::remove_window("),
+                "{path} bypasses the checked window close path"
+            );
+        }
+        assert_eq!(removed, 1, "the checked path owns window removal");
+    }
+
+    #[test]
+    fn app_messages_use_the_kit_instead_of_platform_prompts() {
+        for (path, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&source)
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect();
+            let count = code.matches(".prompt(").count() + code.matches("::prompt(").count();
+            let interactive_choices = match path.as_str() {
+                // Quit can stop the named recording, leave it running, or cancel.
+                "ui/kit.rs" => 1,
+                // Retranscribing can choose an installed model or cancel.
+                "views/meeting/recording_actions.rs" => 1,
+                _ => 0,
+            };
+            assert!(count <= interactive_choices, "use a kit notice in {path}");
+        }
     }
 
     #[test]
@@ -6908,6 +11495,260 @@ mod tests {
         }
     }
 
+    /// Round 14, council (R14C-1, Fable #6): thirteen lists passed 1-based
+    /// positions to `aria_position_in_set`; AccessKit counts from 0 and its
+    /// Linux and Windows adapters add 1, so the first row was read as "2"
+    /// and the last as one past the end, and they read the set's size from
+    /// the container, which had none. Every place goes through
+    /// `kit::InSet::in_set` (from 0) and every size through the container's
+    /// `kit::SetSize::set_size`; a toolkit radio or tab's `set_position`
+    /// takes the index as it is.
+    #[test]
+    fn list_positions_count_from_zero_through_the_kit() {
+        for (name, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&shipping_text(&source))
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            let raw = code.matches(".aria_position_in_set(").count()
+                + code.matches(".aria_size_of_set(").count();
+            // The two kit helpers themselves.
+            let allowed = if name == "ui/kit.rs" { 3 } else { 0 };
+            assert_eq!(
+                raw, allowed,
+                "{name}: set an item's place with kit::InSet::in_set (from 0) and its \
+                 list's size with kit::SetSize::set_size"
+            );
+            for tail in code.split(".set_position(").skip(1) {
+                let args = tail.split(')').next().unwrap_or_default();
+                assert!(
+                    !args.contains("+1"),
+                    "{name}: set_position({args}): AccessKit counts places from 0"
+                );
+            }
+        }
+    }
+
+    /// The text from `code`'s first `open` to the `close` that balances it.
+    fn balanced(code: &str, open: char, close: char) -> &str {
+        let start = code.find(open).expect("an opening delimiter");
+        let mut depth = 0usize;
+        for (ix, ch) in code[start..].char_indices() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return &code[start..=start + ix];
+                }
+            }
+        }
+        &code[start..]
+    }
+
+    /// Round 15 (K6): the toolkit's Dialog and AlertDialog take no
+    /// accessible name, so a modal was read as "dialog" and nothing more
+    /// (run options, the import sheet, the shortcuts). Every dialog the app
+    /// opens names itself from its heading, `kit::dialog_heading` (or
+    /// `kit::described_dialog_heading`), in the closure that builds it; a
+    /// dialog built from content it shares with a popover names itself in
+    /// that content, listed here with the function.
+    #[test]
+    fn every_toolkit_dialog_is_named_by_its_heading() {
+        const NAMED_IN_CONTENT: &[(&str, &str)] = &[
+            // The run options: a popover in a wide panel, a dialog in a
+            // narrow one (r13_run_options_dialog_tab_reveals_every_option
+            // walks the dialog, and the harness fails on an unnamed one).
+            ("views/generate.rs", "options_content"),
+        ];
+        for (name, source) in interface_sources() {
+            let code = strip_comments_and_strings(&shipping_text(&source));
+            for method in [".open_dialog(", ".open_alert_dialog("] {
+                for (start, _) in code.match_indices(method) {
+                    let call = balanced(&code[start + method.len() - 1..], '(', ')');
+                    let named = call.contains("dialog_heading(")
+                        || NAMED_IN_CONTENT
+                            .iter()
+                            .any(|(file, function)| *file == name && call.contains(function));
+                    assert!(
+                        named,
+                        "{name}: {method}…) opens a dialog with no accessible name; title it \
+                         with kit::dialog_heading"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Round 15 (K6): the toolkit's dropdown rows had no names, counted
+    /// from 1 and sat in an unnamed list with no size. Every dropdown list
+    /// draws its rows through `ui::select::option_row`, which names the
+    /// row, places it from 0 and names and sizes its list.
+    #[test]
+    fn every_dropdown_row_is_drawn_by_the_kit() {
+        for (name, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&shipping_text(&source))
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            for (start, _) in code.match_indices("implSearchableListDelegatefor") {
+                let body = balanced(&code[start..], '{', '}');
+                assert!(
+                    body.contains("fnrender_item(") && body.contains("option_row("),
+                    "{name}: a dropdown list draws its rows through ui::select::option_row \
+                     (named, placed from 0, in a named list of known size)"
+                );
+            }
+        }
+    }
+
+    /// Round 16 (focus part 6): dialogs were 440 to 640 pixels wide (or the
+    /// toolkit's 448) at every text size, so at Largest their text had half
+    /// the room it has at Standard and wrapped a few words to a line. Every
+    /// dialog takes its width in rems, as the design gives it (the toolkit
+    /// keeps it inside the window).
+    #[test]
+    fn every_dialog_takes_its_width_in_rems() {
+        for (name, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&shipping_text(&source))
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            for method in [".open_dialog(", ".open_alert_dialog("] {
+                for (start, _) in code.match_indices(method) {
+                    let call = balanced(&code[start + method.len() - 1..], '(', ')');
+                    let sized = call.contains(".width(") || call.contains("dialog_width");
+                    assert!(
+                        sized,
+                        "{name}: {method}…) keeps the toolkit's 448 px; give it the design's \
+                         width in rems"
+                    );
+                    for fixed in [".width(px(", ".w(px("] {
+                        assert!(
+                            !call.contains(fixed),
+                            "{name}: {method}…) has a width in pixels; give it in rems"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Round 16 (focus part 6): the toolkit's menus were read as "menu"
+    /// with no name, with each line between groups a command with no name
+    /// and no command's place; the recording panel's More was a menu put
+    /// together from buttons. Every menu is the kit's (`kit::OpensMenu`,
+    /// `kit::OpensContextMenu`, `kit::RowPopup`), which names it, places
+    /// its commands from 0 and makes its lines separators; only the kit
+    /// draws a menu's roles. (The harness fails on an unnamed menu or
+    /// command, a command with no place and a menu that is not the kit's.)
+    #[test]
+    fn every_menu_is_the_kits() {
+        const TOOLKIT: &[&str] = &[
+            "component::menu",
+            "PopupMenu",
+            "DropdownMenu",
+            "ContextMenuExt",
+            "DropdownButton",
+            ".dropdown_menu(",
+            ".dropdown_menu_with_anchor(",
+            ".context_menu(",
+        ];
+        const ROLES: &[&str] = &[
+            "Role::Menu)",
+            "Role::MenuItem",
+            "Role::MenuBar",
+            "Role::MenuListPopup",
+        ];
+        for (name, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&shipping_text(&source))
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            for toolkit in TOOLKIT {
+                assert!(
+                    !code.contains(toolkit),
+                    "{name}: {toolkit}: build menus with kit::MenuItems and open them with \
+                     kit::OpensMenu, kit::OpensContextMenu or kit::RowPopup"
+                );
+            }
+            if name == "ui/kit/menu.rs" {
+                continue;
+            }
+            for role in ROLES {
+                assert!(
+                    !code.contains(role),
+                    "{name}: {role}: only the kit's menu draws a menu or its commands"
+                );
+            }
+        }
+    }
+
+    /// Round 15, council (Fable #1): Meetings revealed its selection on any
+    /// focus, and a press on a row focuses the list first: the list jumped
+    /// under the pointer and the click opened nothing. A list that shows
+    /// its selection when it takes focus does so through
+    /// `kit::on_keyboard_focus`, for focus that arrives by keyboard.
+    #[test]
+    fn selection_reveals_on_focus_wait_for_the_keyboard() {
+        const REVEALS: &[&str] = &["scroll_to", "reveal", "show_selection", "show_list_item"];
+        for (name, source) in interface_sources() {
+            if name == "ui/kit.rs" {
+                continue;
+            }
+            let code = strip_comments_and_strings(&shipping_text(&source));
+            for (start, _) in code.match_indices(".on_focus(") {
+                let call = balanced(&code[start + ".on_focus".len()..], '(', ')');
+                assert!(
+                    !REVEALS.iter().any(|reveal| call.contains(reveal)),
+                    "{name}: a list that shows its selection on focus does it through \
+                     kit::on_keyboard_focus (a press focuses the list too)"
+                );
+            }
+        }
+    }
+
+    /// Round 15, council (Fable #3): radios side by side stood as close to
+    /// the previous option's label as to their own. A radio group laid out
+    /// as a row takes `kit::choice_row`, whose gap between options is
+    /// clearly wider than a radio's own.
+    #[test]
+    fn radio_rows_space_their_options_through_the_kit() {
+        for (name, source) in interface_sources() {
+            let code: String = strip_comments_and_strings(&shipping_text(&source))
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            for (start, _) in code.match_indices("ChoiceGroup::new(") {
+                let call = balanced(&code[start..], '(', ')');
+                let after = &code[start + code[start..].find('(').unwrap_or(0) + call.len()..];
+                // Segmented options are boxed side by side, a group apart.
+                if after.starts_with(".segmented()") {
+                    continue;
+                }
+                let layout = call.split(".gap(").next().unwrap_or_default();
+                assert!(
+                    !call.contains(".flex_wrap()") || call.contains("choice_row()"),
+                    "{name}: {layout}…: a radio row takes kit::choice_row"
+                );
+            }
+        }
+    }
+
+    /// The sidebar is a short list: AccessKit gets its sections' places
+    /// from 0 and the list its size.
+    #[gpui::test]
+    fn sidebar_sections_count_from_zero(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        visual.run_until_parked();
+        let tree = visual.update(a11y_tree::draw_and_read);
+        let count = SidebarPlace::ALL.len() as u64;
+        tree.assert_set("sidebar-sections", count, None);
+    }
+
     #[test]
     fn custom_focus_styles_come_from_the_kit() {
         for (name, source) in interface_sources() {
@@ -6925,7 +11766,10 @@ mod tests {
                     assert!(
                         moves_focus
                             || tail.starts_with("crate::ui::kit::focus_halo(")
-                            || (name == "ui/kit.rs" && tail.starts_with("focus_halo(")),
+                            || (name == "ui/kit.rs"
+                                && ["focus_halo(", "disabled_action_focus("]
+                                    .iter()
+                                    .any(|helper| tail.starts_with(helper))),
                         "{name}: {method}{}",
                         &tail[..tail.len().min(70)]
                     );
@@ -6942,27 +11786,38 @@ mod tests {
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
             let expected = match name.as_str() {
-                "ui.rs" | "views/update.rs" => 2,
-                "views/integrations.rs" => 1,
-                "views/panel/view.rs" => 9,
-                "ui/record_control.rs" | "views/import_sheet.rs" => 1,
-                // Setup's footer, discard confirmation and mutually exclusive capture actions.
-                "views/setup.rs" => 8,
-                // The Settings regions each have their own affirmative action.
-                "views/settings.rs" => 5,
-                "views/providers.rs" | "views/templates.rs" => 1,
+                "ui.rs" | "views/settings/update.rs" => 2,
+                "views/settings/integrations.rs" => 1,
+                // Pause/Resume and Stop share the visor's inverse primary style.
+                "views/panel/view/render.rs" => 8,
+                "views/import_sheet.rs" => 1,
+                // Meeting shortcut help closes with one primary action.
+                "menu.rs" => 1,
+                // The run-options footer and own-voice chooser each confirm one action.
+                "views/generate.rs" | "views/people/own_voice.rs" => 1,
+                // Setup's footer advance and safe discard action, and its contextual action builder.
+                "views/setup/render/chrome.rs" => 2,
+                "views/setup/render/mod.rs" => 1,
+                // The Settings close guard has a Save action. Recording,
+                // Transcription and Search have one primary action apiece.
+                "views/settings/mod.rs" => 1,
+                "views/settings/render.rs" => 3,
+                "views/settings/providers.rs" | "views/settings/templates.rs" => 1,
                 // A confirmation's affirmative action and an empty state's action.
                 "ui/kit.rs" => 2,
                 // Export confirms the modal, and Save confirms the title editor.
                 "views/export.rs" | "views/meeting/header.rs" => 1,
                 // The selected speaker has one primary decision.
-                "views/meeting/speakers.rs" | "views/review.rs" => 1,
-                // The focused review mode confirms the voice's suggestion.
-                "views/review/focus.rs" => 1,
+                "views/meeting/speakers.rs" => 1,
+                // Start identifying, a single-voice confirmation and a batch Link
+                // each lead their own state. The mounted Review test checks the fill.
+                "views/review/render.rs"
+                | "views/review/focus/render.rs"
+                | "views/review/identity/render.rs" => 1,
                 // Save is the affirmative action of the due-date editor.
                 "views/meeting/overview.rs" => 1,
                 // Save in the editor and Keep editing in its discard prompt.
-                "views/people.rs" => 2,
+                "views/people/render.rs" => 2,
                 _ => 0,
             };
             // Primary actions go through `kit::primary`, which mutes a
@@ -6975,9 +11830,16 @@ mod tests {
                 "{name}: raw .primary()"
             );
             let primaries = production.matches("kit::primary(").count()
-                + production.matches("self::primary(").count();
+                + production.matches("self::primary(").count()
+                + if name.starts_with("views/review/") || name.starts_with("views/setup/render/") {
+                    production.matches("ActionVariant::Primary").count()
+                } else if name == "views/panel/view/render.rs" {
+                    production.matches("ActionVariant::VisorPrimary").count()
+                } else {
+                    0
+                };
             assert_eq!(primaries, expected, "{name}");
-            if name != "ui/kit.rs" && name != "views/update.rs" {
+            if name != "ui/kit.rs" && name != "views/settings/update.rs" {
                 assert!(
                     production
                         .split(".danger()")
@@ -8095,7 +12957,7 @@ mod tests {
             "ui.rs",
             "ui/kit.rs",
             "ui/theme.rs",
-            "views/library.rs",
+            "views/library/mod.rs",
             "daemon.rs",
             "main.rs",
         ] {
@@ -8884,11 +13746,15 @@ impl TranscriptView {\n\
         // Existing disk names, session purposes, setting IDs and CLI flags.
         (matches!(
             path,
-            "views/settings.rs" | "views/setup.rs" | "views/people.rs" | "broscribed/sample.rs"
+            "views/settings/mod.rs"
+                | "views/settings/render.rs"
+                | "views/setup/mod.rs"
+                | "views/people/mod.rs"
+                | "broscribed/sample.rs"
         ) && matches!(
             words,
             "enrollment" | "--delete-enrollment" | "--keep-as-enrollment"
-        )) || (path == "views/settings.rs"
+        )) || (matches!(path, "views/settings/mod.rs" | "views/settings/render.rs")
             && (words.starts_with("enrollment-") || words.starts_with("settings-enrollment-"))
             && words
                 .bytes()
@@ -8976,7 +13842,7 @@ impl TranscriptView {\n\
                     (path.as_str(), words.as_str()),
                     ("ui.rs", "a live {role:?} node needs a non-empty element id")
                         | ("views/import_sheet.rs", "import-error-{field:?}")
-                        | ("views/panel/view.rs", "status-{:?}-{}-{}")
+                        | ("views/panel/view/render.rs", "status-{:?}-{}-{}")
                 ) {
                     continue;
                 }
@@ -9055,36 +13921,36 @@ impl TranscriptView {\n\
                 ][..],
             ),
             (
-                include_str!("views/setup.rs"),
+                include_str!("views/setup/render/voice.rs"),
                 &[
                     "kit::inset_box(\"passage\",cx).role(Role::Article).aria_label(aria).max_w(gpui::rems(36.)).text_role(TextRole::Reading)",
                 ][..],
             ),
             (
-                include_str!("views/templates.rs"),
+                include_str!("views/meeting/templates.rs"),
                 &[
                     ".id((rcx.id(\"p\"),j)).spoken(Role::Label,text.spoken()).text_role(TextRole::Reading)",
                 ][..],
             ),
             (
-                include_str!("views/panel/view.rs"),
+                include_str!("views/panel/view/render.rs"),
                 &[
-                    ".pb_2().text_role(TextRole::Reading)",
-                    "tabular(div()).text_role(TextRole::Caption)",
-                    "text_line(\"visor-context\",Role::Label,context.clone()).text_role(TextRole::Caption)",
+                    ".py(SPACE_1).text_role(TextRole::Reading)",
+                    ".font_family(cx.theme().mono_font_family.clone()).text_role(TextRole::Mono)",
+                    "text_line(\"visor-context\",Role::Label,context).text_role(TextRole::Caption)",
                     "timer_line(\"visor-elapsed\",\"Elapsedtime\",spoken_position(elapsed)",
                 ][..],
             ),
             (
-                include_str!("views/library.rs"),
+                include_str!("views/library/render.rs"),
                 &[".text_role(TextRole::Caption)", "tabular(div())"][..],
             ),
             (
-                include_str!("views/people.rs"),
-                &["row_body(", ".text_role(TextRole::Caption)"][..],
+                include_str!("views/people/render.rs"),
+                &["kit::meeting_row_content(", ".text_role(TextRole::Caption)"][..],
             ),
             (
-                include_str!("views/settings.rs"),
+                include_str!("views/settings/mod.rs"),
                 &["text_line(id,Role::Label,text).text_role(TextRole::Caption)"][..],
             ),
             (
@@ -9095,10 +13961,10 @@ impl TranscriptView {\n\
                 ][..],
             ),
             (
-                include_str!("ui.rs"),
+                include_str!("views/activity/render.rs"),
                 &[
-                    "el.child(tabular(text_line(SharedString::from(format!(\"{}-counts\"",
-                    "el.child(tabular(text_line(format!(\"{}-detail\"",
+                    ".text_role(TextRole::Caption)",
+                    "tabular(meta(\"job-progress-words\"",
                 ][..],
             ),
         ] {
@@ -9311,9 +14177,9 @@ impl TranscriptView {\n\
             .filter(|(name, _)| name.starts_with("views/") || name == "state.rs")
             .collect();
         for scanned in [
-            "views/setup.rs",
-            "views/meeting.rs",
-            "views/panel.rs",
+            "views/setup/mod.rs",
+            "views/meeting/mod.rs",
+            "views/panel/mod.rs",
             "state.rs",
         ] {
             assert!(

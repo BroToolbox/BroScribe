@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use broscribe_capture::journal::Track as CaptureTrack;
 use broscribe_capture::timeline::Timeline;
 use broscribe_core::live_identity::{
-    JournalPoint, LiveAction, LiveAttribution, LiveOutcome, LiveRange, ROUNDING_S, read_sidecar,
-    refresh_review_notes,
+    JournalPoint, LiveAction, LiveAttribution, LiveOutcome, LiveRange, ROUNDING_S, SidecarCheck,
+    check_sidecar, refresh_review_notes,
 };
 use broscribe_core::ops::{SegmentFingerprint, segment_fingerprint};
 use broscribe_core::schema::{Meeting, UtterancePerson};
@@ -298,8 +298,13 @@ pub fn apply_session_decisions(
     session_id: &str,
     timeline: &Timeline,
 ) -> Result<()> {
-    let Some(sidecar) = read_sidecar(tx.root(), session_id)? else {
-        return Ok(());
+    let sidecar = match check_sidecar(tx.root(), session_id)? {
+        SidecarCheck::Owned { sidecar, .. } => sidecar,
+        SidecarCheck::Foreign {
+            contents: Err(error @ Error::Schema(_)),
+            ..
+        } => return Err(error),
+        _ => return Ok(()),
     };
     let lib = tx.library().clone();
     let records: Vec<LiveAttribution> = sidecar

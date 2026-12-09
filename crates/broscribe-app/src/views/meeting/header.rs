@@ -7,16 +7,16 @@ use broscribe_core::queue::{
 use broscribe_core::schema::Source;
 use gpui::assets::IconName;
 use gpui::base::ElementExt as _;
-use gpui::component::menu::DropdownMenu as _;
 
 use super::*;
 use crate::menu::{
-    BackFifteenSecondsShortcut, ExportMeeting, ForwardFifteenSecondsShortcut,
-    ToggleMeetingPlaybackShortcut,
+    BackFifteenSecondsShortcut, DELETE_MEETING_LABEL, ExportMeeting, ForwardFifteenSecondsShortcut,
+    RENAME_LABEL, TRANSCRIBE_AGAIN_LABEL, ToggleMeetingPlaybackShortcut,
 };
 use crate::ui::format::{
     count, language_name, length, local_date_time, progress_value, spoken_date_time,
 };
+use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
 use crate::ui::select::{OptionItem, Picker};
 
 gpui::actions!(meeting_header, [RemoveMeetingTag]);
@@ -206,12 +206,12 @@ impl MeetingView {
                         .child(
                             button(
                                 "meeting-load-back",
-                                "Back to Library",
+                                "Open meetings",
                                 true,
                                 cx,
                                 |this, _, cx| {
                                     this.state.update(cx, |state, cx| {
-                                        state.navigate(Route::library(), cx)
+                                        state.navigate(Route::Meetings, cx)
                                     });
                                 },
                             )
@@ -226,9 +226,6 @@ impl MeetingView {
         data: &MeetingData,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement> {
-        if !matches!(self.tab, MeetingTab::Overview | MeetingTab::Transcript) {
-            return None;
-        }
         let phase = data.meeting.processing.status;
         let live = self.job_display(cx).processing;
         let (kind, text) = match (phase, &data.processing_job, live) {
@@ -319,12 +316,39 @@ impl MeetingView {
     }
 
     fn retry_transcription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.queue_transcription(None, None, false, window, cx);
+    }
+
+    pub(super) fn queue_transcription(
+        &mut self,
+        profile: Option<&str>,
+        approval: Option<(&str, &str, &str)>,
+        asr_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cli = self.state.read(cx).cli().clone();
-        let args = vec![
+        let mut args = vec![
             "reprocess".into(),
             self.meeting_id.as_str().into(),
             "--queue".into(),
         ];
+        if asr_only {
+            args.push("--asr-only".into());
+        }
+        if let Some(profile) = profile {
+            args.extend([OsString::from("--profile"), profile.into()]);
+        }
+        if let Some((profile, _, retention)) = approval {
+            args.extend([OsString::from("--expect-speech-profile"), profile.into()]);
+            args.extend([OsString::from("--expect-retention"), retention.into()]);
+        }
+        // The inline retry has no destination confirmation. Its follow-up
+        // may use local Search.
+        args.extend([
+            OsString::from("--expect-search"),
+            approval.map_or("", |(_, search, _)| search).into(),
+        ]);
         self.run_write_then(
             EditTarget::Processing,
             "Wait until transcription is queued.",
@@ -353,48 +377,127 @@ impl MeetingView {
     fn more_menu(&self, narrow: bool, data: &MeetingData, cx: &Context<Self>) -> impl IntoElement {
         let reveal = matches!(data.audio, AudioSource::Available { .. });
         let copy = !data.lines.is_empty();
-        let delete = self.delete.is_none() && self.export.is_none();
+        let copy_summary = data
+            .meeting
+            .enrichment
+            .as_ref()
+            .is_some_and(|result| !result.summary.trim().is_empty());
+        let delete = !self.dialog_open();
+        let transcribe_block = self.transcribe_again_unavailable(data);
+        let allowed = self.recording_request_block(data, cx).is_none();
+        let owned = allowed && recording_actions::can_delete_recording(data);
+        let manage = owned && self.busy.is_none() && delete;
+        let kept = recording_actions::is_kept(data);
+        let keep_reason = self.recording_keep_reason(data, cx);
+        let referenced = recording_actions::is_referenced(data);
         let view = cx.weak_entity();
         Button::new("meeting-more")
             .label("More")
-            .ghost()
+            .outline()
             .small()
             .dropdown_caret(true)
-            .track_focus(&self.delete_focus)
             .accessibility_label("More meeting actions")
-            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, cx| {
+            .opens_menu("More meeting actions", move |menu, _, _| {
                 let action = |label, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
                     let view = view.clone();
-                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                        let _ = view.update(cx, |this, cx| run(this, window, cx));
+                    kit::MenuItem::new(label).on_click(move |window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if !this.embedded || this.on_current_meeting(cx) {
+                                run(this, window, cx);
+                            }
+                        });
                     })
                 };
-                menu.when(narrow, |menu| {
-                    menu.item(action("Export…", Self::present_export))
-                })
-                .item(action("Rename", |this, window, cx| {
-                    this.start_rename_from(this.delete_focus.clone(), window, cx);
-                }))
-                .item(
-                    action("Copy transcript", |this, _, cx| this.copy_transcript(cx))
-                        .disabled(!copy),
-                )
-                .when(reveal, |menu| {
-                    let view = view.clone();
-                    let label = NativePlatform::host_platform().reveal_object_label("recording");
-                    menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        if let Some(view) = view.upgrade() {
-                            view.read(cx).reveal_recording(cx);
-                        }
-                    }))
-                })
-                .separator()
-                .item(
-                    action("Delete meeting", Self::present_delete)
-                        .icon(crate::ui::icons::icon(IconName::Trash).text_color(cx.theme().danger))
-                        .disabled(!delete),
-                )
+                menu.width(gpui::rems(18.5))
+                    .when(narrow, |menu| {
+                        menu.item(action("Export…", Self::present_export).icon(IconName::Download))
+                    })
+                    .item(
+                        action(RENAME_LABEL, |this, window, cx| {
+                            this.start_rename_from(this.delete_focus.clone(), window, cx);
+                        })
+                        .icon(IconName::Pencil)
+                        .shortcut_for(crate::menu::RenameMeeting),
+                    )
+                    .item(
+                        action("Copy transcript", |this, _, cx| this.copy_transcript(cx))
+                            .icon(IconName::Copy)
+                            .disabled(!copy),
+                    )
+                    .when(copy_summary, |menu| {
+                        menu.item(
+                            action("Copy summary", |this, _, cx| this.copy_summary(cx))
+                                .icon(IconName::FileText),
+                        )
+                    })
+                    .item(
+                        action(TRANSCRIBE_AGAIN_LABEL, Self::offer_transcribe_again)
+                            .icon(IconName::RefreshCw)
+                            .when_some(transcribe_block, kit::MenuItem::detail)
+                            .disabled(!delete || transcribe_block.is_some()),
+                    )
+                    .separator()
+                    .when(allowed && !referenced, |menu| {
+                        let view = view.clone();
+                        menu.item(
+                            kit::MenuItem::new(recording_actions::keep_recording_label(kept))
+                                .on_click(move |window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.set_recording_keep_choice(!kept, window, cx)
+                                    });
+                                })
+                                .icon(IconName::Lock)
+                                .disabled(keep_reason.is_some())
+                                .when_some(keep_reason, kit::MenuItem::detail),
+                        )
+                    })
+                    .when(owned, |menu| {
+                        menu.item(
+                            action("Delete recording", Self::offer_delete_recording)
+                                .icon(IconName::VolumeX)
+                                .disabled(!manage),
+                        )
+                    })
+                    .item(
+                        action(
+                            "When the recording is deleted",
+                            Self::show_recording_retention_from_more,
+                        )
+                        .icon(IconName::HardDrive),
+                    )
+                    .when(reveal, |menu| {
+                        let view = view.clone();
+                        let label =
+                            NativePlatform::host_platform().reveal_object_label("recording");
+                        menu.item(kit::MenuItem::new(label).icon(IconName::Folder).on_click(
+                            move |_, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    let view = view.read(cx);
+                                    if !view.embedded || view.on_current_meeting(cx) {
+                                        view.reveal_recording(cx);
+                                    }
+                                }
+                            },
+                        ))
+                    })
+                    .separator()
+                    .item(
+                        kit::MenuItem::new("Keyboard shortcuts")
+                            .icon(IconName::Keyboard)
+                            .on_click(|window, cx| {
+                                crate::menu::show_meeting_shortcuts(window.window_handle(), cx)
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        action(DELETE_MEETING_LABEL, Self::present_delete)
+                            .icon(crate::ui::icons::icon(IconName::Trash))
+                            .shortcut_for(crate::menu::DeleteMeeting)
+                            .disabled(!delete),
+                    )
             })
+            .align_end()
+            .opener(&self.delete_focus)
     }
 
     pub(super) fn header(
@@ -409,6 +512,7 @@ impl MeetingView {
         let (facts, spoken) = header_facts(meeting, data.app_name.as_deref(), &data.audio);
         let view = cx.weak_entity();
         let min = window.rem_size() * 40.;
+        let viewport = window.viewport_size().width;
         let can_save = self.busy.is_none() && self.rename_draft(cx).is_some();
         div()
             .id("meeting-header")
@@ -417,11 +521,21 @@ impl MeetingView {
             .flex()
             .flex_none()
             .flex_col()
-            .gap_2()
-            .p_4()
+            .gap(kit::SPACE_2)
+            .px(if self.stacked {
+                kit::SPACE_4
+            } else {
+                kit::DESK_PADDING
+            })
+            .pt(if self.stacked {
+                kit::SPACE_4
+            } else {
+                kit::DESK_PADDING
+            })
+            .pb(kit::SPACE_3)
             .key_context("MeetingControls")
             .on_prepaint(move |bounds, window, cx| {
-                let actual = bounds.size.width < min;
+                let actual = bounds.size.width.min(viewport) < min;
                 if actual != narrow {
                     let view = view.clone();
                     window.defer(cx, move |_, cx| {
@@ -464,41 +578,64 @@ impl MeetingView {
                                     .outline()
                                     .small(),
                             ),
-                        None => row.child(
-                            crate::ui::title("meeting-title", shown_title(meeting))
-                                .aria_level(if self.embedded { 2 } else { 1 })
-                                .track_focus(&self.title_focus.clone().tab_index(-1))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(
-                                        |this, event: &gpui::MouseDownEvent, window, cx| {
-                                            if event.click_count == 2 {
+                        // A focusable title: a reveal target like any control,
+                        // ringed (never filled) while it holds keyboard focus.
+                        None => {
+                            row.child(crate::ui::kit::focus_target(crate::ui::kit::focus_ring(
+                                &self.title_focus,
+                                crate::ui::title("meeting-title", shown_title(meeting))
+                                    .aria_level(if self.embedded { 2 } else { 1 })
+                                    // Enter or F2 on the focused title renames
+                                    // the meeting; the handle makes it a stop.
+                                    .track_focus(&self.title_focus.clone().tab_stop(true))
+                                    .aria_description("Press Enter to rename this meeting.")
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "f2"
+                                            ) && !event.keystroke.modifiers.modified()
+                                            {
                                                 this.start_rename(window, cx);
                                                 cx.stop_propagation();
                                             }
                                         },
-                                    ),
-                                )
-                                .flex_1()
-                                .min_w_0()
-                                .flex_basis(rems(12.))
-                                .map(|title| {
-                                    #[cfg(test)]
-                                    let title = gpui::base::TestSupportExt::test_support(title);
-                                    title
-                                }),
-                        ),
+                                    ))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.start_rename(window, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_basis(rems(12.))
+                                    .map(|title| {
+                                        #[cfg(test)]
+                                        let title = gpui::base::TestSupportExt::test_support(title);
+                                        title
+                                    }),
+                            )))
+                        }
                     })
+                    .child(self.speaker_history_buttons(cx))
                     .when(!narrow, |row| {
                         row.child(
                             button("export-open", "Export…", true, cx, Self::present_export)
                                 .outline()
                                 .small()
+                                .icon(IconName::Download)
                                 .track_focus(&self.export_focus)
                                 .tooltip_with_action("Export meeting", &ExportMeeting, None),
                         )
                     })
-                    .child(self.more_menu(narrow, data, cx)),
+                    .child(self.recording_retention_on_more(
+                        self.more_menu(narrow, data, cx),
+                        data,
+                        window,
+                        cx,
+                    )),
             )
             .children(self.edit_line(&EditTarget::Title, "meeting-title-status", cx))
             .when_some(self.export_result.as_ref(), |header, path| {
@@ -540,11 +677,66 @@ impl MeetingView {
             )
             .child(
                 div()
-                    .id("meeting-facts")
-                    .spoken(Role::Label, spoken)
-                    .text_role(TextRole::Caption)
-                    .text_color(theme.muted_foreground)
-                    .child(facts),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        div()
+                            .id("meeting-facts")
+                            .spoken(Role::Label, spoken)
+                            .flex_1()
+                            .min_w_0()
+                            .flex_basis(rems(12.))
+                            .text_role(TextRole::Body)
+                            .text_color(theme.muted_foreground)
+                            .child(facts),
+                    )
+                    .child(self.recording_retention_line(data, window, cx))
+                    .child(
+                        div().flex().flex_wrap().gap(kit::SPACE_2).children(
+                            [
+                                (
+                                    "Previous",
+                                    "previous-meeting",
+                                    IconName::ChevronLeft,
+                                    &data.neighbours[0],
+                                ),
+                                (
+                                    "Next",
+                                    "next-meeting",
+                                    IconName::ChevronRight,
+                                    &data.neighbours[1],
+                                ),
+                            ]
+                            .map(|(label, id, icon, target)| {
+                                let target = target.clone();
+                                button(id, label, target.is_some(), cx, move |this, _, cx| {
+                                    if let Some(id) = target.clone() {
+                                        this.state
+                                            .update(cx, |state, cx| state.open_meeting(id, cx));
+                                    }
+                                })
+                                .small()
+                                .ghost()
+                                .icon(icon)
+                                .accessibility_label(format!("{label} meeting"))
+                            }),
+                        ),
+                    ),
+            )
+            .when(!self.recording_retention_open(cx), |header| {
+                header.children(self.recording_retention_status("meeting-retention-write", cx))
+            })
+            .when(
+                data.meeting.processing.status != ProcessingStatus::Failed,
+                |header| {
+                    header.children(self.edit_line(
+                        &EditTarget::Processing,
+                        "meeting-transcription-write",
+                        cx,
+                    ))
+                },
             )
             .children(meeting.language_effective.as_deref().map(|language| {
                 text_line(
@@ -577,10 +769,56 @@ impl MeetingView {
                     .when(!data.participants.is_empty(), |row| {
                         row.child(self.participants(data, cx))
                     })
+                    .child(self.unknown_voices(data, window, cx))
                     .child(self.tags(meeting, cx)),
             )
-            .children(self.playback_bar(data, cx))
-            .children(self.recording_notice(data, cx))
+    }
+
+    fn unknown_voices(&self, data: &MeetingData, window: &Window, cx: &Context<Self>) -> Div {
+        let cap = if self.header_narrow { 3 } else { 6 };
+        div().flex().flex_wrap().gap(kit::SPACE_1).children(
+            data.speakers
+                .iter()
+                .filter(|row| {
+                    !row.review_dismissed
+                        && matches!(row.assignment, Assignment::None | Assignment::Suggested)
+                })
+                .take(cap)
+                .filter_map(|row| {
+                    let speaker = row.id;
+                    let id = ("meeting-voice-chip", speaker.number() as usize);
+                    let anchor = ElementId::from(id);
+                    let opener = self.voice_chip_focus.get(&speaker)?;
+                    let identity = match &row.proposal {
+                        Some(proposal) => kit::AvatarIdentity::Suggested {
+                            name: &proposal.name,
+                        },
+                        None => kit::AvatarIdentity::Voice {
+                            number: speaker.number(),
+                        },
+                    };
+                    let expanded = self
+                        .naming
+                        .as_ref()
+                        .is_some_and(|session| session.speaker_anchor.as_ref() == Some(&anchor));
+                    let trigger = kit::person_chip_trigger(
+                        id,
+                        identity,
+                        opener,
+                        expanded,
+                        cx,
+                        move |this, window, cx| {
+                            this.start_naming_at(
+                                speaker,
+                                Some((id.into(), this.voice_chip_focus[&speaker].clone())),
+                                window,
+                                cx,
+                            )
+                        },
+                    );
+                    Some(self.speaker_naming_trigger(speaker, Some(anchor), trigger, window, cx))
+                }),
+        )
     }
 
     fn participants(&self, data: &MeetingData, cx: &Context<Self>) -> impl IntoElement {
@@ -590,15 +828,11 @@ impl MeetingView {
             .id("participants")
             .role(Role::List)
             .aria_label("Meeting participants")
+            .set_size(count)
             .flex()
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(
-                text_line("participants-label", Role::Label, "Participants")
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
             .children(
                 data.participants
                     .iter()
@@ -613,30 +847,45 @@ impl MeetingView {
                             .id(("participant-row", ix))
                             .role(Role::ListItem)
                             .aria_label(format!("Participant {}", ix + 1))
-                            .aria_position_in_set(ix + 1)
-                            .aria_size_of_set(count)
+                            .in_set(ix, count)
                             .child(if let Some(person) = &participant.person {
-                                let person = person.clone();
-                                button(
-                                    ("participant", ix),
-                                    participant.name.clone(),
-                                    true,
-                                    cx,
-                                    move |this, _, cx| {
-                                        this.state.update(cx, |state, cx| {
-                                            state.navigate(
-                                                Route::People {
-                                                    person: Some(person.clone()),
-                                                },
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                )
-                                .ghost()
-                                .xsmall()
-                                .accessibility_label(format!("Open {} in People", participant.name))
-                                .into_any_element()
+                                let target = person.clone();
+                                let focus = &self.participant_focus[person];
+                                if let Some(person) = data.people.get(person) {
+                                    kit::person_chip_button(
+                                        ("participant", ix),
+                                        kit::AvatarIdentity::from(person),
+                                        format!("Open {} in People", participant.name),
+                                        focus,
+                                        cx,
+                                        move |this, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.open_person(target.clone(), cx)
+                                            });
+                                        },
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    button(
+                                        ("participant", ix),
+                                        participant.name.clone(),
+                                        true,
+                                        cx,
+                                        move |this, _, cx| {
+                                            this.state.update(cx, |state, cx| {
+                                                state.open_person(target.clone(), cx)
+                                            });
+                                        },
+                                    )
+                                    .ghost()
+                                    .xsmall()
+                                    .track_focus(focus)
+                                    .accessibility_label(format!(
+                                        "Open {} in People",
+                                        participant.name
+                                    ))
+                                    .into_any_element()
+                                }
                             } else {
                                 div()
                                     .id(("participant", ix))
@@ -666,7 +915,7 @@ impl MeetingView {
                     })
                     .ghost()
                     .xsmall()
-                    .accessibility_label(spoken),
+                    .tooltip(spoken),
                 )
             })
     }
@@ -679,12 +928,7 @@ impl MeetingView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
-            .child(
-                text_line("tags-label", Role::Label, "Tags")
-                    .text_role(TextRole::Caption)
-                    .text_color(cx.theme().muted_foreground),
-            )
+            .gap(kit::SPACE_1)
             .children(
                 meeting
                     .effective_tags()
@@ -723,6 +967,7 @@ impl MeetingView {
             )
             .child(if self.tag_open {
                 let suggestions = self.tag_suggestions(cx);
+                let count = suggestions.len();
                 div()
                     .w(rems(10.))
                     .max_w_full()
@@ -747,49 +992,55 @@ impl MeetingView {
                         }
                     }))
                     .child(
-                        gpui::base::Select::new("meeting-tag-combobox")
-                            .open(!suggestions.is_empty())
-                            .accessibility_label("Add tag")
-                            .content_focus_handle(&self.tag_input.read(cx).focus_handle(cx))
-                            .on_dismiss({
-                                let view = cx.weak_entity();
-                                move |window, cx| {
-                                    let _ = view.update(cx, |view, cx| view.close_tag(window, cx));
-                                }
-                            })
-                            .flex()
-                            .flex_col()
-                            .child(Input::new(&self.tag_input).aria_label("Tag"))
-                            .when(!suggestions.is_empty(), |field| {
-                                field.child(
-                                    div()
-                                        .id("meeting-tag-suggestions")
-                                        .role(Role::ListBox)
-                                        .aria_label("Suggested tags")
-                                        .flex()
-                                        .flex_col()
-                                        .children(suggestions.into_iter().enumerate().map(
-                                            |(index, tag)| {
-                                                let tag = tag.to_owned();
-                                                kit::list_row(
-                                                    ("suggested-tag", index),
-                                                    self.tag_choice == Some(index),
-                                                    false,
-                                                    cx,
-                                                )
-                                                .role(Role::ListBoxOption)
-                                                .aria_label(tag.clone())
-                                                .aria_selected(self.tag_choice == Some(index))
-                                                .child(tag.clone())
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.choose_tag(&tag, window, cx)
-                                                    },
-                                                ))
-                                            },
-                                        )),
-                                )
-                            }),
+                        // The combobox holds the kit tag field, its focus target.
+                        kit::focus_target(
+                            gpui::base::Select::new("meeting-tag-combobox")
+                                .open(!suggestions.is_empty())
+                                .accessibility_label("Add tag")
+                                .content_focus_handle(&self.tag_input.read(cx).focus_handle(cx))
+                                .on_dismiss({
+                                    let view = cx.weak_entity();
+                                    move |window, cx| {
+                                        let _ =
+                                            view.update(cx, |view, cx| view.close_tag(window, cx));
+                                    }
+                                })
+                                .flex()
+                                .flex_col()
+                                .child(Input::new(&self.tag_input).aria_label("Tag"))
+                                .when(!suggestions.is_empty(), |field| {
+                                    field.child(
+                                        div()
+                                            .id("meeting-tag-suggestions")
+                                            .role(Role::ListBox)
+                                            .aria_label("Suggested tags")
+                                            .set_size(count)
+                                            .flex()
+                                            .flex_col()
+                                            .children(suggestions.into_iter().enumerate().map(
+                                                |(index, tag)| {
+                                                    let tag = tag.to_owned();
+                                                    kit::list_row(
+                                                        ("suggested-tag", index),
+                                                        self.tag_choice == Some(index),
+                                                        false,
+                                                        cx,
+                                                    )
+                                                    .role(Role::ListBoxOption)
+                                                    .aria_label(tag.clone())
+                                                    .in_set(index, count)
+                                                    .aria_selected(self.tag_choice == Some(index))
+                                                    .child(tag.clone())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.choose_tag(&tag, window, cx)
+                                                        },
+                                                    ))
+                                                },
+                                            )),
+                                    )
+                                }),
+                        ),
                     )
                     .into_any_element()
             } else {
@@ -803,7 +1054,11 @@ impl MeetingView {
             .children(self.edit_line(&EditTarget::Tags, "meeting-tags-status", cx))
     }
 
-    fn recording_notice(&self, data: &MeetingData, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn recording_notice(
+        &self,
+        data: &MeetingData,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         if let AudioSource::Missing { path } = &data.audio {
             let text = path.as_ref().map_or_else(
                 || "Recording missing.".to_owned(),
@@ -934,12 +1189,22 @@ impl MeetingView {
             Some("Paused".into())
         } else if self.playback.finished {
             Some("Finished".into())
+        } else if self.playback.error.is_none() && self.playback.cache_failed.is_none() {
+            Some(if self.playback.cache_changed {
+                "Playback audio needs to be prepared again.".into()
+            } else {
+                "Ready to play".into()
+            })
         } else {
             None
         }
     }
 
-    fn playback_bar(&self, data: &MeetingData, cx: &Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn playback_bar(
+        &self,
+        data: &MeetingData,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         if !matches!(data.audio, AudioSource::Available { .. }) {
             return None;
         }
@@ -948,6 +1213,8 @@ impl MeetingView {
             ("Cancel", crate::ui::icons::STOP)
         } else if self.playback.playing {
             ("Pause", crate::ui::icons::PAUSE)
+        } else if self.playback.cache_changed {
+            ("Prepare audio", crate::ui::icons::PLAY)
         } else {
             ("Play", crate::ui::icons::PLAY)
         };
@@ -959,21 +1226,27 @@ impl MeetingView {
         } else {
             format!("{elapsed} / {}", format_clock(data.meeting.duration_s))
         };
-        let skip = |id, label, delta, icon, action: &dyn gpui::Action| {
+        let skip = |id, name, description, delta, icon, action: &dyn gpui::Action| {
             button(id, "15 s", !starting, cx, move |this, window, cx| {
                 this.seek_relative(delta, window, cx)
             })
             .ghost()
             .small()
             .icon(icon)
-            .accessibility_label(label)
-            .tooltip_with_action(label, action, None)
+            .accessibility_label(name)
+            .tooltip_with_action(description, action, None)
         };
+        let colors = crate::ui::brand::brand(cx);
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(kit::SPACE_1)
+                .px(kit::SPACE_3)
+                .pt(kit::SPACE_3)
+                .pb(kit::SPACE_2)
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .child(
                     div()
                         .id("playback-bar")
@@ -982,18 +1255,33 @@ impl MeetingView {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap_2()
-                        .min_h(rems(2.))
+                        .gap(kit::SPACE_2)
+                        .min_h(kit::CONTROL_MD)
                         .child(
-                            button("play-pause", label, true, cx, Self::toggle_playback)
-                                .small()
-                                .min_w(rems(6.))
-                                .icon(icon)
-                                .tooltip_with_action(label, &ToggleMeetingPlaybackShortcut, None),
+                            kit::design_button(
+                                "play-pause",
+                                label,
+                                kit::ActionStyle {
+                                    variant: kit::ActionVariant::Primary,
+                                    size: kit::ActionSize::Small,
+                                    before: Some(icon),
+                                    ..Default::default()
+                                },
+                                cx,
+                                Self::toggle_playback,
+                            )
+                            .min_w(rems(5.5))
+                            .flex_none()
+                            .tooltip_with_action(
+                                label,
+                                &ToggleMeetingPlaybackShortcut,
+                                None,
+                            ),
                         )
                         .when(!narrow, |row| {
                             row.child(skip(
                                 "playback-back",
+                                "Back 15 s",
                                 "Back 15 seconds",
                                 -15.,
                                 IconName::RotateCcw,
@@ -1001,40 +1289,27 @@ impl MeetingView {
                             ))
                             .child(skip(
                                 "playback-forward",
+                                "Forward 15 s",
                                 "Forward 15 seconds",
                                 15.,
                                 IconName::RotateCw,
                                 &ForwardFifteenSecondsShortcut,
                             ))
                         })
-                        .child(
-                            div().w(rems(4.5)).flex_none().child(Picker::new(
-                                "playback-speed",
-                                "Playback speed",
-                                ["0.75", "1", "1.25", "1.5", "1.75", "2"]
-                                    .into_iter()
-                                    .map(|rate| OptionItem::new(rate, format!("{rate}×")))
-                                    .collect(),
-                                self.state.read(cx).playback_rate.to_string(),
-                                cx,
-                                |this, value, _, cx| {
-                                    if let Ok(rate) = value.parse() {
-                                        this.set_playback_rate(rate, cx);
-                                    }
-                                },
-                            )),
-                        )
                         .children(self.slider.as_ref().map(|(slider, ..)| {
                             let duration = data.meeting.duration_s;
                             div()
                                 .flex_1()
                                 .min_w(rems(5.))
                                 .relative()
-                                .child(
+                                .child(kit::focus_target(
                                     Slider::new(slider)
                                         .horizontal()
+                                        .rounded_full()
+                                        .bg(colors.primary)
+                                        .text_color(colors.primary)
                                         .accessibility_label("Playback position"),
-                                )
+                                ))
                                 .when(duration > 0., |slider| {
                                     slider.child(
                                         div().absolute().left_2().right_2().bottom_0().children(
@@ -1048,9 +1323,19 @@ impl MeetingView {
                                                                 as f32,
                                                         ))
                                                         .bottom_0()
-                                                        .w(px(2.))
-                                                        .h(rems(0.5))
-                                                        .bg(cx.theme().foreground);
+                                                        .when_else(
+                                                            marker.is_note(),
+                                                            |tick| {
+                                                                tick.size(kit::SPACE_1)
+                                                                    .rounded_full()
+                                                            },
+                                                            |tick| {
+                                                                tick.w(kit::SPACE_HALF)
+                                                                    .h(kit::SPACE_2)
+                                                                    .rounded(kit::RADIUS_SMALL)
+                                                            },
+                                                        )
+                                                        .bg(cx.theme().muted_foreground);
                                                     #[cfg(test)]
                                                     let tick =
                                                         gpui::base::TestSupportExt::test_support(
@@ -1066,6 +1351,7 @@ impl MeetingView {
                         .child(
                             tabular(div())
                                 .id("playback-position")
+                                .debug_selector(|| "playback-position".into())
                                 .spoken(
                                     Role::Label,
                                     format!(
@@ -1075,15 +1361,85 @@ impl MeetingView {
                                     ),
                                 )
                                 .child(position_text)
-                                .text_role(TextRole::Caption)
-                                .text_color(cx.theme().muted_foreground),
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_role(TextRole::Mono)
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            div().w(rems(5.)).flex_none().child(
+                                Picker::new(
+                                    "playback-speed",
+                                    "Playback speed",
+                                    ["0.75", "1", "1.25", "1.5", "1.75", "2"]
+                                        .into_iter()
+                                        .map(|rate| OptionItem::new(rate, format!("{rate}×")))
+                                        .collect(),
+                                    self.state.read(cx).playback_rate.to_string(),
+                                    cx,
+                                    |this, value, window, cx| {
+                                        if let Ok(rate) = value.parse() {
+                                            this.set_playback_rate(rate, window, cx);
+                                        }
+                                    },
+                                )
+                                .compact(),
+                            ),
                         ),
                 )
-                .children(self.playback_state_label(data, cx).map(|state| {
-                    text_line("playback-state", Role::Status, state)
-                        .text_role(TextRole::Caption)
-                        .text_color(cx.theme().muted_foreground)
-                })),
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(kit::SPACE_3)
+                        .gap_y(kit::SPACE_1)
+                        .children(self.playback_state_label(data, cx).map(|state| {
+                            text_line("playback-state", Role::Status, state)
+                                .min_w_0()
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                        }))
+                        .child(self.follow_control(cx)),
+                ),
         )
+    }
+
+    fn follow_control(&self, cx: &Context<Self>) -> Button {
+        let following = self.following_transcript;
+        let colors = crate::ui::brand::brand(cx);
+        kit::design_button(
+            "transcript-follow",
+            if following {
+                "Following playback"
+            } else {
+                "Follow playback"
+            },
+            kit::ActionStyle {
+                size: kit::ActionSize::Small,
+                before: Some(if following {
+                    crate::ui::icons::DONE
+                } else {
+                    IconName::Minus
+                }),
+                ..Default::default()
+            },
+            cx,
+            |this, _, cx| {
+                this.following_transcript = !this.following_transcript;
+                if this.following_transcript
+                    && let Some(ix) = this.playback.current_line
+                {
+                    this.reveal_transcript_line(ix);
+                }
+                cx.notify();
+            },
+        )
+        .when(following, |button| {
+            button
+                .bg(colors.selected)
+                .text_color(colors.selected_foreground)
+        })
     }
 }

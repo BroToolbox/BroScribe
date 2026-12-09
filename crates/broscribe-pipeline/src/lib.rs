@@ -18,6 +18,9 @@ pub mod bench;
 pub mod calibrate;
 mod caption_replay;
 pub mod confirm;
+#[cfg(test)]
+#[path = "tests/engine_proptest.rs"]
+mod engine_proptest;
 pub mod enrich;
 mod finish;
 pub mod hints;
@@ -50,6 +53,10 @@ pub use reembed::{ReembedReport, reembed};
 /// stream; callers may collect messages or forward them to their own UI.
 pub trait ProgressSink: Send + Sync {
     fn say(&self, line: std::fmt::Arguments<'_>);
+
+    fn kept_audio(&self, path: &std::path::Path, reason: &str) {
+        self.say(format_args!("{} stays in place. {reason}", path.display()));
+    }
 }
 /// What the pipeline works on: the library, the user's configuration, the
 /// decoders, the process probe used for queue leases and the model execution

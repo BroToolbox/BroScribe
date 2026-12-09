@@ -40,11 +40,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+use broscribe_core::activity::CleanupReceipt;
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 pub use broscribe_core::learning::REIDENTIFY_KIND;
 use broscribe_core::learning::{InFlight, LearningReport, Pass, ReidentifyInput};
 use broscribe_core::ops::SpeakerChange;
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{LeaseHandle, Next, Queue};
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx};
 use chrono::TimeDelta;
@@ -63,6 +65,7 @@ pub struct RunOutcome {
     pub message: String,
     /// Meetings whose identities this run changed or repaired.
     pub changed: Vec<MeetingId>,
+    pub(crate) publications: Vec<TranscriptRevision>,
     /// The job was put back in the queue to continue at once.
     pub continues: bool,
 }
@@ -80,6 +83,10 @@ pub fn run(
 ) -> Result<RunOutcome> {
     let mut state = Run {
         lib,
+        search_confirmation: crate::vectors::search_confirmation(
+            &broscribe_core::config::Config::load(data_dir)?,
+            data_dir,
+        )?,
         ids: lib.list_meeting_ids()?,
         visited: 0,
         budget: budget.max(1),
@@ -87,6 +94,7 @@ pub fn run(
         meetings: None,
         tried_deferred: HashSet::new(),
         changed: Vec::new(),
+        publications: Vec::new(),
     };
     loop {
         match lib.write(|tx| state.step(tx, lease, data_dir))? {
@@ -98,6 +106,7 @@ pub fn run(
                 return Ok(RunOutcome {
                     message,
                     changed: state.changed,
+                    publications: state.publications,
                     continues,
                 });
             }
@@ -124,6 +133,7 @@ enum Origin {
 
 struct Run<'l> {
     lib: &'l Library,
+    search_confirmation: String,
     /// Every meeting ID when the run started, sorted (the sweep order).
     ids: Vec<MeetingId>,
     visited: usize,
@@ -134,6 +144,7 @@ struct Run<'l> {
     /// Deferred meetings this run already retried (or deferred).
     tried_deferred: HashSet<MeetingId>,
     changed: Vec<MeetingId>,
+    publications: Vec<TranscriptRevision>,
 }
 
 impl Run<'_> {
@@ -144,6 +155,10 @@ impl Run<'_> {
         let mut input = ReidentifyInput::of(&job).ok_or_else(|| {
             Error::InvalidInput(format!("job {} has an invalid reidentify input", job.id))
         })?;
+        let search_confirmation = input
+            .search_confirmation
+            .get_or_insert_with(|| self.search_confirmation.clone())
+            .clone();
         // The generation the work committed now answers: the pass's, or
         // the last complete one's for deferred retries after it.
         let generation = input
@@ -154,11 +169,17 @@ impl Run<'_> {
         // 1. An interrupted publication, before anything may end the job:
         // its changes may already be in `meeting.json`, and a model switch
         // makes further work moot, never the repair of what was written.
-        if let Some(flight) = input.in_flight.take() {
+        if let Some(mut flight) = input.in_flight.take() {
+            if flight.search_confirmation.as_deref() != Some(&search_confirmation) {
+                // A request made since the interrupted publication can
+                // narrow its approval before the index is repaired.
+                flight.search_confirmation = Some(String::new());
+            }
             match reresolve::repair_publication(tx, &lib, &flight)? {
-                Repaired::Applied(applied) => {
+                Repaired::Applied(applied, retained) => {
                     if !applied.is_empty() {
                         self.changed.push(flight.meeting_id.clone());
+                        self.publications.extend(retained);
                         if let Some(evidence) = &mut self.evidence {
                             evidence.own_write(&lib)?;
                         }
@@ -190,7 +211,9 @@ impl Run<'_> {
         if input.model != config.profile.speaker_embedding {
             input.pass = None;
             input.source_meetings.clear();
+            input.source_publications.clear();
             input.deferred.clear();
+            input.kept_captions.clear();
             input.processed = input.requested;
             save(tx, lease, Some(Next::Done), &input)?;
             return Ok(Step::Stop {
@@ -209,6 +232,7 @@ impl Run<'_> {
             input.pass = Some(Pass::new(input.requested, thresholds));
             // The new sweep visits them again.
             input.deferred.clear();
+            input.kept_captions.clear();
             report(&mut input);
             // A fresh snapshot for the new pass.
             self.evidence = None;
@@ -283,14 +307,30 @@ impl Run<'_> {
         }
         let mut line = None;
         let mut busy = false;
-        match reresolve::visit(
-            &lib,
-            self.meetings.as_ref().expect("loaded above"),
-            &meeting,
-            evidence,
-            thresholds.as_ref(),
-            &config.live,
-        )? {
+        let mut kept_captions = None;
+        let visit = if let Some(revision) = input.source_publications.get(&meeting) {
+            match revision.require_current(tx) {
+                Ok(_) => None,
+                Err(Error::ConsentRequired(_) | Error::NotFound(_)) => Some(Visit::Skipped),
+                Err(e) if reresolve::meeting_error(&e) => Some(Visit::Unreadable(e)),
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let visit = match visit {
+            Some(visit) => visit,
+            None => reresolve::visit(
+                &lib,
+                self.meetings.as_ref().expect("loaded above"),
+                &meeting,
+                evidence,
+                thresholds.as_ref(),
+                &config.live,
+                &mut kept_captions,
+            )?,
+        };
+        match visit {
             Visit::Skipped | Visit::Unchanged => report(&mut input).mark_readable(&meeting),
             Visit::Busy => {
                 report(&mut input).mark_readable(&meeting);
@@ -307,15 +347,20 @@ impl Run<'_> {
                     meeting_id: meeting.clone(),
                     source,
                     changes: changes.clone(),
+                    search_confirmation: Some(search_confirmation.clone()),
+                    search_revision: Some(plan.window_revision()),
+                    publication: Some(plan.publication()?),
                 });
                 save(tx, lease, None, &input)?;
                 let mut index = Index::open(tx.root())?;
-                reresolve::publish(tx, &mut index, *plan)?;
+                reresolve::publish(tx, &mut index, *plan, Some(&search_confirmation))?;
                 evidence.own_write(&lib)?;
                 input.in_flight = None;
                 commit(&mut input, generation, &meeting, source, &changes);
                 line = Some(report(&mut input).summary());
                 self.changed.push(meeting.clone());
+                self.publications
+                    .push(TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?);
             }
         }
         match origin {
@@ -340,6 +385,9 @@ impl Run<'_> {
         }
         let waiting = input.deferred.len();
         report(&mut input).deferred = waiting;
+        input
+            .kept_captions
+            .extend(kept_captions.map(|path| path.display().to_string()));
         save(tx, lease, None, &input)?;
         Ok(Step::Continue(line))
     }
@@ -353,18 +401,25 @@ impl Run<'_> {
         input: &mut ReidentifyInput,
     ) -> Result<Step> {
         let waiting = input.deferred.len();
+        if waiting == 0 {
+            input.source_publications.clear();
+        }
         let r = report(input);
         r.deferred = waiting;
         let message = r.summary();
+        let kept_captions;
         let next = if waiting == 0 {
+            kept_captions = std::mem::take(&mut input.kept_captions);
             Next::Done
         } else {
+            kept_captions = Vec::new();
             let wait = TimeDelta::from_std(DEFER_RETRY).unwrap_or(TimeDelta::MAX);
             Next::Requeue {
                 not_before: Some(broscribe_core::schema::now() + wait),
             }
         };
         save(tx, lease, Some(next), input)?;
+        CleanupReceipt::publish_saved_captions(tx.library(), &kept_captions);
         Ok(Step::Stop {
             message,
             continues: false,

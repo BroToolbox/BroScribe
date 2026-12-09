@@ -19,6 +19,42 @@ use crate::testutil::Fixture;
 
 const MODEL: &str = "synthetic-embedder";
 
+#[test]
+fn r71_automatic_recheck_receipt_includes_captions_across_worker_runs() {
+    let mut lab = Lab::new(MODEL, usual());
+    let admission =
+        broscribe_core::maintenance::ModeLease::acquire(&lab.data, Duration::ZERO).unwrap();
+    lab.fx.lib = lab
+        .lib()
+        .clone()
+        .with_mode_lease(Arc::new(admission))
+        .unwrap();
+    let paths = [lab.meeting(&[e(0)]), lab.meeting(&[e(1)])].map(|id| {
+        let path = lab.lib().meeting_dir(&id).unwrap().join("captions.jsonl");
+        std::fs::write(&path, "unverified").unwrap();
+        path
+    });
+    let request = lab
+        .lib()
+        .write(|tx| learning::request(tx, MODEL, None))
+        .unwrap();
+    let job = lab.queue().get(&request.job_id).unwrap();
+    assert!(lab.lib().can_run_job(&job));
+    let other = lab
+        .lib()
+        .clone()
+        .with_cleanup_profile(&lab.data.with_file_name("other"));
+    assert!(!other.can_run_job(&job));
+    assert!(lab.run(1).continues);
+    assert!(!lab.run(1).continues);
+    let snapshot =
+        broscribe_core::activity::snapshot(lab.lib(), &lab.fx.probe, schema::now()).unwrap();
+    let details = &snapshot.cleanup_details["saved-captions"].text;
+    for path in paths {
+        assert!(details.contains(path.to_str().unwrap()), "{details}");
+    }
+}
+
 /// The configured shape these tests check the gate against (synthetic).
 fn usual() -> Thresholds {
     Thresholds {
@@ -230,7 +266,11 @@ impl Lab {
     fn run_with(&self, budget: usize, progress: &mut dyn FnMut(&str)) -> RunOutcome {
         let lease = self
             .queue()
-            .claim(self.lib(), &learning::job_id(&self.model), &self.fx.probe)
+            .claim(
+                self.lib(),
+                &learning::profile_job_id(self.lib(), &self.model),
+                &self.fx.probe,
+            )
             .unwrap()
             .expect("the job is claimable");
         let out = run(self.lib(), &lease, &self.data, budget, progress).unwrap();
@@ -646,6 +686,9 @@ fn crash_after_meeting_file(lab: &Lab, a: &MeetingId, ana: &PersonId) {
                     meeting_id: a.clone(),
                     source: true,
                     changes: vec![change(2), change(3)],
+                    search_confirmation: None,
+                    publication: None,
+                    search_revision: None,
                 });
                 *v = input.to_value()?;
                 Ok(())
@@ -1006,11 +1049,10 @@ fn a_queued_search_refresh_or_playback_cache_never_defers_the_source() {
     let a = lab.meeting(&[e(0), e(0)]);
     let ana = lab.name(&a, 1, "Ana Invented").person_id;
     let queue = lab.queue();
-    let (key, input) = crate::worker::vectors_job_input(&a);
     let (refresh, playback) = lab
         .lib()
         .write(|tx| {
-            let refresh = queue.enqueue(tx, broscribe_core::queue::VECTORS_KIND, &key, input)?;
+            let refresh = broscribe_core::queue::request_vectors(tx, &a, None)?;
             let playback = queue.enqueue(
                 tx,
                 broscribe_core::queue::PLAYBACK_KIND,

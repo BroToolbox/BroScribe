@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4a32144f294152885b41db52365b2d2fe7380e6b5be726a01b2ae02ef09e9110 # shrinks to actions = [RecordCrashedUnfinished, RecordAndSave, RestartAgentRecovery, ReplaceFileSameName { slot: 2, target_audio: false }, PrepareAudio { slot: 0 }, RecordAndSave, RecordAndSave, ImportCopyOrMove { is_move: false }, RecordAndSave, ImportCopyOrMove { is_move: false }]

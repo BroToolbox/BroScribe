@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::{
     Person, Strength, Voiceprint, VoiceprintKind, VoiceprintOrigin, VoiceprintSource,
     encode_vector, now, voiceprint_id,
 };
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, names, ops};
-use broscribe_models::{ModelStore, PullOptions, PullOutcome, Registry, pull};
+use broscribe_models::{Health, ModelStore, PullOptions, PullOutcome, Registry, pull};
 use serde_json::{Value, json};
 
 use super::models::{profile_models, role_name};
@@ -478,7 +479,7 @@ fn enroll_me(
     emails: &[String],
 ) -> Result<Value> {
     let deps = ctx.deps;
-    let (audio, meeting_id, sha) = match MeetingId::parse(source.trim()) {
+    let (audio, publication, sha) = match MeetingId::parse(source.trim()) {
         Ok(id) => {
             let m = lib.load_meeting(&id)?;
             let (Some(path), Some(rec)) = (lib.meeting_audio_path(&m)?, m.recording.as_ref())
@@ -488,7 +489,7 @@ fn enroll_me(
                 )));
             };
             let sha = rec.sha256.clone();
-            (path, Some(id), sha)
+            (path, Some(TranscriptRevision::capture(&m)?), sha)
         }
         Err(_) => {
             let path = PathBuf::from(source);
@@ -501,6 +502,9 @@ fn enroll_me(
             (path, None, sha)
         }
     };
+    let meeting_id = publication
+        .as_ref()
+        .map(|revision| revision.meeting().clone());
     let model = config.profile.speaker_embedding.clone();
     let embedder = deps.models.load_embedder(&model)?;
     ctx.note(format!(
@@ -562,7 +566,19 @@ fn enroll_me(
         let mut voiceprints = before.clone();
         voiceprints.upsert(prints);
         ops::cap_confirmed_voiceprints(&mut voiceprints, &model)?;
-        broscribe_core::learning::request(tx, &model, meeting_id.as_ref())?;
+        let current_publication = match &publication {
+            Some(revision) => match revision.require_current(tx) {
+                Ok(_) => Some(revision),
+                Err(Error::NotFound(_) | Error::ConsentRequired(_)) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        if let Some(revision) = current_publication {
+            broscribe_core::learning::request_for_publication(tx, &model, revision)?;
+        } else {
+            broscribe_core::learning::request(tx, &model, None)?;
+        }
         if voiceprints != before {
             tx.save_voiceprints(&voiceprints)?;
         }
@@ -832,7 +848,9 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
                     let store = ModelStore::new(&data_dir);
                     if profile_models(registry, &c.profile)?
                         .iter()
-                        .all(|(entry, _)| store.is_installed(&entry.id))
+                        .all(|(entry, _)| {
+                            matches!(store.doctor(entry, false), Ok(Health::Installed))
+                        })
                     {
                         mark(c, "models");
                     }

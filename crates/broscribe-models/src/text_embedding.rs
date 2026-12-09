@@ -25,6 +25,7 @@ use crate::adapters::l2_normalize;
 use crate::execution::ExecutionContext;
 use crate::llm::http::{endpoint_url, normalized_origin};
 use crate::llm::registry::{ProviderEntry, ProviderPurpose, ProviderRuntime};
+use crate::outbound::{OutboundProvider, RequestScope, dispatch, provider_dispatch};
 use crate::registry::{ModelEntry, Role};
 use crate::store::{Health, ModelStore};
 
@@ -48,6 +49,11 @@ pub trait TextEmbedder: Send + Sync {
 
     /// One L2-normalised vector per text, in order.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    /// Embeds texts from the given request and source revision.
+    fn embed_scoped(&self, texts: &[String], scope: &RequestScope<'_>) -> Result<Vec<Vec<f32>>> {
+        dispatch(None, None, scope, || self.embed(texts))
+    }
 }
 
 /// Checks a model's output: one non-empty, finite vector per text, all of
@@ -194,6 +200,7 @@ pub struct HttpEmbedder {
     api_key: Option<String>,
     /// The context's shared agent (connections and TLS configuration).
     agent: ureq::Agent,
+    outbound: Option<OutboundProvider>,
     /// The vector size of everything this embedder returned: later replies
     /// of another size are refused, never mixed in.
     dim: OnceLock<usize>,
@@ -211,6 +218,29 @@ impl std::fmt::Debug for HttpEmbedder {
 }
 
 impl HttpEmbedder {
+    /// Opens an HTTP embedding adapter using the same profile snapshot for the
+    /// request and its send-time authorization.
+    pub fn open(
+        entry: &ProviderEntry,
+        config: &broscribe_core::config::Config,
+        data_dir: &std::path::Path,
+        selection: crate::outbound::Selection,
+        api_key: Option<String>,
+        execution: &ExecutionContext,
+    ) -> Result<Self> {
+        let pc = config
+            .provider(&entry.id)
+            .ok_or_else(crate::outbound::missing_scope)?;
+        let adapter = Self::new(entry, pc, api_key, execution)?;
+        Ok(adapter.with_outbound(OutboundProvider::capture(
+            data_dir,
+            config,
+            entry,
+            selection,
+            pc.model.as_deref(),
+        )?))
+    }
+
     /// Refuses unless the provider is an HTTP provider, enabled with recorded
     /// consent, with `base_url` and a valid `model` configured. `api_key`
     /// comes from the platform `SecretStore` (`llm::http::api_key_secret`).
@@ -218,7 +248,7 @@ impl HttpEmbedder {
     /// normalised origin: vectors from another server are never mixed in. An
     /// `https` server needs the context's OS trust roots
     /// (`trust_store_unavailable` otherwise, before connecting).
-    pub fn new(
+    fn new(
         entry: &ProviderEntry,
         config: &ProviderConfig,
         api_key: Option<String>,
@@ -259,13 +289,23 @@ impl HttpEmbedder {
             model,
             api_key: api_key.filter(|k| !k.is_empty()),
             agent,
+            outbound: None,
             dim: OnceLock::new(),
         })
     }
 
+    fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
+        self.outbound = Some(outbound);
+        self
+    }
+
     /// One request's vectors, and the reply's top-level `model` when it is a
     /// valid model name (anything else there is ignored, as before).
-    fn post(&self, texts: &[String]) -> Result<(Vec<Vec<f32>>, Option<String>)> {
+    fn post(
+        &self,
+        texts: &[String],
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<(Vec<Vec<f32>>, Option<String>)> {
         #[derive(Deserialize)]
         struct Reply {
             data: Vec<Item>,
@@ -286,6 +326,7 @@ impl HttpEmbedder {
             .agent
             .post(&self.url)
             .config()
+            .max_redirects(0)
             .timeout_global(Some(HTTP_TIMEOUT))
             .build()
             .header("Content-Type", "application/json");
@@ -294,9 +335,9 @@ impl HttpEmbedder {
         }
         // Errors name the provider only: ureq messages may carry the URL.
         let fail = |what: &str| Error::Inference(format!("{}: {what}", self.provider));
-        let mut resp = req
-            .send(body)
-            .map_err(|_| fail("embedding request failed"))?;
+        let mut resp = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
+            req.send(body).map_err(|_| fail("embedding request failed"))
+        })?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             return Err(fail(&format!("embedding request returned HTTP {status}")));
@@ -340,11 +381,27 @@ impl HttpEmbedder {
         &self,
         texts: &[String],
     ) -> Result<(Vec<Vec<f32>>, Option<String>)> {
+        self.embed_batches(texts, None)
+    }
+
+    pub fn embed_reporting_model_scoped(
+        &self,
+        texts: &[String],
+        scope: &RequestScope<'_>,
+    ) -> Result<(Vec<Vec<f32>>, Option<String>)> {
+        self.embed_batches(texts, Some(scope))
+    }
+
+    fn embed_batches(
+        &self,
+        texts: &[String],
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<(Vec<Vec<f32>>, Option<String>)> {
         let mut out = Vec::with_capacity(texts.len());
         // `None` until a batch answers; then the model all batches named.
         let mut reported: Option<Option<String>> = None;
         for batch in texts.chunks(BATCH) {
-            let (vectors, model) = self.post(batch)?;
+            let (vectors, model) = self.post(batch, scope)?;
             let vectors = finish(&self.key, batch.len(), vectors)?;
             let dim = vectors.first().map_or(0, Vec::len);
             let expected = *self.dim.get_or_init(|| dim);
@@ -374,6 +431,11 @@ impl TextEmbedder for HttpEmbedder {
     /// a reply or vectors of two sizes under one key.
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         self.embed_reporting_model(texts)
+            .map(|(vectors, _)| vectors)
+    }
+
+    fn embed_scoped(&self, texts: &[String], scope: &RequestScope<'_>) -> Result<Vec<Vec<f32>>> {
+        self.embed_reporting_model_scoped(texts, scope)
             .map(|(vectors, _)| vectors)
     }
 }
@@ -766,6 +828,167 @@ mod tests {
         let e =
             HttpEmbedder::new(&entry, &embeddings_config(&base, "embed-latest"), None, &x).unwrap();
         assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+    }
+
+    #[test]
+    fn every_embedding_http_sub_batch_rechecks_the_current_grant() {
+        use crate::llm::http::tests::serve_once_with;
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+        let profile = tempfile::tempdir().unwrap();
+        let data = profile.path().to_owned();
+        let entry = http_entry();
+        let id = entry.id.clone();
+        let (base, first) = serve_once_with(
+            200,
+            vectors_reply(BATCH, 3, |_| true),
+            String::new(),
+            move || {
+                Config::update(&data, |current| {
+                    let provider = current.providers.get_mut(&id).unwrap();
+                    // A later grant never revives a send admitted by the old one.
+                    provider.consented_at = Some(broscribe_core::schema::now());
+                    Ok(())
+                })
+                .unwrap();
+            },
+        );
+        let mut config = Config::default();
+        config.profile.text_embedding = entry.id.clone();
+        config
+            .providers
+            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
+        config.save(profile.path()).unwrap();
+        let model = HttpEmbedder::new(
+            &entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            &system_ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                &entry,
+                Selection::Search,
+                Some("sample"),
+            )
+            .unwrap(),
+        );
+        let error = model
+            .embed_scoped(&texts(BATCH + 1), &RequestScope::Direct)
+            .unwrap_err();
+        assert_eq!(error.code(), "consent_required");
+        let body = first.join().unwrap();
+        assert!(body.contains(&format!("synthetic text {}", BATCH - 1)));
+        assert!(!body.contains(&format!("synthetic text {BATCH}")));
+    }
+
+    #[test]
+    fn revocation_while_waiting_for_the_transcript_lock_sends_no_request() {
+        use std::collections::HashMap;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use broscribe_core::config::Config;
+        use broscribe_core::index::Index;
+        use broscribe_core::schema::{Meeting, Segment, Source};
+        use broscribe_core::{Library, MeetingId};
+
+        let profile = tempfile::tempdir().unwrap();
+        let library = Library::open(profile.path().join("library")).unwrap();
+        let meeting = MeetingId::parse("m-000001").unwrap();
+        let mut saved = Meeting::new(
+            meeting.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        saved.segments.push(Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: None,
+            start: 0.0,
+            end: 4.0,
+            text: "Synthetic approved window.".into(),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+        let revision = library
+            .write(|tx| {
+                tx.create_meeting_dir(&saved)?;
+                tx.save_meeting(&saved)?;
+                let mut index = Index::open(tx.root())?;
+                index.upsert_meeting(tx, &saved)?;
+                index.window_revision(&meeting)
+            })
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let entry = http_entry();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let provider = embeddings_config(&base, "sample");
+        let mut config = Config::default();
+        config.profile.text_embedding = entry.id.clone();
+        config.providers.insert(entry.id.clone(), provider.clone());
+        config.save(profile.path()).unwrap();
+        let grant =
+            broscribe_core::config::ProviderConsent::capture(&config, &entry.id, true).unwrap();
+        let confirmation = grant.search_fingerprint(Some("sample")).unwrap();
+        let model = HttpEmbedder::new(&entry, &provider, None, &system_ctx())
+            .unwrap()
+            .with_outbound(
+                OutboundProvider::capture(
+                    profile.path(),
+                    &config,
+                    &entry,
+                    crate::outbound::Selection::Search,
+                    Some("sample"),
+                )
+                .unwrap(),
+            );
+        let revisions = HashMap::from([(meeting, revision)]);
+        let (held_tx, held_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let lock_library = &library;
+            let profile_path = profile.path();
+            let provider_id = &entry.id;
+            let writer = threads.spawn(move || {
+                lock_library
+                    .write(|_| {
+                        held_tx.send(()).unwrap();
+                        started_rx.recv().unwrap();
+                        // The dispatch is waiting on this writer. Revocation
+                        // uses the independent profile configuration lock.
+                        std::thread::sleep(Duration::from_millis(100));
+                        Config::update(profile_path, |current| {
+                            current.providers.get_mut(provider_id).unwrap().enabled = false;
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            held_rx.recv().unwrap();
+            let scope = RequestScope::Windows {
+                library: &library,
+                revisions: &revisions,
+                job: None,
+                publication: None,
+                approval: crate::outbound::SearchApproval::Bound(&confirmation),
+            };
+            started_tx.send(()).unwrap();
+            let error = model
+                .embed_scoped(&["Synthetic approved window.".into()], &scope)
+                .unwrap_err();
+            writer.join().unwrap();
+            assert_eq!(error.code(), "consent_required");
+        });
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

@@ -1,0 +1,833 @@
+//! Dispatch only actions the current row authorizes, through existing owners.
+
+use std::ffi::OsString;
+
+use broscribe_core::MeetingId;
+use broscribe_core::activity::{
+    ActivityAction, ActivityItem, ActivityKind, ActivityVerb, SCHEDULED_STORAGE_ROW,
+    UNREADABLE_CLEANUP_LIST_ROW, UNREADABLE_QUEUE_ROW,
+};
+use broscribe_core::cleanup::Target;
+use gpui::component::WindowExt as _;
+use gpui::{App, Context, Window};
+
+use broscribe_core::queue::{JobId, JobState, Queue};
+use chrono::{DateTime, FixedOffset};
+
+use crate::jobs::{ChildKind, CliError};
+use crate::state::{AppEvent, Route, SettingsPage};
+use crate::ui::kit;
+use crate::views::setup::ModelDownloads;
+
+use super::{ActivityToolbar, model};
+
+#[derive(Clone)]
+pub(super) enum Operation {
+    Item(ActivityAction),
+    ShowImport,
+    OpenModels,
+    OpenMeeting(MeetingId),
+    /// Open the library folder (older-recordings notice) or reveal a retained folder.
+    ShowFolder,
+    /// A pending removal's items with their paths, to the clipboard.
+    CopyDetails,
+    Dismiss(String),
+}
+
+pub(super) fn activate(
+    view: &mut ActivityToolbar,
+    job_id: &str,
+    operation: &Operation,
+    window: &mut Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    let Some(row) = model::rows(view, cx)
+        .into_iter()
+        .find(|row| row.item.id == job_id)
+    else {
+        return;
+    };
+    let item = &row.item;
+    if matches!(operation, Operation::Item(action) if action.command.is_some() && action.verb != ActivityVerb::Open)
+        && view
+            .state
+            .read(cx)
+            .activity()
+            .read(cx)
+            .command_status(item)
+            .is_some()
+    {
+        return;
+    }
+    view.feedback = None;
+    view.feedback_details = None;
+    view.keep_open_for_removal = false;
+    match operation {
+        Operation::Item(action) if item.actions.contains(action) => {
+            activate_item(view, item, action, window, cx);
+        }
+        Operation::ShowImport if row.show_import => {
+            view.popover.dismiss(window, cx);
+            let target = window.window_handle().window_id();
+            view.state.update(cx, |state, cx| {
+                state.navigate(Route::Meetings, cx);
+                cx.emit(AppEvent::FocusImports(target));
+            });
+        }
+        Operation::OpenModels if row.can_open_models() => open_models(view, window, cx),
+        Operation::OpenMeeting(id) if item.related_meetings.contains(id) => {
+            open_meeting(view, id, window, cx)
+        }
+        Operation::ShowFolder => {
+            let folder = view
+                .state
+                .read(cx)
+                .activity()
+                .read(cx)
+                .cleanup_folder(job_id)
+                .map(std::path::Path::to_path_buf);
+            if let Some(folder) = folder {
+                if job_id == broscribe_core::ledger::older::ROW {
+                    crate::views::export::open_folder(&folder, cx);
+                } else {
+                    crate::views::export::reveal_file(&folder, cx);
+                }
+            }
+        }
+        Operation::CopyDetails => {
+            let details = view
+                .state
+                .read(cx)
+                .activity()
+                .read(cx)
+                .cleanup_details(job_id)
+                .map(str::to_owned);
+            if let Some(details) = details {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(details));
+            }
+        }
+        Operation::Dismiss(attempt) if row.dismissible() && *attempt == row.failure_attempt() => {
+            view.state.update(cx, |state, cx| {
+                state.dismiss_job_failure(job_id.to_owned(), attempt.clone(), cx)
+            });
+            // If other rows survive, return to a stable point in the dialog.
+            // If this was the last one, the toolbar restores shell focus.
+            view.close_focus.focus(window, cx);
+        }
+        _ => {}
+    }
+    cx.notify();
+}
+
+fn activate_item(
+    view: &mut ActivityToolbar,
+    item: &ActivityItem,
+    action: &ActivityAction,
+    window: &mut Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    if action.verb == ActivityVerb::Open {
+        if let Some(meeting) = &item.meeting {
+            open_meeting(view, &meeting.id, window, cx);
+        }
+    } else if action.dismisses_foreign_cleanup() || action.keeps_discard() {
+        let feed = view.state.read(cx).activity().read(cx);
+        let Some(target) = feed.cleanup_target(&item.id) else {
+            return;
+        };
+        let target = target.clone();
+        let warning = feed.cleanup_interruption_warning(&item.id);
+        let details = feed
+            .cleanup_details(&item.id)
+            .unwrap_or_default()
+            .to_owned();
+        let name = feed
+            .cleanup_target_name(&item.id)
+            .or_else(|| item.meeting.as_ref().map(|meeting| meeting.title.as_str()))
+            .map(str::to_owned);
+        let label = super::cleanup_dismiss_label(item);
+        let entity = cx.weak_entity();
+        let cancel_entity = entity.clone();
+        let cancel_request = (item.id.clone(), action.clone());
+        let (item, action) = (item.clone(), action.clone());
+        view.popover.dismiss(window, cx);
+        confirm_cleanup_dismissal_with_actions(
+            (&target, name.as_deref()),
+            label,
+            warning,
+            details,
+            window,
+            cx,
+            (
+                restore_cleanup_action(cancel_entity, cancel_request.0, cancel_request.1),
+                move |window: &mut Window, cx: &mut App| {
+                    let (entity, item, action) = (entity.clone(), item.clone(), action.clone());
+                    // Reopen Activity after the dialog closes so the result remains visible.
+                    window.defer(cx, move |window, cx| {
+                        let _ = entity.update(cx, |view, cx| {
+                            if let Some(command) = &action.command
+                                && run_cli(view, &item, &action, command, window, cx)
+                            {
+                                if !view.popover.is_open(cx) {
+                                    view.popover.toggle(window, cx);
+                                }
+                                view.close_focus.focus(window, cx);
+                            }
+                        });
+                    });
+                },
+            ),
+        );
+    } else if let Some(command) = &action.command {
+        if run_cli(view, item, action, command, window, cx) {
+            view.close_focus.focus(window, cx);
+        }
+    } else if matches!(
+        item.id.as_str(),
+        UNREADABLE_CLEANUP_LIST_ROW | UNREADABLE_QUEUE_ROW
+    ) && action.verb == ActivityVerb::Retry
+    {
+        view.state
+            .update(cx, |state, cx| state.refresh_activity(cx));
+        view.close_focus.focus(window, cx);
+    } else if item.kind == ActivityKind::Import {
+        if let Some(id) = item
+            .id
+            .strip_prefix("import-sheet:")
+            .and_then(|id| id.parse().ok())
+        {
+            if action.verb == ActivityVerb::Cancel {
+                view.imports
+                    .update(cx, |imports, cx| imports.cancel_waiting(Some(id), cx));
+                view.close_focus.focus(window, cx);
+            } else if action.verb == ActivityVerb::Retry
+                && view
+                    .state
+                    .update(cx, |state, cx| state.retry_import(id, &view.imports, cx))
+            {
+                view.close_focus.focus(window, cx);
+            }
+        }
+    } else if item.kind == ActivityKind::ModelDownload {
+        if item.id.starts_with("setup-model-download:") && action.verb == ActivityVerb::Cancel {
+            let downloads = view.state.read(cx).model_downloads().clone();
+            downloads.update(cx, ModelDownloads::cancel);
+            view.close_focus.focus(window, cx);
+        } else {
+            let command = view
+                .state
+                .read(cx)
+                .activity()
+                .read(cx)
+                .download_action(&item.id, action.verb);
+            if command.is_some_and(|run| run(cx)) {
+                view.close_focus.focus(window, cx);
+            } else if action.verb == ActivityVerb::Retry {
+                open_models(view, window, cx);
+            }
+        }
+    }
+}
+
+fn restore_cleanup_action(
+    entity: gpui::WeakEntity<ActivityToolbar>,
+    id: String,
+    action: ActivityAction,
+) -> impl Fn(&mut Window, &mut App) + Clone {
+    move |window, cx| {
+        let (entity, id, action) = (entity.clone(), id.clone(), action.clone());
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |view, cx| {
+                let rows = model::rows(view, cx);
+                if rows.is_empty() {
+                    return;
+                }
+                let feed = view.state.read(cx).activity().read(cx);
+                let still_available = rows.iter().any(|row| {
+                    row.item.id == id
+                        && row.item.actions.contains(&action)
+                        && feed.command_status(&row.item).is_none()
+                });
+                let handles = if action.verb == ActivityVerb::Retry {
+                    &view.discard_review_focus
+                } else {
+                    &view.dismissal_focus
+                };
+                let focus = handles
+                    .get(&id)
+                    .filter(|_| still_available)
+                    .unwrap_or(&view.close_focus)
+                    .clone();
+                if !view.popover.is_open(cx) {
+                    view.popover.toggle(window, cx);
+                }
+                focus.focus(window, cx);
+            });
+        });
+    }
+}
+
+fn open_meeting(
+    view: &mut ActivityToolbar,
+    id: &MeetingId,
+    window: &mut Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    view.popover.dismiss(window, cx);
+    view.state
+        .update(cx, |state, cx| state.open_meeting(id.clone(), cx));
+}
+
+fn open_models(view: &ActivityToolbar, window: &mut Window, cx: &mut App) {
+    view.popover.dismiss(window, cx);
+    view.state.update(cx, |_, cx| {
+        cx.emit(AppEvent::OpenSettings(Some(SettingsPage::Transcription)));
+    });
+}
+
+fn run_cli(
+    view: &mut ActivityToolbar,
+    item: &ActivityItem,
+    action: &ActivityAction,
+    command: &[String],
+    window: &Window,
+    cx: &mut Context<ActivityToolbar>,
+) -> bool {
+    let state = view.state.clone();
+    let app = state.read(cx);
+    let cli = app.cli().clone();
+    let library = app.library().clone();
+    let feed = app.activity().clone();
+    if !feed.update(cx, |feed, cx| feed.begin_command(item, action, cx)) {
+        return false;
+    }
+    let verb = action.verb;
+    let removal_request = item.id.starts_with(model::CLEANUP_ROW);
+    let older_notice = item.id == broscribe_core::ledger::older::ROW;
+    let dismissing_removal = removal_request && verb == ActivityVerb::Cancel;
+    let dismissing_receipt =
+        (item.id == SCHEDULED_STORAGE_ROW || older_notice) && verb == ActivityVerb::Cancel;
+    // Keep feedback visible when the last row disappears.
+    view.keep_open_for_removal = removal_request || dismissing_receipt;
+    let args: Vec<OsString> = command.iter().map(OsString::from).collect();
+    let instructions = command.iter().any(|arg| arg == "--instructions-stdin");
+    let job_id = item.id.clone();
+    let target = job_id.clone();
+    let started_at = item.started_at;
+    let (item, action, command) = (item.clone(), action.clone(), command.to_vec());
+    let request = cli.spawn(cx.background_executor(), {
+        let runner = cli.clone();
+        async move {
+            if instructions {
+                // The command contract only carries a stdin flag. Re-read
+                // the same attempt's instructions from its private record.
+                let stdin = saved_instructions(&library, &target, started_at)?;
+                runner.run_blocking_stdin(&args, ChildKind::Command, stdin)
+            } else {
+                runner.run_blocking(&args, ChildKind::Command)
+            }
+        }
+    });
+    cx.spawn_in(window, async move |view, cx| {
+        let result = request.await;
+        let discard = result.as_ref().ok().and_then(|value| {
+            feed.read_with(cx, |feed, _| {
+                DiscardReview::from_retry(value, feed, &job_id, &command)
+            })
+        });
+        let confirm = discard.is_some()
+            || result.as_ref().is_ok_and(|value| {
+                state.update(cx, |state, cx| {
+                    state.open_cleanup_retry_confirmation(value, cx)
+                })
+            });
+        feed.update(cx, |feed, cx| {
+            feed.finish_command(&job_id, result.is_ok() && !confirm, cx)
+        });
+        if result.is_ok() && !confirm {
+            state.update(cx, |state, cx| {
+                if dismissing_receipt {
+                    state.refresh_activity(cx);
+                } else {
+                    state.kick_jobs(cx);
+                }
+            });
+        }
+        let _ = view.update_in(cx, |view, window, cx| {
+            if confirm {
+                view.popover.dismiss(window, cx);
+                if let Some(review) = discard {
+                    let entity = cx.weak_entity();
+                    review.open_with_cancel(
+                        window,
+                        cx,
+                        restore_cleanup_action(entity.clone(), job_id, action.clone()),
+                        move |command, window, cx| {
+                            let _ = entity.update(cx, |view, cx| {
+                                if run_cli(view, &item, &action, &command, window, cx)
+                                    && !view.popover.is_open(cx)
+                                {
+                                    view.popover.toggle(window, cx);
+                                    view.close_focus.focus(window, cx);
+                                }
+                            });
+                        },
+                    );
+                }
+                return;
+            }
+            view.feedback_details = result.as_ref().ok().and_then(cleanup_result_details);
+            view.feedback = Some(match result {
+                // A pending removal's Try again ran the operation itself:
+                // say how it ended, from its result.
+                Ok(value) if removal_request || dismissing_receipt => cleanup_feedback(&value),
+                Ok(_) if verb == ActivityVerb::Retry => {
+                    (kit::StatusKind::Done, "Retry requested.".into())
+                }
+                Ok(_) => (kit::StatusKind::Done, "Cancellation requested.".into()),
+                Err(error) => {
+                    let what = if older_notice {
+                        "Couldn't dismiss the older recordings notice."
+                    } else if dismissing_receipt {
+                        "Couldn't dismiss the Storage rule receipt."
+                    } else if dismissing_removal {
+                        "Couldn't dismiss the removal request."
+                    } else if verb == ActivityVerb::Retry {
+                        "Couldn't try the background job again."
+                    } else {
+                        "Couldn't cancel the background job."
+                    };
+                    (
+                        kit::StatusKind::Failed,
+                        crate::jobs::failure_text(what, &error.user_text(), ""),
+                    )
+                }
+            });
+            cx.notify();
+        });
+    })
+    .detach();
+    true
+}
+
+const DISCARD_RECORDING: &str = "Discard recording";
+
+pub(crate) struct DiscardReview {
+    target: Target,
+    title: Option<String>,
+    details: String,
+    command: Vec<String>,
+}
+
+impl DiscardReview {
+    pub(crate) fn from_retry(
+        value: &serde_json::Value,
+        feed: &crate::jobs::activity::ActivityFeed,
+        id: &str,
+        command: &[String],
+    ) -> Option<Self> {
+        let target = feed.cleanup_target(id)?;
+        if !matches!(target, Target::Session(_)) || target.key() != value["target"].as_str()? {
+            return None;
+        }
+        let preview = &value["discard_preview"];
+        let details = preview["files"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()?
+            .join("\n");
+        let mut command = command.to_vec();
+        command.extend([
+            "--confirm-discard".into(),
+            preview["token"].as_str()?.into(),
+        ]);
+        Some(Self {
+            target: target.clone(),
+            title: feed.cleanup_target_name(id).map(str::to_owned),
+            details,
+            command,
+        })
+    }
+
+    pub(crate) fn open(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+        confirmed: impl Fn(Vec<String>, &mut Window, &mut App) + Clone + 'static,
+    ) {
+        self.open_with_cancel(window, cx, |_, _| {}, confirmed);
+    }
+
+    fn open_with_cancel(
+        self,
+        window: &mut Window,
+        cx: &mut App,
+        cancelled: impl Fn(&mut Window, &mut App) + Clone + 'static,
+        confirmed: impl Fn(Vec<String>, &mut Window, &mut App) + Clone + 'static,
+    ) {
+        let command = self.command;
+        confirm_cleanup_dismissal_with_actions(
+            (&self.target, self.title.as_deref()),
+            DISCARD_RECORDING,
+            None,
+            self.details,
+            window,
+            cx,
+            (cancelled, move |window: &mut Window, cx: &mut App| {
+                let (confirmed, command) = (confirmed.clone(), command.clone());
+                window.defer(cx, move |window, cx| confirmed(command, window, cx));
+            }),
+        );
+    }
+}
+
+pub(crate) const DISMISS_FOREIGN: &str = "Dismiss request from another profile";
+pub(crate) const DISMISS_LEGACY: &str = "Dismiss older request";
+pub(crate) const KEEP_RECORDING: &str = "Keep recording";
+
+pub(crate) fn dismissal_title(target: &Target, name: Option<&str>) -> String {
+    let operation = match target {
+        Target::Meeting(_) => "meeting deletion",
+        Target::Recording(_) => "recording deletion",
+        Target::Session(_) => "recording discard",
+        Target::Person(_) => "person removal",
+        Target::Voice(_) => "voice removal",
+        Target::Readings(_) => "kept voice readings removal",
+        Target::PlaybackCache => "playback cache cleanup",
+    };
+    match name.filter(|name| !name.trim().is_empty()) {
+        Some(name) => format!("Dismiss the {operation} request for “{name}”?"),
+        None => format!("Dismiss the {operation} request?"),
+    }
+}
+
+pub(crate) fn confirm_cleanup_dismissal(
+    request: (&Target, Option<&str>),
+    label: &'static str,
+    warning: Option<&'static str>,
+    details: String,
+    window: &mut Window,
+    cx: &mut App,
+    confirmed: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) {
+    confirm_cleanup_dismissal_with_actions(
+        request,
+        label,
+        warning,
+        details,
+        window,
+        cx,
+        (|_: &mut Window, _: &mut App| {}, confirmed),
+    );
+}
+
+fn confirm_cleanup_dismissal_with_actions(
+    request: (&Target, Option<&str>),
+    label: &'static str,
+    warning: Option<&'static str>,
+    details: String,
+    window: &mut Window,
+    cx: &mut App,
+    (cancelled, confirmed): (
+        impl Fn(&mut Window, &mut App) + Clone + 'static,
+        impl Fn(&mut Window, &mut App) + Clone + 'static,
+    ),
+) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let (target, name) = request;
+    let discarding = label == DISCARD_RECORDING;
+    let title = if discarding {
+        name.map_or_else(
+            || "Discard this recording?".into(),
+            |name| format!("Discard “{name}”?"),
+        )
+    } else if label == KEEP_RECORDING {
+        name.map_or_else(
+            || "Keep this recording?".into(),
+            |name| format!("Keep “{name}”?"),
+        )
+    } else {
+        dismissal_title(target, name)
+    };
+    let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
+    let mut spec = kit::ConfirmSpec::new(
+        kit::confirm_line("cleanup-dismiss-title", title),
+        "cleanup-dismiss-body",
+        "cleanup-dismiss-footer",
+        "cleanup-dismiss-cancel",
+        kit::confirm_line("cleanup-dismiss-confirm", label),
+    );
+    spec.warning = warning.map(|words| kit::confirm_line("cleanup-request-interrupted", words));
+    if discarding {
+        spec.goes
+            .extend(details.lines().take(5).enumerate().map(|(index, path)| {
+                kit::confirm_line(format!("cleanup-discard-file-{index}"), path.to_owned())
+            }));
+        if details.lines().nth(5).is_some() {
+            spec.goes.push(kit::confirm_line(
+                "cleanup-discard-more",
+                "Use Copy details for the full file list.",
+            ));
+        }
+    } else {
+        spec.caveat = Some(kit::confirm_line(
+            "cleanup-dismiss-explanation",
+            "Nothing will be deleted.",
+        ));
+        spec.irreversible = false;
+        spec.primary_action = true;
+        let consequence = if label == KEEP_RECORDING {
+            Some("BroScribe can transcribe and save this recording as a meeting.")
+        } else if warning.is_none() && matches!(target, Target::Session(_)) {
+            Some(
+                "The recording will be kept so BroScribe can transcribe it and save it as a meeting.",
+            )
+        } else {
+            target.dismissal_consequence(warning.is_some())
+        };
+        if let Some(consequence) = consequence {
+            spec.changes
+                .push(kit::confirm_line("cleanup-dismiss-keeps", consequence));
+        }
+    }
+    if !details.is_empty() {
+        spec.copy_details = Some(details.into());
+    }
+    kit::confirm_dialog(
+        opener,
+        window,
+        cx,
+        move |_| Some(spec.clone()),
+        move |window, cx| {
+            cancelled(window, cx);
+            true
+        },
+        move |window, cx| {
+            confirmed(window, cx);
+            true
+        },
+    );
+}
+
+pub(crate) fn dismissal_details(value: &serde_json::Value) -> Option<String> {
+    value["details"].as_str().map(str::to_owned)
+}
+
+pub(crate) fn cleanup_result_details(value: &serde_json::Value) -> Option<String> {
+    dismissal_details(value).or_else(|| {
+        crate::views::removal_result::LeftInPlace::read(value).map(|result| result.details)
+    })
+}
+
+pub(crate) fn cleanup_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
+    if let Some(pending) = value.get("pending")
+        && let Ok(entry) =
+            serde_json::from_value::<broscribe_core::cleanup::PendingEntry>(pending.clone())
+    {
+        let kind = if entry.wait_message().is_some() {
+            kit::StatusKind::Pending
+        } else {
+            kit::StatusKind::Failed
+        };
+        return (kind, entry.message());
+    }
+    match value["state"].as_str() {
+        Some("dismissed") if value["target"] == SCHEDULED_STORAGE_ROW => (
+            kit::StatusKind::Done,
+            "Storage rule receipt dismissed.".into(),
+        ),
+        Some("dismissed") if value["target"] == broscribe_core::ledger::older::ROW => (
+            kit::StatusKind::Done,
+            "Older recordings notice dismissed.".into(),
+        ),
+        Some("dismissed") => {
+            let consequence = value["consequence"]
+                .as_str()
+                .unwrap_or("Nothing was removed.");
+            let storage = if value["storage_rule"] == true {
+                " Your Storage rule may create another request for this recording."
+            } else {
+                ""
+            };
+            (
+                kit::StatusKind::Done,
+                format!("Removal request dismissed. {consequence}{storage}"),
+            )
+        }
+        Some("deleted") => (
+            kit::StatusKind::Done,
+            crate::views::removal_result::LeftInPlace::read(value).map_or_else(
+                || value["message"].as_str().unwrap_or("Deleted.").into(),
+                |result| {
+                    let lead = value["message"].as_str().unwrap_or("Removal complete.");
+                    format!("{lead} {}", result.words)
+                },
+            ),
+        ),
+        Some("kept") => (
+            kit::StatusKind::Done,
+            crate::views::removal_result::LeftInPlace::read(value).map_or_else(
+                || value["message"].as_str().unwrap_or("Kept.").into(),
+                |result| result.words,
+            ),
+        ),
+        Some("gone") if value["target"] == "playback-cache" => (
+            kit::StatusKind::Done,
+            "The playback cache folder can now be checked.".into(),
+        ),
+        Some("gone") => (
+            kit::StatusKind::Done,
+            "Already gone from the library.".into(),
+        ),
+        Some("in_use" | "pending") if value["waiting"].is_string() => (
+            kit::StatusKind::Pending,
+            value["waiting"].as_str().unwrap_or_default().into(),
+        ),
+        Some("in_use") if value["message"].is_string() => (
+            kit::StatusKind::Failed,
+            value["message"].as_str().unwrap_or_default().into(),
+        ),
+        _ => (
+            kit::StatusKind::Failed,
+            "It still needs attention. Check Copy details for the next step.".into(),
+        ),
+    }
+}
+
+fn saved_instructions(
+    library: &broscribe_core::Library,
+    id: &str,
+    started_at: DateTime<FixedOffset>,
+) -> Result<Vec<u8>, CliError> {
+    let read = || {
+        let queue = Queue::open_existing(library.root()).ok()??;
+        let id = JobId::parse(id).ok()?;
+        let job = queue.get(&id).ok()?;
+        // Generation job IDs are reused. A newer request's instructions
+        // must never be sent with the older row's provider and model.
+        if job.started_at.unwrap_or(job.created_at) != started_at
+            || matches!(job.state, JobState::Queued | JobState::Done)
+        {
+            return None;
+        }
+        job.input["instructions"]
+            .as_str()
+            .map(|text| text.as_bytes().to_vec())
+    };
+    read().ok_or_else(|| {
+        CliError::answered(
+            "not_found",
+            "The original generation instructions are unavailable.",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use broscribe_core::{Library, queue::ENRICH_KIND};
+    use broscribe_platform_native::NativePlatform;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn r27_pending_cleanup_feedback_preserves_the_remedy_and_interrupted_warning() {
+        use broscribe_core::cleanup::{Doubt, Target};
+
+        for (reason, advice, untouched) in [
+            (
+                Doubt::RestoreProfile,
+                "Restore access to the person profile, then choose Try again.",
+                true,
+            ),
+            (
+                Doubt::NotUpdated,
+                "Restore access to the listed records, then choose Try again.",
+                false,
+            ),
+        ] {
+            let (kind, words) = cleanup_feedback(&json!({"state": "pending", "pending": {
+                "target": Target::PlaybackCache,
+                "items": [{"path": "/synthetic", "reason": reason}],
+                "advice": advice, "at": broscribe_core::schema::now(), "untouched": untouched,
+            }}));
+            assert_eq!(kind, kit::StatusKind::Failed);
+            assert!(words.contains(advice), "{words}");
+            assert_eq!(
+                words.contains("Some items may already have been removed."),
+                !untouched
+            );
+        }
+    }
+
+    #[test]
+    fn r25_dismissed_cleanup_confirms_that_nothing_was_removed() {
+        assert_eq!(
+            cleanup_feedback(&json!({"state": "dismissed"})),
+            (
+                kit::StatusKind::Done,
+                "Removal request dismissed. Nothing was removed.".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn r31_dismissed_storage_request_says_the_rule_may_create_another() {
+        assert_eq!(
+            cleanup_feedback(&json!({"state": "dismissed", "storage_rule": true})),
+            (
+                kit::StatusKind::Done,
+                "Removal request dismissed. Nothing was removed. Your Storage rule may create another request for this recording.".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn playback_cache_retry_reports_that_the_folder_can_be_checked() {
+        let value = json!({ "target": "playback-cache", "state": "gone" });
+        assert_eq!(
+            cleanup_feedback(&value),
+            (
+                kit::StatusKind::Done,
+                "The playback cache folder can now be checked.".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn activity_retry_reads_original_instructions_and_refuses_a_replaced_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(library.root()).unwrap();
+        let key = "synthetic-meeting";
+        let id = library
+            .write(|tx| {
+                let id =
+                    queue.enqueue(tx, ENRICH_KIND, key, json!({"instructions": "original"}))?;
+                queue.keep_file(
+                    tx,
+                    &id,
+                    queue.job_dir(&id).join("synthetic"),
+                    "failed".into(),
+                    &*NativePlatform::process_probe(),
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        let original = queue.get(&id).unwrap();
+        assert_eq!(
+            saved_instructions(&library, id.as_str(), original.created_at).unwrap(),
+            b"original"
+        );
+        let replacement = library
+            .write(|tx| {
+                queue.restart_finished(tx, ENRICH_KIND, key, json!({"instructions": "replacement"}))
+            })
+            .unwrap();
+        assert_eq!(replacement, id);
+        assert!(saved_instructions(&library, id.as_str(), original.created_at).is_err());
+    }
+}

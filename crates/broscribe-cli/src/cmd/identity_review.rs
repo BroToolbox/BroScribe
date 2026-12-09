@@ -1,4 +1,6 @@
-use broscribe_core::{Error, Library, Result, config::Config, ops};
+use broscribe_core::{
+    Error, Library, Result, config::Config, ops, publication::TranscriptRevision,
+};
 use serde_json::json;
 
 use crate::{Ctx, query::read_stdin};
@@ -6,15 +8,15 @@ use crate::{Ctx, query::read_stdin};
 pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Value> {
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let entries = match ops::review_queue(lib, None) {
-        Ok(entries) => entries,
+    let groups = match ops::configured_review_queue(lib, config) {
+        Ok(queue) => queue.groups?,
         Err(Error::NotFound(_)) if !broscribe_core::index::Index::path(lib.root()).exists() => {
             Vec::new()
         }
         Err(e) => return Err(e),
     };
     Ok(json!({
-        "identification": ops::identity_groups(lib, &entries, model, thresholds.as_ref())?,
+        "identification": groups,
         "duplicates": ops::person_duplicates(lib, model, thresholds.as_ref())?,
         "pending_merge": ops::pending_person_merge(lib)?,
     }))
@@ -23,6 +25,7 @@ pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Val
 pub(super) fn review(ctx: &mut Ctx<'_>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
+    ctx.try_review_index_upgrade(&lib)?;
     let value = snapshot(&lib, &config)?;
     let groups = value["identification"].as_array().map_or(0, Vec::len);
     let pairs = value["duplicates"].as_array().map_or(0, Vec::len);
@@ -52,6 +55,27 @@ pub(super) fn identify(ctx: &mut Ctx<'_>, batch: ops::IdentifyBatch) -> Result<(
     })
 }
 
+pub(super) fn merge_preview(ctx: &mut Ctx<'_>, a: &str, b: &str) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let resolve = |reference: &str| {
+        ops::find_person(&lib, reference)?
+            .map(|person| person.id)
+            .ok_or_else(|| Error::NotFound(format!("person {}", reference.trim())))
+    };
+    let pair = ops::PersonPair::new(resolve(a)?, resolve(b)?);
+    let preview = ops::preview_person_merge(&lib, &pair, &config.profile.speaker_embedding)?;
+    ctx.emit(json!(preview), |out| {
+        writeln!(
+            out,
+            "{} and {}. Suggested profile to keep: {}.",
+            preview.names[0], preview.names[1], preview.keep
+        )?;
+        writeln!(out, "Preview revision: {}", preview.revision)?;
+        Ok(())
+    })
+}
+
 pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
@@ -71,6 +95,9 @@ pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
             "Merged {} into {}. Updated {} meetings.",
             outcome.source, outcome.keep, outcome.meetings_changed
         )?;
+        for path in &outcome.left_in_place {
+            writeln!(out, "Left in place: {}", path.display())?;
+        }
         Ok(())
     })
 }
@@ -224,11 +251,7 @@ fn apply_session_command(
     undo_limit: usize,
 ) -> Result<serde_json::Value> {
     ctx.check_request_cancelled()?;
-    let named = match &command {
-        SessionCommand::Name { meeting, .. } => Some(meeting.clone()),
-        _ => None,
-    };
-    let result = session_command(
+    let (result, publication) = session_command(
         lib,
         config,
         command,
@@ -236,9 +259,7 @@ fn apply_session_command(
         &mut history.redo,
         undo_limit,
     )?;
-    if let Some(meeting) = named {
-        super::after_naming(ctx, lib, config, Some(std::slice::from_ref(&meeting)));
-    }
+    super::retain_publications(ctx, lib, publication.as_slice());
     if let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!("note: the agent could not be notified: {e}"));
     }
@@ -254,7 +275,7 @@ fn session_command(
     undo: &mut Vec<ops::ReviewEdit>,
     redo: &mut Vec<ops::ReviewEdit>,
     undo_limit: usize,
-) -> Result<serde_json::Value> {
+) -> Result<(serde_json::Value, Option<TranscriptRevision>)> {
     if matches!(command, SessionCommand::Undo | SessionCommand::Redo) {
         let redoing = matches!(command, SessionCommand::Redo);
         let (from, to) = if redoing { (redo, undo) } else { (undo, redo) };
@@ -264,11 +285,8 @@ fn session_command(
         match edit.replay(lib, redoing) {
             Ok(()) => {
                 to.push(edit);
-                return Ok(if redoing {
-                    json!("redone")
-                } else {
-                    json!("undone")
-                });
+                let result = if redoing { "redone" } else { "undone" };
+                return Ok((json!(result), None));
             }
             Err(e) => {
                 if e.code() != "identity_edit_changed" {
@@ -280,19 +298,14 @@ fn session_command(
     }
     let model = &config.profile.speaker_embedding;
     let thresholds = config.thresholds(model);
-    let (value, edit) = ops::with_index(lib, |tx, index| {
+    let (result, edit) = ops::with_index(lib, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
-            use broscribe_core::queue::{CONFIRM_KIND, Queue, VECTORS_KIND};
+            use broscribe_core::queue::Queue;
             use broscribe_core::schema::GroupOrigin;
 
             let vectors = |tx: &mut broscribe_core::WriteTx<'_>,
                            meeting: &broscribe_core::MeetingId| {
-                Queue::open(tx.root())?.enqueue(
-                    tx,
-                    VECTORS_KIND,
-                    meeting.as_str(),
-                    json!({ "meeting_id": meeting }),
-                )
+                broscribe_core::queue::request_vectors(tx, meeting, None)
             };
             let current_fence =
                 |tx: &broscribe_core::WriteTx<'_>, meeting: &broscribe_core::MeetingId, fence| {
@@ -303,6 +316,7 @@ fn session_command(
                             .map(|meeting| ops::SpeakerFence::of(&meeting)),
                     }
                 };
+            let mut publication = None;
             let value = match command {
                 SessionCommand::Rename { meeting, title } => {
                     let before = tx.load_meeting(&meeting)?;
@@ -403,15 +417,20 @@ fn session_command(
                         person_id: outcome.person_id.clone(),
                         model: model.clone(),
                     };
-                    Queue::open(tx.root())?.enqueue(
+                    let revision = TranscriptRevision::capture(&tx.load_meeting(&meeting)?)?;
+                    Queue::open(tx.root())?.enqueue_confirmation(
                         tx,
-                        CONFIRM_KIND,
                         &input.key(),
                         input.to_json(),
+                        &revision,
                     )?;
                     if !outcome.separated.is_empty() {
                         vectors(tx, &meeting)?;
                     }
+                    publication = outcome
+                        .retention
+                        .as_ref()
+                        .map(|target| target.revision().clone());
                     json!(outcome)
                 }
                 SessionCommand::Group {
@@ -460,7 +479,7 @@ fn session_command(
                     unreachable!("handled before the write")
                 }
             };
-            Ok(value)
+            Ok((value, publication))
         })
     })?;
     if let Some(edit) = edit {
@@ -470,7 +489,7 @@ fn session_command(
         undo.push(edit);
         redo.clear();
     }
-    Ok(value)
+    Ok(result)
 }
 
 #[cfg(test)]

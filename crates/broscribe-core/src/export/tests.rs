@@ -188,7 +188,7 @@ fn actions_render_as_a_table() {
     );
     assert_eq!(
         lines[3],
-        "| Done | Book a room (no longer in the latest summary) | Speaker 2 |  | 00:01:30 |"
+        "| Done | Book a room (no longer in the latest summary) | Voice 2 |  | 00:01:30 |"
     );
     let mut bare = meeting();
     bare.enrichment = None;
@@ -205,6 +205,39 @@ fn timestamps_can_be_left_out() {
     );
     assert!(doc.content.contains("- Ship the beta (Ana Example)"));
     assert!(!doc.content.contains("[00:00:01]"));
+}
+
+#[test]
+fn human_and_json_exports_use_their_own_unnamed_speaker_labels() {
+    let mut m = meeting();
+    let parts = [ExportSection::Transcript];
+    for (track, displayed, json_label) in [
+        ("audio", "Voice 2", "Speaker 2"),
+        ("mic", "Voice 2 (mic)", "Unknown (mic)"),
+    ] {
+        m.speaker_mut(SpeakerId::new(2).unwrap()).unwrap().track = track.into();
+        for format in [ExportFormat::Markdown, ExportFormat::Text] {
+            let export = render_export(&m, &people(), &parts, format, true).unwrap();
+            assert!(
+                export.content.contains(&format!("{displayed}: Yes.")),
+                "{}",
+                export.content
+            );
+        }
+        let export = render_export(&m, &people(), &parts, ExportFormat::Json, true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&export.content).unwrap();
+        assert_eq!(json["transcript"][1]["speaker"], json_label);
+    }
+
+    let mut renamed = meeting();
+    let person = crate::schema::Person::new(PersonId::parse("p-00000a").unwrap(), "Voice 2");
+    let speaker = renamed.speaker_mut(SpeakerId::new(2).unwrap()).unwrap();
+    speaker.person_id = Some(person.id.clone());
+    speaker.assignment = crate::schema::Assignment::Confirmed;
+    let people = PeopleLookup::new([person]);
+    let export = render_export(&renamed, &people, &parts, ExportFormat::Json, true).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&export.content).unwrap();
+    assert_eq!(json["transcript"][1]["speaker"], "Voice 2");
 }
 
 #[test]
@@ -230,6 +263,7 @@ fn text_and_json_exports() {
     );
     assert_eq!(v["summary"]["stale"], false);
     assert_eq!(v["actions"]["items"][0]["owner"], "Bo Invented");
+    assert_eq!(v["actions"]["items"][1]["owner"], "Speaker 2");
     assert_eq!(v["actions"]["items"][1]["no_longer_in_summary"], true);
     assert_eq!(
         v["templates"][0]["markdown"],
