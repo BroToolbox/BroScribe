@@ -110,6 +110,9 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang pkg-config cmake \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev bzip2 ca-certificates ffmpeg
+          # Dev/test builds keep line tables only, as in CI: full debug info for the
+          # workspace tests exhausted the arm64 runner. The release profile is unchanged.
+          echo 'CARGO_PROFILE_DEV_DEBUG=line-tables-only' >> "$GITHUB_ENV"
 
       - name: Native Windows prerequisites
         if: runner.os == 'Windows'
