@@ -4,6 +4,7 @@
 //! shown every line before it, however many, and a closed error stream
 //! neither blocks nor fails the import.
 
+#[path = "../progress_support/mod.rs"]
 mod progress_support;
 
 use std::ffi::OsString;

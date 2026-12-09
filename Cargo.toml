@@ -65,7 +65,7 @@ whisper-rs = "0.16.0"
 # `onig` pre-tokenizer regexes as upstream's default.
 model2vec-rs = { version = "0.4.0", default-features = false, features = ["onig", "local-only"] }
 rmcp = { version = "=3.9.0", features = ["server", "transport-io", "macros"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
+tokio = "1.54.1"
 schemars = "1.2.3"
 ureq = { version = "=3.5.1", features = ["platform-verifier"] }
 tar = "0.4.46"
@@ -126,6 +126,12 @@ gpui-pre = { path = "third_party/gpui-pre-0.3.12" }
 gpui-pre-linux = { path = "third_party/gpui-pre-linux-0.3.12" }
 gpui-pre-macos = { path = "third_party/gpui-pre-macos-0.3.12" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows-0.3.12" }
+
+# Strip debug info from third-party dependencies in dev/test builds while
+# keeping workspace crates' debug/line-table info intact. Substantially cuts
+# object/PDB sizes and link times across all platforms (especially Windows MSVC).
+[profile.dev.package."*"]
+debug = 0
 
 # Release executables keep line tables in a separate symbol file (a packed
 # dSYM on macOS) so crash reports can be symbolicated; scripts/bundle-macos.sh

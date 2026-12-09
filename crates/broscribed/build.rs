@@ -68,28 +68,28 @@ const RC_HELP: &str =
     "Install the Windows 10 or 11 SDK (x64 tools) or set RC to the resource compiler's executable";
 
 fn main() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let agent_rc = manifest.join("windows/agent.rc");
-    let res = manifest
-        .join("..")
-        .join("broscribe-app")
-        .join("assets")
-        .join("brand")
-        .join("windows")
-        .join("BroScribe.res");
-    println!("cargo:rerun-if-changed={}", res.display());
-    println!("cargo:rerun-if-changed={}", agent_rc.display());
-    for key in [
-        "RC",
-        "WindowsSdkDir",
-        "ProgramFiles(x86)",
-        "ProgramFiles",
-        "PATH",
-    ] {
-        println!("cargo:rerun-if-env-changed={key}");
-    }
     let target = |key: &str| std::env::var(key).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let agent_rc = manifest.join("windows/agent.rc");
+        let res = manifest
+            .join("..")
+            .join("broscribe-app")
+            .join("assets")
+            .join("brand")
+            .join("windows")
+            .join("BroScribe.res");
+        println!("cargo:rerun-if-changed={}", res.display());
+        println!("cargo:rerun-if-changed={}", agent_rc.display());
+        for key in [
+            "RC",
+            "WindowsSdkDir",
+            "ProgramFiles(x86)",
+            "ProgramFiles",
+            "PATH",
+        ] {
+            println!("cargo:rerun-if-env-changed={key}");
+        }
         // MSVC's linker takes a compiled resource file as an input.
         let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
         let agent_res = out.join("agent.res");
@@ -129,5 +129,7 @@ fn main() {
         );
         println!("cargo:rustc-link-arg-bins={}", res.display());
         println!("cargo:rustc-link-arg-bins={}", agent_res.display());
+    } else {
+        println!("cargo:rerun-if-changed=build.rs");
     }
 }

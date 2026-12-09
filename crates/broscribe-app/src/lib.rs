@@ -3,6 +3,7 @@
 //! native platform.
 
 pub mod daemon;
+pub mod entry;
 pub mod generation;
 pub mod jobs;
 pub mod launch;
