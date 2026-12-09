@@ -352,6 +352,11 @@ jobs:
           if (!$vc) { throw 'MSVC tool path is missing.' }
           Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
           "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Expose Windows SDK x64 tools (rc.exe, mt.exe) on PATH for CMake+Ninja.
+          $sdkBin = ($variables | Where-Object { $_ -match '^WindowsSdkVerBinPath=' }) -replace '^WindowsSdkVerBinPath=', ''
+          if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'x64/rc.exe'))) {
+            Join-Path $sdkBin 'x64' | Add-Content $env:GITHUB_PATH
+          }
           # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
           # (faster parallel C++ compilation and avoids orphan vctip processes).
           $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'

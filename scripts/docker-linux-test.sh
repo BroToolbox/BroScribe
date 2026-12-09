@@ -83,7 +83,14 @@ printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
   'path-exclude=/usr/share/locale/*' >/etc/dpkg/dpkg.cfg.d/broscribe-no-docs
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\n' >/etc/apt/apt.conf.d/80-broscribe-retries
 echo "installing the native build packages"
-apt-get update -qq
+for attempt in 1 2 3; do
+  if apt-get update -qq; then
+    break
+  fi
+  [[ "\$attempt" -lt 3 ]] || exit 1
+  rm -rf /var/lib/apt/lists/*
+  sleep \$((attempt * 5))
+done
 apt-get install -y -qq --no-install-recommends \
   libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
