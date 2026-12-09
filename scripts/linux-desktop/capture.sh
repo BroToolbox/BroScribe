@@ -152,6 +152,7 @@ click() {
 wait_meeting() {
   a11y find "$featured_title" --role heading --timeout 20 > /dev/null
   a11y find Summary --role button --timeout 20 > /dev/null
+  a11y find "Recording · Kept by your library’s retention policy" --timeout 20 > /dev/null
   a11y find "Ana Lindqvist and the team locked the run of show" --contains --timeout 20 > /dev/null
   a11y find Decisions --role button --timeout 20 > /dev/null
   a11y find "Morning, everyone. Let's lock the run of show" --contains --timeout 20 > /dev/null

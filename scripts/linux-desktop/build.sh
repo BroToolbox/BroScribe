@@ -45,4 +45,8 @@ docker run --rm --platform linux/arm64 --user 0:0 \
   -e SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-linux-aarch64 \
   -v "$root:/src:ro" -v broscribe-linux-cargo:/usr/local/cargo/registry \
   -v broscribe-linux-target:/target -w /src "$tag" \
-  cargo build --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker
+  sh -ec '
+    # Keep the fixture example’s dev-dependency features out of the app build.
+    cargo build --locked -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker
+    cargo build --locked -p broscribe-core --example seed_showcase
+  '

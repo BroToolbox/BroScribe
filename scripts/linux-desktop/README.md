@@ -33,7 +33,8 @@ The host needs Docker and GNU `timeout` (coreutils). The cargo build runs with
 so rustup downloads nothing.
 
 Everything shown is invented (`showcase.py`). `seed.py --showcase` writes the
-meetings and people, then uses the CLI for the rest: `speakers name`
+people and saves the meetings and their file ledgers through the core
+library writer, then uses the CLI: `speakers name`
 confirms every speaker, and `enrich` runs a synthetic local agent CLI,
 `showcase-notes` (shown as "Local notes model"), the only enabled provider,
 which answers with the invented notes. Updates are off and the text size is

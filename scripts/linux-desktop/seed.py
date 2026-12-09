@@ -14,6 +14,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 data = Path(os.environ["BROSCRIBE_DATA_DIR"])
 library = Path(os.environ["BROSCRIBE_LIBRARY"])
@@ -159,6 +160,7 @@ def showcase():
             f'created_at: "2026-10-01T09:00:00+00:00"\n---\n\nInvented volunteer.\n'
         )
 
+    meetings = []
     for spec in show.MEETINGS:
         at = datetime.fromisoformat(spec["start"])
         duration = spec["minutes"] * 60.0
@@ -188,22 +190,24 @@ def showcase():
             "segments": segments,
             "processing": {"status": "done"},
         }
-        folder = library / at.strftime("%Y/%m") / f"{at:%Y-%m-%d-%H%M}-{spec['id']}"
-        folder.mkdir(parents=True)
-        if spec["id"] == show.FEATURED:
-            # Generated silence of the meeting's length, so the player shows.
-            audio = folder / "audio.m4a"
-            subprocess.run(
-                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
-                 "-t", str(duration), "-c:a", "aac", "-b:a", "12k", "-map_metadata", "-1",
-                 "-fflags", "+bitexact", "-flags:a", "+bitexact", str(audio)],
-                check=True,
-            )
-            meeting["recording"] = {
-                "state": "available", "handling": "copy", "path": audio.name,
-                "sha256": sha256(audio.read_bytes()).hexdigest(), "bytes": audio.stat().st_size,
-            }
-        (folder / "meeting.json").write_text(json.dumps(meeting, indent=1) + "\n")
+        meetings.append(meeting)
+
+    with TemporaryDirectory() as staging:
+        featured = next(meeting for meeting in meetings if meeting["id"] == show.FEATURED)
+        # Generated silence of the meeting's length, so the player shows.
+        audio = Path(staging) / "audio.m4a"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+             "-t", str(featured["duration_s"]), "-c:a", "aac", "-b:a", "12k",
+             "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", str(audio)],
+            check=True,
+        )
+        featured["recording"] = {
+            "state": "available", "handling": "copy", "path": audio.name,
+            "sha256": sha256(audio.read_bytes()).hexdigest(), "bytes": audio.stat().st_size,
+        }
+        writer = Path(env["BROSCRIBE_CLI_BIN"]).parent / "examples/seed_showcase"
+        subprocess.run([writer, audio], input=json.dumps(meetings), env=env, text=True, check=True)
     cli(env, "index", "rebuild")
 
     # Speaker names through the identity code path: confirmed people, so the
