@@ -9,23 +9,25 @@
 //! has no portable way to suspend a child), so a resume can repeat a few
 //! milliseconds.
 //!
-//! Track probing (`ffprobe`) runs in [`PlaybackPreparation::run`], off the
+//! Track and protocol probing run in [`PlaybackPreparation::run`], off the
 //! UI loop. Stopped `ffplay` children are killed at once and reaped by one
 //! background thread that waits at most [`REAP_TIMEOUT`] for each.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::{LazyLock, mpsc};
+use std::sync::{Arc, LazyLock, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use broscribe_core::cleanup::OpenPlaybackCache;
 use serde::Deserialize;
 
 use crate::bounded::output_within;
 use crate::ffmpeg_decoder::{file_url, find_binary};
 use crate::player::{
     PREPARE_TIMEOUT, PlaybackPreparation, PlaybackRequests, PreparedPlayback, ProbedPlayback,
-    check_audio_file, check_range,
+    check_audio_file, check_range, playback_cache_changed,
 };
 use crate::{AudioPlayer, Error, PlayerState, Result};
 
@@ -33,6 +35,9 @@ use crate::{AudioPlayer, Error, PlayerState, Result};
 pub struct FfplayPlayer {
     ffplay: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
+    /// Windows caches use fd: on inherited stdin. Remember the probe for
+    /// this player, including a reason when the protocol is unavailable.
+    cache_fd: Option<Arc<OnceLock<Option<&'static str>>>>,
     current: Option<Current>,
     requests: PlaybackRequests,
     rate: f32,
@@ -44,6 +49,7 @@ pub struct FfplayPlayer {
 #[derive(Debug)]
 struct Current {
     path: PathBuf,
+    cache: Option<OpenPlaybackCache>,
     tracks: Vec<usize>,
     end_s: Option<f64>,
     duration_s: Option<f64>,
@@ -73,6 +79,7 @@ impl FfplayPlayer {
         Self {
             ffplay,
             ffprobe,
+            cache_fd: cfg!(windows).then(Arc::default),
             current: None,
             requests: PlaybackRequests::new(),
             rate: 1.0,
@@ -88,6 +95,7 @@ impl FfplayPlayer {
         &self,
         path: &Path,
         tracks: &[usize],
+        cache_file: Option<File>,
         from_s: f64,
         end_s: Option<f64>,
         rate: f32,
@@ -95,9 +103,19 @@ impl FfplayPlayer {
         let ffplay = self.ffplay.as_deref().ok_or_else(|| {
             Error::Unsupported("ffplay is not installed; cannot play audio".into())
         })?;
+        if cache_file.is_some()
+            && let Some(cache_fd) = &self.cache_fd
+            && let Some(reason) = cache_fd.get().copied().unwrap_or(Some(FD_PROBE_FAILED))
+        {
+            return Err(Error::Service {
+                code: "playback_cache_fd_unavailable",
+                message: reason.into(),
+            });
+        }
+        let args = ffplay_args(path, tracks, from_s, end_s, rate, cache_file.is_some());
         Command::new(ffplay)
-            .args(ffplay_args(path, tracks, from_s, end_s, rate))
-            .stdin(Stdio::null())
+            .args(args)
+            .stdin(cache_file.map_or_else(Stdio::null, Stdio::from))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -122,6 +140,32 @@ impl FfplayPlayer {
 
 /// Track lists are a few short lines; anything larger is not ffprobe's answer.
 const PROBE_MAX_OUTPUT: usize = 64 * 1024;
+const FD_PROBE_FAILED: &str = "BroScribe couldn’t check ffplay’s fd protocol. Check your FFmpeg installation and restart BroScribe.";
+
+fn probe_cache_fd(ffplay: &Path) -> Option<&'static str> {
+    let result = output_within(
+        Command::new(ffplay).args(["-hide_banner", "-protocols"]),
+        Duration::from_secs(2),
+        PROBE_MAX_OUTPUT,
+        None,
+    );
+    let Ok(output) = result else {
+        return Some(FD_PROBE_FAILED);
+    };
+    if !output.status.success() {
+        return Some(FD_PROBE_FAILED);
+    }
+    let protocols = String::from_utf8_lossy(&output.stdout);
+    let has_fd = protocols
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "Input:")
+        .take_while(|line| *line != "Output:")
+        .any(|line| line == "fd");
+    (!has_fd).then_some(
+        "This version of ffplay doesn’t support the fd protocol needed for playback copies. Install a newer FFmpeg build and restart BroScribe.",
+    )
+}
 
 /// Checks `path` and lists its audio streams and length (background thread).
 fn probe_tracks(ffprobe: &Path, path: &Path, cancel: &AtomicBool) -> Result<ProbedPlayback> {
@@ -196,6 +240,7 @@ fn ffplay_args(
     from_s: f64,
     end_s: Option<f64>,
     rate: f32,
+    verified_cache: bool,
 ) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> =
         ["-nodisp", "-autoexit", "-hide_banner", "-loglevel", "error"]
@@ -204,7 +249,7 @@ fn ffplay_args(
             .collect();
     let from_s = from_s.max(0.0);
     let duration = end_s.map(|end| (end - from_s).max(0.0));
-    if tracks.len() <= 1 {
+    if verified_cache || tracks.len() <= 1 {
         args.push("-ss".into());
         args.push(format!("{from_s:.3}").into());
         if let Some(d) = duration {
@@ -214,7 +259,17 @@ fn ffplay_args(
         if rate != 1.0 {
             args.extend(["-af".into(), format!("atempo={rate}").into()]);
         }
-        args.push(file_url(path));
+        if verified_cache {
+            // Generated caches are mixed WAVs. Inherited stdin stays seekable.
+            let input = if cfg!(windows) {
+                "fd:"
+            } else {
+                "file:/dev/fd/0"
+            };
+            args.extend(["-f".into(), "wav".into(), input.into()]);
+        } else {
+            args.push(file_url(path));
+        }
     } else {
         let file = escape_filter_value(&path.to_string_lossy());
         let mut graph = String::new();
@@ -354,6 +409,13 @@ fn reap_ready(children: &mut Vec<(Child, Instant)>, now: Instant) {
 }
 
 impl Current {
+    fn restart_file(&self) -> Result<Option<File>> {
+        self.cache
+            .as_ref()
+            .map(|cache| cache.reopen_if_current().ok_or_else(playback_cache_changed))
+            .transpose()
+    }
+
     fn position_s(&self) -> f64 {
         let pos = match &self.state {
             Playback::Running {
@@ -377,25 +439,30 @@ impl AudioPlayer for FfplayPlayer {
     }
 
     fn prepare(&mut self, path: &Path) -> Result<PlaybackPreparation> {
-        if self.ffplay.is_none() {
-            return Err(Error::Unsupported(
-                "ffplay is not installed; cannot play audio".into(),
-            ));
-        }
+        let ffplay = self.ffplay.clone().ok_or_else(|| {
+            Error::Unsupported("ffplay is not installed; cannot play audio".into())
+        })?;
         let ffprobe = self.ffprobe.clone().ok_or_else(|| {
             Error::Unsupported("ffprobe is not installed; cannot inspect audio tracks".into())
         })?;
+        let cache_fd = self.cache_fd.clone();
         Ok(self.requests.begin(
             path,
             PREPARE_TIMEOUT,
-            Box::new(move |path: &Path, cancel: &AtomicBool| probe_tracks(&ffprobe, path, cancel)),
+            Box::new(move |path: &Path, cancel: &AtomicBool| {
+                let tracks = probe_tracks(&ffprobe, path, cancel)?;
+                if let Some(cache_fd) = &cache_fd {
+                    cache_fd.get_or_init(|| probe_cache_fd(&ffplay));
+                }
+                Ok(tracks)
+            }),
         ))
     }
 
     /// No blocking work beyond spawning ffplay.
     fn play_prepared(
         &mut self,
-        prepared: PreparedPlayback,
+        mut prepared: PreparedPlayback,
         start_s: f64,
         end_s: Option<f64>,
     ) -> Result<()> {
@@ -403,10 +470,16 @@ impl AudioPlayer for FfplayPlayer {
         self.requests.accept(&prepared)?;
         let tracks = prepared.tracks().to_vec();
         let rate = if end_s.is_some() { 1.0 } else { self.rate };
-        let child = self.spawn(prepared.path(), &tracks, start_s, end_s, rate)?;
+        let cache = prepared.take_cache();
+        let cache_file = cache
+            .as_ref()
+            .map(|cache| cache.clone_if_current().ok_or_else(playback_cache_changed))
+            .transpose()?;
+        let child = self.spawn(prepared.path(), &tracks, cache_file, start_s, end_s, rate)?;
         self.end_current();
         self.current = Some(Current {
             path: prepared.path().to_path_buf(),
+            cache,
             tracks,
             end_s,
             duration_s: prepared.duration_s(),
@@ -420,6 +493,12 @@ impl AudioPlayer for FfplayPlayer {
         Ok(())
     }
 
+    fn set_rate_for_start(&mut self, rate: f32) -> Result<()> {
+        crate::player::check_rate(rate)?;
+        self.rate = rate;
+        Ok(())
+    }
+
     fn set_rate(&mut self, rate: f32) -> Result<()> {
         crate::player::check_rate(rate)?;
         if let Some(current) = &self.current
@@ -428,7 +507,14 @@ impl AudioPlayer for FfplayPlayer {
         {
             if matches!(current.state, Playback::Running { .. }) {
                 let from_s = current.position_s();
-                let child = self.spawn(&current.path, &current.tracks, from_s, None, rate)?;
+                let child = self.spawn(
+                    &current.path,
+                    &current.tracks,
+                    current.restart_file()?,
+                    from_s,
+                    None,
+                    rate,
+                )?;
                 let current = self.current.as_mut().expect("current playback");
                 let old = std::mem::replace(
                     &mut current.state,
@@ -475,6 +561,7 @@ impl AudioPlayer for FfplayPlayer {
         let child = self.spawn(
             &current.path,
             &current.tracks,
+            current.restart_file()?,
             at_s,
             current.end_s,
             current.rate,
@@ -589,6 +676,61 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn r51_ffplay_inherits_verified_audio_and_refuses_a_replaced_cache_on_resume() {
+        use broscribe_core::ledger::{Kind, Owner, Store};
+        use broscribe_core::{Library, MeetingId, ops};
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let sha = "ab".repeat(32);
+        let id = MeetingId::parse("m-000001").unwrap();
+        let path = ops::playback_cache_path(dir.path(), &sha);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "original audio").unwrap();
+        Store::cache(dir.path(), lib.root())
+            .record(&Owner::Meeting(id.clone()), &path, Kind::PlaybackCache)
+            .unwrap();
+        let cache = ops::open_ready_playback_cache(&lib, dir.path(), &id, &sha, &path)
+            .unwrap()
+            .unwrap();
+
+        let fake = dir.path().join("ffplay");
+        let heard = dir.path().join("heard");
+        let path_arg = path.display();
+        let heard_arg = heard.display();
+        let script = format!(
+            "#!/bin/sh\nprintf replacement > '{path_arg}.new' && mv '{path_arg}.new' '{path_arg}'\ncat > '{heard_arg}'"
+        );
+        fs::write(&fake, script).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut player = FfplayPlayer::with_binaries(Some(fake), None);
+        let probe = Box::new(|_: &Path, _: &AtomicBool| {
+            Ok(ProbedPlayback {
+                tracks: vec![0],
+                duration_s: Some(2.0),
+            })
+        });
+        let prepare = player.requests.begin(&path, PREPARE_TIMEOUT, probe);
+        let prepared = prepare.run().unwrap().with_open_cache(cache);
+        player.play_prepared(prepared, 0.5, None).unwrap();
+        if let Playback::Running { child, .. } = &mut player.current.as_mut().unwrap().state {
+            assert!(child.wait().unwrap().success());
+        }
+        let bytes = fs::read_to_string(heard).unwrap();
+        player.pause();
+        let resumed = player.resume();
+        assert_eq!(bytes, "original audio");
+        assert_eq!(
+            resumed.unwrap_err().code(),
+            crate::player::PLAYBACK_CACHE_CHANGED
+        );
+        assert!(!player.is_playing());
+    }
+
+    #[test]
     fn single_track_seeks_and_limits() {
         let args = strings(ffplay_args(
             Path::new("/m/a.m4a"),
@@ -596,6 +738,7 @@ mod tests {
             2.5,
             Some(4.0),
             1.0,
+            false,
         ));
         assert_eq!(
             args[5..],
@@ -611,6 +754,7 @@ mod tests {
             1.0,
             None,
             1.0,
+            false,
         ));
         let graph = args.last().unwrap();
         assert!(args.contains(&"lavfi".to_string()));
@@ -759,6 +903,7 @@ mod tests {
     fn eof_position_is_capped_at_the_known_length() {
         let current = Current {
             path: PathBuf::from("/a.m4a"),
+            cache: None,
             tracks: vec![0],
             end_s: None,
             duration_s: Some(2.0),
@@ -809,5 +954,49 @@ mod tests {
             }
         );
         assert_eq!(player.poll(), PlayerState::Stopped);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn r55_ffplay_probes_cache_fd_once_and_requires_input_support() {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        for (input, supported) in [("file", false), ("fd", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = dir.path().join("ffplay");
+            let calls = dir.path().join("probes");
+            let wav = dir.path().join("cache.wav");
+            fs::write(&wav, b"synthetic audio").unwrap();
+            fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\ncase \"$*\" in\n\
+                     *-protocols*) echo probe >> '{}'; printf 'Input:\\r\\n  {input}\\r\\nOutput:\\r\\n  fd\\r\\n';;\n\
+                     *-show_entries*) echo '{{\"streams\":[{{\"index\":0}}]}}';;\n\
+                     esac\n",
+                    calls.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut player = FfplayPlayer::with_binaries(Some(fake.clone()), Some(fake));
+            player.cache_fd = Some(Arc::default());
+            for _ in 0..2 {
+                player.prepare(&wav).unwrap().run().unwrap();
+            }
+            let played = player.spawn(&wav, &[0], Some(File::open(&wav).unwrap()), 0., None, 1.);
+            if supported {
+                assert!(played.unwrap().wait().unwrap().success());
+            } else {
+                let error = played.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("doesn’t support the fd protocol"),
+                    "{error}"
+                );
+            }
+            assert_eq!(fs::read_to_string(calls).unwrap(), "probe\n");
+        }
     }
 }

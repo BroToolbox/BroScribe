@@ -41,6 +41,12 @@ fn run() -> Result<bool> {
     };
     let data_dir = std::path::absolute(&data_dir)
         .map_err(|error| Error::io("resolving update data directory", error))?;
+    // Agent lifecycle calls can select the profile from the environment.
+    if broscribe_platform::resolve_paths(NativePlatform::paths().as_ref())?.data_dir != data_dir {
+        return Err(Error::InvalidInput(
+            "set BROSCRIBE_DATA_DIR to match --data-dir before starting the update runner".into(),
+        ));
+    }
     let handoff = Handoff::load(&data_dir)?
         .ok_or_else(|| Error::NotFound("no update was handed over".into()))?;
     if handoff.data_dir != data_dir {

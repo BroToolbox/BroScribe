@@ -1,11 +1,15 @@
 //! Whole-installation removal. Discovery and safety checks precede all writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use broscribe_core::{
-    Error, Result, config::Config, lock::DaemonStartupLock, maintenance::profile_id, queue::Queue,
+    Error, Result,
+    config::Config,
+    lock::DaemonStartupLock,
+    maintenance::{ModeChange, profile_id},
+    queue::Queue,
 };
 use broscribe_integrations::{IntegrationId, Integrations, IntegrationsConfig, RevocationOutcome};
 use broscribe_ipc::{Call, DaemonState};
@@ -37,7 +41,7 @@ struct Step {
 }
 
 #[derive(Default)]
-struct Report(Vec<Step>);
+struct Report(Vec<Step>, Option<String>, Option<PathBuf>);
 
 impl Report {
     fn add(
@@ -70,14 +74,28 @@ impl Report {
     fn list_kept(&mut self, root: &Path, entries: &[PathBuf]) {
         let mut parents = std::collections::BTreeSet::new();
         for path in entries {
-            if !self.0.iter().any(|step| {
-                step.action == "Keep unrecognized entry" && step.path.as_deref() == path.to_str()
-            }) {
+            if !self
+                .0
+                .iter()
+                .any(|step| step.status == "kept" && step.path.as_deref() == path.to_str())
+            {
+                let admission = path == &root.join(broscribe_core::maintenance::LOCK_FILE);
                 self.add(
-                    "Keep unrecognized entry",
+                    if admission {
+                        "Keep profile admission lock"
+                    } else {
+                        "Keep unrecognized entry"
+                    },
                     Some(path),
                     "kept",
-                    Some("not created by BroScribe".into()),
+                    Some(
+                        if admission {
+                            "Kept to coordinate future profile access."
+                        } else {
+                            "not created by BroScribe"
+                        }
+                        .into(),
+                    ),
                 );
             }
             parents.extend(
@@ -88,15 +106,9 @@ impl Report {
         }
         for path in parents {
             if !self.0.iter().any(|step| {
-                step.action == "Keep directory containing an unrecognized entry"
-                    && step.path.as_deref() == path.to_str()
+                step.action == "Keep nonempty directory" && step.path.as_deref() == path.to_str()
             }) {
-                self.add(
-                    "Keep directory containing an unrecognized entry",
-                    Some(path),
-                    "kept",
-                    None,
-                );
+                self.add("Keep nonempty directory", Some(path), "kept", None);
             }
         }
     }
@@ -129,6 +141,7 @@ struct Profile {
     settled_receipt: Option<PathBuf>,
     skip_disk: bool,
     library: PathBuf,
+    library_identity: Option<DirectoryIdentity>,
     relative_config_library: bool,
     libraries: Vec<PathBuf>,
     caches: Vec<PathBuf>,
@@ -423,9 +436,7 @@ fn save_helper_reference(reference: &Path, receipt: &Path) -> Result<PathBuf> {
             "Could not encode the uninstall helper receipt: {e}"
         ))
     })?;
-    file.as_file()
-        .sync_all()
-        .map_err(|e| Error::io_at(&reference, e))?;
+    broscribe_core::fsutil::sync_file(file.as_file()).map_err(|e| Error::io_at(&reference, e))?;
     file.persist_noclobber(&reference)
         .map_err(|e| Error::io_at(&reference, e.error))?;
     Ok(reference)
@@ -559,8 +570,8 @@ fn profile_evidence(data: &Path) -> Result<bool> {
             .any(|name| regular_file(&data.join("run").join(name)));
     Ok(
         written_config || known_run || regular_file(&data.join("ui-state.json")) || {
-            let (pending, orphan) = journal_work(data, true)?;
-            pending || orphan.is_some()
+            let work = journal_work(data, None, true)?;
+            work != JournalWork::default()
         },
     )
 }
@@ -676,6 +687,7 @@ fn profile(
             settled_receipt,
             data,
             library: ctx.paths.default_library_dir.clone(),
+            library_identity: None,
             relative_config_library: config_library.is_some_and(|path| !path.is_absolute()),
             caches: Vec::new(),
             runtime: Vec::new(),
@@ -760,6 +772,7 @@ fn profile(
         settled_receipt,
         data,
         library,
+        library_identity: None,
         relative_config_library,
         libraries,
         caches,
@@ -786,24 +799,149 @@ fn journal_entries(path: &Path) -> Result<Option<std::fs::ReadDir>> {
     }
 }
 
-fn journal_work(data: &Path, inspect_chunks: bool) -> Result<(bool, Option<PathBuf>)> {
+/// What the offline scan found in a profile's journals.
+#[derive(Debug, Default, PartialEq)]
+struct JournalWork {
+    /// Unsaved or processing recordings (or discards) remain.
+    pending: bool,
+    /// Chunk files without a manifest (only looked for when asked).
+    orphan: Option<PathBuf>,
+    /// A valid completion marker remains evidence of a BroScribe profile.
+    finished: bool,
+    /// A completed journal with a listed chunk still on disk.
+    saved: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl JournalWork {
+    fn unsaved(&self) -> (bool, Option<PathBuf>) {
+        (self.pending, self.orphan.clone())
+    }
+}
+
+fn journal_work(data: &Path, library: Option<&Path>, inspect_chunks: bool) -> Result<JournalWork> {
     use broscribe_core::lifecycle;
-    let root = lifecycle::journal_root(data);
-    let Some(sessions) = journal_entries(&root)? else {
-        return Ok((false, None));
+    if !inspect_chunks {
+        return journal_work_at(&lifecycle::journal_root(data), library, false);
+    }
+    let base = data.join(lifecycle::JOURNAL_DIR);
+    let mut work = journal_work_at(&base, library, true)?;
+    if work.orphan.is_some() {
+        return Ok(work);
+    }
+    let profiles = base.join(".profiles");
+    for entry in journal_entries(&profiles)?.into_iter().flatten() {
+        let entry = entry.map_err(|error| Error::io_at(&profiles, error))?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(profile_cleanup::is_profile_storage_id)
+        {
+            continue;
+        }
+        let found = journal_work_at(&entry.path(), library, true)?;
+        work.pending |= found.pending;
+        work.finished |= found.finished;
+        work.saved = work.saved.or(found.saved);
+        if found.orphan.is_some() {
+            work.orphan = found.orphan;
+            return Ok(work);
+        }
+    }
+    Ok(work)
+}
+
+fn saved_journal_has_audio(session: &Path) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Chunk {
+        seq: u64,
+    }
+    #[derive(Deserialize)]
+    struct Track {
+        #[serde(default)]
+        chunks: Vec<Chunk>,
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        mic: Option<Track>,
+        system: Option<Track>,
+    }
+    let manifest: Manifest = broscribe_core::fsutil::read_json(
+        &session.join(broscribe_core::lifecycle::SESSION_MANIFEST),
+    )?;
+    for (name, track) in [("mic", manifest.mic), ("system", manifest.system)] {
+        let dir = session.join(name);
+        let listed: BTreeSet<_> = track
+            .into_iter()
+            .flat_map(|track| track.chunks)
+            .map(|chunk| chunk.seq)
+            .collect();
+        for entry in journal_entries(&dir)?.into_iter().flatten() {
+            let entry = entry.map_err(|e| Error::io_at(&dir, e))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !profile_cleanup::is_journal_chunk(name, cfg!(windows)) {
+                continue;
+            }
+            let path = entry.path();
+            let seq = name.split_once('.').and_then(|(seq, _)| seq.parse().ok());
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(&path, e)),
+            };
+            if seq.is_some_and(|seq| listed.contains(&seq))
+                && metadata.is_file()
+                && !broscribe_platform::release_layout::is_reparse(&metadata)
+            {
+                return Ok(true);
+            }
+            return Err(error(format!(
+                "Cannot verify the recording audio at {}. Move this file away before removing BroScribe data.",
+                path.display()
+            )));
+        }
+    }
+    Ok(false)
+}
+
+fn journal_work_at(
+    root: &Path,
+    library: Option<&Path>,
+    inspect_chunks: bool,
+) -> Result<JournalWork> {
+    use broscribe_core::lifecycle;
+    let Some(sessions) = journal_entries(root)? else {
+        return Ok(JournalWork::default());
     };
     let discard = root.join(".discard");
-    let mut pending =
-        journal_entries(&discard)?.is_some() && !lifecycle::discard_intents(&root)?.is_empty();
+    let profiles = root.join(".profiles");
+    let mut pending = journal_entries(&discard)?.is_some()
+        && !match library {
+            Some(library) => lifecycle::active_discard_intents(library, root)?,
+            None => lifecycle::discard_intents(root)?,
+        }
+        .is_empty();
     let mut orphan = None;
+    let mut saved = None;
+    let mut finished = false;
     for entry in sessions {
-        let entry = entry.map_err(|e| Error::io_at(&root, e))?;
+        let entry = entry.map_err(|e| Error::io_at(root, e))?;
         let session = entry.path();
-        if session == discard || journal_entries(&session)?.is_none() {
+        if session == discard || session == profiles || journal_entries(&session)?.is_none() {
             continue;
         }
         if regular_file(&session.join(lifecycle::SESSION_MANIFEST)) {
-            pending = true;
+            // A saved recording's kept journal is not pending; one whose
+            // marker cannot be read still is.
+            if matches!(lifecycle::retained_journal_is_finished(&session), Ok(true)) {
+                finished = true;
+                if inspect_chunks && saved.is_none() && saved_journal_has_audio(&session)? {
+                    saved = Some(session);
+                }
+            } else {
+                pending = true;
+            }
             continue;
         }
         if !inspect_chunks || orphan.is_some() {
@@ -825,14 +963,32 @@ fn journal_work(data: &Path, inspect_chunks: bool) -> Result<(bool, Option<PathB
             }
         }
     }
-    Ok((pending, orphan))
+    Ok(JournalWork {
+        pending,
+        orphan,
+        finished,
+        saved,
+    })
 }
 
-fn check_journals(data: &Path, args: &UninstallArgs) -> Result<()> {
-    let (pending, orphan) = journal_work(data, args.remove_data && !args.discard_unsaved)?;
+fn check_journals(profile: &Profile, args: &UninstallArgs) -> Result<()> {
+    let work = journal_work(
+        &profile.data,
+        Some(&profile.library),
+        args.remove_data && !args.discard_unsaved,
+    )?;
     if args.discard_unsaved {
         return Ok(());
     }
+    if let (true, Some(folder)) = (args.remove_data, &work.saved) {
+        return Err(error(format!(
+            "A saved recording's original audio is kept at {}. Removing BroScribe data would delete it. Move this folder away first, or uninstall without --remove-data to keep it.",
+            folder.display()
+        )));
+    }
+    let JournalWork {
+        pending, orphan, ..
+    } = work;
     if let Some(folder) = orphan {
         return Err(error(format!(
             "Unsaved or processing recordings may remain at {}. Move this folder away, or use --remove-data --discard-unsaved to delete its BroScribe journal files.",
@@ -845,6 +1001,40 @@ fn check_journals(data: &Path, args: &UninstallArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn clean_journal_files(
+    data: &Path,
+    discard_unsaved: bool,
+    apply: bool,
+) -> Result<BTreeSet<PathBuf>> {
+    let root = data.join("journal");
+    let mut roots = vec![root.clone()];
+    let profiles = root.join(".profiles");
+    for entry in journal_entries(&profiles)?.into_iter().flatten() {
+        let entry = entry.map_err(|e| Error::io_at(&profiles, e))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(profile_cleanup::is_profile_storage_id)
+        {
+            roots.push(entry.path());
+        }
+    }
+    let mut verified = BTreeSet::new();
+    for root in roots {
+        for entry in journal_entries(&root)?.into_iter().flatten() {
+            let session = entry.map_err(|e| Error::io_at(&root, e))?.path();
+            if journal_entries(&session)?.is_some() && session != profiles {
+                verified.extend(broscribe_capture::journal::clean_offline_files(
+                    &session,
+                    discard_unsaved,
+                    apply,
+                )?);
+            }
+        }
+    }
+    Ok(verified)
 }
 
 fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> Result<()> {
@@ -871,7 +1061,7 @@ fn check_profile(ctx: &Ctx<'_>, args: &UninstallArgs, profile: &Profile) -> Resu
             "Recording, processing or update work is active. Let it finish before uninstalling.",
         ));
     }
-    check_journals(&profile.data, args)?;
+    check_journals(profile, args)?;
     if let Some(queue) = Queue::open_existing(&profile.library)?
         && queue
             .snapshot()?
@@ -905,6 +1095,7 @@ fn protected_user_root(ctx: &Ctx<'_>, path: &Path) -> bool {
 #[derive(Clone, Copy)]
 enum Removal<'a> {
     Installation,
+    ProfileClaims,
     Data(&'a Profile),
     Library(&'a Profile),
     Cache(&'a Profile),
@@ -943,6 +1134,9 @@ impl Removal<'_> {
             })
         });
         protection.overlap.extend(libraries.cloned());
+        if matches!(self, Self::Installation) {
+            protection.overlap.push(ctx.deps.paths.profile_claims());
+        }
 
         for profile in profiles {
             let owns = |owner: &Profile| owner.data == profile.data;
@@ -1022,8 +1216,10 @@ const DATA_WITH_STATE: &[&str] = &[
     "app-backups",
     "updates",
     ".broscribe-profile",
+    ".broscribe-profile-location",
     "uninstall-pending.json",
     "config.toml",
+    "libraries.json",
 ];
 
 fn cleanup_report(
@@ -1056,8 +1252,12 @@ fn clean_runtime(
     apply: bool,
     ignore_case: bool,
 ) -> Result<profile_cleanup::Cleanup> {
-    if matches!(kind, Removal::Cache(_)) {
-        return profile_cleanup::clean(path, "cache", apply, &[], ignore_case);
+    match kind {
+        Removal::Cache(_) => return profile_cleanup::clean(path, "cache", apply, &[], ignore_case),
+        Removal::ProfileClaims => {
+            return profile_cleanup::clean(path, "profile-claims", apply, &[], ignore_case);
+        }
+        _ => {}
     }
     let name = path
         .file_name()
@@ -1086,8 +1286,8 @@ fn clean_data(
 ) -> Result<profile_cleanup::Cleanup> {
     Removal::Data(profile).validate(ctx, args, profiles, &profile.data)?;
     recheck_profile(ctx, profile)?;
-    check_journals(&profile.data, args)?;
-    profile_cleanup::clean(
+    check_journals(profile, args)?;
+    let cleanup = profile_cleanup::clean(
         &profile.data,
         "data",
         true,
@@ -1097,7 +1297,20 @@ fn clean_data(
             DATA_SEPARATE
         },
         case_insensitive(ctx),
-    )
+    )?;
+    let claims = ctx.deps.paths.profile_claims();
+    if !retain_state
+        && let Some(id) = &profile.pending.marker
+        && ctx
+            .deps
+            .agents
+            .uninstall
+            .directory_identity(&claims)?
+            .is_some()
+    {
+        broscribe_core::maintenance::retire_profile_claim(&claims, &profile.data, id)?;
+    }
+    Ok(cleanup)
 }
 
 fn validate_installation(
@@ -1194,18 +1407,39 @@ fn check_targets(
     inventory: Option<&RemovalInventory>,
     report: &mut Report,
 ) {
+    if args.remove_data {
+        let path = ctx.deps.paths.profile_claims();
+        let kind = Removal::ProfileClaims;
+        match kind
+            .validate(ctx, args, profiles, &path)
+            .and_then(|()| clean_runtime(kind, &path, false, case_insensitive(ctx)))
+        {
+            Ok(cleanup) if args.dry_run || !args.yes => report.list_kept(&path, &cleanup.kept),
+            Ok(_) => {}
+            Err(error) => {
+                report.outcome("Validate profile claims removal", Some(&path), Err(error))
+            }
+        }
+    }
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
         if args.remove_data && profile.exists {
+            clean_profile_receipts(profile, false, report);
             let result = Removal::Data(profile)
                 .validate(ctx, args, profiles, &profile.data)
                 .and_then(|()| {
-                    profile_cleanup::clean(
+                    let mut cleanup = profile_cleanup::clean(
                         &profile.data,
                         "data",
                         false,
                         DATA_SEPARATE,
                         case_insensitive(ctx),
-                    )
+                    )?;
+                    if args.dry_run || !args.yes {
+                        let verified =
+                            clean_journal_files(&profile.data, args.discard_unsaved, false)?;
+                        cleanup.kept.retain(|path| !verified.contains(path));
+                    }
+                    Ok(cleanup)
                 });
             match result {
                 Ok(cleanup) if args.dry_run || !args.yes => {
@@ -1260,6 +1494,33 @@ fn check_targets(
     {
         report.outcome("Validate app removal", Some(root), Err(error));
     }
+}
+
+fn confirmation(
+    ctx: &Ctx<'_>,
+    args: &UninstallArgs,
+    profiles: &mut [Profile],
+    layout: &Layout,
+) -> Result<String> {
+    let platform = &ctx.deps.agents.uninstall;
+    let mut roots = BTreeMap::new();
+    for profile in profiles.iter_mut().filter(|profile| !profile.skip_disk) {
+        roots.insert(("profile", &profile.data), profile.pending.identity);
+        if args.remove_library && profile.select_library {
+            profile.library_identity = platform.directory_identity(&profile.library)?;
+            roots.insert(("library", &profile.library), profile.library_identity);
+        }
+    }
+    if let Some(root) = layout.installation.as_ref().filter(|_| !args.keep_app) {
+        roots.insert(("installation", root), platform.directory_identity(root)?);
+    }
+    let roots: Vec<_> = roots
+        .into_iter()
+        .map(|((kind, path), id)| (kind, path.as_os_str().as_encoded_bytes(), id))
+        .collect();
+    let bytes = serde_json::to_vec(&(args.remove_data, args.remove_library, roots))
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    Ok(broscribe_core::schema::sha256_hex(&bytes))
 }
 
 fn release_refusal(step: &Step) -> bool {
@@ -1436,6 +1697,35 @@ fn cleanup_paths(profile: &Profile) -> impl Iterator<Item = (Removal<'_>, PathBu
         )
 }
 
+fn clean_profile_receipts(profile: &Profile, apply: bool, report: &mut Report) -> bool {
+    let Some(marker) = &profile.pending.marker else {
+        return true;
+    };
+    let hash = broscribe_core::schema::sha256_hex(marker.as_bytes());
+    let libraries: BTreeSet<_> = profile
+        .pending
+        .libraries
+        .iter()
+        .map(|p| stable_path(p))
+        .collect();
+    let mut ok = true;
+    for library in libraries {
+        let action = "Remove profile Activity receipts";
+        match profile_cleanup::clean_profile_receipts(&library, &hash, apply) {
+            Ok(cleanup) if apply && (cleanup.changed || !cleanup.kept.is_empty()) => {
+                cleanup_report(report, action, &library, Ok(cleanup));
+            }
+            Ok(cleanup) if cleanup.changed => report.add(action, Some(&library), "planned", None),
+            Ok(_) => {}
+            Err(error) => {
+                report.outcome(action, Some(&library), Err(error));
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
 const DATA_RUNTIME: &[&str] = &[
     "run",
     "config.lock",
@@ -1494,7 +1784,21 @@ fn kept_update_stages(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn plan(args: &UninstallArgs, profiles: &[Profile], layout: &Layout, report: &mut Report) {
+fn plan(
+    ctx: &Ctx<'_>,
+    args: &UninstallArgs,
+    profiles: &[Profile],
+    layout: &Layout,
+    report: &mut Report,
+) {
+    if args.remove_data {
+        report.add(
+            "Retire claims for removed profiles",
+            Some(&ctx.deps.paths.profile_claims()),
+            "planned",
+            None,
+        );
+    }
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
         report.add(
             "Stop BroScribe Agent and remove its login registration",
@@ -1551,7 +1855,7 @@ fn plan(args: &UninstallArgs, profiles: &[Profile], layout: &Layout, report: &mu
                 "skipped"
             },
             args.discard_unsaved.then(|| {
-                "Unsaved and processing recordings in the journal will be permanently deleted."
+                "Verified BroScribe audio in unsaved and processing journals will be permanently deleted."
                     .into()
             }),
         );
@@ -1872,6 +2176,7 @@ fn apply(
         }
     }
     let mut reservations = Vec::new();
+    let mut admissions = Vec::new();
     for profile in profiles.iter().filter(|profile| !profile.skip_disk) {
         report.outcome(
             "Stop BroScribe Agent",
@@ -1898,6 +2203,7 @@ fn apply(
                 return Ok(false);
             }
             recheck_profile(ctx, profile)?;
+            admissions.push(ModeChange::acquire(&profile.data)?);
             let lock = DaemonStartupLock::try_acquire(&profile.data)?
                 .ok_or_else(|| error("BroScribe Agent is starting. Try again after it stops."))?;
             if daemon::agent_instance_held(&profile.data, ctx.deps.agent_instance.as_ref())? {
@@ -1905,7 +2211,7 @@ fn apply(
                     "An agent started again. Try uninstalling after it stops.",
                 ));
             }
-            check_journals(&profile.data, args)?;
+            check_journals(profile, args)?;
             reservations.push(lock);
             Ok(true)
         })();
@@ -2066,6 +2372,25 @@ fn apply(
             report.outcome("Check profile identity", Some(&profile.data), Err(error));
             continue;
         }
+        if args.remove_data && !clean_profile_receipts(profile, true, report) {
+            continue;
+        }
+        // Windows defers the name-based cleanup until the app exits. Verify
+        // journal proofs and any explicitly discarded audio under offline admission.
+        if args.remove_data
+            && profile.exists
+            && let Err(error) = Removal::Data(profile)
+                .validate(ctx, args, profiles, &profile.data)
+                .and_then(|()| check_journals(profile, args))
+                .and_then(|()| clean_journal_files(&profile.data, args.discard_unsaved, true))
+        {
+            report.outcome(
+                "Remove verified journal files",
+                Some(&profile.data),
+                Err(error),
+            );
+            continue;
+        }
         let defer = after_exit && args.from_settings && profile.exists && profile.data == active;
         let mut defer_runner = false;
         for path in &profile.runtime {
@@ -2163,6 +2488,15 @@ fn apply(
                 &profile.library,
                 Removal::Library(profile)
                     .validate(ctx, args, profiles, &profile.library)
+                    .and_then(|()| {
+                        if args.confirmation.is_some()
+                            && platform.directory_identity(&profile.library)?
+                                != profile.library_identity
+                        {
+                            return Err(error("The library changed. Preview the uninstall again."));
+                        }
+                        Ok(())
+                    })
                     .and_then(|()| clean_library(&profile.library, true, case_insensitive(ctx))),
             );
         }
@@ -2697,7 +3031,23 @@ fn remove_empty_runtime_dir(path: &Path, ignore_case: bool) {
 
 pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
     let dry_run = args.dry_run || !args.yes;
-    let mut report = Report::default();
+    let mut report = Report(Vec::new(), None, args.report_file.clone());
+    if let Some(pid) = args.after_app_exit
+        && !daemon::wait_exit(
+            ctx.deps.process.as_ref(),
+            pid,
+            std::time::Duration::from_secs(900),
+        )
+    {
+        report.outcome(
+            "Wait for BroScribe to quit",
+            None,
+            Err(error(
+                "BroScribe is still open. Preview the uninstall again after quitting.",
+            )),
+        );
+        return finish_report(ctx, dry_run, &report, &[]);
+    }
     if let Err(error) = check_profile_selectors(ctx, &args) {
         report.outcome("Validate removal selectors", None, Err(error));
         return finish_report(ctx, dry_run, &report, &[]);
@@ -2749,7 +3099,21 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
             ),
         }
     }
-    let profiles = paths_for(ctx, &args, &state, &mut report);
+    let mut profiles = paths_for(ctx, &args, &state, &mut report);
+    if !report.blocked() && (args.from_settings && dry_run || args.confirmation.is_some()) {
+        match confirmation(ctx, &args, &mut profiles, &layout) {
+            Ok(token) if dry_run => report.1 = Some(token),
+            Ok(token) if Some(token.as_str()) == args.confirmation.as_deref() => {}
+            Ok(_) => report.outcome(
+                "Check previewed removal targets",
+                None,
+                Err(error(
+                    "The removal targets changed. Preview the uninstall again.",
+                )),
+            ),
+            Err(error) => report.outcome("Check previewed removal targets", None, Err(error)),
+        }
+    }
     let selectors = check_removal_selectors(ctx, &args, &profiles);
     let selectors_valid = selectors.is_ok();
     if let Err(error) = selectors {
@@ -2894,7 +3258,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
         .then(|| retry_command(ctx, &args, &profiles, &layout).unwrap_or_else(Some))
         .flatten();
     if dry_run {
-        plan(&args, &profiles, &layout, &mut report);
+        plan(ctx, &args, &profiles, &layout, &mut report);
     } else if report.blocked() {
         if let Some(root) = layout.installation.as_deref()
             && let Some(refusal) = report.0.iter().find(|step| release_refusal(step))
@@ -2915,7 +3279,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: UninstallArgs) -> Result<()> {
             report.add("Keep BroScribe app", Some(root), "kept", Some(detail));
         }
         let first_skipped = report.0.len();
-        plan(&args, &profiles, &layout, &mut report);
+        plan(ctx, &args, &profiles, &layout, &mut report);
         for step in &mut report.0[first_skipped..] {
             if step.status == "planned" {
                 step.status = "skipped";
@@ -3013,37 +3377,41 @@ fn finish_report(
     if report.blocked() {
         ctx.exit_code = Some(if dry_run { 2 } else { 1 });
     }
-    ctx.emit(
-        json!({
-            "uninstall_report": true,
-            "dry_run": dry_run,
-            "ready": !report.blocked(),
-            "steps": report.0,
-            "manual_steps": manual_steps,
-        }),
-        |out| {
-            for step in &report.0 {
-                write!(out, "{}: {}", step.status, step.action)?;
-                if let Some(path) = &step.path {
-                    write!(out, " ({path})")?;
-                }
-                if let Some(detail) = &step.detail {
-                    write!(out, " — {detail}")?;
-                }
-                writeln!(out)?;
+    let value = json!({
+        "uninstall_report": true,
+        "dry_run": dry_run,
+        "ready": !report.blocked(),
+        "steps": report.0,
+        "manual_steps": manual_steps,
+        "confirmation": report.1,
+    });
+    if let Some(path) = &report.2 {
+        let bytes =
+            serde_json::to_vec_pretty(&value).map_err(|e| Error::Internal(e.to_string()))?;
+        broscribe_core::fsutil::write_atomic_with_mode(path, &bytes, Some(0o600))?;
+    }
+    ctx.emit(value, |out| {
+        for step in &report.0 {
+            write!(out, "{}: {}", step.status, step.action)?;
+            if let Some(path) = &step.path {
+                write!(out, " ({path})")?;
             }
-            for line in manual_steps {
-                writeln!(out, "{line}")?;
+            if let Some(detail) = &step.detail {
+                write!(out, " — {detail}")?;
             }
-            if dry_run {
-                writeln!(
-                    out,
-                    "Run broscribe uninstall --yes with the same options to apply this plan."
-                )?;
-            }
-            Ok(())
-        },
-    )
+            writeln!(out)?;
+        }
+        for line in manual_steps {
+            writeln!(out, "{line}")?;
+        }
+        if dry_run {
+            writeln!(
+                out,
+                "Run broscribe uninstall --yes with the same options to apply this plan."
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Observe an existing instance lock without creating any files.
@@ -3089,11 +3457,17 @@ mod journal_tests {
         std::fs::create_dir_all(journal.join(".discard")).unwrap();
         let session = journal.join("session-1");
         std::fs::create_dir(&session).unwrap();
-        assert_eq!(journal_work(data.path(), true).unwrap(), (false, None));
+        assert_eq!(
+            journal_work(data.path(), None, true).unwrap().unsaved(),
+            (false, None)
+        );
 
         let manifest = session.join(broscribe_core::lifecycle::SESSION_MANIFEST);
         std::fs::write(&manifest, b"unreadable manifest").unwrap();
-        assert_eq!(journal_work(data.path(), false).unwrap(), (true, None));
+        assert_eq!(
+            journal_work(data.path(), None, false).unwrap().unsaved(),
+            (true, None)
+        );
         std::fs::remove_file(manifest).unwrap();
 
         for track in ["mic", "system"] {
@@ -3101,19 +3475,139 @@ mod journal_tests {
             std::fs::create_dir(&track).unwrap();
             std::fs::write(track.join("notes.f32"), b"foreign file").unwrap();
             std::fs::write(track.join("0000001.f32"), b"noncanonical").unwrap();
-            assert_eq!(journal_work(data.path(), true).unwrap(), (false, None));
+            assert_eq!(
+                journal_work(data.path(), None, true).unwrap().unsaved(),
+                (false, None)
+            );
             let chunk = track.join("000000.f32");
             std::fs::write(&chunk, 0.25_f32.to_le_bytes()).unwrap();
             assert_eq!(
-                journal_work(data.path(), true).unwrap(),
+                journal_work(data.path(), None, true).unwrap().unsaved(),
                 (false, Some(session.clone()))
             );
-            assert_eq!(journal_work(data.path(), false).unwrap(), (false, None));
+            assert_eq!(
+                journal_work(data.path(), None, false).unwrap().unsaved(),
+                (false, None)
+            );
             std::fs::remove_file(chunk).unwrap();
         }
 
         broscribe_core::lifecycle::write_discard_intent(&journal, "session-1").unwrap();
-        assert_eq!(journal_work(data.path(), false).unwrap(), (true, None));
+        assert_eq!(
+            journal_work(data.path(), None, false).unwrap().unsaved(),
+            (true, None)
+        );
+    }
+
+    #[test]
+    fn r61_a_saved_retained_journal_is_not_pending_and_is_kept_by_remove_data() {
+        let data = tempfile::tempdir().unwrap();
+        let session = broscribe_core::lifecycle::journal_root(data.path()).join("s-1");
+        std::fs::create_dir_all(session.join("mic")).unwrap();
+        let manifest = session.join(broscribe_core::lifecycle::SESSION_MANIFEST);
+        let mut contents = json!({"version": broscribe_core::lifecycle::SESSION_MANIFEST_VERSION, "session_id": "s-1", "started_at": "2026-12-06T10:00:00Z"});
+        broscribe_core::fsutil::write_json_atomic(&manifest, &contents).unwrap();
+        let unfinished = journal_work(data.path(), None, true).unwrap();
+        assert_eq!(
+            (unfinished.unsaved(), unfinished.saved),
+            ((true, None), None)
+        );
+        // As a save that had to keep the journal under the freeze records it.
+        let mark = broscribe_core::ledger::capture_mark(&session).unwrap();
+        broscribe_core::cleanup::write_journal_metadata(
+            &session.join(".broscribe-saved.json"),
+            &mark,
+        )
+        .unwrap();
+        assert_eq!(
+            journal_work(data.path(), None, true).unwrap(),
+            JournalWork {
+                finished: true,
+                ..JournalWork::default()
+            }
+        );
+        assert!(profile_evidence(data.path()).unwrap());
+        contents["mic"] = json!({"chunks": [{"seq": 0}]});
+        broscribe_core::fsutil::write_json_atomic(&manifest, &contents).unwrap();
+        std::fs::write(session.join("mic/000000.f32"), [0u8; 8]).unwrap();
+        for inspect in [false, true] {
+            let work = journal_work(data.path(), None, inspect).unwrap();
+            assert_eq!(work.unsaved(), (false, None), "{inspect}");
+            assert_eq!(
+                work.saved.as_ref(),
+                inspect.then_some(&session),
+                "{inspect}"
+            );
+        }
+        std::fs::rename(
+            session.join("mic/000000.f32"),
+            data.path().join("moved.f32"),
+        )
+        .unwrap();
+        assert_eq!(
+            journal_work(data.path(), None, true).unwrap(),
+            JournalWork {
+                finished: true,
+                ..JournalWork::default()
+            }
+        );
+        // A marker that names another capture leaves it pending.
+        let other = broscribe_core::ledger::Mark::Capture {
+            session: "s-2".into(),
+            started_at: "2026-12-06T10:00:00Z".into(),
+            library: None,
+        };
+        broscribe_core::cleanup::write_journal_metadata(
+            &session.join(".broscribe-saved.json"),
+            &other,
+        )
+        .unwrap();
+        assert!(journal_work(data.path(), None, false).unwrap().pending);
+    }
+
+    #[test]
+    fn uninstall_detects_unsaved_isolated_journals() {
+        let data = tempfile::tempdir().unwrap();
+        let session = data
+            .path()
+            .join("journal/.profiles/0123456789abcdef0123456789abcdef/session-1");
+        let track = session.join("mic");
+        std::fs::create_dir_all(&track).unwrap();
+        std::fs::write(track.join("000000.f32"), 0.25_f32.to_le_bytes()).unwrap();
+        assert_eq!(
+            journal_work(data.path(), None, true).unwrap().unsaved(),
+            (false, Some(session))
+        );
+    }
+
+    #[test]
+    fn r33_dismissed_discard_without_a_journal_does_not_block_uninstall() {
+        use broscribe_core::{Library, cleanup, lifecycle};
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let lib = Library::open(tmp.path().join("library"))
+            .unwrap()
+            .with_cleanup_profile(&data);
+        let root = lifecycle::journal_root(&data);
+        lifecycle::write_discard_intent(&root, "session-1").unwrap();
+        let other = lib.clone().with_cleanup_profile(&tmp.path().join("other"));
+        let pending: cleanup::PendingEntry = serde_json::from_value(json!({
+            "target": {"kind": "session", "id": "session-1"},
+            "items": [],
+            "advice": "Try again",
+            "at": broscribe_core::schema::now(),
+        }))
+        .unwrap();
+        let pending = lib.write(|tx| cleanup::put_pending(tx, &pending)).unwrap();
+        other
+            .write(|tx| cleanup::dismiss_foreign(tx, &pending))
+            .unwrap();
+        assert_eq!(
+            journal_work(&data, Some(lib.root()), false)
+                .unwrap()
+                .unsaved(),
+            (false, None)
+        );
     }
 
     #[test]

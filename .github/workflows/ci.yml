@@ -145,6 +145,9 @@ jobs:
       - name: Tests
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
+      - name: Native menu separator paint
+        run: scripts/build-target.sh aarch64-apple-darwin test --locked -p broscribe-app --lib native_renderer_paints_the_menu_separator -- --ignored
+
       - name: Verify the macOS third-party licence inventory
         run: python3 scripts/third-party-notices.py --target aarch64-apple-darwin --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 --out-dir "$RUNNER_TEMP/broscribe-notices"
 

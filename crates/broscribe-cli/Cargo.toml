@@ -46,12 +46,14 @@ tracing-subscriber.workspace = true
 broscribe-models = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 broscribed.workspace = true
 rmcp = { workspace = true, features = ["client"] }
 tempfile.workspace = true
 tokio.workspace = true
 sha2.workspace = true
 zip = { version = "=9.5.1", default-features = false, features = ["deflate"] }
+proptest = "=1.12.0"
 
 [lints]
 workspace = true

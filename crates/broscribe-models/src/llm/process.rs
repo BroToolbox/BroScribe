@@ -255,7 +255,7 @@ pub struct RunSpec<'a> {
 /// a child that stops reading its prompt is stopped at once rather than at
 /// the timeout.
 pub fn run(spec: &RunSpec<'_>, execution: &ExecutionContext) -> Result<RunOutput> {
-    run_inner(spec, None, execution)
+    run_inner(spec, None, execution, None)
 }
 
 /// [`run`], also stopped (tree killed and reaped, `Error::Inference`) as soon
@@ -265,13 +265,34 @@ pub fn run_cancellable(
     cancel: &AtomicBool,
     execution: &ExecutionContext,
 ) -> Result<RunOutput> {
-    run_inner(spec, Some(cancel), execution)
+    run_inner(spec, Some(cancel), execution, None)
+}
+
+pub(super) struct PromptApproval<'a> {
+    pub provider: Option<&'a crate::outbound::OutboundProvider>,
+    pub model: Option<&'a str>,
+    pub scope: Option<&'a crate::outbound::RequestScope<'a>>,
+}
+
+impl PromptApproval<'_> {
+    pub(super) fn handoff<T>(&self, send: impl FnOnce() -> Result<T>) -> Result<T> {
+        crate::outbound::provider_dispatch(self.provider, self.model, self.scope, send)
+    }
+}
+
+pub(super) fn run_authorized(
+    spec: &RunSpec<'_>,
+    execution: &ExecutionContext,
+    approval: &PromptApproval<'_>,
+) -> Result<RunOutput> {
+    run_inner(spec, None, execution, Some(approval))
 }
 
 fn run_inner(
     spec: &RunSpec<'_>,
     cancel: Option<&AtomicBool>,
     execution: &ExecutionContext,
+    approval: Option<&PromptApproval<'_>>,
 ) -> Result<RunOutput> {
     let name = spec
         .program
@@ -292,9 +313,15 @@ fn run_inner(
         .stderr(Stdio::piped());
     let tree = execution.process_tree();
     tree.prepare(&mut cmd)?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::io(format!("starting {name}"), e))?;
+    let mut spawn = || {
+        cmd.spawn()
+            .map_err(|e| Error::io(format!("starting {name}"), e))
+    };
+    // The provider can act at startup, even before reading a piped prompt.
+    let mut child = match approval {
+        Some(approval) => approval.handoff(spawn),
+        None => spawn(),
+    }?;
     let mut handle = match tree.attach(&child) {
         Ok(handle) => handle,
         Err(e) => {
@@ -356,7 +383,6 @@ fn run_inner(
             let (done_tx, done_rx) = mpsc::channel::<bool>();
             std::thread::spawn(move || {
                 let ok = stdin.write_all(&bytes).and_then(|()| stdin.flush()).is_ok();
-                // Close stdin before reporting, so the child sees its end.
                 drop(stdin);
                 if !ok {
                     failed.store(true, Ordering::Release);
@@ -660,6 +686,93 @@ mod tests {
             tree.attached.load(Ordering::SeqCst),
             tree.kills(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_child_does_not_start_if_consent_is_revoked_while_waiting_for_library() {
+        use broscribe_core::config::{Config, ProviderConfig};
+        use broscribe_core::schema::{Meeting, Source, now};
+        use broscribe_core::{Library, MeetingId};
+
+        use crate::llm::registry::ProviderRegistry;
+        use crate::outbound::{AutoApproval, OutboundProvider, RequestScope, Selection};
+
+        let data = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::builtin().unwrap();
+        let entry = registry.require("codex-cli").unwrap();
+        let mut config = Config::default();
+        config.providers.insert(
+            entry.id.clone(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                ..ProviderConfig::default()
+            },
+        );
+        config.save(data.path()).unwrap();
+        let provider =
+            OutboundProvider::capture(data.path(), &config, entry, Selection::Explicit, None)
+                .unwrap();
+
+        let library = Library::open(data.path().join("library")).unwrap();
+        let snapshot = Meeting::new(MeetingId::random(), Source::Import, now());
+        library
+            .write(|tx| {
+                tx.create_meeting_dir(&snapshot)?;
+                tx.save_meeting(&snapshot)
+            })
+            .unwrap();
+        let scope = RequestScope::Transcript {
+            library: &library,
+            snapshot: &snapshot,
+            job: None,
+            auto: AutoApproval::Manual,
+            cancelled: None,
+        };
+        let approval = PromptApproval {
+            provider: Some(&provider),
+            model: None,
+            scope: Some(&scope),
+        };
+        let (tree, execution) = crate::execution::test_context();
+        let marker = data.path().join("started");
+        let args = sh(": > started; exec /bin/cat >/dev/null");
+        let spec = RunSpec {
+            program: Path::new("/bin/sh"),
+            args: &args,
+            cwd: data.path(),
+            env: &[],
+            stdin: Some(b"synthetic transcript"),
+            timeout: Duration::from_secs(5),
+        };
+
+        let result = std::thread::scope(|threads| {
+            let child = library
+                .admit(|| {
+                    let child = threads.spawn(|| run_authorized(&spec, &execution, &approval));
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while tree.prepared.load(Ordering::SeqCst) == 0 {
+                        assert!(Instant::now() < deadline, "command setup never started");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // Give a prematurely launched command time to reach its
+                    // first instruction while the library writer is held.
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while !marker.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    config.providers.remove(&entry.id);
+                    config.save(data.path())?;
+                    Ok(child)
+                })
+                .unwrap();
+            child.join().unwrap()
+        });
+        assert!(matches!(result, Err(Error::ConsentRequired(message))
+            if message == broscribe_core::publication::PROVIDER_APPROVAL_CHANGED));
+        assert!(!marker.exists(), "CLI started before consent was rechecked");
+        assert_eq!(counts(&tree), (1, 0, 0));
     }
 
     #[cfg(unix)]

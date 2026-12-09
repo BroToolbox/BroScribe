@@ -9,18 +9,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
+use crate::ui::format::{count, plural};
+use crate::ui::kit::Button;
+use crate::ui::kit::Input;
 use broscribe_core::MeetingId;
+use broscribe_core::activity::{
+    ActivityAction, ActivityItem, ActivityKind, ActivityMeeting, ActivityProgress, ActivityState,
+    ActivityVerb, RECENT_FOR,
+};
 use broscribe_core::import_files::{MANIFEST_FORMAT, is_media};
 use broscribe_core::schema::Handling;
 use broscribe_platform::ui::{ImportFileDrop, ImportPathPicker, ImportPathRequest};
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime};
 use gpui::component::Sizable as _;
-use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::button::ButtonVariants as _;
 use gpui::component::combobox::{Combobox, ComboboxState};
-use gpui::component::date_picker::{DatePicker, DatePickerState};
-use gpui::component::input::{Input, InputState};
+use gpui::component::input::InputState;
 use gpui::component::searchable_list::{SearchableListDelegate, SearchableListItem};
-use gpui::component::time_field::{HourCycle, TimePrecision};
 use gpui::component::{ActiveTheme as _, Disableable as _};
 use gpui::component::{IndexPath, Root, WindowExt as _};
 use gpui::prelude::FluentBuilder as _;
@@ -31,6 +36,7 @@ use gpui::{
     Window, div, px,
 };
 
+use crate::jobs::activity::ActivityProvider;
 use crate::jobs::{ChildKind, CliError, unsendable_path};
 use crate::state::AppState;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -392,7 +398,109 @@ impl ImportOutcome {
             .sum()
     }
 
-    pub fn meetings(&self) -> impl Iterator<Item = (MeetingId, String)> + '_ {
+    fn has_successes(&self) -> bool {
+        self.0["resolved"].as_u64().unwrap_or_default() > 0 || self.meetings(None).next().is_some()
+    }
+
+    fn busy(&self) -> u64 {
+        self.0["busy"].as_u64().unwrap_or_default()
+    }
+
+    fn rerun_requested(&self) -> bool {
+        self.0["rerun_requested"].as_bool().unwrap_or_default() || self.needs_reembedding()
+    }
+
+    fn needs_reembedding(&self) -> bool {
+        self.0["retry_reason"].as_str() == Some("reembed_meetings")
+    }
+
+    // Older CLI results report the unavailable recording in a per-meeting
+    // diagnostic while leaving the retry reason set to reembed_meetings.
+    fn unavailable_reembedding_ids(&self) -> Vec<&str> {
+        if !self.needs_reembedding() {
+            return Vec::new();
+        }
+        self.0["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|note| {
+                note.ends_with("its recording is not available to re-embed, so it was not resolved")
+            })
+            .filter_map(|note| {
+                note.strip_prefix("meeting ")?
+                    .split_once(' ')
+                    .map(|(id, _)| id)
+            })
+            .collect()
+    }
+
+    fn unavailable_reembedding_meetings(&self) -> Vec<(&str, &str)> {
+        if let Some(meetings) = self.0["reembed_unavailable"].as_array() {
+            return meetings
+                .iter()
+                .filter_map(|meeting| {
+                    let label = meeting["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                        .or_else(|| meeting["meeting_id"].as_str())?;
+                    let reason = meeting["reason"]
+                        .as_str()
+                        .filter(|reason| {
+                            matches!(*reason, "deleted" | "no_usable_speech" | "missing")
+                        })
+                        .unwrap_or_default();
+                    Some((label, reason))
+                })
+                .collect();
+        }
+        self.unavailable_reembedding_ids()
+            .into_iter()
+            .map(|id| (id, ""))
+            .collect()
+    }
+
+    fn reembedding_is_blocked(&self) -> bool {
+        if self.0["retry_reason"].as_str() == Some("reembed_unavailable") {
+            return true;
+        }
+        let unavailable = self.unavailable_reembedding_ids();
+        self.0["reembed_meetings"]
+            .as_array()
+            .is_some_and(|meetings| {
+                !meetings.is_empty()
+                    && meetings
+                        .iter()
+                        .all(|id| id.as_str().is_some_and(|id| unavailable.contains(&id)))
+            })
+    }
+
+    fn rerun_reason(&self) -> &'static str {
+        let changed = self.0["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .any(|note| {
+                note.contains("hints changed in another manifest")
+                    || note.starts_with("the hint evidence of this batch kept changing")
+            });
+        if changed {
+            "The voice information used by this import changed. Try again."
+        } else {
+            "This batch stopped before it finished. Try again."
+        }
+    }
+
+    fn unfinished(&self) -> bool {
+        self.busy() > 0 || self.rerun_requested() || self.reembedding_is_blocked()
+    }
+
+    pub fn meetings<'a>(
+        &'a self,
+        single_file_name: Option<&'a str>,
+    ) -> impl Iterator<Item = (MeetingId, String)> + 'a {
         std::iter::once(&self.0)
             .chain(self.0["imported"].as_array().into_iter().flatten())
             .filter_map(|value| {
@@ -400,7 +508,7 @@ impl ImportOutcome {
                 Some((meeting, value))
             })
             .enumerate()
-            .map(|(index, (meeting, value))| {
+            .map(move |(index, (meeting, value))| {
                 let label = value["title"]
                     .as_str()
                     .filter(|title| !title.is_empty())
@@ -410,12 +518,66 @@ impl ImportOutcome {
                             .as_str()
                             .map(|path| file_label(Path::new(path)))
                     })
+                    .or_else(|| single_file_name.filter(|_| index == 0).map(str::to_owned))
                     .unwrap_or_else(|| format!("Meeting {}", index + 1));
                 (meeting, label)
             })
     }
 
     fn words(&self, name: &str) -> String {
+        let mut words = self.summary_words(name);
+        let copies = self.0["imported"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, entry)| entry["copied_from_managed_storage"] == true)
+            .map(|(index, entry)| {
+                entry["source_path"]
+                    .as_str()
+                    .map(|path| format!("“{}”", file_label(Path::new(path))))
+                    .unwrap_or_else(|| format!("Entry {}", index + 1))
+            })
+            .chain(
+                self.0["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|note| {
+                        // Match only the worker's fixed notice. Other notes may contain paths.
+                        let entry = note
+                            .as_str()?
+                            .strip_prefix("Entry ")?
+                            .strip_suffix(" was copied into the library from BroScribe storage.")?
+                            .parse::<usize>()
+                            .ok()?
+                            .checked_add(1)?;
+                        Some(format!("Entry {entry}"))
+                    }),
+            );
+        for entry in copies {
+            append_notice(
+                &mut words,
+                &format!(
+                    "{entry} was copied from BroScribe storage and the original stayed in place."
+                ),
+            );
+        }
+        for recovery in self.0["completed_moves"].as_array().into_iter().flatten() {
+            if recovery["source_kept_in_managed_storage"] == true {
+                let label = file_label(Path::new(recovery["source"].as_str().unwrap_or_default()));
+                append_notice(
+                    &mut words,
+                    &format!(
+                        "Finished importing “{label}”. The original stayed in BroScribe storage."
+                    ),
+                );
+            }
+        }
+        words
+    }
+
+    fn summary_words(&self, name: &str) -> String {
         let value = &self.0;
         let failures = self.failures();
         if value["already_exists"].as_bool() == Some(true) {
@@ -467,24 +629,126 @@ impl ImportOutcome {
             if !speakers.is_empty() {
                 words.push_str(&format!(" · {}", speakers.join(", ")));
             }
+            if value["copied_from_managed_storage"].as_bool() == Some(true) {
+                append_notice(
+                    &mut words,
+                    "Copied into the library from BroScribe storage.",
+                );
+            }
             if value["notes"].as_array().is_some_and(|notes| {
                 notes.iter().any(|note| {
                     note.as_str()
                         .is_some_and(|note| note.starts_with("--lang "))
                 })
             }) {
-                words.push_str(". The speech model detects the language automatically.");
+                append_notice(
+                    &mut words,
+                    "The speech model detects the language automatically.",
+                );
             }
             return words;
         }
         if let Some(resolved) = value["resolved"].as_u64() {
-            return format!("From {name}: {resolved} imported, {failures} couldn’t be read.");
+            let busy = self.busy();
+            let counts = [
+                (resolved > 0).then(|| format!("{resolved} imported")),
+                (failures > 0).then(|| format!("{failures} couldn’t be read")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
+            let counts = if counts.is_empty() {
+                String::new()
+            } else {
+                format!("{counts}. ")
+            };
+            let unavailable = self.unavailable_reembedding_meetings();
+            if !unavailable.is_empty() {
+                let mut words =
+                    format!("From {name}: {counts}{}", reembedding_advice(&unavailable));
+                if !self.reembedding_is_blocked() || busy > 0 {
+                    words.push_str(" Try again to continue with the other recordings.");
+                }
+                return words;
+            }
+            if self.needs_reembedding() {
+                // Try again is the step: the rerun re-embeds these meetings
+                // with the current speaker model and finishes the import.
+                let waiting = self.0["reembed_meetings"]
+                    .as_array()
+                    .and_then(|ids| u64::try_from(ids.len()).ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let meetings = count(waiting, "meeting uses", "meetings use");
+                return format!(
+                    "From {name}: {meetings} an older speaker model. Try again to update \
+                     their voices to the current model and finish the import."
+                );
+            }
+            if busy > 0 {
+                let meetings = count(busy, "meeting", "meetings");
+                let verb = plural(busy, "is", "are");
+                return format!(
+                    "From {name}: {counts}{meetings} {verb} still being processed. \
+                     Try again when processing finishes."
+                );
+            }
+            return match (self.rerun_requested(), counts.is_empty()) {
+                (true, _) => format!("From {name}: {counts}{}", self.rerun_reason()),
+                (false, true) => format!("Finished importing {name}."),
+                (false, false) => format!("From {name}: {}", counts.trim_end()),
+            };
         }
         if value["jobs"].is_array() || value["job_id"].is_string() {
             return format!("{name} is queued for transcription.");
         }
         format!("Finished importing {name}.")
     }
+}
+
+fn append_notice(words: &mut String, notice: &str) {
+    if !words.ends_with(['.', '!', '?', '…']) {
+        words.push('.');
+    }
+    words.push(' ');
+    words.push_str(notice);
+}
+
+fn reembedding_advice(unavailable: &[(&str, &str)]) -> String {
+    ["deleted", "no_usable_speech", "missing", ""]
+        .into_iter()
+        .filter_map(|reason| {
+            let names: Vec<_> = unavailable
+                .iter()
+                .filter(|(_, cause)| *cause == reason)
+                .map(|(name, _)| format!("“{name}”"))
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            let n = names.len() as u64;
+            let subject = plural(n, "meeting", "meetings");
+            let recording = plural(n, "recording is", "recordings are");
+            let unchanged = "These voices stay as they are.";
+            let detail = match reason {
+                "deleted" => {
+                    let deleted = plural(n, "recording was", "recordings were");
+                    format!("The {deleted} deleted. {unchanged}")
+                }
+                "no_usable_speech" => {
+                    format!("BroScribe found no speech it could use. {unchanged}")
+                }
+                "missing" => {
+                    let file = plural(n, "file back where it was", "files back where they were");
+                    format!("The {recording} missing. Put the audio {file} before running this manifest again.")
+                }
+                _ => format!("The {recording} unavailable."),
+            };
+            Some(format!("BroScribe couldn’t update voices for {subject} {}. {detail}", names.join(", ")))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub(crate) fn file_label(path: &Path) -> String {
@@ -634,6 +898,11 @@ pub struct ImportRun {
     pub path: PathBuf,
     pub status: ImportRunStatus,
     request: ImportRequest,
+    retry_consumed: bool,
+    // Activity retains unfinished runs after Meetings hides its summary.
+    summary_dismissed: bool,
+    started_at: DateTime<FixedOffset>,
+    finished_at: Option<DateTime<FixedOffset>>,
 }
 
 impl ImportRun {
@@ -647,6 +916,35 @@ impl ImportRun {
             ImportRunStatus::Done(outcome) => outcome.failures() > 0,
             _ => false,
         }
+    }
+
+    fn activity_state(&self) -> ActivityState {
+        match &self.status {
+            ImportRunStatus::Waiting => ActivityState::Queued,
+            ImportRunStatus::Running => ActivityState::Running,
+            _ if self.unfinished() => ActivityState::DoneWithProblems,
+            ImportRunStatus::Done(outcome) if outcome.failures() > 0 && outcome.has_successes() => {
+                ActivityState::DoneWithProblems
+            }
+            _ if self.failed() => ActivityState::Failed,
+            _ => ActivityState::DoneRecently,
+        }
+    }
+
+    pub(crate) fn can_retry(&self) -> bool {
+        if self.retry_consumed {
+            return false;
+        }
+        match &self.status {
+            ImportRunStatus::Done(outcome) if outcome.reembedding_is_blocked() => {
+                outcome.busy() > 0
+            }
+            _ => self.failed() || self.unfinished(),
+        }
+    }
+
+    pub(crate) fn unfinished(&self) -> bool {
+        matches!(&self.status, ImportRunStatus::Done(outcome) if outcome.unfinished())
     }
 
     pub fn words(&self) -> String {
@@ -674,6 +972,81 @@ pub struct ImportRuns {
 struct GlobalImportRuns(Entity<ImportRuns>);
 
 impl Global for GlobalImportRuns {}
+
+impl ActivityProvider for ImportRuns {
+    fn activity_items(&self) -> Vec<ActivityItem> {
+        self.runs
+            .iter()
+            .map(|run| {
+                let state = run.activity_state();
+                let mut actions = if state == ActivityState::Queued {
+                    vec![ActivityAction::app(ActivityVerb::Cancel)]
+                } else if run.can_retry() {
+                    vec![ActivityAction::app(ActivityVerb::Retry)]
+                } else {
+                    Vec::new()
+                };
+                let mut meeting = None;
+                let mut related_meetings = Vec::new();
+                if let ImportRunStatus::Done(outcome) = &run.status {
+                    let name = (!run.is_manifest()).then(|| file_label(&run.path));
+                    let mut meetings = outcome.meetings(name.as_deref());
+                    if let Some((id, title)) = meetings.next() {
+                        actions.push(ActivityAction::cli(
+                            ActivityVerb::Open,
+                            ["show", id.as_str()],
+                        ));
+                        meeting = Some(ActivityMeeting { id, title });
+                    }
+                    related_meetings.extend(meetings.map(|(id, _)| id));
+                }
+                let kind = ActivityKind::Import;
+                let running_label = if run.is_manifest() {
+                    "Importing meetings"
+                } else {
+                    "Importing a recording"
+                };
+                let label = match state {
+                    ActivityState::DoneRecently => kind.completed_label(running_label),
+                    ActivityState::Failed => "Import failed".into(),
+                    ActivityState::DoneWithProblems if run.unfinished() => {
+                        "Import unfinished".into()
+                    }
+                    ActivityState::DoneWithProblems => {
+                        "Import finished · some recordings skipped".into()
+                    }
+                    _ => running_label.into(),
+                };
+                ActivityItem {
+                    id: format!("import-sheet:{}", run.id),
+                    kind,
+                    label,
+                    meeting,
+                    state,
+                    progress: ActivityProgress {
+                        fraction: (state == ActivityState::DoneRecently).then_some(1.0),
+                        words: run.words(),
+                    },
+                    failure_attempt: None,
+                    started_at: run.started_at,
+                    actions,
+                    expires_at: run
+                        .finished_at
+                        .filter(|_| {
+                            (!run.unfinished() || !run.can_retry())
+                                && matches!(
+                                    state,
+                                    ActivityState::DoneRecently | ActivityState::DoneWithProblems
+                                )
+                        })
+                        .and_then(|time| time.checked_add_signed(RECENT_FOR)),
+                    related_meetings,
+                    import_path: Some(run.path.clone()),
+                }
+            })
+            .collect()
+    }
+}
 
 impl ImportRuns {
     /// The app-wide instance, created on first use.
@@ -704,16 +1077,15 @@ impl ImportRuns {
     }
 
     pub fn progress(&self) -> Option<(usize, usize, &ImportRun)> {
-        let active = self
-            .runs
-            .iter()
+        let visible = self.summary_runs();
+        let active = visible
+            .clone()
             .find(|run| run.status == ImportRunStatus::Running)?;
-        let finished = self
-            .runs
-            .iter()
+        let finished = visible
+            .clone()
             .filter(|run| run.status.is_finished())
             .count();
-        Some((finished + 1, self.runs.len(), active))
+        Some((finished + 1, visible.count(), active))
     }
 
     pub fn cancel_waiting(&mut self, id: Option<u64>, cx: &mut Context<Self>) {
@@ -725,18 +1097,36 @@ impl ImportRuns {
         }
     }
 
-    pub fn dismiss_finished(&mut self, cx: &mut Context<Self>) {
-        self.runs.retain(|r| !r.status.is_finished());
+    pub(crate) fn dismiss_summary(&mut self, cx: &mut Context<Self>) {
+        self.runs.retain_mut(|run| {
+            if run.unfinished() && (run.can_retry() || run.retry_consumed) {
+                run.summary_dismissed = true;
+                true
+            } else {
+                !run.status.is_finished()
+            }
+        });
         cx.notify();
     }
 
-    pub fn retry_request(&self, id: u64) -> Option<ImportRequest> {
-        self.runs
+    fn take_retry_request(&mut self, id: u64) -> Option<ImportRequest> {
+        let index = self
+            .runs
             .iter()
-            .find(|r| r.id == id && r.failed())
-            .map(|r| r.request.clone())
+            .position(|run| run.id == id && run.can_retry())?;
+        let run = &mut self.runs[index];
+        if run.activity_state() == ActivityState::Failed {
+            return Some(self.runs.remove(index).request);
+        }
+        run.retry_consumed = true;
+        Some(run.request.clone())
     }
 
+    pub(crate) fn summary_runs(&self) -> impl Iterator<Item = &ImportRun> + Clone {
+        self.runs.iter().filter(|run| !run.summary_dismissed)
+    }
+
+    #[cfg(test)]
     pub fn runs(&self) -> &[ImportRun] {
         &self.runs
     }
@@ -753,6 +1143,10 @@ impl ImportRuns {
             path: request.path.clone(),
             status: ImportRunStatus::Waiting,
             request,
+            retry_consumed: false,
+            summary_dismissed: false,
+            started_at: broscribe_core::schema::now(),
+            finished_at: None,
         });
         cx.notify();
     }
@@ -764,6 +1158,7 @@ impl ImportRuns {
             .iter_mut()
             .find(|r| r.status == ImportRunStatus::Waiting)?;
         run.status = ImportRunStatus::Running;
+        run.started_at = broscribe_core::schema::now();
         let request = run.request.clone();
         cx.notify();
         Some((run.id, request))
@@ -772,6 +1167,7 @@ impl ImportRuns {
     fn finish(&mut self, id: u64, status: ImportRunStatus, cx: &mut Context<Self>) {
         if let Some(run) = self.runs.iter_mut().find(|r| r.id == id) {
             run.status = status;
+            run.finished_at = Some(broscribe_core::schema::now());
             cx.notify();
         }
     }
@@ -787,6 +1183,20 @@ impl ImportRuns {
 }
 
 impl AppState {
+    /// Consume the original attempt and queue its replacement in the same UI turn.
+    pub(crate) fn retry_import(
+        &mut self,
+        id: u64,
+        runs: &Entity<ImportRuns>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(request) = runs.update(cx, |runs, _| runs.take_retry_request(id)) else {
+            return false;
+        };
+        self.start_imports(vec![request], runs, cx);
+        true
+    }
+
     /// Queues `requests` in `runs` and runs them one at a time as
     /// `broscribe import` children on the background executor; after each,
     /// kicks the queue worker and refreshes searches and the review count.
@@ -964,6 +1374,26 @@ impl SearchableListDelegate for ParticipantList {
         Task::ready(())
     }
 
+    fn render_item(
+        &self,
+        ix: IndexPath,
+        item: &ParticipantOption,
+        checked: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui::AnyElement> {
+        Some(crate::ui::select::option_row(
+            crate::ui::select::OptionRow {
+                label: item.label.clone(),
+                detail: item.email.clone().map(Into::into),
+                checked,
+                place: (ix.row, self.shown.len()),
+                list: "Participants".into(),
+            },
+            cx,
+        ))
+    }
+
     fn on_will_change(
         &mut self,
         selection: &mut Vec<(IndexPath, Self::Item)>,
@@ -1007,11 +1437,12 @@ pub struct ImportSheet {
     info: Option<Vec<PathInfo>>,
     path_revision: u64,
     title: Entity<InputState>,
-    date: Entity<DatePickerState>,
+    date: Entity<crate::ui::kit::DateField>,
     /// What [`Self::apply_info`] put in the title.
     prefilled_title: Option<String>,
     language: Entity<InputState>,
     language_focus: Rc<RefCell<Option<FocusHandle>>>,
+    body_scroll: gpui::ScrollHandle,
     handling: Handling,
     participants: Entity<ComboboxState<ParticipantList>>,
     errors: Vec<FieldError>,
@@ -1041,10 +1472,18 @@ impl ImportSheet {
         };
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let date = cx.new(|cx| {
-            DatePickerState::new(window, cx)
-                .date_format("%Y-%m-%d")
-                .time_precision(TimePrecision::Minute)
-                .hour_cycle(HourCycle::H23)
+            // Empty, the import takes the recording's own date (or the
+            // file's): the button says so, never a date nobody chose
+            // (round 15, R15C-3: it showed a sample timestamp).
+            crate::ui::kit::DateField::date_time(
+                "import-date",
+                "Date",
+                "Use recording or file date",
+                "%Y-%m-%d %H:%M",
+                window,
+                cx,
+            )
+            .speak_placeholder()
         });
         let participants = cx.new(|cx| {
             ComboboxState::new(ParticipantList::default(), Vec::new(), window, cx)
@@ -1089,6 +1528,7 @@ impl ImportSheet {
             prefilled_title: None,
             language,
             language_focus: Rc::default(),
+            body_scroll: gpui::ScrollHandle::new(),
             handling: default_handling,
             participants,
             errors: Vec::new(),
@@ -1253,8 +1693,7 @@ impl ImportSheet {
             date: self
                 .date
                 .read(cx)
-                .date_time()
-                .start()
+                .date_time_value(cx)
                 .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_default(),
             prefilled_title: self.prefilled_title.clone(),
@@ -1416,7 +1855,7 @@ impl ImportSheet {
                                     .child(kind),
                             ),
                     )
-                    .child(
+                    .child(ui::kit::focus_target(
                         Button::new(("remove-import-path", index))
                             .debug_selector(move || format!("remove-import-path-{index}"))
                             .xsmall()
@@ -1426,7 +1865,7 @@ impl ImportSheet {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_path(&target, window, cx)
                             })),
-                    ),
+                    )),
             );
         }
         list.children(self.field_error(Field::Paths, cx))
@@ -1492,12 +1931,22 @@ impl ImportSheet {
             |_| Combobox::new(&self.participants)
                 .placeholder("Add participants")
                 .search_placeholder("Search People or type a name or email")
-                .empty(|_, _| "No people yet. Type a name to add a participant.")
+                .empty(|_, cx| {
+                    crate::ui::select::empty_list(
+                        "Participants, no people yet".into(),
+                        "No people yet. Type a name to add a participant.",
+                        cx,
+                    )
+                })
                 .render_trigger(|_, _, _| {
-                    text_line("import-add-participants", Role::Label, "Add participants")
+                    // The toolkit's combo box takes no name: name it from
+                    // inside, after its field's label.
+                    div()
+                        .child(text_line("import-add-participants", Role::Label, "Add participants"))
+                        .child(ui::kit::name_enclosing(Role::ComboBox, "Participants"))
                 }),
             cx,
-        ).child(div().flex().flex_wrap().gap_1().children(tokens))
+        ).child(div().flex().flex_wrap().gap_1().children(tokens.into_iter().map(ui::kit::focus_target)))
     }
 }
 
@@ -1528,11 +1977,9 @@ impl Render for ImportSheet {
             "import-date-label",
             "Date",
             Some(("import-hint-date".into(), date_hint.into())),
-            |_| {
-                DatePicker::new(&self.date)
-                    .placeholder("2026-11-20 14:30")
-                    .cleanable(true)
-            },
+            // A named button that opens the calendar and time (the
+            // toolkit's picker could not be named).
+            |_| self.date.clone(),
             cx,
         )
         .children(self.field_error(Field::Date, cx));
@@ -1593,19 +2040,18 @@ impl Render for ImportSheet {
             .size_full()
             .gap_2()
             .p_4()
-            .max_w(px(640.))
+            .max_w(gpui::rems(40.))
             .child(
-                div()
-                    .id("import-sheet-body")
+                ui::kit::scroll_y("import-sheet-body")
+                    .track_scroll(&self.body_scroll)
                     .debug_selector(|| "import-sheet-body".into())
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .gap_3()
-                    .child(Button::new("import-add-files").label("Add files…").outline().self_start()
-                        .on_click(cx.listener(|this, _, window, cx| this.add_files(window, cx))))
+                    .child(ui::kit::focus_target(Button::new("import-add-files").label("Add files…").outline().self_start()
+                        .on_click(cx.listener(|this, _, window, cx| this.add_files(window, cx)))))
                     .child(paths)
                     .when(!loading && empty, |body| body.child(ui::kit::status_line(
                         "import-empty", ui::kit::StatusKind::Failed,
@@ -1667,6 +2113,55 @@ impl Render for ImportSheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broscribe_core::config::ReadingSize;
+
+    #[test]
+    fn r38_manifest_copy_notice_uses_display_number_and_omits_zero_failures() {
+        let report = ImportOutcome(serde_json::json!({
+            "resolved": 1,
+            "notes": ["Entry 0 was copied into the library from BroScribe storage."]
+        }));
+        assert_eq!(
+            report.words("Workshop.json"),
+            "From Workshop.json: 1 imported. Entry 1 was copied from BroScribe storage and the original stayed in place."
+        );
+    }
+
+    #[test]
+    fn r37_bulk_import_reports_each_cache_copy() {
+        let folder = ImportOutcome(serde_json::json!({
+            "imported": [
+                {"source_path": "/private/cache/one.wav", "copied_from_managed_storage": true},
+                {"source_path": "/private/cache/two.wav", "copied_from_managed_storage": true},
+                {"source_path": "/private/external/keep.wav"}
+            ],
+            "failed": [{"code": "invalid_input", "message": "Unreadable recording."}],
+            "completed_moves": [{"source": "/private/cache/legacy.wav", "source_kept_in_managed_storage": true}]
+        }));
+        let words = folder.words("Recordings");
+        assert!(words.contains("1 couldn’t be read"), "{words}");
+        for name in ["one.wav", "two.wav", "legacy.wav", "original stayed"] {
+            assert!(words.contains(name), "{words}");
+        }
+        assert!(
+            !words.contains("/private") && !words.contains("keep.wav"),
+            "{words}"
+        );
+
+        let manifest = ImportOutcome(serde_json::json!({
+            "resolved": 2, "busy": 1,
+            "notes": [
+                "Entry 3 was copied into the library from BroScribe storage.",
+                "Entry 7 was copied into the library from BroScribe storage.",
+                "/private/cache/never-show-this.wav"
+            ]
+        }));
+        let words = manifest.words("Meetings.json");
+        for name in ["Entry 4", "Entry 8", "original stayed"] {
+            assert!(words.contains(name), "{words}");
+        }
+        assert!(!words.contains("/private"), "{words}");
+    }
 
     fn form(paths: &[&str], info: Vec<PathInfo>) -> ImportForm {
         ImportForm {
@@ -1963,6 +2458,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn integ15_import_tab_reveals_form_controls(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.wav");
+        std::fs::write(&path, []).unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (_, visual) = crate::ui::kit::root_window(cx, 640., 460., |window, cx| {
+            cx.new(|cx| ImportSheet::new(state, vec![path], window, cx))
+        });
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            crate::ui::kit::use_text_size(visual, size);
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("Import at {size:?}"),
+                "import-sheet-body",
+                // The date and participants fields are named stops (round
+                // 14: the toolkit's controls had no name).
+                &["Add files…", "Title", "Date", "Participants", "Language"],
+            );
+        }
+    }
+
+    #[gpui::test]
     fn import_validation_and_reading_leave_focus_where_it_belongs(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("synthetic.wav");
@@ -2034,6 +2551,11 @@ mod tests {
                 );
             }
             let (active, request) = runs.start_next(cx).unwrap();
+            let activity = runs.activity_items();
+            assert_eq!(activity[0].state, ActivityState::Running);
+            assert!(activity[0].actions.is_empty());
+            assert_eq!(activity[1].state, ActivityState::Queued);
+            assert_eq!(activity[1].actions[0].verb, ActivityVerb::Cancel);
             assert_eq!(
                 runs.progress().map(|(n, total, _)| (n, total)),
                 Some((1, 4))
@@ -2053,9 +2575,324 @@ mod tests {
                 ImportRunStatus::Failed("Synthetic failure.".into()),
                 cx,
             );
-            assert_eq!(runs.retry_request(active), Some(request));
-            assert!(runs.retry_request(waiting).is_none());
+            let activity = runs.activity_items();
+            assert_eq!(activity[0].state, ActivityState::Failed);
+            assert_eq!(activity[0].actions[0].verb, ActivityVerb::Retry);
+            assert_eq!(runs.take_retry_request(active), Some(request));
+            assert!(runs.take_retry_request(active).is_none());
+            assert!(runs.take_retry_request(waiting).is_none());
         });
+    }
+
+    #[gpui::test]
+    fn partial_folder_import_keeps_open_after_consuming_retry(cx: &mut gpui::TestAppContext) {
+        let runs = cx.update(ImportRuns::global);
+        runs.update(cx, |runs, cx| {
+            runs.add(
+                ImportRequest {
+                    path: "synthetic-folder".into(),
+                    handling: Handling::Copy,
+                    title: None,
+                    date: None,
+                    language: None,
+                    participants: Vec::new(),
+                    manifest: false,
+                },
+                cx,
+            );
+            let (id, request) = runs.start_next(cx).unwrap();
+            let meeting = MeetingId::random();
+            runs.finish(
+                id,
+                ImportRunStatus::Done(ImportOutcome(serde_json::json!({
+                    "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
+                    "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
+                }))),
+                cx,
+            );
+            let items = runs.activity_items();
+            let item = &items[0];
+            assert_eq!(item.state, ActivityState::DoneWithProblems);
+            assert_eq!(item.label, "Import finished · some recordings skipped");
+            assert_eq!(item.meeting.as_ref().unwrap().id, meeting);
+            assert_eq!(item.actions[0].verb, ActivityVerb::Retry);
+            assert_eq!(item.actions[1].verb, ActivityVerb::Open);
+            assert_eq!(runs.take_retry_request(id), Some(request));
+            assert!(runs.take_retry_request(id).is_none());
+            let items = runs.activity_items();
+            assert_eq!(items[0].state, ActivityState::DoneWithProblems);
+            assert_eq!(items[0].actions.len(), 1);
+            assert_eq!(items[0].actions[0].verb, ActivityVerb::Open);
+        });
+    }
+
+    #[gpui::test]
+    fn production_manifest_report_uses_resolved_count_without_inventing_open_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_pipeline::batch::{BatchSummary, MeetingFailure};
+
+        let runs = cx.update(ImportRuns::global);
+        runs.update(cx, |runs, cx| {
+            for (resolved, expected) in [
+                (0, ActivityState::Failed),
+                (1, ActivityState::DoneWithProblems),
+            ] {
+                runs.add(
+                    ImportRequest {
+                        path: "synthetic.json".into(),
+                        handling: Handling::Copy,
+                        title: None,
+                        date: None,
+                        language: None,
+                        participants: Vec::new(),
+                        manifest: true,
+                    },
+                    cx,
+                );
+                let (id, _) = runs.start_next(cx).unwrap();
+                let report = BatchSummary {
+                    meetings: resolved + 1,
+                    resolved,
+                    failed: vec![MeetingFailure {
+                        index: 0,
+                        source_id: None,
+                        audio_path: "synthetic.wav".into(),
+                        code: "decode",
+                        message: "Synthetic unreadable audio".into(),
+                    }],
+                    ..Default::default()
+                };
+                runs.finish(
+                    id,
+                    ImportRunStatus::Done(ImportOutcome(serde_json::to_value(report).unwrap())),
+                    cx,
+                );
+                let items = runs.activity_items();
+                let item = items.last().unwrap();
+                assert_eq!(item.state, expected);
+                assert_eq!(item.actions, [ActivityAction::app(ActivityVerb::Retry)]);
+                assert!(item.meeting.is_none() && item.related_meetings.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn a_rerun_with_no_results_explains_the_reason_without_zero_counts() {
+        let report = ImportOutcome(serde_json::json!({
+            "resolved": 0,
+            "rerun_requested": true,
+            "notes": ["job synthetic: hints changed in another manifest"]
+        }));
+        assert_eq!(
+            report.words("synthetic.json"),
+            "From synthetic.json: The voice information used by this import changed. Try again."
+        );
+    }
+
+    #[gpui::test]
+    fn a_busy_production_manifest_report_is_unfinished_and_can_be_retried(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use broscribe_pipeline::batch::BatchSummary;
+
+        let runs = cx.update(ImportRuns::global);
+        runs.update(cx, |runs, cx| {
+            for (resolved, busy, processing) in [
+                (0, 1, "1 meeting is still being processed."),
+                (1, 2, "1 imported. 2 meetings are still being processed."),
+            ] {
+                let request = ImportRequest {
+                    path: "synthetic.json".into(),
+                    handling: Handling::Copy,
+                    title: None,
+                    date: None,
+                    language: None,
+                    participants: Vec::new(),
+                    manifest: true,
+                };
+                runs.add(request.clone(), cx);
+                let (id, _) = runs.start_next(cx).unwrap();
+                let report = BatchSummary {
+                    meetings: resolved + busy,
+                    resolved,
+                    busy,
+                    notes: vec![format!(
+                        "{busy} meeting(s) of this batch are still being analyzed by another process; \
+                         enrollment waits for every meeting of the batch: run it again later"
+                    )],
+                    ..Default::default()
+                };
+                runs.finish(
+                    id,
+                    ImportRunStatus::Done(ImportOutcome(serde_json::to_value(report).unwrap())),
+                    cx,
+                );
+                let items = runs.activity_items();
+                let item = items.last().unwrap();
+                assert_eq!(item.state, ActivityState::DoneWithProblems);
+                assert_eq!(item.label, "Import unfinished");
+                assert_eq!(
+                    item.progress.words,
+                    format!(
+                        "From synthetic.json: {processing} Try again when processing finishes."
+                    )
+                );
+                assert_eq!(item.actions, [ActivityAction::app(ActivityVerb::Retry)]);
+                assert!(item.expires_at.is_none());
+                assert_eq!(runs.take_retry_request(id), Some(request));
+                assert!(runs.take_retry_request(id).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn missing_reembedding_audio_does_not_offer_the_same_retry() {
+        let outcome = ImportOutcome(serde_json::json!({
+            "resolved": 0,
+            "rerun_requested": true,
+            "retry_reason": "reembed_meetings",
+            "reembed_meetings": ["m-0abcde"],
+            "notes": ["meeting m-0abcde still has speaker centroids of old, not new: its recording is not available to re-embed, so it was not resolved"],
+        }));
+        assert!(outcome.unfinished());
+        let words = outcome.words("synthetic.json");
+        assert!(words.contains("recording is unavailable"), "{words}");
+        assert!(!words.contains("Try again"), "{words}");
+    }
+
+    #[test]
+    fn r24_manifest_advice_names_the_meetings_for_each_reason() {
+        let mut outcome = ImportOutcome(serde_json::json!({
+            "resolved": 0,
+            "retry_reason": "reembed_unavailable",
+            "reembed_unavailable": [
+                {"meeting_id": "m-000001", "title": "Synthetic planning", "reason": "deleted"},
+                {"meeting_id": "m-000002", "title": "Synthetic test call", "reason": "no_usable_speech"}
+            ]
+        }));
+        let words = outcome.words("synthetic.json");
+        assert!(
+            words.contains("“Synthetic planning”. The recording was deleted."),
+            "{words}"
+        );
+        assert!(
+            words.contains("“Synthetic test call”. BroScribe found no speech"),
+            "{words}"
+        );
+        assert!(!words.contains("Put the audio file back"), "{words}");
+
+        outcome.0["reembed_unavailable"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "meeting_id": "m-000003", "title": "Synthetic interview", "reason": "missing"
+            }));
+        let words = outcome.words("synthetic.json");
+        assert!(
+            words.contains(
+                "“Synthetic interview”. The recording is missing. Put the audio file back"
+            ),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn structured_unavailable_recordings_name_the_meetings_and_retry_only_when_useful() {
+        for can_retry in [false, true] {
+            let path = PathBuf::from("synthetic.json");
+            let run = ImportRun {
+                id: 1,
+                path: path.clone(),
+                status: ImportRunStatus::Done(ImportOutcome(serde_json::json!({
+                    "resolved": 0,
+                    "retry_reason": if can_retry { "reembed_meetings" } else { "reembed_unavailable" },
+                    "rerun_requested": can_retry,
+                    "reembed_unavailable": [{ "meeting_id": "m-0abcde", "title": "Synthetic planning" }],
+                    "reembed_meetings": if can_retry { vec!["m-0abcee"] } else { Vec::new() },
+                }))),
+                request: ImportRequest {
+                    path,
+                    handling: Handling::Copy,
+                    title: None,
+                    date: None,
+                    language: None,
+                    participants: Vec::new(),
+                    manifest: true,
+                },
+                retry_consumed: false,
+                summary_dismissed: false,
+                started_at: broscribe_core::schema::now(),
+                finished_at: Some(broscribe_core::schema::now()),
+            };
+            assert!(run.unfinished());
+            assert_eq!(run.can_retry(), can_retry);
+            let mut runs = ImportRuns {
+                runs: vec![run],
+                ..Default::default()
+            };
+            let activity = runs.activity_items().pop().unwrap();
+            assert_eq!(activity.label, "Import unfinished");
+            assert!(activity.progress.words.contains("Synthetic planning"));
+            assert!(activity.progress.words.contains("recording is unavailable"));
+            assert_eq!(activity.progress.words.contains("Try again"), can_retry);
+            assert_eq!(
+                activity
+                    .actions
+                    .contains(&ActivityAction::app(ActivityVerb::Retry)),
+                can_retry
+            );
+            assert_eq!(runs.take_retry_request(1).is_some(), can_retry);
+        }
+    }
+
+    #[test]
+    fn reembedding_prerequisite_classifies_a_manifest_as_unfinished() {
+        use broscribe_pipeline::batch::{BatchRetryReason, BatchSummary};
+
+        let result = BatchSummary {
+            meetings: 1,
+            rerun_requested: true,
+            retry_reason: Some(BatchRetryReason::ReembedMeetings),
+            reembed_meetings: vec![broscribe_core::MeetingId::parse("m-0abcde").unwrap()],
+            ..Default::default()
+        };
+        let path = PathBuf::from("synthetic.json");
+        let run = ImportRun {
+            id: 1,
+            path: path.clone(),
+            status: ImportRunStatus::Done(ImportOutcome(serde_json::to_value(result).unwrap())),
+            request: ImportRequest {
+                path,
+                handling: Handling::Copy,
+                title: None,
+                date: None,
+                language: None,
+                participants: Vec::new(),
+                manifest: true,
+            },
+            retry_consumed: false,
+            summary_dismissed: true,
+            started_at: broscribe_core::schema::now(),
+            finished_at: Some(broscribe_core::schema::now()),
+        };
+        assert!(run.can_retry());
+        let runs = ImportRuns {
+            runs: vec![run],
+            ..Default::default()
+        };
+        let activity = runs.activity_items().pop().unwrap();
+        assert_eq!(activity.label, "Import unfinished");
+        assert!(
+            activity.progress.words.ends_with(
+                "1 meeting uses an older speaker model. Try again to update their voices \
+                     to the current model and finish the import."
+            ),
+            "{}",
+            activity.progress.words
+        );
+        assert_eq!(activity.actions, [ActivityAction::app(ActivityVerb::Retry)]);
+        assert!(activity.expires_at.is_none());
     }
 
     #[gpui::test]
@@ -2107,6 +2944,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn r26_import_details_show_the_full_guidance_at_largest(cx: &mut gpui::TestAppContext) {
+        use crate::ui::kit;
+        use crate::views::library::LibraryView;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = crate::views::person_picker::fixtures::state(cx, dir.path());
+        let (view, visual) = kit::root_window(cx, 1440., 900., |window, cx| {
+            cx.new(|cx| LibraryView::new(state, window, cx))
+        });
+        kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        let runs = visual.update(|_, cx| ImportRuns::global(cx));
+        let id = runs.update(visual, |runs, cx| {
+            runs.add(
+                ImportRequest {
+                    path: "synthetic-mixed.json".into(),
+                    handling: Handling::Copy,
+                    language: None,
+                    title: None,
+                    date: None,
+                    participants: Vec::new(),
+                    manifest: true,
+                },
+                cx,
+            );
+            let id = runs.start_next(cx).unwrap().0;
+            runs.finish(id, ImportRunStatus::Done(ImportOutcome(serde_json::json!({
+                "resolved": 0,
+                "retry_reason": "reembed_unavailable",
+                "reembed_unavailable": [
+                    {"meeting_id": "m-000001", "title": "Synthetic deleted audio", "reason": "deleted"},
+                    {"meeting_id": "m-000002", "title": "Synthetic no speech", "reason": "no_usable_speech"},
+                    {"meeting_id": "m-000003", "title": "Synthetic missing audio", "reason": "missing"}
+                ]
+            }))), cx);
+            id
+        });
+        view.update_in(visual, |lib, window, cx| lib.focus_imports(window, cx));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.read(tree.find(&format!("library-import-{id}")))
+                    .1
+                    .ends_with("before running this manifest again.")
+            );
+        });
+        let imports = visual.debug_bounds("library-imports").unwrap();
+        let guidance = visual.debug_bounds("library-import-run-status").unwrap();
+        assert!(
+            guidance.bottom() <= imports.bottom(),
+            "guidance {guidance:?} is clipped by {imports:?}"
+        );
+    }
+
+    #[gpui::test]
     fn import_status_collapses_details_and_binds_actions_to_each_run(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2116,7 +3007,7 @@ mod tests {
         let (lib, visual) =
             cx.add_window_view(|window, cx| LibraryView::new(state.clone(), window, cx));
         let runs = visual.update(|_, cx| ImportRuns::global(cx));
-        let (active, failed) = runs.update(visual, |runs, cx| {
+        let (active, failed, waiting) = runs.update(visual, |runs, cx| {
             for name in ["success.wav", "failure.wav", "waiting.wav"] {
                 runs.add(
                     ImportRequest {
@@ -2131,7 +3022,11 @@ mod tests {
                     cx,
                 );
             }
-            (runs.start_next(cx).unwrap().0, runs.runs()[1].id)
+            (
+                runs.start_next(cx).unwrap().0,
+                runs.runs()[1].id,
+                runs.runs()[2].id,
+            )
         });
         visual.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
@@ -2143,12 +3038,21 @@ mod tests {
                 tree.read(tree.find("library-import-progress")).1,
                 "Imports: 0 of 3 finished"
             );
-            assert!(tree.all(&format!("library-import-{active}")).is_empty());
+            assert_eq!(
+                tree.read(tree.find(&format!("library-import-{active}"))).1,
+                "Importing and transcribing success.wav…"
+            );
             assert!(
                 tree.read(tree.find("library-import-wait"))
                     .1
                     .contains("several minutes")
             );
+        });
+        let details = visual.debug_bounds("library-import-details").unwrap();
+        visual.simulate_click(details.center(), Default::default());
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all(&format!("library-import-{active}")).is_empty());
         });
         lib.update_in(visual, |lib, window, cx| lib.focus_imports(window, cx));
         visual.update(|window, cx| {
@@ -2157,6 +3061,12 @@ mod tests {
                 tree.read(tree.find(&format!("library-import-{active}"))).1,
                 "Importing and transcribing success.wav…"
             );
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let name =
+                tree.assert_button_label(&format!("import-cancel-waiting-{waiting}"), "Cancel");
+            assert_eq!(name.name, "Cancel import of waiting.wav");
         });
         runs.update(visual, |runs, cx| {
             runs.finish(
@@ -2181,21 +3091,20 @@ mod tests {
                 "Imported 1 of 2 · 1 failed"
             );
             assert!(tree.all("library-import-progress").is_empty());
-            assert_eq!(
-                tree.read(tree.find(&format!("import-open-{active}"))).1,
-                "Open meeting imported from success.wav"
-            );
-            assert_eq!(
-                tree.read(tree.find(&format!("import-retry-{failed}"))).1,
-                "Try importing failure.wav again"
-            );
+            let open = tree.assert_button_label(&format!("import-open-{active}"), "Open meeting");
+            assert_eq!(open.name, "Open meeting success.wav");
+            assert_eq!(open.description, "Imported from success.wav");
+            let retry = tree.assert_button_label(&format!("import-retry-{failed}"), "Try again");
+            assert_eq!(retry.name, "Try again importing failure.wav");
+            assert_eq!(retry.description, "Retry importing failure.wav");
         });
         let opened = Rc::new(RefCell::new(None));
         let observed = opened.clone();
         let _subscription = visual.update(|_, cx| {
             cx.subscribe(&lib, move |_, event: &LibraryEvent, _| {
-                let LibraryEvent::SelectMeeting { id, .. } = event;
-                *observed.borrow_mut() = Some(id.clone());
+                if let LibraryEvent::SelectMeeting { id, .. } = event {
+                    *observed.borrow_mut() = Some(id.clone());
+                }
             })
         });
         let open = visual.debug_bounds("import-open-meeting").unwrap();
@@ -2208,6 +3117,27 @@ mod tests {
                 .iter()
                 .any(|run| run.id != failed && run.path == Path::new("failure.wav"))
         }));
+        runs.update(visual, |runs, cx| {
+            runs.finish(
+                active,
+                ImportRunStatus::Done(ImportOutcome(serde_json::json!({
+                    "imported": [
+                        {"meeting_id": fixture.meeting.as_str()},
+                        {"meeting_id": "m-ff2211"}
+                    ]
+                }))),
+                cx,
+            );
+        });
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let open =
+                tree.assert_button_label(&format!("import-open-many-{active}"), "Open meeting…");
+            assert_eq!(
+                open.description,
+                "Choose a meeting imported from success.wav"
+            );
+        });
     }
 
     #[test]
@@ -2511,13 +3441,39 @@ mod tests {
     }
 
     #[test]
+    fn import_outcome_joins_optional_notices_with_one_period() {
+        let copied = "Copied into the library from BroScribe storage.";
+        let automatic = "The speech model detects the language automatically.";
+        for (copy_notice, language_notice, expected) in [
+            (false, false, "Imported “Standup”".to_owned()),
+            (true, false, format!("Imported “Standup”. {copied}")),
+            (false, true, format!("Imported “Standup”. {automatic}")),
+            (
+                true,
+                true,
+                format!("Imported “Standup”. {copied} {automatic}"),
+            ),
+        ] {
+            let outcome = ImportOutcome(serde_json::json!({
+                "meeting_id": "m-00000a", "title": "Standup",
+                "copied_from_managed_storage": copy_notice,
+                "notes": if language_notice { vec!["--lang en has no effect"] } else { vec![] },
+            }));
+            assert_eq!(outcome.words("standup.wav"), expected);
+        }
+    }
+
+    #[test]
     fn import_outcomes_keep_meeting_ids_off_screen_and_keep_them_for_open() {
         let success = ImportOutcome(serde_json::json!({
             "meeting_id": "m-00000a", "title": "Synthetic standup",
             "duration_s": 420, "speakers": 3, "auto_named": 2,
             "notes": ["--lang en has no effect on recognition"]
         }));
-        assert_eq!(success.meetings().next().unwrap().0.as_str(), "m-00000a");
+        assert_eq!(
+            success.meetings(None).next().unwrap().0.as_str(),
+            "m-00000a"
+        );
         assert_eq!(
             success.words("standup.wav"),
             "Imported “Synthetic standup” · 7 min · 2 speakers named automatically, 1 needs a name. The speech model detects the language automatically."
@@ -2531,8 +3487,8 @@ mod tests {
             "standup.wav is already in the library."
         );
         assert_eq!(
-            existing.meetings().next().map(|(id, _)| id),
-            success.meetings().next().map(|(id, _)| id)
+            existing.meetings(None).next().map(|(id, _)| id),
+            success.meetings(None).next().map(|(id, _)| id)
         );
         let folder = ImportOutcome(serde_json::json!({
             "imported": [
@@ -2549,7 +3505,7 @@ mod tests {
         );
         assert_eq!(
             folder
-                .meetings()
+                .meetings(None)
                 .map(|(id, title)| (id.to_string(), title))
                 .collect::<Vec<_>>(),
             [
@@ -2637,6 +3593,61 @@ mod tests {
         );
     }
 
+    /// Round 15, council (R15C-3): the empty Date button showed a sample
+    /// timestamp (2026-11-20 14:30) in the style of a chosen date, while
+    /// the import would use the recording's own date. Empty, it says what
+    /// happens; a time shows only once the person chooses one.
+    #[gpui::test]
+    fn r15_the_empty_date_says_the_recording_date_is_used(cx: &mut gpui::TestAppContext) {
+        use broscribe_core::Library;
+        use broscribe_core::config::Config;
+        use broscribe_platform::fakes::FakePaths;
+        use broscribe_platform::resolve_paths;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic call.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+        let library = Library::open(dir.path().join("lib")).unwrap();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init(
+                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+                    Config::default(),
+                    library,
+                    dir.path().join("no-such-cli"),
+                ),
+                cx,
+            )
+        });
+        let (sheet, visual) = crate::ui::kit::root_window(cx, 1200., 900., |window, cx| {
+            cx.new(|cx| ImportSheet::new(state.clone(), vec![file.clone()], window, cx))
+        });
+        // The button's accessible name, and the label it draws.
+        let read = |visual: &mut gpui::VisualTestContext| {
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let name = tree.nodes[tree.find("import-date-button")].name.clone();
+                let drawn = sheet.read(cx).date.read(cx).shown_label(cx).to_string();
+                (name, drawn)
+            })
+        };
+        let (name, drawn) = read(visual);
+        assert_eq!(name, "Date, Use recording or file date");
+        assert_eq!(drawn, "Use recording or file date");
+        let picked = NaiveDate::from_ymd_opt(2026, 11, 13)
+            .unwrap()
+            .and_hms_opt(8, 5, 0)
+            .unwrap();
+        sheet.update_in(visual, |sheet, window, cx| {
+            sheet.date.update(cx, |picker, cx| {
+                picker.set_date_time(Some(picked), window, cx)
+            });
+        });
+        let (name, drawn) = read(visual);
+        assert_eq!(name, "Date, 2026-11-13 08:05");
+        assert_eq!(drawn, "2026-11-13 08:05");
+    }
+
     #[gpui::test]
     fn sheet_sends_only_edited_title_and_date(cx: &mut gpui::TestAppContext) {
         use broscribe_core::Library;
@@ -2684,11 +3695,7 @@ mod tests {
                     .and_hms_opt(8, 5, 0)
                     .unwrap();
                 sheet.date.update(cx, |picker, cx| {
-                    picker.set_date_time(
-                        gpui::component::date_picker::DateTime::Single(Some(picked)),
-                        window,
-                        cx,
-                    )
+                    picker.set_date_time(Some(picked), window, cx)
                 });
                 assert_eq!(
                     sheet.form(cx).validate().unwrap()[0].date.as_deref(),

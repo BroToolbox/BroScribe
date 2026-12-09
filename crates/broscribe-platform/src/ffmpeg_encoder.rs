@@ -156,6 +156,11 @@ impl AudioEncoder for FfmpegEncoder {
         "m4a"
     }
 
+    fn scratch_dir(&self, out: &Path) -> Option<PathBuf> {
+        let key = broscribe_core::schema::sha256_hex(out.file_name()?.as_encoded_bytes());
+        Some(out.with_file_name(format!(".broscribe-encode-{key}")))
+    }
+
     fn encode(
         &self,
         out: &Path,
@@ -171,7 +176,10 @@ impl AudioEncoder for FfmpegEncoder {
                 "tracks, sample rate and bit rate must be nonzero".into(),
             ));
         }
-        let work = work_dir(out)?;
+        let scratch = self
+            .scratch_dir(out)
+            .ok_or_else(|| Error::InvalidInput("missing AAC output name".into()))?;
+        let work = work_dir(&scratch)?;
         let mut parts = Vec::with_capacity(tracks.len());
         let mut encoded = Vec::with_capacity(tracks.len());
         for (i, track) in tracks.iter_mut().enumerate() {
@@ -188,28 +196,25 @@ impl AudioEncoder for FfmpegEncoder {
         self.mux(ffmpeg, &parts, &titles, &muxed)?;
         enable_all_tracks(&muxed)?;
         // Publish only the complete file; never replace a concurrent output.
-        tempfile::TempPath::try_from_path(&muxed)
+        let mut file = File::open(&muxed).map_err(|e| Error::io_at(&muxed, e))?;
+        let published = tempfile::TempPath::try_from_path(&muxed)
             .map_err(|e| Error::io_at(&muxed, e))?
             .persist_noclobber(out)
-            .map_err(|e| {
-                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                    Error::AlreadyExists(out.display().to_string())
-                } else {
-                    Error::io_at(out, e.error)
-                }
-            })?;
+            .map_err(|e| e.error);
+        broscribe_core::fsutil::publish_new_file(out, &mut file, published)?;
         Ok(encoded)
     }
 }
 
-/// A private scratch folder next to `out` (same volume, removed afterwards).
-fn work_dir(out: &Path) -> Result<tempfile::TempDir> {
-    let parent = out
+/// Creates the reserved directory exclusively on the output's volume.
+fn work_dir(path: &Path) -> Result<tempfile::TempDir> {
+    let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     tempfile::Builder::new()
-        .prefix(".broscribe-encode-")
+        .prefix(path.file_name().expect("scratch directory name"))
+        .rand_bytes(0)
         .tempdir_in(parent)
         .map_err(|e| Error::io_at(parent, e))
 }
@@ -247,7 +252,7 @@ pub fn enable_all_tracks(path: &Path) -> Result<usize> {
     let tracks = patch_moov(&mut moov).ok_or_else(|| bad_mp4(path))?;
     file.seek(SeekFrom::Start(moov_start))
         .and_then(|_| file.write_all(&moov))
-        .and_then(|_| file.sync_all())
+        .and_then(|_| broscribe_core::fsutil::sync_file(&file))
         .map_err(|e| Error::io_at(path, e))?;
     Ok(tracks)
 }

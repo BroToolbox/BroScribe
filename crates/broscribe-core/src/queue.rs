@@ -51,7 +51,7 @@
 //!   `source_id` in `meeting.json`), not only by queue keys: the queue may have
 //!   been cleaned or deleted while the meetings remain.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -66,6 +66,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde::{Deserialize, Serialize};
 
+use crate::ledger::{RecordingReferences, ReferenceProtection};
 use crate::library::{Library, WriteTx};
 use crate::lock::{LockGuard, QueueLock};
 use crate::process::ProcessProbe;
@@ -79,6 +80,13 @@ pub const JOB_JSON: &str = "job.json";
 /// this many times. Plain claims do not count: manifest batches claim each
 /// job once per phase.
 pub const MAX_ATTEMPTS: u32 = 3;
+
+/// How long a move whose files could not be checked waits before an
+/// automatic run takes it again ([`LeaseHandle::defer_move_recovery`]): the
+/// blocked check spends no attempt, so without a deadline a scheduler would
+/// relaunch it at once. An explicit recovery
+/// ([`Queue::claim_move_recovery`]) does not wait.
+pub const MOVE_RECOVERY_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// Queue kind of LLM enrichment jobs; the key is the meeting ID.
 pub const ENRICH_KIND: &str = "enrich";
@@ -126,7 +134,7 @@ fn generation_run(kind: &str) -> Option<String> {
 }
 
 /// Lease token a revoked job keeps: matches no holder.
-const REVOKED_TOKEN: &str = "revoked";
+pub(crate) const REVOKED_TOKEN: &str = "revoked";
 
 /// The key of the template job of `(meeting, template_id)`: one
 /// reservation per meeting and template.
@@ -294,10 +302,12 @@ impl Lease {
 }
 
 /// What [`LeaseHandle::update_in`] does to the job's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
     /// The job is complete (`done`).
     Done,
+    /// Record a failure under the same writer lock that checked the job input.
+    Fail { error: String, terminal: bool },
     /// More work remains: `queued` again at the end of the queue, not to be
     /// claimed before `not_before` when set.
     Requeue {
@@ -313,6 +323,9 @@ pub struct Job {
     /// Dedupe key within `kind`, e.g. a SHA-256 or a manifest `source_id`.
     pub key: String,
     pub input: serde_json::Value,
+    /// Profile that scheduled or adopted this work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
     pub state: JobState,
     #[serde(default)]
     pub lease: Option<Lease>,
@@ -326,6 +339,9 @@ pub struct Job {
     #[serde(default)]
     pub error: Option<String>,
     pub created_at: DateTime<FixedOffset>,
+    /// First claim of this request. Older records fall back to creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<FixedOffset>>,
     pub updated_at: DateTime<FixedOffset>,
     /// Changes on each new generation, even when its reservation ID is reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,9 +357,63 @@ pub struct Job {
     /// [`Next::Requeue`]). Any new request clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<DateTime<FixedOffset>>,
+    /// Written when this version creates or restarts a job; jobs created by
+    /// older versions lack it and keep any staged audio frozen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned_staging: bool,
+    /// Direct child files created in this job folder by this version, with
+    /// their content marks. Cleanup removes only listed, matching children.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owned_files: BTreeMap<String, crate::ledger::Mark>,
+    /// The identity of each stage file this version created exclusively,
+    /// recorded right after creating it: a later attempt can prove a copy
+    /// killed before it was marked is this version's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_ids: BTreeMap<String, crate::cleanup::FileIdentity>,
+    /// Lease token of the attempt that last started a Move in this job
+    /// folder ([`LeaseHandle::begin_move`]); its journal carries the same
+    /// stamp, so recovery acts only on the job's own Move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_attempt: Option<String>,
+    /// Files omitted or kept by the recording pass that saved the meeting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_recovery: Vec<crate::cleanup::LeftItem>,
 }
 
 impl Job {
+    /// The journal named by a record job whose key and input agree.
+    pub fn recording_journal(&self, session: &str) -> Option<&Path> {
+        recording_journal(&self.kind, &self.key, &self.input, session)
+    }
+
+    pub fn matches_recording_journal(&self, session: &str, dir: &Path) -> bool {
+        self.recording_journal(session)
+            .is_some_and(|path| fsutil::stable_path(path) == fsutil::stable_path(dir))
+    }
+
+    /// Identifies a stored failure across lease renewals and release. New
+    /// requests reset the start time and generation runs get a fresh token.
+    pub fn failure_attempt(&self) -> Option<String> {
+        (self.state == JobState::Failed).then(|| {
+            format!(
+                "queue:{}:{}:{}",
+                self.generation_run.as_deref().unwrap_or_default(),
+                self.started_at.unwrap_or(self.created_at).to_rfc3339(),
+                self.attempts,
+            )
+        })
+    }
+
+    /// The failure this run left, if the stored request still matches the
+    /// one the worker picked and has a new failure to report.
+    pub fn failure_attempt_after(&self, picked: &Self) -> Option<String> {
+        if self.generation_run != picked.generation_run {
+            return None;
+        }
+        let failure = self.failure_attempt()?;
+        (picked.failure_attempt().as_ref() != Some(&failure)).then_some(failure)
+    }
+
     /// The saved meeting a job explicitly targets, when it has one.
     pub fn meeting_id(&self) -> Option<MeetingId> {
         MeetingId::parse(self.input.get("meeting_id")?.as_str()?).ok()
@@ -351,7 +421,10 @@ impl Job {
 
     /// Whether the job still keeps its file ([`Self::keeps`]).
     pub fn keeps_file(&self) -> bool {
-        self.keeps.as_deref().is_some_and(Path::exists)
+        // A kept file that cannot be looked at may still be the only copy.
+        self.keeps
+            .as_deref()
+            .is_some_and(crate::cleanup::present_or_unknown)
     }
 
     /// A job a user is waiting on in a terminal (`"interactive": true` in its
@@ -380,7 +453,7 @@ impl Job {
 
     /// [`Self::is_claimable`] whatever the time: not `done`, not failed for
     /// good and not keeping the user's file.
-    fn claimable_state(&self) -> bool {
+    pub fn claimable_state(&self) -> bool {
         match self.state {
             JobState::Done => false,
             JobState::Failed if self.attempts >= MAX_ATTEMPTS || self.is_interactive() => false,
@@ -495,7 +568,7 @@ impl QueueSnapshot {
     /// taken now when a claim would accept it ([`Job::is_claimable`]: a
     /// `failed` job with attempts left included, a job failed for good or
     /// an interrupted interactive run never), no live process holds its
-    /// lease ([`Lease::is_held`]), its `not_before` has come and, once an
+    /// lease ([`crate::cleanup::Holder::live`]), its `not_before` has come and, once an
     /// attempt was spent, `retry_delay(attempts)` has passed since its last
     /// update. The others give [`PendingWork::wake_at`].
     pub fn pending_work(
@@ -505,15 +578,18 @@ impl QueueSnapshot {
     ) -> PendingWork {
         let mut out = PendingWork::default();
         for job in &self.jobs {
-            if exhausted(job, self.at, self.stale_after, probe) {
+            let holder =
+                crate::cleanup::Holder::of(job.lease.as_ref(), self.at, self.stale_after, probe);
+            if exhausted(job, holder) {
                 out.exhausted.push(job.id.clone());
                 continue;
             }
-            if job
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.is_held(self.at, self.stale_after, probe))
-            {
+            if holder.live() {
+                if !holder.running()
+                    && let Some(recheck) = self.at.checked_add_signed(TimeDelta::seconds(5))
+                {
+                    out.wake_at = Some(out.wake_at.map_or(recheck, |w| w.min(recheck)));
+                }
                 continue;
             }
             match job.due_at(self.at, retry_delay) {
@@ -624,6 +700,12 @@ pub enum PruneKeep {
     /// staged source, import hints, a recording's meeting ID): the import,
     /// deletion or discard that owns them removes them.
     HoldsFiles,
+    /// A saved meeting still uses a file in the job folder.
+    Shared,
+    /// Created by an older version of BroScribe and holds files that stay frozen.
+    LegacyAudio,
+    /// Restore access to the unreadable meeting records before removing the folder.
+    RestoreMeeting,
     /// Updated more recently than [`PruneCriteria::min_age`].
     TooRecent,
     /// The record cannot be read, so its owner and state are unknown;
@@ -631,6 +713,15 @@ pub enum PruneKeep {
     Unreadable,
     /// A folder without a record that is not empty: unknown owner.
     NoRecord,
+}
+
+impl From<ReferenceProtection> for PruneKeep {
+    fn from(protection: ReferenceProtection) -> Self {
+        match protection {
+            ReferenceProtection::Shared => Self::Shared,
+            ReferenceProtection::RestoreMeeting => Self::RestoreMeeting,
+        }
+    }
 }
 
 /// One job folder [`Queue::prune`] removed (or would remove).
@@ -687,6 +778,20 @@ pub struct Queue {
     /// of host scheduling. Production has neither this field nor its lock.
     #[cfg(test)]
     lease_clock: Option<Arc<std::sync::Mutex<DateTime<FixedOffset>>>>,
+}
+
+/// A finished job folder kept during cleanup, with why it stayed in place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KeptJobFolder {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// Result of removing finished job folders of one kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinishedCleanup {
+    pub removed: usize,
+    pub kept: Vec<KeptJobFolder>,
 }
 
 impl Queue {
@@ -768,15 +873,22 @@ impl Queue {
         self.dir.join(id.as_str())
     }
 
+    /// The library this queue belongs to.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Adds a job for `(kind, key)`, restarting failed work with fresh input
-    /// and attempts. Other existing jobs are returned unchanged.
+    /// and attempts. A playback request means the caller needs a usable cache,
+    /// so completed playback work can also be queued again.
     pub fn enqueue(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         kind: &str,
         key: &str,
         input: serde_json::Value,
     ) -> Result<JobId> {
+        reject_generic_vectors(kind)?;
         if kind.is_empty() {
             return Err(Error::InvalidInput("job kind must not be empty".into()));
         }
@@ -784,13 +896,36 @@ impl Queue {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         match self.existing(&id, kind, key)? {
             Some(mut job) => {
-                if job.state == JobState::Failed {
+                let rebuild = kind == PLAYBACK_KIND && job.state == JobState::Done;
+                if job.state != JobState::Done || rebuild {
+                    require_job_profile(tx.library(), &job)?;
+                }
+                if job.state == JobState::Failed || rebuild {
+                    job.profile = tx.library().job_profile().map(str::to_owned);
                     self.restart_job(&mut job, input)?;
                 }
                 Ok(id)
             }
-            None => self.create_job(id, kind, key, input),
+            None => self.create_job(id, kind, key, input, tx.library()),
         }
+    }
+
+    /// Queue voice learning with the transcript that authorized its
+    /// follow-ups. A claim must never supply a missing revision itself.
+    pub fn enqueue_confirmation(
+        &self,
+        tx: &mut WriteTx<'_>,
+        key: &str,
+        mut input: serde_json::Value,
+        revision: &crate::publication::TranscriptRevision,
+    ) -> Result<JobId> {
+        input["publication_revision"] = serde_json::to_value(revision).map_err(|error| {
+            Error::Internal(format!("serialising confirmation revision: {error}"))
+        })?;
+        if let Some(approval) = &tx.learning_search_confirmation {
+            input["search_confirmation"] = approval.clone().into();
+        }
+        self.enqueue(tx, CONFIRM_KIND, key, input)
     }
 
     /// Enqueues an explicit request for `(kind, key)` with `input`, under the
@@ -803,11 +938,12 @@ impl Queue {
     /// queued runs alike.
     pub fn restart_finished(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         kind: &str,
         key: &str,
         input: serde_json::Value,
     ) -> Result<JobId> {
+        reject_generic_vectors(kind)?;
         if kind.is_empty() {
             return Err(Error::InvalidInput("job kind must not be empty".into()));
         }
@@ -817,10 +953,14 @@ impl Queue {
         match self.existing(&id, kind, key)? {
             Some(job) if job.is_active(now(), stale_after) => Err(busy_error(kind, key)),
             Some(mut job) => {
+                if job.state != JobState::Done || job.lease.is_some() {
+                    require_job_profile(tx.library(), &job)?;
+                }
+                job.profile = tx.library().job_profile().map(str::to_owned);
                 self.restart_job(&mut job, input)?;
                 Ok(id)
             }
-            None => self.create_job(id, kind, key, input),
+            None => self.create_job(id, kind, key, input, tx.library()),
         }
     }
 
@@ -836,7 +976,18 @@ impl Queue {
     /// (`not_before` is cleared). Returns the job as written.
     pub fn request(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
+        kind: &str,
+        key: &str,
+        f: impl FnOnce(Option<&Job>) -> Result<serde_json::Value>,
+    ) -> Result<Job> {
+        reject_generic_vectors(kind)?;
+        self.request_with_input(tx, kind, key, f)
+    }
+
+    fn request_with_input(
+        &self,
+        tx: &WriteTx<'_>,
         kind: &str,
         key: &str,
         f: impl FnOnce(Option<&Job>) -> Result<serde_json::Value>,
@@ -848,16 +999,25 @@ impl Queue {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let Some(mut job) = self.existing(&id, kind, key)? else {
             let input = f(None)?;
-            self.create_job(id.clone(), kind, key, input)?;
+            self.create_job(id.clone(), kind, key, input, tx.library())?;
             return self.get(&id);
         };
-        job.input = f(Some(&job))?;
+        let job_for_request = if tx.library().can_run_job(&job) {
+            Some(&job)
+        } else if job.state == JobState::Done && job.lease.is_none() {
+            None
+        } else {
+            return Err(busy_error(kind, key));
+        };
+        job.input = f(job_for_request)?;
+        job.profile = tx.library().job_profile().map(str::to_owned);
         let at = now();
         if matches!(job.state, JobState::Done | JobState::Failed) {
             job.state = JobState::Queued;
             job.attempts = 0;
             job.error = None;
             job.created_at = at;
+            job.started_at = None;
             job.generation_run = generation_run(kind);
         }
         job.not_before = None;
@@ -920,7 +1080,7 @@ impl Queue {
             };
             match self.get(&id) {
                 Ok(job) => jobs.push(job),
-                // A folder without `job.json`: an interrupted enqueue.
+                // An interrupted enqueue or a lost record.
                 Err(Error::NotFound(_)) => {}
                 Err(e) => {
                     tracing::debug!(job = %id, code = e.code(), "skipping unreadable job record");
@@ -1046,9 +1206,13 @@ impl Queue {
         job.state = JobState::Queued;
         job.attempts = 0;
         job.error = None;
-        job.lease = None;
+        crate::cleanup::fence_lease(&mut job.lease);
         job.keeps = None;
         job.not_before = None;
+        job.started_at = None;
+        if !job_holds_legacy_files(job, &self.job_dir(&job.id))? {
+            job.owned_staging = true;
+        }
         job.updated_at = now();
         self.write_job(job)
     }
@@ -1060,29 +1224,151 @@ impl Queue {
         kind: &str,
         key: &str,
         input: serde_json::Value,
+        lib: &Library,
     ) -> Result<JobId> {
-        // A folder without job.json is left over from an interrupted enqueue.
+        // A restore can bring back staging without its job record.
         let dir = self.job_dir(&id);
-        fsutil::create_dir_durable(&dir)?;
+        let owned_staging = match fs::create_dir(&dir) {
+            Ok(()) => {
+                fsutil::sync_dir(&self.dir)?;
+                true
+            }
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) =>
+            {
+                crate::cleanup::entries(&dir)?.is_empty()
+            }
+            Err(e) => return Err(Error::io_at(&dir, e)),
+        };
+        if let Some(owner) = crate::ledger::owner_of_job(kind, key) {
+            crate::ledger::Store::library(&self.root).record_mark(
+                &owner,
+                &dir,
+                crate::ledger::Kind::Job,
+                crate::ledger::job_mark(id.as_str(), &input),
+            )?;
+        }
         let at = now();
         let job = Job {
             id: id.clone(),
             kind: kind.to_owned(),
             key: key.to_owned(),
             input,
+            profile: lib.job_profile().map(str::to_owned),
             state: JobState::Queued,
             lease: None,
             progress: None,
             attempts: 0,
             error: None,
             created_at: at,
+            started_at: None,
             updated_at: at,
             generation_run: generation_run(kind),
             keeps: None,
             not_before: None,
+            owned_staging,
+            owned_files: BTreeMap::new(),
+            stage_ids: BTreeMap::new(),
+            move_attempt: None,
+            recording_recovery: Vec::new(),
         };
         self.write_job(&job)?;
         Ok(id)
+    }
+
+    /// Records a direct child file created in job `id`'s folder with its mark.
+    pub fn record_owned_file(&self, _tx: &mut WriteTx<'_>, id: &JobId, path: &Path) -> Result<()> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let dir = self.job_dir(id);
+        let name = owned_child_name(&dir, path)?;
+        let mark = crate::ledger::file_mark(path)?;
+        let mut job = self.get(id)?;
+        job.owned_files.insert(name, mark);
+        self.write_job(&job)
+    }
+
+    /// Reads verified job metadata (`hints.json`, `meeting-id`), checking the
+    /// job's recorded full-content mark before returning its bytes. Returns
+    /// `Ok(None)` when absent, or a conflict when unlisted or changed.
+    pub fn read_metadata(
+        &self,
+        id: &JobId,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, crate::ledger::Mark)>> {
+        use crate::cleanup::JobArtifact;
+        if !matches!(name, JobArtifact::HINTS_FILE | JobArtifact::MEETING_ID_FILE) {
+            return Err(Error::InvalidInput(format!("{name} is no job metadata")));
+        }
+        let path = self.job_dir(id).join(name);
+        if !crate::cleanup::present(&path)? {
+            return Ok(None);
+        }
+        if !crate::cleanup::regular_file(&path)? {
+            return Err(crate::ledger::write_conflict(&path));
+        }
+        let job = self.get(id)?;
+        let Some(expected) = job.owned_files.get(name) else {
+            return Err(crate::ledger::write_conflict(&path));
+        };
+        let Some(bytes) = crate::cleanup::read_if_present(&path)? else {
+            return Ok(None);
+        };
+        if !expected.is_full_content() || !expected.matches_bytes(&bytes) {
+            return Err(crate::ledger::write_conflict(&path));
+        }
+        Ok(Some((bytes, expected.clone())))
+    }
+
+    /// Writes job metadata (`hints.json`, `meeting-id`) into job `id`'s
+    /// folder and lists the mark of exactly these bytes in its record:
+    /// cleanup removes the file only while it still holds them.
+    pub fn write_metadata(&self, id: &JobId, name: &str, bytes: &[u8]) -> Result<()> {
+        self.store_metadata(id, name, None, bytes)
+    }
+
+    /// Rewrites only the checkpoint revision the caller read.
+    pub fn rewrite_metadata(
+        &self,
+        id: &JobId,
+        name: &str,
+        before: &crate::ledger::Mark,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.store_metadata(id, name, Some(before), bytes)
+    }
+
+    fn store_metadata(
+        &self,
+        id: &JobId,
+        name: &str,
+        before: Option<&crate::ledger::Mark>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        use crate::cleanup::JobArtifact;
+        if !matches!(name, JobArtifact::HINTS_FILE | JobArtifact::MEETING_ID_FILE) {
+            return Err(Error::InvalidInput(format!("{name} is no job metadata")));
+        }
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let dir = self.job_dir(id);
+        let bound = crate::cleanup::StoreRoot::open(&self.root)?
+            .ok_or_else(|| Error::NotFound(self.root.display().to_string()))?;
+        bound
+            .check(&dir.join(JOB_JSON), fs::Metadata::is_file)
+            .map_err(|(path, reason)| crate::cleanup::unproven(&path, reason.words()))?;
+        let path = dir.join(name);
+        let mut job = self.get(id)?;
+        let expected = job.owned_files.get(name);
+        fsutil::write_atomic_checked(&path, bytes, || {
+            let replace = crate::ledger::check_file_write(&path, expected)?;
+            if before.is_some() && (!replace || before != expected) {
+                return Err(crate::ledger::write_conflict(&path));
+            }
+            Ok(replace)
+        })?;
+        job.owned_files
+            .insert(name.to_owned(), crate::ledger::full_bytes_mark(bytes));
+        self.write_job(&job)
     }
 
     /// The job's current record; `not_found` if it does not exist.
@@ -1092,11 +1378,10 @@ impl Queue {
             Error::NotFound(_) => Error::NotFound(format!("job {id}")),
             e => e,
         })?;
-        if job.id != *id {
+        if job.id != *id || JobId::for_key(&job.kind, &job.key) != *id {
             return Err(Error::Schema(format!(
-                "{} holds job {}",
+                "{} has inconsistent job identifiers",
                 path.display(),
-                job.id
             )));
         }
         if job.generation_run.is_none() && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
@@ -1120,9 +1405,9 @@ impl Queue {
             .collect())
     }
 
-    /// Takes the job if it has no lease, or its lease is stale (not renewed
-    /// for three intervals), or its process is gone. `None` when another live
-    /// holder has it, or the job keeps a file ([`Job::keeps_file`]). Taking
+    /// Takes the job if it has no lease, the holder's process is gone, or
+    /// its last renewal is beyond the holder grace. `None` when a holder
+    /// may still write files, or the job keeps a file ([`Job::keeps_file`]). Taking
     /// over a crashed holder of a `running` or `analyzed` job counts the
     /// crashed run as an attempt; when that uses up the last one the job is
     /// marked `failed` ("worker crashed") instead, so a job runs at most
@@ -1139,38 +1424,87 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<Option<LeaseHandle>> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
+        self.claim_when_free(lib, id, probe, false)
+    }
+
+    /// [`Self::claim`] for a cleanup that takes a job over to remove it
+    /// (a setup import's discard): refused, under the queue lock, while a
+    /// live process may still write into its folder
+    /// ([`crate::cleanup::Holder::live`]: it holds the lease, or it is
+    /// alive and renewed within [`Self::REVOKED_HOLDER_GRACE`]), not only
+    /// while it holds the lease. A takeover replaces the lease, so this is
+    /// the last moment that holder can be seen.
+    pub fn claim_for_cleanup(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<LeaseHandle>> {
+        self.claim_when_free(lib, id, probe, false)
+    }
+
+    /// Claims an interrupted import's durable move for filesystem recovery,
+    /// even if processing has used all its attempts. The holder and
+    /// revocation fences still apply.
+    pub fn claim_move_recovery(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<Option<LeaseHandle>> {
+        self.claim_when_free(lib, id, probe, true)
+    }
+
+    /// A takeover that could still race the old holder's file writes waits,
+    /// even when the lease is already too old to commit.
+    fn claim_when_free(
+        &self,
+        lib: &Library,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+        move_recovery: bool,
+    ) -> Result<Option<LeaseHandle>> {
         let token = new_token();
         let pid = probe.current_pid();
         // The record as this claim writes it, or `None` when it may not run.
         let claim = || -> Result<Option<Job>> {
             let mut job = self.get(id)?;
+            if !lib.can_run_job(&job) {
+                return Ok(None);
+            }
+            if move_recovery
+                && (job.kind != IMPORT_KIND
+                    || job.error.as_deref() == Some(REVOKED)
+                    || job.state == JobState::Done
+                    || !crate::cleanup::regular_file(&self.job_dir(id).join(MOVE_JOURNAL))?)
+            {
+                return Ok(None);
+            }
             if job.keeps_file() {
                 return Ok(None);
             }
             let at = self.lease_now();
-            if let Some(lease) = &job.lease {
-                if lease.is_held(at, stale_after, probe) {
+            if job.lease.is_some() {
+                let holder = self.holder(&job, probe, at);
+                if !move_recovery && exhausted(&job, holder) {
+                    self.fail_crashed(&mut job, holder, at)?;
                     return Ok(None);
                 }
-                if matches!(job.state, JobState::Running | JobState::Analyzed) {
-                    if job.is_interactive() {
-                        mark_interrupted(&mut job, at);
-                        self.write_job(&job)?;
-                        return Ok(None);
-                    }
+                if !holder.clear_after_takeover(&mut job.lease) {
+                    return Ok(None);
+                }
+                if !move_recovery && matches!(job.state, JobState::Running | JobState::Analyzed) {
                     job.attempts += 1;
-                    if job.attempts >= MAX_ATTEMPTS {
-                        mark_crashed(&mut job, at);
-                        self.write_job(&job)?;
-                        return Ok(None);
-                    }
                 }
             }
-            if !job.is_claimable_at(at) {
+            if !move_recovery && !job.is_claimable_at(at) {
                 return Ok(None);
             }
+            if job.profile.is_none() {
+                job.profile = lib.job_profile().map(str::to_owned);
+            }
             job.progress = None;
+            job.started_at.get_or_insert(at);
             job.lease = Some(Lease {
                 pid,
                 token: token.clone(),
@@ -1184,17 +1518,26 @@ impl Queue {
             self.write_job(&job)?;
             Ok(Some(job))
         };
+        // Every claim passes the cleanup fence first (lock order library →
+        // fence → queue): a cleanup that planned under it removes the files
+        // its plan decided on before any job can be claimed (R19A-1).
         let claimed = {
+            let fence = crate::cleanup::claim_fence(&self.root)?;
             let q = self.lock(QueueLock::DEFAULT_WAIT)?;
             let job = self.get(id)?;
-            if let Some(lease) = &job.lease {
-                if lease.is_held(self.lease_now(), stale_after, probe) {
+            if !lib.can_run_job(&job) {
+                return Ok(None);
+            }
+            if job.lease.is_some() {
+                if self.holder(&job, probe, self.lease_now()).live() {
                     return Ok(None);
                 }
                 // Never wait for the library while holding the queue lock:
                 // the current commit and its heartbeat both need the queue.
                 drop(q);
+                drop(fence);
                 lib.write(|_| {
+                    let _fence = crate::cleanup::claim_fence(&self.root)?;
                     let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
                     claim()
                 })?
@@ -1205,13 +1548,12 @@ impl Queue {
         Ok(claimed.map(|job| LeaseHandle::start(self.clone(), job, token)))
     }
 
-    /// Whether `job` is `running` or `analyzed` under a crashed holder (stale
-    /// or dead lease) whose crashed run was its last attempt, or that is
+    /// Whether `job` is `running` or `analyzed` under a crashed holder (past
+    /// the holder grace or dead) whose crashed run was its last attempt, or that is
     /// interactive ([`Job::is_interactive`]): no claim will run it again, and
     /// [`Self::fail_exhausted`] marks it `failed`.
     pub fn is_exhausted(&self, job: &Job, probe: &dyn ProcessProbe) -> bool {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        exhausted(job, now(), stale_after, probe)
+        exhausted(job, self.holder(job, probe, self.lease_now()))
     }
 
     /// Marks every exhausted job (see [`Self::is_exhausted`]) `failed`
@@ -1219,22 +1561,19 @@ impl Queue {
     /// its lease, so re-enqueueing restarts it. Returns their IDs.
     pub fn fail_exhausted(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         probe: &dyn ProcessProbe,
     ) -> Result<Vec<JobId>> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
-        let at = now();
+        let at = self.lease_now();
         let mut failed = Vec::new();
         for mut job in self.all_jobs()? {
-            if exhausted(&job, at, stale_after, probe) {
-                if job.is_interactive() {
-                    mark_interrupted(&mut job, at);
-                } else {
-                    job.attempts += 1;
-                    mark_crashed(&mut job, at);
-                }
-                self.write_job(&job)?;
+            if !tx.library().can_run_job(&job) {
+                continue;
+            }
+            let holder = self.holder(&job, probe, at);
+            if exhausted(&job, holder) {
+                self.fail_crashed(&mut job, holder, at)?;
                 failed.push(job.id);
             }
         }
@@ -1242,21 +1581,137 @@ impl Queue {
         Ok(failed)
     }
 
+    /// Records a crashed holder's attempt and clears its lease in one write.
+    pub fn fail_crashed_holder(
+        &self,
+        tx: &mut WriteTx<'_>,
+        observed: &Job,
+        probe: &dyn ProcessProbe,
+    ) -> Result<bool> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = match self.get(&observed.id) {
+            Ok(job) => job,
+            Err(Error::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !tx.library().can_run_job(&job)
+            || job.lease.is_none()
+            || job.lease != observed.lease
+            || !matches!(job.state, JobState::Running | JobState::Analyzed)
+            || job.keeps_file()
+        {
+            return Ok(false);
+        }
+        let at = self.lease_now();
+        let holder = self.holder(&job, probe, at);
+        if holder.live() {
+            return Ok(false);
+        }
+        self.fail_crashed(&mut job, holder, at)?;
+        Ok(true)
+    }
+
+    /// Enforces a scheduler's lower attempt limit if the observed job still
+    /// has no live holder and has not advanced since the scan.
+    pub fn fail_at_attempt_limit(
+        &self,
+        tx: &mut WriteTx<'_>,
+        observed: &Job,
+        probe: &dyn ProcessProbe,
+        max_attempts: u32,
+        error: &str,
+    ) -> Result<bool> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = match self.get(&observed.id) {
+            Ok(job) => job,
+            Err(Error::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let at = self.lease_now();
+        if !tx.library().can_run_job(&job)
+            || matches!(job.state, JobState::Done | JobState::Failed)
+            || job.updated_at != observed.updated_at
+            || job.attempts < max_attempts
+            || !job.is_claimable_at(at)
+            || self.holder(&job, probe, at).live()
+        {
+            return Ok(false);
+        }
+        job.state = JobState::Failed;
+        job.error = Some(error.into());
+        job.updated_at = at;
+        self.write_job(&job)?;
+        Ok(true)
+    }
+
+    fn fail_crashed(
+        &self,
+        job: &mut Job,
+        holder: crate::cleanup::Holder,
+        at: DateTime<FixedOffset>,
+    ) -> Result<()> {
+        if !holder.clear_after_takeover(&mut job.lease) {
+            return Ok(());
+        }
+        if job.is_interactive() {
+            mark_interrupted(job, at);
+        } else {
+            job.state = JobState::Failed;
+            job.error = Some("worker crashed".into());
+            job.attempts += 1;
+            job.updated_at = at;
+        }
+        self.write_job(job)
+    }
+
     /// Sets a job's state and error without checking any lease (for
     /// administrative resets; lease holders use [`LeaseHandle::commit`]).
     pub fn set_state(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         id: &JobId,
         state: JobState,
         error: Option<String>,
     ) -> Result<()> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let mut job = self.get(id)?;
+        require_job_profile(tx.library(), &job)?;
         job.state = state;
         job.error = error;
         job.updated_at = now();
         self.write_job(&job)
+    }
+
+    /// Retry this failed playback request in its own cache destination.
+    pub fn retry_playback(
+        &self,
+        tx: &WriteTx<'_>,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<()> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.get(id)?;
+        let lib = tx.library();
+        if !lib.can_run_job(&job) {
+            return Err(Error::Service {
+                code: "job_other_profile",
+                message: "Open the BroScribe profile and cache that started this job to retry it."
+                    .into(),
+            });
+        }
+        if job.kind != PLAYBACK_KIND || job.state != JobState::Failed || self.is_held(&job, probe) {
+            return Err(Error::InvalidInput(
+                "This playback job is no longer waiting for a retry.".into(),
+            ));
+        }
+        let meeting = job
+            .meeting_id()
+            .ok_or_else(|| Error::NotFound("playback meeting".into()))?;
+        if !crate::ops::recording_available(lib, &lib.load_meeting(&meeting)?) {
+            return Err(Error::NotFound("available meeting recording".into()));
+        }
+        let input = job.input.clone();
+        self.restart_job(&mut job, input)
     }
 
     /// Fails job `id` for good, keeping `kept` (see [`Job::keeps`]), unless a
@@ -1264,26 +1719,26 @@ impl Queue {
     /// left unmarked. Returns whether it was recorded.
     pub fn keep_file(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         id: &JobId,
         kept: PathBuf,
         error: String,
         probe: &dyn ProcessProbe,
     ) -> Result<bool> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let mut job = self.get(id)?;
-        let at = now();
-        if job
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.is_held(at, stale_after, probe))
+        if !tx.library().can_run_job(&job) {
+            return Ok(false);
+        }
+        let at = self.lease_now();
+        if !self
+            .holder(&job, probe, at)
+            .clear_after_takeover(&mut job.lease)
         {
             return Ok(false);
         }
         job.state = JobState::Failed;
         job.error = Some(error);
-        job.lease = None;
         job.keeps = Some(kept);
         job.attempts = job.attempts.max(MAX_ATTEMPTS);
         job.updated_at = at;
@@ -1291,35 +1746,85 @@ impl Queue {
         Ok(true)
     }
 
-    /// Removes the folders of `done` jobs of `kind` that no live holder has
-    /// (no lease, or a stale one) and that keep no file ([`Job::keeps_file`]).
+    /// Removes the folders of `done` jobs of `kind` that are no longer in
+    /// use ([`Self::folder_in_use`]) and have no recording references.
     /// Returns how many were removed. Callers
     /// must not run this for manifest-import jobs before the batch's resolve
     /// phase has finished: those folders hold the hint embeddings it needs.
-    pub fn remove_finished(&self, _tx: &mut WriteTx<'_>, kind: &str) -> Result<usize> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        let at = now();
-        let mut removed = 0;
+    pub fn remove_finished(
+        &self,
+        tx: &mut WriteTx<'_>,
+        kind: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<usize> {
+        self.remove_finished_preserving(tx, kind, probe, &[])
+    }
+
+    /// Also leaves job folders containing any source used by the current import.
+    pub fn remove_finished_preserving(
+        &self,
+        tx: &mut WriteTx<'_>,
+        kind: &str,
+        probe: &dyn ProcessProbe,
+        sources: &[&Path],
+    ) -> Result<usize> {
+        Ok(self
+            .remove_finished_preserving_report(tx, kind, probe, sources)?
+            .removed)
+    }
+
+    /// Removes finished job folders of `kind` and reports any kept due to
+    /// recording references or unreadable meeting records.
+    pub fn remove_finished_preserving_report(
+        &self,
+        _tx: &mut WriteTx<'_>,
+        kind: &str,
+        probe: &dyn ProcessProbe,
+        sources: &[&Path],
+    ) -> Result<FinishedCleanup> {
+        let mut out = FinishedCleanup::default();
+        let mut references = JobReferences::new(&self.root);
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let at = now();
         for job in self.list(kind)? {
-            if job.state != JobState::Done || self.holds_only_copy(&job) {
-                continue;
-            }
-            let held = job
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.is_fresh(at, stale_after));
-            if held {
+            if job.state != JobState::Done || self.folder_in_use(&job, probe, at) {
                 continue;
             }
             let dir = self.job_dir(&job.id);
-            match fs::remove_dir_all(&dir) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io_at(&dir, e)),
+            if !sources.is_empty() {
+                let canonical = crate::fsutil::stable_path(&dir);
+                if sources.iter().any(|source| source.starts_with(&canonical)) {
+                    continue;
+                }
+            }
+            if job_holds_legacy_files(&job, &dir)? {
+                let reason = "Created by an older version of BroScribe, so it was left in place.";
+                tracing::info!(job = %job.id, reason, "kept legacy finished job folder");
+                out.kept.push(KeptJobFolder {
+                    path: dir,
+                    reason: reason.into(),
+                });
+                continue;
+            }
+            if let Some(protection) = references.protection(&dir) {
+                let reason = protection.message();
+                tracing::info!(job = %job.id, reason, "kept finished job folder");
+                out.kept.push(KeptJobFolder {
+                    path: dir,
+                    reason: reason.into(),
+                });
+                continue;
+            }
+            let cleaned = clean_job_dir(&job, &dir, true)?;
+            if cleaned.removed_dir {
+                out.removed += 1;
+            } else {
+                let reason = unlisted_files_reason(&cleaned.left);
+                tracing::info!(job = %job.id, reason, "kept finished job folder with unlisted files");
+                out.kept.push(KeptJobFolder { path: dir, reason });
             }
         }
-        Ok(removed)
+        Ok(out)
     }
 
     /// Removes job `id` when it kept a file ([`Job::keeps`]) that is gone
@@ -1327,30 +1832,62 @@ impl Queue {
     /// left to protect or retry. Returns whether it was removed.
     pub fn remove_released(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<bool> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
+        Ok(self.remove_released_report(tx, id, probe)?.removed_dir)
+    }
+
+    /// Like [`Self::remove_released`], also returning any unlisted files left behind.
+    pub fn remove_released_report(
+        &self,
+        _tx: &mut WriteTx<'_>,
+        id: &JobId,
+        probe: &dyn ProcessProbe,
+    ) -> Result<JobDirCleanup> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let job = match self.get(id) {
             Ok(job) => job,
-            Err(Error::NotFound(_)) => return Ok(false),
+            Err(Error::NotFound(_)) => {
+                return Ok(JobDirCleanup {
+                    removed_dir: false,
+                    left: Vec::new(),
+                });
+            }
             Err(e) => return Err(e),
         };
-        let held = job
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.is_held(now(), stale_after, probe));
+        let held = self.holder(&job, probe, now()).may_write();
         if job.keeps.is_none() || job.keeps_file() || held {
-            return Ok(false);
+            return Ok(JobDirCleanup {
+                removed_dir: false,
+                left: Vec::new(),
+            });
         }
         let dir = self.job_dir(id);
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(Error::io_at(&dir, e)),
+        if job_holds_legacy_files(&job, &dir)? {
+            tracing::info!(job = %id, "kept legacy released job folder");
+            return Ok(JobDirCleanup {
+                removed_dir: false,
+                left: Vec::new(),
+            });
         }
+        if let Some(protection) = JobReferences::new(&self.root).protection(&dir) {
+            tracing::info!(job = %id, reason = protection.message(), "kept released job folder");
+            return Ok(JobDirCleanup {
+                removed_dir: false,
+                left: Vec::new(),
+            });
+        }
+        let cleaned = clean_job_dir(&job, &dir, true)?;
+        if !cleaned.removed_dir && !cleaned.left.is_empty() {
+            tracing::info!(
+                job = %id,
+                reason = %unlisted_files_reason(&cleaned.left),
+                "kept released job folder with unlisted files"
+            );
+        }
+        Ok(cleaned)
     }
 
     /// Every readable job record in scheduler order (no lock: a snapshot
@@ -1360,13 +1897,73 @@ impl Queue {
         Ok(self.snapshot()?.jobs)
     }
 
+    pub fn recorded_meeting_id(&self, id: &JobId) -> Result<Option<crate::MeetingId>> {
+        let path = self
+            .job_dir(id)
+            .join(crate::lifecycle::RECORD_MEETING_ID_FILE);
+        crate::cleanup::read_recorded_meeting_id(&path).map_err(|e| match e {
+            Error::Io { .. } => e,
+            other => crate::cleanup::unproven(&path, other),
+        })
+    }
+
+    /// Whether job `id`'s folder holds the user's only copy of a moved
+    /// original (a move journal or conflict), whatever its record says; a
+    /// folder that cannot be looked at is an error.
+    pub fn folder_keeps_only_copy(&self, id: &JobId) -> Result<bool> {
+        self.dir_only_copy(&self.job_dir(id))
+    }
+
     /// Whether `job`'s lease is held: renewed within [`Self::stale_after`]
-    /// by a process that is alive.
+    /// by a process that is alive ([`crate::cleanup::Holder::running`]).
     pub fn is_held(&self, job: &Job, probe: &dyn ProcessProbe) -> bool {
+        self.holder(job, probe, self.lease_now()).running()
+    }
+
+    /// [`Self::holder`] now (this queue's clock).
+    pub(crate) fn holder_now(&self, job: &Job, probe: &dyn ProcessProbe) -> crate::cleanup::Holder {
+        self.holder(job, probe, self.lease_now())
+    }
+
+    /// What `job`'s holder may still do at `at`: the one holder rule
+    /// ([`crate::cleanup::Holder`]) with this queue's claim timeout.
+    pub fn holder(
+        &self,
+        job: &Job,
+        probe: &dyn ProcessProbe,
+        at: DateTime<FixedOffset>,
+    ) -> crate::cleanup::Holder {
         let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        job.lease
-            .as_ref()
-            .is_some_and(|l| l.is_held(self.lease_now(), stale_after, probe))
+        crate::cleanup::Holder::of(job.lease.as_ref(), at, stale_after, probe)
+    }
+
+    /// Whether job `job`'s folder must be left alone by a cleanup at `at`:
+    /// a holder may still write into it ([`Self::holder_may_write`]) or it
+    /// keeps the user's only copy of a moved original
+    /// ([`Self::holds_only_copy`], which counts a folder it cannot look at
+    /// as one). Time alone never proves a folder free.
+    pub fn folder_in_use(
+        &self,
+        job: &Job,
+        probe: &dyn ProcessProbe,
+        at: DateTime<FixedOffset>,
+    ) -> bool {
+        self.holder_may_write(job, probe, at) || self.holds_only_copy(job)
+    }
+
+    /// The holder half of [`Self::folder_in_use`], the one rule every
+    /// removal from a job folder uses ([`crate::cleanup::Holder::may_write`]):
+    /// a holder may still write into it while its lease is fresh (live or
+    /// not: it may still be committing, unless it was revoked), or while
+    /// its process is alive and renewed within
+    /// [`Self::REVOKED_HOLDER_GRACE`] (stalled or suspended).
+    pub fn holder_may_write(
+        &self,
+        job: &Job,
+        probe: &dyn ProcessProbe,
+        at: DateTime<FixedOffset>,
+    ) -> bool {
+        self.holder(job, probe, at).may_write()
     }
 
     /// Publish an observation by the worker process, without touching the
@@ -1465,18 +2062,13 @@ impl Queue {
         id: &JobId,
         probe: &dyn ProcessProbe,
     ) -> Result<bool> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         let mut job = match self.get(id) {
             Ok(job) => job,
             Err(Error::NotFound(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let at = now();
-        let held = job
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.is_held(at, stale_after, probe));
+        let held = self.holder(&job, probe, now()).running();
         self.revoke_job(&mut job, REVOKED)?;
         Ok(held)
     }
@@ -1486,108 +2078,9 @@ impl Queue {
         job.error = Some(reason.into());
         job.attempts = job.attempts.max(MAX_ATTEMPTS);
         job.not_before = None;
-        if let Some(lease) = job.lease.as_mut() {
-            lease.token = REVOKED_TOKEN.into();
-        }
+        crate::cleanup::fence_lease(&mut job.lease);
         job.updated_at = now();
         self.write_job(job)
-    }
-
-    /// Revokes every job of `ids` ([`Self::revoke`]) in one queue-lock
-    /// critical section, unless one of them is held by a live process now:
-    /// then nothing changes and that job is returned. A claim also needs the
-    /// queue lock, so no job can be claimed between the check and the
-    /// revocation.
-    pub fn revoke_unless_held(
-        &self,
-        _tx: &mut WriteTx<'_>,
-        ids: &[JobId],
-        probe: &dyn ProcessProbe,
-    ) -> Result<Option<JobId>> {
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
-        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
-        let at = now();
-        let mut jobs = Vec::with_capacity(ids.len());
-        for id in ids {
-            match self.get(id) {
-                Ok(job) => {
-                    let held = job
-                        .lease
-                        .as_ref()
-                        .is_some_and(|l| l.is_held(at, stale_after, probe));
-                    if held && job.error.as_deref() != Some(REVOKED) {
-                        return Ok(Some(job.id));
-                    }
-                    jobs.push(job);
-                }
-                Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        for mut job in jobs {
-            job.state = JobState::Failed;
-            job.error = Some(REVOKED.into());
-            job.attempts = job.attempts.max(MAX_ATTEMPTS);
-            job.not_before = None;
-            if let Some(lease) = job.lease.as_mut() {
-                lease.token = REVOKED_TOKEN.into();
-            }
-            job.updated_at = at;
-            self.write_job(&job)?;
-        }
-        Ok(None)
-    }
-
-    /// Removes the folder of job `id` revoked by [`Self::revoke`] once no
-    /// process that held it can still write into it: its holder is gone, or
-    /// its lease was last renewed more than [`Self::REVOKED_HOLDER_GRACE`]
-    /// ago (or ahead, after the clock moved back), so a reused PID cannot
-    /// keep the folder forever. `true` when the folder is gone; a job
-    /// revoked and then requested again is left alone (`true`: it is no
-    /// longer this caller's). A folder holding the user's only copy of a
-    /// moved original ([`Self::holds_only_copy`]) is never removed:
-    /// `already_exists`. An unreadable record is an error, never removed.
-    pub fn remove_revoked(
-        &self,
-        _tx: &mut WriteTx<'_>,
-        id: &JobId,
-        probe: &dyn ProcessProbe,
-    ) -> Result<bool> {
-        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
-        let dir = self.job_dir(id);
-        let job = match self.get(id) {
-            Ok(job) => job,
-            Err(Error::NotFound(_)) => {
-                if self.dir_holds_only_copy(&dir) {
-                    return Err(only_copy_error(id, &dir));
-                }
-                return match fs::remove_dir_all(&dir) {
-                    Ok(()) => Ok(true),
-                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-                    Err(e) => Err(Error::io_at(&dir, e)),
-                };
-            }
-            Err(e) => return Err(e),
-        };
-        if job.error.as_deref() != Some(REVOKED) || job.state != JobState::Failed {
-            return Ok(true);
-        }
-        if let Some(lease) = &job.lease
-            && probe.is_alive(lease.pid)
-        {
-            let grace = TimeDelta::from_std(Self::REVOKED_HOLDER_GRACE).unwrap_or(TimeDelta::MAX);
-            if lease.is_fresh(now(), grace) {
-                return Ok(false);
-            }
-        }
-        if self.holds_only_copy(&job) {
-            return Err(only_copy_error(id, &dir));
-        }
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(Error::io_at(&dir, e)),
-        }
     }
 
     /// Moves the folder of job `id`, whose `job.json` cannot be read (see
@@ -1596,7 +2089,8 @@ impl Queue {
     /// lock: nothing in it is deleted, and the job can be requested again.
     /// Returns the new folder; `None` when the record reads fine (nothing
     /// to do) or the folder holds no record. A folder with a move journal
-    /// (the user's only copy of a moved original) stays: `already_exists`.
+    /// (the user's only copy of a moved original) or a recording reference
+    /// stays and returns `already_exists`.
     pub fn quarantine_invalid(&self, _tx: &mut WriteTx<'_>, id: &JobId) -> Result<Option<PathBuf>> {
         let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
         match self.get(id) {
@@ -1607,9 +2101,22 @@ impl Queue {
         if self.dir_holds_only_copy(&dir) {
             return Err(only_copy_error(id, &dir));
         }
+        if dir_holds_non_metadata(&dir) {
+            return Err(Error::AlreadyExists(format!(
+                "Job {id} stays in place. Unlisted files in {} cannot be moved while job.json is unreadable.",
+                dir.display()
+            )));
+        }
+        if let Some(protection) = JobReferences::new(&self.root).protection(&dir) {
+            return Err(Error::AlreadyExists(format!(
+                "Job {id} stays in place. {}",
+                protection.message()
+            )));
+        }
         let quarantine = self.dir.join(Self::QUARANTINE_DIR);
         fsutil::create_dir_durable(&quarantine)?;
         let target = quarantine.join(format!("{id}-{}", now().timestamp_millis()));
+        crate::ledger::Store::library(&self.root).list_quarantined_job(&dir, &target)?;
         fs::rename(&dir, &target).map_err(|e| Error::io_at(&dir, e))?;
         fsutil::sync_dir(&self.dir)?;
         fsutil::sync_dir(&quarantine)?;
@@ -1655,6 +2162,10 @@ impl Queue {
         Ok(removed)
     }
 
+    pub(crate) fn lock_for_maintenance(&self) -> Result<LockGuard> {
+        self.lock(QueueLock::DEFAULT_WAIT)
+    }
+
     /// Hands back job `id` whose holder the caller stopped on purpose (the
     /// daemon's planned shutdown of its own worker child), under the library
     /// and queue locks, without counting the stopped run as an attempt (a
@@ -1671,7 +2182,7 @@ impl Queue {
     /// nothing.
     pub fn release_stopped_holder(
         &self,
-        _tx: &mut WriteTx<'_>,
+        tx: &mut WriteTx<'_>,
         id: &JobId,
         pid: u32,
         token: Option<&str>,
@@ -1683,6 +2194,9 @@ impl Queue {
             Err(Error::NotFound(_)) => return Ok(StoppedRelease::NotHeld),
             Err(e) => return Err(e),
         };
+        if !tx.library().can_run_job(&job) {
+            return Ok(StoppedRelease::NotHeld);
+        }
         let Some(lease) = &job.lease else {
             return Ok(StoppedRelease::NotHeld);
         };
@@ -1692,16 +2206,19 @@ impl Queue {
         {
             return Ok(StoppedRelease::NotHeld);
         }
-        if token.is_none() && probe.is_alive(pid) {
+        let at = self.lease_now();
+        if (token.is_none() && probe.is_alive(pid))
+            || !self
+                .holder(&job, probe, at)
+                .clear_after_takeover(&mut job.lease)
+        {
             return Ok(StoppedRelease::HolderAlive);
         }
-        let at = now();
         if job.is_interactive() && matches!(job.state, JobState::Running | JobState::Analyzed) {
             mark_interrupted(&mut job, at);
             self.write_job(&job)?;
             return Ok(StoppedRelease::Interrupted);
         }
-        job.lease = None;
         if job.state == JobState::Running {
             job.state = JobState::Queued;
         }
@@ -1719,7 +2236,7 @@ impl Queue {
     /// caller's library write, so a claim, request or commit in between
     /// keeps it. Never removed: a job a live holder has (or a revoked one
     /// whose holder may still write), one holding the user's only copy of a
-    /// moved original, a failed job that may still be retried or whose
+    /// moved original, one with shared staged audio, a failed job that may still be retried or whose
     /// folder keeps other files, an unreadable record, a non-empty folder
     /// without one. Only explicit callers prune; reads never do.
     pub fn prune(
@@ -1749,7 +2266,6 @@ impl Queue {
         mut tx: Option<&mut WriteTx<'_>>,
     ) -> Result<PruneReport> {
         let snapshot = self.snapshot()?;
-        let stale_after = TimeDelta::from_std(self.stale_after()).unwrap_or(TimeDelta::MAX);
         let apply = tx.is_some();
         let mut report = PruneReport {
             dry_run: !apply,
@@ -1757,6 +2273,7 @@ impl Queue {
             ..PruneReport::default()
         };
         let mut budget = criteria.limit;
+        let mut references = JobReferences::new(&self.root);
         let keep = |report: &mut PruneReport, id: &JobId, kind: Option<&str>, reason| {
             report.kept.push(KeptJob {
                 id: id.clone(),
@@ -1784,15 +2301,44 @@ impl Queue {
             } else {
                 (listed, snapshot.at)
             };
-            match self.prune_decision(job, at, stale_after, probe, criteria) {
+            match self.prune_decision(job, at, probe, criteria) {
                 PruneDecision::Skip => {}
                 PruneDecision::Keep(reason) => {
                     keep(&mut report, &job.id, Some(job.kind.as_str()), reason);
                 }
-                PruneDecision::Remove if budget == 0 => report.remaining += 1,
                 PruneDecision::Remove => {
-                    if apply {
-                        remove_tree(&self.job_dir(&job.id))?;
+                    let dir = self.job_dir(&job.id);
+                    if job_holds_legacy_files(job, &dir)? {
+                        keep(
+                            &mut report,
+                            &job.id,
+                            Some(job.kind.as_str()),
+                            PruneKeep::LegacyAudio,
+                        );
+                        continue;
+                    }
+                    if let Some(protection) = references.protection(&dir) {
+                        keep(
+                            &mut report,
+                            &job.id,
+                            Some(job.kind.as_str()),
+                            protection.into(),
+                        );
+                        continue;
+                    }
+                    if budget == 0 {
+                        report.remaining += 1;
+                        continue;
+                    }
+                    let cleaned = clean_job_dir(job, &dir, apply)?;
+                    if !cleaned.removed_dir {
+                        keep(
+                            &mut report,
+                            &job.id,
+                            Some(job.kind.as_str()),
+                            PruneKeep::HoldsFiles,
+                        );
+                        continue;
                     }
                     budget -= 1;
                     report.removed.push(PrunedJob {
@@ -1805,12 +2351,21 @@ impl Queue {
         }
 
         for bad in &snapshot.invalid {
-            if self.dir_holds_only_copy(&self.job_dir(&bad.id)) {
+            let dir = self.job_dir(&bad.id);
+            if self.dir_holds_only_copy(&dir) {
                 keep(&mut report, &bad.id, None, PruneKeep::OnlyCopy);
                 continue;
             }
             if !criteria.quarantine_invalid {
                 keep(&mut report, &bad.id, None, PruneKeep::Unreadable);
+                continue;
+            }
+            if dir_holds_non_metadata(&dir) {
+                keep(&mut report, &bad.id, None, PruneKeep::HoldsFiles);
+                continue;
+            }
+            if let Some(protection) = references.protection(&dir) {
+                keep(&mut report, &bad.id, None, protection.into());
                 continue;
             }
             if budget == 0 {
@@ -1844,7 +2399,8 @@ impl Queue {
             let dir = self.job_dir(&id);
             // Gone, or enqueued meanwhile (an enqueue writes the record
             // under the queue lock right after creating the folder).
-            if !dir.is_dir() || dir.join(JOB_JSON).exists() {
+            // A record that cannot be looked at counts as there.
+            if !dir.is_dir() || crate::cleanup::present_or_unknown(&dir.join(JOB_JSON)) {
                 continue;
             }
             if self.dir_holds_only_copy(&dir) {
@@ -1886,7 +2442,6 @@ impl Queue {
         &self,
         job: &Job,
         at: DateTime<FixedOffset>,
-        stale_after: TimeDelta,
         probe: &dyn ProcessProbe,
         criteria: &PruneCriteria,
     ) -> PruneDecision {
@@ -1908,17 +2463,14 @@ impl Queue {
         if !selected {
             return PruneDecision::Skip;
         }
-        if let Some(lease) = &job.lease {
-            let grace = TimeDelta::from_std(Self::REVOKED_HOLDER_GRACE).unwrap_or(TimeDelta::MAX);
-            if lease.is_fresh(at, stale_after)
-                || (probe.is_alive(lease.pid) && lease.is_fresh(at, grace))
-            {
-                return PruneDecision::Keep(if lease.token == REVOKED_TOKEN {
-                    PruneKeep::RevokedHolder
-                } else {
-                    PruneKeep::Held
-                });
-            }
+        // The holder rule of every cleanup (a fresh lease, or a live
+        // process within the grace; a revoked one only the latter).
+        if self.holder(job, probe, at).may_write() {
+            return PruneDecision::Keep(if job.error.as_deref() == Some(REVOKED) {
+                PruneKeep::RevokedHolder
+            } else {
+                PruneKeep::Held
+            });
         }
         let min_age = TimeDelta::from_std(criteria.min_age).unwrap_or(TimeDelta::MAX);
         if at.signed_duration_since(job.updated_at) < min_age {
@@ -1947,7 +2499,9 @@ impl Queue {
             else {
                 continue;
             };
-            if entry.path().is_dir() && !entry.path().join(JOB_JSON).exists() {
+            if entry.path().is_dir()
+                && !crate::cleanup::present_or_unknown(&entry.path().join(JOB_JSON))
+            {
                 out.push(id);
             }
         }
@@ -1955,10 +2509,71 @@ impl Queue {
         Ok(out)
     }
 
-    /// Whether job folder `dir` holds an unfinished or conflicting move
-    /// journal (see [`Self::holds_only_copy`]).
+    /// Whether job folder `dir` keeps the user's only copy of a moved
+    /// original through its move journal or conflict
+    /// ([`Self::only_copy_of`]). One that cannot be looked at counts as
+    /// keeping it.
     fn dir_holds_only_copy(&self, dir: &Path) -> bool {
-        dir.join(MOVE_JOURNAL).exists() || dir.join(MOVE_CONFLICT).exists()
+        self.dir_only_copy(dir).unwrap_or(true)
+    }
+
+    /// [`Self::dir_holds_only_copy`], with a failure to look as an error.
+    fn dir_only_copy(&self, dir: &Path) -> Result<bool> {
+        Ok(self.dir_only_copy_file(dir)?.is_some())
+    }
+
+    fn dir_only_copy_file(&self, dir: &Path) -> Result<Option<OnlyCopy>> {
+        /// The files a move journal names (the pipeline owns its format).
+        #[derive(Deserialize)]
+        struct JournalFiles {
+            staged: PathBuf,
+            #[serde(default)]
+            dest: Option<PathBuf>,
+            #[serde(default)]
+            state: Option<String>,
+        }
+        for name in [MOVE_JOURNAL, MOVE_CONFLICT] {
+            let journal = dir.join(name);
+            let Some(bytes) = crate::cleanup::read_if_present(&journal)? else {
+                continue;
+            };
+            // inspected: a parse result; a journal that does not read may protect anything
+            let Ok(files) = serde_json::from_slice::<JournalFiles>(&bytes) else {
+                return Ok(Some(OnlyCopy::Journal(journal)));
+            };
+            let staged = in_job_dir(dir, files.staged);
+            if crate::cleanup::present(&staged)? {
+                return Ok(Some(OnlyCopy::File(staged)));
+            }
+            if let Some(dest) = files.dest {
+                // Stored relative to the library; earlier builds absolute.
+                let dest = self.root.join(dest);
+                let unpublished = match dest.parent() {
+                    Some(folder) => !crate::cleanup::present(&folder.join(paths::MEETING_JSON))?,
+                    None => true,
+                };
+                // Until settlement, the published file may be the only copy too.
+                if (files.state.as_deref() != Some("source_removed") || unpublished)
+                    && crate::cleanup::present(&dest)?
+                {
+                    return Ok(Some(OnlyCopy::File(dest)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The user's only copy of a moved original `job`'s folder keeps: its
+    /// kept file ([`Job::keeps`]) while that is there, else what its move
+    /// journal or conflict protects ([`Self::only_copy_of`]). A file that
+    /// cannot be looked at is an error.
+    pub fn only_copy_of(&self, job: &Job) -> Result<Option<OnlyCopy>> {
+        if let Some(kept) = &job.keeps
+            && crate::cleanup::present(kept)?
+        {
+            return Ok(Some(OnlyCopy::File(kept.clone())));
+        }
+        self.dir_only_copy_file(&self.job_dir(&job.id))
     }
 
     /// Writes `job.json` durably.
@@ -2027,6 +2642,32 @@ fn dir_holds_files(dir: &Path) -> bool {
     })
 }
 
+/// Whether job folder `dir` holds anything besides `job.json` (and its
+/// atomic-write temps) and known non-audio regular metadata (`hints.json`,
+/// `meeting-id`); an unreadable folder counts as holding some.
+fn dir_holds_non_metadata(dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    entries.any(|entry| match entry {
+        Ok(e) => {
+            let path = e.path();
+            let Some(name) = e.file_name().to_str().map(str::to_owned) else {
+                return true;
+            };
+            let known_meta = name == JOB_JSON
+                || fsutil::atomic_temp_target(&name).is_some_and(|(t, _)| t == JOB_JSON)
+                || matches!(
+                    name.as_str(),
+                    crate::cleanup::JobArtifact::HINTS_FILE
+                        | crate::cleanup::JobArtifact::MEETING_ID_FILE
+                );
+            !known_meta || !matches!(crate::cleanup::regular_file(&path), Ok(true))
+        }
+        Err(_) => true,
+    })
+}
+
 /// Whether folder `dir` has no entries.
 fn dir_is_empty(dir: &Path) -> Result<bool> {
     match fs::read_dir(dir) {
@@ -2035,12 +2676,188 @@ fn dir_is_empty(dir: &Path) -> Result<bool> {
     }
 }
 
-/// Removes folder `path` with everything in it; gone already is fine.
-fn remove_tree(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io_at(path, e)),
+/// Result of cleaning a single job folder without recursive deletion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobDirCleanup {
+    pub removed_dir: bool,
+    pub left: Vec<PathBuf>,
+}
+
+pub(crate) enum JobChild<'a> {
+    Record,
+    /// Listed job metadata whose mark still matches.
+    Metadata(&'a crate::ledger::Mark),
+    /// A listed child whose mark matches, with the identity of the stage
+    /// file this version created there when the job recorded one.
+    Owned(
+        &'a crate::ledger::Mark,
+        Option<crate::cleanup::FileIdentity>,
+    ),
+    Kept(crate::cleanup::Left),
+}
+
+/// Classifies a direct child of a job folder for cleanup and removal plans.
+pub(crate) fn inspect_job_child<'a>(job: Option<&'a Job>, path: &Path) -> Result<JobChild<'a>> {
+    use crate::cleanup::{JobArtifact, Left, regular_file};
+
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(JOB_JSON) if job.is_some() && regular_file(path)? => Ok(JobChild::Record),
+        // Metadata is removable only as the job listed it: an unlisted or
+        // changed `hints.json` or `meeting-id` stays like any other file.
+        name => {
+            let Some(expected) = job
+                .zip(name)
+                .and_then(|(job, name)| job.owned_files.get(name))
+            else {
+                return Ok(JobChild::Kept(Left::Unlisted));
+            };
+            if *expected == crate::ledger::Mark::UnfinishedStage {
+                return Ok(JobChild::Kept(Left::UnverifiedStaging));
+            }
+            // A stage with a recorded identity must still be that very file:
+            // identical bytes restored under its name are not ours.
+            let identity = job
+                .zip(name)
+                .and_then(|(job, name)| job.stage_ids.get(name).copied());
+            let same_file = identity.is_none_or(|expected| {
+                fs::File::open(path)
+                    .and_then(|file| crate::cleanup::FileIdentity::from_file(&file))
+                    .is_ok_and(|current| current == expected)
+            });
+            if regular_file(path)? && same_file && expected.matches_file(path).unwrap_or(false) {
+                Ok(match name {
+                    Some(JobArtifact::HINTS_FILE | JobArtifact::MEETING_ID_FILE) => {
+                        JobChild::Metadata(expected)
+                    }
+                    _ => JobChild::Owned(expected, identity),
+                })
+            } else {
+                Ok(JobChild::Kept(Left::Changed))
+            }
+        }
+    }
+}
+
+/// Removes only listed, marked child files (and known non-audio job metadata
+/// once no unlisted files remain), then removes the empty folder. Unlisted or
+/// modified entries stay in place and are returned in [`JobDirCleanup::left`].
+pub fn clean_job_dir(job: &Job, dir: &Path, apply: bool) -> Result<JobDirCleanup> {
+    let Some(store) = crate::cleanup::StoreRoot::open(dir)? else {
+        return Ok(JobDirCleanup {
+            removed_dir: true,
+            left: Vec::new(),
+        });
+    };
+    let mut job_record = None;
+    let mut meta = Vec::new();
+    let mut listed = Vec::new();
+    let mut left = Vec::new();
+    for entry in crate::cleanup::entries(dir)? {
+        let path = entry.path();
+        match inspect_job_child(Some(job), &path)? {
+            JobChild::Record => job_record = Some(path),
+            JobChild::Metadata(mark) => meta.push((path, mark)),
+            JobChild::Owned(mark, identity) => listed.push((path, mark, identity)),
+            JobChild::Kept(_) => left.push(path),
+        }
+    }
+    if !apply {
+        return Ok(JobDirCleanup {
+            removed_dir: left.is_empty(),
+            left,
+        });
+    }
+    for (path, mark, identity) in listed {
+        let removed = match identity {
+            Some(identity) => store.remove_owned_file(&path, mark, identity),
+            None => store.remove_file(&path, mark),
+        };
+        if !removed.unwrap_or(false) && crate::cleanup::present_or_unknown(&path) {
+            left.push(path);
+        }
+    }
+    if !left.is_empty() {
+        return Ok(JobDirCleanup {
+            removed_dir: false,
+            left,
+        });
+    }
+    for (path, mark) in meta {
+        if !store.remove_file(&path, mark).unwrap_or(false)
+            && crate::cleanup::present_or_unknown(&path)
+        {
+            left.push(path);
+        }
+    }
+    if !left.is_empty() {
+        return Ok(JobDirCleanup {
+            removed_dir: false,
+            left,
+        });
+    }
+    if let Some(record) = job_record {
+        store.remove_regular_file(&record)?;
+    }
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(JobDirCleanup {
+            removed_dir: true,
+            left: Vec::new(),
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(JobDirCleanup {
+            removed_dir: true,
+            left: Vec::new(),
+        }),
+        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => Ok(JobDirCleanup {
+            removed_dir: false,
+            left: crate::cleanup::entries(dir)?
+                .into_iter()
+                .map(|entry| entry.path())
+                .collect(),
+        }),
+        Err(e) => Err(Error::io_at(dir, e)),
+    }
+}
+
+pub fn unlisted_files_reason(left: &[PathBuf]) -> String {
+    let names: Vec<_> = left
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    format!("Unlisted files were left in place: {}.", names.join(", "))
+}
+
+fn owned_child_name(dir: &Path, path: &Path) -> Result<String> {
+    if !crate::cleanup::regular_file(path)? {
+        return Err(Error::InvalidInput(format!(
+            "not a regular file in job folder: {}",
+            path.display()
+        )));
+    }
+    direct_child_name(dir, path)
+}
+
+fn direct_child_name(dir: &Path, path: &Path) -> Result<String> {
+    let rel = path.strip_prefix(dir).map_err(|_| {
+        Error::InvalidInput(format!(
+            "{} is not inside job folder {}",
+            path.display(),
+            dir.display()
+        ))
+    })?;
+    let mut components = rel.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => name
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| Error::InvalidInput(format!("non-UTF-8 filename: {}", path.display()))),
+        _ => Err(Error::InvalidInput(format!(
+            "expected direct child of job folder: {}",
+            path.display()
+        ))),
     }
 }
 
@@ -2050,6 +2867,92 @@ fn only_copy_error(id: &JobId, dir: &Path) -> Error {
          library folder first",
         dir.display()
     ))
+}
+
+/// What a job folder keeps that may be the user's only copy of a moved
+/// original ([`Queue::only_copy_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnlyCopy {
+    /// That file itself: once it is out of the library, nothing in the
+    /// folder needs protecting.
+    File(PathBuf),
+    /// A move journal (or conflict) that does not read: what it protects
+    /// cannot be told, so the whole folder is kept.
+    Journal(PathBuf),
+}
+
+/// Whether `job` was created by an older version of BroScribe and its folder
+/// still holds files besides `job.json` (which may include staged audio
+/// referenced by another meeting or library and must stay frozen).
+pub fn job_holds_legacy_files(job: &Job, dir: &Path) -> Result<bool> {
+    if job.owned_staging {
+        return Ok(false);
+    }
+    for entry in crate::cleanup::entries(dir)? {
+        if entry.file_name().to_str() != Some(JOB_JSON) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn staged_audio_name(path: &Path) -> bool {
+    job_artifact(path) == Some(crate::cleanup::JobArtifact::Audio)
+}
+
+fn job_artifact(path: &Path) -> Option<crate::cleanup::JobArtifact> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(crate::cleanup::JobArtifact::classify)
+}
+
+/// Staged audio and unknown children, which can include older scratch
+/// folders with interrupted encodings. Never descend into unknown folders.
+pub(crate) fn staged_copies(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in crate::cleanup::entries(dir)? {
+        let path = entry.path();
+        if matches!(
+            job_artifact(&path),
+            None | Some(crate::cleanup::JobArtifact::Audio)
+        ) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Scratch still present after a successful save, for its Activity receipt.
+pub fn unverified_staging(job: &Job, dir: &Path) -> Result<Vec<crate::cleanup::LeftItem>> {
+    let mut left = Vec::new();
+    for path in staged_copies(dir)? {
+        if let JobChild::Kept(reason) = inspect_job_child(Some(job), &path)? {
+            left.push(crate::cleanup::LeftItem { path, reason });
+        }
+    }
+    Ok(left)
+}
+
+/// Reuses one recording reference scan for all the job folders in a pass.
+struct JobReferences<'a> {
+    root: &'a Path,
+    references: Option<RecordingReferences>,
+}
+
+impl<'a> JobReferences<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            references: None,
+        }
+    }
+
+    fn protection(&mut self, dir: &Path) -> Option<ReferenceProtection> {
+        self.references
+            .get_or_insert_with(|| RecordingReferences::read(self.root))
+            .protection(dir, true)
+    }
 }
 
 /// `path`, a file of the job folder `dir`, as stored: relative to `dir`, so
@@ -2079,25 +2982,11 @@ pub fn in_job_dir(dir: &Path, stored: PathBuf) -> PathBuf {
     }
 }
 
-fn exhausted(
-    job: &Job,
-    at: DateTime<FixedOffset>,
-    stale_after: TimeDelta,
-    probe: &dyn ProcessProbe,
-) -> bool {
-    matches!(job.state, JobState::Running | JobState::Analyzed)
-        && (job.attempts + 1 >= MAX_ATTEMPTS || job.is_interactive())
-        && job
-            .lease
-            .as_ref()
-            .is_some_and(|l| !l.is_held(at, stale_after, probe))
-}
-
-fn mark_crashed(job: &mut Job, at: DateTime<FixedOffset>) {
-    job.state = JobState::Failed;
-    job.error = Some("worker crashed".into());
-    job.lease = None;
-    job.updated_at = at;
+fn exhausted(job: &Job, holder: crate::cleanup::Holder) -> bool {
+    job.lease.is_some()
+        && !holder.live()
+        && matches!(job.state, JobState::Running | JobState::Analyzed)
+        && (job.attempts.saturating_add(1) >= MAX_ATTEMPTS || job.is_interactive())
 }
 
 /// An interactive job's holder went away: failed for good, so no worker
@@ -2105,36 +2994,185 @@ fn mark_crashed(job: &mut Job, at: DateTime<FixedOffset>) {
 fn mark_interrupted(job: &mut Job, at: DateTime<FixedOffset>) {
     job.state = JobState::Failed;
     job.error = Some(INTERRUPTED.into());
-    job.lease = None;
     job.attempts = job.attempts.max(MAX_ATTEMPTS);
     job.updated_at = at;
 }
 
-/// Whether `job` works on `meeting`: its input names the meeting
-/// (`meeting_id`), a recording hash (`sha256`) or the recording session
-/// (`session_id`), or its key is the meeting ID or a recording hash.
-pub fn job_refers_to(job: &Job, meeting: &crate::schema::Meeting) -> bool {
-    let input = |k: &str| job.input.get(k).and_then(serde_json::Value::as_str);
-    if input("meeting_id") == Some(meeting.id.as_str())
-        || job.key == meeting.id.as_str()
-        || input("session_id").is_some_and(|session| {
-            meeting
-                .source_id
-                .as_deref()
-                .and_then(|id| id.strip_prefix("recording:"))
-                == Some(session)
-        })
-    {
-        return true;
+fn reject_generic_vectors(kind: &str) -> Result<()> {
+    if kind == VECTORS_KIND {
+        return Err(Error::InvalidInput(
+            "Search jobs require a revision and approval".into(),
+        ));
     }
-    let Some(r) = &meeting.recording else {
-        return false;
+    Ok(())
+}
+
+/// Keep the narrower Search authorization when requests share a meeting.
+pub fn request_vectors(
+    tx: &mut WriteTx<'_>,
+    meeting: &MeetingId,
+    expected: Option<&str>,
+) -> Result<JobId> {
+    let revision = crate::index::Index::open_readonly(tx.root())?.window_revision(meeting)?;
+    request_vector_refresh(tx, meeting, expected, None, revision.as_deref(), None)
+}
+
+/// Bind a Search request to the exact transcript being published.
+pub fn request_vectors_for_publication(
+    tx: &mut WriteTx<'_>,
+    revision: &crate::publication::TranscriptRevision,
+    expected: Option<&str>,
+) -> Result<JobId> {
+    request_vector_refresh(
+        tx,
+        revision.meeting(),
+        expected,
+        None,
+        Some(revision.windows()),
+        Some(revision),
+    )
+}
+
+/// A new model selection replaces older role-only work while preserving
+/// approvals attached to specific transcript changes.
+pub fn request_role_vectors(
+    tx: &mut WriteTx<'_>,
+    meeting: &MeetingId,
+    expected: &str,
+    model: &str,
+) -> Result<JobId> {
+    let revision = crate::index::Index::open_readonly(tx.root())?.window_revision(meeting)?;
+    request_vector_refresh(
+        tx,
+        meeting,
+        Some(expected),
+        Some(model),
+        revision.as_deref(),
+        None,
+    )
+}
+
+fn request_vector_refresh(
+    tx: &mut WriteTx<'_>,
+    meeting: &MeetingId,
+    expected: Option<&str>,
+    selected_model: Option<&str>,
+    revision: Option<&str>,
+    publication: Option<&crate::publication::TranscriptRevision>,
+) -> Result<JobId> {
+    let queue = Queue::open(tx.root())?;
+    let job = queue.request_with_input(tx, VECTORS_KIND, meeting.as_str(), |existing| {
+        let prior = existing.filter(|job| {
+            matches!(job.state, JobState::Queued | JobState::Running)
+                || (job.state == JobState::Failed
+                    && (job.attempts < MAX_ATTEMPTS || expected.is_none()))
+                || (job.state == JobState::Done && expected.is_none())
+        });
+        let prior_confirmation = prior.and_then(|job| job.input["search_confirmation"].as_str());
+        let prior_role_only = prior.is_some_and(|job| job.input["search_role_only"] == true);
+        let role_only = if expected.is_none() {
+            prior_role_only
+        } else {
+            selected_model.is_some() && (prior_confirmation.is_none() || prior_role_only)
+        };
+        // Conflicting transcript-specific confirmations permit local
+        // inference only. A model selection can supersede its own work.
+        let approved = match (prior_confirmation, expected) {
+            (_, Some(expected)) if role_only => Some(expected),
+            (Some(prior), Some(expected)) if prior != expected => Some(""),
+            (prior, expected) => prior.or(expected),
+        };
+        let mut input = serde_json::json!({ "meeting_id": meeting, "search_revision": revision });
+        if let Some(publication) = publication {
+            input["publication_revision"] = serde_json::to_value(publication)
+                .map_err(|e| Error::Internal(format!("serialising Search publication: {e}")))?;
+        } else if selected_model.is_none()
+            && expected.is_none()
+            && let Some(bound) = prior.and_then(|job| job.input.get("publication_revision"))
+        {
+            // An unconfirmed refresh cannot reuse a publication's approval
+            // for a different transcript.
+            input["publication_revision"] = bound.clone();
+        }
+        if let Some(model) =
+            selected_model.or_else(|| prior.and_then(|job| job.input["search_model"].as_str()))
+        {
+            input["search_model"] = model.into();
+        }
+        if let Some(approved) = approved {
+            input["search_confirmation"] = approved.into();
+        }
+        if role_only {
+            input["search_role_only"] = true.into();
+        }
+        Ok(input)
+    })?;
+    Ok(job.id)
+}
+
+/// Narrows an existing refresh before a job publishes a revised transcript.
+pub fn narrow_pending_vectors(
+    tx: &mut WriteTx<'_>,
+    revision: &crate::publication::TranscriptRevision,
+    expected: &str,
+) -> Result<()> {
+    let queue = Queue::open(tx.root())?;
+    match queue.get(&JobId::for_key(VECTORS_KIND, revision.meeting().as_str())) {
+        Ok(job) if job.claimable_state() => {
+            request_vectors_for_publication(tx, revision, Some(expected))?;
+            Ok(())
+        }
+        Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `job`'s kind, key or input name `meeting` (its ID, recording
+/// session, a recording hash or its manifest source ID): for listing a
+/// meeting's jobs only. A cleanup never leaves a job out on this answer: it
+/// asks [`Job::owner`], whose "unknown" counts as the meeting's.
+pub fn job_refers_to(job: &Job, meeting: &crate::schema::Meeting) -> bool {
+    job.owner(&CleanupTarget::Meeting(meeting)).names_target()
+}
+
+impl Job {
+    /// Whose the job is for a cleanup of `target`
+    /// ([`crate::cleanup::job_owner`], the one rule).
+    pub fn owner(&self, target: &CleanupTarget<'_>) -> crate::cleanup::Ownership {
+        crate::cleanup::job_owner(&self.kind, &self.key, &self.input, target)
+    }
+}
+
+pub use crate::cleanup::CleanupTarget;
+
+fn recording_journal<'a>(
+    kind: &str,
+    key: &str,
+    input: &'a serde_json::Value,
+    session: &str,
+) -> Option<&'a Path> {
+    let key = match kind {
+        RECORD_FINAL_KIND => key,
+        RECORD_PROVISIONAL_KIND => key.split_once('@')?.0,
+        _ => return None,
     };
-    let sha256 = input("sha256");
-    let names = |h: &str| !h.is_empty() && (job.key == h || sha256 == Some(h));
-    names(&r.sha256)
-        || r.source_sha256.as_deref().is_some_and(names)
-        || r.sources.iter().any(|s| names(&s.sha256))
+    let dir = Path::new(input.get("journal_dir")?.as_str()?);
+    (key == session
+        && input.get("session_id")?.as_str()? == session
+        && dir.is_absolute()
+        && dir.file_name()? == session)
+        .then_some(dir)
+}
+
+fn require_job_profile(lib: &Library, job: &Job) -> Result<()> {
+    if lib.can_run_job(job) {
+        Ok(())
+    } else {
+        Err(Error::LibraryBusy(format!(
+            "{} belongs to another or unknown profile",
+            job.id
+        )))
+    }
 }
 
 fn busy_error(kind: &str, key: &str) -> Error {
@@ -2177,6 +3215,12 @@ pub struct LeaseHandle {
     lost: Arc<AtomicBool>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
+}
+
+enum FailureBudget {
+    Count,
+    Preserve,
+    Exhaust,
 }
 
 impl LeaseHandle {
@@ -2251,6 +3295,164 @@ impl LeaseHandle {
         self.queue.job_dir(&self.job.id)
     }
 
+    /// [`Queue::read_metadata`] for this job.
+    pub fn read_metadata(&self, name: &str) -> Result<Option<(Vec<u8>, crate::ledger::Mark)>> {
+        self.queue.read_metadata(&self.job.id, name)
+    }
+
+    /// [`Queue::write_metadata`] for this job.
+    pub fn write_metadata(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.queue.write_metadata(&self.job.id, name, bytes)
+    }
+
+    /// Stamps the job with this attempt as the one starting a Move, refused
+    /// while the folder holds a Move journal or receipt to settle first.
+    pub fn begin_move(&self, lib: &Library) -> Result<()> {
+        let dir = self.job_dir();
+        self.update_job(lib, |job| {
+            if [MOVE_JOURNAL, MOVE_CONFLICT]
+                .iter()
+                .any(|name| crate::cleanup::present_or_unknown(&dir.join(name)))
+            {
+                return Err(Error::AlreadyExists(format!(
+                    "job {} holds an unsettled move; it is recovered before another starts",
+                    job.id
+                )));
+            }
+            job.move_attempt = Some(self.token.clone());
+            Ok(())
+        })
+    }
+
+    /// Persists an attempt's scratch name before its exclusive creation.
+    /// A reservation is never proof that the file at the name is ours.
+    pub fn reserve_stage(&self, lib: &Library, path: &Path) -> Result<()> {
+        self.write_stage_mark(lib, path, crate::ledger::Mark::UnfinishedStage)
+    }
+
+    /// Binds an exclusively created stage to the bytes its writer produced.
+    pub fn finish_stage(
+        &self,
+        lib: &Library,
+        path: &Path,
+        mark: crate::ledger::Mark,
+    ) -> Result<()> {
+        self.write_stage_mark(lib, path, mark)
+    }
+
+    /// Records the identity of the file this attempt has just created
+    /// exclusively at its reserved stage name, before writing into it.
+    pub fn created_stage(
+        &self,
+        lib: &Library,
+        path: &Path,
+        identity: crate::cleanup::FileIdentity,
+    ) -> Result<()> {
+        let name = direct_child_name(&self.job_dir(), path)?;
+        self.update_job(lib, |job| {
+            if job.owned_files.get(&name) != Some(&crate::ledger::Mark::UnfinishedStage) {
+                return Err(Error::InvalidInput(format!(
+                    "no stage reservation for {}",
+                    path.display()
+                )));
+            }
+            job.stage_ids.insert(name, identity);
+            Ok(())
+        })
+    }
+
+    /// Forgets this attempt's reservation once nothing is at the name (a
+    /// private output folder removed empty).
+    pub fn drop_stage(&self, lib: &Library, path: &Path) -> Result<()> {
+        let name = direct_child_name(&self.job_dir(), path)?;
+        self.update_job(lib, |job| {
+            if job.owned_files.get(&name) == Some(&crate::ledger::Mark::UnfinishedStage)
+                && !crate::cleanup::present(path)?
+            {
+                job.owned_files.remove(&name);
+                job.stage_ids.remove(&name);
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes each stage an earlier attempt created but never marked (a
+    /// copy killed part-way) while its name still holds the very file that
+    /// attempt created. A stage without a recorded identity, or whose name
+    /// now holds another file, stays listed as unverified staging.
+    pub fn clear_killed_stages(&self, lib: &Library) -> Result<()> {
+        use crate::ledger::Mark;
+        let dir = self.job_dir();
+        self.update_job(lib, |job| {
+            let killed: Vec<_> = job
+                .stage_ids
+                .iter()
+                .filter(|(name, _)| job.owned_files.get(*name) == Some(&Mark::UnfinishedStage))
+                .map(|(name, id)| (name.clone(), *id))
+                .collect();
+            for (name, identity) in killed {
+                let path = dir.join(&name);
+                let gone = match fs::File::open(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => true,
+                    Err(_) => false,
+                    Ok(mut file) => {
+                        crate::cleanup::FileIdentity::from_file(&file).ok() == Some(identity)
+                            && crate::cleanup::StoreRoot::open(&dir)?.is_some_and(|store| {
+                                crate::ledger::handle_mark(&path, &mut file)
+                                    .and_then(|m| store.remove_owned_file(&path, &m, identity))
+                                    .unwrap_or(false)
+                            })
+                    }
+                };
+                if gone {
+                    job.owned_files.remove(&name);
+                    job.stage_ids.remove(&name);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Updates this job's record under the library and queue locks while
+    /// this handle still holds the lease.
+    fn update_job(&self, lib: &Library, f: impl FnOnce(&mut Job) -> Result<()>) -> Result<()> {
+        lib.write(|_| {
+            let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+            let mut job = self.queue.get(&self.job.id)?;
+            if job.lease.as_ref().map(|l| l.token.as_str()) != Some(self.token.as_str()) {
+                return Err(Error::LeaseLost(format!("job {}", self.job.id)));
+            }
+            f(&mut job)?;
+            self.queue.write_job(&job)
+        })
+    }
+
+    fn write_stage_mark(
+        &self,
+        lib: &Library,
+        path: &Path,
+        mark: crate::ledger::Mark,
+    ) -> Result<()> {
+        use crate::ledger::Mark;
+        let name = direct_child_name(&self.job_dir(), path)?;
+        self.update_job(lib, |job| {
+            if mark == Mark::UnfinishedStage {
+                if crate::cleanup::present(path)? {
+                    return Err(Error::AlreadyExists(path.display().to_string()));
+                }
+            } else if !matches!(mark, Mark::File { .. })
+                || job.owned_files.get(&name) != Some(&Mark::UnfinishedStage)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "no stage reservation for {}",
+                    path.display()
+                )));
+            }
+            job.owned_files.insert(name, mark);
+            Ok(())
+        })
+    }
+
     /// Whether the heartbeat has seen another holder's token (or the job vanish).
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
@@ -2274,6 +3476,7 @@ impl LeaseHandle {
                 Ok((out, state, None))
             },
             None,
+            FailureBudget::Count,
         )
     }
 
@@ -2281,7 +3484,36 @@ impl LeaseHandle {
     /// handle still holds it. The lease stays held.
     pub fn fail(&self, lib: &Library, error: impl Into<String>) -> Result<()> {
         let error = error.into();
-        self.held_write(lib, |_, _| Ok(((), JobState::Failed, Some(error))), None)
+        self.held_write(
+            lib,
+            |_, _| Ok(((), JobState::Failed, Some(error))),
+            None,
+            FailureBudget::Count,
+        )
+    }
+
+    /// Reports a temporarily blocked move recovery without spending a
+    /// processing attempt; automatic runs wait [`MOVE_RECOVERY_RETRY`]
+    /// before taking it again. The caller still releases the lease.
+    pub fn defer_move_recovery(&self, lib: &Library, error: impl Into<String>) -> Result<()> {
+        let error = error.into();
+        self.held_write(
+            lib,
+            |_, _| Ok(((), JobState::Failed, Some(error))),
+            None,
+            FailureBudget::Preserve,
+        )
+    }
+
+    /// Fails this request for good. A fresh explicit request can restart it.
+    pub fn fail_terminal(&self, lib: &Library, error: impl Into<String>) -> Result<()> {
+        let error = error.into();
+        self.held_write(
+            lib,
+            |_, _| Ok(((), JobState::Failed, Some(error))),
+            None,
+            FailureBudget::Exhaust,
+        )
     }
 
     /// Marks the job `failed` with `error` for good: it keeps `kept`, a file
@@ -2299,6 +3531,7 @@ impl LeaseHandle {
             lib,
             |_, _| Ok(((), JobState::Failed, Some(error))),
             Some(kept),
+            FailureBudget::Exhaust,
         )
     }
 
@@ -2327,12 +3560,38 @@ impl LeaseHandle {
                 job.error = None;
             }
             let at = now();
+            if restart {
+                job.started_at = Some(at);
+                job.progress = None;
+            }
             if let Some(lease) = job.lease.as_mut() {
                 lease.renewed_at = at;
             }
             job.updated_at = at;
             self.queue.write_job(&job)
         })
+    }
+
+    /// Reads the current input after checking the lease. Holding the library
+    /// write lets the caller pair it with the state that input authorizes.
+    pub fn read_in(&self, _tx: &WriteTx<'_>) -> Result<Job> {
+        let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+        self.held_job()
+    }
+
+    /// Saves the recording recovery details before publishing the meeting.
+    pub fn record_recovery_in(
+        &self,
+        _tx: &WriteTx<'_>,
+        retained: &[crate::cleanup::LeftItem],
+    ) -> Result<()> {
+        let _q = self.queue.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.held_job()?;
+        if job.recording_recovery != retained {
+            job.recording_recovery = retained.to_vec();
+            self.queue.write_job(&job)?;
+        }
+        Ok(())
     }
 
     /// Inside a library write the caller holds: re-reads the job under the
@@ -2342,10 +3601,10 @@ impl LeaseHandle {
     /// requests written since the claim ([`Queue::request`], also under the
     /// library lock) are seen and never overwritten by an older copy. Then
     /// writes the record with `next`: `None` keeps the state,
-    /// [`Next::Done`] completes the job, [`Next::Requeue`] puts it back at
-    /// the end of the queue (`queued`, `created_at` now, so jobs queued
-    /// meanwhile run first), not to be claimed before `not_before`. The
-    /// lease stays held; release it afterwards. Attempts are unchanged.
+    /// [`Next::Done`] completes the job, [`Next::Fail`] counts a failure
+    /// (exhausting attempts for a terminal failure), and [`Next::Requeue`]
+    /// puts it back at the end of the queue, not to be claimed before
+    /// `not_before`. The lease stays held; release it afterwards.
     pub fn update_in<T>(
         &self,
         _tx: &mut WriteTx<'_>,
@@ -2365,6 +3624,14 @@ impl LeaseHandle {
                 job.state = JobState::Done;
                 job.error = None;
                 job.not_before = None;
+            }
+            Some(Next::Fail { error, terminal }) => {
+                job.state = JobState::Failed;
+                job.error = Some(error);
+                job.attempts += 1;
+                if terminal {
+                    job.attempts = job.attempts.max(MAX_ATTEMPTS);
+                }
             }
             Some(Next::Requeue { not_before }) => {
                 job.state = JobState::Queued;
@@ -2392,8 +3659,7 @@ impl LeaseHandle {
             Err(Error::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        if job.lease.as_ref().is_some_and(|l| l.token == self.token) {
-            job.lease = None;
+        if crate::cleanup::release_owned_lease(&mut job.lease, &self.token) {
             job.updated_at = now();
             self.queue.write_job(&job)?;
         }
@@ -2410,6 +3676,7 @@ impl LeaseHandle {
         lib: &Library,
         f: impl FnOnce(&mut WriteTx<'_>, &Path) -> Result<(T, JobState, Option<String>)>,
         keeps: Option<PathBuf>,
+        budget: FailureBudget,
     ) -> Result<T> {
         if self.is_lost() {
             return Err(self.lost_error());
@@ -2428,13 +3695,21 @@ impl LeaseHandle {
             job.state = state;
             job.error = error;
             if state == JobState::Failed {
-                job.attempts += 1;
+                job.attempts = match budget {
+                    FailureBudget::Count => job.attempts + 1,
+                    FailureBudget::Preserve => job.attempts,
+                    FailureBudget::Exhaust => job.attempts.max(MAX_ATTEMPTS),
+                };
             }
             if let Some(kept) = keeps {
                 job.keeps = Some(kept);
-                job.attempts = job.attempts.max(MAX_ATTEMPTS);
             }
             let at = now();
+            if state == JobState::Failed && matches!(budget, FailureBudget::Preserve) {
+                job.not_before = TimeDelta::from_std(MOVE_RECOVERY_RETRY)
+                    .ok()
+                    .and_then(|delay| at.checked_add_signed(delay));
+            }
             if let Some(lease) = job.lease.as_mut() {
                 lease.renewed_at = at;
             }
@@ -2566,6 +3841,65 @@ mod tests {
         cond()
     }
 
+    /// R19A-1 source check: a lease is written (a job claimed) only in
+    /// `claim_when_free`, and every path through it takes the cleanup fence
+    /// before the queue lock, so no claim passes a cleanup's plan and
+    /// commit. A planted claim elsewhere is found.
+    #[test]
+    fn no_claim_path_bypasses_the_cleanup_fence() {
+        fn findings(source: &str) -> Vec<String> {
+            let production = crate::cleanup::production_lines(source);
+            let lines: Vec<&str> = source.lines().collect();
+            let start = (0..lines.len())
+                .position(|n| production[n] && lines[n].contains("fn claim_when_free("))
+                .expect("claim_when_free");
+            let stop = start
+                + lines[start..]
+                    .iter()
+                    .position(|l| *l == "    }")
+                    .expect("its end");
+            let mut found = Vec::new();
+            for (n, line) in lines.iter().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                let claims = code.contains("lease = Some(") || code.contains("lease: Some(");
+                if production[n] && claims && !(start..stop).contains(&n) {
+                    found.push(format!(
+                        "queue.rs:{}: a lease written outside claim_when_free",
+                        n + 1
+                    ));
+                }
+            }
+            let body = &lines[start..stop];
+            let locks: Vec<usize> = (0..body.len())
+                .filter(|&n| body[n].contains("self.lock("))
+                .collect();
+            for at in locks {
+                if !body[..at]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|l| l.contains("claim_fence("))
+                {
+                    found.push(format!(
+                        "queue.rs:{}: the queue lock without the fence",
+                        start + at + 1
+                    ));
+                }
+            }
+            found
+        }
+        let source = include_str!("queue.rs");
+        assert!(findings(source).is_empty(), "{:#?}", findings(source));
+        let planted = crate::cleanup::planted(
+            source,
+            "pub fn set_state(",
+            "        job.lease = Some(Lease { pid, token, renewed_at });",
+        );
+        assert_eq!(findings(&planted).len(), 1);
+        let unfenced = source.replacen("crate::cleanup::claim_fence(&self.root)?;", "();", 1);
+        assert_eq!(findings(&unfenced).len(), 1);
+    }
+
     #[test]
     fn job_ids_are_stable_and_validated() {
         let a = JobId::for_key("import", "abc");
@@ -2577,6 +3911,196 @@ mod tests {
         }
         let json = serde_json::to_string(&JobState::Analyzed).unwrap();
         assert_eq!(json, "\"analyzed\"");
+    }
+
+    #[test]
+    fn r41_profiles_cannot_claim_each_others_queue_jobs() {
+        let (tmp, lib, queue) = setup();
+        let (original, copy) = copied_queue_profiles(tmp.path(), &lib);
+        let probe = Probe::new(1, &[]);
+        let session = "synthetic-session";
+        let journal = copy.cleanup_profile().unwrap().join(session);
+        let record = copy
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({
+                        "session_id": session, "journal_dir": journal,
+                    }),
+                )
+            })
+            .unwrap();
+        let reprocess = original
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    REPROCESS_KIND,
+                    "m-000001",
+                    serde_json::json!({
+                        "meeting_id": "m-000001",
+                    }),
+                )
+            })
+            .unwrap();
+
+        for (requester, owner, id) in [(&original, &copy, record), (&copy, &original, reprocess)] {
+            let before = fs::read(queue.job_dir(&id).join(JOB_JSON)).unwrap();
+            assert!(
+                queue.claim(requester, &id, &probe).unwrap().is_none(),
+                "{id}"
+            );
+            assert_eq!(fs::read(queue.job_dir(&id).join(JOB_JSON)).unwrap(), before);
+            assert!(queue.claim(owner, &id, &probe).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn r41_original_profile_claims_legacy_enrich_job() {
+        let (tmp, lib, queue) = setup();
+        let (original, copy) = copied_queue_profiles(tmp.path(), &lib);
+        let probe = Probe::new(1, &[]);
+        // A 0.3.0 queue file has no profile field.
+        let id = lib
+            .write(|tx| queue.enqueue(tx, ENRICH_KIND, "m-000001", enrich_input(1, false)))
+            .unwrap();
+        assert!(queue.get(&id).unwrap().profile.is_none());
+        let path = queue.job_dir(&id).join(JOB_JSON);
+        let before = fs::read(&path).unwrap();
+        assert!(queue.claim(&copy, &id, &probe).unwrap().is_none());
+        assert_eq!(fs::read(path).unwrap(), before);
+
+        let claim = queue.claim(&original, &id, &probe).unwrap().unwrap();
+        assert_eq!(claim.claimed_job().state, JobState::Running);
+        assert!(queue.get(&id).unwrap().profile.is_some());
+    }
+
+    #[test]
+    fn r41_moved_profile_claims_jobs_with_its_original_identity() {
+        let (tmp, lib, queue) = setup();
+        let (original, copy) = copied_queue_profiles(tmp.path(), &lib);
+        let original_dir = tmp.path().join("original");
+        let moved_dir = tmp.path().join("moved");
+        let identity = crate::maintenance::profile_id(&original_dir).unwrap();
+        assert!(identity.is_some());
+        assert_ne!(
+            crate::maintenance::profile_id(&tmp.path().join("copy")).unwrap(),
+            identity
+        );
+        let id = original
+            .write(|tx| queue.enqueue(tx, ENRICH_KIND, "m-000001", enrich_input(1, false)))
+            .unwrap();
+        assert!(queue.get(&id).unwrap().profile.is_some());
+        drop(original);
+        fs::rename(&original_dir, &moved_dir).unwrap();
+        let lease = crate::maintenance::ModeLease::acquire(&moved_dir, Duration::ZERO).unwrap();
+        assert_eq!(
+            crate::maintenance::profile_id(&moved_dir).unwrap(),
+            identity
+        );
+        let moved = lib.with_mode_lease(Arc::new(lease)).unwrap();
+        assert!(moved.profile_location_confirmed());
+        let probe = Probe::new(1, &[]);
+        assert!(queue.claim(&copy, &id, &probe).unwrap().is_none());
+        assert!(queue.claim(&moved, &id, &probe).unwrap().is_some());
+    }
+
+    #[test]
+    fn r41_playback_requests_dedupe_only_within_the_destination_profile() {
+        let (tmp, lib, queue) = setup();
+        let (original, copy) = copied_queue_profiles(tmp.path(), &lib);
+        let original = original.with_playback_cache(&tmp.path().join("cache"));
+        let other_cache = original
+            .clone()
+            .with_playback_cache(&tmp.path().join("other-cache"));
+        let copy = copy.with_playback_cache(&tmp.path().join("copy-cache"));
+        let probe = Probe::new(1, &[]);
+        let meeting = MeetingId::parse("m-000001").unwrap();
+        let sha = "a".repeat(64);
+        let enqueue = |lib| crate::ops::enqueue_playback_cache(lib, &meeting, &sha).unwrap();
+        let for_original = enqueue(&original);
+        assert_eq!(for_original, enqueue(&original));
+        assert!(queue.claim(&copy, &for_original, &probe).unwrap().is_none());
+        assert!(
+            queue
+                .claim(&other_cache, &for_original, &probe)
+                .unwrap()
+                .is_none()
+        );
+        let for_other_cache = enqueue(&other_cache);
+        assert_ne!(for_original, for_other_cache);
+        assert_eq!(
+            queue.get(&for_original).unwrap().profile,
+            queue.get(&for_other_cache).unwrap().profile
+        );
+        let for_copy = enqueue(&copy);
+        assert_ne!(for_original, for_copy);
+        assert_eq!(for_copy, enqueue(&copy));
+        assert!(queue.claim(&original, &for_copy, &probe).unwrap().is_none());
+        assert!(
+            queue
+                .claim(&original, &for_original, &probe)
+                .unwrap()
+                .is_some()
+        );
+        assert!(queue.claim(&copy, &for_copy, &probe).unwrap().is_some());
+    }
+
+    fn copied_queue_profiles(root: &Path, lib: &Library) -> (Library, Library) {
+        use crate::maintenance::{ModeLease, PROFILE_LOCATION, PROFILE_MARKER};
+
+        let original = root.join("original");
+        let copy = root.join("copy");
+        let lease = ModeLease::acquire(&original, Duration::ZERO).unwrap();
+        fs::create_dir(&copy).unwrap();
+        for file in [PROFILE_MARKER, PROFILE_LOCATION] {
+            fs::copy(original.join(file), copy.join(file)).unwrap();
+        }
+        let copy_lease = ModeLease::acquire(&copy, Duration::ZERO).unwrap();
+        (
+            lib.clone().with_mode_lease(Arc::new(lease)).unwrap(),
+            lib.clone().with_mode_lease(Arc::new(copy_lease)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn r47_unconfirmed_profile_cannot_restart_done_playback() {
+        use crate::maintenance::{ModeLease, PROFILE_LOCATION, PROFILE_MARKER};
+
+        let (tmp, lib, queue) = setup();
+        let data = tmp.path().join("original");
+        let copy = tmp.path().join("unconfirmed");
+        let cache = tmp.path().join("cache");
+        let lease = ModeLease::acquire(&data, Duration::ZERO).unwrap();
+        let original = lib
+            .clone()
+            .with_mode_lease(Arc::new(lease))
+            .unwrap()
+            .with_playback_cache(&cache);
+        fs::create_dir(&copy).unwrap();
+        fs::copy(data.join(PROFILE_MARKER), copy.join(PROFILE_MARKER)).unwrap();
+        fs::write(copy.join(PROFILE_LOCATION), "0".repeat(64)).unwrap();
+        let unconfirmed = lib.with_cleanup_profile(&copy).with_playback_cache(&cache);
+        assert!(!unconfirmed.profile_location_confirmed());
+
+        let meeting = MeetingId::parse("m-000001").unwrap();
+        let sha = "a".repeat(64);
+        let enqueue = |lib| crate::ops::enqueue_playback_cache(lib, &meeting, &sha);
+        let id = enqueue(&original).unwrap();
+        let probe = Probe::new(1, &[]);
+        let holder = queue.claim(&original, &id, &probe).unwrap().unwrap();
+        holder
+            .commit(&original, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        holder.release(&original).unwrap();
+
+        let record = queue.job_dir(&id).join(JOB_JSON);
+        let before = fs::read(&record).unwrap();
+        assert_eq!(enqueue(&unconfirmed).unwrap_err().code(), "library_busy");
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert_eq!(enqueue(&original).unwrap(), id);
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Queued);
     }
 
     #[test]
@@ -2775,7 +4299,11 @@ mod tests {
         // Even marked done by an administrative reset, the folder stays.
         lib.write(|tx| q.set_state(tx, &id, JobState::Done, None))
             .unwrap();
-        assert_eq!(lib.write(|tx| q.remove_finished(tx, "import")).unwrap(), 0);
+        assert_eq!(
+            lib.write(|tx| q.remove_finished(tx, "import", &probe))
+                .unwrap(),
+            0
+        );
         assert!(kept.is_file());
         // Once the user moved the file away, an explicit re-run restarts it.
         lib.write(|tx| q.set_state(tx, &id, JobState::Failed, None))
@@ -2832,8 +4360,14 @@ mod tests {
         assert_eq!(job.lease.unwrap().token, holder.token());
     }
 
+    fn age_lease(q: &Queue, id: &JobId, age: Duration) {
+        let mut job = q.get(id).unwrap();
+        job.lease.as_mut().unwrap().renewed_at = now() - TimeDelta::from_std(age).unwrap();
+        q.write_job(&job).unwrap();
+    }
+
     #[test]
-    fn claim_refuses_live_lease_and_reclaims_stale_one() {
+    fn claim_refuses_a_live_holder_until_grace_expires() {
         let (_tmp, lib, q) = setup();
         let id = enqueue(&lib, &q, "k");
         let probe = Probe::new(100, &[]);
@@ -2845,10 +4379,15 @@ mod tests {
         assert_eq!(job.lease.as_ref().unwrap().token, first.token());
         assert!(q.claim(&lib, &id, &probe).unwrap().is_none());
 
-        // Stop renewing without releasing: the lease goes stale.
+        // The stale holder may still write files while within grace.
         drop(first);
+        age_lease(&q, &id, q.stale_after() + BEAT * 2);
         assert!(q.claim(&lib, &id, &probe).unwrap().is_none());
-        std::thread::sleep(q.stale_after() + BEAT * 2);
+        age_lease(
+            &q,
+            &id,
+            Queue::REVOKED_HOLDER_GRACE + Duration::from_secs(1),
+        );
         let second = q.claim(&lib, &id, &probe).unwrap().unwrap();
         assert_eq!(q.get(&id).unwrap().attempts, 1);
 
@@ -2985,8 +4524,8 @@ mod tests {
         let id = enqueue(&lib, &q, "k");
         let crashed = q.claim(&lib, &id, &Probe::new(100, &[])).unwrap().unwrap();
         crashed
-            .commit(&lib, JobState::Analyzed, |_, dir| {
-                fsutil::write_atomic(&dir.join("hints.json"), b"[]\n")
+            .commit(&lib, JobState::Analyzed, |_, _| {
+                crashed.write_metadata("hints.json", b"[]\n")
             })
             .unwrap();
         // The process dies: no release, no more heartbeats.
@@ -2997,7 +4536,11 @@ mod tests {
         let q2 = Queue::open(tmp.path()).unwrap().with_heartbeat(BEAT);
         let probe = Probe::new(300, &[100]);
         assert!(q2.claim(&lib2, &id, &probe).unwrap().is_none());
-        std::thread::sleep(q2.stale_after() + BEAT * 2);
+        age_lease(
+            &q2,
+            &id,
+            Queue::REVOKED_HOLDER_GRACE + Duration::from_secs(1),
+        );
         let resumed = q2.claim(&lib2, &id, &probe).unwrap().unwrap();
         let job = q2.get(&id).unwrap();
         assert_eq!(job.state, JobState::Analyzed, "progress is kept");
@@ -3010,7 +4553,9 @@ mod tests {
 
         // Finished jobs are removed; others stay.
         let other = enqueue(&lib2, &q2, "k2");
-        let removed = lib2.write(|tx| q2.remove_finished(tx, "import")).unwrap();
+        let removed = lib2
+            .write(|tx| q2.remove_finished(tx, "import", &probe))
+            .unwrap();
         assert_eq!(removed, 1);
         assert!(!q2.job_dir(&id).exists());
         assert_eq!(q2.get(&other).unwrap().state, JobState::Queued);
@@ -3070,7 +4615,11 @@ mod tests {
             })
         });
         entered_rx.recv().unwrap();
-        std::thread::sleep(q.stale_after() + BEAT);
+        age_lease(
+            &q,
+            &id,
+            Queue::REVOKED_HOLDER_GRACE + Duration::from_secs(1),
+        );
         let (result_tx, result_rx) = mpsc::channel();
         let claim_lib = lib.clone();
         let claim_queue = q.clone();
@@ -3221,6 +4770,15 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || restart(5).is_ok()));
         assert_eq!(q.get(&id).unwrap().input["n"], 5);
 
+        let fenced = q.get(&id).unwrap().lease.unwrap();
+        assert_eq!(fenced.token, REVOKED_TOKEN);
+        assert_eq!(fenced.pid, 100);
+        assert!(
+            q.claim(&lib, &id, &Probe::new(200, &[100]))
+                .unwrap()
+                .is_none()
+        );
+
         // Queue::enqueue keeps its semantics: done work is left alone (a
         // manifest resume never restarts its finished imports).
         let import = enqueue(&lib, &q, "done-import");
@@ -3237,7 +4795,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(q.get(&import).unwrap(), before);
-        let holder = q.claim(&lib, &id, &Probe::new(100, &[])).unwrap().unwrap();
+        let holder = q.claim(&lib, &id, &Probe::new(200, &[])).unwrap().unwrap();
         holder.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
         holder.release(&lib).unwrap();
         lib.write(|tx| q.enqueue(tx, ENRICH_KIND, m.as_str(), enrich_input(9, false)))
@@ -3462,16 +5020,14 @@ mod tests {
         let lease = q.claim(&lib, &healthy, &probe).unwrap().unwrap();
         lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
         lease.release(&lib).unwrap();
-        assert_eq!(lib.write(|tx| q.remove_finished(tx, "import")).unwrap(), 1);
+        assert_eq!(
+            lib.write(|tx| q.remove_finished(tx, "import", &probe))
+                .unwrap(),
+            1
+        );
 
         // The unreadable one is never claimed or removed by accident.
         assert_eq!(q.claim(&lib, &bad, &probe).unwrap_err().code(), "schema");
-        assert_eq!(
-            lib.write(|tx| q.remove_revoked(tx, &bad, &probe))
-                .unwrap_err()
-                .code(),
-            "schema"
-        );
         assert!(q.job_dir(&bad).join(JOB_JSON).is_file());
 
         // Quarantine moves it aside whole; then it can be requested again.
@@ -3501,60 +5057,30 @@ mod tests {
     }
 
     #[test]
-    fn revoked_cleanup_is_bounded_under_pid_reuse_and_keeps_only_copies() {
+    fn r14_remove_finished_keeps_a_stalled_live_holder() {
         let (_tmp, lib, q) = setup();
-        let id = enqueue(&lib, &q, "revoked");
-        let mut holder = q.claim(&lib, &id, &Probe::new(100, &[])).unwrap().unwrap();
+        let id = enqueue(&lib, &q, "stalled");
+        let probe = Probe::new(100, &[]);
+        let mut holder = q.claim(&lib, &id, &probe).unwrap().unwrap();
         holder.stop_heartbeat();
-        // PID 100 looks alive from now on: still the holder, or reused.
-        let reused = Probe::new(300, &[100]);
-        assert!(lib.write(|tx| q.revoke(tx, &id, &reused)).unwrap());
-        assert!(
-            !lib.write(|tx| q.remove_revoked(tx, &id, &reused)).unwrap(),
-            "a recent holder may still write into the folder"
-        );
-        // The revoked holder can no longer commit.
-        assert_eq!(
-            holder
-                .commit(&lib, JobState::Done, |_, _| Ok(()))
-                .unwrap_err()
-                .code(),
-            "lease_lost"
-        );
-        // Past the grace the folder goes, though PID 100 still looks alive.
-        let grace = TimeDelta::from_std(Queue::REVOKED_HOLDER_GRACE).unwrap();
+        holder.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
         let mut job = q.get(&id).unwrap();
-        job.lease.as_mut().unwrap().renewed_at = now() - grace - TimeDelta::seconds(1);
+        job.lease.as_mut().unwrap().renewed_at =
+            now() - TimeDelta::from_std(q.stale_after()).unwrap() - TimeDelta::seconds(1);
         q.write_job(&job).unwrap();
-        assert!(lib.write(|tx| q.remove_revoked(tx, &id, &reused)).unwrap());
-        assert!(!q.job_dir(&id).exists());
 
-        // A stamp far ahead (the clock moved back) is bounded the same way.
-        let ahead = enqueue(&lib, &q, "ahead");
-        let mut holder = q
-            .claim(&lib, &ahead, &Probe::new(100, &[]))
-            .unwrap()
+        let removed = lib
+            .write(|tx| q.remove_finished(tx, "import", &probe))
             .unwrap();
-        holder.stop_heartbeat();
-        lib.write(|tx| q.revoke(tx, &ahead, &reused)).unwrap();
-        let mut job = q.get(&ahead).unwrap();
-        job.lease.as_mut().unwrap().renewed_at = now() + grace + TimeDelta::seconds(60);
-        q.write_job(&job).unwrap();
-        assert!(
-            lib.write(|tx| q.remove_revoked(tx, &ahead, &reused))
-                .unwrap()
-        );
+        assert_eq!(removed, 0, "a stalled holder may still write to its folder");
+        assert!(q.job_dir(&id).join(JOB_JSON).is_file());
 
-        // A revoked folder holding the only copy of a moved original stays,
-        // under the queue lock, whatever its holder.
-        let moved = enqueue(&lib, &q, "moved");
-        fs::write(q.job_dir(&moved).join(MOVE_JOURNAL), b"{}").unwrap();
-        lib.write(|tx| q.revoke(tx, &moved, &reused)).unwrap();
-        let err = lib
-            .write(|tx| q.remove_revoked(tx, &moved, &reused))
-            .unwrap_err();
-        assert_eq!(err.code(), "already_exists");
-        assert!(q.job_dir(&moved).join(MOVE_JOURNAL).is_file());
+        let exited = Probe::new(200, &[]);
+        let removed = lib
+            .write(|tx| q.remove_finished(tx, "import", &exited))
+            .unwrap();
+        assert_eq!(removed, 1, "an expired lease whose holder exited is free");
+        assert!(!q.job_dir(&id).exists());
     }
 
     #[test]
@@ -3639,6 +5165,44 @@ mod tests {
         assert_eq!(stored["state"], "running");
         let job: Job = serde_json::from_slice(&raw).unwrap();
         assert_eq!(job.input, holder.claimed_job().input);
+    }
+
+    #[test]
+    fn r66_checkpoint_rewrite_preserves_equal_length_middle_edit() {
+        let (_tmp, lib, q) = setup();
+        let id = enqueue(&lib, &q, "hints");
+        let mut data = vec![b'a'; (2 << 20) + 512];
+        q.write_metadata(&id, "hints.json", &data).unwrap();
+        let path = q.job_dir(&id).join("hints.json");
+        data[(1 << 20) + 32] = b'Z';
+        fs::write(&path, &data).unwrap();
+        let err = q
+            .write_metadata(&id, "hints.json", b"new checkpoint")
+            .unwrap_err();
+        assert!(err.to_string().contains("hints.json"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), data);
+
+        // An old sampled Mark::File on a >2 MiB file is insufficient to overwrite.
+        let sampled = crate::ledger::bytes_mark(&data);
+        assert!(crate::ledger::check_file_write(&path, Some(&sampled)).is_err());
+    }
+
+    #[test]
+    fn r65_job_metadata_preserves_unlisted_and_changed_hints() {
+        let (_tmp, lib, q) = setup();
+        let id = enqueue(&lib, &q, "hints");
+        let path = q.job_dir(&id).join("hints.json");
+        for listed in [false, true] {
+            if listed {
+                q.write_metadata(&id, "hints.json", b"first").unwrap();
+                q.write_metadata(&id, "hints.json", b"second").unwrap();
+            }
+            fs::write(&path, b"restored").unwrap();
+            let result = q.write_metadata(&id, "hints.json", b"replacement");
+            assert_eq!(fs::read(&path).unwrap(), b"restored");
+            assert!(result.unwrap_err().to_string().contains("hints.json"));
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
@@ -3756,6 +5320,38 @@ mod tests {
         let job = q.get(&interactive).unwrap();
         assert_eq!(job.state, JobState::Failed);
         assert!(!job.is_claimable(), "never re-run by a worker");
+    }
+
+    /// R18A-4 / Part 7 probe: a move whose files could not be checked
+    /// spends no attempt and waits [`MOVE_RECOVERY_RETRY`] before a
+    /// scheduler or an ordinary claim takes it again; an explicit recovery
+    /// does not wait, and a second blocked check pushes the deadline on.
+    #[test]
+    fn a_blocked_move_recovery_waits_for_its_deadline_except_explicitly() {
+        let (_tmp, lib, q) = setup();
+        let me = Probe::new(100, &[]);
+        let job = lib
+            .write(|tx| q.enqueue(tx, IMPORT_KIND, "sha-move", serde_json::json!({})))
+            .unwrap();
+        fs::write(q.job_dir(&job).join(MOVE_JOURNAL), "{}").unwrap();
+        let mut deadline = None;
+        for pass in 0..2 {
+            let h = q.claim_move_recovery(&lib, &job, &me).unwrap().unwrap();
+            let before = now();
+            h.defer_move_recovery(&lib, "could not be checked").unwrap();
+            h.release(&lib).unwrap();
+            let blocked = q.get(&job).unwrap();
+            assert_eq!((blocked.state, blocked.attempts), (JobState::Failed, 0));
+            let due = blocked.not_before.expect("a deadline");
+            let delay = TimeDelta::from_std(MOVE_RECOVERY_RETRY).unwrap();
+            assert!(due >= before + delay && due <= now() + delay, "pass {pass}");
+            assert!(deadline.is_none_or(|d| due >= d));
+            deadline = Some(due);
+            let work = q.snapshot().unwrap().pending_work(&me, &|_| Duration::ZERO);
+            assert!(!work.runnable.contains(&job), "pass {pass}: {work:?}");
+            assert_eq!(work.wake_at, Some(due));
+            assert!(q.claim(&lib, &job, &me).unwrap().is_none(), "pass {pass}");
+        }
     }
 
     /// The polling scheduler's view: a failed job with attempts left is
@@ -4014,5 +5610,186 @@ mod tests {
         assert_eq!((ids(&r), r.remaining), (vec![a, b], 1));
         let r = lib.write(|tx| q.prune(tx, &me, &two)).unwrap();
         assert_eq!((ids(&r), r.remaining), (vec![c], 0));
+    }
+
+    /// The ownership rule of a record that cannot be read: its kind and
+    /// key name what it works on even when its input is lost (a final
+    /// record job is its session's); a kind working on a voice model names
+    /// another target; an unknown kind keyed by no identifier, with nothing
+    /// in its input, names nothing.
+    #[test]
+    fn kind_and_key_name_a_job_whose_input_is_lost() {
+        use crate::cleanup::Ownership;
+        let mut meeting = sample_meeting();
+        meeting.source = crate::schema::Source::Recording;
+        meeting.source_id = Some("recording:s-own".into());
+        let sha = meeting.recording.as_ref().unwrap().sha256.clone();
+        struct Claims(String, String, serde_json::Value);
+        impl Claims {
+            fn owner(&self, target: &CleanupTarget<'_>) -> crate::cleanup::Ownership {
+                crate::cleanup::job_owner(&self.0, &self.1, &self.2, target)
+            }
+        }
+        let claims = |kind: &str, key: &str, input: serde_json::Value| {
+            Claims(kind.into(), key.into(), input)
+        };
+        let session = CleanupTarget::Session("s-own");
+        let meeting_t = CleanupTarget::Meeting(&meeting);
+        let lost = serde_json::Value::Null;
+        let mine = Ownership::from_evidence(true, true);
+        let another = Ownership::from_evidence(false, true);
+        let unknown = Ownership::from_evidence(false, false);
+        for (kind, key, target, owner) in [
+            (RECORD_FINAL_KIND, "s-own", &session, mine),
+            (RECORD_FINAL_KIND, "s-own", &meeting_t, mine),
+            (
+                RECORD_PROVISIONAL_KIND,
+                "s-own@mic3.system2",
+                &session,
+                mine,
+            ),
+            (RECORD_FINAL_KIND, "s-other", &session, another),
+            (IMPORT_KIND, sha.as_str(), &meeting_t, mine),
+            (IMPORT_KIND, &"c".repeat(64), &meeting_t, another),
+            (IMPORT_KIND, &"c".repeat(64), &session, another),
+            (ENRICH_KIND, "m-0000aa", &meeting_t, another),
+            (
+                crate::learning::REIDENTIFY_KIND,
+                "model",
+                &meeting_t,
+                another,
+            ),
+            ("newer-kind", "opaque", &meeting_t, unknown),
+            ("newer-kind", "opaque", &session, unknown),
+        ] {
+            assert_eq!(
+                claims(kind, key, lost.clone()).owner(target),
+                owner,
+                "{kind} {key} for {target}"
+            );
+        }
+        let named = claims(
+            "newer-kind",
+            "opaque",
+            serde_json::json!({"session_id": "s-own"}),
+        );
+        assert_eq!(named.owner(&session), mine);
+        let job = Job {
+            id: JobId::for_key(RECORD_FINAL_KIND, "s-own"),
+            kind: RECORD_FINAL_KIND.into(),
+            key: "s-own".into(),
+            input: serde_json::json!({}),
+            profile: None,
+            state: JobState::Failed,
+            lease: None,
+            progress: None,
+            attempts: 0,
+            error: None,
+            created_at: now(),
+            started_at: None,
+            updated_at: now(),
+            generation_run: None,
+            keeps: None,
+            not_before: None,
+            owned_staging: true,
+            owned_files: BTreeMap::new(),
+            stage_ids: BTreeMap::new(),
+            move_attempt: None,
+            recording_recovery: Vec::new(),
+        };
+        assert_eq!(job.owner(&session), mine);
+        assert!(job_refers_to(&job, &meeting));
+        assert_eq!(job.owner(&CleanupTarget::Session("s-other")), another);
+        assert!(
+            meeting_t
+                .derived_job_ids()
+                .contains(&JobId::for_key(IMPORT_KIND, &sha))
+        );
+        assert!(
+            session
+                .derived_job_ids()
+                .contains(&JobId::for_key(RECORD_FINAL_KIND, "s-own"))
+        );
+    }
+
+    #[test]
+    fn r59_queue_cleanup_and_prune_leave_unlisted_audio_in_current_job_folder() {
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[]);
+
+        // Finished current job with an unlisted audio file restored into it.
+        let done_id = enqueue(&lib, &q, "done-unlisted");
+        let lease = q.claim(&lib, &done_id, &probe).unwrap().unwrap();
+        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+        lease.release(&lib).unwrap();
+        let done_dir = q.job_dir(&done_id);
+        let owned = done_dir.join("owned.wav");
+        fs::write(&owned, b"owned staged audio").unwrap();
+        lib.write(|tx| q.record_owned_file(tx, &done_id, &owned))
+            .unwrap();
+        let restored = done_dir.join("restored.wav");
+        fs::write(&restored, b"restored audio").unwrap();
+
+        let finished = lib
+            .write(|tx| q.remove_finished_preserving_report(tx, "import", &probe, &[]))
+            .unwrap();
+        assert_eq!(finished.removed, 0);
+        assert!(
+            finished.kept.iter().any(|k| k.path == done_dir),
+            "{finished:?}"
+        );
+        assert!(!owned.exists(), "listed, marked child should be removed");
+        assert_eq!(fs::read(&restored).unwrap(), b"restored audio");
+
+        let plan = q.prune_plan(&probe, &PruneCriteria::default()).unwrap();
+        assert!(plan.removed.is_empty(), "{plan:?}");
+        assert!(
+            plan.kept
+                .iter()
+                .any(|k| k.id == done_id && k.reason == PruneKeep::HoldsFiles),
+            "{plan:?}"
+        );
+        let pruned = lib
+            .write(|tx| q.prune(tx, &probe, &PruneCriteria::default()))
+            .unwrap();
+        assert!(pruned.removed.is_empty(), "{pruned:?}");
+        assert!(
+            pruned
+                .kept
+                .iter()
+                .any(|k| k.id == done_id && k.reason == PruneKeep::HoldsFiles),
+            "{pruned:?}"
+        );
+        assert_eq!(fs::read(&restored).unwrap(), b"restored audio");
+
+        // Released job (its kept file was moved away) with an unlisted audio file.
+        let rel_id = enqueue(&lib, &q, "released-unlisted");
+        let rel_dir = q.job_dir(&rel_id);
+        let kept = rel_dir.join("moved-away.wav");
+        fs::write(&kept, b"kept").unwrap();
+        let lease = q.claim(&lib, &rel_id, &probe).unwrap().unwrap();
+        lease.fail_keeping(&lib, "kept", kept.clone()).unwrap();
+        lease.release(&lib).unwrap();
+        fs::remove_file(&kept).unwrap();
+        let rel_unlisted = rel_dir.join("restored-rel.wav");
+        fs::write(&rel_unlisted, b"restored rel").unwrap();
+        let removed = lib
+            .write(|tx| q.remove_released(tx, &rel_id, &probe))
+            .unwrap();
+        assert!(!removed, "unlisted file must keep released folder");
+        assert_eq!(fs::read(&rel_unlisted).unwrap(), b"restored rel");
+
+        // Invalid job quarantine must not relocate a folder holding unlisted audio.
+        let bad_id = JobId::for_key("import", "bad-unlisted");
+        let bad_dir = q.job_dir(&bad_id);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join(JOB_JSON), b"{ broken").unwrap();
+        let bad_audio = bad_dir.join("restored-bad.wav");
+        fs::write(&bad_audio, b"restored bad").unwrap();
+        let err = lib
+            .write(|tx| q.quarantine_invalid(tx, &bad_id))
+            .unwrap_err();
+        assert_eq!(err.code(), "already_exists");
+        assert_eq!(fs::read(&bad_audio).unwrap(), b"restored bad");
     }
 }

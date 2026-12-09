@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::IntegrationId;
 
+pub mod upcoming;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attendee {
     pub name: Option<String>,

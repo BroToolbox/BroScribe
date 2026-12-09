@@ -7,7 +7,7 @@
 //!
 //! - the main window's bounds (windowed, maximized or full screen, with the
 //!   windowed frame to return to), the display they were on, whether the
-//!   sidebar shows and the last section (Library, Review queue or People);
+//!   sidebar shows and the last section;
 //! - the About and Settings windows' positions and the last Settings pane;
 //! - the recording controls' last frame per display
 //!   (`recording_controls.frames`, keyed by [`display_key`]) and the display
@@ -141,42 +141,66 @@ impl SavedWindow {
 /// The main window's sidebar sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    Library,
-    ReviewQueue,
+    Today,
+    Meetings,
     People,
+    Review,
+    Search,
+    Actions,
 }
 
 impl Section {
-    const ALL: [Section; 3] = [Section::Library, Section::ReviewQueue, Section::People];
+    const ALL: [Section; 6] = [
+        Self::Today,
+        Self::Meetings,
+        Self::People,
+        Self::Review,
+        Self::Search,
+        Self::Actions,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
-            Section::Library => "library",
-            Section::ReviewQueue => "review_queue",
-            Section::People => "people",
+            Self::Today => "today",
+            Self::Meetings => "meetings",
+            Self::People => "people",
+            Self::Review => "review",
+            Self::Search => "search",
+            Self::Actions => "actions",
         }
     }
 
-    /// The section a saved key names; `None` for a key this version
-    /// doesn't know.
+    /// Reads the old keys as well as the current ones. The next route save
+    /// writes the current spelling.
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|section| section.key() == key)
+        match key {
+            "library" => Some(Self::Meetings),
+            "review_queue" => Some(Self::Review),
+            _ => Self::ALL.into_iter().find(|section| section.key() == key),
+        }
     }
 
-    /// The section the sidebar highlights for `route`.
     pub fn of(route: &Route) -> Self {
         match route {
-            Route::Library { .. } | Route::LibraryPerson { .. } => Self::Library,
-            Route::ReviewQueue => Self::ReviewQueue,
+            Route::Today => Self::Today,
+            Route::Meetings | Route::Meeting { .. } | Route::LibraryPerson { .. } => Self::Meetings,
             Route::People { .. } => Self::People,
+            Route::Review | Route::Identify { .. } => Self::Review,
+            Route::Search { .. } => Self::Search,
+            Route::Actions => Self::Actions,
         }
     }
 
     pub fn route(self) -> Route {
         match self {
-            Section::Library => Route::library(),
-            Section::ReviewQueue => Route::ReviewQueue,
-            Section::People => Route::people(),
+            Self::Today => Route::Today,
+            Self::Meetings => Route::Meetings,
+            Self::People => Route::people(),
+            Self::Review => Route::Review,
+            Self::Search => Route::Search {
+                query: String::new(),
+            },
+            Self::Actions => Route::Actions,
         }
     }
 }
@@ -200,6 +224,8 @@ pub struct MainWindowState {
     /// The last section, by [`Section::key`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    #[serde(flatten)]
+    pub(crate) other: Map<String, Value>,
 }
 
 impl Default for MainWindowState {
@@ -210,6 +236,7 @@ impl Default for MainWindowState {
             sidebar_width: None,
             library_width: None,
             section: None,
+            other: Map::new(),
         }
     }
 }
@@ -217,6 +244,17 @@ impl Default for MainWindowState {
 impl MainWindowState {
     pub fn section(&self) -> Option<Section> {
         self.section.as_deref().and_then(Section::from_key)
+    }
+
+    fn migrate_section(&mut self) -> bool {
+        let Some(section) = self.section() else {
+            return false;
+        };
+        if self.section.as_deref() == Some(section.key()) {
+            return false;
+        }
+        self.section = Some(section.key().to_owned());
+        true
     }
 }
 
@@ -256,6 +294,9 @@ pub struct UiState {
     /// Keys this version doesn't know, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+    // Keep additions inside known objects as well as new root keys.
+    #[serde(skip)]
+    pub(crate) nested_fields: BTreeMap<Vec<String>, Map<String, Value>>,
 }
 
 /// Check timing and the build numbers the app has already surfaced.
@@ -344,12 +385,73 @@ pub struct UpdateCheckAttempt {
     pub failed: bool,
 }
 
+/// Keys the typed schema reads inside its known objects. Dynamic display
+/// names in `frames` are keys of a map, so inspect each frame separately.
+fn nested_fields(raw: &Value) -> BTreeMap<Vec<String>, Map<String, Value>> {
+    let mut extra = BTreeMap::new();
+    let mut remember = |path: &[&str], known: &[&str]| {
+        let object = path.iter().try_fold(raw, |value, key| value.get(*key));
+        if let Some(fields) = object.and_then(Value::as_object) {
+            let fields: Map<_, _> = fields
+                .iter()
+                .filter(|(key, _)| !known.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            if !fields.is_empty() {
+                extra.insert(path.iter().map(|part| (*part).to_owned()).collect(), fields);
+            }
+        }
+    };
+    let coordinates = ["x", "y", "width", "height"];
+    for window in [
+        &["main_window", "window"][..],
+        &["about_window"][..],
+        &["settings_window"][..],
+    ] {
+        remember(window, &["mode", "frame", "display"]);
+        let mut path = window.to_vec();
+        path.push("frame");
+        remember(&path, &coordinates);
+    }
+    remember(&["recording_controls"], &["frames", "last_display"]);
+    if let Some(frames) = raw["recording_controls"]["frames"].as_object() {
+        for display in frames.keys() {
+            remember(&["recording_controls", "frames", display], &coordinates);
+        }
+    }
+    remember(
+        &["update_notices"],
+        &[
+            "last_attempt",
+            "feed_scope",
+            "outstanding_offer",
+            "notified_build",
+            "claimed_build",
+            "dismissed_build",
+            "prior_notified_builds",
+            "prior_notified_order",
+        ],
+    );
+    remember(&["update_notices", "last_attempt"], &["at", "failed"]);
+    remember(
+        &["update_notices", "outstanding_offer"],
+        &["version", "build"],
+    );
+    extra
+}
+
 impl UiState {
     /// The file at `path`; nothing remembered when it is missing,
     /// unreadable or damaged (logged, never fatal).
     pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
-            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes).and_then(|raw| {
+                let nested_fields = nested_fields(&raw);
+                serde_json::from_value::<Self>(raw).map(|mut state| {
+                    state.nested_fields = nested_fields;
+                    state
+                })
+            }) {
                 Ok(mut state) => {
                     state.update_notices.trim_update_history();
                     state
@@ -369,7 +471,32 @@ impl UiState {
 
     /// Replaces the file at `path` atomically.
     pub fn save(&self, path: &Path) -> broscribe_core::Result<()> {
-        broscribe_core::fsutil::write_json_atomic(path, self)
+        if self.nested_fields.is_empty() {
+            return broscribe_core::fsutil::write_json_atomic(path, self);
+        }
+        let mut raw = serde_json::to_value(self).map_err(|error| {
+            broscribe_core::Error::Internal(format!("serialising UI state: {error}"))
+        })?;
+        for (path, fields) in &self.nested_fields {
+            // These default to an empty object and may be skipped by serde
+            // when they contain only fields written by a newer version.
+            if path.len() == 1
+                && matches!(path[0].as_str(), "recording_controls" | "update_notices")
+                && raw.get(&path[0]).is_none()
+            {
+                raw[&path[0]] = Value::Object(Map::new());
+            }
+            if let Some(object) = path
+                .iter()
+                .try_fold(&mut raw, |value, part| value.get_mut(part))
+                .and_then(Value::as_object_mut)
+            {
+                for (key, value) in fields {
+                    object.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+        broscribe_core::fsutil::write_json_atomic(path, &raw)
     }
 }
 
@@ -513,11 +640,15 @@ impl Global for UiStateStore {}
 /// closes (when something changed).
 pub fn install(data_dir: &Path, cx: &mut App) {
     let path = data_dir.join(FILE_NAME);
-    let state = UiState::load(&path);
+    let mut state = UiState::load(&path);
+    let migrated = state
+        .main_window
+        .as_mut()
+        .is_some_and(MainWindowState::migrate_section);
     cx.set_global(UiStateStore {
         path,
         state,
-        dirty: false,
+        dirty: migrated,
         generation: 0,
         written: Arc::default(),
         panel_write: None,
@@ -741,12 +872,10 @@ pub fn remember_section(route: &Route, cx: &mut App) {
     });
 }
 
-pub fn main_panes(cx: &App) -> (bool, Option<f32>, Option<f32>) {
+pub fn sidebar_visible(cx: &App) -> bool {
     current(cx)
         .and_then(|state| state.main_window.as_ref())
-        .map_or((true, None, None), |main| {
-            (main.sidebar_visible, main.sidebar_width, main.library_width)
-        })
+        .is_none_or(|main| main.sidebar_visible)
 }
 
 pub fn remember_sidebar(visible: bool, cx: &mut App) {
@@ -758,27 +887,26 @@ pub fn remember_sidebar(visible: bool, cx: &mut App) {
     });
 }
 
-pub fn remember_sidebar_width(width: f32, cx: &mut App) {
-    update(cx, |state| {
-        state
-            .main_window
-            .get_or_insert_with(Default::default)
-            .sidebar_width = Some(width)
-    });
-}
-
-pub fn remember_library_width(width: f32, cx: &mut App) {
-    update(cx, |state| {
-        state
-            .main_window
-            .get_or_insert_with(Default::default)
-            .library_width = Some(width)
-    });
-}
-
 pub fn settings_page(cx: &App) -> Option<SettingsPage> {
     let page = current(cx)?.settings_page.as_ref()?;
     serde_json::from_value(Value::String(page.clone())).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_summary_panes_serialize_to_the_combined_key() {
+    for key in ["ai_providers", "summaries", "templates"] {
+        let page: SettingsPage = serde_json::from_value(Value::String(key.into())).unwrap();
+        assert_eq!(page, SettingsPage::SummariesAndTemplates);
+        assert_eq!(
+            serde_json::to_value(page).unwrap(),
+            "summaries_and_templates"
+        );
+    }
+    for page in SettingsPage::ALL {
+        let value = serde_json::to_value(page).unwrap();
+        assert_eq!(serde_json::from_value::<SettingsPage>(value).unwrap(), page);
+    }
 }
 
 pub fn remember_settings_page(page: SettingsPage, cx: &mut App) {
@@ -1018,6 +1146,7 @@ mod tests {
                 sidebar_width: Some(235.),
                 library_width: Some(340.),
                 section: Some(Section::People.key().into()),
+                other: Map::new(),
             }),
             about_window: Some(windowed(10., 20., None)),
             settings_window: Some(windowed(200., 180., Some("uuid:synthetic-1"))),
@@ -1026,6 +1155,7 @@ mod tests {
             recording_controls: RecordingControlsState::default(),
             update_notices: UpdateNoticeState::default(),
             other: Map::new(),
+            nested_fields: BTreeMap::new(),
         };
         state.recording_controls.frames.insert(
             "uuid:synthetic-1".into(),
@@ -1114,14 +1244,56 @@ mod tests {
         assert_eq!(again["main_window"]["section"], "timeline");
     }
 
+    #[gpui::test]
+    fn legacy_sections_migrate_without_dropping_saved_window_data(cx: &mut gpui::TestAppContext) {
+        for (old, expected) in [
+            ("library", Section::Meetings),
+            ("review_queue", Section::Review),
+            ("people", Section::People),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(FILE_NAME);
+            let original = serde_json::json!({
+                "main_window": {
+                    "section": old,
+                    "sidebar_width": 229.5,
+                    "library_width": 342.0,
+                    "future_pane": {"collapsed": true},
+                    "window": {
+                        "mode": "windowed",
+                        "frame": {"x": 0.0, "y": 0.0, "width": 950.0, "height": 780.0, "future_scale": 2}
+                    }
+                },
+                "settings_page": "recording",
+                "update_notices": {"future_feed": true},
+                "future_window": {"visible": true}
+            });
+            std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+            cx.update(|cx| {
+                install(dir.path(), cx);
+                assert_eq!(main_window_section(cx), Some(expected));
+                save(cx).detach();
+            });
+            cx.run_until_parked();
+            let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["main_window"]["section"], expected.key());
+            saved["main_window"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sidebar_visible");
+            saved["main_window"]["section"] = Value::String(old.into());
+            assert_eq!(saved, original);
+        }
+    }
+
     #[test]
     fn sections_follow_the_sidebar() {
-        assert_eq!(Section::of(&Route::library()), Section::Library);
+        assert_eq!(Section::of(&Route::Meetings), Section::Meetings);
         assert_eq!(
             Section::of(&Route::meeting(broscribe_core::MeetingId::random())),
-            Section::Library
+            Section::Meetings
         );
-        assert_eq!(Section::of(&Route::ReviewQueue), Section::ReviewQueue);
+        assert_eq!(Section::of(&Route::Review), Section::Review);
         assert_eq!(Section::of(&Route::people()), Section::People);
         for section in Section::ALL {
             assert_eq!(Section::from_key(section.key()), Some(section));

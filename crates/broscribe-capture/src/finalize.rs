@@ -149,6 +149,11 @@ impl PcmSink for MeasureSink {
     }
 }
 
+/// Allows AAC priming and trailing packet padding in decoded output.
+pub fn encoded_frame_tolerance(frames: u64) -> u64 {
+    (frames / 500).max(4096)
+}
+
 /// Decodes each track of the encoded file and checks rate, length (codec
 /// priming/padding allowed) and level against what was encoded, which also
 /// catches swapped or mixed tracks when their levels differ.
@@ -178,7 +183,7 @@ pub fn verify(decoders: &DecoderChain, report: &EncodeReport) -> Result<Vec<Trac
                 report.sample_rate
             ));
         }
-        let tolerance = (expected.frames / 500).max(4096);
+        let tolerance = encoded_frame_tolerance(expected.frames);
         if sink.frames.abs_diff(expected.frames) > tolerance {
             return fail(format!(
                 "decoded {} frames, encoded {}",

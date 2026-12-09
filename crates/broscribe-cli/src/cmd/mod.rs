@@ -10,23 +10,27 @@ use std::path::{Path, PathBuf};
 
 use broscribe_core::config::Config;
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
-use broscribe_pipeline::retention::{RetentionOptions, apply_reloading};
+use broscribe_pipeline::retention::{RecordingOutcome, RetentionOptions};
 use broscribe_pipeline::vectors;
 
 use crate::Ctx;
 use crate::cli::{
-    ActionsCmd, AgentsCmd, AppCmd, AudioCmd, Command, EnrichCmd, ExportSpec, IdentityCmd,
-    IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd, MeetingCmd,
-    PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec, TranscriptCmd,
+    ActionsCmd, AgentsCmd, AppCmd, AudioCmd, CleanupCmd, Command, EnrichCmd, ExportSpec,
+    IdentityCmd, IdentitySpec, ImportArgs, ImportSpec, IndexCmd, LibraryCmd, LookupSpec, McpCmd,
+    MeetingCmd, PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec,
+    TranscriptCmd,
 };
 use crate::query::read_stdin;
 
 pub(crate) mod actions;
+mod activity;
 mod agents;
 mod app;
 mod audio;
 mod audio_check;
 pub(crate) mod bench;
+mod calendar;
+mod cleanup;
 pub(crate) mod daemon;
 mod detect;
 pub(crate) mod diagnostics;
@@ -56,6 +60,65 @@ mod uninstall;
 pub(crate) mod update;
 mod voice;
 mod write;
+
+impl Ctx<'_> {
+    fn cli_hint(&self, config: Option<&broscribe_core::config::Config>) -> String {
+        let loaded;
+        let config = match config {
+            Some(config) => config,
+            None => {
+                loaded = self.config().unwrap_or_default();
+                &loaded
+            }
+        };
+        let (path, source) = self.resolved_library_path(config);
+        format_cli_hint(&path, source, cfg!(windows))
+    }
+}
+
+fn format_cli_hint(path: &Path, source: crate::LibrarySource, powershell: bool) -> String {
+    if source == crate::LibrarySource::Default {
+        return "broscribe".into();
+    }
+    format!(
+        "broscribe --library {}",
+        agents::cli_arg_quote(&path.to_string_lossy(), powershell)
+    )
+}
+
+/// Short canonical-path fingerprint binding a printed command to one library.
+pub(crate) fn library_fingerprint(root: &Path) -> String {
+    broscribe_platform::profile_key(
+        broscribe_platform::stable_path(root)
+            .as_os_str()
+            .as_encoded_bytes(),
+    )
+}
+
+/// Refuses a bound command when the opened library differs from `expected`.
+/// Call under the same lock as the change before touching a request or file.
+pub(crate) fn check_expected_library(root: &Path, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected
+        && library_fingerprint(root) != expected
+    {
+        return Err(Error::InvalidInput(
+            "This command is for a different library. Nothing was changed. Run the command from the library you meant to change.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Formats a printed removal confirmation, cancellation or retry command bound
+/// to the opened library.
+pub(super) fn format_bound_removal_command(cli: &str, library_fp: &str, args: &[&str]) -> String {
+    let mut cmd = format!("{cli} {}", args.join(" "));
+    if !args.contains(&"--expected-recording") {
+        cmd.push_str(" --expect-library ");
+        cmd.push_str(library_fp);
+    }
+    cmd
+}
+pub(crate) use write::review_listing;
 pub(crate) use write::undo_recording_name;
 
 fn maintenance_config_base() -> Option<PathBuf> {
@@ -83,12 +146,12 @@ fn require_working_directory_outside_installation(
     Ok(())
 }
 
-pub(crate) use write::{forget_preview, forget_voice};
+pub(crate) use write::forget_preview;
 
 fn write_new_private_file(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::io_at(parent, e))?;
     temp.write_all(bytes)
-        .and_then(|()| temp.as_file().sync_all())
+        .and_then(|()| broscribe_core::fsutil::sync_file(temp.as_file()))
         .map_err(|e| Error::io_at(path, e))?;
     temp.persist_noclobber(path)
         .map_err(|e| Error::io_at(path, e.error))?;
@@ -158,6 +221,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(PeopleCmd::Identify { .. }) => {
                 identity_review::identify(ctx, read_stdin("people identify")?)
             }
+            Some(PeopleCmd::MergePreview { a, b }) => identity_review::merge_preview(ctx, &a, &b),
             Some(PeopleCmd::Merge { resume, .. }) => identity_review::merge(ctx, resume),
             Some(PeopleCmd::NotSame { a, b }) => identity_review::not_same(ctx, &a, &b),
             Some(PeopleCmd::Add { .. }) => {
@@ -195,18 +259,43 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             stdin,
         } => lifecycle::title(ctx, &meeting, title, stdin),
         Command::Delete {
-            meeting, dry_run, ..
-        } => lifecycle::delete(ctx, &meeting, dry_run),
+            meeting,
+            dry_run,
+            record_refusal,
+            expect_preview,
+            expect_library,
+            ..
+        } => lifecycle::delete(
+            ctx,
+            &meeting,
+            dry_run,
+            record_refusal,
+            expect_preview.as_deref(),
+            expect_library.as_deref(),
+        ),
         Command::Identity { action } => match action {
             IdentityCmd::EditSession => identity_review::edit_session(ctx),
             IdentityCmd::Calibrate { manifest } => import::calibrate_cmd(ctx, &manifest),
-            IdentityCmd::ReResolve { dry_run } => write::re_resolve(ctx, dry_run),
+            IdentityCmd::ReResolve {
+                dry_run,
+                expect_search,
+                expect_preview,
+            } => write::re_resolve(
+                ctx,
+                dry_run,
+                expect_search.as_deref(),
+                expect_preview.as_deref(),
+            ),
             IdentityCmd::Status => queue::identity_status(ctx),
         },
         Command::Models { action } => models::models(ctx, action),
         Command::Index {
-            action: IndexCmd::Rebuild,
-        } => write::rebuild(ctx),
+            action:
+                IndexCmd::Rebuild {
+                    dry_run,
+                    expect_search,
+                },
+        } => write::rebuild(ctx, dry_run, expect_search.as_deref()),
         Command::Setup { action, args } => match action.map(|action| *action) {
             None => {
                 let mut args = args;
@@ -250,11 +339,24 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             LibraryCmd::Filters => read::filters(ctx),
             LibraryCmd::DiskUsage => settings::disk_usage(ctx),
             LibraryCmd::Check => doctor::library_check(ctx),
-            LibraryCmd::Repair { only, dry_run, .. } => doctor::library_repair(ctx, &only, dry_run),
+            LibraryCmd::Repair {
+                only,
+                dry_run,
+                expect_search,
+                expect_preview,
+                ..
+            } => doctor::library_repair(
+                ctx,
+                &only,
+                dry_run,
+                expect_search.as_deref(),
+                expect_preview.as_deref(),
+            ),
         },
         Command::Daemon { action } => daemon::run(ctx, action),
         Command::Record { action } => record::run(ctx, action),
         Command::Detect { action } => detect::run(ctx, action),
+        Command::Calendar { action } => calendar::run(ctx, action),
         Command::Readers { action } => readers::run(ctx, action),
         Command::Integrations { action } => integrations::run(ctx, action),
         Command::AudioCheck {
@@ -299,12 +401,14 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }
         },
         Command::Update { action } => update::run(ctx, action),
+        Command::Activity { watch } => activity::run(ctx, watch),
         Command::Queue { action } => match action {
             QueueCmd::Work {
                 json_progress,
                 once,
             } => queue::work(ctx, json_progress, once),
             QueueCmd::Status => queue::status(ctx),
+            QueueCmd::RetryPlayback { job } => queue::retry_playback(ctx, &job),
             QueueCmd::Cancel { job, run } => meeting_edits::cancel_generation(ctx, &job, run),
             QueueCmd::DiscardSetup { session } => queue::discard_setup(ctx, session.as_deref()),
             QueueCmd::Prune(args) => queue::prune(ctx, &args),
@@ -315,17 +419,69 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             AudioCmd::Devices => voice::audio_devices(ctx),
             AudioCmd::Pin { device, clear } => audio::pin(ctx, device.filter(|_| !clear)),
         },
+        Command::Cleanup { action } => match action {
+            CleanupCmd::List => cleanup::list(ctx),
+            CleanupCmd::Retry {
+                target,
+                expect_entry,
+                expect_library,
+                confirm_discard,
+            } => cleanup::retry(
+                ctx,
+                &target,
+                expect_entry.as_deref(),
+                expect_library.as_deref(),
+                confirm_discard.as_deref(),
+            ),
+            CleanupCmd::Dismiss {
+                target,
+                from_other_profile,
+                expect_entry,
+                expect_library,
+            } => cleanup::dismiss(
+                ctx,
+                &target,
+                expect_entry.as_deref(),
+                expect_library.as_deref(),
+                from_other_profile,
+            ),
+        },
         Command::Retention { action } => match action {
-            RetentionCmd::Apply { dry_run, policy } => retention::apply(ctx, dry_run, policy),
+            RetentionCmd::ApplyPublications => retention::apply_publications(ctx),
+            RetentionCmd::Apply {
+                meetings,
+                dry_run,
+                policy,
+                expect_policy,
+                expect_preview,
+            } => retention::apply(
+                ctx,
+                &meetings,
+                dry_run,
+                policy,
+                expect_policy,
+                expect_preview.as_deref(),
+            ),
             RetentionCmd::Policy {
                 policy,
                 dry_run,
                 yes,
             } => retention::policy(ctx, policy, dry_run, yes),
-            RetentionCmd::Keep { meeting } => retention::keep(ctx, &meeting),
+            RetentionCmd::Keep { meeting } => retention::set_keep(ctx, &meeting, true),
+            RetentionCmd::StopKeeping { meeting } => retention::set_keep(ctx, &meeting, false),
             RetentionCmd::DeleteNow {
-                meeting, dry_run, ..
-            } => retention::delete_now(ctx, &meeting, dry_run),
+                meeting,
+                dry_run,
+                record_refusal,
+                expected_recording,
+                ..
+            } => retention::delete_now(
+                ctx,
+                &meeting,
+                dry_run,
+                record_refusal,
+                expected_recording.as_deref(),
+            ),
             RetentionCmd::Explain { meetings } => retention::explain(ctx, &meetings),
         },
         Command::Enrich { action, args } => match action {
@@ -360,6 +516,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                     clear_owner,
                     due,
                     clear_due,
+                    ..Default::default()
                 },
             ),
             Some(ActionsCmd::SetStatus {
@@ -377,7 +534,11 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 model,
             } => providers::configure(ctx, &id, &base_url, &model),
             ProvidersCmd::Prefer { id } => providers::prefer(ctx, &id),
-            ProvidersCmd::Enable { id, accept } => providers::enable(ctx, &id, accept),
+            ProvidersCmd::Enable {
+                id,
+                accept,
+                expect_origin,
+            } => providers::enable(ctx, &id, accept, expect_origin.as_deref()),
             ProvidersCmd::Disable { id } => providers::disable(ctx, &id),
             ProvidersCmd::Test { id } => providers::test(ctx, &id),
             ProvidersCmd::SetKey { id } => providers::set_key(ctx, &id),
@@ -430,15 +591,12 @@ pub(crate) fn confirm_on_terminal(ctx: &mut Ctx<'_>, question: &str) -> Result<b
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// After identity completes (import, batch): search vectors for the new
-/// transcripts (outside the lock), then retention, for `meetings` (`None`:
-/// the whole library). Best effort: problems become notes on stderr and the
-/// command still succeeds.
+/// Updates Search for the revisions the write published, then applies retention.
 pub(crate) fn after_identity(
     ctx: &mut Ctx<'_>,
     lib: &Library,
     config: &Config,
-    meetings: Option<&[MeetingId]>,
+    publications: &[vectors::SearchPublication],
 ) {
     if let Err(e) = refresh_vectors(
         lib,
@@ -446,62 +604,141 @@ pub(crate) fn after_identity(
         ctx.data_dir(),
         ctx.deps.secrets.as_ref(),
         &ctx.deps.execution,
-        meetings,
+        publications,
     ) {
         ctx.note(format!("note: search vectors not updated: {e}"));
     }
-    after_naming(ctx, lib, config, meetings);
+    retain_publications(ctx, lib, publications);
 }
 
-/// Embeds the window texts of `meetings` (`None`: the whole library) that
-/// have no vector for the configured text model yet, outside the lock;
-/// nothing when semantic search is unavailable. Used after any write that
-/// can change windows (identity, line corrections, forgetting a person).
+/// No credentials, model loads, index writes or network calls.
+fn search_preview(ctx: &Ctx<'_>, config: &Config) -> Result<serde_json::Value> {
+    let preview = vectors::search_preview(config, ctx.data_dir())?;
+    Ok(serde_json::json!({
+        "remote_search_provider": preview.label,
+        "search_confirmation": preview.token,
+    }))
+}
+
+fn after_identity_preview(
+    ctx: &Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    meetings: &[MeetingId],
+) -> Result<serde_json::Value> {
+    let report = broscribe_pipeline::retention::confirmation(
+        lib,
+        config,
+        ctx.deps.process.as_ref(),
+        &RetentionOptions {
+            dry_run: true,
+            meetings: Some(meetings.to_vec()),
+            cache_dir: Some(ctx.paths.cache_dir.clone()),
+            ..RetentionOptions::default()
+        },
+    )?;
+    let mut preview = search_preview(ctx, config)?;
+    preview["retention"] = retention::preview_value(&report.label, config.retention);
+    preview["retention"]["preview_confirmation"] = report.token.into();
+    Ok(preview)
+}
+
+fn maintenance_preview(
+    lib: &Library,
+    operation: &str,
+    report: serde_json::Value,
+    scope: &impl serde::Serialize,
+) -> Result<broscribe_core::confirmation::Preview<serde_json::Value>> {
+    use broscribe_core::confirmation::{Preview, digest};
+    Preview::from_resolved(&report, Clone::clone, |report| {
+        digest(&(lib.root(), operation, scope, report))
+    })
+}
+
+fn preview_value(
+    mut preview: broscribe_core::confirmation::Preview<serde_json::Value>,
+) -> serde_json::Value {
+    preview.label["preview_confirmation"] = preview.token.into();
+    preview.label
+}
+
+/// Refreshes the exact Search revisions captured by a committed write.
 pub(crate) fn refresh_vectors(
     lib: &Library,
     config: &Config,
     data_dir: &std::path::Path,
     secrets: &dyn broscribe_platform::SecretStore,
     execution: &broscribe_models::ExecutionContext,
-    meetings: Option<&[MeetingId]>,
+    publications: &[vectors::SearchPublication],
 ) -> Result<()> {
-    let model = vectors::text_model(config, data_dir, secrets, execution)?;
-    let Some(embedder) = model.embedder() else {
-        return Ok(());
-    };
-    match meetings {
-        None => vectors::embed_missing(lib, embedder, None).map(|_| ()),
-        Some(ids) => ids
-            .iter()
-            .try_for_each(|id| vectors::embed_missing(lib, embedder, Some(id)).map(|_| ())),
-    }
+    vectors::refresh_publications(lib, publications, config, data_dir, secrets, execution)
 }
 
-/// Retention for `meetings` (`None`: every meeting) after identity
-/// completes or a naming operation. Each deletion decides under the
-/// library lock with the policy configured now, not `config`'s copy: the
-/// user may switch it while the command runs. Best effort, like
-/// [`after_identity`].
-pub(crate) fn after_naming(
+/// Apply retention to the precise transcripts completed by this operation.
+pub(crate) fn retain_publications(
     ctx: &mut Ctx<'_>,
     lib: &Library,
-    config: &Config,
-    meetings: Option<&[MeetingId]>,
+    revisions: &[broscribe_core::publication::TranscriptRevision],
 ) {
-    let opts = RetentionOptions {
-        dry_run: false,
-        meetings: meetings.map(<[MeetingId]>::to_vec),
-        cache_dir: Some(ctx.paths.cache_dir.clone()),
-        now: None,
+    let report = broscribe_pipeline::retention::apply_publications(
+        lib,
+        ctx.data_dir(),
+        ctx.deps.process.as_ref(),
+        revisions,
+        &ctx.paths.cache_dir,
+    );
+    report_retention(ctx, report.as_ref());
+}
+
+fn retain_confirmed_publications(
+    ctx: &mut Ctx<'_>,
+    lib: &Library,
+    revisions: &[broscribe_core::publication::TranscriptRevision],
+    approval: Option<&broscribe_pipeline::retention::PublicationConfirmation>,
+) -> Option<serde_json::Value> {
+    let Some(approval) = approval else {
+        retain_publications(ctx, lib, revisions);
+        return None;
     };
-    let data_dir = ctx.data_dir().to_path_buf();
-    match apply_reloading(lib, config, &data_dir, ctx.deps.process.as_ref(), &opts) {
-        Ok(r) if !r.deleted.is_empty() => ctx.note(format!(
-            "retention: deleted {} recording(s) as configured",
-            r.deleted.len()
-        )),
-        Ok(_) => {}
-        Err(e) => ctx.note(format!("note: retention not applied: {e}")),
+    let report = broscribe_pipeline::retention::apply_confirmed_publications(
+        lib,
+        ctx.data_dir(),
+        ctx.deps.process.as_ref(),
+        revisions,
+        &ctx.paths.cache_dir,
+        approval,
+    );
+    report_retention(ctx, report.as_ref());
+    let report = report.ok()?;
+    if let Some(stop) = &report.interruption {
+        ctx.note(stop.reason.message(
+            stop.changed_target.as_deref(),
+            stop.untouched_targets.iter().map(String::as_str),
+        ));
+    } else if !report.has_deletions() {
+        return None;
+    }
+    let mut value = serde_json::to_value(&report).ok()?;
+    value["recordings"] = report.recording_count(RecordingOutcome::Removed).into();
+    value["recordings_left_in_place"] =
+        report.recording_count(RecordingOutcome::LeftInPlace).into();
+    Some(value)
+}
+
+fn report_retention(
+    ctx: &mut Ctx<'_>,
+    report: std::result::Result<&broscribe_pipeline::retention::RetentionReport, &Error>,
+) {
+    match report {
+        Ok(report) => {
+            let deleted = report.recording_count(RecordingOutcome::Removed);
+            if deleted > 0 {
+                ctx.note(format!(
+                    "retention: deleted {deleted} recording(s) as configured"
+                ));
+            }
+        }
+        Err(e) => ctx.note(format!("note: retention not applied: {e} ({})", e.code())),
     }
 }
 
@@ -523,10 +760,11 @@ pub(crate) fn kick_recheck(ctx: &mut Ctx<'_>) -> bool {
     match kick_agent(ctx) {
         Ok(true) => true,
         Ok(false) => {
-            ctx.note(
+            ctx.note(format!(
                 "note: other speakers are rechecked in the background; no agent is running, \
-                 so run `broscribe queue work` (or open the app) to do it now",
-            );
+                 so run `{} queue work` (or open the app) to do it now",
+                ctx.cli_hint(None)
+            ));
             false
         }
         Err(e) => {
@@ -635,5 +873,63 @@ mod tests {
             assert_eq!(e.code(), "invalid_input");
             assert!(a.manifest.is_none());
         }
+    }
+
+    #[test]
+    fn r89_windows_powershell_library_quoting_doubles_apostrophes() {
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\O’Brien Archive\lib"),
+                crate::LibrarySource::Flag,
+                true,
+            ),
+            r"broscribe --library 'C:\Users\O’’Brien Archive\lib'"
+        );
+        assert_eq!(agents::cli_arg_quote("‘’‚‛", true), "'‘‘’’‚‚‛‛'");
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\O'Brien\backup's library"),
+                crate::LibrarySource::Flag,
+                true,
+            ),
+            r"broscribe --library 'C:\Users\O''Brien\backup''s library'"
+        );
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\O'Brien\lib"),
+                crate::LibrarySource::Flag,
+                true,
+            ),
+            r"broscribe --library 'C:\Users\O''Brien\lib'"
+        );
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\Alex\BroScribe"),
+                crate::LibrarySource::Flag,
+                true,
+            ),
+            r"broscribe --library C:\Users\Alex\BroScribe"
+        );
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\Alex\a,b"),
+                crate::LibrarySource::Flag,
+                true,
+            ),
+            r"broscribe --library 'C:\Users\Alex\a,b'"
+        );
+        assert_eq!(
+            format_cli_hint(
+                Path::new(r"C:\Users\O'Brien\BroScribe"),
+                crate::LibrarySource::Default,
+                true,
+            ),
+            "broscribe"
+        );
+        assert_eq!(agents::cli_arg_quote("", true), "''");
+        assert_eq!(
+            agents::cli_arg_quote("/tmp/backup's library", false),
+            r"'/tmp/backup'\''s library'"
+        );
     }
 }

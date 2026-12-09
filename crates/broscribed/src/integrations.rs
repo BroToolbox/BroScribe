@@ -6,7 +6,8 @@ use crate::{
 };
 use broscribe_core::calendar::{AccountAuthority, AccountRef, GoogleCalendarStamp};
 use broscribe_integrations::{
-    IntegrationId, IntegrationStatus, Integrations, IntegrationsConfig, PublicError, SyncRow,
+    AccountState, AccountStatus, CalendarCache, IntegrationId, IntegrationStatus, Integrations,
+    IntegrationsConfig, PublicError, SyncRow, upcoming::CalendarCacheSource,
 };
 use broscribe_ipc::{IpcError, NotificationRequest, SystemCalendarAction};
 use broscribe_platform::{BrowserLauncher, CalendarProvider, SecretStore, SystemCalendar};
@@ -45,10 +46,16 @@ pub trait IntegrationMaintenance: Send + Sync {
     /// the configured client (never a legacy, unknown or other client's cache). Read-only.
     fn google_authority(&self) -> Result<Option<GoogleCalendarStamp>, IpcError>;
     fn remote_authority(&self, account: &AccountRef) -> Result<Option<AccountAuthority>, IpcError>;
-    fn remote_calendar_events(
-        &self,
-    ) -> Result<Vec<broscribe_integrations::CalendarEvent>, IpcError>;
+    fn remote_calendar_events(&self) -> Result<CalendarRead, IpcError>;
     fn list_accounts(&self) -> Result<Vec<broscribe_integrations::MicrosoftAccount>, IpcError>;
+}
+
+/// The authorized events from a read. A failed source can hide a recording
+/// restriction, even when the remaining sources can still be displayed.
+#[derive(Default)]
+pub struct CalendarRead {
+    pub cache: CalendarCache,
+    pub incomplete: bool,
 }
 
 /// Account I/O boundary: tests drive the real maintenance scheduler without
@@ -621,13 +628,14 @@ impl IntegrationMaintenance for AccountMaintenance {
     /// filtered by the account's live authority and fenced by a second authority read after
     /// the file read, so one pass reads each account's authority exactly where it is
     /// checked. Generation, selection and route are rechecked again before publication.
-    fn remote_calendar_events(
-        &self,
-    ) -> Result<Vec<broscribe_integrations::CalendarEvent>, IpcError> {
+    fn remote_calendar_events(&self) -> Result<CalendarRead, IpcError> {
         let Some(service) = lock(&self.service).clone() else {
-            return Ok(Vec::new());
+            return Ok(CalendarRead {
+                incomplete: true,
+                ..Default::default()
+            });
         };
-        let mut events = Vec::new();
+        let mut read = CalendarRead::default();
         for account in service.list_accounts().map_err(public_error)? {
             if account.status != broscribe_integrations::AccountStatus::Active
                 || account.access_error.as_deref() == Some("conditional_access_blocked")
@@ -635,13 +643,14 @@ impl IntegrationMaintenance for AccountMaintenance {
                 continue;
             }
             match service.cached_account_calendar(&account.account) {
-                Ok(cache) => events.extend(cache.events),
+                Ok(cache) => read.cache.events.extend(cache.events),
                 Err(error) => {
-                    tracing::warn!(code = error.code(), "account calendar snapshot unavailable")
+                    tracing::warn!(code = error.code(), "account calendar snapshot unavailable");
+                    read.incomplete = true;
                 }
             }
         }
-        Ok(events)
+        Ok(read)
     }
 }
 
@@ -727,7 +736,8 @@ pub(crate) fn snapshot_calendar(shared: &Shared) -> Result<(), IpcError> {
         &shared.cfg.journal_root().join(active.handle.session_id()),
         now,
         &live,
-        remote,
+        remote.cache.events,
+        &mut active.calendar_mark,
     )?;
     let expected = expected_roster(
         &cache,
@@ -790,6 +800,7 @@ fn expected_roster(
 struct LiveCalendars {
     native: BTreeMap<IntegrationId, u64>,
     google: Option<GoogleCalendarStamp>,
+    incomplete: bool,
 }
 
 /// Each provider's publishable authority; one the maintenance cannot vouch for (no live
@@ -797,32 +808,35 @@ struct LiveCalendars {
 /// and its events are left out. Providers are asked independently: one failing never
 /// removes another's events.
 fn live_calendars(service: &dyn IntegrationMaintenance) -> LiveCalendars {
-    let unavailable = |integration: IntegrationId| {
-        move |error: &IpcError| {
-            tracing::warn!(
-                code = error.code,
-                integration = integration.as_str(),
-                "calendar authority unavailable; leaving its events out"
-            )
-        }
+    let mut incomplete = false;
+    let unavailable = |integration: IntegrationId, error: &IpcError, incomplete: &mut bool| {
+        *incomplete = true;
+        tracing::warn!(
+            code = error.code,
+            integration = integration.as_str(),
+            "calendar authority unavailable; leaving its events out"
+        )
     };
+    let native = provider_contexts()
+        .filter(|id| id.is_native_calendar())
+        .filter_map(|id| {
+            service
+                .calendar_generation(id)
+                .inspect_err(|error| unavailable(id, error, &mut incomplete))
+                .ok()
+                .flatten()
+                .map(|generation| (id, generation))
+        })
+        .collect();
+    let google = service
+        .google_authority()
+        .inspect_err(|error| unavailable(IntegrationId::Google, error, &mut incomplete))
+        .ok()
+        .flatten();
     LiveCalendars {
-        native: provider_contexts()
-            .filter(|id| id.is_native_calendar())
-            .filter_map(|id| {
-                service
-                    .calendar_generation(id)
-                    .inspect_err(unavailable(id))
-                    .ok()
-                    .flatten()
-                    .map(|generation| (id, generation))
-            })
-            .collect(),
-        google: service
-            .google_authority()
-            .inspect_err(unavailable(IntegrationId::Google))
-            .ok()
-            .flatten(),
+        native,
+        google,
+        incomplete,
     }
 }
 
@@ -840,8 +854,107 @@ fn write_session_calendar(
     now: chrono::DateTime<chrono::Utc>,
     live: &LiveCalendars,
     remote: Vec<broscribe_integrations::CalendarEvent>,
+    expected: &mut Option<broscribe_core::ledger::Mark>,
 ) -> Result<broscribe_integrations::CalendarCache, IpcError> {
-    let mut cache = broscribe_integrations::CalendarCache { events: remote };
+    let (providers, _) = cached_provider_calendars(data_dir, live);
+    let mut cache = CalendarCache { events: remote };
+    cache.events.extend(providers.cache.events);
+    cache.prune(now);
+    // Every pass recomputes the admitted events from the live authorities above; only a
+    // changed result is written (each write syncs the file and its directory).
+    let path = session_dir.join("calendar.json");
+    let bytes = broscribe_core::fsutil::json_bytes(&path, &cache).map_err(IpcError::from)?;
+    let next = broscribe_core::ledger::full_bytes_mark(&bytes);
+    if expected.as_ref() == Some(&next) && next.matches_file(&path).unwrap_or(false) {
+        return Ok(cache);
+    }
+    // Attendee names and e-mails: never readable by other users (mode 0600).
+    broscribe_core::fsutil::create_dir_durable(session_dir).map_err(IpcError::from)?;
+    let mark =
+        broscribe_core::cleanup::write_journal_metadata_checked(&path, &cache, expected.as_ref())
+            .map_err(IpcError::from)?;
+    *expected = Some(mark);
+    Ok(cache)
+}
+
+/// The helper reads only the existing calendar caches and checks their current
+/// authority. No sync, network request, or new permission request.
+pub(crate) fn cached_calendars(
+    shared: &Shared,
+    include_sources: bool,
+) -> Result<(CalendarRead, Vec<CalendarCacheSource>), IpcError> {
+    let Some(service) = lock(&shared.integrations).clone() else {
+        return Ok(Default::default());
+    };
+    let live = live_calendars(service.as_ref());
+    let (mut read, mut sources) = cached_provider_calendars(&shared.cfg.data_dir, &live);
+    let mut remote = service.remote_calendar_events()?;
+    if include_sources {
+        let mut authorities = BTreeMap::new();
+        for account in service.list_accounts()? {
+            let authority = match service.remote_authority(&account.account) {
+                Ok(authority) => authority,
+                Err(error) => {
+                    tracing::warn!(code = error.code, "account calendar authority unavailable");
+                    remote.incomplete = true;
+                    continue;
+                }
+            };
+            if let Some(authority) = authority
+                && authority.generation == account.generation
+                && authority.selection_generation == account.selection_generation
+            {
+                // Account last_sync includes unsuccessful attempts. Report the oldest
+                // successful route read only when every selected route has a timestamp.
+                let last_synced_at = account
+                    .selected_calendars
+                    .iter()
+                    .map(|target| {
+                        account
+                            .route_reads
+                            .iter()
+                            .find(|read| &read.target == target)?
+                            .last_success
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|times| times.into_iter().min());
+                authorities.insert(account.account.clone(), authority);
+                sources.push(CalendarCacheSource {
+                    integration: broscribe_integrations::integration_id(
+                        account.account.integration,
+                    ),
+                    account: Some(account.account),
+                    calendar_status: account.calendar,
+                    last_synced_at,
+                });
+            }
+        }
+        // Events and freshness must describe the same authorization. A change
+        // between the two reads leaves that account's earlier copy out.
+        remote.cache.events.retain(|event| {
+            event.remote.as_ref().is_some_and(|stamp| {
+                authorities.get(&stamp.account).is_some_and(|authority| {
+                    authority.generation == stamp.generation
+                        && authority.selection_generation == stamp.selection_generation
+                        && authority.selected_calendars.contains(&stamp.target)
+                })
+            })
+        });
+    }
+    read.cache.events.extend(remote.cache.events);
+    read.incomplete |= remote.incomplete;
+    Ok((read, sources))
+}
+
+fn cached_provider_calendars(
+    data_dir: &std::path::Path,
+    live: &LiveCalendars,
+) -> (CalendarRead, Vec<CalendarCacheSource>) {
+    let mut read = CalendarRead {
+        incomplete: live.incomplete,
+        ..Default::default()
+    };
+    let mut sources = Vec::new();
     for id in provider_contexts() {
         let google = id == IntegrationId::Google;
         let (generation, selection_generation) = if google {
@@ -856,23 +969,30 @@ fn write_session_calendar(
             (generation, None)
         };
         let dir = broscribe_integrations::account_dir(data_dir, id);
-        let state = dir.join("state.json");
-        if !state.exists() {
-            continue;
-        }
-        let state: broscribe_integrations::AccountState =
-            broscribe_core::fsutil::read_json(&state).map_err(IpcError::from)?;
-        if state.status != broscribe_integrations::AccountStatus::Active
-            || state.generation != generation
-            || selection_generation.is_some_and(|selection| state.selection_generation != selection)
+        let (state, account) = match read_provider_calendar(&dir, generation, selection_generation)
         {
-            continue;
-        }
-        let path = dir.join("calendar.json");
-        if path.exists() {
-            let account: broscribe_integrations::CalendarCache =
-                broscribe_core::fsutil::read_json(&path).map_err(IpcError::from)?;
-            cache
+            Ok(Some(account)) => account,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.code(),
+                    integration = id.as_str(),
+                    "provider calendar snapshot unavailable"
+                );
+                read.incomplete = true;
+                continue;
+            }
+        };
+        sources.push(CalendarCacheSource {
+            integration: id,
+            account: None,
+            calendar_status: state.capabilities.calendar,
+            last_synced_at: state
+                .last_sync
+                .filter(|_| account.is_some() && !state.native_calendar_ids.is_empty()),
+        });
+        if let Some(account) = account {
+            read.cache
                 .events
                 .extend(account.events.into_iter().filter(|event| {
                     event.integration == id
@@ -884,19 +1004,40 @@ fn write_session_calendar(
                 }));
         }
     }
-    cache.prune(now);
-    // Every pass recomputes the admitted events from the live authorities above; only a
-    // changed result is written (each write syncs the file and its directory).
-    let path = session_dir.join("calendar.json");
-    if path.exists()
-        && broscribe_core::fsutil::read_json::<broscribe_integrations::CalendarCache>(&path)
-            .is_ok_and(|current| current == cache)
-    {
-        return Ok(cache);
+    (read, sources)
+}
+
+fn read_provider_calendar(
+    dir: &std::path::Path,
+    generation: u64,
+    selection_generation: Option<u64>,
+) -> broscribe_core::Result<Option<(AccountState, Option<CalendarCache>)>> {
+    use broscribe_core::{Error, fsutil::read_json};
+
+    let authorized = |state: &AccountState| {
+        state.status == AccountStatus::Active
+            && state.generation == generation
+            && selection_generation.is_none_or(|selection| state.selection_generation == selection)
+    };
+    let state_path = dir.join("state.json");
+    let state = match read_json(&state_path) {
+        Ok(state) => state,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !authorized(&state) {
+        return Ok(None);
     }
-    // Attendee names and e-mails: never readable by other users (mode 0600).
-    cache.save_private(&path).map_err(public_error)?;
-    Ok(cache)
+    let cache = match read_json(&dir.join("calendar.json")) {
+        Ok(cache) => Some(cache),
+        Err(Error::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    // A sign-out or selection change may happen while the event file is read.
+    if cache.is_some() && !authorized(&read_json(&state_path)?) {
+        return Ok(None);
+    }
+    Ok(Some((state, cache)))
 }
 
 #[cfg(test)]
@@ -1032,7 +1173,7 @@ mod tests {
                 id.is_native_calendar(),
                 "Google authority is never asked as a scalar generation"
             );
-            no_system_calendar()
+            Ok(None)
         }
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
             if self
@@ -1186,6 +1327,7 @@ mod tests {
             LiveCalendars {
                 native: BTreeMap::new(),
                 google: Some(live),
+                incomplete: false,
             }
         );
         accounts
@@ -1195,7 +1337,13 @@ mod tests {
             maintenance.google_authority().unwrap_err().code,
             "transient"
         );
-        assert_eq!(live_calendars(&maintenance), LiveCalendars::default());
+        assert_eq!(
+            live_calendars(&maintenance),
+            LiveCalendars {
+                incomplete: true,
+                ..Default::default()
+            }
+        );
         // A configuration-free service never answers Google with a scalar generation.
         *lock(&maintenance.service) = None;
         assert_eq!(
@@ -1423,8 +1571,11 @@ mod tests {
                 generation: 2,
                 selection_generation: 5,
             }),
+            incomplete: false,
         };
-        write_session_calendar(&data, journal.dir(), now, &live, Vec::new()).unwrap();
+        let mut cal_mark = None;
+        write_session_calendar(&data, journal.dir(), now, &live, Vec::new(), &mut cal_mark)
+            .unwrap();
         let mode =
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let snapshot = journal.dir().join("calendar.json");
@@ -1537,10 +1688,8 @@ mod tests {
         fn remote_authority(&self, _: &AccountRef) -> Result<Option<AccountAuthority>, IpcError> {
             Ok(None)
         }
-        fn remote_calendar_events(
-            &self,
-        ) -> Result<Vec<broscribe_integrations::CalendarEvent>, IpcError> {
-            Ok(Vec::new())
+        fn remote_calendar_events(&self) -> Result<CalendarRead, IpcError> {
+            Ok(CalendarRead::default())
         }
         fn reload(&self) -> Result<(), IpcError> {
             Ok(())
@@ -1689,13 +1838,25 @@ mod tests {
                 event("native-in-google-cache", native, Some(3), None),
             ],
         );
-        let session = tmp.path().join("session");
-        let snapshot = |native_live: Option<u64>, google_live: Option<GoogleCalendarStamp>| {
+        // A capture journal: its proofs name the capture in its manifest.
+        let session = broscribe_capture::journal::JournalWriter::create(
+            tmp.path(),
+            "session",
+            Default::default(),
+            2.0,
+            std::process::id(),
+        )
+        .unwrap()
+        .dir()
+        .to_owned();
+        let mut cal_mark = None;
+        let mut snapshot = |native_live: Option<u64>, google_live: Option<GoogleCalendarStamp>| {
             let live = LiveCalendars {
                 native: native_live.map(|live| (native, live)).into_iter().collect(),
                 google: google_live,
+                incomplete: false,
             };
-            write_session_calendar(&data, &session, now, &live, Vec::new()).unwrap();
+            write_session_calendar(&data, &session, now, &live, Vec::new(), &mut cal_mark).unwrap();
             let cache: CalendarCache =
                 broscribe_core::fsutil::read_json(&session.join("calendar.json")).unwrap();
             cache.events.into_iter().map(|e| e.id).collect::<Vec<_>>()
@@ -1914,6 +2075,9 @@ mod tests {
         assert!(browser.opened.lock().unwrap().is_empty());
     }
     struct RemoteAccounts {
+        allow_google_authority: bool,
+        google_authority: Option<GoogleCalendarStamp>,
+        calendar_failure: Mutex<Option<IntegrationId>>,
         accounts: Mutex<BTreeMap<AccountRef, broscribe_integrations::MicrosoftAccount>>,
         authorities: Mutex<BTreeMap<AccountRef, AccountAuthority>>,
         caches: BTreeMap<AccountRef, broscribe_integrations::CalendarCache>,
@@ -2053,6 +2217,9 @@ mod tests {
             accounts.insert(account, state);
         }
         RemoteAccounts {
+            allow_google_authority: false,
+            google_authority: None,
+            calendar_failure: Mutex::new(None),
             accounts: Mutex::new(accounts),
             authorities: Mutex::new(authorities),
             caches,
@@ -2077,6 +2244,9 @@ mod tests {
             &self,
             account: &AccountRef,
         ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+            if account == &remote_ref('a') {
+                self.check_calendar_authority(IntegrationId::MicrosoftGraph)?;
+            }
             if lock(&self.accounts).get(account).is_some_and(|state| {
                 state.access_error.as_deref() == Some("conditional_access_blocked")
             }) {
@@ -2164,12 +2334,32 @@ mod tests {
         }
         fn calendar_generation(
             &self,
-            _: IntegrationId,
+            id: IntegrationId,
         ) -> broscribe_integrations::Result<Option<u64>> {
+            self.check_calendar_authority(id)?;
             Ok(Some(7))
         }
         fn google_authority(&self) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
-            panic!("account maintenance never asks for the Google snapshot authority")
+            assert!(
+                self.allow_google_authority,
+                "account maintenance never asks for the Google snapshot authority"
+            );
+            self.check_calendar_authority(IntegrationId::Google)?;
+            Ok(self.google_authority)
+        }
+    }
+
+    impl RemoteAccounts {
+        fn check_calendar_authority(
+            &self,
+            id: IntegrationId,
+        ) -> broscribe_integrations::Result<()> {
+            if *lock(&self.calendar_failure) == Some(id) {
+                return Err(broscribe_integrations::IntegrationError::Transient(
+                    "synthetic authority read failure".into(),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -2269,6 +2459,607 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calendar_authority_failure_excludes_its_events_and_requires_recording_confirmation() {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::Policy;
+        use broscribe_integrations::{AccountState, AccountStatus, upcoming::set_event_policy};
+        use chrono::{TimeDelta, Utc};
+
+        for provider in [
+            IntegrationId::Google,
+            IntegrationId::SystemCalendar,
+            IntegrationId::MicrosoftGraph,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            let now = Utc::now();
+            let starts = now + TimeDelta::minutes(2);
+            let mut accounts = remote_fixture(starts);
+            accounts.allow_google_authority = true;
+            let google = GoogleCalendarStamp {
+                generation: 7,
+                selection_generation: 11,
+            };
+            let mut event = accounts.caches[&remote_ref('a')].events[0].clone();
+            event.app = Some("teams".into());
+            event.occurrence_id = Some(starts.to_rfc3339());
+            event.integration = provider;
+            let id = event.recording_policy_id().unwrap();
+            if provider == IntegrationId::MicrosoftGraph {
+                accounts.caches.get_mut(&remote_ref('a')).unwrap().events[0] = event;
+            } else {
+                event.remote = None;
+                event.google = (provider == IntegrationId::Google).then_some(google);
+                event.account_generation = (provider == IntegrationId::SystemCalendar).then_some(7);
+                accounts.google_authority = event.google;
+                let dir = broscribe_integrations::account_dir(&data, provider);
+                std::fs::create_dir_all(&dir).unwrap();
+                fsutil::write_json_atomic(
+                    &dir.join("state.json"),
+                    &AccountState {
+                        generation: 7,
+                        selection_generation: 11,
+                        status: AccountStatus::Active,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                CalendarCache {
+                    events: vec![event],
+                }
+                .save_private(&dir.join("calendar.json"))
+                .unwrap();
+            }
+            let accounts = Arc::new(accounts);
+            let daemon = calendar_policy_daemon(tmp.path(), accounts.clone(), "auto");
+            let cap = |app| {
+                crate::calendar::detection_cap(&daemon.shared, &Default::default(), app, now).0
+            };
+            assert_eq!(cap("teams"), Policy::Auto);
+            for (policy, detection_policy) in [
+                (EventRecordingPolicy::Never, Policy::Off),
+                (EventRecordingPolicy::Ask, Policy::Ask),
+            ] {
+                set_event_policy(&data, &id, policy).unwrap();
+                assert_eq!(cap("teams"), detection_policy);
+                *lock(&accounts.calendar_failure) = Some(provider);
+                let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
+                assert!(read.incomplete);
+                assert!(read.cache.events.iter().all(|event| event.app.is_none()));
+                assert!(read.cache.events.iter().any(|event| event.id == "event-b"));
+                assert_eq!(cap("teams"), Policy::Ask);
+                *lock(&accounts.calendar_failure) = None;
+            }
+
+            // The failed source could hide a saved Never. Check both app rules
+            // through the daemon with a held mic and an active prompt subscriber.
+            *lock(&accounts.calendar_failure) = Some(provider);
+            set_event_policy(&data, &id, EventRecordingPolicy::Never).unwrap();
+            assert_calendar_failure_requires_confirmation(&daemon).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn calendar_metadata_failures_require_recording_confirmation() {
+        use broscribe_core::{calendar::EventRecordingPolicy, fsutil};
+        use broscribe_detect::Policy;
+        use broscribe_integrations::upcoming::set_event_policy;
+        use chrono::{TimeDelta, Utc};
+
+        for file in ["calendar.json", "state.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            let now = Utc::now();
+            let starts = now + TimeDelta::minutes(2);
+            let mut accounts = remote_fixture(starts);
+            let stamp = GoogleCalendarStamp {
+                generation: 7,
+                selection_generation: 11,
+            };
+            accounts.allow_google_authority = true;
+            accounts.google_authority = Some(stamp);
+
+            let mut event = accounts.caches[&remote_ref('a')].events[0].clone();
+            event.integration = IntegrationId::Google;
+            event.google = Some(stamp);
+            event.remote = None;
+            event.app = Some("teams".into());
+            event.occurrence_id = Some(starts.to_rfc3339());
+            let id = event.recording_policy_id().unwrap();
+            let dir = broscribe_integrations::account_dir(&data, IntegrationId::Google);
+            std::fs::create_dir_all(&dir).unwrap();
+            fsutil::write_json_atomic(
+                &dir.join("state.json"),
+                &AccountState {
+                    generation: stamp.generation,
+                    selection_generation: stamp.selection_generation,
+                    status: AccountStatus::Active,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            CalendarCache {
+                events: vec![event],
+            }
+            .save_private(&dir.join("calendar.json"))
+            .unwrap();
+
+            let daemon = calendar_policy_daemon(tmp.path(), Arc::new(accounts), "auto");
+            set_event_policy(&data, &id, EventRecordingPolicy::Never).unwrap();
+            let cap = || {
+                crate::calendar::detection_cap(&daemon.shared, &Default::default(), "teams", now).0
+            };
+            assert_eq!(cap(), Policy::Off);
+
+            let path = dir.join(file);
+            std::fs::rename(&path, dir.join("hidden.json")).unwrap();
+            assert_eq!(cap(), Policy::Auto, "missing {file}");
+            // A symlink loop fails path lookup even when run with elevated permissions.
+            std::os::unix::fs::symlink(file, &path).unwrap();
+            let error = std::fs::metadata(&path).unwrap_err();
+            assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(cap(), Policy::Ask, "unreadable {file}");
+            let (read, _) = cached_calendars(&daemon.shared, true).unwrap();
+            assert!(read.incomplete);
+            assert!(read.cache.events.iter().all(|event| event.app.is_none()));
+            assert!(read.cache.events.iter().any(|event| event.id == "event-b"));
+            assert_calendar_failure_requires_confirmation(&daemon).await;
+        }
+    }
+
+    async fn assert_calendar_failure_requires_confirmation(daemon: &Daemon) {
+        use broscribe_core::config::Config;
+        use broscribe_detect::{DetectState, FakeClock};
+        use broscribe_platform::{
+            MicUser,
+            fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+        };
+
+        let _subscriber = daemon.subscribe();
+        for (app_rule, expected) in [("off", DetectState::Idle), ("auto", DetectState::Asking)] {
+            Config::update(&daemon.shared.cfg.data_dir, |config| {
+                config
+                    .detect
+                    .policies
+                    .insert("teams".into(), app_rule.into());
+                Ok(())
+            })
+            .unwrap();
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                        pid: 42,
+                        bundle_id: Some("com.microsoft.teams2".into()),
+                        ..Default::default()
+                    }])),
+                    Box::new(FakeWindowInspector::default()),
+                    Box::new(FakeClock::new()),
+                )
+                .unwrap();
+            crate::detection::tick(daemon).await;
+            assert_eq!(
+                lock(&daemon.shared.detector)
+                    .as_ref()
+                    .unwrap()
+                    .state("teams"),
+                expected
+            );
+            let state = daemon.state();
+            assert!(state.recording.is_none());
+            if expected == DetectState::Asking {
+                let [prompt] = state.pending_notifications.as_slice() else {
+                    panic!("expected a single Record/Ignore prompt");
+                };
+                assert_eq!(prompt.id, "ask-teams");
+                let actions: Vec<_> = prompt
+                    .actions
+                    .iter()
+                    .map(|action| action.id.as_str())
+                    .collect();
+                assert_eq!(actions, ["record", "ignore"]);
+            } else {
+                assert!(state.pending_notifications.is_empty());
+            }
+        }
+    }
+
+    fn calendar_policy_daemon(
+        root: &std::path::Path,
+        accounts: Arc<RemoteAccounts>,
+        app_setting: &str,
+    ) -> Daemon {
+        let data = root.join("data");
+        let maintenance = Arc::new(AccountMaintenance::new(
+            data.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        ));
+        *lock(&maintenance.service) = Some(accounts);
+        broscribe_core::config::Config::update(&data, |config| {
+            config
+                .detect
+                .policies
+                .insert("teams".into(), app_setting.into());
+            Ok(())
+        })
+        .unwrap();
+        let daemon = Daemon::new(
+            crate::DaemonConfig::new(
+                root.join("library"),
+                data.clone(),
+                root.join("cache"),
+                crate::WorkerCommand::new("/bin/false"),
+            ),
+            Arc::new(Engine),
+            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+                std::process::id(),
+            )),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &data,
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        daemon.set_integrations(maintenance);
+        daemon
+    }
+
+    #[tokio::test]
+    async fn calendar_policy_refuses_changes_to_a_detection_waiting_behind_a_recording() {
+        for initially_authorized in [true, false] {
+            check_deferred_calendar_policy(initially_authorized).await;
+        }
+    }
+
+    async fn check_deferred_calendar_policy(initially_authorized: bool) {
+        use broscribe_core::{calendar::EventRecordingPolicy, config::Config};
+        use broscribe_detect::{DetectState, FakeClock};
+        use broscribe_integrations::upcoming::{UpcomingCalendar, event_policy};
+        use broscribe_ipc::{Call, RecordStartParams, Request};
+        use broscribe_platform::{
+            MicUser,
+            fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+        };
+        use chrono::{TimeDelta, Utc};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let starts = Utc::now() + TimeDelta::minutes(2);
+        let account = remote_ref('a');
+        let mut accounts = remote_fixture(starts);
+        accounts.allow_google_authority = true;
+        let events = &mut accounts.caches.get_mut(&account).unwrap().events;
+        events[0].app = Some("teams".into());
+        events[0].occurrence_id = Some(starts.to_rfc3339());
+        let event_id = events[0].recording_policy_id().unwrap();
+        let mut later = events[0].clone();
+        later.start += TimeDelta::days(1);
+        later.end += TimeDelta::days(1);
+        later.occurrence_id = Some(later.start.to_rfc3339());
+        let later_id = later.recording_policy_id().unwrap();
+        events.push(later);
+        let authority =
+            (!initially_authorized).then(|| lock(&accounts.authorities).remove(&account).unwrap());
+
+        let accounts = Arc::new(accounts);
+        let maintenance = Arc::new(AccountMaintenance::new(
+            data.clone(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        ));
+        *lock(&maintenance.service) = Some(accounts.clone());
+        let daemon = crate::daemon::tests::fake_recording_daemon(tmp.path());
+        daemon.set_integrations(maintenance);
+        Config::update(&data, |config| {
+            config.detect.policies.insert("teams".into(), "auto".into());
+            Ok(())
+        })
+        .unwrap();
+        daemon
+            .handle(Request::new(Call::RecordStart(RecordStartParams {
+                app: Some("zoom".into()),
+                ..Default::default()
+            })))
+            .await
+            .outcome
+            .unwrap();
+        daemon
+            .start_detection(
+                Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                    pid: 42,
+                    bundle_id: Some("com.microsoft.teams2".into()),
+                    ..Default::default()
+                }])),
+                Box::new(FakeWindowInspector::default()),
+                Box::new(FakeClock::new()),
+            )
+            .unwrap();
+        crate::detection::tick(&daemon).await;
+        assert_eq!(
+            daemon.state().recording.unwrap().app.as_deref(),
+            Some("zoom")
+        );
+        assert_eq!(
+            lock(&daemon.shared.detector)
+                .as_ref()
+                .unwrap()
+                .state("teams"),
+            DetectState::Active
+        );
+        if let Some(authority) = authority {
+            // The occurrence appeared after the early detection. Saving a
+            // stricter policy now would still leave that pending start armed.
+            lock(&accounts.authorities).insert(account, authority);
+        }
+
+        for policy in [EventRecordingPolicy::Ask, EventRecordingPolicy::Never] {
+            let error = daemon
+                .handle(Request::new(Call::CalendarPolicy {
+                    event_id: event_id.clone(),
+                    policy,
+                }))
+                .await
+                .outcome
+                .unwrap_err();
+            assert_eq!(error.code, "already_detected");
+        }
+        assert_eq!(event_policy(&data, &event_id).unwrap(), None);
+        daemon
+            .handle(Request::new(Call::CalendarPolicy {
+                event_id: later_id.clone(),
+                policy: EventRecordingPolicy::Never,
+            }))
+            .await
+            .outcome
+            .unwrap();
+        assert_eq!(
+            event_policy(&data, &later_id).unwrap(),
+            Some(EventRecordingPolicy::Never)
+        );
+
+        if initially_authorized {
+            // The sampled link still supports a definite policy when a
+            // different source can no longer be checked.
+            *lock(&accounts.calendar_failure) = Some(IntegrationId::Google);
+        }
+        let agenda: UpcomingCalendar = serde_json::from_value(
+            daemon
+                .handle(Request::new(Call::CalendarUpcoming {
+                    limit: 10,
+                    library: None,
+                }))
+                .await
+                .outcome
+                .unwrap(),
+        )
+        .unwrap();
+        let pending = agenda
+            .events
+            .iter()
+            .find(|event| event.event_id.as_ref() == Some(&event_id))
+            .unwrap();
+        assert!(pending.meeting_app_detected);
+        assert!(pending.policy_applies);
+        assert_eq!(pending.effective_policy, Some(EventRecordingPolicy::Auto));
+        let later = agenda
+            .events
+            .iter()
+            .find(|event| event.event_id.as_ref() == Some(&later_id))
+            .unwrap();
+        assert_eq!(
+            later.effective_policy,
+            (!initially_authorized).then_some(EventRecordingPolicy::Never)
+        );
+        daemon.trigger_shutdown();
+        daemon.finish().await;
+    }
+
+    #[tokio::test]
+    async fn calendar_occurrence_policy_caps_detector_and_prompts() {
+        use broscribe_core::{PersonId, calendar::EventRecordingPolicy, schema::Person};
+        use broscribe_detect::{DetectState, FakeClock};
+        use broscribe_integrations::{
+            Attendee, CalendarRouteRead, RouteCopy, upcoming::UpcomingCalendar,
+        };
+        use broscribe_ipc::{Call, Request};
+        use broscribe_platform::{
+            MicUser,
+            fakes::{FakeMicUsageMonitor, FakeWindowInspector},
+        };
+        use chrono::{TimeDelta, Utc};
+
+        for (choice, app_setting, expected) in [
+            (EventRecordingPolicy::Never, "ask", DetectState::Ignored),
+            (EventRecordingPolicy::Ask, "auto", DetectState::Asking),
+            (EventRecordingPolicy::Auto, "ask", DetectState::Asking),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let now = Utc::now();
+            let starts = now + TimeDelta::minutes(2);
+            let updated = now - TimeDelta::hours(3);
+            let account = remote_ref('a');
+            let mut accounts = remote_fixture(starts);
+            accounts.allow_google_authority = true;
+            accounts.caches.retain(|key, _| key == &account);
+            lock(&accounts.accounts).retain(|key, _| key == &account);
+            {
+                let mut states = lock(&accounts.accounts);
+                let state = states.get_mut(&account).unwrap();
+                state.selected_calendars = vec![own_target("same-id")];
+                state.last_sync = Some(now);
+                state.route_reads = vec![CalendarRouteRead {
+                    target: own_target("same-id"),
+                    last_success: Some(updated),
+                    copy: RouteCopy::Retained,
+                    cached_events: 3,
+                }];
+            }
+            let event = &mut accounts.caches.get_mut(&account).unwrap().events[0];
+            event.occurrence_id = Some(starts.to_rfc3339());
+            event.app = Some("teams".into());
+            event.join_links = vec!["https://teams.microsoft.com/l/meetup-join/synthetic".into()];
+            event.attendees.push(Attendee {
+                name: Some("C. Example".into()),
+                email: None,
+                is_self: false,
+            });
+            let id = event.recording_policy_id().unwrap();
+            let mut unlinked = event.clone();
+            unlinked.id = "unlinked".into();
+            unlinked.ical_uid = Some("other-uid".into());
+            unlinked.app = None;
+            unlinked.join_links.clear();
+            let mut next = event.clone();
+            next.id = "later-occurrence".into();
+            next.start += TimeDelta::days(7);
+            next.end += TimeDelta::days(7);
+            next.occurrence_id = Some(next.start.to_rfc3339());
+            let mut zero_length = unlinked.clone();
+            zero_length.id = "zero-length".into();
+            zero_length.ical_uid = Some("zero-length-uid".into());
+            zero_length.end = zero_length.start;
+            let zero_length_id = zero_length.recording_policy_id().unwrap();
+            accounts
+                .caches
+                .get_mut(&account)
+                .unwrap()
+                .events
+                .extend([unlinked, next, zero_length]);
+
+            let accounts = Arc::new(accounts);
+            let daemon = calendar_policy_daemon(tmp.path(), accounts.clone(), app_setting);
+            daemon
+                .start_detection(
+                    Box::new(FakeMicUsageMonitor::new(vec![MicUser {
+                        pid: 42,
+                        bundle_id: Some("com.microsoft.teams2".into()),
+                        ..Default::default()
+                    }])),
+                    Box::new(FakeWindowInspector::default()),
+                    Box::new(FakeClock::new()),
+                )
+                .unwrap();
+
+            let person_id = PersonId::parse("p-000001").unwrap();
+            let mut person = Person::new(person_id.clone(), "Casey Example");
+            person.aliases.push("C. Example".into());
+            daemon
+                .shared
+                .lib
+                .write(|tx| tx.save_person(&person))
+                .unwrap();
+
+            let agenda = || async {
+                let result = daemon
+                    .handle(Request::new(Call::CalendarUpcoming {
+                        limit: 10,
+                        library: None,
+                    }))
+                    .await
+                    .outcome
+                    .unwrap();
+                serde_json::from_value::<UpcomingCalendar>(result).unwrap()
+            };
+            let before = agenda().await;
+            assert_eq!(before.sources[0].last_synced_at, Some(updated));
+            assert_eq!(before.events.len(), 3);
+            assert_eq!(
+                daemon
+                    .handle(Request::new(Call::CalendarPolicy {
+                        event_id: zero_length_id,
+                        policy: choice,
+                    }))
+                    .await
+                    .outcome
+                    .unwrap_err()
+                    .code,
+                "not_found"
+            );
+            assert_eq!(before.events[0].event_id.as_deref(), Some(id.as_str()));
+            assert_eq!(
+                before.events[0].attendees[0].person_id.as_ref(),
+                Some(&person_id)
+            );
+            assert_eq!(
+                before.events[0].policy,
+                Some(if app_setting == "auto" {
+                    EventRecordingPolicy::Auto
+                } else {
+                    EventRecordingPolicy::Ask
+                })
+            );
+            assert!(before.events[0].policy_applies);
+            assert!(!before.events[0].meeting_app_detected);
+            assert!(!before.events[1].policy_applies);
+            assert_eq!(
+                before.events[1].policy_label,
+                "Recording policy unconfirmed"
+            );
+
+            let saved = daemon
+                .handle(Request::new(Call::CalendarPolicy {
+                    event_id: id.clone(),
+                    policy: choice,
+                }))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(
+                saved["effective_policy"],
+                serde_json::json!(if expected == DetectState::Asking {
+                    EventRecordingPolicy::Ask
+                } else {
+                    EventRecordingPolicy::Never
+                })
+            );
+            crate::detection::tick(&daemon).await;
+            // Reloading a per-app rule must preserve the occurrence cap of a pending ask.
+            daemon
+                .handle(Request::new(Call::DetectReload))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(
+                lock(&daemon.shared.detector)
+                    .as_ref()
+                    .unwrap()
+                    .state("teams"),
+                expected
+            );
+            let pending = daemon
+                .handle(Request::new(Call::Status))
+                .await
+                .outcome
+                .unwrap();
+            assert_eq!(
+                pending["pending_notifications"].as_array().unwrap().len(),
+                usize::from(expected == DetectState::Asking)
+            );
+            let after = agenda().await;
+            assert_eq!(after.events[0].policy, Some(choice));
+            assert!(after.events[0].policy_overridden);
+            assert!(after.events[0].meeting_app_detected);
+            assert_eq!(
+                after.events[0].policy_label,
+                if expected == DetectState::Asking {
+                    "Will ask before recording"
+                } else {
+                    "Won’t record automatically"
+                }
+            );
+            assert!(!after.events[2].policy_overridden);
+            assert!(
+                lock(&accounts.attempts).is_empty(),
+                "agenda read triggered a sync"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn daemon_account_authority_and_snapshots_never_swap_equal_account_calendar_generations()
     {
         use broscribe_ipc::{Call, Request};
@@ -2326,6 +3117,8 @@ mod tests {
             maintenance
                 .remote_calendar_events()
                 .unwrap()
+                .cache
+                .events
                 .into_iter()
                 .map(|event| event.id)
                 .collect::<Vec<_>>()
@@ -2597,8 +3390,16 @@ mod tests {
     fn an_unchanged_session_snapshot_is_not_rewritten() {
         use std::os::unix::fs::MetadataExt as _;
         let tmp = tempfile::tempdir().unwrap();
-        let session = tmp.path().join("session");
-        std::fs::create_dir_all(&session).unwrap();
+        let session = broscribe_capture::journal::JournalWriter::create(
+            tmp.path(),
+            "session",
+            Default::default(),
+            2.0,
+            std::process::id(),
+        )
+        .unwrap()
+        .dir()
+        .to_owned();
         let now = chrono::Utc::now();
         let event = |id: &str| broscribe_integrations::CalendarEvent {
             id: id.into(),
@@ -2616,8 +3417,10 @@ mod tests {
             occurrence_id: None,
         };
         let live = LiveCalendars::default();
-        let write = |events| {
-            write_session_calendar(tmp.path(), &session, now, &live, events).unwrap();
+        let mut cal_mark = None;
+        let mut write = |events| {
+            write_session_calendar(tmp.path(), &session, now, &live, events, &mut cal_mark)
+                .unwrap();
             std::fs::metadata(session.join("calendar.json"))
                 .unwrap()
                 .ino()
@@ -2625,6 +3428,24 @@ mod tests {
         let first = write(vec![event("a")]);
         assert_eq!(write(vec![event("a")]), first);
         assert_ne!(write(vec![event("a"), event("b")]), first);
+    }
+
+    #[test]
+    fn r66_session_calendar_preserves_unlisted_and_changed_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("session");
+        std::fs::create_dir_all(&session).unwrap();
+        let now = chrono::Utc::now();
+        let live = LiveCalendars::default();
+        let cal_path = session.join("calendar.json");
+        let restored = br#"{"restored":true}"#;
+        std::fs::write(&cal_path, restored).unwrap();
+        let mut cal_mark = None;
+        let err =
+            write_session_calendar(tmp.path(), &session, now, &live, Vec::new(), &mut cal_mark);
+        assert!(err.is_err(), "must not overwrite unlisted calendar.json");
+        assert_eq!(std::fs::read(&cal_path).unwrap(), restored);
+        assert!(!broscribe_core::cleanup::journal_proof_path(&cal_path).exists());
     }
 
     /// The recording window lists the matching event's invitees as expected

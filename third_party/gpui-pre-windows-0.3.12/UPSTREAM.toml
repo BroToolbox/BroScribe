@@ -1,0 +1,12 @@
+[upstream]
+name = "gpui-pre-windows"
+version = "0.3.12"
+license = "Apache-2.0"
+archive = "https://static.crates.io/crates/gpui-pre-windows/gpui-pre-windows-0.3.12.crate"
+sha256 = "7201762420222d5b5ce5bdf0056996199212a3349bfb2457a3a0238c688681f3"
+published_at = "2026-11-09T00:30:41.540242Z"
+omitted_files = ["Cargo.lock"]
+
+[patch.accesskit]
+purpose = "Use the same AccessKit API as the GPUI base and update the windows adapter in lockstep."
+files = ["Cargo.toml"]

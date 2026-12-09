@@ -490,6 +490,9 @@ impl Server {
                 profile: p.profile,
                 asr_only: p.asr_only,
                 queue: true,
+                expect_speech_profile: None,
+                expect_retention: None,
+                expect_search: None,
             }),
             None,
         )
@@ -531,6 +534,8 @@ impl Server {
                     only: vec![RepairScopeArg::Index],
                     dry_run: false,
                     yes: true,
+                    expect_search: None,
+                    expect_preview: None,
                 },
             },
             None,
@@ -928,6 +933,42 @@ impl Server {
     }
 
     #[tool(
+        description = "Replace the saved recognition word list if it still matches the given baseline. Requires confirmation.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn replace_words(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ReplaceWordsInput>,
+    ) -> CallToolResult {
+        if !p.confirm {
+            return reply::<Value>(Err(Error::InvalidInput(
+                "Set confirm to true to replace the saved word list.".into(),
+            )));
+        }
+        if [&p.baseline, &p.words]
+            .into_iter()
+            .any(|words| words.len() > 1000 || words.iter().any(|word| word.len() > 256))
+        {
+            return reply::<Value>(Err(Error::InvalidInput(
+                "Supply up to 1,000 terms of at most 256 UTF-8 bytes in each array.".into(),
+            )));
+        }
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::ReplaceWords { spec_stdin: true },
+            },
+            Some(json!({ "baseline": p.baseline, "words": p.words }).to_string()),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Remove a saved recognition word or phrase by its exact text.",
         annotations(
             read_only_hint = false,
@@ -1111,6 +1152,7 @@ impl Server {
                     role: p.role,
                     allow_unverified_license: false,
                     require_installed: false,
+                    expect_search: None,
                 },
             },
             None,

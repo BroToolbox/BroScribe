@@ -129,7 +129,31 @@ fn run_template(
         timeout,
         None,
         None,
+        AutoApproval::Manual,
     )
+}
+
+#[test]
+fn r67_manual_template_conflict_spends_no_provider_call() {
+    let fx = Fixture::new();
+    let id = add_meeting(&fx, Vec::new());
+    let template = builtin(&fx, "meeting-notes");
+    let llm = FakeLlm::new("fake");
+    let output = fx
+        .lib
+        .meeting_dir(&id)
+        .unwrap()
+        .join("templates/meeting-notes.md");
+    for reply in ["Original notes", "Rerun notes"] {
+        llm.push_reply(md(reply));
+    }
+    let run = || run_template(&fx.env(), &[&llm], &id, &template, None, DEFAULT_TIMEOUT);
+    run().unwrap();
+    std::fs::write(&output, "Personal notes").unwrap();
+
+    assert!(matches!(run(), Err(Error::AlreadyExists(_))));
+    assert_eq!(llm.prompts().len(), 1);
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "Personal notes");
 }
 
 #[test]
@@ -175,7 +199,7 @@ fn a_template_runs_without_an_enrichment_and_is_stored_and_rendered() {
         .join("meeting-notes.md");
     let file = std::fs::read_to_string(file).unwrap();
     assert!(
-        file.contains("# Meeting notes\n\n## Next steps\n- Speaker 2 writes"),
+        file.contains("# Meeting notes\n\n## Next steps\n- Voice 2 writes"),
         "{file}"
     );
     // Indexed for keyword search.
@@ -359,7 +383,7 @@ fn swapped_and_vanished_speakers_are_remapped_in_results() {
     let people = fx.lib.people_lookup().unwrap();
     assert_eq!(
         template_result_md(&m, &m.template_results[0], &people),
-        "Speaker 2 asked Bo Invented; S3 left."
+        "Voice 2 asked Bo Invented; S3 left."
     );
 }
 
@@ -428,7 +452,7 @@ fn one_reservation_per_meeting_and_template() {
     let id = add_meeting(&fx, Vec::new());
     let request = |t: &str| {
         fx.lib.write(|tx| {
-            enqueue_template_request(tx, &fx.input, &id, t, Some("fake"), Some("m-1"), None)
+            enqueue_template_request(tx, &fx.input, &id, t, Some("fake"), Some("m-1"), None, None)
         })
     };
     let job = request("bant").unwrap();
@@ -444,13 +468,15 @@ fn one_reservation_per_meeting_and_template() {
     request("meddic").unwrap();
     // The enrichment of the meeting is a separate reservation.
     fx.lib
-        .write(|tx| crate::enrich::enqueue_enrich_request(tx, &id, None, None, None))
+        .write(|tx| crate::enrich::enqueue_enrich_request(tx, &id, None, None, None, None))
         .unwrap();
     assert_eq!(request("unknown").unwrap_err().code(), "not_found");
     assert_eq!(request("Bad Id").unwrap_err().code(), "invalid_input");
     let err = fx
         .lib
-        .write(|tx| enqueue_template_request(tx, &fx.input, &id, "bant", None, Some("m"), None))
+        .write(|tx| {
+            enqueue_template_request(tx, &fx.input, &id, "bant", None, Some("m"), None, None)
+        })
         .unwrap_err();
     assert_eq!(err.code(), "invalid_input", "a model needs a provider");
 }
@@ -660,7 +686,7 @@ fn automatic_template_jobs_recheck_the_policy_when_they_start() {
     // checks consent, which is withdrawn.
     let mut requested = input.clone();
     requested.as_object_mut().unwrap().remove("auto");
-    assert_eq!(run(&requested).unwrap_err().code(), "invalid_input");
+    assert_eq!(run(&requested).unwrap_err().code(), "consent_required");
 }
 
 /// `n` segments of about 47 k characters each after the invented ones, so
@@ -764,6 +790,7 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
         DEFAULT_TIMEOUT,
         None,
         Some(&cancelled),
+        AutoApproval::Manual,
     )
     .unwrap_err();
     assert_eq!(err.code(), "interrupted");

@@ -41,6 +41,8 @@ pub struct WorkerLine {
     pub job_id: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_attempt: Option<String>,
     #[serde(default)]
     pub fraction: Option<f64>,
     #[serde(default)]

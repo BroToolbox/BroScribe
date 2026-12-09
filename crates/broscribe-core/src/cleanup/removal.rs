@@ -1,0 +1,3298 @@
+//! The one removal operation (design.md, "Deletion and cleanup
+//! invariants"): deleting a meeting, discarding a recording, retention
+//! (scheduled, scoped and Delete recording) and forgetting a person all plan
+//! a [`Removal`] and carry it out with [`remove`]; nothing else unlinks a
+//! recording-derived or person-derived file.
+//!
+//! A plan lists every file the operation would remove. Each is either
+//! *proven* (there, of an ordinary type, the target's by positive evidence,
+//! held by no one) or carries a [`Doubt`]. A removal with any doubt removes
+//! nothing and changes nothing: it records one durable [`PendingEntry`]
+//! instead, with one plain reason per item and the one instruction
+//! ([`ADVICE`]) that lets the next try go on. A proven removal applies the
+//! record change and unlinks in the planned order. An unlink failure
+//! records what is left as pending. The target is reported `deleted` only
+//! when nothing listed remains.
+
+use std::fmt;
+use std::fs;
+use std::io::{ErrorKind, Read as _, Seek, Write as _};
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{DateTime, FixedOffset};
+use serde::{Deserialize, Serialize};
+
+use super::Planned;
+use crate::{Error, MeetingId, PersonId, Result, WriteTx};
+
+/// The code of a removal left pending ([`Removed::Pending`]).
+pub const PENDING: &str = "cleanup_pending";
+
+/// The one instruction for a removal that needs attention.
+pub const ADVICE: &str =
+    "Move the listed items aside (keep them if you're unsure), then choose Try again.";
+pub const DISCARD_CONFIRM_ADVICE: &str = "Choose Review discard to see the files and confirm the discard, or choose Keep recording to save it as a meeting.";
+pub const LEGACY_AUDIO_LEFT_MESSAGE: &str = "This recording was created by an older version of BroScribe, so it was left in place. Delete it yourself if you no longer need it.";
+pub const MEETING_LEDGER_ADVICE: &str = "Restore this meeting’s records from a backup, or delete its folder yourself. After you delete the folder, BroScribe updates the index, cleans up its playback copy automatically, and leaves learned voice samples in People.";
+pub const RECORDING_LEDGER_ADVICE: &str = "Restore this meeting’s records from a backup to remove only the recording. Deleting the whole meeting folder also removes the transcript and notes. BroScribe then updates the index, cleans up its playback copy automatically, and leaves learned voice samples in People.";
+pub const LEGACY_MEETING_LEDGER_ADVICE: &str = "Some files in this meeting’s folder may belong to older versions of BroScribe. Restore this meeting’s records from a backup, then choose Try again.";
+pub const LEGACY_RECORDING_LEDGER_ADVICE: &str = "Some files in this meeting’s folder may belong to older versions of BroScribe. Restore the meeting’s records from a backup to remove the recording, then choose Try again.";
+pub const RESTORE_LEDGER_ADVICE: &str =
+    "Restore the required records to their original paths with read access, then choose Try again.";
+
+/// The message for a request owned by another profile.
+pub const OTHER_PROFILE: &str = "Started from another BroScribe profile.";
+pub const DISMISS_ONLY: &str =
+    "You can only dismiss this request here. Dismissing this request deletes nothing.";
+
+/// The library file (at its root) holding every pending removal.
+pub const PENDING_FILE: &str = ".cleanup-pending.json";
+const DAMAGED_LIST: &str =
+    "The pending removal list (.cleanup-pending.json) is damaged. See Activity for recovery steps.";
+
+/// What a removal is for: the key of its pending entry, and what Try again
+/// runs again.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Target {
+    /// Deleting a meeting with everything of it.
+    Meeting(MeetingId),
+    /// Removing a meeting's recording: retention, Delete recording.
+    Recording(MeetingId),
+    /// Discarding a recording session that was never saved.
+    Session(String),
+    /// Forgetting a person.
+    Person(PersonId),
+    /// Forgetting a person's voice (the person stays).
+    Voice(PersonId),
+    /// Removing a person's kept voice readings (retention).
+    Readings(PersonId),
+    /// An unreadable cache folder shared by previously deleted recordings.
+    PlaybackCache,
+}
+
+impl Target {
+    pub fn dismissal_consequence(&self, interrupted: bool) -> Option<&'static str> {
+        if interrupted {
+            Some(if matches!(self, Self::Session(_)) {
+                "The starting profile loses Try again. BroScribe can try to save any surviving recording and will no longer track other leftovers."
+            } else {
+                "BroScribe will no longer track any leftovers from this removal. The starting profile loses Try again."
+            })
+        } else if matches!(self, Self::Session(_)) {
+            Some("The recording will be kept and saved as a meeting.")
+        } else {
+            None
+        }
+    }
+
+    /// `meeting:<id>`, `recording:<id>`, `session:<id>`, `person:<id>`,
+    /// `voice:<id>`, `readings:<id>` or `playback-cache`.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Meeting(id) => format!("meeting:{id}"),
+            Self::Recording(id) => format!("recording:{id}"),
+            Self::Session(id) => format!("session:{id}"),
+            Self::Person(id) => format!("person:{id}"),
+            Self::Voice(id) => format!("voice:{id}"),
+            Self::Readings(id) => format!("readings:{id}"),
+            Self::PlaybackCache => "playback-cache".into(),
+        }
+    }
+
+    /// The target a [`Self::key`] names.
+    pub fn parse(key: &str) -> Result<Self> {
+        let bad = || Error::InvalidInput(format!("not a cleanup target: {key}"));
+        let key = key.trim();
+        if key == "playback-cache" {
+            return Ok(Self::PlaybackCache);
+        }
+        let (kind, id) = key.split_once(':').ok_or_else(bad)?;
+        Ok(match kind {
+            "meeting" => Self::Meeting(MeetingId::parse(id)?),
+            "recording" => Self::Recording(MeetingId::parse(id)?),
+            "session" if crate::lifecycle::is_session_id(id) => Self::Session(id.to_owned()),
+            "person" => Self::Person(PersonId::parse(id)?),
+            "voice" => Self::Voice(PersonId::parse(id)?),
+            "readings" => Self::Readings(PersonId::parse(id)?),
+            _ => return Err(bad()),
+        })
+    }
+
+    /// The meeting it concerns, if any.
+    pub fn meeting(&self) -> Option<&MeetingId> {
+        match self {
+            Self::Meeting(id) | Self::Recording(id) => Some(id),
+            Self::Session(_)
+            | Self::Person(_)
+            | Self::Voice(_)
+            | Self::Readings(_)
+            | Self::PlaybackCache => None,
+        }
+    }
+
+    /// The heading of its pending row, in words that hold whatever is left.
+    pub fn heading(&self) -> &'static str {
+        match self {
+            Self::Meeting(_) => "Meeting deletion needs attention",
+            Self::Recording(_) => "Recording deletion needs attention",
+            Self::Session(_) => "Discarding a recording needs attention",
+            Self::Person(_) => "Forgetting a person needs attention",
+            Self::Voice(_) => "Forgetting a voice needs attention",
+            Self::Readings(_) => "Removing kept voice readings needs attention",
+            Self::PlaybackCache => "Playback cache cleanup needs attention",
+        }
+    }
+
+    pub(crate) fn waiting_heading(&self) -> &'static str {
+        match self {
+            Self::Meeting(_) => "Meeting deletion waiting",
+            Self::Recording(_) => "Recording deletion needs attention",
+            Self::Session(_) => "Recording discard waiting",
+            Self::Person(_) => "Person removal waiting",
+            Self::Voice(_) => "Voice removal waiting",
+            Self::Readings(_) => "Kept voice readings removal waiting",
+            Self::PlaybackCache => "Playback cache cleanup waiting",
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.key())
+    }
+}
+
+/// Why an item of a removal is not proven, in plain words
+/// ([`Self::words`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Doubt {
+    /// It could not be looked at or read.
+    Unreadable,
+    /// It reads, but not as what it should be.
+    Damaged,
+    /// Nothing proves it belongs to what is being removed.
+    OwnerUnknown,
+    /// An earlier deletion named a job whose holder may still write.
+    LegacyJobInUse,
+    /// Background work may still use it.
+    InUse,
+    /// It has an unexpected file type, such as a directory at a file path.
+    NotRegular,
+    /// It may be the only copy of an original file.
+    OnlyCopy,
+    /// Removing it failed.
+    NotRemoved,
+    /// The record of the removal could not be updated.
+    NotUpdated,
+    /// Media left in place after the listed files and meeting record were gone.
+    UnlistedRecording,
+    /// Not removed yet: an earlier item of the same removal failed.
+    Waiting,
+    /// An earlier deletion named a journal that may still be recording.
+    LegacyRecordingInUse,
+    /// A capture is live or its final recording has not been saved.
+    RecordingInUse,
+    RestoreProfile,
+    /// The meeting record is needed to find the other copies it owns.
+    RestoreMeeting,
+    /// Two or more canonical folders hold records for the same meeting.
+    DuplicateMeeting,
+    /// The record establishes the scope or ownership of an interrupted request.
+    RestoreRemovalRecord,
+    /// The original file ledger is needed to establish what can go.
+    RestoreLedger,
+    RestoreVoiceprints,
+    Legacy,
+    /// The marker was read and its remaining items were recorded.
+    LegacyMarkerRead,
+    /// The discard cannot prove it may remove the remaining capture.
+    RetainedCapture,
+    /// The capture journal was created by an older version of BroScribe and stays frozen.
+    LegacyCapture,
+    /// An older request needs fresh consent for the capture still on disk.
+    ConfirmDiscard,
+    /// The unfinished recording belongs to another profile's journal.
+    OtherProfile,
+}
+
+impl Doubt {
+    fn is_held(self) -> bool {
+        self.is_job_held() || self.is_recording_held()
+    }
+
+    fn is_job_held(self) -> bool {
+        matches!(self, Self::InUse | Self::LegacyJobInUse)
+    }
+
+    fn is_recording_held(self) -> bool {
+        matches!(self, Self::RecordingInUse | Self::LegacyRecordingInUse)
+    }
+
+    pub(crate) fn is_legacy(self) -> bool {
+        matches!(
+            self,
+            Self::Legacy
+                | Self::LegacyMarkerRead
+                | Self::LegacyJobInUse
+                | Self::LegacyRecordingInUse
+        )
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Unreadable => "couldn't be read",
+            Self::Damaged => "is damaged",
+            Self::OwnerUnknown => "may belong to something else",
+            Self::InUse | Self::LegacyJobInUse => "may still be in use",
+            Self::NotRegular => "has a file type BroScribe can't use here",
+            Self::OnlyCopy => "may be the only copy of an original file",
+            Self::NotRemoved => "couldn't be removed",
+            Self::NotUpdated => "couldn't be updated",
+            Self::UnlistedRecording => {
+                "stayed in place because BroScribe has no record of creating it"
+            }
+            Self::Waiting => "wasn't removed yet",
+            Self::RecordingInUse => "belongs to an unsaved recording",
+            Self::LegacyRecordingInUse => "may still be recording",
+            Self::RestoreProfile => "needs a readable person profile",
+            Self::RestoreVoiceprints => "needs readable voiceprints to plan a speaker recheck",
+            Self::RestoreMeeting => "needs a readable meeting record",
+            Self::DuplicateMeeting => "contains a record for this same meeting",
+            Self::RestoreRemovalRecord => "needs a readable removal record",
+            Self::RestoreLedger => "needs readable records of the files BroScribe created",
+            Self::Legacy | Self::LegacyMarkerRead => "remains from an earlier meeting deletion",
+            Self::RetainedCapture => "contains a recording BroScribe left in place",
+            Self::LegacyCapture => {
+                "was created by an older version of BroScribe, so it was left in place"
+            }
+            Self::ConfirmDiscard => "needs a new discard confirmation",
+            Self::OtherProfile => {
+                "belongs to an unfinished recording from another BroScribe profile"
+            }
+        }
+    }
+
+    fn plural_words(self) -> &'static str {
+        match self {
+            Self::Damaged => "are damaged",
+            Self::NotRegular => "have file types BroScribe can't use here",
+            Self::Waiting => "weren't removed yet",
+            Self::UnlistedRecording => {
+                "stayed in place because BroScribe has no record of creating them"
+            }
+            Self::RecordingInUse => "belong to an unsaved recording",
+            Self::OtherProfile => {
+                "belong to an unfinished recording from another BroScribe profile"
+            }
+            Self::RestoreProfile => "need a readable person profile",
+            Self::RestoreMeeting => "need a readable meeting record",
+            Self::DuplicateMeeting => "contain records for this same meeting",
+            Self::RestoreRemovalRecord => "need a readable removal record",
+            Self::RestoreLedger => "need readable records of the files BroScribe created",
+            Self::RestoreVoiceprints => "need readable voiceprints to plan a speaker recheck",
+            Self::Legacy | Self::LegacyMarkerRead => "remain from an earlier meeting deletion",
+            Self::LegacyCapture => {
+                "were created by an older version of BroScribe, so they were left in place"
+            }
+            _ => self.words(),
+        }
+    }
+}
+
+/// One item a pending removal could not remove, with why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingItem {
+    pub path: PathBuf,
+    pub reason: Doubt,
+}
+
+/// A removal whose plan has a blocker or whose commit has begun. It stays
+/// until the target is settled or an untouched request is dismissed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEntry {
+    pub target: Target,
+    /// The meeting's or person's name when it was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub items: Vec<PendingItem>,
+    /// Recovery or waiting instructions.
+    pub advice: String,
+    pub at: DateTime<FixedOffset>,
+    #[serde(
+        default,
+        alias = "retry_journal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<PathBuf>,
+    /// The original journal root of a request rebound by earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_profile: Option<PathBuf>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<Box<DateTime<FixedOffset>>>,
+    #[doc(hidden)]
+    #[serde(flatten)]
+    pub identity: Box<PendingIdentity>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_files: Option<Box<CaptureFiles>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_now: bool,
+    /// Old entries cannot prove that their commit had not started.
+    #[serde(default)]
+    pub untouched: bool,
+    /// A blocked deletion preview that hasn't been confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview_only: bool,
+}
+
+/// Durable bindings kept together so a pending entry remains compact.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_id: Option<Box<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discard_digest: Option<crate::lifecycle::DiscardDigest>,
+}
+
+impl PendingEntry {
+    pub(crate) fn discard_digest(&self) -> Option<crate::lifecycle::DiscardDigest> {
+        self.identity.discard_digest
+    }
+
+    pub fn can_dismiss(&self) -> bool {
+        self.can_keep_discard()
+            || self.only_unlisted_recordings()
+            || (self.untouched && !matches!(self.target, Target::Session(_)))
+    }
+
+    fn only_unlisted_recordings(&self) -> bool {
+        matches!(self.target, Target::Recording(_))
+            && !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| item.reason == Doubt::UnlistedRecording)
+    }
+
+    /// Untouched ledger refusals from before the preview flag also require fresh consent.
+    pub fn is_meeting_preview(&self) -> bool {
+        matches!(self.target, Target::Meeting(_))
+            && self.untouched
+            && (self.preview_only
+                || self
+                    .items
+                    .iter()
+                    .any(|item| item.reason == Doubt::RestoreLedger))
+    }
+
+    pub fn can_keep_discard(&self) -> bool {
+        matches!(self.target, Target::Session(_))
+            && self.profile.is_some()
+            && self.identity.discard_digest.is_some()
+            && self.retains_capture()
+            && (!self.is_legacy_capture() || self.existing_legacy_capture_folder().is_some())
+    }
+
+    /// Whether this pending entry asks to repair a ledger belonging to this
+    /// target meeting in library `root` (never a copied library's ledger with
+    /// the same meeting ID).
+    pub fn ledger_repair_meeting_in(&self, root: &Path) -> Option<&MeetingId> {
+        let id = self.target.meeting()?;
+        let owner = crate::ledger::Owner::Meeting(id.clone());
+        let file_name = format!("meeting-{id}.json");
+        let lib_ledger = crate::ledger::Store::library(root).file(&owner);
+        let lib_ledger_id = super::path_identity(&lib_ledger);
+        let key = crate::ledger::library_key(root);
+        self.items
+            .iter()
+            .any(|item| {
+                if item.reason != Doubt::RestoreLedger {
+                    return false;
+                }
+                if item.path == lib_ledger || super::path_identity(&item.path) == lib_ledger_id {
+                    return true;
+                }
+                item.path
+                    .file_name()
+                    .is_some_and(|name| name == file_name.as_str())
+                    && item
+                        .path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|dir| dir == key.as_str())
+                    && item
+                        .path
+                        .parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::file_name)
+                        .is_some_and(|grand| {
+                            grand == crate::ledger::CACHE_DIR || grand == crate::ledger::JOURNAL_DIR
+                        })
+            })
+            .then_some(id)
+    }
+
+    pub(crate) fn retains_capture(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(
+                item.reason,
+                Doubt::RetainedCapture | Doubt::LegacyCapture | Doubt::ConfirmDiscard
+            )
+        })
+    }
+
+    pub fn is_legacy_capture(&self) -> bool {
+        matches!(self.target, Target::Session(_))
+            && !self.items.is_empty()
+            && self
+                .items
+                .iter()
+                .all(|item| item.reason == Doubt::LegacyCapture)
+    }
+
+    pub fn legacy_capture_folder(&self) -> Option<&Path> {
+        self.is_legacy_capture()
+            .then(|| self.items.first().map(|item| item.path.as_path()))
+            .flatten()
+    }
+
+    pub(crate) fn existing_legacy_capture_folder(&self) -> Option<&Path> {
+        self.legacy_capture_folder()
+            .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+    }
+
+    pub fn needs_discard_confirmation(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.reason == Doubt::ConfirmDiscard)
+    }
+
+    pub fn needs_confirmation(&self) -> bool {
+        self.preview_only && self.items.is_empty()
+    }
+
+    pub fn interruption_warning(&self) -> Option<&'static str> {
+        (!self.untouched).then_some("Some items may already have been removed.")
+    }
+
+    pub fn dismissal_consequence(&self) -> Option<&'static str> {
+        self.target.dismissal_consequence(!self.untouched)
+    }
+    pub fn heading(&self) -> &'static str {
+        if self.needs_confirmation() {
+            "Recording deletion needs confirmation"
+        } else if matches!(self.target, Target::Recording(_)) && !self.untouched {
+            "Recording deletion interrupted"
+        } else {
+            self.target.heading()
+        }
+    }
+
+    fn only_held(&self) -> bool {
+        !self.items.is_empty() && self.items.iter().all(|i| i.reason.is_held())
+    }
+
+    pub fn wait_message(&self) -> Option<&'static str> {
+        // Waiting recording deletions were removed; historical held entries
+        // surface as interrupted or needing attention instead.
+        if matches!(self.target, Target::Recording(_)) {
+            return None;
+        }
+        let recording = self.items.iter().any(|i| i.reason.is_recording_held());
+        self.only_held().then_some(if recording {
+            "Waiting for the recording to finish."
+        } else {
+            "Waiting for the job to finish."
+        })
+    }
+
+    /// Refusal wording for a fresh Delete recording when any listed item is held.
+    pub fn held_refusal(&self) -> Option<&'static str> {
+        self.items.iter().any(|i| i.reason.is_held()).then_some(
+            if self.items.iter().any(|i| i.reason.is_recording_held()) {
+                "BroScribe is still recording this meeting. Delete the recording after it finishes."
+            } else {
+                "BroScribe is briefly using this recording’s job folder. Try Delete recording again shortly."
+            },
+        )
+    }
+
+    pub fn check_profile(&self, lib: &crate::Library) -> Result<()> {
+        lib.require_confirmed_profile_location()?;
+        if self.origin_profile.is_none()
+            && self.identity.profile_id.as_deref().map_or_else(
+                || {
+                    self.profile.as_deref() == lib.cleanup_profile()
+                        || lib
+                            .previous_cleanup_profiles()
+                            .any(|old| Some(old.as_path()) == self.profile.as_deref())
+                },
+                |id| Some(id) == lib.job_profile(),
+            )
+        {
+            Ok(())
+        } else {
+            Err(Error::Service {
+                code: "cleanup_other_profile",
+                message: format!("{OTHER_PROFILE} You can dismiss the request from this profile."),
+            })
+        }
+    }
+
+    /// Resolve recovery paths for the confirmed owner without rewriting the
+    /// receipt used to fence a stale Retry or Dismiss action.
+    pub fn for_profile(mut self, lib: &crate::Library) -> Self {
+        if self.check_profile(lib).is_ok()
+            && let (Some(old), Some(current)) = (self.profile.as_deref(), lib.cleanup_profile())
+            && old != current
+        {
+            let depth = if lib.copied_profile() { 3 } else { 1 };
+            if let (Some(old), Some(current)) =
+                (old.ancestors().nth(depth), current.ancestors().nth(depth))
+            {
+                for item in &mut self.items {
+                    if let Ok(relative) = item.path.strip_prefix(old)
+                        && relative
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    {
+                        item.path = current.join(relative);
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    pub fn message(&self) -> String {
+        if self.is_legacy_capture() {
+            return if self
+                .legacy_capture_folder()
+                .is_some_and(|path| !super::present_or_unknown(path))
+            {
+                "BroScribe is clearing the discard request for the removed recording folder.".into()
+            } else if self.can_keep_discard() {
+                format!(
+                    "{LEGACY_AUDIO_LEFT_MESSAGE} Choose Show folder to find the audio, or Keep recording to save it as a meeting."
+                )
+            } else {
+                LEGACY_AUDIO_LEFT_MESSAGE.into()
+            };
+        }
+        let reason = if self.keep_only_discard_advice() {
+            "BroScribe left this recording in place because it couldn’t verify the recording matched the discard request.".into()
+        } else {
+            self.wait_message()
+                .map_or_else(|| self.summary(), str::to_owned)
+        };
+        let words = format!("{reason} {}", self.current_advice());
+        if let Some(warning) = self.interruption_warning() {
+            let retry_only = if self.legacy_meeting() || self.can_dismiss() {
+                ""
+            } else {
+                " This removal can only be retried."
+            };
+            format!("{words} {warning}{retry_only}")
+        } else {
+            words
+        }
+    }
+
+    pub fn other_profile_message(&self) -> String {
+        self.dismissal_message(OTHER_PROFILE)
+    }
+
+    fn dismissal_message(&self, origin: &str) -> String {
+        let reason = self
+            .wait_message()
+            .map_or_else(|| self.summary(), str::to_owned);
+        let mut words = format!("{origin} {DISMISS_ONLY} {reason}");
+        if let Some(warning) = self.interruption_warning() {
+            words.push(' ');
+            words.push_str(warning);
+        }
+        words
+    }
+
+    pub fn refresh_advice(&mut self) {
+        self.set_advice_in(None);
+    }
+
+    pub(crate) fn set_advice_in(&mut self, root: Option<&Path>) {
+        if let Some(root) = root
+            && let Some(id) = self.ledger_repair_meeting_in(root)
+        {
+            let fully_listed = crate::ledger::meeting_folder_is_fully_listed(root, id);
+            self.advice = match (&self.target, fully_listed) {
+                (Target::Recording(_), true) => RECORDING_LEDGER_ADVICE,
+                (Target::Recording(_), false) => LEGACY_RECORDING_LEDGER_ADVICE,
+                (_, true) => MEETING_LEDGER_ADVICE,
+                (_, false) => LEGACY_MEETING_LEDGER_ADVICE,
+            }
+            .into();
+            return;
+        }
+        let remedy = if self.only_unlisted_recordings() {
+            "Choose Dismiss to close this request and keep the listed files."
+        } else if self.is_legacy_capture() {
+            "Delete it yourself if you no longer need it, or choose Keep recording to save it as a meeting."
+        } else if self.needs_discard_confirmation() {
+            DISCARD_CONFIRM_ADVICE
+        } else if self.retains_capture()
+            && self
+                .items
+                .iter()
+                .any(|item| item.reason == Doubt::RestoreMeeting)
+        {
+            "Restore access to the listed meeting records, then choose Try again. Choose Keep recording to save it as a meeting."
+        } else if self.retains_capture() {
+            "Check that the original recording files are accessible, then choose Try again. Choose Keep recording to allow it to be saved."
+        } else if self
+            .items
+            .iter()
+            .any(|i| i.reason == Doubt::RestoreVoiceprints)
+        {
+            "Restore access to the listed person files, then choose Try again."
+        } else if self.items.iter().any(|i| i.reason == Doubt::RestoreProfile) {
+            "Restore access to the person profile, then choose Try again."
+        } else if self.items.iter().any(|i| i.reason == Doubt::OtherProfile) {
+            "Open the owning profile to remove this recording."
+        } else if self.items.iter().any(|i| i.reason == Doubt::RestoreLedger) {
+            RESTORE_LEDGER_ADVICE
+        } else if self
+            .items
+            .iter()
+            .any(|i| i.reason == Doubt::RestoreRemovalRecord)
+        {
+            "Restore the required records to their original paths with read access, then choose Try again."
+        } else if self.items.iter().any(|i| i.reason == Doubt::RestoreMeeting) {
+            "Restore the listed meeting records from a backup or make them readable, then choose Try again."
+        } else if self
+            .items
+            .iter()
+            .any(|i| i.reason == Doubt::DuplicateMeeting)
+        {
+            "Check the folders listed in Copy details, then choose Try again once only one folder holds this meeting."
+        } else if self.items.iter().any(|i| i.reason == Doubt::NotUpdated) {
+            "Restore access to the listed records, then choose Try again."
+        } else if matches!(self.target, Target::Session(_))
+            && self.items.iter().any(|item| {
+                item.path.extension().is_some_and(|ext| ext == "fence")
+                    && item
+                        .path
+                        .parent()
+                        .is_some_and(|dir| dir.ends_with(crate::lifecycle::DISCARD_DIR))
+            })
+        {
+            "Restore access to the discard fence, then choose Try again."
+        } else if self.items.iter().all(|i| i.reason == Doubt::Waiting) {
+            "Choose Try again to finish the removal."
+        } else {
+            ADVICE
+        };
+        let job = self.items.iter().any(|i| i.reason.is_job_held());
+        let recording = self.items.iter().any(|i| i.reason.is_recording_held());
+        let work = match (job, recording) {
+            (true, true) => Some("the job and the recording"),
+            (true, false) => Some("the job"),
+            (false, true) => Some("the recording"),
+            (false, false) => None,
+        };
+        self.advice = if self.only_held() {
+            "Try again when it finishes.".into()
+        } else if let Some(work) = work {
+            format!("Wait for {work} to finish. {remedy}")
+        } else {
+            remedy.into()
+        };
+    }
+
+    pub fn current_advice(&self) -> &str {
+        if self.keep_only_discard_advice() {
+            "Choose Keep recording to save it as a meeting."
+        } else {
+            &self.advice
+        }
+    }
+
+    fn keep_only_discard_advice(&self) -> bool {
+        self.can_keep_discard()
+            && !self.is_legacy_capture()
+            && !self.needs_discard_confirmation()
+            && !self
+                .items
+                .iter()
+                .any(|item| item.reason == Doubt::RestoreMeeting)
+    }
+
+    /// The reasons in plain words, without paths or identifiers: "2 items
+    /// may still be in use; 1 couldn't be read."
+    pub fn summary(&self) -> String {
+        if self.needs_confirmation() {
+            return "Recording deletion needs confirmation.".into();
+        }
+        let mut counts: Vec<(Doubt, usize)> = Vec::new();
+        for item in &self.items {
+            match counts.iter_mut().find(|(d, _)| *d == item.reason) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((item.reason, 1)),
+            }
+        }
+        counts.sort();
+        let parts: Vec<String> = counts
+            .iter()
+            .enumerate()
+            .map(|(i, (doubt, n))| match (i, n) {
+                (0, 1) => format!("1 item {}", doubt.words()),
+                (0, n) => format!("{n} items {}", doubt.plural_words()),
+                (_, 1) => format!("1 {}", doubt.words()),
+                (_, n) => format!("{n} {}", doubt.plural_words()),
+            })
+            .collect();
+        if parts.is_empty() {
+            "Something couldn't be checked.".to_owned()
+        } else {
+            format!("{}.", parts.join("; "))
+        }
+    }
+
+    /// Items to show with the instructions. In a mixed failure, held items
+    /// contribute only to the instruction to wait.
+    pub fn recovery_items(&self) -> impl Iterator<Item = &PendingItem> {
+        let only_held = self.only_held();
+        self.items
+            .iter()
+            .filter(move |item| only_held || !item.reason.is_held())
+    }
+
+    /// The paths and reasons for Copy details, followed by the advice.
+    pub fn details(&self) -> String {
+        let mut out = String::new();
+        for item in self.recovery_items() {
+            out.push_str(&format!(
+                "{} — {}\n",
+                item.path.display(),
+                item.reason.words()
+            ));
+        }
+        if let Some(warning) = self.interruption_warning() {
+            out.push_str(warning);
+            out.push('\n');
+        }
+        out.push_str(self.current_advice());
+        out
+    }
+
+    pub fn details_for_profile(&self, lib: &crate::Library) -> String {
+        let entry = self.clone().for_profile(lib);
+        if self.is_legacy_capture() && self.check_profile(lib).is_err() {
+            return self.other_profile_message();
+        }
+        if !self.can_dismiss_foreign(lib) {
+            return entry.details();
+        }
+        let mut out = if self.check_profile(lib).is_ok() {
+            format!(
+                "Recovered from an earlier BroScribe deletion. {}\nDismissing this request deletes nothing.",
+                self.message()
+            )
+        } else {
+            self.other_profile_message()
+        };
+        for item in &entry.items {
+            out.push_str(&format!(
+                "\n{} — {}",
+                item.path.display(),
+                item.reason.words()
+            ));
+        }
+        out
+    }
+
+    pub fn retry_args(&self) -> Vec<String> {
+        self.command_args("retry")
+    }
+
+    pub fn dismiss_args(&self) -> Vec<String> {
+        let mut args = self.command_args("dismiss");
+        args.push("--from-other-profile".into());
+        args
+    }
+
+    fn command_args(&self, action: &str) -> Vec<String> {
+        vec![
+            "cleanup".into(),
+            action.into(),
+            self.target.key(),
+            "--expect-entry".into(),
+            self.retry_token(),
+        ]
+    }
+
+    fn legacy_meeting(&self) -> bool {
+        matches!(self.target, Target::Meeting(_))
+            && self
+                .items
+                .iter()
+                .any(|item| item.reason.is_legacy() || item.reason == Doubt::RestoreRemovalRecord)
+    }
+
+    pub fn can_dismiss_foreign(&self, lib: &crate::Library) -> bool {
+        lib.profile_location_confirmed()
+            && (self.check_profile(lib).is_err() || self.legacy_meeting())
+    }
+
+    /// Preserve the original journal binding of records written by older versions.
+    pub(crate) fn discard_journal_root<'a>(&'a self, local: &'a Path) -> &'a Path {
+        self.origin_profile
+            .as_deref()
+            .or(self.profile.as_deref())
+            .unwrap_or(local)
+    }
+
+    fn matches_discard_profile(&self, lib: &crate::Library, journal: &Path) -> bool {
+        if let Some(id) = self.identity.profile_id.as_deref() {
+            return lib.job_profile() == Some(id);
+        }
+        let stored = super::path_identity(self.discard_journal_root(journal));
+        stored == super::path_identity(journal)
+            || lib.previous_cleanup_profiles().any(|old| old == stored)
+    }
+
+    pub fn retry_token(&self) -> String {
+        match serde_json::to_vec(self) {
+            Ok(bytes) => crate::schema::sha256_hex(&bytes),
+            Err(_) => crate::schema::sha256_hex(format!("{self:?}").as_bytes()),
+        }
+    }
+
+    /// The refusal a caller that reports errors only returns for it.
+    pub fn error(&self) -> Error {
+        let name = self
+            .title
+            .as_deref()
+            .map_or_else(|| self.target.key(), |t| format!("“{t}”"));
+        Error::Service {
+            code: PENDING,
+            message: format!(
+                "{}: {name}. {} {}",
+                self.heading(),
+                self.summary(),
+                self.current_advice()
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+enum How {
+    File,
+    Folder,
+    EmptyFolder,
+    Capture(Option<crate::ledger::Mark>),
+}
+
+mod bound;
+use bound::{Dir, Kind, Stamp};
+pub use bound::{FileIdentity, FileVersion};
+
+#[derive(Clone, Debug, Serialize)]
+enum Content {
+    File(crate::ledger::Mark),
+    Ledger { resolved: String },
+    Link(std::ffi::OsString),
+    Folder(Vec<(std::ffi::OsString, Contents)>),
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+struct Contents {
+    #[serde(skip)]
+    version: Stamp,
+    value: Content,
+}
+
+/// The confirmed journal tree persisted for retry, without process-local handles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureFiles {
+    File(crate::ledger::Mark),
+    Link(std::ffi::OsString),
+    Folder(Vec<(std::ffi::OsString, CaptureFiles)>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static HASH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Runs once a capture journal's children have been verified.
+    static AFTER_CAPTURE_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(unix)]
+    static BEFORE_UNLINK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_hash_reads() {
+    HASH_READS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn hash_reads() -> usize {
+    HASH_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, unix))]
+fn before_unlink() {
+    if let Some(hook) = BEFORE_UNLINK.with(|hook| hook.take()) {
+        hook();
+    }
+}
+
+impl Contents {
+    fn capture_files(&self) -> CaptureFiles {
+        match &self.value {
+            Content::File(mark) => CaptureFiles::File(mark.clone()),
+            Content::Link(target) => CaptureFiles::Link(target.clone()),
+            Content::Folder(children) => CaptureFiles::Folder(
+                children
+                    .iter()
+                    .map(|(name, child)| (name.clone(), child.capture_files()))
+                    .collect(),
+            ),
+            Content::Ledger { .. } => unreachable!("capture trees contain only raw file marks"),
+        }
+    }
+
+    fn file_count(&self) -> usize {
+        match &self.value {
+            Content::Folder(entries) => entries
+                .iter()
+                .map(|(_, contents)| contents.file_count())
+                .sum(),
+            _ => 1,
+        }
+    }
+
+    fn is_subset_of(&self, original: &CaptureFiles) -> bool {
+        match (&self.value, original) {
+            (Content::Folder(current), CaptureFiles::Folder(planned)) => {
+                current.iter().all(|(name, child)| {
+                    planned
+                        .binary_search_by(|(key, _)| key.cmp(name))
+                        .is_ok_and(|idx| child.is_subset_of(&planned[idx].1))
+                })
+            }
+            (Content::File(current), CaptureFiles::File(planned)) => current == planned,
+            (Content::Link(current), CaptureFiles::Link(planned)) => current == planned,
+            _ => false,
+        }
+    }
+
+    fn list_files(&self, path: &Path, files: &mut Vec<PathBuf>) {
+        if let Content::Folder(children) = &self.value {
+            for (name, child) in children {
+                child.list_files(&path.join(name), files);
+            }
+        } else {
+            files.push(path.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    fn read(parent: &Dir, path: &Path, empty: bool) -> Result<Self> {
+        Self::read_for(parent, path, empty, false)
+    }
+
+    fn read_for(parent: &Dir, path: &Path, empty: bool, full: bool) -> Result<Self> {
+        let name = path.file_name().expect("contained leaf");
+        let version = parent.entry(name).map_err(|e| Error::io_at(path, e))?;
+        let value = match version.kind {
+            Kind::File => Content::File(hash_file_for(parent, path, version, full)?),
+            Kind::Link => Content::Link(
+                fs::read_link(path)
+                    .map_err(|e| Error::io_at(path, e))?
+                    .into_os_string(),
+            ),
+            Kind::Folder if empty => Content::Folder(Vec::new()),
+            Kind::Folder => {
+                let folder = parent.child(name).map_err(|e| Error::io_at(path, e))?;
+                let mut entries = super::entries(path)?;
+                entries.sort_by_key(fs::DirEntry::file_name);
+                let children = entries
+                    .into_iter()
+                    .map(|entry| {
+                        Ok((
+                            entry.file_name(),
+                            Self::read_for(&folder, &entry.path(), false, false)?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                Content::Folder(children)
+            }
+            #[cfg(unix)]
+            Kind::Other => return Err(super::unproven(path, "not a regular file, link or folder")),
+        };
+        if parent.entry(name).map_err(|e| Error::io_at(path, e))? != version {
+            return Err(super::unproven(path, "changed while planning removal"));
+        }
+        Ok(Self { version, value })
+    }
+
+    fn remove(&self, parent: &Dir, path: &Path, capture: bool) -> Result<bool> {
+        let name = path.file_name().expect("contained leaf");
+        if let Content::Folder(children) = &self.value {
+            let folder = match parent.child(name) {
+                Ok(folder) => folder,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(Error::io_at(path, error)),
+            };
+            folder
+                .stamp()
+                .and_then(|stamp| bound::verify(stamp, self.version))
+                .map_err(|error| Error::io_at(path, error))?;
+            let manifest = std::ffi::OsStr::new(crate::lifecycle::SESSION_MANIFEST);
+            for (child_name, contents) in children
+                .iter()
+                .filter(|(name, _)| !capture || name != manifest)
+                .chain(
+                    children
+                        .iter()
+                        .filter(|(name, _)| capture && name == manifest),
+                )
+            {
+                contents.remove(&folder, &path.join(child_name), false)?;
+            }
+        }
+        // An unlisted child makes the kernel refuse directory removal.
+        match parent.unlink(name, self.version) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(path, error)),
+        }
+    }
+}
+
+/// The identity (volume and file number) of an open file, as text that
+/// survives a manifest round trip. Another file restored or moved to the
+/// same path has another identity.
+pub fn file_identity(file: &fs::File) -> std::io::Result<String> {
+    let (volume, number) = bound::identity(file)?;
+    Ok(format!("{volume:x}-{number:x}"))
+}
+
+fn hash_file(parent: &Dir, path: &Path, version: Stamp) -> Result<crate::ledger::Mark> {
+    hash_file_for(parent, path, version, false)
+}
+
+fn hash_file_for(
+    parent: &Dir,
+    path: &Path,
+    version: Stamp,
+    full: bool,
+) -> Result<crate::ledger::Mark> {
+    let (mut file, opened) = parent
+        .read_file(path.file_name().expect("contained leaf"))
+        .map_err(|e| Error::io_at(path, e))?;
+    if opened != version {
+        return Err(super::unproven(path, "changed while planning removal"));
+    }
+    #[cfg(test)]
+    HASH_READS.with(|count| count.set(count.get() + 1));
+    if full {
+        crate::ledger::full_opened_file_mark(path, &mut file)
+    } else {
+        crate::ledger::opened_file_mark(path, &mut file)
+    }
+}
+
+#[derive(Deserialize)]
+struct CaptureChunk {
+    seq: u64,
+    #[serde(default)]
+    owned: bool,
+    file_id: Option<String>,
+    #[serde(default)]
+    mark: Option<crate::ledger::Mark>,
+}
+
+#[derive(Default, Deserialize)]
+struct CaptureTrack {
+    #[serde(default)]
+    checkpoint_mark: Option<crate::ledger::Mark>,
+    #[serde(default)]
+    chunks: Vec<CaptureChunk>,
+}
+
+#[derive(Deserialize)]
+struct CaptureManifest {
+    #[serde(rename = "version")]
+    _version: crate::lifecycle::JournalVersion,
+    #[serde(default)]
+    mic: Option<CaptureTrack>,
+    #[serde(default)]
+    system: Option<CaptureTrack>,
+}
+
+/// Session metadata a capture journal may hold beside its audio.
+pub const CAPTURE_METADATA: [&str; 6] = [
+    crate::lifecycle::SESSION_MANIFEST,
+    "title.json",
+    "roster.json",
+    "captions.jsonl",
+    "calendar.json",
+    ".broscribe-saved.json",
+];
+
+/// One walk over a capture journal: the snapshot holds only what it
+/// verified; everything else is left in place with its reason.
+#[derive(Default)]
+struct CaptureWalk {
+    left: Vec<(PathBuf, Left)>,
+    eligible: Vec<(PathBuf, crate::ledger::Mark)>,
+}
+
+impl CaptureWalk {
+    /// The journal folder (`track` `None`) or one of its track folders.
+    fn folder(
+        &mut self,
+        parent: &Dir,
+        location: &Path,
+        shown: &Path,
+        manifest: &CaptureManifest,
+        track: Option<Option<&CaptureTrack>>,
+    ) -> Result<Contents> {
+        let name = location.file_name().expect("contained leaf");
+        let version = parent.entry(name).map_err(|e| Error::io_at(shown, e))?;
+        if version.kind != Kind::Folder {
+            return Err(super::unproven(shown, Doubt::NotRegular.words()));
+        }
+        let folder = parent.child(name).map_err(|e| Error::io_at(shown, e))?;
+        let mut entries = super::entries(location)?;
+        entries.sort_by_key(fs::DirEntry::file_name);
+        let mut children = Vec::new();
+        for entry in entries {
+            let child = entry.file_name();
+            let (at, path) = (location.join(&child), shown.join(&child));
+            let version = folder.entry(&child).map_err(|e| Error::io_at(&path, e))?;
+            let text = child.to_str();
+            let verified = match (track, text) {
+                (None, Some(t @ ("mic" | "system"))) if version.kind == Kind::Folder => {
+                    let listed = if t == "mic" {
+                        &manifest.mic
+                    } else {
+                        &manifest.system
+                    };
+                    Some(self.folder(&folder, &at, &path, manifest, Some(listed.as_ref()))?)
+                }
+                (None, Some(crate::lifecycle::SESSION_MANIFEST)) if version.kind == Kind::File => {
+                    Some(Contents {
+                        version,
+                        value: Content::File(hash_file(&folder, &at, version)?),
+                    })
+                }
+                (None, Some(t)) if CAPTURE_METADATA.contains(&t) && version.kind == Kind::File => {
+                    if let Ok(Some((expected, _))) =
+                        crate::lifecycle::owned_journal_file(location, t)
+                        && let Ok(mark) =
+                            hash_file_for(&folder, &at, version, expected.is_full_file())
+                        && mark == expected
+                    {
+                        Some(Contents {
+                            version,
+                            value: Content::File(mark),
+                        })
+                    } else {
+                        self.left.push((path, Left::Changed));
+                        None
+                    }
+                }
+                (None, Some(t))
+                    if version.kind == Kind::File
+                        && t.strip_prefix('.')
+                            .and_then(|t| t.strip_suffix(".mark"))
+                            .is_some_and(|t| {
+                                matches!(
+                                    crate::lifecycle::owned_journal_file(location, t),
+                                    Ok(Some(_))
+                                )
+                            }) =>
+                {
+                    Some(Contents {
+                        version,
+                        value: Content::File(hash_file(&folder, &at, version)?),
+                    })
+                }
+                (Some(listed), _) => self.chunk(&folder, &at, &path, version, listed, text)?,
+                _ => {
+                    self.left.push((path, Left::Unlisted));
+                    None
+                }
+            };
+            children.extend(verified.map(|contents| (child, contents)));
+        }
+        if parent.entry(name).map_err(|e| Error::io_at(shown, e))? != version {
+            return Err(super::unproven(shown, "changed while planning removal"));
+        }
+        Ok(Contents {
+            version,
+            value: Content::Folder(children),
+        })
+    }
+
+    /// A chunk file: verified only when its identity and content mark match.
+    fn chunk(
+        &mut self,
+        folder: &Dir,
+        at: &Path,
+        path: &Path,
+        version: Stamp,
+        listed: Option<&CaptureTrack>,
+        name: Option<&str>,
+    ) -> Result<Option<Contents>> {
+        if name == Some(super::OPEN_CHUNK_PROOF) {
+            if let Some(mark) = listed.and_then(|track| track.checkpoint_mark.as_ref())
+                && version.kind == Kind::File
+                && hash_file(folder, at, version).ok().as_ref() == Some(mark)
+            {
+                return Ok(Some(Contents {
+                    version,
+                    value: Content::File(mark.clone()),
+                }));
+            }
+            self.left.push((path.to_owned(), Left::Changed));
+            return Ok(None);
+        }
+        let chunk = name
+            .and_then(|s| s.strip_suffix(".f32"))
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|seq| listed.and_then(|t| t.chunks.iter().find(|c| c.seq == seq)));
+        let why = match chunk {
+            None => Left::Unlisted,
+            Some(chunk) if !chunk.owned => Left::LegacyAudio,
+            Some(CaptureChunk {
+                mark: Some(mark),
+                file_id: Some(file_id),
+                ..
+            }) if version.kind == Kind::File
+                && FileIdentity::from_journal(file_id) == Some(version.identity())
+                && hash_file_for(folder, at, version, mark.is_full_file())
+                    .ok()
+                    .as_ref()
+                    == Some(mark) =>
+            {
+                self.eligible.push((path.to_owned(), mark.clone()));
+                return Ok(Some(Contents {
+                    version,
+                    value: Content::File(mark.clone()),
+                }));
+            }
+            Some(_) => Left::Changed,
+        };
+        self.left.push((path.to_owned(), why));
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Item {
+    path: PathBuf,
+    how: How,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<StoreRoot>,
+    contents: Option<Contents>,
+    #[serde(skip)]
+    parent: Option<(PathBuf, Stamp)>,
+    doubt: Option<Doubt>,
+}
+
+/// The complete plan of one removal: every file it removes, each proven or
+/// with its doubt. Built under the cleanup fence and the library lock, and
+/// carried out only by [`remove`].
+#[derive(Clone, Debug)]
+pub struct Removal {
+    target: Target,
+    title: Option<String>,
+    /// What a failed record change names.
+    record: PathBuf,
+    items: Vec<Item>,
+    record_after: Option<usize>,
+    meeting_index: Vec<MeetingId>,
+    pub delete_now: bool,
+    untouched: bool,
+    left: Vec<(PathBuf, Left)>,
+    library_root: Option<PathBuf>,
+}
+
+/// Why something a removal could take stays where it is. The removal still
+/// completes; the result lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Left {
+    /// It changed since BroScribe made it.
+    Changed,
+    /// A sealed recording chunk failed verification before processing.
+    UnverifiedChunk,
+    /// No ledger of the target lists it.
+    Unlisted,
+    /// A staging path was reserved, but its contents were never verified.
+    UnverifiedStaging,
+    /// The external recording original stays at its import path.
+    Original,
+    /// Another meeting's or library's ledger still uses it.
+    Shared,
+    /// Audio created by an older version of BroScribe: frozen, never deleted by BroScribe.
+    LegacyAudio,
+    /// A legacy job folder kept with all its contents.
+    LegacyJob,
+    /// A staged audio file kept in a legacy job folder.
+    LegacyStagedAudio,
+    /// A frozen capture journal.
+    LegacyJournal,
+    /// An older 64-hex playback copy format that BroScribe never removes automatically.
+    LegacyPlayback,
+    UnreadableLedger,
+    /// It is another BroScribe profile's.
+    OtherProfile,
+    /// A listed folder containing items the removal keeps.
+    NotEmpty,
+    /// An item whose contents couldn’t be checked.
+    Unreadable,
+}
+
+/// One item a completed removal left where it is, with why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftItem {
+    pub path: PathBuf,
+    pub reason: Left,
+}
+
+impl LeftItem {
+    /// `<path> — <why>`, one per line, for Copy details.
+    pub fn details(items: &[Self]) -> String {
+        items
+            .iter()
+            .map(|item| format!("{} — {}", item.path.display(), item.reason.words()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl Left {
+    pub fn words(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Changed => "changed since BroScribe created it",
+            Self::UnverifiedChunk => "audio could not be verified and was left out",
+            Self::Unlisted => "BroScribe has no record of creating it here",
+            Self::UnverifiedStaging => "its staged contents could not be verified",
+            Self::Original => "import original stays where it was",
+            Self::Shared => "is still used by another meeting",
+            Self::LegacyAudio => "created by an older version of BroScribe",
+            Self::LegacyJob => "job folder from an older version of BroScribe",
+            Self::LegacyStagedAudio => "staged audio kept with its older job",
+            Self::LegacyJournal => "capture journal from an older version of BroScribe",
+            Self::UnreadableLedger => "playback copy could not be verified from its ledger",
+            Self::LegacyPlayback => "older playback copy format is never removed automatically",
+            Self::OtherProfile => "belongs to another BroScribe profile",
+            Self::NotEmpty => "the folder isn’t empty",
+            Self::Unreadable => "couldn’t check its contents",
+        }
+        .into()
+    }
+}
+
+impl Removal {
+    /// An empty plan for `target`; `record` is the file or folder its
+    /// record change writes (named if that change fails).
+    pub fn new(target: Target, title: Option<String>, record: impl Into<PathBuf>) -> Self {
+        Self {
+            target,
+            title: title.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+            record: record.into(),
+            items: Vec::new(),
+            record_after: None,
+            meeting_index: Vec::new(),
+            delete_now: false,
+            untouched: true,
+            left: Vec::new(),
+            library_root: None,
+        }
+    }
+
+    pub(crate) fn prepare_meeting_index(&mut self, meeting: MeetingId) {
+        self.meeting_index.push(meeting);
+    }
+
+    pub(crate) fn set_library_root(&mut self, root: &Path) {
+        self.library_root = Some(root.to_owned());
+    }
+
+    /// Something the target's ledger names, or that is in its folder, that
+    /// this removal leaves where it is.
+    pub fn leave(&mut self, path: impl Into<PathBuf>, why: Left) {
+        let path = path.into();
+        if !self.left.iter().any(|(p, _)| *p == path) {
+            self.left.push((path, why));
+        }
+    }
+
+    /// What it leaves where it is, with why.
+    pub fn left(&self) -> &[(PathBuf, Left)] {
+        &self.left
+    }
+
+    /// [`Self::left`] for a report.
+    pub fn left_items(&self) -> Vec<LeftItem> {
+        self.left
+            .iter()
+            .map(|(path, reason)| LeftItem {
+                path: path.clone(),
+                reason: reason.clone(),
+            })
+            .collect()
+    }
+
+    /// Bind consent to both sides of the plan and the order of its effects.
+    pub fn digest(&self) -> Result<String> {
+        let mut left = self.left.clone();
+        left.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::confirmation::digest(&(
+            &self.target,
+            &self.record,
+            &self.items,
+            self.record_after,
+            self.untouched,
+            left,
+        ))
+    }
+
+    /// Orders the items by `order` (stable): order zero goes before the
+    /// record change, the rest after it, in order.
+    pub(crate) fn order_by(&mut self, order: impl Fn(&Path) -> u8) {
+        self.items.sort_by_key(|item| order(&item.path));
+        self.record_after = Some(self.items.partition_point(|item| order(&item.path) == 0));
+    }
+
+    /// Whether `path` is one of its items, proven or not.
+    pub fn lists(&self, path: &Path) -> bool {
+        self.items.iter().any(|i| i.path == path)
+    }
+
+    pub(crate) fn exclude(&mut self, path: &Path) {
+        self.items.retain(|item| item.path != path);
+    }
+
+    pub(crate) fn fence_capture(
+        &mut self,
+        path: &Path,
+        mark: Option<crate::ledger::Mark>,
+        previous: Option<&CaptureFiles>,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+            && item.how == How::Folder
+        {
+            if previous.is_some_and(|files| {
+                !item
+                    .contents
+                    .as_ref()
+                    .is_some_and(|now| now.is_subset_of(files))
+            }) {
+                self.leave(path, Left::Changed);
+                self.doubt(path, Doubt::RetainedCapture);
+            } else {
+                item.how = How::Capture(mark);
+            }
+        }
+    }
+
+    /// Post-save cleanup has no user discard intent to resume.
+    pub(crate) fn remove_saved_capture(&self, tx: &WriteTx<'_>) -> Result<bool> {
+        Ok(self.is_proven()
+            && unlink_items(tx, &self.items, &mut 0)?.is_empty()
+            && self.left.is_empty())
+    }
+
+    pub(crate) fn planned_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for item in &self.items {
+            if let Some(contents) = &item.contents {
+                contents.list_files(&item.path, &mut files);
+            }
+        }
+        files
+    }
+
+    pub(crate) fn mark_started(&mut self) {
+        self.untouched = false;
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        !self.untouched
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// A file (or a link) the caller proved the target's: proven when it is
+    /// one, a doubt when it is anything else or cannot be looked at, nothing
+    /// when it is not there.
+    pub fn file(&mut self, path: &Path) {
+        self.add(path, Some(How::File));
+    }
+
+    pub(crate) fn file_in(&mut self, root: &Path, path: &Path) {
+        self.add_in(root, path, How::File, None);
+    }
+
+    /// Snapshots `path` under `root` and binds the removal plan to its
+    /// verified identity only when the bytes read for the snapshot match
+    /// `expected`. A replacement before or during snapshotting is left in
+    /// place (`Left::Changed`) instead of entering the plan.
+    pub(crate) fn marked_file_in(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        expected: &crate::ledger::Mark,
+    ) -> bool {
+        self.add_in(root, path, How::File, Some(expected))
+    }
+
+    /// Bind confirmation to the resolved ledger. Migration may persist its
+    /// rebased paths between preview and commit. Unlink still checks the
+    /// actual file against the snapshot taken under the writer lock.
+    pub(crate) fn ledger_file_in(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        ledger: &crate::ledger::Ledger,
+    ) {
+        self.file_in(root, path);
+        let resolved = match crate::confirmation::digest(ledger) {
+            Ok(digest) => digest,
+            Err(error) => return self.failed(&error, path),
+        };
+        if let Some(contents) = self
+            .items
+            .iter_mut()
+            .find(|item| item.path == path)
+            .and_then(|item| item.contents.as_mut())
+        {
+            contents.value = Content::Ledger { resolved };
+        }
+    }
+
+    pub(crate) fn folder_in(&mut self, root: &Path, path: &Path) {
+        self.add_in(root, path, How::Folder, None);
+    }
+
+    /// Plans a capture journal under `root` so only chunks listed in its
+    /// manifest as written by this version, whose mark still matches, are
+    /// removed. Any unlisted, changed or unowned file stays in place and is
+    /// reported. The plan is bound to exactly what one verifying walk read:
+    /// a file added or replaced afterwards is never part of it. Without a
+    /// manifest no chunk is provably owned, so nothing in the journal is
+    /// planned and the folder is reported as changed.
+    pub(crate) fn capture_in(&mut self, root: &Path, dir: &Path) {
+        self.capture_or_resumed_in(root, dir, false);
+    }
+
+    /// A resumed Discard whose manifest is already gone: the folder is planned
+    /// whole only because the caller then binds it to the child set the
+    /// original confirmation recorded (`fence_capture` with its previous files).
+    pub(crate) fn resumed_capture_in(&mut self, root: &Path, dir: &Path) {
+        self.capture_or_resumed_in(root, dir, true);
+    }
+
+    fn capture_or_resumed_in(&mut self, root: &Path, dir: &Path, resumed: bool) {
+        let manifest_path = dir.join(crate::lifecycle::SESSION_MANIFEST);
+        if matches!(super::present(&manifest_path), Ok(false)) {
+            if resumed {
+                self.folder_in(root, dir);
+            } else if super::present_or_unknown(dir) {
+                self.leave(dir, Left::Changed);
+            }
+            return;
+        }
+        let manifest: CaptureManifest = match crate::fsutil::read_json(&manifest_path) {
+            Ok(m) => m,
+            Err(error) => {
+                self.failed(&error, &manifest_path);
+                return;
+            }
+        };
+        let store = match StoreRoot::open(root) {
+            Ok(Some(store)) => store,
+            Ok(None) => return,
+            Err(error) => {
+                self.failed(&error, root);
+                return;
+            }
+        };
+        let location = match store.check(dir, fs::Metadata::is_dir) {
+            Ok(Some(location)) if !self.lists(dir) => location,
+            Ok(_) => return,
+            Err((path, reason)) => {
+                self.doubt(path, reason);
+                return;
+            }
+        };
+        let mut walk = CaptureWalk::default();
+        let mut read = || -> Result<_> {
+            let parent = Dir::open(location.parent().expect("contained parent"))
+                .map_err(|e| Error::io_at(dir, e))?;
+            let stamp = parent.stamp().map_err(|e| Error::io_at(dir, e))?;
+            let contents = walk.folder(&parent, &location, dir, &manifest, None)?;
+            Ok((contents, stamp))
+        };
+        let (contents, stamp) = match read() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return self.failed(&error, dir),
+        };
+        #[cfg(test)]
+        if let Some(hook) = AFTER_CAPTURE_CHECK.with(|hook| hook.take()) {
+            hook();
+        }
+        if walk.left.is_empty() {
+            self.left
+                .retain(|(path, why)| path != dir || *why != Left::Unlisted);
+            self.items.push(Item {
+                path: dir.to_owned(),
+                how: How::Folder,
+                store: Some(store),
+                contents: Some(contents),
+                parent: Some((location, stamp)),
+                doubt: None,
+            });
+            return;
+        }
+        for (path, why) in walk.left {
+            self.leave(path, why);
+        }
+        for (path, mark) in walk.eligible {
+            self.marked_file_in(root, &path, &mark);
+        }
+        self.leave(dir, Left::NotEmpty);
+    }
+
+    pub(crate) fn empty_folder_in(&mut self, root: &Path, path: &Path) {
+        self.add_in(root, path, How::EmptyFolder, None);
+    }
+
+    fn add_in(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        how: How,
+        expected: Option<&crate::ledger::Mark>,
+    ) -> bool {
+        let store = match StoreRoot::open(root) {
+            Ok(Some(store)) => store,
+            Ok(None) => return false,
+            Err(error) => {
+                self.failed(&error, root);
+                return false;
+            }
+        };
+        match store.check(path, how.accepts()) {
+            Ok(Some(checked)) if !self.lists(path) => {
+                self.add_checked(path, &checked, how, Some(store), expected)
+            }
+            Ok(_) => false,
+            Err((path, reason)) => {
+                self.doubt(path, reason);
+                false
+            }
+        }
+    }
+
+    /// A folder the caller proved the target's, removed with everything in
+    /// it: a link is never followed (a doubt).
+    pub fn folder(&mut self, path: &Path) {
+        self.add(path, Some(How::Folder));
+    }
+
+    /// A file, link or folder the caller proved the target's.
+    pub fn entry(&mut self, path: &Path) {
+        self.add(path, None);
+    }
+
+    fn add(&mut self, path: &Path, want: Option<How>) {
+        if self.items.iter().any(|i| i.path == path) {
+            return;
+        }
+        let found = match fs::symlink_metadata(path) {
+            Ok(meta) => meta.file_type(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(_) => {
+                self.doubt(path, Doubt::Unreadable);
+                return;
+            }
+        };
+        let how = if found.is_dir() && want == Some(How::EmptyFolder) {
+            How::EmptyFolder
+        } else if found.is_dir() {
+            How::Folder
+        } else if found.is_file() || found.is_symlink() {
+            How::File
+        } else {
+            self.doubt(path, Doubt::NotRegular);
+            return;
+        };
+        if want.is_some_and(|w| w != how) {
+            self.doubt(path, Doubt::NotRegular);
+            return;
+        }
+        self.add_checked(path, path, how, None, None);
+    }
+
+    fn add_checked(
+        &mut self,
+        path: &Path,
+        checked: &Path,
+        how: How,
+        store: Option<StoreRoot>,
+        expected: Option<&crate::ledger::Mark>,
+    ) -> bool {
+        let inspect = || {
+            let location = if store.is_some() {
+                checked.to_owned()
+            } else {
+                checked
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .canonicalize()
+                    .map_err(|e| Error::io_at(path, e))?
+                    .join(
+                        checked
+                            .file_name()
+                            .ok_or_else(|| super::unproven(path, "missing leaf"))?,
+                    )
+            };
+            let parent = Dir::open(location.parent().expect("contained parent"))
+                .map_err(|e| Error::io_at(path, e))?;
+            let stamp = parent.stamp().map_err(|e| Error::io_at(path, e))?;
+            let contents = match Contents::read_for(
+                &parent,
+                &location,
+                how == How::EmptyFolder,
+                expected.is_some_and(crate::ledger::Mark::is_full_file),
+            ) {
+                Ok(contents) => contents,
+                Err(error) => {
+                    // A recursive scan can fail on a record already marked for
+                    // restoration. Keep its reason, including through a library alias.
+                    let failed = failed_path(&error, path);
+                    let planned = failed
+                        .strip_prefix(&location)
+                        .ok()
+                        .map(|leaf| path.join(leaf));
+                    if self.items.iter().any(|item| {
+                        item.doubt.is_some()
+                            && (item.path == failed || planned.as_ref() == Some(&item.path))
+                    }) {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            };
+            let matches = match how {
+                How::File => {
+                    contents.version.kind == Kind::File
+                        || (store.is_none() && contents.version.kind == Kind::Link)
+                }
+                _ => contents.version.kind == Kind::Folder,
+            };
+            if !matches {
+                return Err(super::unproven(path, Doubt::NotRegular.words()));
+            }
+            Ok(Some((contents, (location, stamp))))
+        };
+        let (contents, parent) = match inspect() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return false,
+            Err(error) => {
+                self.failed(&error, path);
+                return false;
+            }
+        };
+        if let Some(expected) = expected {
+            match &contents.value {
+                Content::File(actual) if actual == expected => {}
+                _ => {
+                    self.leave(path, Left::Changed);
+                    return false;
+                }
+            }
+        }
+        self.items.push(Item {
+            path: path.to_owned(),
+            how,
+            store,
+            contents: Some(contents),
+            parent: Some(parent),
+            doubt: None,
+        });
+        true
+    }
+
+    /// Something the removal may have to take that is not proven.
+    pub fn doubt(&mut self, path: impl Into<PathBuf>, why: Doubt) {
+        let path = path.into();
+        match self.items.iter_mut().find(|i| i.path == path) {
+            Some(item) => {
+                item.doubt =
+                    Some(
+                        item.doubt
+                            .map_or(why, |old| match (old.is_held(), why.is_held()) {
+                                (true, false) => old,
+                                (false, true) => why,
+                                _ => old.min(why),
+                            }),
+                    );
+            }
+            None => self.items.push(Item {
+                path,
+                how: How::File,
+                store: None,
+                contents: None,
+                parent: None,
+                doubt: Some(why),
+            }),
+        }
+    }
+
+    /// A failure to look while planning: what it names (an I/O error's
+    /// path), else `fallback`, could not be read.
+    pub fn failed(&mut self, error: &Error, fallback: &Path) {
+        let path = failed_path(error, fallback);
+        let why = match error {
+            Error::Io { source, .. } if source.kind() == ErrorKind::InvalidData => {
+                Doubt::OwnerUnknown
+            }
+            Error::Schema(_) | Error::Decode(_) => Doubt::Damaged,
+            _ => Doubt::Unreadable,
+        };
+        self.doubt(path, why);
+    }
+
+    /// Every item is proven.
+    pub fn is_proven(&self) -> bool {
+        self.items.iter().all(|i| i.doubt.is_none())
+    }
+
+    /// The proven items (what a proven commit removes), in commit order.
+    pub fn proven(&self) -> impl Iterator<Item = &Path> {
+        self.items
+            .iter()
+            .filter(|i| i.doubt.is_none())
+            .map(|i| i.path.as_path())
+    }
+
+    /// The number of files this plan can remove, including files inside folders.
+    pub fn file_count(&self) -> usize {
+        if !self.is_proven() {
+            return 0;
+        }
+        self.items
+            .iter()
+            .filter_map(|item| item.contents.as_ref())
+            .map(Contents::file_count)
+            .sum()
+    }
+
+    /// How many items it holds, proven or not.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Keep ownership records until their dependent data and records are gone.
+    /// Order zero is data removed before the record change. Higher orders are
+    /// evidence released afterward. Plan each evidence folder's data separately.
+    pub(crate) fn keep_record_inputs(
+        &mut self,
+        order: impl Fn(&Path) -> u8,
+        is_record: impl Fn(&Path, &std::ffi::OsStr) -> bool,
+    ) {
+        let folders: Vec<_> = self
+            .items
+            .iter()
+            .filter(|item| item.how == How::Folder && item.doubt.is_none() && order(&item.path) > 0)
+            .map(|item| item.path.clone())
+            .collect();
+        for dir in folders {
+            match super::entries(&dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if !is_record(&dir, &entry.file_name()) {
+                            self.entry(&entry.path());
+                        }
+                    }
+                }
+                Err(e) => self.failed(&e, &dir),
+            }
+        }
+        self.items.sort_by_key(|item| order(&item.path));
+        self.record_after = Some(self.items.partition_point(|item| order(&item.path) == 0));
+    }
+
+    /// The entry a commit of this plan records: `None` when it is proven.
+    pub fn pending(&self) -> Option<PendingEntry> {
+        if self.is_proven() {
+            return None;
+        }
+        Some(
+            self.entry_of(
+                self.items
+                    .iter()
+                    .filter_map(|i| i.doubt.map(|d| (i.path.clone(), d)))
+                    .collect(),
+            ),
+        )
+    }
+
+    fn entry_of(&self, items: Vec<(PathBuf, Doubt)>) -> PendingEntry {
+        let mut entry = PendingEntry {
+            target: self.target.clone(),
+            title: self.title.clone(),
+            items: items
+                .into_iter()
+                .map(|(path, reason)| PendingItem { path, reason })
+                .collect(),
+            advice: ADVICE.to_owned(),
+            at: crate::schema::now(),
+            profile: None,
+            origin_profile: None,
+            dismissed_at: None,
+            identity: Default::default(),
+            capture_files: self
+                .items
+                .iter()
+                .filter(|_| self.started())
+                .find_map(|item| {
+                    if matches!(item.how, How::Capture(_)) {
+                        item.contents
+                            .as_ref()
+                            .map(|contents| Box::new(contents.capture_files()))
+                    } else {
+                        None
+                    }
+                }),
+            delete_now: self.delete_now,
+            untouched: self.untouched,
+            preview_only: false,
+        };
+        entry.set_advice_in(self.library_root.as_deref());
+        entry
+    }
+}
+
+fn failed_path(error: &Error, fallback: &Path) -> PathBuf {
+    match error {
+        Error::Io { context, .. } if Path::new(context).is_absolute() => PathBuf::from(context),
+        _ => fallback.to_owned(),
+    }
+}
+
+impl How {
+    fn accepts(&self) -> fn(&fs::Metadata) -> bool {
+        match self {
+            Self::File => fs::Metadata::is_file,
+            Self::Folder | Self::EmptyFolder | Self::Capture(_) => fs::Metadata::is_dir,
+        }
+    }
+}
+
+/// A store root resolved before planning unlinks. The configured root may
+/// be a symlink, but no component below it can be one.
+#[derive(Clone, Debug, Serialize)]
+pub struct StoreRoot {
+    path: PathBuf,
+    canonical: PathBuf,
+}
+
+/// A playback file opened through its store and checked against the ledger.
+#[derive(Debug)]
+pub struct OpenPlaybackCache {
+    root: StoreRoot,
+    path: PathBuf,
+    stamp: Stamp,
+    file: fs::File,
+}
+
+impl OpenPlaybackCache {
+    /// Does the cache path still name the same file version?
+    pub fn is_current(&self) -> bool {
+        self.current_parent()
+            .and_then(|(parent, name)| parent.entry(name).ok())
+            == Some(self.stamp)
+    }
+
+    fn current_parent(&self) -> Option<(Dir, &std::ffi::OsStr)> {
+        let root = StoreRoot::open(&self.root.path).ok()??;
+        if root.canonical != self.root.canonical {
+            return None;
+        }
+        Some((Dir::open(self.path.parent()?).ok()?, self.path.file_name()?))
+    }
+
+    /// The original verified handle for a child's first playback.
+    pub fn clone_if_current(&self) -> Option<fs::File> {
+        self.is_current()
+            .then(|| self.file.try_clone().ok())
+            .flatten()
+    }
+
+    /// Reopen the same version with an independent file position for a new child.
+    pub fn reopen_if_current(&self) -> Option<fs::File> {
+        let (parent, name) = self.current_parent()?;
+        let (file, stamp) = parent.read_file(name).ok()?;
+        (stamp == self.stamp).then_some(file)
+    }
+
+    /// Recheck the name at handoff and return the original, rewound handle.
+    pub fn into_current_file(self) -> Option<fs::File> {
+        self.is_current().then_some(self.file)
+    }
+}
+
+pub(crate) fn copy_exclusive(path: &Path, source: &mut fs::File) -> std::io::Result<()> {
+    let folder = path.parent().expect("file parent");
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    Dir::open(&folder.canonicalize()?)?
+        .copy_exclusive(path.file_name().expect("file name"), source)
+        .map(|_| ())
+}
+
+/// Verified exclusive scratch file ready to be named under a short lock.
+pub struct PreparedFile {
+    dir: Dir,
+    folder: PathBuf,
+    name: std::ffi::OsString,
+    scratch: Option<tempfile::NamedTempFile>,
+    stamp: bound::Stamp,
+    mark: crate::ledger::Mark,
+}
+
+impl PreparedFile {
+    /// Re-checks the scratch identity and mark, then publishes it at `path`
+    /// without replacing an existing file. Returns `Ok(None)` when `path` is
+    /// already taken, keeping this scratch file ready for another name.
+    pub fn publish(&mut self, dest: &StoreRoot, path: &Path) -> Result<Option<FileIdentity>> {
+        self.publish_with(dest, path, |scratch, target| {
+            scratch.persist_noclobber(target)
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn publish_with(
+        &mut self,
+        dest: &StoreRoot,
+        path: &Path,
+        persist: impl FnOnce(
+            tempfile::NamedTempFile,
+            &Path,
+        ) -> std::result::Result<fs::File, tempfile::PersistError>,
+    ) -> Result<Option<FileIdentity>> {
+        let at = dest.bound_location(path)?;
+        let io = |e| Error::io_at(path, e);
+        let dest_dir = Dir::open(at.parent().expect("contained parent")).map_err(io)?;
+        self.publish_in(Some(&dest_dir), &at, path, persist)
+    }
+
+    fn unlink_scratch(&self) {
+        if let Ok(stamp) = self.dir.entry(&self.name)
+            && stamp.identity() == self.stamp.identity()
+        {
+            let _ = self.dir.unlink(&self.name, stamp);
+        }
+    }
+
+    fn publish_in(
+        &mut self,
+        dest_dir: Option<&Dir>,
+        at: &Path,
+        label: &Path,
+        persist: impl FnOnce(
+            tempfile::NamedTempFile,
+            &Path,
+        ) -> std::result::Result<fs::File, tempfile::PersistError>,
+    ) -> Result<Option<FileIdentity>> {
+        let io = |e| Error::io_at(label, e);
+        let current = Dir::open(&self.folder).map_err(io)?;
+        if current.stamp().map_err(io)?.identity() != self.dir.stamp().map_err(io)?.identity()
+            || current.entry(&self.name).map_err(io)? != self.stamp
+        {
+            return Err(super::unproven(label, "changed while copying"));
+        }
+        let Some(mut scratch) = self.scratch.take() else {
+            return Err(Error::Internal("prepared file already published".into()));
+        };
+        if crate::ledger::handle_mark(label, scratch.as_file_mut())? != self.mark {
+            self.scratch = Some(scratch);
+            return Err(super::unproven(label, "changed while copying"));
+        }
+        let target_dir = dest_dir.unwrap_or(&self.dir);
+        let name = at.file_name().expect("contained name");
+        let identity = match persist(scratch, at) {
+            // A rename moves whatever the scratch name held by then.
+            Ok(_) if target_dir.entry(name).map_err(io)?.identity() != self.stamp.identity() => {
+                return Err(super::unproven(label, "changed while publishing"));
+            }
+            Ok(_) => self.stamp.identity(),
+            Err(mut failure) => {
+                let res = if crate::fsutil::publication_needs_copy(&failure.error) {
+                    target_dir.copy_exclusive(name, failure.file.as_file_mut())
+                } else {
+                    Err(failure.error)
+                };
+                match res {
+                    Ok(identity) => {
+                        self.unlink_scratch();
+                        identity
+                    }
+                    Err(error) => {
+                        self.scratch = Some(failure.file);
+                        if error.kind() == ErrorKind::AlreadyExists {
+                            return Ok(None);
+                        }
+                        return Err(io(error));
+                    }
+                }
+            }
+        };
+        target_dir.sync().map_err(io)?;
+        Ok(Some(identity))
+    }
+}
+
+impl Drop for PreparedFile {
+    fn drop(&mut self) {
+        if self.scratch.take().is_some() {
+            self.unlink_scratch();
+        }
+    }
+}
+
+fn prepare_verified_file(
+    dir: Dir,
+    folder: &Path,
+    label: &Path,
+    write_verified: impl FnOnce(&mut fs::File) -> Result<crate::ledger::Mark>,
+) -> Result<PreparedFile> {
+    let io = |e| Error::io_at(label, e);
+    let mut scratch = tempfile::Builder::new()
+        .prefix(".broscribe-copy-")
+        .rand_bytes(16)
+        .disable_cleanup(true)
+        .make_in(folder, |tmp| {
+            dir.create_file(tmp.file_name().expect("scratch name"))
+        })
+        .map_err(io)?;
+    let name = scratch.path().file_name().expect("scratch name").to_owned();
+    let identity = FileIdentity::from_file(scratch.as_file()).map_err(io)?;
+    let result = (|| {
+        let mark = write_verified(scratch.as_file_mut())?;
+        crate::fsutil::sync_file(scratch.as_file()).map_err(io)?;
+        let current = Dir::open(folder).map_err(io)?;
+        let stamp = current.entry(&name).map_err(io)?;
+        if current.stamp().map_err(io)?.identity() != dir.stamp().map_err(io)?.identity()
+            || stamp.identity() != identity
+        {
+            return Err(super::unproven(label, "changed while copying"));
+        }
+        Ok((mark, stamp))
+    })();
+    match result {
+        Ok((mark, stamp)) => Ok(PreparedFile {
+            dir,
+            folder: folder.to_owned(),
+            name,
+            scratch: Some(scratch),
+            stamp,
+            mark,
+        }),
+        Err(error) => {
+            if let Ok(stamp) = dir.entry(&name)
+                && stamp.identity() == identity
+            {
+                let _ = dir.unlink(&name, stamp);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn publish_verified_file(
+    dir: Dir,
+    path: &Path,
+    write_verified: impl FnOnce(&mut fs::File) -> Result<crate::ledger::Mark>,
+) -> Result<crate::ledger::Mark> {
+    let folder = path.parent().expect("contained parent");
+    let mut prepared = prepare_verified_file(dir, folder, path, write_verified)?;
+    let mark = prepared.mark.clone();
+    prepared
+        .publish_in(None, path, path, |scratch, target| {
+            scratch.persist_noclobber(target)
+        })?
+        .ok_or_else(|| Error::AlreadyExists(path.display().to_string()))?;
+    Ok(mark)
+}
+
+impl StoreRoot {
+    pub fn open(path: &Path) -> Result<Option<Self>> {
+        Ok(super::canonical_if_present(path)?.map(|canonical| Self {
+            path: path.to_owned(),
+            canonical,
+        }))
+    }
+
+    fn bound_location(&self, path: &Path) -> Result<PathBuf> {
+        let relative = path.strip_prefix(&self.path).ok().filter(|relative| {
+            relative.file_name().is_some()
+                && relative
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+        });
+        relative
+            .map(|relative| self.canonical.join(relative))
+            .ok_or_else(|| super::unproven(path, Doubt::OwnerUnknown.words()))
+    }
+
+    /// Read and mark a regular file through its directory, without following links.
+    pub(crate) fn read_marked_bytes(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(Vec<u8>, crate::ledger::Mark)>> {
+        let at = self.bound_location(path)?;
+        let dir = at.parent().expect("contained parent");
+        let name = at.file_name().expect("contained name");
+        let (mut file, stamp) = match Dir::open(dir).and_then(|parent| parent.read_file(name)) {
+            Ok(opened) if opened.1.kind == Kind::File => opened,
+            Ok(_) => return Err(super::unproven(path, Doubt::NotRegular.words())),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io_at(path, e)),
+        };
+        let mark = crate::ledger::opened_file_mark(path, &mut file)?;
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(|e| Error::io_at(path, e))?;
+        if Dir::open(dir).and_then(|dir| dir.entry(name)).ok() != Some(stamp) {
+            return Err(super::unproven(path, "changed while reading"));
+        }
+        Ok(Some((bytes, mark)))
+    }
+
+    /// Publish an enrollment copy, creating at most its immediate parent.
+    pub(crate) fn create_marked_file(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<crate::ledger::Mark> {
+        self.create_marked_file_with(path, bytes, |file| file.write_all(bytes))
+    }
+
+    fn create_marked_file_with(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        write_bytes: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+    ) -> Result<crate::ledger::Mark> {
+        let at = self.bound_location(path)?;
+        let folder = at.parent().expect("contained parent");
+        let open = || -> std::io::Result<Dir> {
+            let dir = match Dir::open(folder) {
+                Err(e) if e.kind() == ErrorKind::NotFound && folder != self.canonical => {
+                    let parent = Dir::open(folder.parent().expect("contained grandparent"))?;
+                    let child =
+                        parent.create_child(folder.file_name().expect("contained folder"))?;
+                    parent.sync()?;
+                    child
+                }
+                result => result?,
+            };
+            Ok(dir)
+        };
+        let io = |e| Error::io_at(path, e);
+        publish_verified_file(open().map_err(io)?, &at, |file| {
+            write_bytes(file).map_err(io)?;
+            file.rewind().map_err(io)?;
+            let mut written = Vec::new();
+            file.take(bytes.len() as u64 + 1)
+                .read_to_end(&mut written)
+                .map_err(io)?;
+            if written != bytes {
+                return Err(super::unproven(path, "changed while copying"));
+            }
+            Ok(crate::ledger::bytes_mark(bytes))
+        })
+    }
+
+    /// Write and verify into an exclusive scratch file in this root so it can be
+    /// published later under a short lock without repeating copies or hashes.
+    pub fn prepare_verified_file(
+        &self,
+        label: &Path,
+        write_verified: impl FnOnce(&mut fs::File) -> Result<crate::ledger::Mark>,
+    ) -> Result<PreparedFile> {
+        let dir = Dir::open(&self.canonical).map_err(|e| Error::io_at(label, e))?;
+        prepare_verified_file(dir, &self.canonical, label, write_verified)
+    }
+
+    /// Write and verify through an exclusive scratch handle before naming the result.
+    pub fn publish_verified_file(
+        &self,
+        path: &Path,
+        write_verified: impl FnOnce(&mut fs::File) -> Result<crate::ledger::Mark>,
+    ) -> Result<crate::ledger::Mark> {
+        let at = self.bound_location(path)?;
+        let dir =
+            Dir::open(at.parent().expect("contained parent")).map_err(|e| Error::io_at(path, e))?;
+        publish_verified_file(dir, &at, write_verified)
+    }
+
+    /// Checks the canonical recording's full digest through a no-follow file handle.
+    pub fn recording_matches(
+        &self,
+        path: &Path,
+        recording: &crate::schema::Recording,
+    ) -> Result<bool> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(false),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let parent = Dir::open(checked.parent().expect("contained parent"))
+            .map_err(|e| Error::io_at(path, e))?;
+        let name = checked.file_name().expect("contained leaf");
+        let (mut file, stamp) = parent.read_file(name).map_err(|e| Error::io_at(path, e))?;
+        if stamp.kind != Kind::File
+            || file.metadata().map_err(|e| Error::io_at(path, e))?.len() != recording.bytes
+        {
+            return Ok(false);
+        }
+        let digest = crate::learning::hash_reader(&mut file, path)?;
+        Ok(crate::schema::hex(&digest) == recording.sha256
+            && parent.entry(name).map_err(|e| Error::io_at(path, e))? == stamp)
+    }
+
+    pub(crate) fn open_playback_file(
+        &self,
+        path: &Path,
+        mark: &crate::ledger::Mark,
+    ) -> Option<OpenPlaybackCache> {
+        let path = self.recheck(path, fs::Metadata::is_file).ok()??;
+        let parent = Dir::open(path.parent()?).ok()?;
+        let (mut file, stamp) = parent.read_file(path.file_name()?).ok()?;
+        if stamp.kind != Kind::File
+            || crate::ledger::opened_file_mark(&path, &mut file).ok()? != *mark
+        {
+            return None;
+        }
+        file.rewind().ok()?;
+        Some(OpenPlaybackCache {
+            root: self.clone(),
+            path,
+            stamp,
+            file,
+        })
+    }
+
+    /// Walk from the resolved root, checking each component before using it
+    /// to reach its child. A missing component proves the entry absent.
+    pub(crate) fn check(
+        &self,
+        path: &Path,
+        accepts: fn(&fs::Metadata) -> bool,
+    ) -> Result<Option<PathBuf>, (PathBuf, Doubt)> {
+        let relative = path
+            .strip_prefix(&self.path)
+            .map_err(|_| (path.to_owned(), Doubt::OwnerUnknown))?;
+        if relative.as_os_str().is_empty() {
+            return Err((path.to_owned(), Doubt::OwnerUnknown));
+        }
+        let mut current = self.canonical.clone();
+        let mut display = self.path.clone();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err((path.to_owned(), Doubt::OwnerUnknown));
+            };
+            if !store_component(&current, fs::Metadata::is_dir)
+                .map_err(|doubt| (display.clone(), doubt))?
+            {
+                return Ok(None);
+            }
+            if !matches!(
+                Path::new(name).components().next(),
+                Some(Component::Normal(_))
+            ) {
+                return Err((path.to_owned(), Doubt::OwnerUnknown));
+            }
+            current.push(name);
+            display.push(name);
+        }
+        let present = store_component(&current, accepts).map_err(|doubt| (display, doubt))?;
+        Ok(present.then_some(current))
+    }
+
+    /// Remove an unchanged playback entry through its open parent.
+    pub fn remove_file(&self, path: &Path, expected: &crate::ledger::Mark) -> Result<bool> {
+        self.verify_or_remove_file(path, expected, None, true)
+    }
+
+    /// Remove a marked file only when it is also the writer's original file.
+    pub fn remove_owned_file(
+        &self,
+        path: &Path,
+        expected: &crate::ledger::Mark,
+        identity: FileIdentity,
+    ) -> Result<bool> {
+        self.verify_or_remove_file(path, expected, Some(identity), true)
+    }
+
+    /// Checks the same identity and content stamp for a removal preview.
+    pub fn verify_or_remove_file(
+        &self,
+        path: &Path,
+        expected: &crate::ledger::Mark,
+        identity: Option<FileIdentity>,
+        remove: bool,
+    ) -> Result<bool> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(false),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let remove = || {
+            let parent = Dir::open(checked.parent().expect("contained parent"))?;
+            let name = checked.file_name().expect("contained leaf");
+            let version = parent.entry(name)?;
+            if version.kind != Kind::File {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if identity.is_some_and(|expected| version.identity() != expected) {
+                return Ok(false);
+            }
+            if hash_file_for(&parent, &checked, version, expected.is_full_file())
+                .as_ref()
+                .ok()
+                != Some(expected)
+            {
+                return Err(std::io::Error::other(
+                    "playback entry changed or could not be read",
+                ));
+            }
+            if remove {
+                parent.unlink(name, version)?;
+            }
+            Ok(true)
+        };
+        match remove() {
+            Ok(removed) => Ok(removed),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(path, error)),
+        }
+    }
+
+    /// Remove an ordinary file (never following symlinks) through its open parent.
+    pub fn remove_regular_file(&self, path: &Path) -> Result<bool> {
+        let checked = match self.recheck(path, fs::Metadata::is_file) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(false),
+            Err((path, why)) => return Err(super::unproven(&path, why.words())),
+        };
+        let remove = || {
+            let parent = Dir::open(checked.parent().expect("contained parent"))?;
+            let name = checked.file_name().expect("contained leaf");
+            let version = parent.entry(name)?;
+            if version.kind != Kind::File {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            parent.unlink(name, version)
+        };
+        match remove() {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(Error::io_at(path, error)),
+        }
+    }
+
+    fn recheck(
+        &self,
+        path: &Path,
+        accepts: fn(&fs::Metadata) -> bool,
+    ) -> Result<Option<PathBuf>, (PathBuf, Doubt)> {
+        if self.root_present()? {
+            self.check(path, accepts)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn root_present(&self) -> Result<bool, (PathBuf, Doubt)> {
+        match super::canonical_if_present(&self.canonical) {
+            Ok(Some(root)) if root == self.canonical => Ok(true),
+            Ok(Some(_)) => Err((self.path.clone(), Doubt::NotRegular)),
+            Ok(None) => Ok(false),
+            Err(_) => Err((self.path.clone(), Doubt::Unreadable)),
+        }
+    }
+}
+
+fn store_component(
+    path: &Path,
+    ordinary: impl FnOnce(&fs::Metadata) -> bool,
+) -> Result<bool, Doubt> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !is_store_link(&metadata) && ordinary(&metadata) => Ok(true),
+        Ok(_) => Err(Doubt::NotRegular),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Doubt::Unreadable),
+    }
+}
+
+fn is_store_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+/// How a removal ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Removed {
+    /// Everything listed is gone and the record changed.
+    Deleted { files: usize },
+    /// Something listed remains ([`PendingEntry::items`]); `files` went
+    /// before a failure stopped the commit (none when the plan had a doubt).
+    Pending { entry: PendingEntry, files: usize },
+}
+
+impl Removed {
+    pub fn is_deleted(&self) -> bool {
+        matches!(self, Self::Deleted { .. })
+    }
+
+    /// How many items went.
+    pub fn files(&self) -> usize {
+        match self {
+            Self::Deleted { files } | Self::Pending { files, .. } => *files,
+        }
+    }
+
+    pub fn pending(&self) -> Option<&PendingEntry> {
+        match self {
+            Self::Pending { entry, .. } => Some(entry),
+            Self::Deleted { .. } => None,
+        }
+    }
+}
+
+/// Carries out a decided removal under the library lock (`tx`) and the
+/// cleanup fence. A blocked plan only saves a pending entry. A proven
+/// plan syncs a retry-only entry, unlinks any items ordered before
+/// `record`, runs `record`, then unlinks the remaining items and takes
+/// the pending entry off. Queue entries are unlinked under the queue lock.
+/// A failed unlink or record change leaves the target pending. This is the only code that
+/// unlinks a recording-derived or person-derived file.
+pub fn remove(
+    tx: &mut WriteTx<'_>,
+    planned: Planned<Removal>,
+    record: impl FnOnce(&mut WriteTx<'_>) -> Result<()>,
+) -> Result<Removed> {
+    remove_prepared(tx, planned, |_| Ok(()), |tx, ()| record(tx))
+}
+
+/// Also returns the committed removal when saving its final progress fails.
+pub fn remove_reporting_progress(
+    tx: &mut WriteTx<'_>,
+    planned: Planned<Removal>,
+    record: impl FnOnce(&mut WriteTx<'_>) -> Result<()>,
+    stop: Option<&mut Option<Error>>,
+) -> Result<Removed> {
+    remove_inner(tx, planned, |_| Ok(()), |tx, ()| record(tx), stop)
+}
+
+/// Runs a record preparation step after saving recovery and before unlinking.
+pub(crate) fn remove_prepared<T>(
+    tx: &mut WriteTx<'_>,
+    planned: Planned<Removal>,
+    prepare: impl FnOnce(&mut WriteTx<'_>) -> Result<T>,
+    record: impl FnOnce(&mut WriteTx<'_>, T) -> Result<()>,
+) -> Result<Removed> {
+    remove_inner(tx, planned, prepare, record, None)
+}
+
+fn remove_inner<T>(
+    tx: &mut WriteTx<'_>,
+    planned: Planned<Removal>,
+    prepare: impl FnOnce(&mut WriteTx<'_>) -> Result<T>,
+    record: impl FnOnce(&mut WriteTx<'_>, T) -> Result<()>,
+    stop: Option<&mut Option<Error>>,
+) -> Result<Removed> {
+    if !super::fence_held() {
+        return Err(Error::Internal(
+            "a removal committed outside the cleanup fence (cleanup::fenced)".into(),
+        ));
+    }
+    let mut removal = planned.into_plan();
+    let previous = pending_entry(tx.root(), &removal.target)?;
+    if let Some(previous) = &previous {
+        previous.check_profile(tx.library())?;
+    }
+    let mut newly_marked = Vec::new();
+    if removal.is_proven() {
+        for id in &removal.meeting_index {
+            let item = crate::index::IndexItem::Meeting(id.clone());
+            match tx.index_changed(item.clone()) {
+                Ok(added) => {
+                    if added {
+                        newly_marked.push(item);
+                    }
+                }
+                Err(error) => {
+                    removal.failed(&error, &tx.root().join(crate::paths::INDEX_DIR));
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(entry) = removal.pending() {
+        for item in &newly_marked {
+            tx.index_unmark(item);
+        }
+        let entry = put_pending(tx, &entry).map_err(pending_write_error)?;
+        return Ok(Removed::Pending { entry, files: 0 });
+    }
+    let was_untouched = !removal.started() && previous.as_ref().is_none_or(|e| e.untouched);
+    let writes_before = tx.record_writes();
+    // Rewrite even an unchanged entry: a retry must be able to save its
+    // progress before it can unlink anything.
+    removal.mark_started();
+    let mut paths: Vec<_> = removal
+        .items
+        .iter()
+        .map(|item| (item.path.clone(), Doubt::Waiting))
+        .collect();
+    if paths.is_empty() {
+        paths.push((removal.record.clone(), Doubt::Waiting));
+    }
+    let started = match store_pending(tx, &removal.entry_of(paths), true, false) {
+        Ok(entry) => entry,
+        Err(error) => {
+            for item in &newly_marked {
+                tx.index_unmark(item);
+            }
+            return Err(pending_write_error(error));
+        }
+    };
+    let (items, evidence) = removal
+        .items
+        .split_at(removal.record_after.unwrap_or(removal.items.len()));
+    let mut files = 0;
+    let mut left = Vec::new();
+    let result = match prepare(tx) {
+        Ok(prepared) => {
+            left = unlink_items(tx, items, &mut files)?;
+            if left.is_empty() {
+                record(tx, prepared)
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let mut rollback_untouched = false;
+    if let Err(e) = result {
+        tracing::warn!(target = %removal.target, code = e.code(), "a removal's record change failed");
+        left.push((failed_path(&e, &removal.record), Doubt::NotUpdated));
+        if matches!(removal.target, Target::Recording(_))
+            && files == 0
+            && tx.record_writes() == writes_before
+        {
+            for item in &newly_marked {
+                tx.index_unmark(item);
+            }
+            if was_untouched {
+                removal.untouched = true;
+                rollback_untouched = true;
+            }
+        }
+    } else if left.is_empty() {
+        left = unlink_items(tx, evidence, &mut files)?;
+        if !matches!(removal.target, Target::Recording(_)) {
+            // Still-needed evidence must never be in the list to move out.
+            left.truncate(1);
+        }
+    }
+    let (progress, error) = if left.is_empty() {
+        if let Err(error) = clear_pending(tx, std::slice::from_ref(&removal.target)) {
+            (Removed::Deleted { files }, error)
+        } else {
+            return Ok(Removed::Deleted { files });
+        }
+    } else {
+        match store_pending(tx, &removal.entry_of(left), false, rollback_untouched) {
+            Ok(entry) => return Ok(Removed::Pending { entry, files }),
+            Err(error) => (
+                Removed::Pending {
+                    entry: started,
+                    files,
+                },
+                error,
+            ),
+        }
+    };
+    let Some(stop) = stop else { return Err(error) };
+    *stop = Some(Error::Service {
+        code: super::RECOVERY_PROGRESS_UNWRITABLE,
+        message: format!("Couldn't save removal progress ({PENDING_FILE}). {error}"),
+    });
+    Ok(progress)
+}
+
+fn pending_write_error(error: Error) -> Error {
+    match error {
+        Error::Io { source, .. } => Error::Service {
+            code: super::RECOVERY_UNWRITABLE,
+            message: format!(
+                "Couldn't save the library's cleanup recovery record ({PENDING_FILE}). {source}"
+            ),
+        },
+        other => other,
+    }
+}
+
+fn unlink_items(
+    tx: &WriteTx<'_>,
+    items: &[Item],
+    files: &mut usize,
+) -> Result<Vec<(PathBuf, Doubt)>> {
+    let queue_dir = tx.root().join(crate::paths::QUEUE_DIR);
+    let queue_item = items.iter().find(|i| i.path.starts_with(&queue_dir));
+    if let Some(store) = queue_item.and_then(|item| item.store.as_ref())
+        && let Err(doubt) = store.recheck(&queue_dir, fs::Metadata::is_dir)
+    {
+        return Ok(vec![doubt]);
+    }
+    let _guard = if queue_item.is_some() {
+        crate::queue::Queue::open_existing(tx.root())?
+            .map(|q| q.lock_for_maintenance())
+            .transpose()?
+    } else {
+        None
+    };
+    let mut left: Vec<(PathBuf, Doubt)> = Vec::new();
+    for item in items {
+        if !left.is_empty() {
+            left.push((item.path.clone(), Doubt::Waiting));
+            continue;
+        }
+        if let Some(store) = &item.store {
+            match store.recheck(&item.path, item.how.accepts()) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(doubt) => {
+                    left.push(doubt);
+                    continue;
+                }
+            }
+        }
+        let (path, stamp) = item.parent.as_ref().expect("a proven item has a parent");
+        if let How::Capture(mark) = &item.how
+            && match mark {
+                Some(mark) => {
+                    crate::lifecycle::discard_capture_mark(path).as_ref().ok() != Some(mark)
+                }
+                None => !matches!(
+                    super::present(&path.join(crate::lifecycle::SESSION_MANIFEST)),
+                    Ok(false)
+                ),
+            }
+        {
+            left.push((item.path.clone(), Doubt::RetainedCapture));
+            continue;
+        }
+        let contents = item
+            .contents
+            .as_ref()
+            .expect("only proven items are unlinked");
+        let remove = || {
+            let parent = Dir::open(path.parent().expect("contained parent"))
+                .map_err(|e| Error::io_at(path, e))?;
+            bound::verify(parent.stamp().map_err(|e| Error::io_at(path, e))?, *stamp)
+                .map_err(|e| Error::io_at(path, e))?;
+            contents.remove(&parent, path, matches!(item.how, How::Capture(_)))
+        };
+        match remove() {
+            Ok(removed) => *files += usize::from(removed),
+            Err(e) => {
+                tracing::warn!(code = e.code(), "a removal stopped");
+                left.push((item.path.clone(), Doubt::NotRemoved));
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Every active pending removal of the library, excluding dismissed markers.
+pub fn pending_entries(root: &Path) -> Result<Vec<PendingEntry>> {
+    Ok(read_pending(root)?
+        .into_iter()
+        .filter(|entry| entry.dismissed_at.is_none())
+        .collect())
+}
+
+pub(crate) fn dismissed_legacy_meetings(
+    root: &Path,
+) -> Result<std::collections::BTreeSet<MeetingId>> {
+    Ok(read_pending(root)?
+        .into_iter()
+        .filter_map(|entry| match entry.target {
+            Target::Meeting(id) if entry.dismissed_at.is_some() => Some(id),
+            _ => None,
+        })
+        .collect())
+}
+
+pub(crate) fn discard_status(
+    root: &Path,
+    session: &str,
+    journal: &Path,
+) -> Result<(bool, Vec<Option<crate::lifecycle::DiscardDigest>>)> {
+    let target = Target::Session(session.to_owned());
+    let lib = crate::Library::for_cleanup_journal(root, journal);
+    let mut pending = false;
+    let mut dismissed = Vec::new();
+    for entry in read_pending(root)?
+        .into_iter()
+        .filter(|entry| entry.target == target && entry.matches_discard_profile(&lib, journal))
+    {
+        if entry.dismissed_at.is_none() {
+            pending = true;
+        } else {
+            dismissed.push(entry.identity.discard_digest);
+        }
+    }
+    Ok((pending, dismissed))
+}
+
+type DiscardDismissals = Vec<Option<crate::lifecycle::DiscardDigest>>;
+
+fn discard_receipt_path(
+    root: &Path,
+    journal: &Path,
+    session: &str,
+    profile: Option<&str>,
+) -> PathBuf {
+    let binding = profile.map_or_else(
+        || crate::schema::sha256_hex(super::path_identity(journal).as_os_str().as_encoded_bytes()),
+        |id| crate::schema::sha256_hex(format!("profile/{id}").as_bytes()),
+    );
+    root.join(".discard-dismissed")
+        .join(binding)
+        .join(crate::schema::sha256_hex(session.as_bytes()))
+}
+
+fn discard_receipt_paths(root: &Path, journal: &Path, session: &str) -> Vec<PathBuf> {
+    let lib = crate::Library::for_cleanup_journal(root, journal);
+    lib.job_profile()
+        .into_iter()
+        .map(|id| discard_receipt_path(root, journal, session, Some(id)))
+        .chain(
+            std::iter::once(journal.to_owned())
+                .chain(lib.previous_cleanup_profiles())
+                .map(|path| discard_receipt_path(root, &path, session, None)),
+        )
+        .collect()
+}
+
+pub(crate) fn discard_dismissals(
+    root: &Path,
+    journal: &Path,
+    session: &str,
+) -> Result<DiscardDismissals> {
+    let mut receipts = Vec::new();
+    for path in discard_receipt_paths(root, journal, session) {
+        receipts.extend(read_discard_dismissals(&path)?);
+    }
+    Ok(receipts)
+}
+
+fn read_discard_dismissals(path: &Path) -> Result<DiscardDismissals> {
+    match crate::fsutil::read_json(path) {
+        Ok(dismissals) => Ok(dismissals),
+        Err(Error::NotFound(_)) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn record_discard_dismissal(root: &Path, entry: &PendingEntry, session: &str) -> Result<()> {
+    let Some(journal) = entry.origin_profile.as_deref().or(entry.profile.as_deref()) else {
+        return Ok(()); // A legacy entry without an origin has no session-local binding.
+    };
+    let path = discard_receipt_path(root, journal, session, entry.identity.profile_id.as_deref());
+    let mut dismissals = read_discard_dismissals(&path)?;
+    let digest = entry.identity.discard_digest;
+    if !dismissals.contains(&digest) {
+        dismissals.push(digest);
+        crate::fsutil::create_dir_durable(path.parent().expect("receipt directory"))?;
+        crate::fsutil::write_json_atomic(&path, &dismissals)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn preserve_discard_history(lib: &crate::Library) -> Result<()> {
+    if !read_pending(lib.root())?
+        .iter()
+        .any(|entry| matches!(entry.target, Target::Session(_)))
+    {
+        return Ok(());
+    }
+    lib.write(|tx| {
+        for entry in read_pending(tx.root())? {
+            if let Target::Session(session) = &entry.target {
+                if entry.dismissed_at.is_some() {
+                    record_discard_dismissal(tx.root(), &entry, session)?;
+                } else if entry.check_profile(tx.library()).is_ok()
+                    && let Some(journal) = tx.library().cleanup_profile()
+                    && let Some(digest) = entry.identity.discard_digest.as_ref()
+                {
+                    crate::lifecycle::preserve_discard_fence(journal, session, digest)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn retire_unidentified_discard(
+    tx: &WriteTx<'_>,
+    journal: &Path,
+    session: &str,
+) -> Result<()> {
+    let target = Target::Session(session.to_owned());
+    let mut list = read_pending(tx.root())?;
+    let size = list.len();
+    list.retain(|entry| {
+        entry.target != target
+            || entry.dismissed_at.is_none()
+            || entry.identity.discard_digest.is_some()
+            || !entry.matches_discard_profile(tx.library(), journal)
+    });
+    if size != list.len() {
+        write_pending(tx.root(), list)?;
+    }
+    for path in discard_receipt_paths(tx.root(), journal, session) {
+        let mut dismissals = read_discard_dismissals(&path)?;
+        if dismissals.contains(&None) {
+            dismissals.retain(Option::is_some);
+            crate::fsutil::write_json_atomic(&path, &dismissals)?;
+        }
+    }
+    Ok(())
+}
+
+/// The latest dismissal whose marker may still be present on disk.
+pub(crate) fn dismissed_at(
+    root: &Path,
+    target: &Target,
+    journal: Option<&Path>,
+) -> Result<Option<DateTime<FixedOffset>>> {
+    Ok(read_pending(root)?
+        .into_iter()
+        .filter(|stored| {
+            stored.target == *target
+                && journal.is_none_or(|journal| {
+                    super::path_identity(stored.discard_journal_root(journal))
+                        == super::path_identity(journal)
+                })
+        })
+        .filter_map(|stored| stored.dismissed_at.map(|at| *at))
+        .max())
+}
+
+fn read_pending(root: &Path) -> Result<Vec<PendingEntry>> {
+    let path = root.join(PENDING_FILE);
+    if super::present(&path)? && !super::regular_file(&path)? {
+        return Err(Error::Service {
+            code: "schema",
+            message: DAMAGED_LIST.into(),
+        });
+    }
+    match super::read_if_present(&path)? {
+        Some(bytes) => {
+            let mut entries: Vec<PendingEntry> =
+                serde_json::from_slice(&bytes).map_err(|_| Error::Service {
+                    code: "schema",
+                    message: DAMAGED_LIST.into(),
+                })?;
+            for entry in &mut entries {
+                // A receipt can outlive a restored list or a failed list write.
+                if let Target::Session(session) = &entry.target
+                    && let Some(journal) =
+                        entry.origin_profile.as_deref().or(entry.profile.as_deref())
+                    && entry.dismissed_at.is_none()
+                    && read_discard_dismissals(&discard_receipt_path(
+                        root,
+                        journal,
+                        session,
+                        entry.identity.profile_id.as_deref(),
+                    ))?
+                    .contains(&entry.identity.discard_digest)
+                {
+                    entry.dismissed_at = Some(Box::new(entry.at));
+                    entry.items.clear();
+                    entry.capture_files = None;
+                    entry.title = None;
+                }
+                if let Target::Recording(id) = &entry.target {
+                    for item in &mut entry.items {
+                        if matches!(item.reason, Doubt::Unreadable | Doubt::Damaged)
+                            && item.path.strip_prefix(root).is_ok_and(|path| {
+                                path.components().count() == 3
+                                    && crate::lifecycle::meeting_id_of_folder(path).as_ref()
+                                        == Some(id)
+                            })
+                        {
+                            item.reason = Doubt::RestoreMeeting;
+                        }
+                    }
+                }
+                if entry.items.iter().any(|item| {
+                    item.reason.is_held()
+                        || item.reason.is_legacy()
+                        || matches!(item.reason, Doubt::RestoreMeeting | Doubt::RestoreLedger)
+                }) {
+                    entry.set_advice_in(Some(root));
+                }
+            }
+            Ok(entries)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The pending entry of `target`, if any.
+pub fn pending_entry(root: &Path, target: &Target) -> Result<Option<PendingEntry>> {
+    Ok(pending_entries(root)?
+        .into_iter()
+        .find(|e| &e.target == target))
+}
+
+/// Records `entry`, replacing the target's earlier one.
+pub fn put_pending(tx: &WriteTx<'_>, entry: &PendingEntry) -> Result<PendingEntry> {
+    store_pending(tx, entry, false, false)
+}
+
+fn store_pending(
+    tx: &WriteTx<'_>,
+    entry: &PendingEntry,
+    rewrite: bool,
+    rollback_untouched: bool,
+) -> Result<PendingEntry> {
+    let mut list = read_pending(tx.root())?;
+    let mut entry = entry.clone();
+    // The ledger's repair outlives this request (ledger::repair_file).
+    let mut has_ledger_repair = false;
+    for item in entry
+        .items
+        .iter()
+        .filter(|i| i.reason == Doubt::RestoreLedger)
+    {
+        has_ledger_repair = true;
+        crate::ledger::require_repair(&item.path)?;
+    }
+    if has_ledger_repair {
+        entry.set_advice_in(Some(tx.root()));
+    }
+    entry.profile = tx.library().cleanup_profile().map(Path::to_owned);
+    entry.identity.profile_id = tx
+        .library()
+        .job_profile()
+        .filter(|_| tx.library().profile_location_confirmed())
+        .map(Into::into);
+    if let Target::Session(session) = &entry.target
+        && let Some(journal) = tx.library().cleanup_profile()
+    {
+        entry.identity.discard_digest = crate::lifecycle::discard_digest(journal, session)
+            .ok()
+            .flatten();
+    }
+    if let Some(old) = list
+        .iter()
+        .filter(|old| old.dismissed_at.is_none())
+        .find(|old| old.target == entry.target)
+    {
+        old.check_profile(tx.library())?;
+        if !rollback_untouched {
+            entry.untouched &= old.untouched;
+        }
+        if entry.identity.discard_digest.is_none() {
+            entry.identity.discard_digest = old.identity.discard_digest;
+        }
+        if entry.capture_files.is_none() && entry.discard_digest() == old.discard_digest() {
+            entry.capture_files.clone_from(&old.capture_files);
+        }
+        if !rewrite
+            && old.items == entry.items
+            && old.title == entry.title
+            && old.untouched == entry.untouched
+            && old.delete_now == entry.delete_now
+            && old.preview_only == entry.preview_only
+            && old.advice == entry.advice
+            && old.capture_files == entry.capture_files
+            && old.profile == entry.profile
+            && old.identity == entry.identity
+        {
+            return Ok(old.clone());
+        }
+    }
+    list.retain(|e| e.dismissed_at.is_some() || e.target != entry.target);
+    list.push(entry.clone());
+    write_pending(tx.root(), list)?;
+    Ok(entry)
+}
+
+/// Takes the current profile's finished entries off the list.
+pub fn clear_pending(tx: &WriteTx<'_>, targets: &[Target]) -> Result<()> {
+    let mut list = read_pending(tx.root())?;
+    let before = list.len();
+    let scrub_title = list.iter().any(|entry| {
+        entry.dismissed_at.is_some() && entry.title.is_some() && targets.contains(&entry.target)
+    });
+    list.retain(|e| {
+        e.dismissed_at.is_some()
+            || !targets.contains(&e.target)
+            || e.check_profile(tx.library()).is_err()
+    });
+    if list.len() == before && !scrub_title {
+        return Ok(());
+    }
+    write_pending(tx.root(), list)
+}
+
+/// Acknowledge a folder proved absent by index repair. Keep its ledger repair.
+pub(crate) fn retire_manually_removed(
+    tx: &WriteTx<'_>,
+    ids: &std::collections::BTreeSet<MeetingId>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut list = read_pending(tx.root())?;
+    let mut changed = false;
+    for entry in &mut list {
+        if let Some(id) = entry.target.meeting()
+            && ids.contains(id)
+            && entry.dismissed_at.is_none()
+            && entry.ledger_repair_meeting_in(tx.root()).is_some()
+            && entry.check_profile(tx.library()).is_ok()
+        {
+            entry.dismissed_at = Some(Box::new(crate::schema::now()));
+            entry.items.clear();
+            changed = true;
+        }
+    }
+    if changed {
+        write_pending(tx.root(), list)?;
+    }
+    Ok(())
+}
+
+/// Withdraw exactly the confirmed request. Keep a durable acknowledgement
+/// for markers that would otherwise recreate it, without touching those files.
+pub fn dismiss_foreign(tx: &WriteTx<'_>, entry: &PendingEntry) -> Result<()> {
+    if !entry.can_dismiss_foreign(tx.library()) {
+        return Err(Error::Service {
+            code: "cleanup_cannot_dismiss",
+            message: "This removal belongs to the current profile.".into(),
+        });
+    }
+    let mut list = read_pending(tx.root())?;
+    let index = list
+        .iter()
+        .position(|current| current == entry)
+        .ok_or_else(|| Error::Service {
+            code: "cleanup_not_pending",
+            message: "That cleanup entry is no longer pending. Check the current list.".into(),
+        })?;
+    if let Target::Session(session) = &entry.target {
+        record_discard_dismissal(tx.root(), entry, session)?;
+    }
+    if matches!(entry.target, Target::Session(_)) || entry.legacy_meeting() {
+        list[index].dismissed_at = Some(Box::new(crate::schema::now()));
+        list[index].items.clear();
+        list[index].capture_files = None;
+    } else {
+        list.remove(index);
+    }
+    write_pending(tx.root(), list)
+}
+
+pub fn dismiss(tx: &WriteTx<'_>, entry: &PendingEntry) -> Result<()> {
+    entry.check_profile(tx.library())?;
+    if !entry.clone().for_profile(tx.library()).can_dismiss() {
+        return Err(Error::Service {
+            code: "cleanup_cannot_dismiss",
+            message: if matches!(entry.target, Target::Session(_)) {
+                "Choose Try again to finish discarding this recording."
+            } else {
+                "This removal already started. It can only be retried."
+            }
+            .into(),
+        });
+    }
+    if let Target::Session(session) = &entry.target
+        && let Some(journal) = tx.library().cleanup_profile()
+    {
+        let digest = crate::lifecycle::discard_digest(journal, session)?;
+        if digest.is_none() || digest.as_ref() != entry.identity.discard_digest.as_ref() {
+            return Err(Error::Service {
+                code: "cleanup_not_pending",
+                message: "The discard request changed. Check the current list.".into(),
+            });
+        }
+        record_discard_dismissal(tx.root(), entry, session)?;
+    }
+    clear_pending(tx, std::slice::from_ref(&entry.target))
+}
+
+fn write_pending(root: &Path, mut list: Vec<PendingEntry>) -> Result<()> {
+    for entry in &mut list {
+        if entry.dismissed_at.is_some() {
+            entry.title = None;
+        }
+    }
+    list.sort_by(|a, b| a.target.cmp(&b.target));
+    let path = root.join(PENDING_FILE);
+    if list.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => crate::fsutil::sync_dir(root),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io_at(&path, e)),
+        };
+    }
+    crate::fsutil::write_json_atomic(&path, &list)
+}
+
+#[cfg(test)]
+mod tests;

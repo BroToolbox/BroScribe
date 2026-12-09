@@ -1,6 +1,6 @@
 //! `models pull`: download each pinned file into `<model>/.partial/` while
 //! hashing it, check the size and SHA-256, extract `.tar.bz2` archives, then
-//! move the files into place and write the `.verified` marker last. A local
+//! publish the complete directory with its `.verified` marker. A local
 //! mirror folder (`BROSCRIBE_MODEL_MIRROR`, files named by their URL's last
 //! segment) is used instead of the network when it holds the file. No file
 //! is read past its pinned size. One stop state, made when the pull starts,
@@ -10,13 +10,15 @@
 //! install, so a stopped pull removes what it staged and keeps the earlier
 //! install.
 
-use std::fs::{File, TryLockError};
-use std::io::{BufReader, BufWriter, Read};
+use std::collections::BTreeSet;
+use std::fs::{self, File, TryLockError};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use broscribe_core::fsutil::{create_dir_durable, json_bytes, sync_dir};
 use broscribe_core::{Error, Result};
 use broscribe_platform::profile_cleanup::{
     MODEL_PARTIAL_RECORD, ModelCleanup, ModelPartialEntries, clean_model,
@@ -25,8 +27,8 @@ use broscribe_platform::profile_cleanup::{
 use crate::execution::ExecutionContext;
 use crate::registry::{ModelEntry, ModelFile};
 use crate::store::{
-    Health, InstalledFile, ModelLock, ModelStore, PARTIAL_DIR, SourceHash, VerifiedMarker,
-    copy_hashing,
+    Health, InstalledFile, ModelLock, ModelStore, PARTIAL_DIR, SourceHash, VERIFIED_MARKER,
+    VerifiedMarker, copy_hashing, safe_model_path,
 };
 
 /// Local folder checked for a file before downloading it.
@@ -129,34 +131,41 @@ pub fn pull(
             entry.id
         )));
     }
+    let mut names = BTreeSet::new();
     for f in &entry.files {
         check_file_name(entry, f)?;
+        if !names.insert(f.file_name().to_ascii_lowercase()) {
+            return Err(Error::InvalidInput(format!(
+                "model {}: duplicate download name {}",
+                entry.id,
+                f.file_name()
+            )));
+        }
     }
     let store = ModelStore::new(data_dir);
     let dir = store.mutable_model_dir(&entry.id)?;
     let _lock = lock_model(&store, &entry.id, stop)?;
+    store.recover_replacement(&dir, &entry.id)?;
     if !opts.force && store.doctor(entry, false)? == Health::Installed {
         return Ok(PullOutcome::AlreadyInstalled);
     }
 
     let partial = dir.join(PARTIAL_DIR);
     clean_download(&dir, ModelCleanup::RestartDownload)?;
-    std::fs::create_dir_all(&partial).map_err(|e| Error::io_at(&partial, e))?;
+    create_dir_durable(&partial)?;
 
     // The last stop check: `install` replaces the earlier install.
-    let staged = stage(entry, &partial, opts, stop, progress, execution).and_then(|staged| {
-        stop.check()
-            .map_err(|e| Error::io(format!("installing model {}", entry.id), e))?;
-        Ok(staged)
-    });
-    let (files, record) = match staged {
-        Ok(files) => files,
-        Err(e) => {
-            let _ = clean_download(&dir, ModelCleanup::RestartDownload);
-            return Err(e);
-        }
-    };
-    install(&store, entry, &dir, &partial, files, record)?;
+    let staged =
+        stage(entry, &partial, opts, stop, progress, execution).and_then(|(files, record)| {
+            prepare_install(entry, &dir, &partial, files, record)?;
+            stop.check()
+                .map_err(|e| Error::io(format!("installing model {}", entry.id), e))
+        });
+    if let Err(e) = staged {
+        let _ = clean_download(&dir, ModelCleanup::RestartDownload);
+        return Err(e);
+    }
+    install(&store, &entry.id, &dir)?;
     Ok(PullOutcome::Installed)
 }
 
@@ -342,40 +351,15 @@ fn stage(
     Ok((installed, partial_entries))
 }
 
-/// Replaces the model folder's contents with the staged files, writing the
-/// marker last so an interrupted install reads as not installed.
-fn install(
-    store: &ModelStore,
+fn prepare_install(
     entry: &ModelEntry,
     dir: &Path,
     partial: &Path,
     files: Vec<InstalledFile>,
     mut record: ModelPartialEntries,
 ) -> Result<()> {
-    clean_download(dir, ModelCleanup::InstallDownload)?;
-    for item in read_dir(partial)? {
-        if item.file_name() == MODEL_PARTIAL_RECORD {
-            continue;
-        }
-        let from = item.path();
-        let name = item.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| Error::io_at(&from, std::io::ErrorKind::InvalidData.into()))?;
-        // Recorded before the rename so an interrupted install can claim
-        // the entry at the root once it has left staging.
-        record.moved.push(name.to_owned());
-        record.save(partial)?;
-        let to = dir.join(name);
-        if let Err(error) = std::fs::rename(&from, &to) {
-            // The entry is still staged: a later cleanup must not take a
-            // root file of that name for it.
-            record.moved.pop();
-            let _ = record.save(partial);
-            return Err(Error::io_at(&from, error));
-        }
-    }
-    store.mark_verified(&VerifiedMarker {
+    clean_download(dir, ModelCleanup::CheckInstall)?;
+    let marker = VerifiedMarker {
         id: entry.id.clone(),
         sources: entry
             .files
@@ -386,20 +370,39 @@ fn install(
             })
             .collect(),
         files,
-    })?;
-    let record = partial.join(MODEL_PARTIAL_RECORD);
-    std::fs::remove_file(&record).map_err(|error| Error::io_at(&record, error))?;
-    match std::fs::remove_dir(partial) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
-        Err(error) => Err(Error::io_at(partial, error)),
-    }
+    };
+    marker.check_inventory(entry)?;
+    record.files.push(VERIFIED_MARKER.into());
+    record.save(partial)?;
+    let path = partial.join(VERIFIED_MARKER);
+    let mut file = create(&path)?;
+    file.write_all(&json_bytes(&path, &marker)?)
+        .map_err(|e| Error::io_at(&path, e))?;
+    finish(file, &path)?;
+    sync_dir(partial)
 }
 
-fn read_dir(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
-    std::fs::read_dir(dir)
-        .and_then(|it| it.collect::<std::io::Result<Vec<_>>>())
-        .map_err(|e| Error::io_at(dir, e))
+fn install(store: &ModelStore, id: &str, dir: &Path) -> Result<()> {
+    let previous = store.previous_dir(id);
+    let parent = previous.parent().unwrap();
+    create_dir_durable(parent)?;
+    fs::rename(dir, &previous).map_err(|e| Error::io_at(dir, e))?;
+    sync_dir(parent)?;
+    sync_dir(store.root())?;
+    #[cfg(test)]
+    tests::install_boundary();
+    let staged = previous.join(PARTIAL_DIR);
+    if let Err(error) = fs::rename(&staged, dir) {
+        let _ = store.recover_replacement(dir, id);
+        return Err(Error::io_at(&staged, error));
+    }
+    sync_dir(store.root())?;
+    sync_dir(&previous)?;
+    let _ = fs::remove_file(dir.join(MODEL_PARTIAL_RECORD));
+    // The verified replacement is committed. A later pull or removal can
+    // finish cleanup if the former files are still open.
+    let _ = store.recover_replacement(dir, id);
+    Ok(())
 }
 
 fn clean_download(dir: &Path, mode: ModelCleanup) -> Result<()> {
@@ -413,6 +416,7 @@ fn check_file_name(entry: &ModelEntry, f: &ModelFile) -> Result<()> {
     let name = f.file_name();
     let ok = !name.is_empty()
         && !name.starts_with('.')
+        && safe_model_path(name)
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
@@ -427,7 +431,7 @@ fn check_file_name(entry: &ModelEntry, f: &ModelFile) -> Result<()> {
 }
 
 fn create(path: &Path) -> Result<BufWriter<File>> {
-    File::create(path)
+    File::create_new(path)
         .map(BufWriter::new)
         .map_err(|e| Error::io_at(path, e))
 }
@@ -435,7 +439,7 @@ fn create(path: &Path) -> Result<BufWriter<File>> {
 fn finish(w: BufWriter<File>, path: &Path) -> Result<()> {
     w.into_inner()
         .map_err(|e| e.into_error())
-        .and_then(|f| f.sync_all())
+        .and_then(|f| broscribe_core::fsutil::sync_file(&f))
         .map_err(|e| Error::io_at(path, e))
 }
 
@@ -558,20 +562,26 @@ fn extract_tar_bz2(
         if parts.is_empty() {
             continue;
         }
-        if parts[0].eq_ignore_ascii_case(MODEL_PARTIAL_RECORD) {
+        if [MODEL_PARTIAL_RECORD, PARTIAL_DIR, VERIFIED_MARKER]
+            .iter()
+            .any(|reserved| parts[0].eq_ignore_ascii_case(reserved))
+        {
             return Err(bad(format!(
                 "reserved model download path {}",
                 rel.display()
             )));
         }
         let name = parts.join("/");
+        if !safe_model_path(&name) {
+            return Err(bad(format!("unsafe path {}", rel.display())));
+        }
         if !entries.files.contains(&name) {
             entries.files.push(name.clone());
             entries.save(dest)?;
         }
         let target = parts.iter().fold(dest.to_path_buf(), |p, s| p.join(s));
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))?;
+            create_dir_durable(parent)?;
         }
         let mut w = create(&target)?;
         let reader = Stopping {
@@ -603,6 +613,13 @@ mod tests {
         /// Runs after each archive file is extracted on this thread: the
         /// barrier of the unpacking cancellation test.
         static ON_ENTRY: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+        static BEFORE_PUBLISH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn install_boundary() {
+        if let Some(hook) = BEFORE_PUBLISH.take() {
+            hook();
+        }
     }
 
     pub(super) fn entry_extracted() {
@@ -617,7 +634,7 @@ mod tests {
         ModelEntry {
             id: id.into(),
             display_name: None,
-            roles: vec![Role::Vad],
+            roles: Vec::new(),
             runtime: "onnx".into(),
             files,
             platforms: Vec::new(),
@@ -847,6 +864,128 @@ mod tests {
         file.archive = true;
         std::fs::write(mirror.join(file.file_name()), archive).unwrap();
         entry("tiny", vec![file])
+    }
+
+    #[test]
+    fn audit_rejects_duplicate_archive_destinations() {
+        let data = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let archive = tar_bz2("synthetic", &[("w.onnx", b"old"), ("w.onnx", b"new")]);
+        let model = archive_entry(mirror.path(), &archive);
+        let result = pull(
+            &model,
+            data.path(),
+            &opts(mirror.path()),
+            &mut |_, _| {},
+            &x(),
+        );
+        assert!(
+            result.is_err(),
+            "duplicate archive paths published: {result:?}"
+        );
+        assert_eq!(
+            ModelStore::new(data.path()).doctor(&model, true).unwrap(),
+            Health::Missing
+        );
+    }
+
+    #[test]
+    fn audit_missing_plain_inventory_needs_repair() {
+        let data = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        std::fs::write(mirror.path().join("w.onnx"), b"tiny").unwrap();
+        let model = entry("tiny", vec![plain("w.onnx", b"tiny")]);
+        let options = opts(mirror.path());
+        pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap();
+        let store = ModelStore::new(data.path());
+        let mut marker = store.read_marker(&model.id).unwrap().unwrap();
+        marker.files.clear();
+        store.mark_verified(&marker).unwrap();
+        std::fs::remove_file(store.model_dir(&model.id).unwrap().join("w.onnx")).unwrap();
+        for rehash in [false, true] {
+            assert!(matches!(
+                store.doctor(&model, rehash).unwrap(),
+                Health::Corrupt { .. }
+            ));
+        }
+        assert_eq!(
+            pull(&model, data.path(), &options, &mut |_, _| {}, &x()).unwrap(),
+            PullOutcome::Installed
+        );
+    }
+
+    #[test]
+    fn audit_archive_inventory_requires_runtime_files() {
+        let data = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let archive = tar_bz2(
+            "synthetic",
+            &[("model.onnx", b"model"), ("README", b"notes")],
+        );
+        let mut model = archive_entry(mirror.path(), &archive);
+        model.roles = vec![Role::Diarization];
+        model.files[0].path_in_archive_root = Some("synthetic".into());
+        pull(
+            &model,
+            data.path(),
+            &opts(mirror.path()),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap();
+        let store = ModelStore::new(data.path());
+        let intact = store.read_marker(&model.id).unwrap().unwrap();
+        for files in [
+            vec![],
+            vec![intact.files[1].clone()],
+            vec![intact.files[0].clone(); 2],
+        ] {
+            store
+                .mark_verified(&VerifiedMarker {
+                    files,
+                    ..intact.clone()
+                })
+                .unwrap();
+            assert!(matches!(
+                store.doctor(&model, true).unwrap(),
+                Health::Corrupt { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn audit_interrupted_reinstall_keeps_the_previous_model_available() {
+        let data = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let path = mirror.path().join("w.onnx");
+        let old = entry("tiny", vec![plain("w.onnx", b"old")]);
+        let new = entry("tiny", vec![plain("w.onnx", b"new")]);
+        let options = opts(mirror.path());
+        std::fs::write(&path, b"old").unwrap();
+        pull(&old, data.path(), &options, &mut |_, _| {}, &x()).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        BEFORE_PUBLISH.replace(Some(Box::new(|| panic!("interrupted before publication"))));
+        let interrupted =
+            std::panic::catch_unwind(|| pull(&new, data.path(), &options, &mut |_, _| {}, &x()));
+        assert!(interrupted.is_err());
+
+        let store = ModelStore::new(data.path());
+        assert!(!store.root().join(&old.id).exists());
+        assert_eq!(store.doctor(&old, true).unwrap(), Health::Installed);
+        assert_eq!(
+            std::fs::read(store.content_dir(&old).unwrap().join("w.onnx")).unwrap(),
+            b"old"
+        );
+        assert_eq!(
+            pull(&old, data.path(), &options, &mut |_, _| {}, &x()).unwrap(),
+            PullOutcome::AlreadyInstalled
+        );
+        assert_eq!(
+            pull(&new, data.path(), &options, &mut |_, _| {}, &x()).unwrap(),
+            PullOutcome::Installed
+        );
+        assert_eq!(store.doctor(&new, true).unwrap(), Health::Installed);
+        assert!(!store.previous_dir(&old.id).exists());
     }
 
     #[test]

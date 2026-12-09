@@ -1,6 +1,6 @@
 //! Synthetic tests at the daemon's CaptureEngine boundary.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use broscribe_capture::{
@@ -66,16 +66,20 @@ impl SystemAudioCapture for Source {
 #[derive(Default)]
 struct Preview {
     frames: Mutex<Vec<LiveFrame>>,
+    frames_changed: Condvar,
     notices: Mutex<Vec<CaptureNotice>>,
+    notices_changed: Condvar,
 }
 impl LiveSink for Preview {
     fn push(&self, frame: LiveFrame) {
         self.frames.lock().unwrap().push(frame);
+        self.frames_changed.notify_all();
     }
 }
 impl CaptureEvents for Preview {
     fn notice(&self, notice: CaptureNotice) {
         self.notices.lock().unwrap().push(notice);
+        self.notices_changed.notify_all();
     }
 }
 fn config(root: &std::path::Path) -> SessionConfig {
@@ -494,12 +498,31 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
         warnings(&preview).iter().any(|w| {
             matches!(
                 w,
-                CaptureWarning::TrackResumed { track: broscribe_ipc::Track::Mic, gap_s }
+                CaptureWarning::TrackResumed { track: broscribe_ipc::Track::Mic, gap_s, .. }
                     if *gap_s > 0.0
             )
         })
     });
-    assert_eq!(session.health().tracks[0].state, TrackState::Capturing);
+    let recovered = session.health();
+    assert_eq!(recovered.tracks[0].state, TrackState::Capturing);
+    let capture_warnings = warnings(&preview);
+    let failure_revisions: Vec<_> = capture_warnings
+        .iter()
+        .filter(|warning| mic_down(warning))
+        .map(|warning| warning.track_revision().expect("numbered track failure"))
+        .collect();
+    assert_eq!(failure_revisions, [1, 3]);
+    let recovery_revision = capture_warnings.iter().find_map(|warning| match warning {
+        CaptureWarning::TrackResumed {
+            track: broscribe_ipc::Track::Mic,
+            revision,
+            ..
+        } => *revision,
+        _ => None,
+    });
+    assert_eq!(recovery_revision, Some(5));
+    assert_eq!(recovered.tracks[0].revision, recovery_revision);
+    assert_eq!(recovered.tracks[1].revision, Some(0));
     assert_eq!(
         warnings(&preview).iter().filter(|w| mic_down(w)).count(),
         2,
@@ -724,6 +747,7 @@ impl SystemAudioCapture for HeldSystem {
     fn start(&self, sink: MicSink) -> Result<Box<dyn CaptureSession>> {
         let mut gate = self.gate.lock().unwrap();
         gate.entered = true;
+        self.changed.notify_all();
         drop(
             self.changed
                 .wait_while(gate, |gate| !gate.released)
@@ -871,9 +895,11 @@ fn a_slow_system_start_never_stalls_microphone_journaling() {
 /// admitted session, never to a pending or rejected start.
 #[test]
 fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing() {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
     struct HeldPreview {
-        entered: AtomicBool,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        entered: mpsc::SyncSender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
     }
     impl broscribe_platform::priority::ProcessPriority for HeldPreview {
         fn set_current_thread(
@@ -881,7 +907,7 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             class: broscribe_platform::priority::PriorityClass,
         ) -> Result<()> {
             if class == broscribe_platform::priority::PriorityClass::Utility {
-                self.entered.store(true, Ordering::Release);
+                let _ = self.entered.try_send(());
                 let _ = self.release.lock().unwrap().recv();
             }
             Ok(())
@@ -893,6 +919,31 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             Ok(())
         }
     }
+
+    // The writer checks disk space after publishing closed chunks. Seeing
+    // their manifest from the test thread alone could release the consumer
+    // before the third chunk reached the queue, avoiding the overflow.
+    struct Published(mpsc::SyncSender<()>);
+    impl broscribe_platform::SystemInfo for Published {
+        fn chip(&self) -> String {
+            String::new()
+        }
+        fn memory_bytes(&self) -> u64 {
+            0
+        }
+        fn free_disk_bytes(&self, dir: &std::path::Path) -> Result<u64> {
+            if journal::load_manifest(dir)
+                .is_ok_and(|m| m.mic.chunks.iter().filter(|c| c.frames.is_some()).count() >= 3)
+            {
+                let _ = self.0.try_send(());
+            }
+            Ok(100 << 30)
+        }
+        fn cpu_cores(&self) -> usize {
+            1
+        }
+    }
+
     for refuse in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mic = Arc::new(Source::default());
@@ -903,26 +954,37 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
         let preview = Arc::new(Preview::default());
         let system_release = Release(system.clone());
         // Dropping this sender also releases the worker on assertion failure.
-        let (preview_release, released) = std::sync::mpsc::channel();
+        let (preview_release, released) = mpsc::channel();
+        let (entered, preview_entered) = mpsc::sync_channel(1);
         let priority = Arc::new(HeldPreview {
-            entered: AtomicBool::new(false),
+            entered,
             release: Mutex::new(released),
         });
+        let (published, chunks_published) = mpsc::sync_channel(1);
         let recorder = Recorder::new(
             mic.clone(),
             system.clone(),
-            Arc::new(FakeSystemInfo::default()),
-            priority.clone(),
+            Arc::new(Published(published)),
+            priority,
         );
         let outputs = CaptureOutputs {
             live: preview.clone(),
             events: preview.clone(),
         };
         let cfg = config(root.path());
-        let start = std::thread::spawn(move || recorder.start(cfg, outputs));
-        wait_until("the system and preview workers held", || {
-            system.entered() && priority.entered.load(Ordering::Acquire)
+        let (outcome, started) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = outcome.send(recorder.start(cfg, outputs));
         });
+        preview_entered
+            .recv_timeout(TIMEOUT)
+            .expect("preview worker entered");
+        let (gate, _) = system
+            .changed
+            .wait_timeout_while(system.gate.lock().unwrap(), TIMEOUT, |gate| !gate.entered)
+            .unwrap();
+        assert!(gate.entered, "system start entered");
+        drop(gate);
         let first = Instant::now();
         // Sixteen seconds in 160 callbacks fits the recording queue, but
         // three closed chunks overflow the unchanged ten-second preview.
@@ -930,37 +992,64 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             mic.push(first + Duration::from_millis(100 * n), vec![0.25; 1_600]);
         }
         let dir = root.path().join("synthetic-session");
-        wait_until("three durable mic chunks", || {
-            journal::load_manifest(&dir)
-                .is_ok_and(|m| m.mic.chunks.iter().filter(|c| c.frames.is_some()).count() >= 3)
-        });
+        chunks_published
+            .recv_timeout(TIMEOUT)
+            .expect("three mic chunks queued for preview");
         drop(preview_release);
-        wait_until("the retained preview audio delivered", || {
-            live_samples(&preview, broscribe_ipc::Track::Mic).len() >= 160_000
-        });
-        assert!(!start.is_finished());
+        let mic_frames = |frames: &[LiveFrame]| {
+            frames
+                .iter()
+                .filter(|frame| frame.track == broscribe_ipc::Track::Mic)
+                .map(|frame| frame.samples.len())
+                .sum::<usize>()
+        };
+        let (frames, _) = preview
+            .frames_changed
+            .wait_timeout_while(preview.frames.lock().unwrap(), TIMEOUT, |frames| {
+                mic_frames(frames) < 160_000
+            })
+            .unwrap();
+        assert_eq!(
+            mic_frames(&frames),
+            160_000,
+            "the retained preview audio was delivered"
+        );
+        drop(frames);
+        assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert!(
             preview.notices.lock().unwrap().is_empty(),
             "a pending start publishes no event even when preview audio was dropped"
         );
         drop(system_release);
+        let outcome = started
+            .recv_timeout(TIMEOUT)
+            .expect("system start finished");
         if refuse {
-            assert!(start.join().unwrap().is_err());
+            assert!(outcome.is_err());
             assert!(!dir.exists());
             assert!(preview.notices.lock().unwrap().is_empty());
         } else {
-            let session = start.join().unwrap().unwrap();
-            wait_until("the admitted preview gap", || {
-                preview.notices.lock().unwrap().iter().any(|n| {
-                    matches!(
-                        n,
-                        CaptureNotice::PreviewGap {
-                            track: broscribe_ipc::Track::Mic,
-                            ..
-                        }
-                    )
+            let session = outcome.unwrap();
+            let mic_gap = |n: &CaptureNotice| {
+                matches!(
+                    n,
+                    CaptureNotice::PreviewGap {
+                        track: broscribe_ipc::Track::Mic,
+                        ..
+                    }
+                )
+            };
+            let (notices, _) = preview
+                .notices_changed
+                .wait_timeout_while(preview.notices.lock().unwrap(), TIMEOUT, |notices| {
+                    !notices.iter().any(mic_gap)
                 })
-            });
+                .unwrap();
+            assert!(
+                notices.iter().any(mic_gap),
+                "the admitted preview gap was delivered"
+            );
+            drop(notices);
             let stopped = session.stop().unwrap();
             let manifest = journal::load_manifest(&stopped.journal_dir).unwrap();
             assert_eq!(manifest.mic.dropped_frames, 0);
@@ -980,13 +1069,7 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|n| matches!(
-                        n,
-                        CaptureNotice::PreviewGap {
-                            track: broscribe_ipc::Track::Mic,
-                            ..
-                        }
-                    ))
+                    .filter(|n| mic_gap(n))
                     .count(),
                 1,
                 "the deferred gap is announced exactly once after admission"

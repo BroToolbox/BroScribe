@@ -12,7 +12,7 @@
 //! - **Order.** First seen, first listed, for the whole recording, so the
 //!   number keys **1–4** keep pointing at the same person while someone
 //!   speaks.
-//! - **Chip state.** "tap to confirm" when the target's suggestion is that
+//! - **Chip state.** "tap to accept" when the target's suggestion is that
 //!   person, else "named · N turns", "suggested · N turns", "known voice"
 //!   (stored voice samples) or "not heard yet".
 //! - **Tap.** Names the target turn, or confirms it when the target's
@@ -49,7 +49,7 @@ pub enum ChipSource {
 }
 
 impl ChipSource {
-    fn words(self) -> &'static str {
+    pub(super) fn words(self) -> &'static str {
         match self {
             ChipSource::Call => "seen in the call",
             ChipSource::Calendar => "invited",
@@ -133,7 +133,7 @@ impl DockPerson {
         )
     }
 
-    fn is(&self, person: &LivePerson) -> bool {
+    pub(super) fn is(&self, person: &LivePerson) -> bool {
         match &self.person_id {
             Some(id) => *id == person.person_id,
             None => same_name(&self.name, &person.name),
@@ -497,21 +497,16 @@ impl ChipState {
             }
         };
         match self {
-            ChipState::TapToConfirm => "tap to confirm".to_owned(),
+            ChipState::TapToConfirm => "tap to accept".to_owned(),
             ChipState::Named(n) => format!("named · {}", turns(n)),
             ChipState::Suggested(n) => format!("suggested · {}", turns(n)),
             ChipState::KnownVoice => "known voice".to_owned(),
             ChipState::NotHeard => "not heard yet".to_owned(),
         }
     }
-
-    /// Unconfirmed states are drawn dashed.
-    pub fn unconfirmed(self) -> bool {
-        matches!(self, ChipState::TapToConfirm | ChipState::Suggested(_))
-    }
 }
 
-fn suggested_person(turn: &LiveTurn) -> Option<&LivePerson> {
+pub(super) fn suggested_person(turn: &LiveTurn) -> Option<&LivePerson> {
     turn.suggestion
         .as_ref()
         .filter(|_| turn.status == LiveTurnStatus::Suggested)
@@ -556,32 +551,25 @@ pub struct Chip {
 }
 
 impl Chip {
-    /// The one line on the chip: first name and state.
-    pub fn line(&self) -> String {
-        format!("{} {}", self.person.first_name(), self.state.words())
-    }
-
     /// The accessible name: the full name, its sources, its state, what a
-    /// tap does and its key.
-    pub fn spoken(&self, target: Option<&LiveTurn>) -> String {
+    /// tap does and its key when those controls are available.
+    pub fn spoken(&self, target: Option<&LiveTurn>, key: Option<usize>) -> String {
         let sources: Vec<&str> = self.person.sources.iter().map(|s| s.words()).collect();
-        let action = match (self.state, target) {
-            (ChipState::TapToConfirm, Some(t)) => {
-                format!(
-                    "Confirms the suggestion on the turn at {}",
-                    format_clock(t.start_s)
-                )
-            }
-            (_, Some(t)) => format!("Names the turn at {}", format_clock(t.start_s)),
-            (_, None) => "Names the turn being spoken".to_owned(),
-        };
         let mut text = format!(
-            "{}, {}, {}. {action}",
+            "{}, {}, {}",
             self.person.name,
             sources.join(", "),
             self.state.words()
         );
-        if let Some(key) = self.key {
+        if let Some(turn) = target {
+            let action = if self.state == ChipState::TapToConfirm {
+                "Accepts the suggestion on the turn at"
+            } else {
+                "Names the turn at"
+            };
+            text.push_str(&format!(". {action} {}", format_clock(turn.start_s)));
+        }
+        if let Some(key) = key {
             text.push_str(&format!(". Key {}", key + 1));
         }
         text
@@ -899,27 +887,28 @@ mod tests {
         });
         // No target: plain counts.
         let people = stable_order(&mut Vec::new(), people);
-        let lines: Vec<String> = chips(people.clone(), &turns, None)
+        let chips_without_target = chips(people.clone(), &turns, None);
+        let names_and_states: Vec<_> = chips_without_target
             .iter()
-            .map(Chip::line)
+            .map(|chip| (chip.person.first_name(), chip.state))
             .collect();
         assert_eq!(
-            lines,
+            names_and_states,
             [
-                "Iris named · 3 turns",
-                "Noor not heard yet",
-                "Ben known voice",
-                "Tomás suggested · 2 turns"
+                ("Iris", ChipState::Named(3)),
+                ("Noor", ChipState::NotHeard),
+                ("Ben", ChipState::KnownVoice),
+                ("Tomás", ChipState::Suggested(2)),
             ]
         );
         // The turn being spoken suggests Tomás: his chip asks to confirm.
         let chips = chips(people, &turns, speaking_now(&turns));
         assert_eq!(chips[3].state, ChipState::TapToConfirm);
-        assert_eq!(chips[3].line(), "Tomás tap to confirm");
-        assert!(chips[3].state.unconfirmed());
+        assert_eq!(chips[3].person.first_name(), "Tomás");
+        assert_eq!(chips[3].state.words(), "tap to accept");
         assert_eq!(
-            chips[3].spoken(speaking_now(&turns)),
-            "Tomás Reyes, voice suggested, tap to confirm. Confirms the suggestion on the turn at 0:05. Key 4"
+            chips[3].spoken(speaking_now(&turns), chips[3].key),
+            "Tomás Reyes, voice suggested, tap to accept. Accepts the suggestion on the turn at 0:05. Key 4"
         );
     }
 

@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use broscribe_core::index::Index;
-use broscribe_core::schema::{self, Voiceprint, VoiceprintOrigin};
+use broscribe_core::schema::{self, Meeting, Voiceprint, VoiceprintOrigin};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId, ops, paths};
 use broscribe_models::SpeakerEmbedder;
 use broscribe_platform::DecoderChain;
@@ -46,6 +46,45 @@ pub fn reembed(
     lib: &Library,
     decoders: &DecoderChain,
     embedder: &dyn SpeakerEmbedder,
+) -> Result<ReembedReport> {
+    reembed_in(lib, decoders, embedder, None)
+}
+
+/// [`reembed`] for `meetings` only: their centroids and the voiceprints
+/// learned from them (enrollments are left to a library-wide pass). The
+/// retry of a manifest whose meetings use another model runs this.
+pub fn reembed_meetings(
+    lib: &Library,
+    decoders: &DecoderChain,
+    embedder: &dyn SpeakerEmbedder,
+    meetings: &BTreeSet<MeetingId>,
+) -> Result<ReembedReport> {
+    reembed_in(lib, decoders, embedder, Some(meetings))
+}
+
+/// Whether `meeting` has a recording track a re-embedding can decode: one
+/// that opens as a file (a deleted recording, a dangling link or a folder
+/// does not). A failure to look is an error.
+pub fn audio_to_reembed(lib: &Library, meeting: &Meeting) -> Result<bool> {
+    let dir = lib.meeting_dir(&meeting.id)?;
+    for source in meeting_tracks(meeting) {
+        let path = if source.path.is_absolute() {
+            source.path.clone()
+        } else {
+            dir.join(&source.path)
+        };
+        if broscribe_core::cleanup::openable_file(&path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn reembed_in(
+    lib: &Library,
+    decoders: &DecoderChain,
+    embedder: &dyn SpeakerEmbedder,
+    only: Option<&BTreeSet<MeetingId>>,
 ) -> Result<ReembedReport> {
     let model = embedder.model_id().to_owned();
     let mut report = ReembedReport {
@@ -92,7 +131,18 @@ pub fn reembed(
         }
     }
 
-    for dir in lib.list_meeting_dirs()? {
+    let dirs = match only {
+        Some(ids) => ids
+            .iter()
+            .map(|id| lib.meeting_dir(id))
+            .collect::<Result<Vec<_>>>()?,
+        None => lib.list_meeting_dirs()?,
+    };
+    if let Some(ids) = only {
+        enrollments.clear();
+        prints.retain(|meeting, _| ids.contains(meeting));
+    }
+    for dir in dirs {
         let meeting = lib.load_meeting_at(&dir)?;
         let speakers: Vec<SpeakerId> = meeting
             .speakers

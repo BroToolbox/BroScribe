@@ -96,7 +96,7 @@ impl SherpaProvider {
         let (entry, root) = self.installed(id, Role::Vad)?;
         let config = so::VadModelConfig {
             silero_vad: so::SileroVadModelConfig {
-                model: Some(model_path(entry, &root, "model", &[])?),
+                model: Some(model_path(entry, &root, MODEL)?),
                 threshold: f32_param(entry, "threshold", 0.5)?,
                 min_silence_duration: f32_param(entry, "min_silence_duration", 0.5)?,
                 min_speech_duration: f32_param(entry, "min_speech_duration", 0.25)?,
@@ -137,12 +137,7 @@ impl SherpaProvider {
         let config = so::OfflineSpeakerDiarizationConfig {
             segmentation: so::OfflineSpeakerSegmentationModelConfig {
                 pyannote: so::OfflineSpeakerSegmentationPyannoteModelConfig {
-                    model: Some(model_path(
-                        entry,
-                        &root,
-                        "segmentation",
-                        &["model.onnx", "model.int8.onnx"],
-                    )?),
+                    model: Some(model_path(entry, &root, SEGMENTATION)?),
                     ..Default::default()
                 },
                 num_threads,
@@ -150,7 +145,7 @@ impl SherpaProvider {
                 provider: Some(PROVIDER.into()),
             },
             embedding: so::SpeakerEmbeddingExtractorConfig {
-                model: Some(model_path(emb_entry, &emb_root, "model", &[])?),
+                model: Some(model_path(emb_entry, &emb_root, MODEL)?),
                 num_threads,
                 debug: false,
                 provider: Some(PROVIDER.into()),
@@ -192,7 +187,7 @@ impl SherpaProvider {
             })
             .transpose()?;
         let config = so::SpeakerEmbeddingExtractorConfig {
-            model: Some(model_path(entry, &root, "model", &[])?),
+            model: Some(model_path(entry, &root, MODEL)?),
             num_threads: threads(entry, DEFAULT_THREADS)?,
             debug: false,
             provider: Some(PROVIDER.into()),
@@ -216,7 +211,7 @@ impl SherpaProvider {
     /// greedy) and `num_threads`.
     pub fn load_whisper(&self, id: &str) -> Result<WhisperAsr> {
         let (entry, root) = self.installed_on(id, Role::Asr, whisper::RUNTIME)?;
-        let path = model_path(entry, &root, "model", &[])?;
+        let path = model_path(entry, &root, MODEL)?;
         let beam_size = i32_param(entry, "beam_size", whisper::DEFAULT_BEAM_SIZE)?.clamp(1, 16);
         WhisperAsr::load(
             id,
@@ -241,26 +236,11 @@ impl SherpaProvider {
 fn transducer(id: &str, entry: &ModelEntry, root: &Path) -> Result<SherpaAsr> {
     let mut config = so::OfflineRecognizerConfig::default();
     config.model_config.transducer = so::OfflineTransducerModelConfig {
-        encoder: Some(model_path(
-            entry,
-            root,
-            "encoder",
-            &["encoder.int8.onnx", "encoder.onnx"],
-        )?),
-        decoder: Some(model_path(
-            entry,
-            root,
-            "decoder",
-            &["decoder.int8.onnx", "decoder.onnx"],
-        )?),
-        joiner: Some(model_path(
-            entry,
-            root,
-            "joiner",
-            &["joiner.int8.onnx", "joiner.onnx"],
-        )?),
+        encoder: Some(model_path(entry, root, ENCODER)?),
+        decoder: Some(model_path(entry, root, DECODER)?),
+        joiner: Some(model_path(entry, root, JOINER)?),
     };
-    config.model_config.tokens = Some(model_path(entry, root, "tokens", &["tokens.txt"])?);
+    config.model_config.tokens = Some(model_path(entry, root, TOKENS)?);
     config.model_config.model_type = Some(
         entry
             .param_str("model_type")?
@@ -320,10 +300,39 @@ fn threads(entry: &ModelEntry, default: i64) -> Result<i32> {
     Ok(i32_param(entry, "num_threads", default)?.clamp(1, 64))
 }
 
-/// The file named by parameter `key`, else the first existing default, else
-/// (no defaults) the entry's single-file downloads; relative to `root`.
-fn model_path(entry: &ModelEntry, root: &Path, key: &str, defaults: &[&str]) -> Result<String> {
-    let names: Vec<&str> = match entry.param_str(key)? {
+type ModelPath = (&'static str, &'static [&'static str]);
+const MODEL: ModelPath = ("model", &[]);
+const SEGMENTATION: ModelPath = ("segmentation", &["model.onnx", "model.int8.onnx"]);
+const ENCODER: ModelPath = ("encoder", &["encoder.int8.onnx", "encoder.onnx"]);
+const DECODER: ModelPath = ("decoder", &["decoder.int8.onnx", "decoder.onnx"]);
+const JOINER: ModelPath = ("joiner", &["joiner.int8.onnx", "joiner.onnx"]);
+const TOKENS: ModelPath = ("tokens", &["tokens.txt"]);
+
+pub(crate) fn check_archive_files(
+    entry: &ModelEntry,
+    contains: impl Fn(&str) -> bool,
+) -> Result<()> {
+    for role in &entry.roles {
+        let required: &[ModelPath] = match (entry.runtime.as_str(), role) {
+            ("onnx", Role::Asr | Role::Live) => &[ENCODER, DECODER, JOINER, TOKENS],
+            ("onnx", Role::Diarization) => &[SEGMENTATION],
+            ("onnx", Role::Vad | Role::SpeakerEmbedding) | ("whisper", Role::Asr) => &[MODEL],
+            _ => continue,
+        };
+        for &path in required {
+            if !model_names(entry, path)?.into_iter().any(&contains) {
+                return Err(Error::ModelMissing(format!(
+                    "model {}: archive inventory is missing {}",
+                    entry.id, path.0
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn model_names(entry: &ModelEntry, (key, defaults): ModelPath) -> Result<Vec<&str>> {
+    Ok(match entry.param_str(key)? {
         Some(name) => vec![name],
         None if !defaults.is_empty() => defaults.to_vec(),
         None => entry
@@ -332,7 +341,12 @@ fn model_path(entry: &ModelEntry, root: &Path, key: &str, defaults: &[&str]) -> 
             .filter(|f| !f.archive)
             .map(|f| f.file_name())
             .collect(),
-    };
+    })
+}
+
+/// The file named by the parameter or defaults, relative to `root`.
+fn model_path(entry: &ModelEntry, root: &Path, spec: ModelPath) -> Result<String> {
+    let names = model_names(entry, spec)?;
     let path = names
         .iter()
         .map(|n| root.join(n))

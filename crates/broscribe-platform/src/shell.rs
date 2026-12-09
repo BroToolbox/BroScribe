@@ -17,6 +17,7 @@
 //! [`HANDOFF_DONE`] once the running app has handled the request, anything
 //! else (or nothing) when it couldn't.
 
+use std::borrow::Cow;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -39,8 +40,8 @@ pub enum HandoffRequest {
 
 impl HandoffRequest {
     /// The request's line on the wire, without its newline.
-    pub fn word(self) -> &'static str {
-        match self {
+    pub fn word(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Show => "show",
             Self::NotificationStatus => "notification-status",
             Self::RequestNotifications => "request-notifications",
@@ -49,8 +50,8 @@ impl HandoffRequest {
             Self::LibrarySwitchStatus => "library-switch-status",
             Self::LibraryApplied => "library-applied",
             Self::ReloadLibrary => "reload-library",
-            Self::Dock(command) => command.word(),
-        }
+            Self::Dock(command) => return command.word(),
+        })
     }
 
     /// The request a line names; `None` for anything else.
@@ -69,34 +70,58 @@ impl HandoffRequest {
     }
 }
 
-/// A Dock or jump-list action. Words stay stable as the menu changes.
+/// A Dock or jump-list action. Recording links carry the generation of
+/// the recording state that produced them, even across a process handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockCommand {
-    StartRecording,
-    StopRecording,
+    StartRecording(u64),
+    StopRecording(u64),
+    /// An older installed task carried only a command word.
+    RefreshRecordingMenu,
     ShowRecordingControls,
     ReviewQueue,
 }
 
 impl DockCommand {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::StartRecording => "record-start",
-            Self::StopRecording => "record-stop",
+    pub fn word(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Self::StartRecording(generation) => return recording_link("record-start", generation),
+            Self::StopRecording(generation) => return recording_link("record-stop", generation),
+            Self::RefreshRecordingMenu => "refresh-recording-menu",
             Self::ShowRecordingControls => "recording-controls",
             Self::ReviewQueue => "review-queue",
-        }
+        })
     }
 
     pub fn parse(word: &str) -> Option<Self> {
         Some(match word {
-            "record-start" => Self::StartRecording,
-            "record-stop" => Self::StopRecording,
+            "record-start" | "record-stop" | "refresh-recording-menu" => Self::RefreshRecordingMenu,
             "recording-controls" => Self::ShowRecordingControls,
             "review-queue" => Self::ReviewQueue,
-            _ => return None,
+            _ => {
+                let (command, generation) = word.split_once(':')?;
+                let generation = parse_recording_generation(generation)?;
+                match command {
+                    "record-start" => Self::StartRecording(generation),
+                    "record-stop" => Self::StopRecording(generation),
+                    _ => return None,
+                }
+            }
         })
     }
+}
+
+/// The same fixed-width generation goes across the status click bridge and
+/// the single-instance channel. The token carries no meeting or session text.
+pub fn recording_link(command: &str, generation: u64) -> Cow<'static, str> {
+    Cow::Owned(format!("{command}:{generation:016x}"))
+}
+
+pub fn parse_recording_generation(word: &str) -> Option<u64> {
+    if word.len() != 16 || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(word, 16).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

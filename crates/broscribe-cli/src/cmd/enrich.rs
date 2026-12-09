@@ -25,15 +25,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use broscribe_core::config::{Config, validate_model_name};
+use broscribe_core::confirmation::{self, Preview};
 use broscribe_core::index::Index;
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Library, MeetingId, Result, ops};
 use broscribe_models::llm::ProviderRegistry;
 use broscribe_pipeline::Env;
 use broscribe_pipeline::enrich::{
-    EnrichOutcome, InteractiveEnrich, auto_enrich_applies, enqueue_enrich, enqueue_enrich_request,
-    enqueue_requested_enrich, llm_provider_ids, run_enrich_interactive,
+    EnrichOutcome, InteractiveEnrich, SUMMARY_ALREADY_EXISTS, auto_enrich_applies, enqueue_enrich,
+    enqueue_enrich_request, enqueue_requested_enrich, llm_confirmation, run_enrich_interactive,
 };
+use broscribe_pipeline::retention::PublicationConfirmation;
 use serde_json::{Value, json};
 
 use super::{confirm_on_terminal, meeting_id};
@@ -110,16 +113,30 @@ fn has_input(meeting: &Meeting) -> bool {
 }
 
 /// Meetings with transcript or user context and no current enrichment.
-fn meetings_to_enrich(lib: &Library) -> Result<Vec<MeetingId>> {
-    let mut ids = Vec::new();
-    for id in Index::open_readonly(lib.root())?.meeting_ids()? {
-        let m = lib.load_meeting(&id)?;
-        let needs = m.enrichment.is_none() || ops::enrichment_is_stale(&m);
-        if needs && has_input(&m) {
-            ids.push(id);
+fn meetings_to_enrich(lib: &Library, missing_only: bool) -> Result<Vec<TranscriptRevision>> {
+    let mut revisions = Vec::new();
+    if missing_only {
+        // Scan the authoritative files for both preview and execution. A
+        // preview must not use Index::open_readonly, which can migrate.
+        for dir in lib.list_meeting_dirs()? {
+            let meeting = lib.load_meeting_at(&dir)?;
+            if meeting.enrichment.is_none() && has_input(&meeting) {
+                revisions.push(TranscriptRevision::capture(&meeting)?);
+            }
+        }
+        revisions.sort_by(|a, b| a.meeting().cmp(b.meeting()));
+        revisions.dedup_by(|a, b| a.meeting() == b.meeting());
+    } else {
+        for id in Index::open_readonly(lib.root())?.meeting_ids()? {
+            let meeting = lib.load_meeting(&id)?;
+            if (meeting.enrichment.is_none() || ops::enrichment_is_stale(&meeting))
+                && has_input(&meeting)
+            {
+                revisions.push(TranscriptRevision::capture(&meeting)?);
+            }
         }
     }
-    Ok(ids)
+    Ok(revisions)
 }
 
 /// Selects completed entries of this manifest only, including resumed
@@ -128,7 +145,7 @@ fn meetings_to_enrich(lib: &Library) -> Result<Vec<MeetingId>> {
 pub(super) fn unenriched_manifest_meetings(
     lib: &Library,
     manifest: &broscribe_pipeline::manifest::Manifest,
-) -> Result<Vec<MeetingId>> {
+) -> Result<Vec<TranscriptRevision>> {
     let mut meetings = Vec::new();
     for dir in lib.list_meeting_dirs()? {
         let m = lib.load_meeting_at(&dir)?;
@@ -139,7 +156,7 @@ pub(super) fn unenriched_manifest_meetings(
             meetings.push(m);
         }
     }
-    let mut ids = Vec::new();
+    let mut revisions: Vec<TranscriptRevision> = Vec::new();
     for entry in &manifest.meetings {
         let path = entry
             .audio_path
@@ -179,12 +196,12 @@ pub(super) fn unenriched_manifest_meetings(
                         .as_ref()
                         .is_some_and(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == path)
             };
-            if matches && !ids.contains(&m.id) {
-                ids.push(m.id.clone());
+            if matches && !revisions.iter().any(|rev| rev.meeting() == &m.id) {
+                revisions.push(TranscriptRevision::capture(m)?);
             }
         }
     }
-    Ok(ids)
+    Ok(revisions)
 }
 
 fn outcome_line(o: &EnrichOutcome) -> String {
@@ -223,6 +240,7 @@ struct Batch {
     done: Vec<EnrichOutcome>,
     /// `{meeting_id, job_id}`: a worker claimed the job first.
     queued: Vec<Value>,
+    skipped_existing: usize,
     /// `{meeting_id, code, message}` (`--all` only; one meeting fails the
     /// command instead).
     failed: Vec<Value>,
@@ -260,13 +278,28 @@ fn enrich_each(
         match run_one(id) {
             // Published under the job's lease: durable even when the
             // interruption came during the run.
-            Ok(InteractiveEnrich::Ran(o)) => batch.done.push(o),
+            Ok(InteractiveEnrich::Ran(o)) => batch.done.push(*o),
             Ok(InteractiveEnrich::Queued(job)) => {
                 batch
                     .queued
                     .push(json!({ "meeting_id": id, "job_id": job }));
             }
-            Err(e) if !all => return Err(e),
+            Err(e)
+                if !all
+                    || (e.code() == confirmation::CHANGED_CODE
+                        && batch.done.is_empty()
+                        && batch.queued.is_empty()) =>
+            {
+                return Err(e);
+            }
+            Err(e) if e.code() == confirmation::CHANGED_CODE => {
+                batch
+                    .failed
+                    .push(json!({ "meeting_id": id, "code": e.code(), "message": e.to_string() }));
+                batch.not_started.extend_from_slice(&ids[i + 1..]);
+                break;
+            }
+            Err(e) if e.code() == SUMMARY_ALREADY_EXISTS => batch.skipped_existing += 1,
             Err(e) if cancelled.load(Ordering::SeqCst) => {
                 batch.interrupted = Some(json!({
                     "meeting_id": id, "code": e.code(), "message": e.to_string()
@@ -282,6 +315,56 @@ fn enrich_each(
     Ok(batch)
 }
 
+fn summary_destinations(
+    ctx: &Ctx<'_>,
+    config: &Config,
+    a: &EnrichArgs,
+    expected: Option<&str>,
+) -> Result<Preview<Vec<String>>> {
+    use broscribe_models::outbound::llm_preview;
+    confirmation::admit(expected, || {
+        let registry = ProviderRegistry::load(ctx.data_dir())?;
+        llm_preview(config, &registry, a.provider.as_deref()).map_err(|error| {
+            if expected.is_some() {
+                confirmation::changed()
+            } else {
+                error
+            }
+        })
+    })
+}
+
+fn bulk_preview(
+    ctx: &Ctx<'_>,
+    lib: &Library,
+    config: &Config,
+    a: &EnrichArgs,
+    revisions: &[TranscriptRevision],
+) -> Result<Preview<Value>> {
+    let count = revisions.len();
+    let mut report = json!({ "dry_run": true, "meetings": count });
+    if count > 0 {
+        match summary_destinations(ctx, config, a, None) {
+            Ok(preview) => {
+                report["summary_providers"] = json!(preview.label);
+                report["provider_confirmation"] = json!(preview.token);
+            }
+            Err(error) => report["summary_provider_issue"] = json!(error.to_string()),
+        }
+        let ids: Vec<_> = revisions
+            .iter()
+            .map(|revision| revision.meeting().clone())
+            .collect();
+        report["after_save"] = super::after_identity_preview(ctx, lib, config, &ids)?;
+    }
+    super::maintenance_preview(
+        lib,
+        "bulk-summary",
+        report,
+        &(revisions, &a.provider, &a.model),
+    )
+}
+
 pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     if let Some(m) = &a.model {
         validate_model_name(m)?;
@@ -294,36 +377,121 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     if a.queue {
-        return queue(ctx, &lib, &config, &a, instructions.as_deref());
+        return queue(ctx, &lib, &a, instructions.as_deref());
     }
-    let ids = match (&a.meeting, a.all) {
-        (Some(m), false) => vec![meeting_id(m)?],
-        (None, true) => meetings_to_enrich(&lib)?,
-        _ => {
-            return Err(Error::InvalidInput("give one meeting ID or --all".into()));
-        }
+    let select_revisions = || match (&a.meeting, a.all) {
+        (Some(m), false) => Ok(vec![TranscriptRevision::capture(
+            &lib.load_meeting(&meeting_id(m)?)?,
+        )?]),
+        (None, true) => meetings_to_enrich(&lib, a.missing_only),
+        _ => Err(Error::InvalidInput("give one meeting ID or --all".into())),
     };
-    // Nothing goes anywhere without consent; each run checks it again.
-    let registry = ProviderRegistry::load(ctx.data_dir())?;
-    let names = llm_provider_ids(&config, &registry, a.provider.as_deref())?;
+    if a.dry_run {
+        let revisions = select_revisions()?;
+        let count = revisions.len();
+        let value = super::preview_value(bulk_preview(ctx, &lib, &config, &a, &revisions)?);
+        return ctx.emit(value, |out| {
+            writeln!(out, "{count} meeting(s) would be summarised.")
+        });
+    }
+    let (config, revisions, destinations, search) = if let Some(expected) = &a.expect_preview {
+        lib.admit(|| {
+            ctx.check_request_cancelled()?;
+            let config = ctx.config()?;
+            let revisions = select_revisions()?;
+            let shown = confirmation::admit(Some(expected.as_str()), || {
+                bulk_preview(ctx, &lib, &config, &a, &revisions)
+            })?
+            .label;
+            let number = revisions.len();
+            let destinations = if number == 0 {
+                None
+            } else {
+                let token = shown["provider_confirmation"]
+                    .as_str()
+                    .ok_or_else(confirmation::changed)?;
+                if a.expect_providers
+                    .as_deref()
+                    .is_some_and(|expected| expected != token)
+                {
+                    return Err(confirmation::changed());
+                }
+                Some(Preview {
+                    label: serde_json::from_value(shown["summary_providers"].clone())
+                        .map_err(|_| confirmation::changed())?,
+                    token: token.to_owned(),
+                })
+            };
+            let search = &shown["after_save"];
+            if a.expect_search
+                .as_deref()
+                .is_some_and(|expected| search["search_confirmation"].as_str() != Some(expected))
+            {
+                return Err(confirmation::changed());
+            }
+            Ok((config, revisions, destinations, search.clone()))
+        })?
+    } else if a.expect_search.is_some() || a.expect_providers.is_some() {
+        lib.admit(|| {
+            ctx.check_request_cancelled()?;
+            let config = ctx.config()?;
+            let revisions = select_revisions()?;
+            let destinations =
+                summary_destinations(ctx, &config, &a, a.expect_providers.as_deref())?;
+            let search = confirmation::admit(a.expect_search.as_deref(), || {
+                broscribe_pipeline::vectors::search_preview(&config, ctx.data_dir())
+            })?;
+            let search = json!({
+                "remote_search_provider": search.label,
+                "search_confirmation": search.token,
+            });
+            Ok((config, revisions, Some(destinations), search))
+        })?
+    } else {
+        let revisions = select_revisions()?;
+        let destinations = summary_destinations(ctx, &config, &a, None)?;
+        let search = super::search_preview(ctx, &config)?;
+        (config, revisions, Some(destinations), search)
+    };
+    let ids: Vec<_> = revisions
+        .iter()
+        .map(|revision| revision.meeting().clone())
+        .collect();
     if a.all && !ids.is_empty() && !a.yes {
+        let search = search["remote_search_provider"]
+            .as_str()
+            .map_or_else(String::new, |name| {
+                format!(" Missing search vectors can send transcript excerpts to {name}.")
+            });
+        let names = destinations
+            .as_ref()
+            .map_or_else(String::new, |shown| shown.label.join(", "));
         let question = format!(
-            "Send the transcripts of {} meeting(s) to {}? [y/N]",
+            "Send the transcripts of {} meeting(s) to {names}?{search} [y/N]",
             ids.len(),
-            names.join(", ")
         );
         let interactive = !ctx.json && std::io::stdin().is_terminal();
         if !interactive {
             return Err(Error::InvalidInput(format!(
-                "enrich --all would send {} meeting(s) to {}; add --yes to confirm",
+                "enrich --all would send {} meeting(s) to {names}; add --yes to confirm",
                 ids.len(),
-                names.join(", ")
             )));
         }
         if !confirm_on_terminal(ctx, &question)? {
             return Err(Error::InvalidInput("nothing was enriched".into()));
         }
     }
+    let expected_search = a.expect_search.as_deref().or_else(|| {
+        (a.expect_preview.is_some() || (a.all && !a.yes))
+            .then(|| search["search_confirmation"].as_str())
+            .flatten()
+    });
+    let retention = search["retention"]["preview_confirmation"]
+        .as_str()
+        .map(|token| PublicationConfirmation {
+            scope: ids.clone(),
+            token: token.to_owned(),
+        });
     let cancelled = Arc::new(AtomicBool::new(false));
     if !ids.is_empty() {
         watch_interrupts(
@@ -332,26 +500,37 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
             ctx.background_notes(),
         );
     }
+    let revisions_by_meeting: std::collections::HashMap<_, _> =
+        revisions.iter().map(|rev| (rev.meeting(), rev)).collect();
     let batch = enrich_each(&ids, a.all, &cancelled, |id| {
-        // Consent is read again from the config file for each meeting: a
-        // provider disabled meanwhile receives nothing more.
+        let provider_token = a
+            .expect_providers
+            .as_deref()
+            .or_else(|| destinations.as_ref().map(|shown| shown.token.as_str()));
         run_enrich_interactive(
             &env(ctx, &lib, &config),
             ctx.data_dir(),
             ctx.deps.secrets.as_ref(),
-            id,
+            revisions_by_meeting[id],
             a.provider.as_deref(),
             a.model.as_deref(),
             instructions.as_deref(),
             &cancelled,
+            a.missing_only,
+            provider_token,
+            retention.as_ref(),
+            || check_summary_admission(ctx, &a, expected_search, provider_token).map(drop),
         )
     })?;
     // Follow-ups of what was saved, interrupted or not (a second Ctrl-C
     // still quits at once).
-    let changed: Vec<MeetingId> = batch.done.iter().map(|o| o.meeting_id.clone()).collect();
-    if !changed.is_empty() {
-        super::after_identity(ctx, &lib, &config, Some(&changed));
-    }
+    let publications: Vec<_> = batch
+        .done
+        .iter()
+        .filter_map(|outcome| outcome.publication.clone())
+        .collect();
+    let retention_result =
+        super::retain_confirmed_publications(ctx, &lib, &publications, retention.as_ref());
     if !a.all
         && let [only] = batch.queued.as_slice()
     {
@@ -372,6 +551,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
         "enriched": to_value(&batch.done)?,
         "failed": batch.failed,
     });
+    if let Some(result) = retention_result {
+        value["retention"] = result;
+    }
+    if a.missing_only {
+        value["skipped_existing"] = json!(batch.skipped_existing);
+    }
     if a.all {
         value["queued"] = json!(batch.queued);
         value["interrupted"] = batch.interrupted.clone().unwrap_or(Value::Null);
@@ -397,6 +582,13 @@ fn write_batch(out: &mut dyn std::io::Write, none: bool, b: &Batch) -> std::io::
             "Left to the background worker {}: job {}",
             q["meeting_id"].as_str().unwrap_or_default(),
             q["job_id"].as_str().unwrap_or_default()
+        )?;
+    }
+    if b.skipped_existing > 0 {
+        writeln!(
+            out,
+            "Skipped {} meeting(s) that already have a summary.",
+            b.skipped_existing
         )?;
     }
     for f in &b.failed {
@@ -431,10 +623,23 @@ fn write_batch(out: &mut dyn std::io::Write, none: bool, b: &Batch) -> std::io::
 /// job for the background worker and wakes it. `library_busy` while one
 /// is queued or running. No provider is opened here; the worker checks
 /// consent again when it starts.
+fn check_summary_admission(
+    ctx: &Ctx<'_>,
+    a: &EnrichArgs,
+    search: Option<&str>,
+    providers: Option<&str>,
+) -> Result<String> {
+    ctx.check_request_cancelled()?;
+    let config = ctx.config()?;
+    if let Some(search) = search {
+        broscribe_pipeline::vectors::admit_search(&config, ctx.data_dir(), Some(search))?;
+    }
+    Ok(summary_destinations(ctx, &config, a, providers)?.token)
+}
+
 fn queue(
     ctx: &mut Ctx<'_>,
     lib: &Library,
-    config: &Config,
     a: &EnrichArgs,
     instructions: Option<&str>,
 ) -> Result<()> {
@@ -443,26 +648,35 @@ fn queue(
             .as_deref()
             .ok_or_else(|| Error::InvalidInput("--queue needs one meeting ID".into()))?,
     )?;
-    let registry = ProviderRegistry::load(ctx.data_dir())?;
-    llm_provider_ids(config, &registry, a.provider.as_deref())?;
-    let (job, baseline, run) = lib.write(|tx| {
-        let baseline = tx
-            .library()
-            .load_meeting(&id)?
-            .enrichment
-            .map(|result| result.created_at);
-        let job = enqueue_enrich_request(
-            tx,
-            &id,
-            a.provider.as_deref(),
-            a.model.as_deref(),
-            instructions,
-        )?;
-        let run = broscribe_core::queue::Queue::open(tx.root())?
-            .get(&job)?
-            .generation_run;
-        Ok((job, baseline, run))
-    })?;
+    let (job, baseline, run) = lib.write_admitted(
+        || {
+            check_summary_admission(
+                ctx,
+                a,
+                a.expect_search.as_deref(),
+                a.expect_providers.as_deref(),
+            )
+        },
+        |tx, confirmation| {
+            let baseline = tx
+                .library()
+                .load_meeting(&id)?
+                .enrichment
+                .map(|result| result.created_at);
+            let job = enqueue_enrich_request(
+                tx,
+                &id,
+                a.provider.as_deref(),
+                a.model.as_deref(),
+                instructions,
+                Some(&confirmation),
+            )?;
+            let run = broscribe_core::queue::Queue::open(tx.root())?
+                .get(&job)?
+                .generation_run;
+            Ok((job, baseline, run))
+        },
+    )?;
     if let Err(e) = super::kick_agent(ctx) {
         ctx.note(format!(
             "note: enrichment queued but the agent could not be notified: {e}"
@@ -525,37 +739,63 @@ pub(super) fn queue_after_import(
     ctx: &mut Ctx<'_>,
     lib: &Library,
     config: &Config,
-    ids: &[MeetingId],
-    requested: bool,
+    revisions: &[TranscriptRevision],
+    requested_confirmation: Option<&str>,
+    missing_or_stale: bool,
 ) -> Value {
-    if ids.is_empty() {
+    if revisions.is_empty() {
         return Value::Null;
     }
-    if !requested {
-        match ProviderRegistry::load(ctx.data_dir()) {
-            Ok(reg) if auto_enrich_applies(config, &reg) => {}
-            Ok(_) => return Value::Null,
-            Err(e) => {
-                ctx.note(format!("note: enrichment not queued: {e}"));
-                return Value::Null;
+    let automatic_confirmation;
+    let confirmation = match requested_confirmation {
+        Some(confirmed) => confirmed,
+        None => {
+            let confirmation = ProviderRegistry::load(ctx.data_dir()).and_then(|registry| {
+                if auto_enrich_applies(config, &registry) {
+                    llm_confirmation(config, &registry, None).map(|(_, token)| Some(token))
+                } else {
+                    Ok(None)
+                }
+            });
+            match confirmation {
+                Ok(Some(confirmed)) => {
+                    automatic_confirmation = confirmed;
+                    &automatic_confirmation
+                }
+                Ok(None) => return Value::Null,
+                Err(e) => {
+                    ctx.note(format!("note: enrichment not queued: {e}"));
+                    return Value::Null;
+                }
             }
         }
-    }
+    };
     // Queue writes are durable files: one refused meeting cannot roll back
     // the earlier ones. Keep their outcomes even if the transaction fails.
     let mut jobs = Vec::new();
     let mut failed = Vec::new();
     let error = lib
         .write(|tx| {
-            for id in ids {
-                let result = if requested {
-                    enqueue_requested_enrich(tx, id)
-                } else {
-                    enqueue_enrich(tx, id)
-                };
+            for revision in revisions {
+                let result = (|| {
+                    if missing_or_stale {
+                        let current = revision.require_current(tx)?;
+                        if !has_input(&current)
+                            || (current.enrichment.is_some() && !ops::enrichment_is_stale(&current))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if requested_confirmation.is_some() {
+                        enqueue_requested_enrich(tx, revision, Some(confirmation)).map(Some)
+                    } else {
+                        enqueue_enrich(tx, revision, Some(confirmation)).map(Some)
+                    }
+                })();
                 match result {
-                    Ok(job) => jobs.push(job),
-                    Err(error) => failed.push((id, error)),
+                    Ok(Some(job)) => jobs.push(job),
+                    Ok(None) => {}
+                    Err(error) => failed.push((revision.meeting(), error)),
                 }
             }
             Ok(())
@@ -593,6 +833,7 @@ mod tests {
 
     fn outcome(id: &str, needs_review: Vec<String>) -> EnrichOutcome {
         EnrichOutcome {
+            publication: None,
             meeting_id: MeetingId::parse(id).unwrap(),
             provider: "fake".into(),
             model: None,
@@ -635,6 +876,52 @@ mod tests {
     }
 
     #[test]
+    fn missing_only_reads_files_and_leaves_existing_summaries_out() {
+        use broscribe_core::schema::{Note, Source, now};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open(tmp.path()).unwrap();
+        let mk = |id: &str, summarised: bool, note: bool| {
+            let mut meeting = Meeting::new(MeetingId::parse(id).unwrap(), Source::Import, now());
+            if note {
+                meeting.notes.push(Note {
+                    at_s: 0.,
+                    text: "Synthetic notes".into(),
+                });
+            }
+            if summarised {
+                meeting.enrichment = Some(
+                    serde_json::from_value(json!({
+                        "provider": "synthetic",
+                        "created_at": now(),
+                        "summary": "A synthetic summary",
+                        "stale": true
+                    }))
+                    .unwrap(),
+                );
+            }
+            library
+                .write(|tx| {
+                    tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap();
+            meeting.id
+        };
+        let expected = mk("m-0000a1", false, true);
+        mk("m-0000a2", true, true);
+        mk("m-0000a3", false, false);
+        let index = Index::path(library.root());
+        std::fs::remove_dir_all(library.root().join(broscribe_core::paths::INDEX_DIR)).unwrap();
+        assert!(!index.exists());
+        assert_eq!(
+            meetings_to_enrich(&library, true).unwrap()[0].meeting(),
+            &expected
+        );
+        assert!(!index.exists(), "the preview must not create an index");
+    }
+
+    #[test]
     fn interrupted_all_keeps_what_was_saved_and_names_the_rest() {
         let all = ids(&["m-0000a1", "m-0000a2", "m-0000a3", "m-0000a4"]);
         let cancelled = AtomicBool::new(false);
@@ -642,7 +929,10 @@ mod tests {
         let batch = enrich_each(&all, true, &cancelled, |id| {
             calls.push(id.clone());
             match id.as_str() {
-                "m-0000a1" => Ok(InteractiveEnrich::Ran(outcome("m-0000a1", Vec::new()))),
+                "m-0000a1" => Ok(InteractiveEnrich::Ran(Box::new(outcome(
+                    "m-0000a1",
+                    Vec::new(),
+                )))),
                 // Ctrl-C arrives during the second run, which saves nothing.
                 _ => {
                     cancelled.store(true, Ordering::SeqCst);
@@ -678,7 +968,10 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let batch = enrich_each(&all, true, &cancelled, |id| {
             cancelled.store(true, Ordering::SeqCst);
-            Ok(InteractiveEnrich::Ran(outcome(id.as_str(), Vec::new())))
+            Ok(InteractiveEnrich::Ran(Box::new(outcome(
+                id.as_str(),
+                Vec::new(),
+            ))))
         })
         .unwrap();
         assert!(!batch.stopped());
@@ -691,7 +984,10 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let batch = enrich_each(&all, true, &cancelled, |id| match id.as_str() {
             "m-0000a1" => Err(Error::ConsentRequired("fake".into())),
-            _ => Ok(InteractiveEnrich::Ran(outcome("m-0000a2", Vec::new()))),
+            _ => Ok(InteractiveEnrich::Ran(Box::new(outcome(
+                "m-0000a2",
+                Vec::new(),
+            )))),
         })
         .unwrap();
         assert_eq!(batch.failed.len(), 1);

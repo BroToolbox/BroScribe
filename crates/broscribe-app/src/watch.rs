@@ -13,8 +13,10 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use broscribe_core::Result;
+use broscribe_core::cleanup::PENDING_FILE;
 use broscribe_core::paths::{INDEX_DIR, PEOPLE_DIR, QUEUE_DIR};
+use broscribe_core::queue::JOB_JSON;
+use broscribe_core::{Result, activity::CleanupReceipt};
 use broscribe_platform::{LibraryWatcher, WatchHandle};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -34,6 +36,9 @@ pub struct Changes {
     pub people: bool,
     pub index: bool,
     pub queue: bool,
+    pub queue_records: bool,
+    /// The pending removals ([`PENDING_FILE`]): Activity's rows.
+    pub pending: bool,
     /// The library root itself: events were dropped, reload everything.
     pub all: bool,
 }
@@ -50,12 +55,19 @@ impl Changes {
         match parts.as_slice() {
             [] => self.reload_all(),
             [first, ..] if *first == PEOPLE_DIR => self.people = true,
+            [file] if *file == PENDING_FILE => self.pending = true,
+            [INDEX_DIR | CleanupReceipt::DIR, file]
+                if CleanupReceipt::file_profile(file).is_some() =>
+            {
+                self.pending = true;
+            }
             [first, file] if *first == INDEX_DIR && file.ends_with("-shm") => {
                 // SQLite's shared-memory index of the WAL: readers write it
                 // too, and it never holds data of its own. A commit always
                 // changes the database or its `-wal` as well.
             }
             [first, ..] if *first == INDEX_DIR => self.index = true,
+            [QUEUE_DIR, _, JOB_JSON] => self.queue_records = true,
             [first, ..] if *first == QUEUE_DIR => self.queue = true,
             [year, month, name, ..] if (is_digits(year, 4) && is_digits(month, 2)) && !self.all => {
                 self.meetings
@@ -75,7 +87,13 @@ impl Changes {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.meetings.is_empty() && !self.people && !self.index && !self.queue && !self.all
+        !self.all
+            && !self.people
+            && !self.index
+            && !self.queue
+            && !self.queue_records
+            && !self.pending
+            && self.meetings.is_empty()
     }
 
     /// Whether meeting lists (library, search, review queue) may be stale.
@@ -141,6 +159,7 @@ impl LibraryPaths {
 /// Dropping it stops both.
 pub struct LibraryWatch {
     _handle: Box<dyn WatchHandle>,
+    _profile: Option<Box<dyn WatchHandle>>,
     _task: Task<()>,
 }
 
@@ -162,24 +181,27 @@ impl AppState {
     ) -> Result<()> {
         let root = self.library().root().to_path_buf();
         let paths = LibraryPaths::new(&root);
+        let profile = self.library().cleanup_data_dir();
+        let profile_paths = profile.map(LibraryPaths::new);
         let pending: Pending = Arc::default();
-        // At most one wake-up is outstanding: one is sent only when the
-        // pending set goes from empty to non-empty, and the main thread
-        // empties it after receiving that wake-up.
+        // Queue one wake-up while any accumulated changes await the main thread.
         let (wake, mut woken) = mpsc::unbounded::<()>();
         let sink = pending.clone();
-        let handle = watcher.watch(
-            &root,
-            Box::new(move |batch| {
-                let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
-                let was_empty = changes.is_empty();
+        let changed = move |batch: Vec<PathBuf>| {
+            let mut changes = sink.lock().unwrap_or_else(PoisonError::into_inner);
+            let was_empty = changes.is_empty();
+            paths.add_to(&mut changes, &batch);
+            if let Some(paths) = &profile_paths {
                 paths.add_to(&mut changes, &batch);
-                if was_empty && !changes.is_empty() {
-                    // Fails only once the app has dropped the watch.
-                    let _ = wake.unbounded_send(());
-                }
-            }),
-        )?;
+            }
+            if was_empty && !changes.is_empty() {
+                let _ = wake.unbounded_send(());
+            }
+        };
+        let handle = watcher.watch(&root, Box::new(changed.clone()))?;
+        let profile = profile
+            .map(|dir| watcher.watch(dir, Box::new(changed)))
+            .transpose()?;
         let task = cx.spawn(async move |this, cx| {
             while woken.next().await.is_some() {
                 let changes = take(&pending);
@@ -196,6 +218,7 @@ impl AppState {
         });
         self.set_watch(LibraryWatch {
             _handle: handle,
+            _profile: profile,
             _task: task,
         });
         Ok(())
@@ -300,8 +323,14 @@ mod tests {
         assert!(changes.people && changes.index && !changes.queue);
 
         let changes = paths.classify(&[root.join(".queue/j-abcdef/job.json")]);
-        assert!(changes.queue && !changes.affects_meetings());
+        assert!(changes.queue_records && !changes.queue && !changes.affects_meetings());
+        let changes = paths.classify(&[root.join(".queue")]);
+        assert!(changes.queue && !changes.queue_records && !changes.affects_meetings());
         assert!(paths.classify(&[root.join(".lock")]).is_empty());
+        // R20B-2: a pending removal written or taken off by any process
+        // refreshes Activity, and only Activity.
+        let changes = paths.classify(&[root.join(PENDING_FILE)]);
+        assert!(changes.pending && !changes.is_empty() && !changes.affects_meetings());
         let all = paths.classify(std::slice::from_ref(&root));
         assert!(all.all && all.affects_meetings() && all.affects_people());
 

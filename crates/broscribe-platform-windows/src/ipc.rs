@@ -209,7 +209,8 @@ impl WinPipeStream {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                // This applies from the open, before we know the server's SID.
+                SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                 None,
             )
         };

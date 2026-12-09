@@ -1,0 +1,633 @@
+//! Global search owns its query results and leaves the Meetings list intact.
+
+mod read;
+mod render;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use broscribe_core::index::{MeetingHit, PersonSearchHit};
+use broscribe_core::{MeetingId, PersonId};
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, ListAlignment,
+    ListState, Subscription, Task, Window,
+};
+
+use crate::state::{AppState, Route};
+pub(crate) use crate::ui::chrome::search::Surface;
+use read::{Batch, Cursors, MatchMode, Moment, Read, ReadError};
+
+pub(crate) const DEBOUNCE: Duration = Duration::from_millis(250);
+const PAGE_AHEAD: usize = 20;
+
+pub(crate) enum SearchEvent {
+    FocusToolbar,
+    Clear,
+    OpenTag(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Meetings,
+    People,
+    Tags,
+    Moments,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ResultKey {
+    Meeting(MeetingId),
+    Person(PersonId),
+    Tag(String),
+    Moment(MeetingId, u32),
+}
+
+#[derive(Clone)]
+enum Row {
+    Heading(Section, usize),
+    MeetingGroup(&'static str),
+    MomentGroup(usize),
+    Result(ResultKey),
+}
+
+#[derive(Default)]
+struct Results {
+    meetings: Vec<MeetingHit>,
+    people: Vec<PersonSearchHit>,
+    tags: Vec<(String, u32)>,
+    groups: Vec<Vec<Moment>>,
+    group_by_id: HashMap<MeetingId, usize>,
+    line_by_id: HashMap<(MeetingId, u32), usize>,
+}
+
+impl Results {
+    fn apply(&mut self, batch: &mut Batch) {
+        if batch.replace {
+            *self = Self::default();
+        }
+        self.meetings.append(&mut batch.meetings);
+        self.people.append(&mut batch.people);
+        self.tags.append(&mut batch.tags);
+        for moment in batch.moments.drain(..) {
+            let line = (moment.meeting_id.clone(), moment.segment_id);
+            if self.line_by_id.contains_key(&line) {
+                continue;
+            }
+            let group = *self.group_by_id.entry(line.0.clone()).or_insert_with(|| {
+                self.groups.push(Vec::new());
+                self.groups.len() - 1
+            });
+            let items = &mut self.groups[group];
+            self.line_by_id.insert(line, items.len());
+            items.push(moment);
+        }
+    }
+
+    fn moment(&self, meeting: &MeetingId, segment: u32) -> &Moment {
+        &self.groups[self.group_by_id[meeting]][self.line_by_id[&(meeting.clone(), segment)]]
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let metadata: HashSet<_> = self.meetings.iter().map(|hit| &hit.meeting_id).collect();
+        let transcript_only = self
+            .groups
+            .iter()
+            .map(|group| &group[0].meeting_id)
+            .filter(|id| !metadata.contains(id))
+            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        let meetings = self.meetings.len() + transcript_only.len();
+        if meetings != 0 {
+            rows.push(Row::Heading(Section::Meetings, meetings));
+            if !self.meetings.is_empty() {
+                rows.push(Row::MeetingGroup("Title, people or tags"));
+                rows.extend(
+                    self.meetings
+                        .iter()
+                        .map(|hit| Row::Result(ResultKey::Meeting(hit.meeting_id.clone()))),
+                );
+            }
+            if !transcript_only.is_empty() {
+                rows.push(Row::MeetingGroup("In what was said"));
+                rows.extend(
+                    transcript_only
+                        .into_iter()
+                        .map(|id| Row::Result(ResultKey::Meeting(id.clone()))),
+                );
+            }
+        }
+        if !self.people.is_empty() {
+            rows.push(Row::Heading(Section::People, self.people.len()));
+            rows.extend(
+                self.people
+                    .iter()
+                    .map(|person| Row::Result(ResultKey::Person(person.id.clone()))),
+            );
+        }
+        if !self.tags.is_empty() {
+            rows.push(Row::Heading(Section::Tags, self.tags.len()));
+            rows.extend(
+                self.tags
+                    .iter()
+                    .map(|(tag, _)| Row::Result(ResultKey::Tag(tag.clone()))),
+            );
+        }
+        if !self.groups.is_empty() {
+            rows.push(Row::Heading(Section::Moments, self.line_by_id.len()));
+            for (index, group) in self.groups.iter().enumerate() {
+                rows.push(Row::MomentGroup(index));
+                rows.extend(group.iter().map(|moment| {
+                    Row::Result(ResultKey::Moment(
+                        moment.meeting_id.clone(),
+                        moment.segment_id,
+                    ))
+                }));
+            }
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Load {
+    First,
+    Refresh,
+    More,
+}
+
+struct Running {
+    kind: Load,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+type Revisions = (u64, u64, u64);
+
+fn revisions(state: &AppState) -> Revisions {
+    (
+        state.meetings_revision(),
+        state.people_revision(),
+        state.config().revision(),
+    )
+}
+
+pub(crate) struct SearchView {
+    state: Entity<AppState>,
+    query: String,
+    visible: bool,
+    revisions: Revisions,
+    dirty: bool,
+    results: Results,
+    rows: Vec<Row>,
+    mode: Option<MatchMode>,
+    error: Option<(Load, String)>,
+    transcript_error: Option<String>,
+    cursors: Cursors,
+    depth: usize,
+    running: Option<Running>,
+    generation: u64,
+    focus: FocusHandle,
+    toolbar: Option<FocusHandle>,
+    active: Option<ResultKey>,
+    row_focus: HashMap<ResultKey, FocusHandle>,
+    list: ListState,
+    results_height: Option<gpui::Pixels>,
+    focus_results: bool,
+    _observe: Subscription,
+    _shown: Subscription,
+}
+
+impl EventEmitter<SearchEvent> for SearchView {}
+
+impl SearchView {
+    pub(crate) fn new(
+        state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let list = crate::ui::kit::list_state(
+            ListAlignment::Top,
+            crate::ui::kit::SPACE_8.to_pixels(window.rem_size()),
+        );
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |event, window, cx| {
+            if event.is_scrolled
+                && event.visible_range.end.saturating_add(PAGE_AHEAD) >= event.count
+            {
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.load_more(window, cx));
+                });
+            }
+        });
+        let observe = cx.observe_in(&state, window, |view, state, window, cx| {
+            let next = revisions(state.read(cx));
+            if !matches!(state.read(cx).route(), Route::Search { .. }) {
+                view.hide();
+            }
+            if view.revisions != next {
+                view.revisions = next;
+                view.dirty = true;
+                if view.visible && !view.query.is_empty() {
+                    view.read(Load::Refresh, window, cx);
+                }
+            }
+        });
+        let focus = cx.focus_handle();
+        // The results list takes focus showing its selected result: Enter
+        // acts on it, which must not happen out of view (round 14, council
+        // R14B-1).
+        let shown =
+            crate::ui::kit::on_keyboard_focus(&focus, window, cx, |this: &mut Self, _, cx| {
+                if let Some(index) = this
+                    .active
+                    .as_ref()
+                    .and_then(|key| this.rows.iter().position(|row| row.key() == Some(key)))
+                    && crate::ui::kit::show_list_item(&this.list, index)
+                {
+                    cx.notify();
+                }
+            });
+        Self {
+            revisions: revisions(state.read(cx)),
+            state,
+            query: String::new(),
+            visible: false,
+            dirty: false,
+            results: Results::default(),
+            rows: Vec::new(),
+            mode: None,
+            error: None,
+            transcript_error: None,
+            cursors: Cursors::default(),
+            depth: 0,
+            running: None,
+            generation: 0,
+            focus,
+            toolbar: None,
+            active: None,
+            row_focus: HashMap::new(),
+            list,
+            results_height: None,
+            focus_results: false,
+            _observe: observe,
+            _shown: shown,
+        }
+    }
+
+    pub(crate) fn show(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = true;
+        if query != self.query {
+            self.query = query;
+            self.results = Results::default();
+            self.active = None;
+            self.mode = None;
+            self.error = None;
+            self.transcript_error = None;
+            self.focus_results = false;
+            self.cursors = Cursors::default();
+            self.depth = 0;
+            self.running = None;
+            self.dirty = false;
+            self.list.reset(0);
+            self.rows.clear();
+            self.row_focus.clear();
+            if !self.query.is_empty() {
+                self.read(Load::First, window, cx);
+            }
+            cx.notify();
+        } else if self.dirty && !self.query.is_empty() {
+            self.read(Load::Refresh, window, cx);
+        }
+    }
+
+    pub(crate) fn hide(&mut self) {
+        self.visible = false;
+        self.focus_results = false;
+        self.dirty |= self
+            .running
+            .take()
+            .is_some_and(|job| job.kind != Load::More);
+    }
+
+    pub(crate) fn set_toolbar_focus(&mut self, focus: FocusHandle) {
+        self.toolbar = Some(focus);
+    }
+
+    pub(crate) fn toolbar_focused(&self, window: &Window) -> bool {
+        self.toolbar
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window))
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.active
+            .as_ref()
+            .and_then(|active| self.row_focus.get(active).cloned())
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
+    pub(crate) fn focus_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(first) = self.first_row() {
+            self.focus_row(first, window, cx);
+        } else if self.running.is_some() {
+            self.focus_results = true;
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn first_row(&self) -> Option<ResultKey> {
+        self.rows.iter().find_map(Row::key).cloned()
+    }
+
+    fn focus_row(&mut self, key: ResultKey, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rows.iter().any(|row| row.key() == Some(&key)) {
+            return;
+        }
+        // The kit's list reveals the focused row, measured or not (GPUI's
+        // own reveal cannot reach a row it has not measured).
+        self.row_focus[&key].focus(window, cx);
+        self.active = Some(key);
+        cx.notify();
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible
+            && self.running.is_none()
+            && self.error.is_none()
+            && self.cursors.has_more(self.transcript_error.is_none())
+            && self.depth > 0
+        {
+            self.read(Load::More, window, cx);
+        }
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle().focus(window, cx);
+        let kind = self.error.as_ref().map_or(Load::More, |(load, _)| *load);
+        self.transcript_error = None;
+        self.read(kind, window, cx);
+    }
+
+    fn read(&mut self, kind: Load, window: &mut Window, cx: &mut Context<Self>) {
+        self.running = None;
+        self.dirty = false;
+        self.error = None;
+        let skip_moments = kind == Load::More && self.transcript_error.is_some();
+        self.generation += 1;
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = self.state.read(cx);
+        let library = state.library().clone();
+        let cli = state.cli().clone();
+        let replace = kind != Load::More;
+        let depth = match kind {
+            Load::First => 1,
+            Load::Refresh => self.depth.max(1),
+            Load::More => self.depth + 1,
+        };
+        let read = Read {
+            query: self.query.clone(),
+            cursors: if replace {
+                Cursors::default()
+            } else {
+                self.cursors.clone()
+            },
+            replace,
+            depth,
+            cancel: cancel.clone(),
+            skip_moments,
+        };
+        let work = cx.background_spawn(async move { read.run(&library, &cli) });
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let result = work.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.generation != generation || view.running.is_none() {
+                    return;
+                }
+                view.running = None;
+                let focused = view.focus_handle().is_focused(window);
+                match result {
+                    Ok(mut batch) => {
+                        if batch.replace || batch.mode.is_some() {
+                            view.mode = batch.mode.take();
+                        }
+                        view.depth = depth;
+                        if !skip_moments || batch.replace {
+                            view.transcript_error = batch.transcript_error.take();
+                        }
+                        view.cursors = batch.cursors.clone();
+                        view.results.apply(&mut batch);
+                        view.rebuild_rows(cx);
+                    }
+                    Err(ReadError::Failed(error)) => view.error = Some((kind, error)),
+                    Err(ReadError::Cancelled) => return,
+                    Err(ReadError::Stale) => {
+                        unreachable!("stale cursors are retried by the reader")
+                    }
+                }
+                if std::mem::take(&mut view.focus_results)
+                    && view
+                        .toolbar
+                        .as_ref()
+                        .is_some_and(|focus| focus.is_focused(window))
+                {
+                    view.focus_first(window, cx);
+                } else if focused {
+                    view.focus_handle().focus(window, cx);
+                }
+                cx.notify();
+            });
+        });
+        self.running = Some(Running {
+            kind,
+            cancel,
+            _task: task,
+        });
+        if kind != Load::Refresh {
+            cx.notify();
+        }
+    }
+
+    fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
+        let mut offset = self.list.logical_scroll_top();
+        let anchored = self.rows.get(offset.item_ix).and_then(Row::key).cloned();
+        let rows = self.results.rows();
+        if let Some(anchored) = anchored
+            && let Some(index) = rows.iter().position(|row| row.key() == Some(&anchored))
+        {
+            offset.item_ix = index;
+        }
+        let mut previous = std::mem::take(&mut self.row_focus);
+        self.row_focus = rows
+            .iter()
+            .filter_map(Row::key)
+            .map(|key| {
+                let handle = previous.remove(key).unwrap_or_else(|| cx.focus_handle());
+                (key.clone(), handle)
+            })
+            .collect();
+        self.list.splice_focusable(
+            0..self.rows.len(),
+            rows.iter()
+                .map(|row| row.key().and_then(|key| self.row_focus.get(key).cloned())),
+        );
+        if offset.item_ix < rows.len() {
+            self.list.scroll_to(offset);
+        }
+        self.rows = rows;
+        self.results_height = None;
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|key| !self.row_focus.contains_key(key))
+        {
+            self.active = self.first_row();
+        }
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let index = self
+            .active
+            .as_ref()
+            .and_then(|active| self.rows.iter().position(|row| row.key() == Some(active)));
+        let list_focused = self.focus.is_focused(window) || self.focus_handle().is_focused(window);
+        match event.keystroke.key.as_str() {
+            "escape" => cx.emit(SearchEvent::FocusToolbar),
+            _ if !list_focused => return,
+            "enter" | "space" => {
+                if let Some(active) = self.active.clone() {
+                    self.activate(active, cx);
+                }
+            }
+            "up" | "down" | "home" | "end" | "pageup" | "pagedown" => {
+                let direction = event.keystroke.key.as_str();
+                let step = if matches!(direction, "pageup" | "pagedown") {
+                    self.visible_result_count().saturating_sub(1)
+                } else {
+                    0
+                };
+                let next = match (direction, index) {
+                    ("end", _) => self.rows.iter().rev().find_map(Row::key),
+                    ("home", _) | (_, None) => self.rows.iter().find_map(Row::key),
+                    ("up" | "pageup", Some(index)) => {
+                        let mut rows = self.rows[..index].iter().rev().filter_map(Row::key);
+                        advance(&mut rows, step)
+                    }
+                    (_, Some(index)) => {
+                        let mut rows = self.rows[index + 1..].iter().filter_map(Row::key);
+                        advance(&mut rows, step)
+                    }
+                };
+                if let Some(next) = next.cloned() {
+                    self.focus_row(next, window, cx);
+                    if direction == "home" {
+                        // Show the list's top, the first heading too.
+                        self.list.scroll_to(gpui::ListOffset {
+                            item_ix: 0,
+                            offset_in_item: gpui::Pixels::ZERO,
+                        });
+                    }
+                } else if matches!(event.keystroke.key.as_str(), "down" | "pagedown") {
+                    self.load_more(window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+    }
+
+    fn visible_result_count(&self) -> usize {
+        let viewport = self.list.viewport_bounds();
+        let first = self.list.logical_scroll_top().item_ix;
+        (first..self.rows.len())
+            .map_while(|index| {
+                self.list
+                    .bounds_for_item(index)
+                    .map(|bounds| (index, bounds))
+            })
+            .take_while(|(_, bounds)| bounds.bottom() <= viewport.bottom())
+            .filter(|(index, bounds)| {
+                bounds.top() >= viewport.top() && self.rows[*index].key().is_some()
+            })
+            .count()
+    }
+
+    fn activate(&mut self, key: ResultKey, cx: &mut Context<Self>) {
+        self.active = Some(key.clone());
+        match key {
+            ResultKey::Meeting(id)
+                if self.results.meetings.iter().any(|hit| hit.meeting_id == id) =>
+            {
+                self.state
+                    .update(cx, |state, cx| state.open_meeting(id, cx));
+            }
+            ResultKey::Meeting(id) => {
+                let first = &self.results.groups[self.results.group_by_id[&id]][0];
+                self.open_moment(first, cx);
+            }
+            ResultKey::Person(id) => self.state.update(cx, |state, cx| state.open_person(id, cx)),
+            ResultKey::Tag(tag) => cx.emit(SearchEvent::OpenTag(tag)),
+            ResultKey::Moment(id, segment) => {
+                self.open_moment(self.results.moment(&id, segment), cx)
+            }
+        }
+    }
+
+    fn open_moment(&self, moment: &Moment, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.open_meeting_at_line_with_snippet(
+                moment.meeting_id.clone(),
+                moment.segment_id,
+                moment.snippet.clone(),
+                cx,
+            );
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_meeting_ids(&self) -> Vec<&MeetingId> {
+        self.rows
+            .iter()
+            .filter_map(|row| match row.key() {
+                Some(ResultKey::Meeting(id)) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_query(&self) -> &str {
+        &self.query
+    }
+}
+
+impl Row {
+    fn key(&self) -> Option<&ResultKey> {
+        match self {
+            Self::Result(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+// When a page step would go beyond an edge, keep the last reachable row.
+fn advance<'a>(
+    rows: &mut impl Iterator<Item = &'a ResultKey>,
+    step: usize,
+) -> Option<&'a ResultKey> {
+    rows.take(step + 1).last()
+}

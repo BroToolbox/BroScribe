@@ -27,7 +27,7 @@
 //!   most [`crate::reidentify::MEETINGS_PER_RUN`] meetings and then goes to
 //!   the back of the queue; a `done` job keeps its report.
 //! - [`PLAYBACK_KIND`]: a 16 kHz mono WAV of a recording the player cannot
-//!   open natively, at [`playback_cache_path`]. Input `{"meeting_id"}`.
+//!   open natively, in the profile's playback folder. Input `{"meeting_id"}`.
 //! - [`VECTORS_KIND`]: search vectors of one meeting whose windows an
 //!   in-process identity write changed (the app separating members from a
 //!   speaker group while naming or rejecting). Input `{"meeting_id"}`, keyed
@@ -51,12 +51,14 @@ use broscribe_core::identity;
 use broscribe_core::index::Index;
 use broscribe_core::ops::{
     ConfirmationSample, HINTS_JSON, LineConfirmationInput, SegmentFingerprint,
-    cap_confirmed_voiceprints, line_sample_supported,
+    cap_confirmed_voiceprints, line_sample_supported, playback_cache_candidate,
+    ready_playback_cache,
 };
 use broscribe_core::process::ProcessProbe;
+use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{
-    CONFIRM_KIND, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, PLAYBACK_KIND,
-    Queue, REPROCESS_KIND, VECTORS_KIND,
+    CONFIRM_KIND, IMPORT_KIND, Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, Next,
+    PLAYBACK_KIND, Queue, REPROCESS_KIND, VECTORS_KIND,
 };
 use broscribe_core::retention::PLAYBACK_CACHE_DIR;
 use broscribe_core::schema::{
@@ -129,11 +131,15 @@ pub struct WorkerEvent {
     pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meeting_id: Option<MeetingId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_attempt: Option<String>,
     /// 0.0–1.0 within the job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fraction: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_stop: Option<broscribe_core::retention::StopReason>,
 }
 
 impl WorkerEvent {
@@ -148,8 +154,10 @@ impl WorkerEvent {
             job_id: Some(job.id.to_string()),
             kind: Some(job.kind.clone()),
             meeting_id: job.meeting_id(),
+            failure_attempt: None,
             fraction,
             message,
+            retention_stop: None,
         }
     }
 
@@ -159,8 +167,10 @@ impl WorkerEvent {
             job_id: None,
             kind: None,
             meeting_id: None,
+            failure_attempt: None,
             fraction: None,
             message: None,
+            retention_stop: None,
         }
     }
 }
@@ -200,6 +210,36 @@ impl WorkerOptions {
         }
     }
 }
+/// Search follow-up with the originating operation's approval and publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredSearch {
+    pub publication: crate::vectors::SearchPublication,
+    pub confirmation: String,
+    pub model: Option<String>,
+}
+
+impl DeferredSearch {
+    fn local(publication: TranscriptRevision) -> Self {
+        Self {
+            publication,
+            confirmation: String::new(),
+            model: None,
+        }
+    }
+
+    fn from_publish(
+        publication: crate::vectors::SearchPublication,
+        config: &broscribe_core::config::Config,
+        data_dir: &std::path::Path,
+    ) -> Self {
+        Self {
+            publication,
+            confirmation: crate::vectors::search_confirmation(config, data_dir).unwrap_or_default(),
+            model: Some(config.profile.text_embedding.trim().to_owned()),
+        }
+    }
+}
+
 /// Counts of one [`work_queue`] call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WorkerSummary {
@@ -210,6 +250,10 @@ pub struct WorkerSummary {
     /// Meetings completed by import, final recording or reprocess jobs
     /// (for the caller's post-identity steps, including search vectors).
     pub imported: Vec<MeetingId>,
+    #[serde(skip)]
+    pub(crate) search: Vec<DeferredSearch>,
+    #[serde(skip)]
+    retention: Vec<RetentionTarget>,
     /// Meetings whose confirmation jobs completed successfully.
     pub named: Vec<MeetingId>,
     /// Meetings whose identities a reidentify job changed (or repaired);
@@ -223,6 +267,15 @@ pub struct WorkerSummary {
     /// Retention runs after a completed job that failed; the job keeps its
     /// outcome and the queue goes on.
     pub retention_failures: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retention_interruptions: Vec<crate::retention::RetentionReport>,
+}
+
+impl WorkerSummary {
+    fn published_for_search(&mut self, work: DeferredSearch) {
+        self.retention.extend(work.publication.retention_target());
+        self.search.push(work);
+    }
 }
 
 /// What running one job gave.
@@ -247,13 +300,9 @@ pub fn work_queue(
     let mut tried: HashSet<JobId> = HashSet::new();
     let mut models: Option<ModelSet> = None;
     let mut summary = WorkerSummary::default();
-    while let Some(job) = next_job(&queue, env.probe, &tried)? {
+    while let Some(job) = next_job(env.lib, &queue, env.probe, &tried)? {
         tried.insert(job.id.clone());
-        let before = (
-            summary.imported.len(),
-            summary.named.len(),
-            summary.reidentified.len(),
-        );
+        let before = summary.retention.len();
         dispatch(
             env,
             provider,
@@ -265,18 +314,7 @@ pub fn work_queue(
             emit,
             &mut summary,
         );
-        let named: Vec<MeetingId> = summary.named[before.1..]
-            .iter()
-            .chain(&summary.reidentified[before.2..])
-            .cloned()
-            .collect();
-        if let Err(e) = apply_completed_retention(
-            env,
-            opts,
-            &summary.imported[before.0..],
-            &named,
-            job.kind == MANIFEST_KIND && summary.batches_resolved,
-        ) {
+        if let Err(e) = apply_completed_retention(env, opts, &summary.retention[before..]) {
             retention_failed(&job, &e, emit, &mut summary);
         }
         if opts.once {
@@ -299,6 +337,9 @@ pub fn work_job(
 ) -> Result<WorkerSummary> {
     let queue = Queue::open(env.lib.root())?;
     let job = queue.get(id)?;
+    if !env.lib.can_run_job(&job) {
+        return Ok(WorkerSummary::default());
+    }
     discard_abandoned_setup_imports_logged(env);
     let mut tried: HashSet<JobId> = HashSet::from([job.id.clone()]);
     let mut models: Option<ModelSet> = None;
@@ -314,19 +355,7 @@ pub fn work_job(
         emit,
         &mut summary,
     );
-    let named: Vec<MeetingId> = summary
-        .named
-        .iter()
-        .chain(&summary.reidentified)
-        .cloned()
-        .collect();
-    if let Err(e) = apply_completed_retention(
-        env,
-        opts,
-        &summary.imported,
-        &named,
-        summary.batches_resolved,
-    ) {
+    if let Err(e) = apply_completed_retention(env, opts, &summary.retention) {
         retention_failed(&job, &e, emit, &mut summary);
     }
     Ok(summary)
@@ -337,10 +366,21 @@ pub fn work_job(
 /// follows. A failure is logged; the queue still runs.
 fn discard_abandoned_setup_imports_logged(env: &Env<'_>) {
     match discard_abandoned_setup_imports(env.lib, env.probe) {
-        Ok(ids) if !ids.is_empty() => {
-            tracing::info!("discarded {} abandoned setup import(s)", ids.len());
+        Ok(out) => {
+            if !out.discarded.is_empty() {
+                tracing::info!(
+                    "discarded {} abandoned setup import(s)",
+                    out.discarded.len()
+                );
+            }
+            // Each kept job was logged with its code by the sweep.
+            if !out.unchecked.is_empty() {
+                tracing::warn!(
+                    "kept {} setup import(s) whose state could not be checked",
+                    out.unchecked.len()
+                );
+            }
         }
-        Ok(_) => {}
         Err(e) => tracing::warn!("discarding abandoned setup imports: {e}"),
     }
 }
@@ -351,37 +391,23 @@ fn discard_abandoned_setup_imports_logged(env: &Env<'_>) {
 fn apply_completed_retention(
     env: &Env<'_>,
     opts: &WorkerOptions,
-    imported: &[MeetingId],
-    named: &[MeetingId],
-    batches_resolved: bool,
+    retention: &[RetentionTarget],
 ) -> Result<()> {
-    let meetings = if batches_resolved {
-        None
-    } else {
-        let mut ids = imported.to_vec();
-        ids.extend(named.iter().cloned());
-        ids.sort();
-        ids.dedup();
-        if ids.is_empty() {
-            return Ok(());
-        }
-        Some(ids)
-    };
+    if retention.is_empty() {
+        return Ok(());
+    }
     #[cfg(test)]
     if RETENTION_FAILS.get() {
         return Err(Error::Internal("failpoint retention".into()));
     }
-    crate::retention::apply_current(
+    crate::retention::apply_targets(
         env.lib,
         &opts.data_dir,
         env.probe,
-        &crate::retention::RetentionOptions {
-            meetings,
-            cache_dir: Some(opts.cache_dir.clone()),
-            ..Default::default()
-        },
-    )?;
-    Ok(())
+        retention,
+        &opts.cache_dir,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -431,7 +457,9 @@ fn dispatch(
     };
     let emit: EventSink<'_> = &mut observe;
     if job.kind == MANIFEST_KIND {
-        manifest_jobs(env, provider, models, queue, job, tried, emit, summary);
+        manifest_jobs(
+            env, provider, opts, models, queue, job, tried, emit, summary,
+        );
         return;
     }
     emit(&WorkerEvent::job(
@@ -444,40 +472,16 @@ fn dispatch(
     // picked the job, its input may have changed before the claim.
     let mut meeting: Option<MeetingId> = None;
     let result = match job.kind.as_str() {
-        IMPORT_KIND => import_job(
-            env,
-            provider,
-            opts,
-            models,
-            queue,
-            job,
-            &mut summary.imported,
-        ),
-        CONFIRM_KIND | PLAYBACK_KIND => {
-            leased_job(env, provider, opts, queue, job, emit, &mut meeting)
-        }
+        IMPORT_KIND => import_job(env, provider, opts, models, queue, job, summary),
+        CONFIRM_KIND | PLAYBACK_KIND => leased_job(env, provider, opts, queue, job, emit, summary),
         VECTORS_KIND => vectors_job(env, opts, queue, job, &mut meeting),
-        FINALIZE_KIND | PROVISIONAL_KIND => record_job(
-            env,
-            provider,
-            opts,
-            models,
-            queue,
-            job,
-            &mut summary.imported,
-        ),
-        ENRICH_KIND | TEMPLATE_KIND | REPROCESS_KIND => {
-            processing_job(env, provider, opts, queue, job, &mut meeting)
+        FINALIZE_KIND | PROVISIONAL_KIND => {
+            record_job(env, provider, opts, models, queue, job, summary)
         }
-        REIDENTIFY_KIND => reidentify_job(
-            env,
-            opts,
-            queue,
-            job,
-            emit,
-            tried,
-            &mut summary.reidentified,
-        ),
+        ENRICH_KIND | TEMPLATE_KIND | REPROCESS_KIND => {
+            processing_job(env, provider, opts, queue, job, emit, &mut meeting, summary)
+        }
+        REIDENTIFY_KIND => reidentify_job(env, opts, queue, job, emit, tried, summary),
         other => Err(Error::Internal(format!("no runner for job kind {other}"))),
     };
     if matches!(result, Ok(Outcome::Done(_)))
@@ -485,16 +489,20 @@ fn dispatch(
     {
         if job.kind == REPROCESS_KIND {
             summary.imported.push(id);
-        } else if job.kind == CONFIRM_KIND {
-            summary.named.push(id);
         } else if job.kind == VECTORS_KIND {
             summary.refreshed.push(id);
         }
     }
-    report(job, result, emit, summary);
+    report(queue, job, result, emit, summary);
 }
 
-fn report(job: &Job, result: Result<Outcome>, emit: EventSink<'_>, summary: &mut WorkerSummary) {
+fn report(
+    queue: &Queue,
+    job: &Job,
+    result: Result<Outcome>,
+    emit: EventSink<'_>,
+    summary: &mut WorkerSummary,
+) {
     match result {
         Ok(Outcome::Done(message)) => {
             summary.done += 1;
@@ -516,18 +524,24 @@ fn report(job: &Job, result: Result<Outcome>, emit: EventSink<'_>, summary: &mut
         }
         Err(e) => {
             summary.failed += 1;
-            emit(&WorkerEvent::job(
+            let mut event = WorkerEvent::job(
                 WorkerEventKind::JobFailed,
                 job,
                 None,
                 Some(format!("{} ({})", e, e.code())),
-            ));
+            );
+            event.failure_attempt = queue
+                .get(&job.id)
+                .ok()
+                .and_then(|stored| stored.failure_attempt_after(job));
+            emit(&event);
         }
     }
 }
 
 /// The oldest runnable job not tried yet.
 fn next_job(
+    lib: &Library,
     queue: &Queue,
     probe: &dyn ProcessProbe,
     tried: &HashSet<JobId>,
@@ -535,7 +549,7 @@ fn next_job(
     let mut best: Option<Job> = None;
     for kind in WORKER_KINDS {
         for job in queue.list(kind)? {
-            if tried.contains(&job.id) || !runnable(queue, &job, probe) {
+            if tried.contains(&job.id) || !lib.can_run_job(&job) || !runnable(queue, &job, probe) {
                 continue;
             }
             let older = best
@@ -609,15 +623,19 @@ fn record_job(
     models: &mut Option<ModelSet>,
     queue: &Queue,
     job: &Job,
-    imported: &mut Vec<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
     };
     let claimed = lease.claimed_job();
     let provisional = claimed.kind == PROVISIONAL_KIND;
-    let result = input::<RecordInput>(claimed).and_then(|parsed| {
-        record::run(
+    let result = input::<RecordInput>(claimed).and_then(|mut parsed| {
+        parsed.journal_dir = env
+            .lib
+            .recording_job_journal(claimed, &parsed.session_id)
+            .ok_or_else(|| Error::InvalidInput("recording job has no local journal path".into()))?;
+        record::run_with_publication(
             env,
             model_set(models, provider, env)?,
             &lease,
@@ -628,13 +646,20 @@ fn record_job(
         )
     });
     match result {
-        Ok(id) => {
+        Ok((id, publication)) => {
             lease.release(env.lib)?;
             if !env.lib.meeting_exists(&id)? {
-                return Ok(Outcome::Done("empty recording discarded".into()));
+                return Ok(Outcome::Done("No audio to transcribe.".into()));
             }
             if !provisional {
-                imported.push(id.clone());
+                summary.imported.push(id.clone());
+                if let Some(publication) = publication {
+                    summary.published_for_search(DeferredSearch::from_publish(
+                        publication,
+                        env.config,
+                        &opts.data_dir,
+                    ));
+                }
             }
             Ok(Outcome::Done(format!(
                 "{} as {id}",
@@ -668,13 +693,16 @@ fn not_claimed(queue: &Queue, job: &Job) -> Result<Outcome> {
 
 /// Runs an enrichment, template or reprocessing job from its claimed
 /// input; `meeting` gets the meeting that input names.
+#[allow(clippy::too_many_arguments)]
 fn processing_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
     opts: &WorkerOptions,
     queue: &Queue,
     job: &Job,
+    emit: EventSink<'_>,
     meeting: &mut Option<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
@@ -685,6 +713,8 @@ fn processing_job(
     *meeting = input_meeting(&claimed_input);
     // The publication runs inside the lease-checked commit that marks the
     // job done: a worker whose lease was reclaimed publishes nothing.
+    let mut reprocessed = None;
+    let mut enriched = None;
     let result = match kind.as_str() {
         ENRICH_KIND => crate::enrich::run_enrich_job(
             env,
@@ -693,7 +723,12 @@ fn processing_job(
             opts.secrets.as_ref(),
             Some(&lease),
         )
-        .map(|run| review_of(run, |o| o.needs_review)),
+        .map(|run| {
+            review_of(run, |outcome| {
+                enriched = outcome.publication;
+                outcome.needs_review
+            })
+        }),
         TEMPLATE_KIND => crate::template::run_template_job(
             env,
             &claimed_input,
@@ -702,29 +737,95 @@ fn processing_job(
             Some(&lease),
         )
         .map(|run| review_of(run, |o| o.needs_review)),
-        _ => crate::reprocess::run_reprocess_job_leased(env, &claimed_input, provider, &lease)
-            .map(|o| QueuedRun::Ran(o.needs_review)),
+        _ => crate::reprocess::run_reprocess_job_leased(env, &claimed_input, provider, &lease).map(
+            |out| {
+                if let Some(publication) = out.publication {
+                    reprocessed = Some(DeferredSearch {
+                        publication,
+                        confirmation: claimed_input["search_confirmation"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        model: None,
+                    });
+                }
+                out.skipped
+                    .map_or_else(|| QueuedRun::Ran(out.needs_review), QueuedRun::Skipped)
+            },
+        ),
     };
     match result {
         Ok(run) => {
             // Outcomes that published nothing (skipped) are closed here.
             lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
             lease.release(env.lib)?;
-            env.lib.write(|tx| queue.remove_finished(tx, &kind))?;
-            let message = match run {
+            env.lib
+                .write(|tx| queue.remove_finished(tx, &kind, env.probe))?;
+            if let Some(work) = reprocessed {
+                summary.published_for_search(work);
+            }
+            let mut retention_stop = None;
+            if let Some(revision) = &enriched {
+                if let Some(approval) = claimed_input.get("retention_confirmation") {
+                    let retained = crate::retention::PublicationConfirmation::deserialize(approval)
+                        .map_err(|error| {
+                            Error::Internal(format!("reading retention confirmation: {error}"))
+                        })
+                        .and_then(|approval| {
+                            crate::retention::apply_confirmed_publications(
+                                env.lib,
+                                &opts.data_dir,
+                                env.probe,
+                                std::slice::from_ref(revision),
+                                &opts.cache_dir,
+                                &approval,
+                            )
+                        });
+                    match retained {
+                        Ok(report) => {
+                            if let Some(stop) = &report.interruption {
+                                retention_stop = Some(stop.reason.clone());
+                                summary.retention_interruptions.push(report);
+                            }
+                        }
+                        Err(error) => retention_failed(job, &error, emit, summary),
+                    }
+                } else {
+                    summary.retention.extend(revision.retention_target());
+                }
+            }
+            let mut message = match run {
                 QueuedRun::Ran(needs_review) => {
                     let mut message = completion_message(&kind, &needs_review);
-                    if kind == ENRICH_KIND {
-                        message.push_str(&auto_templates_note(env, opts, &claimed_input));
+                    if let Some(revision) = &enriched {
+                        message.push_str(&auto_templates_note(env, opts, &claimed_input, revision));
                     }
                     message
                 }
                 QueuedRun::Skipped(reason) => format!("{kind} skipped: {reason}"),
             };
+            if let Some(reason) = retention_stop {
+                let note = format!("Retention stopped because {}.", reason.words());
+                message.push_str(". ");
+                message.push_str(&note);
+                emit(&WorkerEvent {
+                    retention_stop: Some(reason),
+                    ..WorkerEvent::job(WorkerEventKind::Progress, job, None, Some(note))
+                });
+            }
             Ok(Outcome::Done(message))
         }
         Err(error) => {
-            let _ = lease.fail(env.lib, error.to_string());
+            if matches!(kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
+                && matches!(
+                    error.code(),
+                    "consent_required" | broscribe_core::publication::STALE_TRANSCRIPT
+                )
+            {
+                let _ = lease.fail_terminal(env.lib, error.to_string());
+            } else {
+                let _ = lease.fail(env.lib, error.to_string());
+            }
             let _ = lease.release(env.lib);
             Err(error)
         }
@@ -747,12 +848,20 @@ fn review_of<T>(
 /// ([`crate::template::queue_auto_templates`]); returns a note for the
 /// completion message (empty when nothing was queued). A failure to queue
 /// leaves the enrichment's own success standing.
-fn auto_templates_note(env: &Env<'_>, opts: &WorkerOptions, input: &serde_json::Value) -> String {
+fn auto_templates_note(
+    env: &Env<'_>,
+    opts: &WorkerOptions,
+    input: &serde_json::Value,
+    revision: &TranscriptRevision,
+) -> String {
     let auto = input.get("auto").and_then(serde_json::Value::as_bool) == Some(true);
-    let Some(meeting) = input_meeting(input).filter(|_| auto) else {
+    if !auto {
         return String::new();
-    };
-    match crate::template::queue_auto_templates(env.lib, &opts.data_dir, &meeting) {
+    }
+    let expected = input
+        .get("provider_confirmation")
+        .and_then(serde_json::Value::as_str);
+    match crate::template::queue_auto_templates_bound(env.lib, &opts.data_dir, revision, expected) {
         Ok(ids) if ids.is_empty() => String::new(),
         Ok(ids) => format!("; templates queued: {}", ids.join(", ")),
         Err(e) => {
@@ -790,18 +899,18 @@ fn import_job(
     models: &mut Option<ModelSet>,
     queue: &Queue,
     job: &Job,
-    imported: &mut Vec<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let set = match model_set(models, provider, env) {
         Ok(set) => set,
-        Err(e) => return import_without_models(env, opts, queue, job, e, imported),
+        Err(e) => return import_without_models(env, opts, queue, job, e, summary),
     };
     // A missing source is left to the import: it first recovers an
     // interrupted `move` import of that file.
     let mut completed = Vec::new();
     let result = resume_import_job(env, set, job, &mut completed);
     // Their jobs are gone: these follow-ups are the only ones they get.
-    let notes = follow_up_completed_moves(env, &opts.data_dir, &completed, imported);
+    let notes = follow_up_completed_moves(env, &opts.data_dir, &completed, summary);
     let outcome = match result {
         Ok(o) => o,
         Err(Error::LibraryBusy(_)) => return not_claimed(queue, job),
@@ -824,11 +933,15 @@ fn import_job(
             return Err(e);
         }
     };
+    let mut kept_folders = outcome.kept_job_folders.clone();
     if outcome.already_exists || outcome.recovered {
         // `import_file` returns early for a known file, or one its move
         // recovery just published, without touching the job: close it here
         // so it is not picked up again.
-        env.lib.write(|tx| {
+        let sources: Vec<_> = std::iter::once(outcome.source_path.as_path())
+            .chain(completed.iter().map(|r| r.source.as_path()))
+            .collect();
+        let cleaned = env.lib.write(|tx| {
             match queue.get(&job.id) {
                 Ok(j) if j.state != JobState::Done => {
                     queue.set_state(tx, &job.id, JobState::Done, None)?;
@@ -836,22 +949,50 @@ fn import_job(
                 Ok(_) | Err(Error::NotFound(_)) => {}
                 Err(e) => return Err(e),
             }
-            queue.remove_finished(tx, IMPORT_KIND).map(|_| ())
+            queue.remove_finished_preserving_report(tx, IMPORT_KIND, env.probe, &sources)
         })?;
+        for kept in cleaned.kept {
+            if !kept_folders
+                .iter()
+                .any(|existing| existing.path == kept.path)
+            {
+                kept_folders.push(kept);
+            }
+        }
     }
     let mut message = if outcome.already_exists {
         format!("already imported as {}", outcome.meeting_id)
     } else {
-        imported.push(outcome.meeting_id.clone());
+        summary.imported.push(outcome.meeting_id.clone());
         let mut message = format!("imported as {}", outcome.meeting_id);
-        let single = !is_folder_import(&job.input) && !is_setup_import(&job.input);
-        match queue_auto_enrich(env, &opts.data_dir, single, &outcome.meeting_id) {
-            Ok(true) => message.push_str("; enrichment queued"),
-            Ok(false) => {}
-            Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
+        if let Some(publication) = outcome.publication {
+            let single = !is_folder_import(&job.input) && !is_setup_import(&job.input);
+            if single && outcome.enrichment_allowed {
+                match queue_auto_enrich(env, &opts.data_dir, &publication) {
+                    Ok(true) => message.push_str("; enrichment queued"),
+                    Ok(false) => {}
+                    Err(e) => message.push_str(&format!("; enrichment not queued: {e}")),
+                }
+            }
+            summary.published_for_search(if outcome.recovered || !outcome.enrichment_allowed {
+                DeferredSearch::local(publication)
+            } else {
+                DeferredSearch::from_publish(publication, env.config, &opts.data_dir)
+            });
         }
         message
     };
+    if outcome.copied_from_managed_storage {
+        message.push_str(". Copied into the library from BroScribe storage.");
+    }
+    if !kept_folders.is_empty() {
+        let count = kept_folders.len();
+        let suffix = if count == 1 { "" } else { "s" };
+        message.push_str(&format!(
+            ". Kept {count} finished import folder{suffix} in place ({})",
+            kept_folders[0].reason
+        ));
+    }
     for note in notes {
         message.push_str("; ");
         message.push_str(&note);
@@ -872,7 +1013,7 @@ fn import_without_models(
     queue: &Queue,
     job: &Job,
     error: Error,
-    imported: &mut Vec<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let notes = match recover_moves(env) {
         Ok(recovered) => {
@@ -880,7 +1021,7 @@ fn import_without_models(
                 .into_iter()
                 .filter(|r| r.outcome == MoveOutcome::Completed)
                 .collect();
-            follow_up_completed_moves(env, &opts.data_dir, &completed, imported)
+            follow_up_completed_moves(env, &opts.data_dir, &completed, summary)
         }
         Err(e) => {
             tracing::warn!("settling interrupted moves failed: {}", e.code());
@@ -898,6 +1039,9 @@ fn import_without_models(
             return Ok(Outcome::Done(message));
         }
         Err(e) => return Err(e),
+    }
+    if let Some(pending) = crate::import::pending_move_recovery(queue, &job.id)? {
+        return Err(pending);
     }
     fail_job(
         env,
@@ -917,22 +1061,30 @@ fn follow_up_completed_moves(
     env: &Env<'_>,
     data_dir: &Path,
     completed: &[MoveRecovery],
-    imported: &mut Vec<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Vec<String> {
     let mut notes = Vec::new();
     for r in completed {
         let Some(id) = &r.meeting_id else {
             continue;
         };
-        imported.push(id.clone());
+        summary.imported.push(id.clone());
         let mut note = format!(
-            "interrupted move of {} completed as {id}",
+            "interrupted import of {} completed as {id}",
             r.source.display()
         );
-        match queue_auto_enrich(env, data_dir, !r.folder, id) {
-            Ok(true) => note.push_str(", enrichment queued"),
-            Ok(false) => {}
-            Err(e) => note.push_str(&format!(", enrichment not queued: {e}")),
+        if r.source_kept_in_managed_storage {
+            note.push_str(", original kept in BroScribe storage");
+        }
+        if let Some(publication) = &r.publication {
+            if !r.folder && r.enrichment_allowed {
+                match queue_auto_enrich(env, data_dir, publication) {
+                    Ok(true) => note.push_str(", enrichment queued"),
+                    Ok(false) => {}
+                    Err(e) => note.push_str(&format!(", enrichment not queued: {e}")),
+                }
+            }
+            summary.published_for_search(DeferredSearch::local(publication.clone()));
         }
         tracing::info!("{note}");
         notes.push(note);
@@ -940,27 +1092,23 @@ fn follow_up_completed_moves(
     notes
 }
 
-/// Queues enrichment of a recovered single-file import (`single`: neither a
-/// file of a folder import, a batch, nor a setup Try-it import) when
+/// Queues enrichment of a single-file import when
 /// `auto_enrich = new` and an LLM provider is enabled with consent (read
-/// fresh from `data_dir`), as the interrupted import would have. Returns
+/// when the worker started), as the interrupted import would have. Returns
 /// whether a job was queued.
 fn queue_auto_enrich(
     env: &Env<'_>,
     data_dir: &Path,
-    single: bool,
-    meeting: &MeetingId,
+    revision: &TranscriptRevision,
 ) -> Result<bool> {
-    if !single {
-        return Ok(false);
-    }
-    let config = broscribe_core::config::Config::load(data_dir)?;
+    let config = env.config;
     let registry = broscribe_models::llm::ProviderRegistry::load(data_dir)?;
-    if !crate::enrich::auto_enrich_applies(&config, &registry) {
+    if !crate::enrich::auto_enrich_applies(config, &registry) {
         return Ok(false);
     }
+    let (_, confirmation) = crate::enrich::llm_confirmation(config, &registry, None)?;
     env.lib
-        .write(|tx| crate::enrich::enqueue_enrich(tx, meeting))?;
+        .write(|tx| crate::enrich::enqueue_enrich(tx, revision, Some(&confirmation)))?;
     Ok(true)
 }
 
@@ -973,6 +1121,7 @@ fn queue_auto_enrich(
 fn manifest_jobs(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
+    opts: &WorkerOptions,
     models: &mut Option<ModelSet>,
     queue: &Queue,
     first: &Job,
@@ -982,10 +1131,9 @@ fn manifest_jobs(
 ) {
     let mut jobs = vec![first.clone()];
     match queue.list(MANIFEST_KIND) {
-        Ok(all) => jobs.extend(
-            all.into_iter()
-                .filter(|j| !tried.contains(&j.id) && runnable(queue, j, env.probe)),
-        ),
+        Ok(all) => jobs.extend(all.into_iter().filter(|j| {
+            !tried.contains(&j.id) && env.lib.can_run_job(j) && runnable(queue, j, env.probe)
+        })),
         Err(e) => {
             emit(&WorkerEvent::job(
                 WorkerEventKind::JobStarted,
@@ -993,7 +1141,7 @@ fn manifest_jobs(
                 Some(0.0),
                 None,
             ));
-            report(first, Err(e), emit, summary);
+            report(queue, first, Err(e), emit, summary);
             return;
         }
     }
@@ -1024,15 +1172,23 @@ fn manifest_jobs(
             }
             Err(e) => Err(e),
         };
-        report(&job, result, emit, summary);
+        report(queue, &job, result, emit, summary);
     }
     if checkpointed.is_empty() {
         return;
     }
     // Enrolment and resolve of every pending batch, each on its own jobs.
     let ran = model_set(models, provider, env).and_then(|set| resume_batches(env, set));
-    if ran.is_ok() {
+    if let Ok(batch) = &ran {
         summary.batches_resolved = true;
+        summary.retention.extend(batch.retention.iter().cloned());
+        for publication in &batch.search {
+            summary.search.push(DeferredSearch::from_publish(
+                publication.clone(),
+                env.config,
+                &opts.data_dir,
+            ));
+        }
     }
     for job in &checkpointed {
         let result = match &ran {
@@ -1061,7 +1217,7 @@ fn manifest_jobs(
                 Err(e) => Err(e),
             },
         };
-        report(job, result, emit, summary);
+        report(queue, job, result, emit, summary);
     }
 }
 
@@ -1079,8 +1235,8 @@ fn batch_failure<'a>(batch: &'a BatchSummary, job: &Job) -> Option<&'a MeetingFa
 // ---- leased kinds ----
 
 /// Claims the job, runs it from its claimed input, then releases it:
-/// `done` jobs are removed, failures recorded. `meeting` gets the meeting
-/// that input names.
+/// `done` jobs are removed, failures recorded. Completed confirmations
+/// hand their transcript to retention after the lease is released.
 fn leased_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1088,22 +1244,29 @@ fn leased_job(
     queue: &Queue,
     job: &Job,
     emit: EventSink<'_>,
-    meeting: &mut Option<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
     };
     let claimed = lease.claimed_job();
-    *meeting = input_meeting(&claimed.input);
     let result = if claimed.kind == CONFIRM_KIND {
         confirm_job(env, provider, &lease, claimed, &opts.data_dir, emit)
     } else {
-        playback_job(env, &opts.cache_dir, &lease, claimed, emit)
+        playback_job(env, &opts.cache_dir, &lease, claimed, emit).map(|message| (message, None))
     };
     match result {
-        Ok(message) => {
+        Ok((message, revision)) => {
+            let named = if claimed.kind == CONFIRM_KIND {
+                input_meeting(&claimed.input)
+            } else {
+                None
+            };
             lease.release(env.lib)?;
-            env.lib.write(|tx| queue.remove_finished(tx, &job.kind))?;
+            env.lib
+                .write(|tx| queue.remove_finished(tx, &job.kind, env.probe))?;
+            summary.named.extend(named);
+            summary.retention.extend(revision);
             Ok(Outcome::Done(message))
         }
         Err(e) => {
@@ -1130,7 +1293,7 @@ fn reidentify_job(
     job: &Job,
     emit: EventSink<'_>,
     tried: &mut HashSet<JobId>,
-    changed: &mut Vec<MeetingId>,
+    summary: &mut WorkerSummary,
 ) -> Result<Outcome> {
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
@@ -1152,7 +1315,12 @@ fn reidentify_job(
     match result {
         Ok(out) => {
             lease.release(env.lib)?;
-            changed.extend(out.changed);
+            summary.reidentified.extend(out.changed);
+            summary.retention.extend(
+                out.publications
+                    .iter()
+                    .filter_map(TranscriptRevision::retention_target),
+            );
             tried.remove(&job.id);
             Ok(Outcome::Done(out.message))
         }
@@ -1166,21 +1334,9 @@ fn reidentify_job(
 
 // ---- refresh-vectors ----
 
-/// The `refresh-vectors` job's queue key and input for `meeting`.
-pub fn vectors_job_input(meeting: &MeetingId) -> (String, serde_json::Value) {
-    (
-        meeting.to_string(),
-        serde_json::json!({ "meeting_id": meeting }),
-    )
-}
-
-/// Embedding rounds one job runs while the meeting's windows keep changing
-/// under it; a change after the last one queues the job again.
+/// Embedding rounds one job runs while the meeting's windows keep changing.
 const VECTOR_ROUNDS: usize = 3;
 
-/// Embeds the meeting's windows missing a vector with the text model the
-/// config names now (the user may have changed consent since the job was
-/// queued). `meeting` gets the meeting the claimed input names.
 fn vectors_job(
     env: &Env<'_>,
     opts: &WorkerOptions,
@@ -1188,47 +1344,219 @@ fn vectors_job(
     job: &Job,
     meeting: &mut Option<MeetingId>,
 ) -> Result<Outcome> {
-    run_vectors_job(env, queue, job, meeting, || {
-        let config = broscribe_core::config::Config::load(&opts.data_dir)?;
-        crate::vectors::text_model(
-            &config,
-            &opts.data_dir,
-            opts.secrets.as_ref(),
-            env.execution,
-        )
-    })
+    use crate::vectors::{TextModel, check_search_confirmation, search_confirmation, text_model};
+
+    let config = broscribe_core::config::Config::load(&opts.data_dir)?;
+    let confirmation = search_confirmation(&config, &opts.data_dir)?;
+    let local = search_confirmation(&broscribe_core::config::Config::default(), &opts.data_dir)?;
+    run_vectors_job(
+        env,
+        queue,
+        job,
+        meeting,
+        Some(&confirmation),
+        |expected, requested_model| {
+            let config = broscribe_core::config::Config::load(&opts.data_dir)?;
+            if requested_model.is_some_and(|model| model != config.profile.text_embedding.trim()) {
+                return Ok(TextModel::Unavailable {
+                    id: config.profile.text_embedding,
+                    reason: "the requested Search model is no longer selected".into(),
+                });
+            }
+            if let Err(error) = check_search_confirmation(&config, &opts.data_dir, expected) {
+                if matches!(expected, Some("")) || expected == Some(local.as_str()) {
+                    return Ok(TextModel::Unavailable {
+                        id: config.profile.text_embedding,
+                        reason: "this refresh is approved only for local Search".into(),
+                    });
+                }
+                return Err(error);
+            }
+            text_model(
+                &config,
+                &opts.data_dir,
+                opts.secrets.as_ref(),
+                env.execution,
+            )
+        },
+    )
 }
 
-/// Claims the job, embeds until the meeting its claimed input names
-/// (`claimed`) stops changing ([`refresh_meeting_vectors`]), then removes
-/// it. A separation committed after the last round enqueued the meeting's
-/// key while this job still existed, which kept this job; the write that
-/// removes it compares the meeting's window revision with the one embedded
-/// and queues the job again when it moved, so no request is lost.
+#[derive(Deserialize)]
+struct VectorInput {
+    meeting_id: String,
+    search_confirmation: Option<String>,
+    search_revision: Option<String>,
+    publication_revision: Option<TranscriptRevision>,
+    search_model: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+struct VectorRevision {
+    windows: Option<String>,
+    approved_windows: Option<String>,
+    publication: Option<TranscriptRevision>,
+    approval: Option<String>,
+    model: Option<String>,
+    input: serde_json::Value,
+}
+
 fn run_vectors_job(
     env: &Env<'_>,
     queue: &Queue,
     job: &Job,
     claimed: &mut Option<MeetingId>,
-    model: impl FnOnce() -> Result<crate::vectors::TextModel>,
+    confirmation: Option<&str>,
+    model: impl Fn(Option<&str>, Option<&str>) -> Result<crate::vectors::TextModel>,
 ) -> Result<Outcome> {
-    #[derive(Deserialize)]
-    struct Raw {
-        meeting_id: String,
-    }
     let Some(lease) = queue.claim(env.lib, &job.id, env.probe)? else {
         return not_claimed(queue, job);
     };
-    let result = (|| -> Result<_> {
-        let raw: Raw = input(lease.claimed_job())?;
+    let result = (|| -> Result<Result<_>> {
+        let raw: VectorInput = input(lease.claimed_job())?;
         let meeting = MeetingId::parse(raw.meeting_id.trim())?;
         *claimed = Some(meeting.clone());
-        let (message, embedded) = refresh_meeting_vectors(env.lib, &model()?, &meeting)?;
-        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        Ok((message, meeting, embedded))
+        // Older role switches used a separate key and could miss a narrower
+        // request on the meeting's own job. Allow those jobs to refresh locally.
+        let legacy_role_key = job.key.starts_with(&format!("{meeting}:"));
+        let read = |tx: &broscribe_core::WriteTx<'_>| -> Result<VectorRevision> {
+            let current_job = lease.read_in(tx)?;
+            let raw: VectorInput = input(&current_job)?;
+            if raw.meeting_id.trim() != meeting.as_str() {
+                return Err(Error::LeaseLost(format!("job {} changed meetings", job.id)));
+            }
+            let approval = if legacy_role_key {
+                Some(String::new())
+            } else {
+                raw.search_confirmation
+            };
+            Ok(VectorRevision {
+                windows: Index::open_readonly(tx.root())?.window_revision(&meeting)?,
+                approved_windows: raw.search_revision,
+                publication: raw.publication_revision,
+                approval,
+                model: raw.search_model,
+                input: current_job.input,
+            })
+        };
+        let mut current = env.lib.write(|tx| {
+            let current = read(tx)?;
+            if current.approval.is_none()
+                && let Some(confirmation) = confirmation
+            {
+                let confirmation = if current.approved_windows.is_some() {
+                    confirmation
+                } else {
+                    ""
+                };
+                lease.update_in(tx, None, |input| {
+                    input["search_confirmation"] = confirmation.into();
+                    input["search_role_only"] = true.into();
+                    Ok(())
+                })?;
+                return read(tx);
+            }
+            Ok(current)
+        })?;
+        let mut embedded = 0;
+        for round in 1..=VECTOR_ROUNDS {
+            let pass =
+                model(current.approval.as_deref(), current.model.as_deref()).and_then(|model| {
+                    model
+                        .embedder()
+                        .map(|embedder| {
+                            let approval = crate::vectors::EmbeddingApproval {
+                                publication: current.publication.as_ref().map_or_else(
+                                    || {
+                                        current.windows.as_deref().map(|revision| {
+                                            broscribe_models::outbound::SearchRevision::Windows(
+                                                &meeting, revision,
+                                            )
+                                        })
+                                    },
+                                    |revision| {
+                                        Some(
+                                            broscribe_models::outbound::SearchRevision::Publication(
+                                                revision,
+                                            ),
+                                        )
+                                    },
+                                ),
+                                job: Some(broscribe_models::outbound::JobApproval {
+                                    lease: &lease,
+                                    input: &current.input,
+                                }),
+                                approval: match current.approval.as_deref() {
+                                    Some(approval)
+                                        if current.approved_windows.is_some()
+                                            && current.approved_windows == current.windows =>
+                                    {
+                                        broscribe_models::outbound::SearchApproval::Bound(approval)
+                                    }
+                                    _ => broscribe_models::outbound::SearchApproval::LocalOnly,
+                                },
+                            };
+                            crate::vectors::embed_missing_bound(
+                                env.lib,
+                                embedder,
+                                Some(&meeting),
+                                approval,
+                            )
+                        })
+                        .transpose()
+                });
+            let (latest, settled) = env.lib.write(|tx| {
+                let latest = read(tx)?;
+                let changed = latest != current;
+                // Once the gate denies this input, a restored grant cannot
+                // revive it. A replacement has its own approval to check.
+                let denied = latest.input == current.input
+                    && matches!(&pass, Err(Error::ConsentRequired(_)));
+                let settled = !changed || denied;
+                let next = if settled {
+                    Some(match &pass {
+                        Ok(_) => Next::Done,
+                        Err(error) => Next::Fail {
+                            error: error.to_string(),
+                            terminal: denied,
+                        },
+                    })
+                } else if round == VECTOR_ROUNDS {
+                    Some(Next::Requeue { not_before: None })
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    // A publication can only run before this transition
+                    // or restart a finished job with its own approval.
+                    lease.update_in(tx, Some(next), |_| Ok(()))?;
+                }
+                Ok((latest, settled))
+            })?;
+            if let Ok(Some(report)) = &pass {
+                embedded += report.embedded;
+            }
+            if settled {
+                return Ok(pass.map(|report| match report {
+                    Some(_) => format!("{embedded} search vector(s) embedded"),
+                    None => "no text-embedding model is available; nothing to embed".into(),
+                }));
+            }
+            if round == VECTOR_ROUNDS {
+                return Ok(Ok(format!(
+                    "{embedded} search vector(s) embedded; the meeting changed meanwhile, queued again"
+                )));
+            }
+            current = latest;
+        }
+        unreachable!("the last vector round completes or requeues")
     })();
-    let (message, meeting, embedded) = match result {
-        Ok(done) => done,
+    let message = match result {
+        Ok(Ok(done)) => done,
+        Ok(Err(e)) => {
+            let _ = lease.release(env.lib);
+            return Err(e);
+        }
         Err(e) => {
             let _ = lease.fail(env.lib, e.to_string());
             let _ = lease.release(env.lib);
@@ -1236,53 +1564,9 @@ fn run_vectors_job(
         }
     };
     lease.release(env.lib)?;
-    let requeued = env.lib.write(|tx| {
-        queue.remove_finished(tx, VECTORS_KIND)?;
-        let Some(embedded) = embedded else {
-            return Ok(false);
-        };
-        if Index::open_readonly(tx.root())?.window_revision(&meeting)? == embedded {
-            return Ok(false);
-        }
-        let (key, input) = vectors_job_input(&meeting);
-        queue.enqueue(tx, VECTORS_KIND, &key, input)?;
-        Ok(true)
-    })?;
-    Ok(Outcome::Done(if requeued {
-        format!("{message}; the meeting changed meanwhile, queued again")
-    } else {
-        message
-    }))
-}
-
-/// [`crate::vectors::embed_missing`] for `meeting` when `model` is
-/// available, again while its windows changed during a round (at most
-/// [`VECTOR_ROUNDS`]). Returns the job's completion message and the window
-/// revision whose windows were all embedded (`None` without a model).
-fn refresh_meeting_vectors(
-    lib: &Library,
-    model: &crate::vectors::TextModel,
-    meeting: &MeetingId,
-) -> Result<(String, Option<Option<String>>)> {
-    let Some(embedder) = model.embedder() else {
-        return Ok((
-            "no text-embedding model is available; nothing to embed".into(),
-            None,
-        ));
-    };
-    let revision = || Index::open_readonly(lib.root())?.window_revision(meeting);
-    let mut embedded = 0;
-    let mut current = revision()?;
-    let mut round = 1;
-    loop {
-        let start = current;
-        embedded += crate::vectors::embed_missing(lib, embedder, Some(meeting))?.embedded;
-        current = revision()?;
-        if current == start || round == VECTOR_ROUNDS {
-            return Ok((format!("{embedded} search vector(s) embedded"), Some(start)));
-        }
-        round += 1;
-    }
+    env.lib
+        .write(|tx| queue.remove_finished(tx, VECTORS_KIND, env.probe))?;
+    Ok(Outcome::Done(message))
 }
 
 // ---- confirm-samples ----
@@ -1345,11 +1629,8 @@ pub fn confirm_stale_reason(
     if inp.model != active_model {
         return Ok(Some("the active speaker-embedding model changed"));
     }
-    if !lib
-        .person_dir(&inp.person_id)
-        .join(paths::PERSON_MD)
-        .is_file()
-    {
+    // "Could not look" is an error (the job is retried), never "forgotten".
+    if !broscribe_core::cleanup::is_file(&lib.person_dir(&inp.person_id).join(paths::PERSON_MD))? {
         return Ok(Some("the person was forgotten"));
     }
     let meeting = match lib.load_meeting(&inp.meeting_id) {
@@ -1371,6 +1652,43 @@ pub fn confirm_stale_reason(
     Ok(None)
 }
 
+#[derive(Default, Deserialize)]
+struct ConfirmationPublication {
+    publication_revision: Option<TranscriptRevision>,
+    search_confirmation: Option<String>,
+}
+
+impl ConfirmationPublication {
+    fn current_target(&self, meeting: &Meeting) -> Result<Option<RetentionTarget>> {
+        let target = self
+            .publication_revision
+            .as_ref()
+            .and_then(TranscriptRevision::retention_target);
+        match target {
+            Some(target) if target.matches(meeting)? => Ok(Some(target)),
+            _ => Ok(None),
+        }
+    }
+
+    fn request_recheck(
+        &self,
+        tx: &mut broscribe_core::WriteTx<'_>,
+        model: &str,
+        target: Option<&RetentionTarget>,
+    ) -> Result<()> {
+        if let Some(approval) = &self.search_confirmation {
+            tx.bind_learning_search(approval);
+        }
+        if let Some(target) = target {
+            return broscribe_core::learning::request_for_publication(tx, model, target.revision())
+                .map(|_| ());
+        }
+        // Eligible samples still warrant a sweep. Never replace a newer
+        // source revision with the revision of an older confirmation.
+        broscribe_core::learning::request(tx, model, None).map(|_| ())
+    }
+}
+
 fn confirm_job(
     env: &Env<'_>,
     provider: &dyn ModelProvider,
@@ -1378,9 +1696,10 @@ fn confirm_job(
     job: &Job,
     data_dir: &Path,
     emit: EventSink<'_>,
-) -> Result<String> {
+) -> Result<(String, Option<RetentionTarget>)> {
+    let publication: ConfirmationPublication = input(job)?;
     if job.input.get("lines").is_some() {
-        return confirm_lines_job(env, provider, lease, job, data_dir, emit);
+        return confirm_lines_job(env, provider, lease, job, data_dir, emit, &publication);
     }
     let inp = ConfirmInput::from_json(job)?;
     let live: LiveConfirmationFence = input(job)?;
@@ -1390,14 +1709,14 @@ fn confirm_job(
         .speaker_embedding;
     if let Some(reason) = confirm_stale_reason(env.lib, &inp, &active)? {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(format!("skipped: {reason}"));
+        return Ok((format!("skipped: {reason}"), None));
     }
     // The speaker IDs the samples are taken under; read before sampling, so
     // a reanalysis that lands meanwhile shows as a different namespace.
     let meeting = env.lib.load_meeting(&inp.meeting_id)?;
     if !live.matches(&meeting, inp.speaker_id) {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok("skipped: the recording-time name changed".into());
+        return Ok(("skipped: the recording-time name changed".into(), None));
     }
     let namespace = meeting.speaker_namespace;
     emit(&WorkerEvent::job(
@@ -1427,7 +1746,7 @@ fn confirm_job(
         let active = broscribe_core::config::Config::load(data_dir)?
             .profile
             .speaker_embedding;
-        commit_confirmation(tx, &inp, &active, &namespace, &samples, &live)
+        commit_confirmation(tx, &inp, &active, &namespace, &samples, &live, &publication)
     })
 }
 
@@ -1439,11 +1758,11 @@ fn line_confirmation_meeting(
     let active = broscribe_core::config::Config::load(data_dir)?
         .profile
         .speaker_embedding;
+    // A profile that cannot be looked at is an error, never "forgotten".
     if inp.model != active
-        || !lib
-            .person_dir(&inp.person_id)
-            .join(paths::PERSON_MD)
-            .is_file()
+        || !broscribe_core::cleanup::is_file(
+            &lib.person_dir(&inp.person_id).join(paths::PERSON_MD),
+        )?
         || broscribe_core::live_identity::forget_fence(lib, inp.person_id.as_str())?
             != inp.forget_fence
     {
@@ -1477,7 +1796,8 @@ fn confirm_lines_job(
     job: &Job,
     data_dir: &Path,
     emit: EventSink<'_>,
-) -> Result<String> {
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
     let inp: LineConfirmationInput = input(job)?;
     // Take the read under the library lock so enqueueing and publishing the
     // attribution in one edit cannot make the worker observe an old line.
@@ -1488,10 +1808,11 @@ fn confirm_lines_job(
         line_confirmation_source(meeting, &inp).map(|source| (meeting, source))
     }) else {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(
+        return Ok((
             "skipped: line confirmation is no longer current or its recording is unavailable"
                 .into(),
-        );
+            None,
+        ));
     };
     let mut lines: Vec<_> = inp
         .lines
@@ -1505,11 +1826,11 @@ fn confirm_lines_job(
     lines.truncate(crate::analyze::MAX_CLEAN_TURNS);
     if lines.is_empty() {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok("no eligible transcript lines to sample".into());
+        return Ok(("no eligible transcript lines to sample".into(), None));
     }
     let Some(audio) = decode_confirmation_track(env.lib, env.decoders, meeting, &source)? else {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok("recording unavailable for line confirmation".into());
+        return Ok(("recording unavailable for line confirmation".into(), None));
     };
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -1527,7 +1848,7 @@ fn confirm_lines_job(
         );
     }
     lease.commit(env.lib, JobState::Done, |tx, _| {
-        commit_line_confirmation(tx, data_dir, &inp, &source, &samples)
+        commit_line_confirmation(tx, data_dir, &inp, &source, &samples, publication)
     })
 }
 
@@ -1537,12 +1858,16 @@ fn commit_line_confirmation(
     inp: &LineConfirmationInput,
     source: &crate::audio::TrackSource,
     samples: &[(&UtterancePerson, ConfirmationSample)],
-) -> Result<String> {
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
     let Some(meeting) = line_confirmation_meeting(tx.library(), data_dir, inp)? else {
-        return Ok("skipped: line confirmation is no longer current".into());
+        return Ok((
+            "skipped: line confirmation is no longer current".into(),
+            None,
+        ));
     };
     if line_confirmation_source(&meeting, inp).as_ref() != Some(source) {
-        return Ok("skipped: the recording track changed".into());
+        return Ok(("skipped: the recording track changed".into(), None));
     }
     let prints: Vec<_> = samples
         .iter()
@@ -1567,16 +1892,17 @@ fn commit_line_confirmation(
         .filter(|print| line_sample_supported(&meeting, print, &inp.person_id))
         .collect();
     if prints.is_empty() {
-        return Ok("no eligible transcript line samples".into());
+        return Ok(("no eligible transcript line samples".into(), None));
     }
     let existing = tx.library().load_voiceprints(&inp.person_id)?;
     save_confirmed_samples(
         tx,
-        &meeting.id,
+        &meeting,
         &inp.model,
         existing.clone(),
         &existing,
         prints,
+        publication,
     )
 }
 
@@ -1619,20 +1945,27 @@ fn commit_confirmation(
     namespace: &str,
     samples: &[ConfirmationSample],
     live: &LiveConfirmationFence,
-) -> Result<String> {
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
     let lib = tx.library().clone();
     if let Some(reason) = confirm_stale_reason(&lib, inp, active_model)? {
-        return Ok(format!("skipped: {reason}"));
+        return Ok((format!("skipped: {reason}"), None));
     }
     let meeting = lib.load_meeting(&inp.meeting_id)?;
     if meeting.speaker_namespace != namespace {
-        return Ok("skipped: the meeting was reanalysed while its samples were taken".into());
+        return Ok((
+            "skipped: the meeting was reanalysed while its samples were taken".into(),
+            None,
+        ));
     }
     if !live.matches(&meeting, inp.speaker_id) {
-        return Ok("skipped: the recording-time name changed".into());
+        return Ok(("skipped: the recording-time name changed".into(), None));
     }
     if samples.is_empty() {
-        return Ok("no audio to sample: the centroid voiceprint stays".into());
+        return Ok((
+            "no audio to sample: the centroid voiceprint stays".into(),
+            None,
+        ));
     }
     let centroid = meeting
         .speaker(inp.speaker_id)
@@ -1664,7 +1997,7 @@ fn commit_confirmation(
         .collect();
     let n = prints.len();
     if n == 0 {
-        return Ok("no eligible audio to sample".into());
+        return Ok(("no eligible audio to sample".into(), None));
     }
     let new_ids: HashSet<String> = prints.iter().map(|p| p.id.clone()).collect();
     let mut vps = lib.load_voiceprints(&inp.person_id)?;
@@ -1683,17 +2016,18 @@ fn commit_confirmation(
         }
         vps.embeddings = kept;
     }
-    save_confirmed_samples(tx, &inp.meeting_id, &inp.model, vps, &before, prints)
+    save_confirmed_samples(tx, &meeting, &inp.model, vps, &before, prints, publication)
 }
 
 fn save_confirmed_samples(
     tx: &mut broscribe_core::WriteTx<'_>,
-    meeting: &MeetingId,
+    meeting: &Meeting,
     model: &str,
     mut vps: Voiceprints,
     before: &Voiceprints,
     prints: Vec<Voiceprint>,
-) -> Result<String> {
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
     let n = prints.len();
     // Samples already stored keep their record (and creation time).
     for p in prints {
@@ -1702,17 +2036,19 @@ fn save_confirmed_samples(
         }
     }
     cap_confirmed_voiceprints(&mut vps, model)?;
-    if &vps != before {
-        // The confirmed evidence changes: request reevaluation, this
-        // meeting first, before the voiceprints are written. Unchanged
-        // samples (a retry) request nothing.
-        broscribe_core::learning::request(tx, model, Some(meeting))?;
-        tx.save_voiceprints(&vps)?;
-        let person = tx.library().load_person(&vps.person_id)?;
-        let mut index = Index::open(tx.root())?;
-        index.upsert_person(tx, &person)?;
+    let message = format!("{n} voice samples confirmed");
+    if &vps == before {
+        return Ok((message, None));
     }
-    Ok(format!("{n} voice samples confirmed"))
+    let target = publication.current_target(meeting)?;
+    // Only a durable evidence change can request a recheck or retention.
+    publication.request_recheck(tx, model, target.as_ref())?;
+    tx.save_voiceprints(&vps)?;
+    let person = tx.library().load_person(&vps.person_id)?;
+    let mut index = Index::open(tx.root())?;
+    index.upsert_person(tx, &person)?;
+
+    Ok((message, target))
 }
 
 /// The voiceprint `ops::name_speaker` stores for a confirmation sample.
@@ -1767,15 +2103,6 @@ struct PlaybackInput {
     meeting_id: String,
 }
 
-/// `<cache_dir>/playback/<sha256>.<token>.part`: the WAV one lease holder
-/// writes before publishing it. It starts with the recording's hash, so
-/// whatever deletes that recording's caches deletes it too.
-fn playback_staging_path(cache_dir: &Path, sha256: &str, token: &str) -> PathBuf {
-    cache_dir
-        .join(PLAYBACK_CACHE_DIR)
-        .join(format!("{sha256}.{token}.part"))
-}
-
 /// Whether meeting `id` still has the available recording `sha256` (read
 /// in the caller's library write).
 fn playback_source_current(lib: &Library, id: &MeetingId, sha256: &str) -> Result<bool> {
@@ -1790,22 +2117,8 @@ fn playback_source_current(lib: &Library, id: &MeetingId, sha256: &str) -> Resul
         .is_some_and(|r| r.sha256 == sha256 && r.state == RecordingState::Available))
 }
 
-/// Writes `bytes` to a new file at `path` (never over an existing one) and
-/// syncs it.
-fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| Error::io_at(path, e))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| Error::io_at(path, e))
-}
-
 /// Decodes the claimed meeting's recording into a playback WAV, staged
-/// under this lease's token and renamed into place inside the lease-checked
+/// under this lease's token and linked into place inside the lease-checked
 /// commit, after checking under the library lock that the recording still
 /// exists as decoded. A worker whose lease was reclaimed, or whose
 /// recording was deleted (or replaced) meanwhile, publishes nothing: a
@@ -1817,6 +2130,24 @@ fn playback_job(
     job: &Job,
     emit: EventSink<'_>,
 ) -> Result<String> {
+    playback_job_with_link(env, cache_dir, lease, job, emit, |scratch, target| {
+        scratch.persist_noclobber(target)
+    })
+}
+
+fn playback_job_with_link(
+    env: &Env<'_>,
+    cache_dir: &Path,
+    lease: &LeaseHandle,
+    job: &Job,
+    emit: EventSink<'_>,
+    mut persist: impl FnMut(
+        tempfile::NamedTempFile,
+        &Path,
+    ) -> std::result::Result<std::fs::File, tempfile::PersistError>,
+) -> Result<String> {
+    use broscribe_core::ledger::{Owner, Store, bytes_mark, handle_mark};
+
     let inp: PlaybackInput = input(job)?;
     let id = MeetingId::parse(inp.meeting_id.trim())?;
     let meeting = env.lib.load_meeting(&id)?;
@@ -1824,10 +2155,13 @@ fn playback_job(
         return Err(Error::NotFound(format!("{id} has no recording")));
     };
     let sha256 = rec.sha256.clone();
-    let target = playback_cache_path(cache_dir, &sha256);
-    if target.is_file() {
+    // Validate the hash before using it in a staging filename.
+    let first = playback_cache_candidate(cache_dir, meeting.started_at, &sha256, 1)?;
+    if rec.state == RecordingState::Available
+        && ready_playback_cache(env.lib, cache_dir, &id, &sha256)?.is_some()
+    {
         lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
-        return Ok(format!("already cached at {}", target.display()));
+        return Ok("The playback copy is already ready.".into());
     }
     emit(&WorkerEvent::job(
         WorkerEventKind::Progress,
@@ -1844,35 +2178,79 @@ fn playback_job(
     ));
     let bytes = wav_16k_bytes(&samples)?;
     drop(samples);
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io_at(dir, e))?;
+    let dir = cache_dir.join(PLAYBACK_CACHE_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| Error::io_at(&dir, e))?;
+    if !std::fs::symlink_metadata(&dir)
+        .map_err(|e| Error::io_at(&dir, e))?
+        .is_dir()
+    {
+        return Err(Error::InvalidInput(
+            "the playback cache needs an ordinary folder".into(),
+        ));
     }
-    let staged = playback_staging_path(cache_dir, &sha256, lease.token());
-    let published = write_new_synced(&staged, &bytes).and_then(|()| {
-        lease.commit(env.lib, JobState::Done, |tx, _| {
-            if !playback_source_current(tx.library(), &id, &sha256)? {
-                return Ok(false);
+    // Publication and cleanup stay bound to the scratch file this job wrote:
+    // a file restored at its name is neither published nor removed.
+    let mark = bytes_mark(&bytes);
+    let root = broscribe_core::cleanup::StoreRoot::open(&dir)?
+        .ok_or_else(|| Error::NotFound(dir.display().to_string()))?;
+    let published = root
+        .prepare_verified_file(&dir, |file| {
+            use std::io::Write as _;
+            file.write_all(&bytes).map_err(|e| Error::io_at(&dir, e))?;
+            if handle_mark(&dir, file)? != mark {
+                return Err(broscribe_core::cleanup::unproven(
+                    &dir,
+                    "changed while writing",
+                ));
             }
-            std::fs::rename(&staged, &target).map_err(|e| Error::io_at(&target, e))?;
-            if let Some(dir) = target.parent()
-                && let Ok(d) = std::fs::File::open(dir)
-            {
-                let _ = d.sync_all();
-            }
-            Ok(true)
+            Ok(mark.clone())
         })
-    });
-    if !matches!(published, Ok(true)) {
-        // Not ours to publish (anymore): nothing of it stays.
-        match std::fs::remove_file(&staged) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!("removing a staged playback cache: {}", e.kind()),
-        }
-    }
-    match published? {
-        true => Ok(format!("cached at {}", target.display())),
-        false => Ok("skipped: the recording was deleted or replaced meanwhile".into()),
+        .and_then(|mut prepared| {
+            drop(bytes);
+            lease.commit(env.lib, JobState::Done, |tx, _| {
+                use std::io::ErrorKind::AlreadyExists;
+
+                if !playback_source_current(tx.library(), &id, &sha256)? {
+                    return Ok(false);
+                }
+                let store = Store::cache(cache_dir, tx.root());
+                let owner = Owner::Meeting(id.clone());
+                if store.awaiting_repair(&store.file(&owner)) || store.read(&owner).is_err() {
+                    return Err(Error::Schema(
+                        "Restore this meeting’s playback file record before preparing audio."
+                            .into(),
+                    ));
+                }
+                // Reserve a fresh path even when another ledger cannot be read.
+                // A readable ledger can reserve a path whose file is missing.
+                let reserved = store.reserved_paths();
+                let mut candidates =
+                    std::iter::once(Ok(first)).chain((2..=usize::MAX).map(|slot| {
+                        playback_cache_candidate(cache_dir, meeting.started_at, &sha256, slot)
+                    }));
+                let target = loop {
+                    let path = candidates
+                        .next()
+                        .ok_or_else(|| Error::io_at(&dir, std::io::Error::from(AlreadyExists)))??;
+                    if reserved.contains(&path) {
+                        continue;
+                    }
+                    if prepared
+                        .publish_with(&root, &path, |scratch, at| persist(scratch, at))?
+                        .is_some()
+                    {
+                        break path;
+                    }
+                };
+                store.record_playback(&id, &target, mark, sha256)?;
+                let _ = broscribe_core::fsutil::sync_dir(&dir);
+                Ok(true)
+            })
+        });
+    if published? {
+        Ok("The playback copy is ready.".into())
+    } else {
+        Ok("skipped: the recording was deleted or replaced meanwhile".into())
     }
 }
 
@@ -2013,7 +2391,11 @@ mod tests {
             .recording
             .unwrap()
             .sha256;
-        assert!(playback_cache_path(&cache, &sha).is_file());
+        assert!(
+            ready_playback_cache(&fx.lib, &cache, &out.meeting_id, &sha)
+                .unwrap()
+                .is_some_and(|path| path.is_file())
+        );
 
         let vps = fx.lib.load_voiceprints(&named.person_id).unwrap();
         let from_meeting: Vec<_> = vps
@@ -2039,11 +2421,10 @@ mod tests {
         let mut m = models();
         let out = import_file(&fx.env(), &mut m, &file, &ImportOptions::default()).unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
-        let (key, input) = vectors_job_input(&out.meeting_id);
         // Two writes before the worker runs: one job.
         for _ in 0..2 {
             fx.lib
-                .write(|tx| queue.enqueue(tx, VECTORS_KIND, &key, input.clone()))
+                .write(|tx| broscribe_core::queue::request_vectors(tx, &out.meeting_id, None))
                 .unwrap();
         }
         assert_eq!(queue.list(VECTORS_KIND).unwrap().len(), 1);
@@ -2074,37 +2455,23 @@ mod tests {
             &ImportOptions::default(),
         )
         .unwrap();
-        let model = crate::vectors::TextModel::Ready(Box::new(
-            broscribe_models::FakeTextEmbedder::new("fake-text", 256),
-        ));
-        let (first, _) = refresh_meeting_vectors(&fx.lib, &model, &a.meeting_id).unwrap();
-        assert_ne!(first, "0 search vector(s) embedded", "{first}");
-        assert!(first.ends_with("search vector(s) embedded"), "{first}");
-        // Done: a second run embeds nothing.
-        assert_eq!(
-            refresh_meeting_vectors(&fx.lib, &model, &a.meeting_id)
-                .unwrap()
-                .0,
-            "0 search vector(s) embedded"
-        );
-        let unavailable = crate::vectors::TextModel::Unavailable {
-            id: "none".into(),
-            reason: "not installed".into(),
-        };
-        let (message, embedded) =
-            refresh_meeting_vectors(&fx.lib, &unavailable, &a.meeting_id).unwrap();
-        assert!(message.contains("nothing to embed"));
-        assert_eq!(embedded, None);
+        let fake = broscribe_models::FakeTextEmbedder::new("fake-text", 256);
+        let first = crate::vectors::embed_missing(&fx.lib, &fake, Some(&a.meeting_id)).unwrap();
+        assert!(first.embedded > 0);
+        let second = crate::vectors::embed_missing(&fx.lib, &fake, Some(&a.meeting_id)).unwrap();
+        assert_eq!(second.embedded, 0);
     }
 
     /// A text model whose first `separations` calls each commit what the
     /// app's naming does when it separates a member: the meeting's windows
     /// change and its refresh job is enqueued, in one write.
+    #[derive(Clone)]
     struct SeparatingEmbedder {
         lib: Library,
         meeting: MeetingId,
         separations: usize,
-        calls: std::sync::atomic::AtomicUsize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        narrow_on_last_round: bool,
     }
 
     impl broscribe_models::TextEmbedder for SeparatingEmbedder {
@@ -2120,8 +2487,9 @@ mod tests {
                     m.segments[0].text.push_str(&format!(" edit {call}"));
                     tx.save_meeting(&m)?;
                     Index::open(tx.root())?.upsert_meeting(tx, &m)?;
-                    let (key, input) = vectors_job_input(&self.meeting);
-                    Queue::open(tx.root())?.enqueue(tx, VECTORS_KIND, &key, input)
+                    let approval = (self.narrow_on_last_round && call + 1 == VECTOR_ROUNDS)
+                        .then_some("local-confirmation");
+                    broscribe_core::queue::request_vectors(tx, &self.meeting, approval)
                 })?;
             }
             Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
@@ -2130,7 +2498,10 @@ mod tests {
 
     /// Runs the meeting's queued refresh job with `separations` concurrent
     /// separations during embedding.
-    fn refresh_during_separations(separations: usize) -> (Fixture, MeetingId, Outcome) {
+    fn refresh_during_separations(
+        separations: usize,
+        narrow_on_last_round: bool,
+    ) -> (Fixture, MeetingId, Outcome) {
         let fx = Fixture::new();
         let mut m = models();
         let out = import_file(
@@ -2141,10 +2512,15 @@ mod tests {
         )
         .unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
-        let (key, input) = vectors_job_input(&out.meeting_id);
         let id = fx
             .lib
-            .write(|tx| queue.enqueue(tx, VECTORS_KIND, &key, input))
+            .write(|tx| {
+                broscribe_core::queue::request_vectors(
+                    tx,
+                    &out.meeting_id,
+                    narrow_on_last_round.then_some("remote-confirmation"),
+                )
+            })
             .unwrap();
         let job = queue.get(&id).unwrap();
         let embedder = SeparatingEmbedder {
@@ -2152,10 +2528,11 @@ mod tests {
             meeting: out.meeting_id.clone(),
             separations,
             calls: Default::default(),
+            narrow_on_last_round,
         };
         let mut claimed = None;
-        let outcome = run_vectors_job(&fx.env(), &queue, &job, &mut claimed, || {
-            Ok(crate::vectors::TextModel::Ready(Box::new(embedder)))
+        let outcome = run_vectors_job(&fx.env(), &queue, &job, &mut claimed, None, |_, _| {
+            Ok(crate::vectors::TextModel::Ready(Box::new(embedder.clone())))
         })
         .unwrap();
         assert_eq!(claimed.as_ref(), Some(&out.meeting_id));
@@ -2172,7 +2549,7 @@ mod tests {
 
     #[test]
     fn a_separation_during_embedding_is_embedded_by_the_same_job() {
-        let (fx, meeting, outcome) = refresh_during_separations(1);
+        let (fx, meeting, outcome) = refresh_during_separations(1, false);
         let Outcome::Done(message) = outcome else {
             panic!("not done");
         };
@@ -2185,8 +2562,8 @@ mod tests {
     }
 
     #[test]
-    fn separations_outlasting_the_rounds_queue_the_job_again() {
-        let (fx, _meeting, outcome) = refresh_during_separations(VECTOR_ROUNDS);
+    fn separations_outlasting_the_rounds_requeue_with_the_latest_approval() {
+        let (fx, _meeting, outcome) = refresh_during_separations(VECTOR_ROUNDS, true);
         let Outcome::Done(message) = outcome else {
             panic!("not done");
         };
@@ -2197,6 +2574,104 @@ mod tests {
             .unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].state, JobState::Queued);
+        assert_eq!(jobs[0].input["search_confirmation"], "");
+    }
+
+    #[test]
+    fn switching_between_local_search_models_during_embedding_refreshes_both() {
+        use broscribe_core::queue::request_role_vectors;
+        use broscribe_models::{FakeTextEmbedder, TextEmbedder};
+
+        struct SwitchModel(Library, MeetingId);
+        impl TextEmbedder for SwitchModel {
+            fn model_key(&self) -> &str {
+                "local-a"
+            }
+            fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.0
+                    .write(|tx| request_role_vectors(tx, &self.1, "local", "local-b"))?;
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+        }
+
+        let fx = Fixture::new();
+        let path = fx.wav("switch.wav", &[(Some(0), 6.0)]);
+        let meeting = import_file(&fx.env(), &mut models(), &path, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| request_role_vectors(tx, &meeting, "local", "local-a"))
+            .unwrap();
+        let mut claimed = None;
+        let mut used = Vec::new();
+        run_vectors_job(
+            &fx.env(),
+            &queue,
+            &queue.get(&job).unwrap(),
+            &mut claimed,
+            None,
+            |approval, selected| {
+                assert_eq!(approval, Some("local"));
+                let model: Box<dyn TextEmbedder> = match selected {
+                    Some("local-a") => Box::new(SwitchModel(fx.lib.clone(), meeting.clone())),
+                    Some("local-b") => Box::new(FakeTextEmbedder::new("local-b", 2)),
+                    _ => panic!("missing requested model"),
+                };
+                Ok(crate::vectors::TextModel::Ready(model))
+            },
+        )
+        .unwrap();
+        let index = Index::open_readonly(fx.lib.root()).unwrap();
+        used.extend(
+            ["local-a", "local-b"]
+                .into_iter()
+                .filter(|model| index.has_vectors(model).unwrap()),
+        );
+        assert_eq!(used, ["local-a", "local-b"]);
+        assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
+    }
+
+    #[test]
+    fn vector_refusal_does_not_fail_a_replacement_request() {
+        use broscribe_core::queue::request_role_vectors;
+
+        let fx = Fixture::new();
+        let path = fx.wav("replacement.wav", &[(Some(0), 6.0)]);
+        let meeting = import_file(&fx.env(), &mut models(), &path, &ImportOptions::default())
+            .unwrap()
+            .meeting_id;
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| request_role_vectors(tx, &meeting, "first", "first"))
+            .unwrap();
+        let mut claimed = None;
+        run_vectors_job(
+            &fx.env(),
+            &queue,
+            &queue.get(&job).unwrap(),
+            &mut claimed,
+            None,
+            |approval, selected| {
+                if selected == Some("first") {
+                    fx.lib.write(|tx| {
+                        request_role_vectors(tx, &meeting, "replacement", "replacement")
+                    })?;
+                    return Err(Error::ConsentRequired("synthetic Search denial".into()));
+                }
+                assert_eq!(selected, Some("replacement"));
+                assert_eq!(approval, Some("replacement"));
+                Ok(crate::vectors::TextModel::Ready(Box::new(
+                    broscribe_models::FakeTextEmbedder::new("replacement", 2),
+                )))
+            },
+        )
+        .unwrap();
+        let index = Index::open_readonly(fx.lib.root()).unwrap();
+        assert!(index.has_vectors("replacement").unwrap());
+        assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
     }
 
     #[test]
@@ -2253,6 +2728,48 @@ mod tests {
                 .embeddings
                 .is_empty()
         );
+    }
+
+    /// Cleanup class: a profile that cannot be looked at is not a forgotten
+    /// person. Read as absent, the confirmation was dropped as stale ("the
+    /// person was forgotten") and its samples never learned; it is an error
+    /// instead, so the job is retried and says why.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreachable_profile_is_no_forgotten_person() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let file = fx.wav("m.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let model = fx.config.profile.speaker_embedding.clone();
+        let named = ops::with_index(&fx.lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &out.meeting_id,
+                s1,
+                "Di Example",
+                Vec::new(),
+                &model,
+            )
+        })
+        .unwrap();
+        let confirm = ConfirmInput {
+            meeting_id: out.meeting_id.clone(),
+            speaker_id: s1,
+            person_id: named.person_id.clone(),
+            model: model.clone(),
+        };
+        assert_eq!(
+            confirm_stale_reason(&fx.lib, &confirm, &model).unwrap(),
+            None
+        );
+        let dir = fx.lib.person_dir(&named.person_id);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unknown = confirm_stale_reason(&fx.lib, &confirm, &model);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unknown.map_err(|e| e.code()), Err("io"));
     }
 
     #[test]
@@ -2351,7 +2868,7 @@ mod tests {
             })
             .unwrap();
         let before = fx.lib.load_voiceprints(&named.person_id).unwrap();
-        let message = fx
+        let (message, target) = fx
             .lib
             .write(|tx| {
                 commit_confirmation(
@@ -2361,14 +2878,16 @@ mod tests {
                     &sampled_under,
                     &samples,
                     &LiveConfirmationFence::default(),
+                    &ConfirmationPublication::default(),
                 )
             })
             .unwrap();
         assert!(message.starts_with("skipped"), "{message}");
+        assert!(target.is_none());
         assert_eq!(fx.lib.load_voiceprints(&named.person_id).unwrap(), before);
 
         // Taken under the current analysis: stamped with its namespace.
-        let message = fx
+        let (message, target) = fx
             .lib
             .write(|tx| {
                 commit_confirmation(
@@ -2378,10 +2897,15 @@ mod tests {
                     reanalysed,
                     &samples,
                     &LiveConfirmationFence::default(),
+                    &ConfirmationPublication::default(),
                 )
             })
             .unwrap();
         assert!(message.ends_with("voice samples confirmed"), "{message}");
+        assert!(
+            target.is_none(),
+            "legacy request carries no assignment fence"
+        );
         let stamped: Vec<_> = fx
             .lib
             .load_voiceprints(&named.person_id)
@@ -2467,7 +2991,11 @@ mod tests {
             .lib
             .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
             .unwrap();
-        std::fs::copy(&path, queue.job_dir(&id).join("audio.wav")).unwrap();
+        let staged = queue.job_dir(&id).join("audio.wav");
+        std::fs::copy(&path, &staged).unwrap();
+        fx.lib
+            .write(|tx| queue.record_owned_file(tx, &id, &staged))
+            .unwrap();
         id
     }
 
@@ -2668,6 +3196,41 @@ mod tests {
     }
 
     #[test]
+    fn generation_approval_failure_waits_for_a_new_request() {
+        let fx = Fixture::new();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let id = MeetingId::random();
+        let input = serde_json::json!({
+            "meeting_id": id,
+            "provider_confirmation": "no-longer-approved",
+        });
+        let job = fx
+            .lib
+            .write(|tx| queue.restart_finished(tx, ENRICH_KIND, id.as_str(), input.clone()))
+            .unwrap();
+        let cache = fx._tmp.path().join("cache");
+        let (summary, _) = run(&fx, &cache);
+        assert_eq!(summary.failed, 1);
+        let refused = queue.get(&job).unwrap();
+        assert_eq!(refused.state, JobState::Failed);
+        assert!(
+            refused
+                .error
+                .unwrap()
+                .contains(broscribe_core::publication::PROVIDER_APPROVAL_CHANGED)
+        );
+        assert!(!queue.get(&job).unwrap().is_claimable());
+        assert_eq!(run(&fx, &cache).0, WorkerSummary::default());
+
+        let restarted = fx
+            .lib
+            .write(|tx| queue.restart_finished(tx, ENRICH_KIND, id.as_str(), input))
+            .unwrap();
+        assert_eq!(restarted, job);
+        assert!(queue.get(&job).unwrap().is_claimable());
+    }
+
+    #[test]
     fn retention_failure_is_reported_and_the_queue_goes_on() {
         let fx = Fixture::new();
         let queue = Queue::open(fx.lib.root()).unwrap();
@@ -2848,6 +3411,10 @@ mod tests {
                                 .unwrap();
                         fx.lib
                             .write(|tx| {
+                                tx.update_meeting(&out.meeting_id, |meeting| {
+                                    meeting.segments[0].text = "Previous synthetic text".into();
+                                    Ok(())
+                                })?;
                                 queue.enqueue(tx, REPROCESS_KIND, out.meeting_id.as_str(),
                         serde_json::json!({"meeting_id": out.meeting_id, "asr_only": true}))
                             })
@@ -2938,7 +3505,13 @@ mod tests {
                     let dirs = fx.lib.list_meeting_dirs().unwrap();
                     let meeting = fx.lib.load_meeting_at(&dirs[0]).unwrap();
                     fx.lib
-                        .write(|tx| crate::enrich::enqueue_enrich(tx, &meeting.id))
+                        .write(|tx| {
+                            crate::enrich::enqueue_enrich(
+                                tx,
+                                &TranscriptRevision::capture(&meeting)?,
+                                None,
+                            )
+                        })
                         .unwrap();
                 } else if event.kind.as_deref() == Some(ENRICH_KIND)
                     && event.event == WorkerEventKind::JobStarted
@@ -2962,8 +3535,8 @@ mod tests {
     }
 
     #[test]
-    fn resumed_manifest_workers_apply_retention_after_resolution() {
-        for queue_work in [false, true] {
+    fn resumed_manifest_workers_apply_retention_only_to_changed_publications() {
+        for (queue_work, replay) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut fx = Fixture::new();
             let wav = fx.wav("manifest-retention.wav", &[(Some(0), 4.0)]);
             let path = fx.input.join("manifest.json");
@@ -2976,6 +3549,15 @@ mod tests {
             )
             .unwrap();
             let manifest = crate::manifest::read(&path).unwrap();
+            if replay {
+                crate::batch::import_manifest(
+                    &fx.env(),
+                    &mut models(),
+                    &manifest,
+                    &crate::batch::BatchOptions::default(),
+                )
+                .unwrap();
+            }
             crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::AfterPhase1));
             assert!(
                 crate::batch::import_manifest(
@@ -3013,20 +3595,119 @@ mod tests {
             .unwrap();
             assert!(summary.batches_resolved);
             assert_eq!(summary.done, 1);
+            assert_eq!(summary.search.len(), 1);
+            assert_eq!(summary.retention.len(), usize::from(!replay));
             let dirs = fx.lib.list_meeting_dirs().unwrap();
             let meeting = fx.lib.load_meeting_at(&dirs[0]).unwrap();
-            assert_eq!(
-                meeting.recording.unwrap().state,
-                schema::RecordingState::Deleted
-            );
+            let recording = meeting.recording.unwrap();
+            assert_eq!(dirs[0].join(recording.path).is_file(), replay);
         }
     }
 
     #[test]
+    fn clearing_a_line_before_confirmation_claim_preserves_due_audio() {
+        let mut fx = Fixture::new();
+        let file = fx.wav("cleared-line-retention.wav", &[(Some(0), 4.0)]);
+        let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let id = &out.meeting_id;
+        let meeting = fx.lib.load_meeting(id).unwrap();
+        let audio = fx.lib.meeting_audio_path(&meeting).unwrap().unwrap();
+        let line = ops::segment_fingerprint(&meeting.segments[0]);
+        let person = schema::Person::new(fx.lib.new_person_id(), "Synthetic Iris");
+        let model = &fx.config.profile.speaker_embedding;
+        ops::with_index(&fx.lib, |tx, index| {
+            tx.save_person(&person)?;
+            index.upsert_person(tx, &person)?;
+            ops::set_utterance_people(
+                tx,
+                index,
+                id,
+                std::slice::from_ref(&line),
+                Some(person.id.as_str()),
+                model,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let jobs = queue.list(CONFIRM_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        ops::with_index(&fx.lib, |tx, index| {
+            ops::set_utterance_people(tx, index, id, &[line], None, model)?;
+            Ok(())
+        })
+        .unwrap();
+        fx.config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        fx.config.save(fx._tmp.path()).unwrap();
+        assert!(audio.is_file());
+
+        let opts = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &opts,
+            &jobs[0].id,
+            &mut |_| (),
+        )
+        .unwrap();
+        assert_eq!(summary.done, 1);
+        assert!(
+            fx.lib
+                .load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+        assert!(audio.is_file());
+    }
+
+    #[test]
     fn confirmation_worker_applies_retention_after_samples_commit() {
+        confirmation_worker_retention(false, false);
+    }
+
+    #[test]
+    fn confirmation_worker_retention_skips_a_transcript_changed_after_commit() {
+        confirmation_worker_retention(true, false);
+    }
+
+    #[test]
+    fn confirmation_worker_keeps_audio_when_person_is_forgotten_before_commit() {
+        confirmation_worker_retention_with_forget(false, false, Some(false));
+    }
+
+    #[test]
+    fn confirmation_worker_keeps_audio_when_person_is_forgotten_after_commit() {
+        confirmation_worker_retention_with_forget(false, false, Some(true));
+    }
+
+    #[test]
+    fn legacy_confirmation_worker_samples_without_applying_retention() {
+        confirmation_worker_retention(false, true);
+    }
+
+    fn confirmation_worker_retention(supersede: bool, legacy: bool) {
+        confirmation_worker_retention_with_forget(supersede, legacy, None);
+    }
+
+    fn confirmation_worker_retention_with_forget(
+        supersede: bool,
+        legacy: bool,
+        forget_after_commit: Option<bool>,
+    ) {
         let mut fx = Fixture::new();
         let file = fx.wav("named-retention.wav", &[(Some(0), 4.0)]);
         let out = import_file(&fx.env(), &mut models(), &file, &ImportOptions::default()).unwrap();
+        let before = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let audio = fx.lib.meeting_audio_path(&before).unwrap().unwrap();
         let model = fx.config.profile.speaker_embedding.clone();
         let speaker = fx.lib.load_meeting(&out.meeting_id).unwrap().speakers[0].id;
         let named = ops::with_index(&fx.lib, |tx, index| {
@@ -3048,24 +3729,81 @@ mod tests {
             model,
         };
         let queue = Queue::open(fx.lib.root()).unwrap();
-        fx.lib
-            .write(|tx| queue.enqueue(tx, CONFIRM_KIND, &input.key(), input.to_json()))
+        let job = fx
+            .lib
+            .write(|tx| {
+                if legacy {
+                    return queue.enqueue(tx, CONFIRM_KIND, &input.key(), input.to_json());
+                }
+                let revision = TranscriptRevision::capture(&tx.load_meeting(&out.meeting_id)?)?;
+                queue.enqueue_confirmation(tx, &input.key(), input.to_json(), &revision)
+            })
             .unwrap();
         fx.config.retention = broscribe_core::config::Retention::DeleteImmediately {
-            wait_until_named: true,
+            wait_until_named: forget_after_commit.is_none(),
         };
         fx.config.save(fx._tmp.path()).unwrap();
-        let (summary, _) = run(&fx, &fx._tmp.path().join("cache"));
-        assert_eq!(summary.named, std::slice::from_ref(&out.meeting_id));
-        assert_eq!(
-            fx.lib
-                .load_meeting(&out.meeting_id)
-                .unwrap()
-                .recording
-                .unwrap()
-                .state,
-            schema::RecordingState::Deleted
+        let opts = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
         );
+        let mut completion = None;
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &opts,
+            &job,
+            &mut |event| {
+                if event.event == WorkerEventKind::JobDone {
+                    completion = event.message.clone();
+                }
+                if (forget_after_commit == Some(false) && event.fraction == Some(0.9))
+                    || (forget_after_commit == Some(true)
+                        && event.event == WorkerEventKind::JobDone)
+                {
+                    ops::with_index(&fx.lib, |tx, index| {
+                        ops::forget_person(tx, index, named.person_id.as_str())
+                    })
+                    .unwrap();
+                }
+                if supersede && event.event == WorkerEventKind::JobDone {
+                    ops::with_index(&fx.lib, |tx, index| {
+                        let mut meeting = tx.load_meeting(&out.meeting_id)?;
+                        meeting.segments[0].text = "A later synthetic transcript.".into();
+                        tx.save_meeting(&meeting)?;
+                        index.upsert_meeting(tx, &meeting)
+                    })
+                    .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.named, std::slice::from_ref(&out.meeting_id));
+        let saved = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        assert_eq!(
+            saved.recording.unwrap().state,
+            if supersede || legacy || forget_after_commit.is_some() {
+                schema::RecordingState::Available
+            } else {
+                schema::RecordingState::Deleted
+            }
+        );
+        if let Some(after) = forget_after_commit {
+            assert!(audio.is_file());
+            assert!(saved.speakers[0].person_id.is_none());
+            assert_eq!(
+                completion.as_deref(),
+                Some(if after {
+                    "1 voice samples confirmed"
+                } else {
+                    "skipped: the person was forgotten"
+                })
+            );
+            return;
+        }
         let prints = fx.lib.load_voiceprints(&named.person_id).unwrap();
         assert!(
             prints
@@ -3125,7 +3863,7 @@ mod tests {
                 let before = meeting.utterance_people.clone();
                 let speaker = meeting.segments[0].speaker.unwrap();
                 meeting.speaker_mut(speaker).unwrap().clean_speech = vec![[0.0, 2.0]];
-                ops::withdraw_line_samples(tx, &before, &meeting)
+                ops::withdraw_line_samples(tx, &before, &meeting, None)
             })
             .unwrap();
         assert!(
@@ -3445,8 +4183,188 @@ mod record_worker_tests {
     use super::*;
     use crate::testutil::Fixture;
     use broscribe_capture::journal::{JournalWriter, SessionMeta, Track};
+    use broscribe_core::maintenance::{ModeLease, PROFILE_MARKER};
     use broscribe_models::fakes::{FakeModelProvider, sine};
     use std::collections::BTreeMap;
+    use std::fs;
+
+    fn profile_lease(fx: &Fixture, profile: &Path) -> Arc<ModeLease> {
+        Arc::new(
+            ModeLease::acquire_with_claims(
+                profile,
+                std::time::Duration::ZERO,
+                Some(&fx._tmp.path().join("claims")),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn run_profile_job(fx: &Fixture, profile: &Path, id: &JobId) -> WorkerSummary {
+        let admission = profile_lease(fx, profile);
+        let cache = broscribe_core::fsutil::stable_path(
+            &broscribe_core::maintenance::profile_storage(profile, &profile.join("cache")),
+        );
+        let lib = fx
+            .lib
+            .clone()
+            .with_mode_lease(admission)
+            .unwrap()
+            .with_playback_cache(&cache);
+        let options = WorkerOptions::new(
+            cache,
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            profile.to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        let env = Env {
+            lib: &lib,
+            ..fx.env()
+        };
+        work_job(
+            &env,
+            &FakeModelProvider::default(),
+            &options,
+            id,
+            &mut |_| {},
+        )
+        .unwrap()
+    }
+
+    fn move_and_copy_profile(fx: &Fixture, original: &Path) -> (PathBuf, PathBuf) {
+        let copy = fx._tmp.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        fs::copy(original.join(PROFILE_MARKER), copy.join(PROFILE_MARKER)).unwrap();
+        drop(profile_lease(fx, &copy));
+        let intermediate = fx._tmp.path().join("intermediate");
+        fs::rename(original, &intermediate).unwrap();
+        drop(profile_lease(fx, &intermediate));
+        let moved = fx._tmp.path().join("moved");
+        fs::rename(intermediate, &moved).unwrap();
+        drop(profile_lease(fx, &moved));
+        (moved, copy)
+    }
+
+    #[test]
+    fn r42_moved_profile_runs_provisional_and_final_recording_jobs() {
+        let mut fx = Fixture::new();
+        fx.chain = broscribe_platform::DecoderChain::new(vec![Box::new(
+            broscribe_platform::encoder::FakeEncodedDecoder,
+        )]);
+        let original = fx._tmp.path().canonicalize().unwrap().join("original");
+        let lib = fx
+            .lib
+            .clone()
+            .with_mode_lease(profile_lease(&fx, &original))
+            .unwrap();
+        let session = "synthetic-session";
+        let mut writer = JournalWriter::create(
+            &original.join("journal"),
+            session,
+            SessionMeta {
+                library_root: Some(lib.root().canonicalize().unwrap()),
+                setup: Some("headphones".into()),
+                ..Default::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        writer.begin_segment(Track::Mic, 0, None, 16000, 0).unwrap();
+        writer
+            .append(Track::Mic, 0, &sine(200.0, 2.0, 0.2))
+            .unwrap();
+        let journal_dir = writer.dir().to_owned();
+        writer.finish(2_000_000_000, "user").unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let enqueue = |kind, key, cutoff| {
+            lib.write(|tx| {
+                queue.enqueue(
+                    tx,
+                    kind,
+                    key,
+                    serde_json::to_value(RecordInput {
+                        session_id: session.into(),
+                        journal_dir: journal_dir.clone(),
+                        cutoff,
+                    })
+                    .unwrap(),
+                )
+            })
+            .unwrap()
+        };
+        let provisional = enqueue(
+            PROVISIONAL_KIND,
+            "synthetic-session@mic0",
+            Some(broscribe_ipc::ChunkCutoff {
+                chunks: BTreeMap::from([(broscribe_ipc::Track::Mic, 0)]),
+                recording_s: 2.0,
+            }),
+        );
+        let final_job = enqueue(broscribe_core::queue::RECORD_FINAL_KIND, session, None);
+        drop(lib);
+        let (moved, copy) = move_and_copy_profile(&fx, &original);
+        for id in [&provisional, &final_job] {
+            assert_eq!(run_profile_job(&fx, &copy, id).done, 0);
+            assert_eq!(queue.get(id).unwrap().state, JobState::Queued);
+        }
+        let draft = run_profile_job(&fx, &moved, &provisional);
+        let summary = run_profile_job(&fx, &moved, &final_job);
+        assert_eq!(
+            (draft.done, summary.done),
+            (1, 1),
+            "{:?}",
+            queue.get(&final_job).unwrap().error
+        );
+        let meeting = fx.lib.load_meeting(&summary.imported[0]).unwrap();
+        assert_eq!(meeting.processing.status, schema::ProcessingStatus::Done);
+        assert_eq!(fx.lib.list_meeting_dirs().unwrap().len(), 1);
+        for id in [&provisional, &final_job] {
+            assert_eq!(
+                queue.get(id).unwrap().recording_journal(session),
+                Some(journal_dir.as_path())
+            );
+        }
+    }
+
+    #[test]
+    fn r42_moved_profile_prepares_its_playback_cache() {
+        let fx = Fixture::new();
+        let meeting = crate::import::import_file(
+            &fx.env(),
+            &mut crate::testutil::models(),
+            &fx.wav("playback.wav", &[(Some(0), 2.0)]),
+            &crate::import::ImportOptions::default(),
+        )
+        .unwrap()
+        .meeting_id;
+        let hash = fx
+            .lib
+            .load_meeting(&meeting)
+            .unwrap()
+            .recording
+            .unwrap()
+            .sha256;
+        let original = fx._tmp.path().canonicalize().unwrap().join("original");
+        let lib = fx
+            .lib
+            .clone()
+            .with_mode_lease(profile_lease(&fx, &original))
+            .unwrap()
+            .with_playback_cache(&original.join("cache"));
+        let job = broscribe_core::ops::enqueue_playback_cache(&lib, &meeting, &hash).unwrap();
+        drop(lib);
+        let (moved, copy) = move_and_copy_profile(&fx, &original);
+        assert_eq!(run_profile_job(&fx, &copy, &job).done, 0);
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
+        assert_eq!(run_profile_job(&fx, &moved, &job).done, 1);
+        let cache = ready_playback_cache(&fx.lib, &moved.join("cache"), &meeting, &hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&fs::read(cache).unwrap()[..4], b"RIFF");
+        assert!(!original.exists());
+    }
 
     #[test]
     fn worker_dispatches_canonical_provisional_job_without_final_completion() {
@@ -3556,6 +4474,14 @@ mod record_worker_tests {
             journal_dir: dir.clone(),
             cutoff: None,
         };
+        use broscribe_core::ledger::{Kind, Owner, Store};
+        Store::journal(dir.parent().unwrap(), fx.lib.root())
+            .record(
+                &Owner::Session(input.session_id.clone()),
+                &dir,
+                Kind::Journal,
+            )
+            .unwrap();
         let queue = Queue::open(fx.lib.root()).unwrap();
         let id = fx
             .lib
@@ -3595,7 +4521,7 @@ mod record_worker_tests {
     }
 
     #[test]
-    fn empty_final_job_reports_discard_without_retaining_a_missing_meeting() {
+    fn empty_final_job_keeps_an_unlisted_journal_without_publishing_a_meeting() {
         let mut fx = Fixture::new();
         fx.config.retention = broscribe_core::config::Retention::DeleteImmediately {
             wait_until_named: false,
@@ -3651,11 +4577,11 @@ mod record_worker_tests {
         assert_eq!(summary.done, 1);
         assert!(summary.imported.is_empty());
         assert!(fx.lib.list_meeting_dirs().unwrap().is_empty());
-        assert!(!dir.exists());
+        assert!(broscribe_core::lifecycle::retained_journal_is_finished(&dir).unwrap());
         assert!(
             events
                 .iter()
-                .any(|e| e.message.as_deref() == Some("empty recording discarded"))
+                .any(|e| e.message.as_deref() == Some("No audio to transcribe."))
         );
     }
 }
@@ -3703,6 +4629,302 @@ mod follow_up_tests {
         fx.lib
             .write(|tx| queue.enqueue(tx, IMPORT_KIND, &sha, input))
             .unwrap()
+    }
+
+    fn remote_search(fx: &mut Fixture) -> std::net::TcpListener {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let id = "openai-embeddings";
+        fx.config.profile.text_embedding = id.into();
+        fx.config.providers.insert(
+            id.into(),
+            broscribe_core::config::ProviderConfig {
+                enabled: true,
+                consented_at: Some(schema::now()),
+                base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("synthetic-search".into()),
+            },
+        );
+        fx.config.save(fx._tmp.path()).unwrap();
+        listener
+    }
+
+    fn assert_no_outbound(listener: &std::net::TcpListener) {
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn draining_the_queue_cannot_send_a_newer_local_revision_as_an_import_follow_up() {
+        use broscribe_core::config::Profile;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ChangingAnalysis(AtomicUsize);
+
+        impl ModelProvider for ChangingAnalysis {
+            fn load(&self, profile: &Profile) -> Result<ModelSet> {
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                let words = if first {
+                    ["initial", "analysis"]
+                } else {
+                    ["local", "revision"]
+                };
+                FakeModelProvider {
+                    asr_words: words.into_iter().map(str::to_owned).collect(),
+                    schedule: vec![broscribe_models::DiarSegment {
+                        start_s: 0.0,
+                        end_s: 5.0,
+                        speaker: 0,
+                    }],
+                    ..Default::default()
+                }
+                .load(profile)
+            }
+
+            fn load_vad(&self, id: &str) -> Result<Box<dyn broscribe_models::Vad + Send>> {
+                FakeModelProvider::default().load_vad(id)
+            }
+
+            fn load_embedder(
+                &self,
+                id: &str,
+            ) -> Result<Box<dyn broscribe_models::SpeakerEmbedder + Send>> {
+                FakeModelProvider::default().load_embedder(id)
+            }
+        }
+
+        let mut fx = Fixture::new();
+        let local = crate::vectors::search_confirmation(&fx.config, fx._tmp.path()).unwrap();
+        let listener = remote_search(&mut fx);
+        let source = fx.wav("drain.wav", &[(Some(0), 5.0)]);
+        let import = queued_import(&fx, &source, serde_json::json!({}));
+        let opts = options(&fx);
+        let mut events = Vec::new();
+        let summary = work_queue(
+            &fx.env(),
+            &ChangingAnalysis(AtomicUsize::new(0)),
+            &opts,
+            &mut |event| {
+                events.push(event.clone());
+                if event.event == WorkerEventKind::JobDone
+                    && event.job_id.as_deref() == Some(import.as_str())
+                {
+                    let meetings = fx.lib.list_meeting_ids().unwrap();
+                    assert_eq!(meetings.len(), 1);
+                    fx.lib
+                        .write(|tx| {
+                            crate::reprocess::enqueue_reprocess_request(
+                                tx,
+                                &meetings[0],
+                                None,
+                                &crate::reprocess::SpeechProfile::from(&fx.config.profile),
+                                true,
+                                Some(&local),
+                            )
+                        })
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!((summary.done, summary.failed), (2, 0), "{events:?}");
+        assert_eq!(summary.search.len(), 2);
+        assert_ne!(
+            summary.search[0].publication.windows(),
+            summary.search[1].publication.windows()
+        );
+        crate::vectors::refresh_completed(
+            &fx.lib,
+            &summary,
+            &opts.data_dir,
+            opts.secrets.as_ref(),
+            &fx.execution,
+        )
+        .unwrap();
+        assert_no_outbound(&listener);
+    }
+
+    #[test]
+    fn deferred_import_does_not_send_a_second_workers_local_reprocess_or_recheck() {
+        use crate::vectors::{refresh_completed, search_confirmation};
+        use broscribe_core::learning::{REIDENTIFY_KIND, ReidentifyInput};
+
+        let mut fx = Fixture::new();
+        // This is the approval the second worker's reprocessing was given.
+        let local = search_confirmation(&fx.config, fx._tmp.path()).unwrap();
+        let listener = remote_search(&mut fx);
+        let source = fx.wav("source.wav", &[(Some(0), 5.0)]);
+        let provider = FakeModelProvider {
+            schedule: vec![broscribe_models::DiarSegment {
+                start_s: 0.0,
+                end_s: 5.0,
+                speaker: 0,
+            }],
+            ..Default::default()
+        };
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let opts = options(&fx);
+        let run = |id: &JobId, models: &FakeModelProvider| {
+            let mut events = Vec::new();
+            let summary = work_job(&fx.env(), models, &opts, id, &mut |event| {
+                events.push(event.clone());
+            })
+            .unwrap();
+            assert_eq!(summary.failed, 0, "{events:?}");
+            summary
+        };
+        let import = queued_import(&fx, &source, serde_json::json!({}));
+        let first = run(&import, &provider);
+        assert_eq!(first.search.len(), 1);
+        let id = &first.imported[0];
+        let revised = FakeModelProvider {
+            asr_words: vec!["local".into(), "revision".into()],
+            ..provider.clone()
+        };
+
+        // Add an explicitly attributed line and the confirmed sample it
+        // supplied. That line disappears when the second worker transcribes.
+        let mut speaker_model = String::new();
+        let person = schema::Person::new(fx.lib.new_person_id(), "Rina Example");
+        let target = fx.wav("other.wav", &[(Some(0), 6.0)]);
+        let target = run(
+            &queued_import(&fx, &target, serde_json::json!({})),
+            &provider,
+        );
+        let target = &target.imported[0];
+        let run_two = fx
+            .lib
+            .write(|tx| {
+                let mut source = tx.load_meeting(id)?;
+                let line = broscribe_core::ops::segment_fingerprint(&source.segments[0]);
+                source.utterance_people.push(schema::UtterancePerson {
+                    track: line.track.clone(),
+                    start: line.start,
+                    end: line.end,
+                    text_sha256: line.text_sha256.clone(),
+                    person_id: person.id.clone(),
+                    live_decision: None,
+                    at: schema::now(),
+                });
+                let speaker = &source.speakers[0];
+                let centroid = speaker.centroid.as_ref().unwrap();
+                speaker_model.clone_from(&centroid.model);
+                tx.save_person(&person)?;
+                tx.upsert_voiceprints(
+                    &person.id,
+                    vec![Voiceprint {
+                        id: "synthetic-attributed-line".into(),
+                        model: speaker_model.clone(),
+                        dim: centroid.dim,
+                        vector_b64: centroid.vector_b64.clone(),
+                        source: VoiceprintSource {
+                            kind: VoiceprintKind::Confirmation,
+                            meeting_id: Some(id.clone()),
+                            sha256: Some(source.recording.as_ref().unwrap().sha256.clone()),
+                            start: line.start,
+                            end: line.end,
+                            ranges: Vec::new(),
+                            speaker_id: Some(speaker.id),
+                            speaker_namespace: source.speaker_namespace.clone(),
+                            line: Some(line),
+                        },
+                        device: None,
+                        strength: Strength::Confirmed,
+                        created_at: schema::now(),
+                    }],
+                )?;
+                let mut other = tx.load_meeting(target)?;
+                other.speakers[0].assignment = schema::Assignment::Auto;
+                other.speakers[0].person_id = Some(person.id.clone());
+                tx.save_meeting(&source)?;
+                tx.save_meeting(&other)?;
+                let mut index = Index::open(tx.root())?;
+                index.upsert_meeting(tx, &source)?;
+                index.upsert_meeting(tx, &other)?;
+                assert_eq!(
+                    index.window_revision(id)?.as_deref(),
+                    Some(first.search[0].publication.windows()),
+                    "the first worker's publication is still current before reprocessing",
+                );
+                // An existing broader learning job must also become local-only.
+                let broad = crate::vectors::search_confirmation(&fx.config, fx._tmp.path())?;
+                broscribe_core::learning::request_all_with_search(
+                    tx,
+                    [speaker_model.clone()].into_iter().collect(),
+                    Some(&broad),
+                )?;
+                crate::reprocess::enqueue_reprocess_request(
+                    tx,
+                    id,
+                    None,
+                    &crate::reprocess::SpeechProfile::from(&fx.config.profile),
+                    true,
+                    Some(&local),
+                )
+            })
+            .unwrap();
+
+        let (second, recheck) = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    let second = run(&run_two, &revised);
+                    let recheck = queue.list(REIDENTIFY_KIND).unwrap().pop().unwrap();
+                    let input = ReidentifyInput::of(&recheck).unwrap();
+                    assert_eq!(input.search_confirmation.as_deref(), Some(""));
+                    assert!(
+                        fx.lib
+                            .load_voiceprints(&person.id)
+                            .unwrap()
+                            .embeddings
+                            .is_empty()
+                    );
+                    (second, run(&recheck.id, &revised))
+                })
+                .join()
+                .unwrap()
+        });
+        assert_ne!(
+            second.search[0].publication.windows(),
+            first.search[0].publication.windows()
+        );
+        assert!(
+            fx.lib
+                .load_meeting(id)
+                .unwrap()
+                .segments
+                .iter()
+                .any(|line| line.text.contains("local"))
+        );
+        assert!(recheck.reidentified.contains(target));
+        assert!(
+            fx.lib.load_meeting(target).unwrap().speakers[0]
+                .named_person()
+                .is_none()
+        );
+
+        // The Search role remains remote and fully consented throughout.
+        refresh_completed(
+            &fx.lib,
+            &first,
+            &opts.data_dir,
+            opts.secrets.as_ref(),
+            &fx.execution,
+        )
+        .unwrap();
+        refresh_completed(
+            &fx.lib,
+            &second,
+            &opts.data_dir,
+            opts.secrets.as_ref(),
+            &fx.execution,
+        )
+        .unwrap();
+        for job in queue.list(VECTORS_KIND).unwrap() {
+            run(&job.id, &revised);
+        }
+        assert_no_outbound(&listener);
     }
 
     #[test]
@@ -4024,6 +5246,29 @@ mod follow_up_tests {
         let summary = run_broken(&fx, &id);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.imported.len(), 1, "the interrupted move completed");
+        let recovered = &summary.imported[0];
+        let index = Index::open_readonly(fx.lib.root()).unwrap();
+        assert!(
+            !index
+                .pending_windows("synthetic-local", Some(recovered))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(summary.search.len(), 1);
+        assert!(summary.search[0].confirmation.is_empty());
+        crate::vectors::refresh_completed_with(&fx.lib, &summary, fx._tmp.path(), |_| {
+            Ok(crate::vectors::TextModel::Ready(Box::new(
+                broscribe_models::FakeTextEmbedder::new("synthetic-local", 4),
+            )))
+        })
+        .unwrap();
+        assert!(
+            Index::open_readonly(fx.lib.root())
+                .unwrap()
+                .pending_windows("synthetic-local", Some(recovered))
+                .unwrap()
+                .is_empty()
+        );
         let queue = Queue::open(fx.lib.root()).unwrap();
         // The interrupted move's own job is settled (done or gone).
         assert!(
@@ -4079,27 +5324,16 @@ mod follow_up_tests {
         let b = MeetingId::parse("m-0000b2").unwrap();
         let id = fx
             .lib
-            .write(|tx| {
-                queue.enqueue(
-                    tx,
-                    VECTORS_KIND,
-                    "synthetic-key",
-                    serde_json::json!({ "meeting_id": a }),
-                )
-            })
+            .write(|tx| broscribe_core::queue::request_vectors(tx, &a, None))
             .unwrap();
         let listed = queue.get(&id).unwrap();
-        fx.lib
-            .write(|tx| {
-                queue
-                    .request(tx, VECTORS_KIND, "synthetic-key", |_| {
-                        Ok(serde_json::json!({ "meeting_id": b }))
-                    })
-                    .map(|_| ())
-            })
+        let lease = queue.claim(&fx.lib, &id, fx.env().probe).unwrap().unwrap();
+        lease
+            .set_input(&fx.lib, serde_json::json!({ "meeting_id": b }))
             .unwrap();
+        lease.release(&fx.lib).unwrap();
         let mut claimed = None;
-        let outcome = run_vectors_job(&fx.env(), &queue, &listed, &mut claimed, || {
+        let outcome = run_vectors_job(&fx.env(), &queue, &listed, &mut claimed, None, |_, _| {
             Ok(crate::vectors::TextModel::Unavailable {
                 id: "synthetic-text".into(),
                 reason: "synthetic".into(),
@@ -4140,6 +5374,270 @@ mod follow_up_tests {
         match std::fs::read_dir(cache.join(PLAYBACK_CACHE_DIR)) {
             Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn r50_prepare_audio_checks_only_its_own_playback_ledger() {
+        use broscribe_core::ledger::{Owner, Store, repair_file};
+
+        for (own, awaiting_repair) in [(false, false), (false, true), (true, false), (true, true)] {
+            let fx = Fixture::new();
+            let (id, job, cache) = playback_setup(&fx);
+            let store = Store::cache(&cache, fx.lib.root());
+            let ledger_owner = if own {
+                id.clone()
+            } else {
+                "m-ffaaaa".parse().unwrap()
+            };
+            let ledger = store.file(&Owner::Meeting(ledger_owner));
+            let (path, contents): (_, &[u8]) = if awaiting_repair {
+                (repair_file(&ledger), br#"{"written":[]}"#)
+            } else {
+                (ledger, b"{ damaged")
+            };
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+            let result = playback_job(&fx.env(), &cache, &lease, lease.claimed_job(), &mut |_| {});
+            if own {
+                assert!(matches!(result, Err(Error::Schema(_))), "{result:?}");
+                assert!(playback_files(&cache).is_empty());
+            } else {
+                result.unwrap();
+                let sha = fx.lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+                let ready = ready_playback_cache(&fx.lib, &cache, &id, &sha)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(playback_files(&cache), [ready]);
+            }
+            assert_eq!(std::fs::read(path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn r47_readable_playback_names_are_unique_and_bound_to_the_full_hash() {
+        use broscribe_core::ledger::{Kind, Owner, Store};
+
+        for collides in [false, true] {
+            let fx = Fixture::new();
+            let (id, job, cache) = playback_setup(&fx);
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let sha = meeting.recording.unwrap().sha256;
+            let date = meeting.started_at.with_timezone(&chrono::Local);
+            let stem = format!("{}-{}", date.format("%Y-%m-%d-%H%M"), &sha[..8]);
+            let folder = cache.join(PLAYBACK_CACHE_DIR);
+            let first = folder.join(format!("{stem}.wav"));
+            let second = folder.join(format!("{stem}-2.wav"));
+            let other: MeetingId = "m-ffaaaa".parse().unwrap();
+            if collides {
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(&first, b"existing bytes").unwrap();
+                // Another meeting still lists the second name even though
+                // its file disappeared. Do not publish into that slot.
+                std::fs::write(&second, b"another meeting's bytes").unwrap();
+                Store::cache(&cache, fx.lib.root())
+                    .record(&Owner::Meeting(other.clone()), &second, Kind::PlaybackCache)
+                    .unwrap();
+                std::fs::remove_file(&second).unwrap();
+            }
+
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+            playback_job(&fx.env(), &cache, &lease, lease.claimed_job(), &mut |_| {}).unwrap();
+            let ready = ready_playback_cache(&fx.lib, &cache, &id, &sha)
+                .unwrap()
+                .unwrap();
+            if collides {
+                assert_eq!(ready, folder.join(format!("{stem}-3.wav")));
+                assert_eq!(std::fs::read(&first).unwrap(), b"existing bytes");
+                assert!(!second.exists());
+            } else {
+                assert_eq!(ready, first);
+            }
+
+            let different_sha = format!(
+                "{}{}",
+                &sha[..63],
+                if sha.ends_with('0') { '1' } else { '0' }
+            );
+            assert_eq!(
+                ready_playback_cache(&fx.lib, &cache, &id, &different_sha).unwrap(),
+                None
+            );
+            assert_eq!(
+                ready_playback_cache(&fx.lib, &cache, &other, &sha).unwrap(),
+                None
+            );
+            std::fs::write(&ready, b"replacement").unwrap();
+            assert_eq!(
+                ready_playback_cache(&fx.lib, &cache, &id, &sha).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn r39_playback_does_not_claim_existing_cache_files() {
+        use broscribe_core::ledger::{Kind, Owner, Store};
+
+        for modified in [false, true] {
+            let fx = Fixture::new();
+            let (id, job, cache) = playback_setup(&fx);
+            let sha = fx.lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+            let target = playback_cache_path(&cache, &sha);
+            let store = Store::cache(&cache, fx.lib.root());
+            let owner = Owner::Meeting(id.clone());
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, b"previous bytes").unwrap();
+            if modified {
+                store.record(&owner, &target, Kind::PlaybackCache).unwrap();
+            }
+            let before = store.read(&owner).unwrap();
+            std::fs::write(&target, b"user bytes").unwrap();
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+            playback_job(&fx.env(), &cache, &lease, lease.claimed_job(), &mut |_| {}).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"user bytes");
+            let fresh = ready_playback_cache(&fx.lib, &cache, &id, &sha)
+                .unwrap()
+                .expect("prepared cache is listed");
+            assert_ne!(fresh, target);
+            assert_eq!(&std::fs::read(&fresh).unwrap()[..4], b"RIFF");
+            let mut after = store.read(&owner).unwrap().unwrap();
+            after.entries.retain(|entry| store.resolve(entry) != fresh);
+            assert_eq!(
+                after.entries,
+                before.map(|ledger| ledger.entries).unwrap_or_default(),
+                "modified: {modified}"
+            );
+        }
+    }
+
+    #[test]
+    fn r39_playback_keeps_a_file_that_appears_during_decode() {
+        let fx = Fixture::new();
+        let (id, job, cache) = playback_setup(&fx);
+        let meeting = fx.lib.load_meeting(&id).unwrap();
+        let sha = meeting.recording.unwrap().sha256;
+        let target = playback_cache_candidate(&cache, meeting.started_at, &sha, 1).unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        playback_job(&fx.env(), &cache, &lease, lease.claimed_job(), &mut |_| {
+            std::fs::write(&target, b"concurrent bytes").unwrap();
+        })
+        .unwrap();
+        assert!(std::fs::read(&target).unwrap() == b"concurrent bytes");
+        let fresh = ready_playback_cache(&fx.lib, &cache, &id, &sha)
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh, target);
+        assert_eq!(playback_files(&cache).len(), 2);
+    }
+
+    #[test]
+    fn playback_without_hard_links_publishes_only_its_own_file() {
+        use broscribe_core::ledger::{Owner, Store, file_mark};
+
+        for already_exists in [false, true] {
+            let fx = Fixture::new();
+            let (id, job, cache) = playback_setup(&fx);
+            let meeting = fx.lib.load_meeting(&id).unwrap();
+            let sha = meeting.recording.unwrap().sha256;
+            let target = playback_cache_candidate(&cache, meeting.started_at, &sha, 1).unwrap();
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+            playback_job_with_link(
+                &fx.env(),
+                &cache,
+                &lease,
+                lease.claimed_job(),
+                &mut |_| {},
+                |file, path| {
+                    if already_exists && path.file_name() == target.file_name() {
+                        std::fs::write(path, b"concurrent bytes").unwrap();
+                    }
+                    Err(unsupported(file))
+                },
+            )
+            .unwrap();
+            let ledger = Store::cache(&cache, fx.lib.root())
+                .read(&Owner::Meeting(id))
+                .unwrap();
+            let bytes = std::fs::read(&target).unwrap();
+            let ledger = ledger.unwrap();
+            assert_eq!(ledger.entries.len(), 1);
+            let published = cache.join(&ledger.entries[0].path);
+            assert_eq!(ledger.entries[0].mark, file_mark(&published).unwrap());
+            if already_exists {
+                assert_eq!(bytes, b"concurrent bytes");
+                assert_ne!(published, target);
+                assert_eq!(playback_files(&cache).len(), 2);
+            } else {
+                assert_eq!(published, target);
+                assert_eq!(playback_files(&cache), [target]);
+            }
+            assert_eq!(&std::fs::read(published).unwrap()[..4], b"RIFF");
+        }
+    }
+
+    fn unsupported(file: tempfile::NamedTempFile) -> tempfile::PersistError {
+        tempfile::PersistError {
+            error: std::io::ErrorKind::Unsupported.into(),
+            file,
+        }
+    }
+
+    /// r42 C42-4: a file restored at the staging name before publication is
+    /// neither published as ready (link path) nor removed (copy fallback).
+    #[test]
+    fn r67_playback_publishes_and_cleans_only_its_own_staged_file() {
+        use broscribe_core::ledger::{Owner, Store};
+
+        for linked in [true, false] {
+            let fx = Fixture::new();
+            let (id, job, cache) = playback_setup(&fx);
+            let queue = Queue::open(fx.lib.root()).unwrap();
+            let lease = queue.claim(&fx.lib, &job, &fx.probe).unwrap().unwrap();
+            let restored = std::cell::RefCell::new(None);
+            let result = playback_job_with_link(
+                &fx.env(),
+                &cache,
+                &lease,
+                lease.claimed_job(),
+                &mut |_| {},
+                |file, path| {
+                    let staged = file.path().to_owned();
+                    std::fs::remove_file(&staged).unwrap();
+                    std::fs::write(&staged, b"restored synthetic bytes").unwrap();
+                    *restored.borrow_mut() = Some(staged);
+                    if linked {
+                        file.persist_noclobber(path)
+                    } else {
+                        Err(unsupported(file))
+                    }
+                },
+            );
+            let restored = restored.into_inner().unwrap();
+            let ledger = Store::cache(&cache, fx.lib.root())
+                .read(&Owner::Meeting(id))
+                .unwrap();
+            if linked {
+                assert!(result.is_err(), "linked: {result:?}");
+                assert!(ledger.is_none_or(|l| l.entries.is_empty()), "nothing ready");
+            } else {
+                assert_eq!(
+                    std::fs::read(&restored).unwrap(),
+                    b"restored synthetic bytes",
+                    "the restored file stays"
+                );
+                let ledger = ledger.unwrap();
+                let published = cache.join(&ledger.entries[0].path);
+                assert_eq!(&std::fs::read(published).unwrap()[..4], b"RIFF");
+            }
         }
     }
 

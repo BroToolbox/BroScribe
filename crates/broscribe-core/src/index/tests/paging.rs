@@ -380,7 +380,7 @@ fn every_committed_index_write_makes_cursors_stale() {
             "pending repair",
             false,
             Box::new(|lib: &Library| {
-                let report = lib.write(|tx| Index::repair_pending(tx)).unwrap();
+                let report = lib.write(Index::repair_pending).unwrap();
                 assert_eq!(report.meetings, 1);
                 assert!(pending(lib).is_current());
             }),

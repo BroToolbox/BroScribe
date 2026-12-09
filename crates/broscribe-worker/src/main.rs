@@ -1,6 +1,8 @@
 //! One process per job; sensitive material never travels in arguments.
 use broscribe_core::config::{Config, Profile};
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::{Error, Library, Result, queue::JobId};
+use broscribe_ipc::live::SpeakersEvent;
 use broscribe_ipc::{LiveEvent, WorkerProblem};
 use broscribe_models::{ExecutionContext, Role, SherpaProvider};
 use broscribe_platform::resolve_paths;
@@ -70,6 +72,11 @@ enum Command {
         #[arg(long = "meeting")]
         meetings: Vec<String>,
     },
+    #[command(hide = true)]
+    RetentionPublications {
+        #[arg(required = true)]
+        publications: Vec<String>,
+    },
 }
 fn main() -> ExitCode {
     match run(Args::parse()) {
@@ -80,19 +87,47 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// Send retained-file notices to the agent's inherited stderr. Ordinary
+/// progress continues through the worker's JSON job events on stdout.
+struct KeptAudioNotes;
+
+impl broscribe_pipeline::ProgressSink for KeptAudioNotes {
+    fn say(&self, _: std::fmt::Arguments<'_>) {}
+
+    fn kept_audio(&self, path: &Path, reason: &str) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{} stays in place. {reason}",
+            path.display()
+        );
+    }
+}
+
 fn run(args: Args) -> broscribe_core::Result<()> {
-    let paths = NativePlatform::paths();
-    let paths = resolve_paths(paths.as_ref())?;
-    let lease = broscribe_core::maintenance::ModeLease::acquire(
+    let native_paths = NativePlatform::paths();
+    let mut paths = resolve_paths(native_paths.as_ref())?;
+    let lease = broscribe_core::maintenance::ModeLease::acquire_with_claims(
         &paths.data_dir,
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        Some(&native_paths.profile_claims()),
     )?;
     lease.require_normal()?;
+    paths.cache_dir =
+        broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
     let _ = NativePlatform::process_priority()
         .set_current_process(broscribe_platform::PriorityClass::Utility);
     let config = load_config(&args.command, &paths.data_dir, &mut std::io::stdout())?;
     let root = paths.library(args.library.as_deref(), config.library.as_deref());
-    let lib = Library::open(root)?;
+    let lib = Library::open(root)?
+        .with_cleanup_profile(&paths.data_dir)
+        .with_playback_cache(&broscribe_platform::stable_path(&paths.cache_dir))
+        .with_managed_media_roots([
+            paths.data_dir.clone(),
+            paths.cache_dir.clone(),
+            native_paths.data_dir(),
+            native_paths.cache_dir(),
+        ]);
     let probe = NativePlatform::process_probe();
     match args.command {
         Command::Live { session_id: _ } => {
@@ -121,12 +156,13 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                     "live speakers start names another session".into(),
                 ));
             }
+            let mut out = std::io::stdout();
+            let provider = live_speakers_settings(&mut out, &paths.data_dir, &config.profile)?;
             let (diarizer, embedder) = broscribe_worker::speakers::load_models(
-                &mut std::io::stdout(),
+                &mut out,
                 &config.profile.diarization,
                 &config.profile.speaker_embedding,
                 || {
-                    let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
                     Ok((
                         provider.load_diarizer(
                             &config.profile.diarization,
@@ -135,7 +171,8 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                         provider.load_speaker_embedder(&config.profile.speaker_embedding)?,
                     ))
                 },
-            )?;
+            )
+            .map_err(|e| live_speakers_failed(&mut out, LiveStage::Load, e))?;
             let mut evidence = broscribe_pipeline::live_identity::LibraryEvidence::new(
                 lib.clone(),
                 Some(paths.data_dir.clone()),
@@ -144,7 +181,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
             broscribe_worker::speakers::run(
                 &start,
                 Box::new(input),
-                Box::new(std::io::stdout()),
+                Box::new(out),
                 &broscribe_pipeline::live_identity::SpeakerModels {
                     diarizer: &diarizer,
                     embedder: &embedder,
@@ -223,7 +260,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 decoders: &decoders,
                 probe: probe.as_ref(),
                 execution: &execution,
-                progress: None,
+                progress: Some(&KeptAudioNotes),
             };
             let secrets = std::sync::Arc::from(NativePlatform::secret_store(&paths.data_dir));
             let opts = broscribe_pipeline::worker::WorkerOptions {
@@ -250,29 +287,14 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                     }
                 },
             )?;
-            // Search vectors for what the job completed, outside the lock,
-            // under the consent configured now (best effort: the job's
-            // outcome stands; stdout is the event stream, so notes go to
-            // stderr).
-            if result.batches_resolved || !result.imported.is_empty() {
-                let updated = Config::load(&opts.data_dir)
-                    .and_then(|current| {
-                        broscribe_pipeline::vectors::text_model(
-                            &current,
-                            &opts.data_dir,
-                            opts.secrets.as_ref(),
-                            &execution,
-                        )
-                    })
-                    .and_then(|model| match model.embedder() {
-                        Some(embedder) => {
-                            broscribe_pipeline::vectors::embed_completed(&lib, embedder, &result)
-                        }
-                        None => Ok(()),
-                    });
-                if let Err(e) = updated {
-                    eprintln!("note: search vectors not updated ({})", e.code());
-                }
+            if let Err(e) = broscribe_pipeline::vectors::refresh_completed(
+                &lib,
+                &result,
+                &opts.data_dir,
+                opts.secrets.as_ref(),
+                &execution,
+            ) {
+                eprintln!("note: search vectors not updated ({})", e.code());
             }
             if result.failed > 0 {
                 return Err(broscribe_core::Error::Internal("job failed".into()));
@@ -299,6 +321,21 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                     cache_dir: Some(paths.cache_dir),
                     ..Default::default()
                 },
+            )?;
+            Ok(())
+        }
+        Command::RetentionPublications { publications } => {
+            let publications = publications
+                .iter()
+                .map(|value| serde_json::from_str::<TranscriptRevision>(value))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| Error::InvalidInput(format!("transcript revision: {error}")))?;
+            broscribe_pipeline::retention::apply_publications(
+                &lib,
+                &paths.data_dir,
+                probe.as_ref(),
+                &publications,
+                &paths.cache_dir,
             )?;
             Ok(())
         }
@@ -344,13 +381,44 @@ fn live_failed(out: &mut dyn Write, stage: LiveStage, e: Error) -> Error {
     e
 }
 
+/// Ends a live-speakers worker on `e`, writing [`SpeakersEvent::Unavailable`]
+/// for terminal failures so the daemon stops restarting it.
+fn live_speakers_failed(out: &mut dyn Write, stage: LiveStage, e: Error) -> Error {
+    if let Some(reason) = live_terminal(stage, &e)
+        && let Ok(line) = (SpeakersEvent::Unavailable { reason }).to_line()
+    {
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+    }
+    e
+}
+
 /// The config. A live worker whose config cannot be used ends as
-/// [`live_failed`] does at its settings stage.
+/// [`live_failed`] / [`live_speakers_failed`] does at its settings stage.
 fn load_config(command: &Command, data_dir: &Path, out: &mut dyn Write) -> Result<Config> {
     Config::load(data_dir).map_err(|e| match command {
         Command::Live { .. } => live_failed(out, LiveStage::Settings, e),
+        Command::LiveSpeakers { .. } => live_speakers_failed(out, LiveStage::Settings, e),
         _ => e,
     })
+}
+
+fn require_sherpa_model(registry: &broscribe_models::Registry, id: &str, role: Role) -> Result<()> {
+    let entry = registry.require(id)?;
+    if !entry.has_role(role) {
+        return Err(Error::InvalidInput(format!(
+            "model {} does not have the {role:?} role",
+            entry.id
+        )));
+    }
+    if entry.runtime != broscribe_models::sherpa::RUNTIME {
+        return Err(Error::Unsupported(format!(
+            "model {} runs on `{}`, not `{}`",
+            entry.id,
+            entry.runtime,
+            broscribe_models::sherpa::RUNTIME
+        )));
+    }
+    Ok(())
 }
 
 /// The live worker's settings stage, before any model loads: the model
@@ -370,23 +438,28 @@ fn live_settings(
 fn resolve_live(data_dir: &Path, profile: &Profile) -> Result<(SherpaProvider, String)> {
     let provider = SherpaProvider::from_data_dir(data_dir)?;
     let registry = provider.registry();
-    let vad = registry.require(&profile.vad)?;
-    if !vad.has_role(Role::Vad) {
-        return Err(Error::InvalidInput(format!(
-            "model {} does not have the vad role",
-            vad.id
-        )));
-    }
-    if vad.runtime != broscribe_models::sherpa::RUNTIME {
-        return Err(Error::Unsupported(format!(
-            "model {} runs on `{}`, not `{}`",
-            vad.id,
-            vad.runtime,
-            broscribe_models::sherpa::RUNTIME
-        )));
-    }
+    require_sherpa_model(registry, &profile.vad, Role::Vad)?;
     let live = registry.live_model(profile)?.id.clone();
     Ok((provider, live))
+}
+
+/// The live-speakers worker's settings stage: checks the registry and the
+/// profile's diarization and speaker-embedding models before loading them.
+fn live_speakers_settings(
+    out: &mut dyn Write,
+    data_dir: &Path,
+    profile: &Profile,
+) -> Result<SherpaProvider> {
+    resolve_live_speakers(data_dir, profile)
+        .map_err(|e| live_speakers_failed(out, LiveStage::Settings, e))
+}
+
+fn resolve_live_speakers(data_dir: &Path, profile: &Profile) -> Result<SherpaProvider> {
+    let provider = SherpaProvider::from_data_dir(data_dir)?;
+    let registry = provider.registry();
+    require_sherpa_model(registry, &profile.diarization, Role::Diarization)?;
+    require_sherpa_model(registry, &profile.speaker_embedding, Role::SpeakerEmbedding)?;
+    Ok(provider)
 }
 
 #[cfg(test)]
@@ -500,6 +573,18 @@ mod tests {
             unavailable(WorkerProblem::InvalidSettings)
         );
         let mut out = Vec::new();
+        let speakers = Command::LiveSpeakers {
+            session_id: "synthetic".into(),
+        };
+        let err = load_config(&speakers, tmp.path(), &mut out).unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(
+            speaker_events(&out).pop(),
+            Some(SpeakersEvent::Unavailable {
+                reason: WorkerProblem::InvalidSettings
+            })
+        );
+        let mut out = Vec::new();
         let retention = Command::Retention {
             meetings: Vec::new(),
         };
@@ -511,6 +596,65 @@ mod tests {
         assert_eq!(
             settings(tmp.path(), &Config::default().profile),
             ("invalid_input", unavailable(WorkerProblem::InvalidSettings))
+        );
+    }
+
+    fn speaker_events(out: &[u8]) -> Vec<SpeakersEvent> {
+        std::str::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| SpeakersEvent::parse(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn missing_or_invalid_live_speaker_models_emit_terminal_unavailable_line() {
+        let mut out = Vec::new();
+        let err = broscribe_worker::speakers::load_models(&mut out, "d", "e", || -> Result<()> {
+            Err(Error::ModelMissing("d is not installed".into()))
+        })
+        .map_err(|e| live_speakers_failed(&mut out, LiveStage::Load, e))
+        .unwrap_err();
+        assert_eq!(err.code(), "model_missing");
+        assert_eq!(
+            speaker_events(&out).pop(),
+            Some(SpeakersEvent::Unavailable {
+                reason: WorkerProblem::ModelMissing
+            })
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let default = Config::default().profile;
+        let wrong_role = Profile {
+            diarization: default.vad.clone(),
+            ..default.clone()
+        };
+        let mut out = Vec::new();
+        let err = live_speakers_settings(&mut out, tmp.path(), &wrong_role)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert_eq!(
+            speaker_events(&out).pop(),
+            Some(SpeakersEvent::Unavailable {
+                reason: WorkerProblem::InvalidSettings
+            })
+        );
+
+        let unlisted = Profile {
+            speaker_embedding: "not-a-model".into(),
+            ..default
+        };
+        let mut out = Vec::new();
+        let err = live_speakers_settings(&mut out, tmp.path(), &unlisted)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code(), "model_missing");
+        assert_eq!(
+            speaker_events(&out).pop(),
+            Some(SpeakersEvent::Unavailable {
+                reason: WorkerProblem::ModelMissing
+            })
         );
     }
 }

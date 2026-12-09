@@ -34,6 +34,7 @@ image = { version = "=0.25.10", default-features = false, features = ["png"] }
 # locked through gpui-base, whose own `parse_markdown` forces math on and
 # drops unknown inline HTML (catalog D32); MIT.
 markdown = "=1.0.0"
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -42,6 +43,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
+proptest = "=1.12.0"
+# Exercise the same state mapping as the Linux adapter without a desktop bus.
+accesskit_atspi_common = "=0.21.1"
 # Turns on test-support in GPUI, the platform crate, gpui-base and
 # gpui-component together.
 gpui = { workspace = true, features = ["test-support"] }
@@ -50,6 +55,8 @@ resvg.workspace = true
 # The queue worker runs the speaker recheck in GPUI tests (never in the app).
 broscribe-models.workspace = true
 broscribe-pipeline.workspace = true
+# Real CLI JSON replies for desktop recovery and refusal tests.
+broscribe-cli = { path = "../broscribe-cli" }
 
 # The motion source test (ui.rs) parses the app's sources to leave out
 # test-only code and match on the rest's syntax tree; the versions GPUI's proc

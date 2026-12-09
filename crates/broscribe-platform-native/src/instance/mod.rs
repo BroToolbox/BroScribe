@@ -70,8 +70,9 @@ impl InstanceChannel for NativeInstanceChannel {
     fn request(&self, request: HandoffRequest, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
         let mut absent = None;
+        let word = request.word();
         let answer = loop {
-            match platform::exchange(&self.data_dir, request.word(), deadline) {
+            match platform::exchange(&self.data_dir, &word, deadline) {
                 Ok(answer) => break answer,
                 // The running app may still be starting: try again until
                 // the deadline.

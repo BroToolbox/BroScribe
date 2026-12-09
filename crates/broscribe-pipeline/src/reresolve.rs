@@ -28,16 +28,19 @@
 //! crash cut short is repaired by the next run even though the meeting then
 //! looks unchanged ([`repair_publication`]).
 
+use std::collections::BTreeMap;
 use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 
-use broscribe_core::config::Thresholds;
+use broscribe_core::activity::CleanupReceipt;
+use broscribe_core::config::{Config, Thresholds};
 use broscribe_core::index::Index;
 use broscribe_core::learning::{InFlight, evidence_fingerprint};
 use broscribe_core::library::MeetingLookup;
 use broscribe_core::ops::SpeakerState;
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{CONFIRM_KIND, PLAYBACK_KIND, Queue, VECTORS_KIND};
-use broscribe_core::schema::{Assignment, Meeting, ProcessingStatus};
+use broscribe_core::schema::{Assignment, Meeting, Person, ProcessingStatus};
 use broscribe_core::{Error, Library, MeetingId, Result, WriteTx, fsutil, ops};
 use broscribe_readers::alignment::RangeEmbeddings;
 use serde::Serialize;
@@ -68,6 +71,13 @@ pub struct ReresolveCounts {
     pub cleared: usize,
     /// A job was working on the meeting: left alone.
     pub skipped_busy: usize,
+    /// The meeting or its planned changes no longer matched the admitted preview.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_preview_changed: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl ReresolveCounts {
@@ -109,6 +119,7 @@ impl AddAssign for ReresolveCounts {
         self.suggested += o.suggested;
         self.cleared += o.cleared;
         self.skipped_busy += o.skipped_busy;
+        self.skipped_preview_changed += o.skipped_preview_changed;
     }
 }
 
@@ -121,6 +132,12 @@ pub struct MeetingPlan {
     /// The speakers whose assignment or person changes.
     #[serde(skip)]
     pub changes: Vec<ops::SpeakerChange>,
+    #[serde(skip)]
+    pub search_publication: Option<crate::vectors::SearchPublication>,
+    #[serde(skip)]
+    pub retention_publication: Option<TranscriptRevision>,
+    #[serde(skip)]
+    pub approval: Option<String>,
 }
 
 impl MeetingPlan {
@@ -132,6 +149,19 @@ impl MeetingPlan {
                 ..ReresolveCounts::default()
             },
             changes: Vec::new(),
+            search_publication: None,
+            retention_publication: None,
+            approval: None,
+        }
+    }
+
+    fn preview_changed(meeting_id: MeetingId) -> Self {
+        Self {
+            counts: ReresolveCounts {
+                skipped_preview_changed: 1,
+                ..ReresolveCounts::default()
+            },
+            ..Self::busy(meeting_id)
         }
     }
 }
@@ -147,12 +177,95 @@ pub(crate) struct Planned {
 }
 
 impl Planned {
+    pub(crate) fn publication(&self) -> Result<TranscriptRevision> {
+        TranscriptRevision::capture(&self.meeting)
+    }
+
+    pub(crate) fn window_revision(&self) -> String {
+        broscribe_core::index::meeting_window_revision(&self.meeting)
+    }
+
     fn summary(&self) -> MeetingPlan {
         MeetingPlan {
             meeting_id: self.base.id.clone(),
             counts: ReresolveCounts::of(&self.changes),
             changes: self.changes.clone(),
+            search_publication: None,
+            retention_publication: None,
+            approval: None,
         }
+    }
+
+    /// Bind the whole input and planned write, including changes to groups,
+    /// participants, live decisions and review notes with no assignment change.
+    /// Use the creating meeting and slot for a caption person created by
+    /// this run, so a later plan can match across preview and publication.
+    fn approval(&self, bindings: &CaptionBindings) -> Result<String> {
+        use broscribe_core::confirmation::digest;
+        let people = &self.captions.created;
+        let mut outcome =
+            serde_json::to_value((&self.meeting, &self.changes, &self.captions.prints))
+                .map_err(|error| Error::Internal(format!("encoding a recheck preview: {error}")))?;
+        normalize_new_people(&mut outcome, &|id| {
+            people
+                .iter()
+                .position(|person| person.id.as_str() == id)
+                .map(|slot| (&self.base.id, slot))
+                .or_else(|| bindings.get(id).map(|bound| (&bound.meeting, bound.slot)))
+        });
+        let names: Vec<_> = people.iter().map(|person| &person.name).collect();
+        digest(&(&self.base, outcome, names))
+    }
+}
+
+type CaptionBindings = BTreeMap<String, CaptionBinding>;
+
+struct CaptionBinding {
+    meeting: MeetingId,
+    slot: usize,
+    profile: Person,
+}
+
+fn bind_created_people(
+    bindings: &mut CaptionBindings,
+    meeting: &MeetingId,
+    people: impl Iterator<Item = Result<Person>>,
+) -> Result<()> {
+    for (slot, person) in people.enumerate() {
+        let profile = person?;
+        bindings.insert(
+            profile.id.to_string(),
+            CaptionBinding {
+                meeting: meeting.clone(),
+                slot,
+                profile,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn normalize_new_people<'a>(
+    value: &mut serde_json::Value,
+    binding: &impl Fn(&str) -> Option<(&'a MeetingId, usize)>,
+) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for value in fields.values_mut() {
+                normalize_new_people(value, binding);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for value in items {
+                normalize_new_people(value, binding);
+            }
+        }
+        serde_json::Value::String(id) => {
+            if let Some((meeting, slot)) = binding(id) {
+                *id = format!("new caption person {meeting}/{slot}");
+            }
+        }
+        _ => {}
     }
 }
 
@@ -201,8 +314,8 @@ impl Evidence {
 /// of `model`, against `people` with `thresholds`, honouring rejections and
 /// leaving the paired microphone's speakers as recorded
 /// (`finish::resolve_identities`); then its saved captions replayed,
-/// planned against the people catalog as stored now (callers plan and
-/// publish in one write), and auto groups a caption-proven name made
+/// planned against the saved people or the preview's provisional catalog,
+/// and auto groups a caption-proven name made
 /// incompatible dissolved ([`ops::reconcile_auto_groups`]). `dir` is the
 /// meeting's folder, as the caller found it. `None` when nothing would
 /// change.
@@ -210,7 +323,8 @@ impl Evidence {
 /// No audio is decoded: a caption naming keeps the caption sample the
 /// recording stored for it (unchanged ranges, same ID) but adds none.
 /// Review dismissals ("Can't tell") are kept: they are not identities.
-pub(crate) fn plan_meeting(
+#[allow(clippy::too_many_arguments)]
+fn plan_meeting(
     lib: &Library,
     dir: &Path,
     people: &ops::PeopleSamples,
@@ -218,25 +332,32 @@ pub(crate) fn plan_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    mut caption_people: Option<&mut Vec<Person>>,
+    kept_captions: &mut Option<PathBuf>,
 ) -> Result<Option<Planned>> {
     let mut meeting = base.clone();
     crate::live_identity::recheck_meeting(lib, &mut meeting)?;
     let states = caption_replay::speaker_states(&meeting);
     crate::finish::resolve_identities(&mut meeting, model, people, thresholds)?;
     let mut captions = CaptionWrites::default();
-    if dir.join("captions.jsonl").exists() {
-        // The catalog as stored in this write: never a person another
-        // meeting only planned to create.
-        let mut known = lib.list_people()?;
-        caption_replay::plan_saved_captions(
+    if broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl")) {
+        let mut stored;
+        let known = if let Some(people) = caption_people.as_deref_mut() {
+            people
+        } else {
+            stored = lib.list_people()?;
+            &mut stored
+        };
+        let (_, kept) = caption_replay::plan_saved_captions(
             lib,
             dir,
-            &mut known,
+            known,
             &mut meeting,
             &RangeEmbeddings::default(),
             &[],
             &mut captions,
         )?;
+        *kept_captions = kept;
     }
     let proven = ops::caption_proven(lib, &meeting)?;
     if !ops::reconcile_auto_groups(&mut meeting, &proven).is_empty() {
@@ -244,7 +365,10 @@ pub(crate) fn plan_meeting(
     }
     ops::guard_automatic_names(&mut meeting);
     ops::reconcile_live_speakers(lib, &mut meeting, live)?;
-    ops::refresh_identity_conflict_notes(lib, &mut meeting)?;
+    let planned_people = caption_people
+        .as_deref()
+        .map_or(captions.created.as_slice(), Vec::as_slice);
+    ops::refresh_identity_conflict_notes_with_people(lib, &mut meeting, planned_people)?;
     let changes = caption_replay::speaker_changes(&meeting, states);
     if meeting == *base && captions == CaptionWrites::default() {
         return Ok(None);
@@ -323,6 +447,7 @@ pub(crate) fn visit(
     evidence: &mut Evidence,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
     let (dir, meeting) = match meetings.find(lib, id) {
         Ok(found) => found,
@@ -347,6 +472,8 @@ pub(crate) fn visit(
         &evidence.model,
         thresholds,
         live,
+        None,
+        kept_captions,
     ) {
         Ok(Some(p)) => Ok(Visit::Planned(Box::new(p))),
         Ok(None) => Ok(Visit::Unchanged),
@@ -360,7 +487,15 @@ pub(crate) fn visit(
 /// samples ([`ops::sync_weak_samples`]); a refresh of its search vectors is
 /// queued when its windows changed. Every step is idempotent, so a retry
 /// after a crash repairs what the crash left out.
-pub(crate) fn publish(tx: &mut WriteTx<'_>, index: &mut Index, plan: Planned) -> Result<()> {
+pub(crate) fn publish(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    plan: Planned,
+    search_confirmation: Option<&str>,
+) -> Result<()> {
+    if let Some(confirmation) = search_confirmation {
+        tx.bind_learning_search(confirmation);
+    }
     if plan.captions != CaptionWrites::default() {
         let mut people = tx.library().list_people()?;
         people.extend(
@@ -378,12 +513,17 @@ pub(crate) fn publish(tx: &mut WriteTx<'_>, index: &mut Index, plan: Planned) ->
         let windows = index.window_revision(&meeting.id)?;
         ops::sync_live_promotions(tx, Some(&plan.base), &meeting, &plan.model)?;
         meeting.updated_at = broscribe_core::schema::now();
+        if windows.as_deref() != Some(&broscribe_core::index::meeting_window_revision(&meeting)) {
+            // Write the narrower approval before a revised transcript can
+            // become visible, including after an interrupted publication.
+            broscribe_core::queue::request_vectors_for_publication(
+                tx,
+                &TranscriptRevision::capture(&meeting)?,
+                search_confirmation,
+            )?;
+        }
         tx.save_meeting(&meeting)?;
         index.upsert_meeting(tx, &meeting)?;
-        if index.window_revision(&meeting.id)? != windows {
-            let (key, input) = crate::worker::vectors_job_input(&meeting.id);
-            Queue::open(tx.root())?.enqueue(tx, VECTORS_KIND, &key, input)?;
-        }
     }
     ops::sync_weak_samples(tx, &meeting, &plan.changes)
 }
@@ -392,7 +532,7 @@ pub(crate) fn publish(tx: &mut WriteTx<'_>, index: &mut Index, plan: Planned) ->
 pub(crate) enum Repaired {
     /// The changes to count (none: nothing reached the meeting, or it is
     /// gone).
-    Applied(Vec<ops::SpeakerChange>),
+    Applied(Vec<ops::SpeakerChange>, Option<TranscriptRevision>),
     /// The meeting cannot be read: nothing to repair now.
     Unreadable(Error),
 }
@@ -412,7 +552,7 @@ pub(crate) fn repair_publication(
 ) -> Result<Repaired> {
     let meeting = match lib.load_meeting(&flight.meeting_id) {
         Ok(m) => m,
-        Err(Error::NotFound(_)) => return Ok(Repaired::Applied(Vec::new())),
+        Err(Error::NotFound(_)) => return Ok(Repaired::Applied(Vec::new(), None)),
         Err(e) if meeting_error(&e) => return Ok(Repaired::Unreadable(e)),
         Err(e) => return Err(e),
     };
@@ -428,14 +568,36 @@ pub(crate) fn repair_publication(
         .cloned()
         .collect();
     if applied.is_empty() {
-        return Ok(Repaired::Applied(applied));
+        return Ok(Repaired::Applied(applied, None));
     }
     let mut index = Index::open(tx.root())?;
+    let revision = TranscriptRevision::capture(&meeting)?;
+    let target = flight
+        .publication
+        .as_ref()
+        .and_then(TranscriptRevision::retention_target);
+    let approved = match &flight.publication {
+        Some(approved) => match &target {
+            Some(target) => target.matches(&meeting)?,
+            None => approved.matches(&meeting)?,
+        },
+        None => flight.search_revision.as_deref() == Some(revision.windows()),
+    };
+    let approval = flight
+        .search_confirmation
+        .as_deref()
+        .filter(|_| approved)
+        .unwrap_or_default();
+    tx.bind_learning_search(approval);
+    broscribe_core::queue::request_vectors_for_publication(tx, &revision, Some(approval))?;
     index.upsert_meeting(tx, &meeting)?;
     ops::sync_weak_samples(tx, &meeting, &applied)?;
-    let (key, input) = crate::worker::vectors_job_input(&meeting.id);
-    Queue::open(tx.root())?.enqueue(tx, VECTORS_KIND, &key, input)?;
-    Ok(Repaired::Applied(applied))
+    // A legacy Search checkpoint cannot authorize retention for the
+    // current speaker assignments. Carry the original revision forward.
+    let retained = target
+        .filter(|_| approved)
+        .map(|target| target.revision().clone());
+    Ok(Repaired::Applied(applied, retained))
 }
 
 /// The library-root file [`re_resolve`] records a meeting's planned
@@ -455,6 +617,38 @@ fn remove_in_flight(path: &Path) -> Result<()> {
     }
 }
 
+fn read_in_flight(lib: &Library) -> Result<Option<InFlight>> {
+    match fsutil::read_json(&in_flight_path(lib.root())) {
+        Ok(flight) => Ok(Some(flight)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReresolveRecovery {
+    pub meeting_id: MeetingId,
+    revision: String,
+}
+
+/// Disclose pending checkpoint recovery. Its original Search grant governs
+/// the recovered publication.
+pub fn preview_recovery(lib: &Library) -> Result<Option<ReresolveRecovery>> {
+    let Some(flight) = read_in_flight(lib)? else {
+        return Ok(None);
+    };
+    let meeting = match lib.load_meeting(&flight.meeting_id) {
+        Ok(meeting) => Some(meeting),
+        Err(Error::NotFound(_)) => None,
+        Err(error) => return Err(error),
+    };
+    let revision = broscribe_core::confirmation::digest(&(&flight, meeting))?;
+    Ok(Some(ReresolveRecovery {
+        meeting_id: flight.meeting_id,
+        revision,
+    }))
+}
+
 /// Under the caller's write: repairs the publication an interrupted
 /// [`re_resolve`] left (its checkpoint) and removes the checkpoint. Returns
 /// what the repair counted, when anything had reached the meeting. A
@@ -463,13 +657,11 @@ fn remove_in_flight(path: &Path) -> Result<()> {
 fn repair_interrupted(tx: &mut WriteTx<'_>) -> Result<Option<MeetingPlan>> {
     let lib = tx.library().clone();
     let path = in_flight_path(lib.root());
-    let flight: InFlight = match fsutil::read_json(&path) {
-        Ok(f) => f,
-        Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(flight) = read_in_flight(&lib)? else {
+        return Ok(None);
     };
-    let applied = match repair_publication(tx, &lib, &flight)? {
-        Repaired::Applied(applied) => applied,
+    let (applied, retained) = match repair_publication(tx, &lib, &flight)? {
+        Repaired::Applied(applied, retained) => (applied, retained),
         Repaired::Unreadable(e) => return Err(e),
     };
     remove_in_flight(&path)?;
@@ -477,6 +669,9 @@ fn repair_interrupted(tx: &mut WriteTx<'_>) -> Result<Option<MeetingPlan>> {
         meeting_id: flight.meeting_id,
         counts: ReresolveCounts::of(&applied),
         changes: applied,
+        search_publication: None,
+        retention_publication: retained,
+        approval: None,
     }))
 }
 
@@ -485,9 +680,9 @@ fn repair_interrupted(tx: &mut WriteTx<'_>) -> Result<Option<MeetingPlan>> {
 /// ([`Queue::check_meeting_idle_readonly`]): what `identity re-resolve
 /// --dry-run` shows. Meetings a job works on are listed as `skipped_busy`;
 /// meetings with nothing to change are left out. Every meeting is planned
-/// against the samples and people catalog as stored when it is planned,
-/// as a real run does when nothing else writes meanwhile. Listed in
-/// meeting ID order, as [`re_resolve`] lists what it did.
+/// against the saved samples and a catalog that includes the people
+/// earlier plans would create. Planned in meeting ID order, as
+/// [`re_resolve`] runs them.
 pub fn plan(
     lib: &Library,
     model: &str,
@@ -502,9 +697,29 @@ pub fn plan_with_live(
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
 ) -> Result<Vec<MeetingPlan>> {
+    plan_meetings(lib, model, thresholds, live, &mut Vec::new())
+}
+
+fn plan_meetings(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    live: &broscribe_core::config::LiveConfig,
+    kept_unchanged: &mut Vec<PathBuf>,
+) -> Result<Vec<MeetingPlan>> {
     let people = ops::load_person_samples(lib, model)?;
+    let mut caption_people = lib.list_people()?;
+    let mut bindings = CaptionBindings::new();
     let mut out = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
+    let mut dirs = lib.list_meeting_dirs()?;
+    // The short ID suffix determines the order of canonical folders.
+    dirs.sort_by_cached_key(|dir| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('-'))
+            .map(|(_, suffix)| suffix.to_owned())
+    });
+    for dir in dirs {
         let base = lib.load_meeting_at(&dir)?;
         if base.processing.status != ProcessingStatus::Done {
             continue;
@@ -517,11 +732,32 @@ pub fn plan_with_live(
             }
             Err(e) => return Err(e),
         }
-        if let Some(p) = plan_meeting(lib, &dir, &people, &base, model, thresholds, live)? {
-            out.push(p.summary());
+        let mut kept = None;
+        if let Some(p) = plan_meeting(
+            lib,
+            &dir,
+            &people,
+            &base,
+            model,
+            thresholds,
+            live,
+            Some(&mut caption_people),
+            &mut kept,
+        )? {
+            let mut shown = p.summary();
+            shown.approval = Some(p.approval(&bindings)?);
+            bind_created_people(
+                &mut bindings,
+                &base.id,
+                p.captions.created.into_iter().map(Ok),
+            )?;
+            out.push(shown);
+        } else {
+            // Confirmed runs only revisit meetings with a planned write.
+            kept_unchanged.extend(kept);
         }
     }
-    // Folders sort by date and title; the real run goes by ID.
+    // Use the canonical IDs for the report, including hand-edited files.
     out.sort_by(|a, b| a.meeting_id.cmp(&b.meeting_id));
     Ok(out)
 }
@@ -548,32 +784,193 @@ pub fn re_resolve_with_live(
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
 ) -> Result<Vec<MeetingPlan>> {
-    let mut out: Vec<MeetingPlan> = lib.write(repair_interrupted)?.into_iter().collect();
+    let repaired = lib.write(repair_interrupted)?;
+    re_resolve_remaining(lib, model, thresholds, live, None, repaired, None)
+}
+
+pub struct ReresolveAdmission {
+    pub config: Config,
+    pub search: String,
+    /// The admitted preview, including its unchanged busy rows. With only a
+    /// Search destination confirmation, there is no meeting-scope preview.
+    pub preview: Option<ReresolvePreview>,
+}
+
+pub struct ReresolvePreview {
+    pub meetings: Vec<MeetingPlan>,
+    pub recovery: Option<ReresolveRecovery>,
+    kept_captions: Vec<PathBuf>,
+}
+
+pub fn preview(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    live: &broscribe_core::config::LiveConfig,
+) -> Result<ReresolvePreview> {
+    let mut kept_captions = Vec::new();
+    Ok(ReresolvePreview {
+        meetings: plan_meetings(lib, model, thresholds, live, &mut kept_captions)?,
+        recovery: preview_recovery(lib)?,
+        kept_captions,
+    })
+}
+
+/// Admit the confirmed consequences in the same writer that starts the
+/// recheck. Subsequent writes use only its targets and revalidate their plans.
+pub fn re_resolve_confirmed(
+    lib: &Library,
+    admit: impl FnOnce() -> Result<ReresolveAdmission>,
+) -> Result<(Vec<MeetingPlan>, Config, String)> {
+    let (
+        repaired,
+        ReresolveAdmission {
+            config,
+            search,
+            preview,
+        },
+    ) = lib.write_admitted(
+        || {
+            let admitted = admit()?;
+            if let Some(preview) = &admitted.preview
+                && preview_recovery(lib)? != preview.recovery
+            {
+                return Err(broscribe_core::confirmation::changed());
+            }
+            Ok(admitted)
+        },
+        |tx, admitted| {
+            let mut repaired = repair_interrupted(tx)?;
+            // The new retention preview covers the newly planned writes.
+            if admitted.preview.is_some()
+                && let Some(repaired) = &mut repaired
+            {
+                repaired.retention_publication = None;
+            }
+            Ok((repaired, admitted))
+        },
+    )?;
+    let model = &config.profile.speaker_embedding;
+    let thresholds = config.thresholds(model);
+    let plans = re_resolve_remaining(
+        lib,
+        model,
+        thresholds.as_ref(),
+        &config.live,
+        Some(&search),
+        repaired,
+        preview,
+    )?;
+    Ok((plans, config, search))
+}
+
+fn re_resolve_remaining(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    live: &broscribe_core::config::LiveConfig,
+    search_confirmation: Option<&str>,
+    repaired: Option<MeetingPlan>,
+    preview: Option<ReresolvePreview>,
+) -> Result<Vec<MeetingPlan>> {
+    let mut out: Vec<MeetingPlan> = repaired.into_iter().collect();
+    let start = out.len();
+    let mut targets = Vec::new();
+    let mut kept_captions = Vec::new();
+    if let Some(preview) = preview {
+        kept_captions = preview.kept_captions;
+        for shown in preview.meetings {
+            if shown.counts.skipped_busy > 0 {
+                out.push(shown);
+            } else if let Some(approval) = shown.approval {
+                targets.push((shown.meeting_id, Some(approval)));
+            }
+        }
+    } else {
+        targets.extend(lib.list_meeting_ids()?.into_iter().map(|id| (id, None)));
+    }
+    if targets.is_empty() {
+        CleanupReceipt::publish_saved_captions(lib, &kept_captions);
+        return Ok(out);
+    }
     let mut evidence = Evidence::load(lib, model)?;
-    let ids = lib.list_meeting_ids()?;
+    let mut bindings = CaptionBindings::new();
     let meetings = Meetings::list(lib)?;
-    for id in ids {
+    for (id, approved) in targets {
         let done = lib.write(|tx| {
             let lib = tx.library().clone();
-            match visit(&lib, &meetings, &id, &mut evidence, thresholds, live)? {
+            let mut kept = None;
+            let visit = visit(
+                &lib,
+                &meetings,
+                &id,
+                &mut evidence,
+                thresholds,
+                live,
+                &mut kept,
+            )?;
+            kept_captions.extend(kept);
+            if let Some(approved) = &approved {
+                bindings.retain(|_, bound| {
+                    lib.load_person(&bound.profile.id)
+                        .as_ref()
+                        .is_ok_and(|p| *p == bound.profile)
+                });
+                let unchanged = match &visit {
+                    Visit::Planned(plan) => plan.approval(&bindings)? == *approved,
+                    Visit::Busy => true, // Report the job that prevents this write.
+                    _ => false,
+                };
+                if !unchanged {
+                    return Ok(Some(MeetingPlan::preview_changed(id.clone())));
+                }
+            }
+            match visit {
                 Visit::Skipped | Visit::Unchanged => Ok(None),
                 Visit::Busy => Ok(Some(MeetingPlan::busy(id.clone()))),
                 Visit::Unreadable(e) => Err(e),
                 Visit::Planned(plan) => {
-                    let summary = plan.summary();
+                    let mut summary = plan.summary();
                     // Recorded before any file is written (see
                     // `repair_interrupted`).
                     let checkpoint = in_flight_path(lib.root());
+                    if checkpoint
+                        .try_exists()
+                        .map_err(|e| Error::io_at(&checkpoint, e))?
+                    {
+                        // Another command may have crashed after admission.
+                        // Leave its durable checkpoint for the next recovery.
+                        return Err(Error::LibraryBusy(
+                            "an interrupted speaker recheck needs recovery".into(),
+                        ));
+                    }
                     fsutil::write_json_atomic(
                         &checkpoint,
                         &InFlight {
                             meeting_id: id.clone(),
                             source: false,
                             changes: plan.changes.clone(),
+                            search_confirmation: search_confirmation.map(str::to_owned),
+                            search_revision: Some(plan.window_revision()),
+                            publication: Some(plan.publication()?),
                         },
                     )?;
                     let mut index = Index::open(tx.root())?;
-                    publish(tx, &mut index, *plan)?;
+                    let created = approved.is_some().then(|| plan.captions.created.clone());
+                    publish(tx, &mut index, *plan, search_confirmation)?;
+                    if let Some(created) = created {
+                        bind_created_people(
+                            &mut bindings,
+                            &id,
+                            created.iter().map(|p| lib.load_person(&p.id)),
+                        )?;
+                    }
+                    summary.search_publication =
+                        crate::vectors::indexed_publication(tx, &index, &id)?;
+                    summary.retention_publication = Some(match &summary.search_publication {
+                        Some(revision) => revision.clone(),
+                        None => TranscriptRevision::capture(&tx.load_meeting(&id)?)?,
+                    });
                     remove_in_flight(&checkpoint)?;
                     evidence.own_write(&lib)?;
                     Ok(Some(summary))
@@ -582,6 +979,9 @@ pub fn re_resolve_with_live(
         })?;
         out.extend(done);
     }
+    CleanupReceipt::publish_saved_captions(lib, &kept_captions);
+    // The recovered row, when present, stays first.
+    out[start..].sort_by(|a, b| a.meeting_id.cmp(&b.meeting_id));
     Ok(out)
 }
 
@@ -925,6 +1325,293 @@ mod tests {
         assert_eq!(s.person_id.as_ref(), Some(&ana.id));
     }
 
+    #[test]
+    fn confirmed_recheck_keeps_its_admitted_targets_and_search_publications() {
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::queue::{Queue, VECTORS_KIND};
+        use broscribe_core::schema::{
+            Centroid, Meeting, ProcessingStatus, Segment, Source, Speaker, now,
+        };
+
+        let fx = Fixture::new();
+        let person = Person::new(fx.lib.new_person_id(), "Synthetic Ana");
+        let add_target = |hex: &str| {
+            let id = MeetingId::parse(&format!("m-{hex}")).unwrap();
+            let mut meeting = Meeting::new(id.clone(), Source::Import, now());
+            meeting.processing.status = ProcessingStatus::Done;
+            let sid = SpeakerId::new(1).unwrap();
+            let mut speaker = Speaker::new(sid, "t0");
+            speaker.centroid = Some(Centroid::new("fake", &[1.0, 0.0], 1));
+            speaker.assignment = Assignment::Auto;
+            speaker.person_id = Some(person.id.clone());
+            speaker.talk_s = 5.0;
+            meeting.speakers.push(speaker);
+            meeting.segments = vec![Segment {
+                id: 1,
+                track: "t0".into(),
+                start: 0.0,
+                end: 5.0,
+                speaker: Some(sid),
+                text: format!("Prior synthetic excerpt {hex}"),
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            }];
+            ops::with_index(&fx.lib, |tx, index| {
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+            // Leave a missing Search refresh, which is exactly what would
+            // send this meeting's excerpt if the new plan were published.
+            meeting.segments[0].text = format!("Synthetic excerpt {hex}");
+            fx.lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+            id
+        };
+        fx.lib.write(|tx| tx.save_person(&person)).unwrap();
+        let ready = add_target("000001");
+        let busy = add_target("000002");
+        let edited = add_target("000003");
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let job = fx
+            .lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    "reprocess",
+                    busy.as_str(),
+                    serde_json::json!({ "meeting_id": busy }),
+                )
+            })
+            .unwrap();
+        let approved = fx
+            .lib
+            .admit(|| super::preview(&fx.lib, "fake", Some(&strict()), &Default::default()))
+            .unwrap();
+        assert_eq!(ReresolveCounts::total(&approved.meetings).skipped_busy, 1);
+        assert_eq!(ReresolveCounts::total(&approved.meetings).demoted, 2);
+
+        // The confirmation transaction has ended. A busy meeting becomes
+        // idle, an admitted meeting keeps its assignment but gains different
+        // search text, and a new meeting appears before the pass visits them.
+        let busy_before = fx.lib.load_meeting(&busy).unwrap();
+        let edited_before = ops::with_index(&fx.lib, |tx, index| {
+            queue.revoke(tx, &job, &fx.probe)?;
+            let mut meeting = tx.load_meeting(&edited)?;
+            meeting.segments[0].text = "Different synthetic excerpt".into();
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+            Ok(meeting)
+        })
+        .unwrap();
+        let arrived = add_target("000004");
+        let arrived_before = fx.lib.load_meeting(&arrived).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = fx.config.clone();
+        let provider = "openai-embeddings";
+        config.profile.text_embedding = provider.into();
+        config.providers.insert(
+            provider.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                base_url: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("synthetic-search".into()),
+            },
+        );
+        let data = fx._tmp.path();
+        config.save(data).unwrap();
+        let approval = crate::vectors::search_confirmation(&config, data).unwrap();
+
+        let results = super::re_resolve_remaining(
+            &fx.lib,
+            "fake",
+            Some(&strict()),
+            &Default::default(),
+            Some(&approval),
+            None,
+            Some(approved),
+        )
+        .unwrap();
+        assert_eq!(fx.lib.load_meeting(&busy).unwrap(), busy_before);
+        assert_eq!(fx.lib.load_meeting(&edited).unwrap(), edited_before);
+        assert_eq!(fx.lib.load_meeting(&arrived).unwrap(), arrived_before);
+        assert_eq!(ReresolveCounts::total(&results).skipped_busy, 1);
+        assert_eq!(ReresolveCounts::total(&results).skipped_preview_changed, 1);
+        assert_eq!(ReresolveCounts::total(&results).demoted, 1);
+        let search: Vec<_> = results
+            .iter()
+            .filter_map(|row| row.search_publication.clone())
+            .collect();
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].meeting(), &ready);
+        let retention: Vec<_> = results
+            .iter()
+            .filter_map(|row| row.retention_publication.as_ref())
+            .collect();
+        assert_eq!(retention.len(), 1);
+        assert_eq!(retention[0].meeting(), &ready);
+        let jobs = queue.list(VECTORS_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].meeting_id(), Some(ready));
+        assert_eq!(jobs[0].input["search_confirmation"], approval);
+
+        listener.set_nonblocking(true).unwrap();
+        let receiver = listener.try_clone().unwrap();
+        let request = std::thread::spawn(move || receive_search_request(&receiver));
+        crate::vectors::refresh_publications_bound(
+            &fx.lib,
+            &search,
+            &config,
+            &approval,
+            data,
+            &broscribe_platform::fakes::FakeSecretStore::default(),
+            &fx.execution,
+        )
+        .unwrap();
+        assert_eq!(
+            request.join().unwrap()["input"],
+            serde_json::json!(["Synthetic excerpt 000001"])
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn receive_search_request(listener: &std::net::TcpListener) -> serde_json::Value {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("expected a Search request: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(
+                reader.read_line(&mut line).unwrap(),
+                0,
+                "missing HTTP headers"
+            );
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut payload = vec![0; len];
+        reader.read_exact(&mut payload).unwrap();
+        let reply = r#"{"data":[{"index":0,"embedding":[1,0]}]}"#;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    #[test]
+    fn confirmed_recheck_reuses_the_caption_person_across_meetings() {
+        use crate::caption_replay::tests::{import_captioned, import_captioned_turns};
+
+        let fx = Fixture::new();
+        let first = import_captioned(&fx, "Synthetic Niko");
+        let second = import_captioned_turns(
+            &fx,
+            "Synthetic Niko",
+            &[(Some(0), 4.0), (None, 1.0), (Some(1), 4.0), (None, 2.0)],
+        );
+        assert_ne!(first, second);
+        let mut config = fx.config.clone();
+        config.profile.speaker_embedding = caption_models().embedder.model_id().to_owned();
+        let meetings = plan(&fx.lib, &config.profile.speaker_embedding, None).unwrap();
+        assert_eq!(ReresolveCounts::total(&meetings).auto_named, 2);
+
+        let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
+            Ok(super::ReresolveAdmission {
+                config,
+                search: String::new(),
+                preview: Some(super::ReresolvePreview {
+                    meetings,
+                    recovery: None,
+                    kept_captions: Vec::new(),
+                }),
+            })
+        })
+        .unwrap();
+        let counts = ReresolveCounts::total(&results);
+        assert_eq!(counts.skipped_preview_changed, 0);
+        assert_eq!(counts.auto_named, 2);
+        let people = fx.lib.list_people().unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(
+            second_voice(&fx, &first).person_id,
+            Some(people[0].id.clone())
+        );
+        assert_eq!(
+            second_voice(&fx, &second).person_id,
+            Some(people[0].id.clone())
+        );
+    }
+
+    #[test]
+    fn caption_person_allocation_keeps_a_recheck_approval_stable() {
+        let fx = Fixture::new();
+        let id = crate::caption_replay::tests::import_captioned(&fx, "Synthetic Niko");
+        let mut config = fx.config.clone();
+        config.profile.speaker_embedding = caption_models().embedder.model_id().to_owned();
+        let shown = super::plan_with_live(
+            &fx.lib,
+            &config.profile.speaker_embedding,
+            None,
+            &config.live,
+        )
+        .unwrap();
+        let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
+            let current = super::plan_with_live(
+                &fx.lib,
+                &config.profile.speaker_embedding,
+                None,
+                &config.live,
+            )?;
+            assert_ne!(
+                shown[0].changes, current[0].changes,
+                "fresh random person ID"
+            );
+            assert_eq!(shown[0].approval, current[0].approval);
+            Ok(super::ReresolveAdmission {
+                config,
+                search: String::new(),
+                preview: Some(super::ReresolvePreview {
+                    meetings: current,
+                    recovery: None,
+                    kept_captions: Vec::new(),
+                }),
+            })
+        })
+        .unwrap();
+        assert_eq!(results[0].counts.skipped_preview_changed, 0);
+        assert_eq!(results[0].counts.auto_named, 1);
+        let person = fx
+            .lib
+            .load_person(second_voice(&fx, &id).person_id.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(person.name, "Synthetic Niko");
+    }
+
     /// New thresholds name more speakers, never touching confirmations,
     /// rejections or review dismissals ("Can't tell" stays: the speaker is
     /// auto-named and still listed as dismissed).
@@ -1071,10 +1758,7 @@ mod tests {
                     tx.save_meeting(m)?;
                 }
                 Index::rebuild(tx)?;
-                let (key, input) = crate::worker::vectors_job_input(&meetings[1].id);
-                broscribe_core::queue::Queue::open(tx.root())?
-                    .enqueue(tx, broscribe_core::queue::VECTORS_KIND, &key, input)
-                    .map(|_| ())
+                broscribe_core::queue::request_vectors(tx, &meetings[1].id, None).map(|_| ())
             })
             .unwrap();
         let folders: Vec<MeetingId> = fx
@@ -1160,6 +1844,9 @@ mod tests {
                     score: None,
                 },
             }],
+            publication: None,
+            search_confirmation: Some("reviewed-search".into()),
+            search_revision: Some(broscribe_core::index::meeting_window_revision(&meeting)),
         };
         let checkpoint = fx.lib.root().join(super::RERESOLVE_IN_FLIGHT);
         fx.lib
@@ -1174,7 +1861,25 @@ mod tests {
             .unwrap();
         // Without the checkpoint the meeting plans as unchanged.
         assert!(plan(&fx.lib, "fake", Some(&strict())).unwrap().is_empty());
-        let real = re_resolve(&fx.lib, "fake", Some(&strict())).unwrap();
+        let mut config = fx.config.clone();
+        config.profile.speaker_embedding = "fake".into();
+        let admit = |recovery| {
+            Ok(super::ReresolveAdmission {
+                config: config.clone(),
+                search: "new-confirmation".into(),
+                preview: Some(super::ReresolvePreview {
+                    meetings: Vec::new(),
+                    recovery,
+                    kept_captions: Vec::new(),
+                }),
+            })
+        };
+        let error = super::re_resolve_confirmed(&fx.lib, || admit(None)).unwrap_err();
+        assert_eq!(error.code(), broscribe_core::confirmation::CHANGED_CODE);
+        assert!(checkpoint.exists());
+        let recovery = super::preview_recovery(&fx.lib).unwrap();
+        assert_eq!(recovery.as_ref().unwrap().meeting_id, meeting.id);
+        let (real, _, _) = super::re_resolve_confirmed(&fx.lib, || admit(recovery)).unwrap();
         assert_eq!(real.len(), 1);
         assert_eq!(real[0].meeting_id, meeting.id);
         assert_eq!(
@@ -1186,6 +1891,12 @@ mod tests {
             }
         );
         assert!(!checkpoint.exists());
+        let queue = broscribe_core::queue::Queue::open(fx.lib.root()).unwrap();
+        let jobs = queue.list(broscribe_core::queue::VECTORS_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].input["search_confirmation"], "reviewed-search");
+        assert!(real[0].retention_publication.is_none());
+
         let weak_left = fx
             .lib
             .load_voiceprints(&ana.id)

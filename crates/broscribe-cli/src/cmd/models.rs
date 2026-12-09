@@ -14,6 +14,7 @@ use broscribe_models::{
     Health, ModelEntry, ModelStore, PullOptions, PullOutcome, Registry, Role, SherpaProvider,
     SpeakerEmbedder, pull,
 };
+use broscribe_pipeline::reprocess::SpeechProfile;
 use serde_json::{Value, json};
 
 use crate::cli::ModelsCmd;
@@ -321,12 +322,13 @@ fn reembed_in(
 }
 
 #[derive(Clone, Copy)]
-struct UseOptions {
+struct UseOptions<'a> {
     allow_unverified_license: bool,
     require_installed: bool,
+    expect_search: Option<&'a str>,
 }
 
-impl UseOptions {
+impl UseOptions<'_> {
     fn check_install(self, store: &ModelStore, entry: &ModelEntry) -> Result<()> {
         if self.require_installed && store.doctor(entry, false)? != Health::Installed {
             return Err(Error::Service {
@@ -336,6 +338,12 @@ impl UseOptions {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_SEARCH_SELECTION_SAVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `models use text_embedding <id>`: a registry text-embedding model of the
@@ -349,10 +357,10 @@ fn use_text_embedding(
     store: &ModelStore,
     data_dir: &Path,
     id: &str,
-    options: UseOptions,
+    options: UseOptions<'_>,
 ) -> Result<()> {
     let local = registry.get(id);
-    let (installed, enabled) = if let Some(entry) = local {
+    let installed = if let Some(entry) = local {
         if !entry.has_role(Role::TextEmbedding) {
             return Err(Error::InvalidInput(format!(
                 "model {id} is not a text-embedding model"
@@ -365,10 +373,7 @@ fn use_text_embedding(
             )));
         }
         entry.check_license(options.allow_unverified_license)?;
-        (
-            Some(options.require_installed || store.doctor(entry, false)? == Health::Installed),
-            None,
-        )
+        Some(options.require_installed || store.doctor(entry, false)? == Health::Installed)
     } else {
         let providers = ProviderRegistry::load(data_dir)?;
         let Some(entry) = providers.get(id) else {
@@ -381,44 +386,55 @@ fn use_text_embedding(
                 "provider {id} is not a text-embedding provider"
             )));
         }
-        let enabled = config
-            .provider(id)
-            .is_some_and(ProviderConfig::is_consented);
-        (None, Some(enabled))
+        None
     };
-    let previous = config.profile.text_embedding.clone();
-    let changed = previous != id;
-    if changed || options.require_installed {
-        // Only this role, under the data directory's config lock: settings
-        // another process saved meanwhile survive. Config only: no library
-        // is opened or created.
-        Config::update(data_dir, |c| {
-            if let Some(entry) = local {
-                options.check_install(store, entry)?;
-            }
-            c.profile.text_embedding = id.to_owned();
-            Ok(())
-        })?;
+    use broscribe_pipeline::vectors::{admit_search, search_confirmation};
+
+    // A caller that displayed a choice supplies the grant it showed. A
+    // direct CLI selection pins the grant from this command's initial read.
+    let mut selected = config.clone();
+    selected.profile.text_embedding = id.to_owned();
+    let direct = search_confirmation(&selected, data_dir)?;
+    let expected = options.expect_search.unwrap_or(&direct);
+    let (selected, previous) = Config::update(data_dir, |c| {
+        if let Some(entry) = local {
+            options.check_install(store, entry)?;
+        }
+        let previous = std::mem::replace(&mut c.profile.text_embedding, id.to_owned());
+        admit_search(c, data_dir, Some(expected))?;
+        Ok(previous)
+    })?;
+    #[cfg(test)]
+    if let Some(after_save) = AFTER_SEARCH_SELECTION_SAVE.take() {
+        after_save();
     }
+    let changed = previous != id;
+    let enabled = installed.is_none().then(|| {
+        selected
+            .provider(id)
+            .is_some_and(ProviderConfig::is_consented)
+    });
     // Refresh each meeting off the CLI/UI thread. A missing local model is
     // also selectable through the CLI, so it can be downloaded first later.
     let refresh_queued = match (installed, enabled) {
         (Some(true), _) | (_, Some(true)) => match ctx.library_existing(config) {
-            Ok(library) => {
-                use broscribe_core::queue::{Queue, VECTORS_KIND};
-                let queue = Queue::open(library.root())?;
-                library.write(|tx| {
+            Ok(library) => library.write_admitted(
+                || {
+                    ctx.check_request_cancelled()?;
+                    let current = ctx.config()?;
+                    if current.profile.text_embedding != id {
+                        return Err(broscribe_core::confirmation::changed());
+                    }
+                    admit_search(&current, data_dir, Some(expected))
+                },
+                |tx, confirmed| {
                     let meetings = library.list_meeting_ids()?;
                     for meeting in &meetings {
-                        let (_, input) = broscribe_pipeline::worker::vectors_job_input(meeting);
-                        // Each selected model has its own request key so an
-                        // older embedding job cannot swallow a new choice.
-                        let key = format!("{meeting}:{id}");
-                        queue.request(tx, VECTORS_KIND, &key, |_| Ok(input))?;
+                        broscribe_core::queue::request_role_vectors(tx, meeting, &confirmed, id)?;
                     }
                     Ok(meetings.len())
-                })?
-            }
+                },
+            )?,
             Err(Error::NotFound(_)) => 0,
             Err(error) => return Err(error),
         },
@@ -524,10 +540,20 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         "asr": p.asr,
                         "languages": registry.get(&p.asr).map(|m| m.languages.clone()).unwrap_or_default(),
                         "active": p.is_active(&config.profile),
+                        "speech_profile_fingerprint": SpeechProfile::from(&p.apply(&config.profile)).fingerprint(),
                     })
                 })
                 .collect();
-            let mut value = json!({ "models": rows, "profiles": profiles });
+            let active = SpeechProfile::from(&config.profile);
+            let mut value = json!({
+                "models": rows,
+                "profiles": profiles,
+                "search": super::search_preview(ctx, &config).ok(),
+                "active_speech_profile": {
+                    "asr": active.asr,
+                    "speech_profile_fingerprint": active.fingerprint(),
+                },
+            });
             let needed = match needed {
                 Ok(needed) => {
                     let ids: Vec<&str> = needed.iter().map(|(e, _)| e.id.as_str()).collect();
@@ -650,16 +676,23 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             id,
             allow_unverified_license,
             require_installed,
+            expect_search,
         } => {
             let options = UseOptions {
                 allow_unverified_license,
                 require_installed,
+                expect_search: expect_search.as_deref(),
             };
             let role = parse_role(&role)?;
             if role == Role::TextEmbedding {
                 return use_text_embedding(
                     ctx, &config, &registry, &store, &data_dir, &id, options,
                 );
+            }
+            if expect_search.is_some() {
+                return Err(Error::InvalidInput(
+                    "--expect-search requires text_embedding".into(),
+                ));
             }
             let entry = registry.require(&id)?;
             if !entry.has_role(role) {
@@ -1069,12 +1102,110 @@ mod tests {
                         id: id.into(),
                         allow_unverified_license: true,
                         require_installed: false,
+                        expect_search: None,
                     },
                 )
             },
         )
         .unwrap();
         serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn search_selection_that_gets_the_library_second_cannot_replace_the_latest_jobs() {
+        use broscribe_core::config::ProviderConfig;
+        use broscribe_core::queue::{Queue, VECTORS_KIND};
+        use broscribe_core::schema::{Meeting, Source, now};
+        use broscribe_core::{Library, MeetingId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let paths = resolve_paths(deps(root).paths.as_ref()).unwrap();
+        let data = paths.data_dir;
+        let library = Library::open(paths.default_library_dir).unwrap();
+        let id = MeetingId::random();
+        library
+            .write(|tx| {
+                let meeting = Meeting::new(id.clone(), Source::Import, now());
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let a = "openai-embeddings";
+        let b = "other-embeddings";
+        Config::update(&data, |config| {
+            for id in [a, b] {
+                config.providers.insert(
+                    id.into(),
+                    ProviderConfig {
+                        enabled: true,
+                        consented_at: Some(now()),
+                        model: Some("synthetic".into()),
+                        base_url: Some("https://search.example.test/v1".into()),
+                    },
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        std::fs::write(
+            data.join("models.toml"),
+            r#"
+[[provider]]
+id = "other-embeddings"
+name = "Synthetic embeddings API"
+vendor = "Synthetic"
+runtime = "openai-compatible-http"
+purpose = "text_embedding"
+endpoint = "embeddings"
+"#,
+        )
+        .unwrap();
+
+        // A has saved config but has yet to ask for the library lock.
+        // Let B run the full selection command and acquire the writer first.
+        let nested_root = root.to_path_buf();
+        AFTER_SEARCH_SELECTION_SAVE.set(Some(Box::new(move || {
+            let chosen = select_search_model(&nested_root, b).unwrap();
+            assert_eq!(chosen["refresh_queued"], 1, "{chosen}");
+        })));
+        let refused = select_search_model(root, a).unwrap_err();
+        assert_eq!(refused.code(), "preview_changed");
+        let selected = Config::load(&data).unwrap();
+        assert_eq!(selected.profile.text_embedding, b);
+        let jobs = Queue::open(library.root())
+            .unwrap()
+            .list(VECTORS_KIND)
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].input["search_model"], b);
+        assert_eq!(
+            jobs[0].input["search_confirmation"],
+            broscribe_pipeline::vectors::search_confirmation(&selected, &data).unwrap(),
+        );
+    }
+
+    fn select_search_model(root: &Path, id: &str) -> Result<Value> {
+        let deps = deps(root);
+        let paths = resolve_paths(deps.paths.as_ref()).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            let mut selected = ctx.config()?;
+            selected.profile.text_embedding = id.to_owned();
+            let shown = broscribe_pipeline::vectors::search_preview(&selected, ctx.data_dir())?;
+            assert!(shown.label.is_some());
+            models(
+                ctx,
+                ModelsCmd::Use {
+                    role: "text_embedding".into(),
+                    id: id.into(),
+                    allow_unverified_license: false,
+                    require_installed: true,
+                    expect_search: Some(shown.token),
+                },
+            )
+        })?;
+        Ok(serde_json::from_slice(&out).unwrap())
     }
 
     /// Choosing an ASR model that runs its live preview on another model

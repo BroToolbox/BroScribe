@@ -634,6 +634,9 @@ pub trait AppUiReader: Send + Sync {
 /// item. The app drains the receiver on GPUI's foreground executor.
 pub type StatusClickSender = futures::channel::mpsc::UnboundedSender<String>;
 
+/// A desktop host clicked an item number from a retired status menu layout.
+pub const STATUS_MENU_CHANGED: &str = "status-menu-changed";
+
 /// One entry of the status item's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuItemSpec {

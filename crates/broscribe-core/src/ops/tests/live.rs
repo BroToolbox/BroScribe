@@ -47,6 +47,54 @@ fn record(
     }
 }
 
+#[test]
+fn review_badge_replaces_pending_live_decisions_in_both_directions() {
+    let a = meeting(MA, 10, Vec::new());
+    let mut b = meeting(MB, 11, Vec::new());
+    let unresolved = record(1, ANA, (1.0, 2.0), LiveOutcome::Unmapped, Vec::new());
+    b.live_attributions.push(unresolved.clone());
+    let (_tmp, lib) = setup(Vec::new(), vec![a.clone(), b.clone()]);
+    let config = Config::default();
+    let assert_badge_and_detail = |expected: &[&str]| {
+        let work = review_work(&lib, &config).unwrap();
+        assert_eq!(
+            work.live
+                .iter()
+                .map(|row| row.meeting_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(work.decision_count(), expected.len());
+        assert_eq!(review_count(&lib, &config).unwrap(), expected.len());
+    };
+    assert_badge_and_detail(&[MB]);
+
+    let mut cleared = b;
+    cleared.live_attributions[0].user_override = true;
+    lib.write(|tx| tx.save_meeting(&cleared)).unwrap();
+    assert_eq!(
+        Index::pending_review_meetings(lib.root()).unwrap(),
+        BTreeSet::from([mid(MB)])
+    );
+    assert_badge_and_detail(&[]);
+
+    let mut added = a;
+    added.live_attributions.push(unresolved.clone());
+    lib.write(|tx| tx.save_meeting(&added)).unwrap();
+    assert_badge_and_detail(&[MA]);
+
+    let mut new = meeting(MC, 12, Vec::new());
+    new.live_attributions.push(unresolved);
+    lib.write(|tx| {
+        tx.create_meeting_dir(&new)?;
+        tx.save_meeting(&new)
+    })
+    .unwrap();
+    let index = Index::open_unmigrated(lib.root()).unwrap();
+    assert_eq!(index.live_review_or_naming_ids().unwrap(), vec![mid(MB)]);
+    assert_badge_and_detail(&[MC, MA]);
+}
+
 /// One final line (system track, 1–3 s) Ana's two adjacent live turns
 /// jointly support (1–2 s and 2–3 s join over it); the first decision
 /// created the line. Bia's third turn covers only part of it and asks for
@@ -177,7 +225,7 @@ fn profile_merge_preserves_current_live_evidence_and_keeps_stale_evidence_fenced
     };
     lib.write(|tx| {
         assert_eq!(decide(tx, "stale")?.forget_fence, None);
-        write_tombstones(tx.root(), &HintKeys::new(&pid(BIA), None))?;
+        prepare_tombstone(tx.root(), &HintKeys::new(&pid(BIA), None))?;
         let current = decide(tx, "current")?.forget_fence;
         assert!(current.is_some());
         for record in &mut m.live_attributions[..2] {
@@ -447,6 +495,9 @@ fn clear_forget_and_undo_remove_only_the_samples_the_live_name_taught() {
             save_and_index(tx, index, &mut m)
         })
         .unwrap();
+        if action == "undo" {
+            seed_search_approval(&lib, &m.id, crate::queue::JobState::Failed);
+        }
         with_index(&lib, |tx, index| {
             match action {
                 "clear" => {
@@ -474,6 +525,9 @@ fn clear_forget_and_undo_remove_only_the_samples_the_live_name_taught() {
             Ok(())
         })
         .unwrap();
+        if action == "undo" {
+            assert_search_refresh_preserved(&lib, &m.id);
+        }
         let mut saved = lib.load_meeting(&m.id).unwrap();
         assert!(saved.speakers[0].named_person().is_none(), "{action}");
         assert!(
@@ -1048,4 +1102,51 @@ fn non_finite_samples_never_rank_and_are_repaired_explicitly() {
     assert_eq!(lib.load_voiceprints(&pid(ANA)).unwrap().embeddings.len(), 1);
     let again = lib.write(repair_identity).unwrap();
     assert_eq!(again.samples_removed, 0);
+}
+
+#[test]
+fn confirmed_identity_repair_preserves_newly_affected_profiles_and_changed_samples() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path()).unwrap();
+    let put = |person: &str, values: &[f32]| {
+        lib.write(|tx| tx.upsert_voiceprints(&pid(person), vec![raw_print(person, values, 6.0)]))
+            .unwrap();
+    };
+    lib.write(|tx| {
+        tx.save_person(&Person::new(pid(ANA), ANA_NAME))?;
+        tx.save_person(&Person::new(pid(BIA), BIA_NAME))
+    })
+    .unwrap();
+    put(ANA, &[f32::NAN; DIM]);
+    let approved = lib
+        .admit(|| Ok(identity_check(&lib)?.repair_targets))
+        .unwrap();
+    assert_eq!(approved.len(), 1);
+
+    // Another profile becomes affected between the admission and repair locks.
+    put(BIA, &[f32::NAN; DIM]);
+    let repaired = lib
+        .write(|tx| repair_identity_with_search(tx, Some("approved-search"), Some(&approved)))
+        .unwrap();
+    assert_eq!(repaired.samples_removed, 1);
+    assert_eq!(repaired.people, vec![pid(ANA)]);
+    assert!(
+        lib.load_voiceprints(&pid(ANA))
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap().embeddings.len(), 1);
+
+    // The visible count and person are unchanged, but their sample is replaced.
+    let approved = lib
+        .admit(|| Ok(identity_check(&lib)?.repair_targets))
+        .unwrap();
+    put(BIA, &[f32::INFINITY; DIM]);
+    let before = lib.load_voiceprints(&pid(BIA)).unwrap();
+    let error = lib
+        .write(|tx| repair_identity_with_search(tx, Some("approved-search"), Some(&approved)))
+        .unwrap_err();
+    assert_eq!(error.code(), crate::confirmation::CHANGED_CODE);
+    assert_eq!(lib.load_voiceprints(&pid(BIA)).unwrap(), before);
 }

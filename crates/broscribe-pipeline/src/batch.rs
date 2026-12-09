@@ -42,6 +42,7 @@ use broscribe_core::lock::QueueLock;
 use broscribe_core::names::validate_name;
 use broscribe_core::ops::{self, HINTS_JSON, cap_confirmed_voiceprints};
 use broscribe_core::process::ProcessProbe;
+use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
 use broscribe_core::queue::{Job, JobId, JobState, LeaseHandle, MANIFEST_KIND, Queue};
 use broscribe_core::schema::{
     self, Handling, LanguageSpan, Meeting, Participant, Person, Processing, ProcessingStatus,
@@ -50,7 +51,7 @@ use broscribe_core::schema::{
 };
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, WriteTx, fsutil};
 use broscribe_models::ModelSet;
-use chrono::{DateTime, FixedOffset, TimeDelta};
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
@@ -58,9 +59,7 @@ use crate::analyze::{AnalyzeOptions, TRACK_ID, analyze_with_languages, segment_r
 use crate::audio::{decode_16k, file_sha256};
 use crate::finish::{file_mtime, finish_meeting, title_from_path};
 use crate::hints::{HINTS_SCHEMA_VERSION, HintsFile, embed_hints, group_hints};
-use crate::import::{
-    check_handling, models_used, place_audio, recording, stage_audio, verify_staged_copy,
-};
+use crate::import::{check_handling, models_used, recording, stage_audio};
 use crate::manifest::{
     Manifest, ManifestIssue, ManifestMeeting, ManifestParticipant, check_hint_names, fold,
     match_person, people_names, person_key,
@@ -100,6 +99,22 @@ pub struct BatchSummary {
     pub reused: usize,
     /// Meetings another process was working on.
     pub busy: usize,
+    /// This run stopped before resolving the batch and asks the caller to rerun it.
+    pub rerun_requested: bool,
+    /// Prerequisite that the person must complete before rerunning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<BatchRetryReason>,
+    /// The meetings [`BatchRetryReason::ReembedMeetings`] names: the rerun
+    /// re-embeds them with the current model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reembed_meetings: Vec<MeetingId>,
+    /// Meetings with another model's speaker centroids whose recording no
+    /// longer opens: running the batch again cannot re-embed them, so no
+    /// retry is offered for them ([`BatchRetryReason::ReembedUnavailable`]);
+    /// restoring the recording (or importing the original again) is the
+    /// step.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reembed_unavailable: Vec<UnavailableReembed>,
     pub failed: Vec<MeetingFailure>,
     /// People created from `people[]`.
     pub people_seeded: usize,
@@ -113,6 +128,12 @@ pub struct BatchSummary {
     pub voiceprints_added: usize,
     /// Meetings resolved (now `done`).
     pub resolved: usize,
+    /// Indexed revisions for Search refresh and optional enrichment.
+    #[serde(skip)]
+    pub search: Vec<crate::vectors::SearchPublication>,
+    /// Finalized or substantively changed transcript and assignment revisions.
+    #[serde(skip)]
+    pub retention: Vec<RetentionTarget>,
     /// Over-split speakers merged away.
     pub merged_speakers: usize,
     pub auto_named: usize,
@@ -121,6 +142,44 @@ pub struct BatchSummary {
     pub jobs_removed: usize,
     /// Things the user should know (e.g. how to enroll their own voice).
     pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchRetryReason {
+    /// Some meetings use another speaker-embedding model; running the batch
+    /// again re-embeds them ([`BatchSummary::reembed_meetings`]) and
+    /// resolves it.
+    ReembedMeetings,
+    /// Some meetings use another speaker-embedding model and their
+    /// recording is gone ([`BatchSummary::reembed_unavailable`]): running
+    /// the batch again changes nothing until the recording is restored.
+    ReembedUnavailable,
+}
+
+/// A meeting [`BatchRetryReason::ReembedUnavailable`] names.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UnavailableReembed {
+    pub meeting_id: MeetingId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Why it cannot be re-embedded.
+    pub reason: UnavailableReason,
+}
+
+/// Why a meeting's voices cannot be re-embedded with the current model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableReason {
+    /// Its recording file is missing: putting it back lets a rerun go on.
+    Missing,
+    /// Its recording was deleted (retention, Delete recording): nothing
+    /// brings it back, and importing the original again finds this meeting
+    /// unchanged (R20B-6).
+    Deleted,
+    /// Re-embedding ran and found no speech it could use for a speaker: a
+    /// rerun of the same input would find the same (R20A-8).
+    NoUsableSpeech,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -162,6 +221,8 @@ pub(crate) enum FailPoint {
     /// Inside a recording's final commit, after the audio moved into the
     /// meeting folder, before `meeting.json`.
     RecordAfterRename,
+    /// The meeting files are published, but the index write has not committed.
+    RecordBeforeIndex,
 }
 
 #[cfg(test)]
@@ -189,6 +250,10 @@ thread_local! {
     /// Test hook run between `finish_batch`'s readiness check and phase 2,
     /// to interleave another process's work there.
     pub(crate) static BEFORE_PHASE2: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    /// Test hook run after phase 3 and before the batch's job folders are
+    /// cleaned up.
+    pub(crate) static BEFORE_CLEANUP: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -255,6 +320,11 @@ struct BatchFile {
     /// being failed as interrupted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<u32>,
+    /// Meetings a run found with speaker centroids of another embedding
+    /// model: the next run (the person's Try again) re-embeds them with the
+    /// current model before resolving.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reembed: BTreeSet<MeetingId>,
 }
 
 /// Whether this batch is being imported right now: its owner process is
@@ -396,7 +466,7 @@ fn canonical_meeting(
             }
         };
         let sha_match = m.recording.as_ref().is_some_and(|r| hash.matches(r));
-        let source_match = source_id.is_some() && m.source_id.as_deref() == source_id;
+        let source_match = source_id.is_some() && manifest_source_id(&m) == source_id;
         if source_match && by_source.is_none() {
             by_source = Some(m.clone());
         }
@@ -410,7 +480,7 @@ fn canonical_meeting(
             "source_id {sid:?} belongs to meeting {}, but this audio is meeting {}",
             b.id, a.id
         ))),
-        (Some(a), _) => match (source_id, a.source_id.as_deref()) {
+        (Some(a), _) => match (source_id, manifest_source_id(&a)) {
             (Some(new), Some(old)) if new != old => Err(Error::AlreadyExists(format!(
                 "this audio is already meeting {} with source_id {old:?}, not {new:?}",
                 a.id
@@ -425,7 +495,7 @@ fn canonical_meeting(
     }?;
     let answered = found
         .as_ref()
-        .is_some_and(|a| source_id.is_none_or(|s| a.source_id.as_deref() == Some(s)));
+        .is_some_and(|a| source_id.is_none_or(|s| manifest_source_id(a) == Some(s)));
     match suspect {
         Some((dir, error, why)) if !answered => {
             Err(why.refusal(&dir, &error, "this entry's meeting"))
@@ -557,6 +627,7 @@ fn import_manifest_inner(
             failed_jobs: BTreeSet::new(),
             fingerprints: BTreeMap::new(),
             owner: None,
+            reembed: BTreeSet::new(),
         });
         for (entry, input) in manifest.meetings.iter().zip(&inputs) {
             let job = if let Ok(hash) = input {
@@ -685,7 +756,7 @@ fn run_sealed(
         fsutil::write_json_atomic(&batch_path(&run.queue, &run.batch), &current)
     })?;
     failpoint(FailPoint::AfterPhase1)?;
-    run.finish_batch(&mut summary)?;
+    run.finish_batch(&mut summary, models.embedder.as_ref())?;
     Ok(summary)
 }
 
@@ -873,7 +944,7 @@ pub fn resume_batches(env: &Env<'_>, models: &ModelSet) -> Result<BatchSummary> 
             encoder: None,
             redact_decode_errors: false,
         };
-        run.finish_batch(&mut summary)?;
+        run.finish_batch(&mut summary, models.embedder.as_ref())?;
     }
     Ok(summary)
 }
@@ -967,7 +1038,7 @@ impl Run<'_, '_> {
         };
         let result = match &existing {
             Some(m) => self.embed_existing(models, &lease, entry, hash, m),
-            None => self.analyze_new(models, &lease, entry, hash),
+            None => self.analyze_new(models, &lease, entry, hash, summary),
         };
         match result {
             Ok(forgotten) => {
@@ -999,7 +1070,7 @@ impl Run<'_, '_> {
         ) {
             return false;
         }
-        let Ok(h) = HintsFile::read(&self.queue.job_dir(job).join(HINTS_JSON)) else {
+        let Ok(Some((h, _))) = self.read_verified_hints(job) else {
             return false;
         };
         h.meeting_id == m.id
@@ -1042,9 +1113,29 @@ impl Run<'_, '_> {
         lease: &LeaseHandle,
         entry: &ManifestMeeting,
         hash: &EntryHash,
+        summary: &mut BatchSummary,
     ) -> Result<usize> {
+        let mut copied_from_managed_storage = false;
+        if self.handling == Handling::Reference {
+            for path in
+                std::iter::once(&entry.audio_path).chain(entry.sources.iter().map(|s| &s.path))
+            {
+                if self.env.lib.is_managed_media(path)? {
+                    copied_from_managed_storage = true;
+                    break;
+                }
+            }
+        }
         for pass in 1..=ME_PASSES {
-            if let Some(forgotten) = self.analyze_new_once(models, lease, entry, hash)? {
+            if let Some(forgotten) =
+                self.analyze_new_once(models, lease, entry, hash, copied_from_managed_storage)?
+            {
+                if copied_from_managed_storage {
+                    summary.notes.push(format!(
+                        "Entry {} was copied into the library from BroScribe storage.",
+                        entry.index
+                    ));
+                }
                 return Ok(forgotten);
             }
             if pass < ME_PASSES {
@@ -1066,8 +1157,14 @@ impl Run<'_, '_> {
         lease: &LeaseHandle,
         entry: &ManifestMeeting,
         hash: &EntryHash,
+        copied_from_managed_storage: bool,
     ) -> Result<Option<usize>> {
         let env = self.env;
+        let handling = if copied_from_managed_storage {
+            Handling::Copy
+        } else {
+            self.handling
+        };
         let (sha, bytes) = (hash.sha256.as_str(), hash.bytes);
         let path = &entry.audio_path;
         let started = Instant::now();
@@ -1185,39 +1282,42 @@ impl Run<'_, '_> {
             echo_report: None,
         };
         let mut ext = crate::finish::audio_ext(path);
-        let staged =
-            if let Some(audio) = source_audio.filter(|_| self.handling != Handling::Reference) {
-                let encoder = self
-                    .encoder
-                    .ok_or_else(|| Error::Internal("analysis needs an encoder".into()))?;
-                ext = encoder.extension().to_owned();
-                // This attempt's own file: no other holder writes or removes it.
-                let encoded = crate::import::staged_audio_path(lease, &ext);
-                if let Err(e) = crate::multitrack::encode_sources(
+        let owned_audio = source_audio.filter(|_| handling != Handling::Reference);
+        let staged = if let Some(audio) = owned_audio {
+            let encoder = self
+                .encoder
+                .ok_or_else(|| Error::Internal("analysis needs an encoder".into()))?;
+            ext = encoder.extension().to_owned();
+            // This attempt's own file: no other holder writes or removes it.
+            let stage = crate::import::StagedAudio::for_encoder(env.lib, lease, encoder)?;
+            stage.encode(env.lib, lease, |out| {
+                crate::multitrack::encode_sources(
                     env.decoders,
                     &entry.sources,
                     &audio,
                     encoder,
-                    &encoded,
-                ) {
-                    discard_staged(&encoded);
-                    return Err(e);
-                }
-                Some(encoded)
-            } else if entry.sources.is_empty() {
-                let staged = stage_audio(lease, path, self.handling, &ext)?;
-                // The file may have changed since the batch hashed it: the
-                // copy must hold exactly what `sha` records and was analysed.
-                if let Some(copy) = &staged {
-                    verify_staged_copy(copy, path, sha, bytes)?;
-                }
-                staged
-            } else {
-                None
-            };
+                    out,
+                )
+            })?;
+            Some(stage)
+        } else if entry.sources.is_empty() {
+            let staged = stage_audio(env.lib, lease, path, handling, &ext)?;
+            // The file may have changed since the batch hashed it: the
+            // copy must hold exactly what `sha` records and was analysed.
+            if let Some(copy) = &staged {
+                copy.verify(path, sha, bytes)?;
+            }
+            staged
+        } else {
+            None
+        };
         let mut me_changed = false;
         let published = (|| -> Result<usize> {
-            meeting.recording = Some(recording(path, sha, bytes, self.handling, &ext));
+            let mut saved_recording = recording(path, sha, bytes, handling, &ext);
+            if copied_from_managed_storage {
+                saved_recording.original_path = None;
+            }
+            meeting.recording = Some(saved_recording);
             if !entry.sources.is_empty() {
                 // The sources may have changed since the batch hashed them,
                 // before or after they were decoded: hash them again now and
@@ -1233,7 +1333,7 @@ impl Run<'_, '_> {
                 }
                 let rec = meeting.recording.as_mut().expect("recording set");
                 rec.source_sha256 = Some(sha.to_owned());
-                if self.handling == Handling::Reference {
+                if handling == Handling::Reference {
                     rec.sources = entry
                         .sources
                         .iter()
@@ -1245,8 +1345,8 @@ impl Run<'_, '_> {
                             sha256,
                         })
                         .collect();
-                } else if let Some(path) = &staged {
-                    (rec.sha256, rec.bytes) = file_sha256(path)?;
+                } else if let Some(stage) = &staged {
+                    (rec.sha256, rec.bytes) = stage.sha256()?;
                 }
             }
             let mut hints = HintsFile {
@@ -1260,6 +1360,10 @@ impl Run<'_, '_> {
                 people,
                 speakers,
             };
+            let mut prepared = staged
+                .as_ref()
+                .map(crate::import::StagedAudio::prepare)
+                .transpose()?;
             lease.commit(env.lib, JobState::Analyzed, |tx, dir| {
                 // A forget since the snapshot: this analysis may name or
                 // verify Me with the forgotten voice; publish none of it.
@@ -1281,24 +1385,33 @@ impl Run<'_, '_> {
                 }
                 let forgotten = hints.drop_forgotten(tx.library())?;
                 // Checkpoint order: hints first, then the analyzed meeting.
-                hints.write(&dir.join(HINTS_JSON))?;
+                hints.write_for(lease)?;
                 failpoint(FailPoint::AfterHints)?;
                 let mdir = tx.create_meeting_dir(&meeting)?;
-                place_audio(staged.as_deref(), &mdir, &ext)?;
+                if let (Some(stage), Some(prepared)) = (&staged, prepared.as_mut()) {
+                    stage.place_prepared(prepared, &mdir, &ext)?;
+                }
+                crate::import::list_import(
+                    tx.root(),
+                    &meeting.id,
+                    dir,
+                    staged.is_some().then(|| mdir.join(format!("audio.{ext}"))),
+                    staged.as_ref().and_then(crate::import::StagedAudio::mark),
+                )?;
                 tx.save_meeting(&meeting)?;
                 Index::open(tx.root())?.upsert_meeting(tx, &meeting)?;
                 Ok(forgotten)
             })
         })();
-        if published.is_err()
-            && let Some(staged) = &staged
-        {
-            discard_staged(staged);
-        }
+        // This attempt's stage goes with it: only its sealed file, by
+        // identity and mark.
+        drop(staged);
         if me_changed {
             return Ok(None);
         }
-        published.map(Some)
+        let published = published?;
+        crate::import::report_kept_stages(env, lease, "Finished importing a recording.")?;
+        Ok(Some(published))
     }
 
     /// A meeting already in the library: hint embeddings from its stored
@@ -1375,7 +1488,7 @@ impl Run<'_, '_> {
             people,
             speakers,
         };
-        lease.commit(env.lib, JobState::Analyzed, |tx, dir| {
+        lease.commit(env.lib, JobState::Analyzed, |tx, _dir| {
             match canonical_meeting(tx.library(), hash, entry.source_id.as_deref())? {
                 Some(m) if m.id == existing.id => {}
                 _ => {
@@ -1387,7 +1500,7 @@ impl Run<'_, '_> {
                 }
             }
             let forgotten = hints.drop_forgotten(tx.library())?;
-            hints.write(&dir.join(HINTS_JSON))?;
+            hints.write_for(lease)?;
             let m = tx.update_meeting(&existing.id, |m| {
                 merge_metadata(m, entry, participants, &derived_titles, &derived_times);
                 Ok(())
@@ -1405,11 +1518,23 @@ impl Run<'_, '_> {
     /// Phases 2 and 3 over this batch's jobs, once every one of them is
     /// analyzed. Jobs whose analysis failed are left out (phase 1 reported
     /// them).
-    fn finish_batch(&mut self, summary: &mut BatchSummary) -> Result<()> {
+    fn finish_batch(
+        &mut self,
+        summary: &mut BatchSummary,
+        embedder: &dyn broscribe_models::SpeakerEmbedder,
+    ) -> Result<()> {
         let Some(batch) = load_batch(&self.queue, &self.batch)? else {
             return Ok(());
         };
+        for id in &batch.jobs {
+            match self.queue.get(id) {
+                Ok(job) if !self.env.lib.can_run_job(&job) => return Ok(()),
+                Ok(_) | Err(Error::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if !batch.sealed || !batch.phase1_complete {
+            summary.rerun_requested = true;
             summary.notes.push(
                 "batch membership or phase 1 is incomplete; rerun the manifest before enrollment"
                     .into(),
@@ -1421,7 +1546,7 @@ impl Run<'_, '_> {
         }
         let mut ready = Vec::new();
         let mut analyzing = 0;
-        let mut stale = 0;
+        let mut stale_checkpoint_found = false;
         let mut interrupted = Vec::new();
         for id in &batch.jobs {
             let job = match self.queue.get(id) {
@@ -1434,15 +1559,17 @@ impl Run<'_, '_> {
             } else if batch.failed_jobs.contains(id) {
                 continue;
             } else {
-                match HintsFile::read(&self.queue.job_dir(id).join(HINTS_JSON)) {
-                    Ok(hints) if stale_checkpoint(&batch.fingerprints, id, &hints) => {
+                match self.read_verified_hints(id) {
+                    Ok(Some((hints, _))) if stale_checkpoint(&batch.fingerprints, id, &hints) => {
                         summary.notes.push(stale_note(id));
-                        stale += 1;
+                        stale_checkpoint_found = true;
                     }
-                    Ok(hints) if self.env.lib.meeting_exists(&hints.meeting_id)? => ready.push(job),
+                    Ok(Some((hints, _))) if self.env.lib.meeting_exists(&hints.meeting_id)? => {
+                        ready.push(job)
+                    }
                     // No published analysis: only an import still running
                     // elsewhere that lists the job can publish it.
-                    Ok(_) | Err(Error::NotFound(_)) => {
+                    Ok(_) => {
                         if self.importing_elsewhere(id)? {
                             analyzing += 1;
                         } else {
@@ -1458,6 +1585,7 @@ impl Run<'_, '_> {
                 analyzing += 1;
             }
         }
+        summary.rerun_requested |= stale_checkpoint_found;
         if analyzing > 0 {
             summary.busy = summary.busy.max(analyzing);
             summary.notes.push(format!(
@@ -1466,7 +1594,7 @@ impl Run<'_, '_> {
             ));
             return Ok(());
         }
-        if stale > 0 {
+        if stale_checkpoint_found {
             return Ok(());
         }
         self.env.say("enrolling people from hints");
@@ -1480,7 +1608,16 @@ impl Run<'_, '_> {
         }
         failpoint(FailPoint::AfterPhase2)?;
         self.env.say("resolving speakers");
-        self.phase3(&ready, summary)?;
+        let foreign = self.phase3(&ready, summary, embedder, &batch.reembed)?;
+        if foreign != batch.reembed {
+            self.env.lib.write(|_| {
+                let Some(mut current) = load_batch(&self.queue, &self.batch)? else {
+                    return Ok(());
+                };
+                current.reembed = foreign;
+                fsutil::write_json_atomic(&batch_path(&self.queue, &self.batch), &current)
+            })?;
+        }
         self.env.say(format_args!(
             "done: {} resolved, {} named automatically, {} suggested",
             summary.resolved, summary.auto_named, summary.suggested
@@ -1602,6 +1739,7 @@ impl Run<'_, '_> {
                 Ok(resolved) => resolved,
                 Err(stale) => {
                     summary.people_created += created;
+                    summary.rerun_requested = true;
                     summary.notes.extend(stale.iter().map(stale_note));
                     return Ok(false);
                 }
@@ -1620,6 +1758,7 @@ impl Run<'_, '_> {
         }
         summary.people_created += created;
         let Some(((enrollments, added), other_model)) = committed else {
+            summary.rerun_requested = true;
             summary.notes.push(
                 "the hint evidence of this batch kept changing while it was compared; nothing \
                  was enrolled: run the batch again"
@@ -1673,28 +1812,37 @@ impl Run<'_, '_> {
         Ok(true)
     }
 
-    /// A job's checkpoint as enrollment compares it: fenced at this batch's
-    /// person snapshot, without the people forgotten since, with how many
-    /// were dropped. Another model's checkpoint is left as read (its hints
-    /// are not used); `None` without a checkpoint.
+    fn read_verified_hints(
+        &self,
+        id: &JobId,
+    ) -> Result<Option<(HintsFile, broscribe_core::ledger::Mark)>> {
+        let Some((bytes, mark)) = self.queue.read_metadata(id, HINTS_JSON)? else {
+            return Ok(None);
+        };
+        let path = self.queue.job_dir(id).join(HINTS_JSON);
+        Ok(Some((HintsFile::from_bytes(&path, &bytes)?, mark)))
+    }
+
+    /// A job's checkpoint as enrollment compares it: verified against its job
+    /// mark, fenced at this batch's person snapshot, without the people
+    /// forgotten since, with how many were dropped. Another model's checkpoint
+    /// is left as read (its hints are not used); `None` without a checkpoint.
     fn read_checkpoint(
         &self,
         lib: &Library,
-        path: &std::path::Path,
-    ) -> Result<Option<(HintsFile, usize)>> {
-        let mut file = match HintsFile::read(path) {
-            Ok(f) => f,
-            Err(Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
+        id: &JobId,
+    ) -> Result<Option<(HintsFile, usize, broscribe_core::ledger::Mark)>> {
+        let Some((mut file, mark)) = self.read_verified_hints(id)? else {
+            return Ok(None);
         };
         if file.model != self.model {
-            return Ok(Some((file, 0)));
+            return Ok(Some((file, 0, mark)));
         }
         // A shared job can have been analyzed for a newer batch; this batch
         // must still fence against its own generation.
         file.analysis_started_at = Some(self.started_at);
         let dropped = file.drop_forgotten(lib)?;
-        Ok(Some((file, dropped)))
+        Ok(Some((file, dropped, mark)))
     }
 
     /// Phase 2 under the library lock: gives each hinted person of the
@@ -1711,25 +1859,24 @@ impl Run<'_, '_> {
             let lib = tx.library().clone();
             let mut read = Vec::with_capacity(jobs.len());
             for job in jobs {
-                let path = self.queue.job_dir(&job.id).join(HINTS_JSON);
-                let checkpoint = self.read_checkpoint(&lib, &path)?;
-                read.push((&job.id, path, checkpoint));
+                let checkpoint = self.read_checkpoint(&lib, &job.id)?;
+                read.push((&job.id, checkpoint));
             }
             let stale: Vec<JobId> = read
                 .iter()
-                .filter(|(id, _, f)| {
+                .filter(|(id, f)| {
                     f.as_ref()
-                        .is_some_and(|(f, _)| stale_checkpoint(fingerprints, id, f))
+                        .is_some_and(|(f, _, _)| stale_checkpoint(fingerprints, id, f))
                 })
-                .map(|(id, _, _)| (*id).clone())
+                .map(|(id, _)| (*id).clone())
                 .collect();
             if !stale.is_empty() {
                 return Ok(Err(stale));
             }
             // Every person this may create has a valid name: checked before
             // the first write, so nothing is created when one has not.
-            for (_, _, checkpoint) in &read {
-                let Some((file, _)) = checkpoint else {
+            for (_, checkpoint) in &read {
+                let Some((file, _, _)) = checkpoint else {
                     continue;
                 };
                 if file.model != self.model {
@@ -1751,8 +1898,8 @@ impl Run<'_, '_> {
                 forgotten: 0,
                 other_model: 0,
             };
-            for (id, path, checkpoint) in read {
-                let Some((mut file, dropped)) = checkpoint else {
+            for (id, checkpoint) in read {
+                let Some((mut file, dropped, before_mark)) = checkpoint else {
                     resolved.snapshot.insert(id.clone(), None);
                     continue;
                 };
@@ -1784,7 +1931,7 @@ impl Run<'_, '_> {
                     }
                 }
                 if changed {
-                    file.write(&path)?;
+                    file.rewrite_checked(&self.queue, id, &before_mark)?;
                 }
                 resolved.snapshot.insert(id.clone(), Some(file));
             }
@@ -1806,8 +1953,7 @@ impl Run<'_, '_> {
         self.env.lib.write(|tx| {
             let lib = tx.library().clone();
             for job in jobs {
-                let path = self.queue.job_dir(&job.id).join(HINTS_JSON);
-                let current = self.read_checkpoint(&lib, &path)?.map(|(f, _)| f);
+                let current = self.read_checkpoint(&lib, &job.id)?.map(|(f, _, _)| f);
                 if snapshot.get(&job.id) != Some(&current) {
                     return Ok(None);
                 }
@@ -1858,30 +2004,114 @@ impl Run<'_, '_> {
     /// Resolves the batch's meetings (merge only on `analyzed → done`), then
     /// removes its finished jobs. Meetings with speaker centroids of another
     /// embedding model are skipped with a note, and keep the batch open.
-    fn phase3(&self, jobs: &[Job], summary: &mut BatchSummary) -> Result<()> {
+    /// A meeting with centroids of another model is re-embedded first when
+    /// the previous run asked for it (`reembed`, the batch record), else it
+    /// is named for the next run. Returns the meetings to re-embed then.
+    fn phase3(
+        &self,
+        jobs: &[Job],
+        summary: &mut BatchSummary,
+        embedder: &dyn broscribe_models::SpeakerEmbedder,
+        reembed: &BTreeSet<MeetingId>,
+    ) -> Result<BTreeSet<MeetingId>> {
         let lib = self.env.lib;
+        let mut foreign = BTreeSet::new();
         let thresholds = self.env.thresholds(&self.model);
         let mut unfinished = false;
         for job in jobs {
             let result = (|| -> Result<()> {
-                let hints = match HintsFile::read(&self.queue.job_dir(&job.id).join(HINTS_JSON)) {
-                    Ok(h) => h,
-                    Err(Error::NotFound(_)) => return Ok(()),
-                    Err(e) => return Err(e),
+                let Some((hints, _)) = self.read_verified_hints(&job.id)? else {
+                    return Ok(());
                 };
-                let meeting = if lib.meeting_exists(&hints.meeting_id)? {
-                    Some(lib.load_meeting(&hints.meeting_id)?)
-                } else {
-                    None
+                let load = || -> Result<Option<Meeting>> {
+                    if lib.meeting_exists(&hints.meeting_id)? {
+                        Ok(Some(lib.load_meeting(&hints.meeting_id)?))
+                    } else {
+                        Ok(None)
+                    }
                 };
-                if let Some(other) = meeting.as_ref().and_then(|m| foreign_model(m, &self.model)) {
+                let mut meeting = load()?;
+                let mut tried = false;
+                if reembed.contains(&hints.meeting_id)
+                    && meeting
+                        .as_ref()
+                        .and_then(|m| foreign_model(m, &self.model))
+                        .is_some()
+                {
+                    // The person's retry: the step the previous run named.
+                    let only = BTreeSet::from([hints.meeting_id.clone()]);
+                    crate::reembed::reembed_meetings(lib, self.env.decoders, embedder, &only)?;
+                    meeting = load()?;
+                    tried = true;
+                }
+                if let Some(found) = meeting.as_ref()
+                    && let Some(other) = foreign_model(found, &self.model)
+                {
+                    foreign.insert(hints.meeting_id.clone());
+                    unfinished = true;
+                    // A rerun can only re-embed a recording that opens; one
+                    // that is gone is no step to offer again (R19A-6).
+                    if !crate::reembed::audio_to_reembed(lib, found)? {
+                        summary
+                            .retry_reason
+                            .get_or_insert(BatchRetryReason::ReembedUnavailable);
+                        let deleted = found.recording.as_ref().is_some_and(|r| {
+                            r.state == broscribe_core::schema::RecordingState::Deleted
+                        });
+                        summary.reembed_unavailable.push(UnavailableReembed {
+                            meeting_id: found.id.clone(),
+                            title: found.title.clone(),
+                            reason: if deleted {
+                                UnavailableReason::Deleted
+                            } else {
+                                UnavailableReason::Missing
+                            },
+                        });
+                        let named = found
+                            .title
+                            .as_deref()
+                            .map_or_else(String::new, |t| format!(" (\"{t}\")"));
+                        let step = if deleted {
+                            "its recording was deleted, so its voices stay with that model"
+                        } else {
+                            "its recording file is missing: put it back where it was, then run \
+                             the manifest again"
+                        };
+                        summary.notes.push(format!(
+                            "meeting {}{named} has speaker centroids of {other}, not {}, and \
+                             cannot be re-embedded: {step}",
+                            hints.meeting_id, self.model
+                        ));
+                        return Ok(());
+                    }
+                    if tried {
+                        // The attempt ran on a readable recording and found
+                        // no speech it could use: the same input would find
+                        // the same, so it is no retry to offer (R20A-8).
+                        summary
+                            .retry_reason
+                            .get_or_insert(BatchRetryReason::ReembedUnavailable);
+                        summary.reembed_unavailable.push(UnavailableReembed {
+                            meeting_id: found.id.clone(),
+                            title: found.title.clone(),
+                            reason: UnavailableReason::NoUsableSpeech,
+                        });
+                        summary.notes.push(format!(
+                            "meeting {} still has speaker centroids of {other}, not {}: \
+                             re-embedding found no speech it could use, so its voices stay with \
+                             that model",
+                            hints.meeting_id, self.model
+                        ));
+                        return Ok(());
+                    }
+                    summary.rerun_requested = true;
+                    summary.retry_reason = Some(BatchRetryReason::ReembedMeetings);
+                    summary.reembed_meetings.push(hints.meeting_id.clone());
                     summary.notes.push(format!(
-                        "meeting {} has speaker centroids of {other}, not {}: not resolved; \
-                     re-embed it with `broscribe models use speaker_embedding {}`, then run \
-                     the batch again",
+                        "meeting {} has speaker centroids of {other}, not {}: not resolved \
+                         yet; run the batch again to re-embed it with {} and resolve it",
                         hints.meeting_id, self.model, self.model
                     ));
-                    unfinished = true;
                     return Ok(());
                 }
                 self.reopen_done(&job.id)?;
@@ -1891,19 +2121,37 @@ impl Run<'_, '_> {
                     return Ok(());
                 };
                 // A meeting deleted meanwhile: the job just ends.
-                let result = lease.commit(lib, JobState::Done, |tx, _| match &meeting {
-                    Some(_) => {
-                        let mut index = Index::open(tx.root())?;
-                        finish_meeting(
-                            tx,
-                            &mut index,
-                            &hints.meeting_id,
-                            &self.model,
-                            thresholds.as_ref(),
-                        )
-                        .map(Some)
+                let result = lease.commit(lib, JobState::Done, |tx, _| {
+                    if !tx.library().meeting_exists(&hints.meeting_id)? {
+                        return Ok(None);
                     }
-                    None => Ok(None),
+                    let before = tx.load_meeting(&hints.meeting_id)?;
+                    let mut index = Index::open(tx.root())?;
+                    let finished = finish_meeting(
+                        tx,
+                        &mut index,
+                        &hints.meeting_id,
+                        &self.model,
+                        thresholds.as_ref(),
+                    )?;
+                    let publication =
+                        crate::vectors::indexed_publication(tx, &index, &hints.meeting_id)?;
+                    // Re-indexing an already-final transcript is Search work. Only
+                    // this commit's finalization or a revision change admits retention.
+                    let retention = match &publication {
+                        Some(after)
+                            if before.processing.status != ProcessingStatus::Done
+                                || &TranscriptRevision::capture(&before)? != after =>
+                        {
+                            after.retention_target()
+                        }
+                        _ => None,
+                    };
+                    Ok(Some((
+                        finished,
+                        publication.map(TranscriptRevision::search_only),
+                        retention,
+                    )))
                 });
                 if let Err(e) = &result {
                     let _ = lease.fail(lib, e.to_string());
@@ -1911,8 +2159,10 @@ impl Run<'_, '_> {
                 let released = lease.release(lib);
                 let f = result?;
                 released?;
-                if let Some(f) = f {
+                if let Some((f, search, retention)) = f {
                     summary.resolved += 1;
+                    summary.search.extend(search);
+                    summary.retention.extend(retention);
                     summary.merged_speakers += f.merged;
                     summary.auto_named += f.auto;
                     summary.suggested += f.suggested;
@@ -1927,22 +2177,27 @@ impl Run<'_, '_> {
                 self.record_failed_job(&job.id)?;
             }
         }
-        summary.jobs_removed += self.cleanup(jobs, !unfinished)?;
-        Ok(())
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_CLEANUP.take() {
+            hook();
+        }
+        summary.jobs_removed += self.cleanup(jobs, !unfinished, &mut summary.notes)?;
+        Ok(foreign)
     }
 
     /// Removes the batch's `done` job folders that no live holder has and no
-    /// other unfinished batch lists; when `finished`, the batch record too.
-    fn cleanup(&self, jobs: &[Job], finished: bool) -> Result<usize> {
+    /// other unfinished batch or meeting uses; when `finished`, the batch record too.
+    /// A folder is removed only once it is proven free, under the queue
+    /// lock ([`Queue::folder_in_use`]): no holder may still write into it
+    /// and it keeps no only copy of a moved original.
+    fn cleanup(&self, jobs: &[Job], finished: bool, notes: &mut Vec<String>) -> Result<usize> {
         let lib = self.env.lib;
-        let stale = TimeDelta::from_std(self.queue.stale_after()).unwrap_or(TimeDelta::MAX);
         lib.write(|_tx| {
             let mut batches = list_batches(&self.queue)?;
             let failed = batches
                 .iter()
                 .find(|b| b.id == self.batch)
-                .map(|b| b.failed_jobs.clone())
-                .unwrap_or_default();
+                .map_or_else(BTreeSet::new, |b| b.failed_jobs.clone());
             let others: BTreeSet<JobId> = batches
                 .iter()
                 .filter(|b| b.id != self.batch)
@@ -1962,6 +2217,7 @@ impl Run<'_, '_> {
                 .chain(failed.iter().cloned())
                 .collect();
             let mut deleted = BTreeSet::new();
+            let mut references = None;
             for id in ids {
                 if others.contains(&id) {
                     continue;
@@ -1974,22 +2230,39 @@ impl Run<'_, '_> {
                     }
                     Err(e) => return Err(e),
                 };
-                // A fresh lease, live holder or not, keeps the folder: its
-                // holder may still be committing into it.
-                let held = job
-                    .lease
-                    .as_ref()
-                    .is_some_and(|l| l.is_fresh(schema::now(), stale));
-                if (job.state != JobState::Done && !(finished && failed.contains(&id))) || held {
+                // A holder that may still write (a fresh lease, or a live
+                // process whose lease went stale by time only) or a kept
+                // only copy keeps the folder.
+                let in_use = self
+                    .queue
+                    .folder_in_use(&job, self.env.probe, schema::now());
+                if (job.state != JobState::Done && !(finished && failed.contains(&id))) || in_use {
                     continue;
                 }
                 let dir = self.queue.job_dir(&id);
-                match std::fs::remove_dir_all(&dir) {
-                    Ok(()) => removed += 1,
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(Error::io_at(&dir, e)),
+                if broscribe_core::queue::job_holds_legacy_files(&job, &dir)? {
+                    notes.push(format!(
+                        "Job {id} stays in place. Created by an older version of BroScribe."
+                    ));
+                    continue;
                 }
-                deleted.insert(id);
+                let references = references.get_or_insert_with(|| {
+                    broscribe_core::ledger::RecordingReferences::read(lib.root())
+                });
+                if let Some(protection) = references.protection(&dir, true) {
+                    notes.push(format!("Job {id} stays in place. {}", protection.message()));
+                    continue;
+                }
+                let cleaned = broscribe_core::queue::clean_job_dir(&job, &dir, true)?;
+                if cleaned.removed_dir {
+                    removed += 1;
+                    deleted.insert(id);
+                } else {
+                    notes.push(format!(
+                        "Job {id} stays in place. {}",
+                        broscribe_core::queue::unlisted_files_reason(&cleaned.left)
+                    ));
+                }
             }
             for batch in &mut batches {
                 batch.jobs.retain(|id| !deleted.contains(id));
@@ -2032,16 +2305,6 @@ fn job_failure(job: &Job, error: &Error) -> MeetingFailure {
             .unwrap_or_default(),
         code: error.code(),
         message: error.to_string(),
-    }
-}
-
-/// Removes this attempt's staged audio after its analysis failed: the path
-/// is the attempt's own (`crate::import::staged_audio_path`).
-fn discard_staged(path: &std::path::Path) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != ErrorKind::NotFound
-    {
-        tracing::warn!("removing staged audio {}: {e}", path.display());
     }
 }
 
@@ -2285,9 +2548,14 @@ fn hint_voiceprint(person: &PersonId, model: &str, s: &PooledSample) -> Voicepri
     }
 }
 
-/// Merges a manifest entry into an existing meeting: `source_id` when it has
-/// none, new participants, and title / start time where the existing ones
-/// were derived from the file.
+fn manifest_source_id(meeting: &Meeting) -> Option<&str> {
+    (meeting.source == schema::Source::Import)
+        .then_some(meeting.source_id.as_deref())
+        .flatten()
+}
+
+/// Merges participants and file-derived metadata into an existing
+/// meeting. A manifest can supply an external ID to an earlier import.
 fn merge_metadata(
     m: &mut Meeting,
     entry: &ManifestMeeting,
@@ -2295,7 +2563,7 @@ fn merge_metadata(
     derived_titles: &[String],
     derived_times: &[DateTime<FixedOffset>],
 ) {
-    if m.source_id.is_none() {
+    if m.source == schema::Source::Import && m.source_id.is_none() {
         m.source_id = entry.source_id.clone();
     }
     for p in participants {

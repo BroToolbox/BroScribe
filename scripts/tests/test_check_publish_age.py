@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from support import load_script
 
@@ -46,6 +47,8 @@ class Fixture:
             blocks.append("[[package]]\n" + "\n".join(lines) + "\n")
         self.lock = self.root / "Cargo.lock"
         self.lock.write_text("\n".join(blocks))
+        self.exceptions = self.root / "publish-age-exceptions.toml"
+        self.exceptions.write_text("")
         self.index = self.root / "index"
         for name, entries in index.items():
             path = self.index / age.index_path(name)
@@ -55,9 +58,18 @@ class Fixture:
     def run(self, *extra):
         out = io.StringIO()
         err = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with (
+            patch.object(age, "EXCEPTIONS_FILE", self.exceptions),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
             code = age.main([str(self.lock), "--index-dir", str(self.index), "--offline", "--now", NOW, *extra])
         return code, out.getvalue() + err.getvalue()
+
+    def approve(self, crate="widget", version="1.2.3", until="2026-11-19T12:00:00Z"):
+        self.exceptions.write_text(
+            f'[[exception]]\ncrate = "{crate}"\nversion = "{version}"\n'
+            f'reason = "Test approval"\napproved_by = "test owner"\nuntil = {until}\n')
 
 
 def app_on(*deps):
@@ -65,6 +77,40 @@ def app_on(*deps):
 
 
 class PublishAgeTests(unittest.TestCase):
+    def test_exact_exception_allows_young_unyanked_version(self):
+        fx = Fixture(self, {"widget": "1"}, [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
+                     {"widget": [entry("1.2.3", NEW)]})
+        fx.approve()
+        code, out = fx.run()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 approved exception(s)", out)
+        self.assertIn("widget 1.2.3", out)
+
+    def test_exception_requires_both_exact_crate_and_version(self):
+        fx = Fixture(self, {"widget": "1"}, [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
+                     {"widget": [entry("1.2.3", NEW)]})
+        for crate, version in (("other", "1.2.3"), ("widget", "1.2.2")):
+            with self.subTest(crate=crate, version=version):
+                fx.approve(crate, version)
+                code, out = fx.run()
+                self.assertEqual(code, 1, out)
+                self.assertIn("younger than 3 days", out)
+
+    def test_exception_cannot_allow_yanked_version(self):
+        fx = Fixture(self, {"widget": "1"}, [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
+                     {"widget": [entry("1.2.3", NEW, yanked=True)]})
+        fx.approve()
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("widget 1.2.3: yanked", out)
+
+    def test_expired_exception_fails_even_when_version_is_unlocked(self):
+        fx = Fixture(self, {}, [app_on()], {})
+        fx.approve(until=NOW)
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("widget 1.2.3: publish-age exception expired", out)
+
     def test_old_unyanked_lock_passes_offline(self):
         fx = Fixture(self, {"widget": "1.2"}, [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
                      {"widget": [entry("1.2.3")]})

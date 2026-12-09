@@ -35,6 +35,7 @@ use std::time::Duration;
 use broscribe_core::config::{Config, validate_instructions};
 use broscribe_core::index::{Index, meeting_window_revision};
 use broscribe_core::ops::{attribution_revision, forget_line_people};
+use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{JobId, LeaseHandle, Queue, template_job_key};
 use broscribe_core::render::format_hms;
 use broscribe_core::schema::{self, ReviewSource, TemplateResult, sha256_hex};
@@ -45,16 +46,18 @@ use broscribe_models::llm::{
     Attempt, DEFAULT_TIMEOUT, LlmProvider, ProviderRegistry, ReplyContext, TemplateReply,
     check_template, complete_with_fallback, template_schema,
 };
+use broscribe_models::outbound::{AutoApproval, JobApproval, RequestScope};
 use broscribe_platform::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Env;
 use crate::enrich::{
-    CHUNK_CHARS, Interruptible, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies,
-    automatic_refusal, changed_since, check_request, chunk_lines, claim_and_run, interrupted,
-    language_line, meeting_duration, meeting_speakers, neutralise_tags, open_llm_providers,
-    publish, reduce_levels, remap_to_current, transcript_lines,
+    CHUNK_CHARS, Part, QueuedRun, Reduce, Spanned, auto_enrich_applies, automatic_refusal,
+    bind_generation_input, bind_publication, changed_since, check_llm_confirmation, check_request,
+    chunk_lines, claim_and_run, interrupted, language_line, llm_confirmation, meeting_duration,
+    meeting_speakers, neutralise_tags, open_llm_providers_at, publish, reduce_levels,
+    remap_to_current, require_job_confirmation, transcript_lines,
 };
 
 /// Queue kind for meeting templates.
@@ -82,6 +85,8 @@ pub struct TemplateJobInput {
     pub interactive: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_confirmation: Option<String>,
 }
 
 impl TemplateJobInput {
@@ -143,6 +148,7 @@ pub enum InteractiveTemplate {
 
 /// A job input for a run of `template_id` on `meeting_id`; the template must
 /// exist now (`not_found` otherwise).
+#[allow(clippy::too_many_arguments)]
 fn request_input(
     data_dir: &Path,
     meeting_id: &MeetingId,
@@ -151,6 +157,7 @@ fn request_input(
     model: Option<&str>,
     instructions: Option<&str>,
     interactive: bool,
+    provider_confirmation: Option<&str>,
 ) -> Result<TemplateJobInput> {
     templates::validate_id(template_id)?;
     let template = templates::get(data_dir, template_id)?;
@@ -163,6 +170,7 @@ fn request_input(
         instructions: instructions.map(str::to_owned),
         interactive,
         auto: false,
+        provider_confirmation: provider_confirmation.map(str::to_owned),
     };
     input.check()?;
     Ok(input)
@@ -180,6 +188,7 @@ pub fn enqueue_template_request(
     provider: Option<&str>,
     model: Option<&str>,
     instructions: Option<&str>,
+    provider_confirmation: Option<&str>,
 ) -> Result<JobId> {
     let input = request_input(
         data_dir,
@@ -189,13 +198,14 @@ pub fn enqueue_template_request(
         model,
         instructions,
         false,
+        provider_confirmation,
     )?;
-    tx.library().load_meeting(meeting_id)?;
+    let value = bind_generation_input(tx, meeting_id, input.to_value()?)?;
     Queue::open(tx.root())?.restart_finished(
         tx,
         TEMPLATE_KIND,
         &template_job_key(meeting_id, template_id),
-        input.to_value()?,
+        value,
     )
 }
 
@@ -217,6 +227,7 @@ pub fn run_template_interactive(
     model: Option<&str>,
     instructions: Option<&str>,
     cancelled: &AtomicBool,
+    provider_confirmation: Option<&str>,
 ) -> Result<InteractiveTemplate> {
     let input = request_input(
         data_dir,
@@ -226,13 +237,13 @@ pub fn run_template_interactive(
         model,
         instructions,
         true,
+        provider_confirmation,
     )?;
-    env.lib.load_meeting(meeting_id)?;
-    let value = input.to_value()?;
     let key = template_job_key(meeting_id, template_id);
-    let job = env
-        .lib
-        .write(|tx| Queue::open(tx.root())?.restart_finished(tx, TEMPLATE_KIND, &key, value))?;
+    let job = env.lib.write(|tx| {
+        let value = bind_generation_input(tx, meeting_id, input.to_value()?)?;
+        Queue::open(tx.root())?.restart_finished(tx, TEMPLATE_KIND, &key, value)
+    })?;
     let what = format!("template {template_id} of {meeting_id}");
     let ran = claim_and_run(env, &job, TEMPLATE_KIND, &what, cancelled, |lease| {
         let config = Config::load(data_dir)?;
@@ -240,6 +251,7 @@ pub fn run_template_interactive(
         let template = templates::get(data_dir, &input.template_id)?;
         run_with_providers(
             env,
+            data_dir,
             &config,
             &registry,
             secrets,
@@ -282,8 +294,14 @@ pub fn run_template_job(
         return Ok(QueuedRun::Skipped(why));
     }
     let template = templates::get(data_dir, &input.template_id)?;
+    require_job_confirmation(
+        &config,
+        &registry,
+        input.provider.as_deref(),
+        input.provider_confirmation.as_deref(),
+    )?;
     run_with_providers(
-        env, &config, &registry, secrets, &input, &template, lease, None,
+        env, data_dir, &config, &registry, secrets, &input, &template, lease, None,
     )
     .map(QueuedRun::Ran)
 }
@@ -307,6 +325,7 @@ fn automatic_template_refusal(
 #[allow(clippy::too_many_arguments)]
 fn run_with_providers(
     env: &Env<'_>,
+    data_dir: &Path,
     config: &Config,
     registry: &ProviderRegistry,
     secrets: &dyn SecretStore,
@@ -315,7 +334,13 @@ fn run_with_providers(
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<TemplateOutcome> {
-    let (providers, refused) = open_llm_providers(
+    check_llm_confirmation(
+        config,
+        registry,
+        input.provider.as_deref(),
+        input.provider_confirmation.as_deref(),
+    )?;
+    let (providers, refused) = open_llm_providers_at(
         config,
         registry,
         &SearchPaths::from_env(),
@@ -323,6 +348,7 @@ fn run_with_providers(
         input.provider.as_deref(),
         input.model.as_deref(),
         env.execution,
+        data_dir,
     )?;
     let refs: Vec<&dyn LlmProvider> = providers.iter().map(|p| p.as_ref()).collect();
     let mut out = template_published(
@@ -334,6 +360,11 @@ fn run_with_providers(
         DEFAULT_TIMEOUT,
         lease,
         cancelled,
+        if input.auto {
+            AutoApproval::Template(&input.template_id)
+        } else {
+            AutoApproval::Manual
+        },
     )?;
     out.issues.extend(refused);
     Ok(out)
@@ -361,6 +392,7 @@ fn template_published(
     timeout: Duration,
     lease: Option<&LeaseHandle>,
     cancelled: Option<&AtomicBool>,
+    auto: AutoApproval<'_>,
 ) -> Result<TemplateOutcome> {
     if providers.is_empty() {
         return Err(Error::InvalidInput(
@@ -375,18 +407,23 @@ fn template_published(
         Some(c) if c.load(Ordering::SeqCst) => Err(interrupted(&what)),
         _ => Ok(()),
     };
-    let guarded: Vec<Interruptible<'_>> = providers
-        .iter()
-        .map(|&inner| Interruptible {
-            inner,
-            cancelled,
-            what: &what,
-        })
-        .collect();
-    let providers: Vec<&dyn LlmProvider> = guarded.iter().map(|p| p as &dyn LlmProvider).collect();
-    let providers = providers.as_slice();
-
-    let meeting = env.lib.load_meeting(meeting_id)?;
+    let meeting = if matches!(auto, AutoApproval::Manual) {
+        env.lib.write_checked(go_on, |tx| {
+            tx.load_meeting_for_template(meeting_id, &template.id)
+        })?
+    } else {
+        env.lib.load_meeting(meeting_id)?
+    };
+    let scope = RequestScope::Transcript {
+        library: env.lib,
+        snapshot: &meeting,
+        job: lease.map(|lease| JobApproval {
+            lease,
+            input: &lease.claimed_job().input,
+        }),
+        auto,
+        cancelled,
+    };
     let (lines, line_people) = transcript_lines(&meeting);
     if lines.is_empty() {
         return Err(Error::InvalidInput(format!(
@@ -413,7 +450,8 @@ fn template_published(
     let schema = template_schema();
     let check = |v: &Value| check_template(v, &ctx);
     let complete = |prompt: &str| {
-        complete_with_fallback(providers, prompt, &schema, timeout, check)
+        go_on()?;
+        complete_with_fallback(providers, prompt, &schema, timeout, &scope, check)
             .map_err(|e| go_on().err().unwrap_or(e))
     };
 
@@ -501,7 +539,11 @@ fn template_published(
             .retain(|n| !(n.source == ReviewSource::Template && note_of(&n.text, &prefix)));
         current.add_review_notes(ReviewSource::Template, needs_review.iter().cloned());
         current.updated_at = schema::now();
-        tx.save_meeting(&current)?;
+        if matches!(auto, AutoApproval::Manual) {
+            tx.save_meeting_for_template(&current, &template.id)?;
+        } else {
+            tx.save_meeting(&current)?;
+        }
         Index::open(tx.root())?.upsert_meeting(tx, &current)?;
         Ok((r, stale, needs_review))
     })?;
@@ -664,11 +706,23 @@ impl Frame<'_> {
 /// template of `[templates] auto` that exists (read fresh from `data_dir`)
 /// when `auto_enrich` and a consented provider still permit it. Returns the
 /// template IDs queued. Nothing is queued by default (the list is empty).
-pub fn queue_auto_templates(
+#[cfg(test)]
+fn queue_auto_templates(
     lib: &Library,
     data_dir: &Path,
     meeting_id: &MeetingId,
 ) -> Result<Vec<String>> {
+    let revision = TranscriptRevision::capture(&lib.load_meeting(meeting_id)?)?;
+    queue_auto_templates_bound(lib, data_dir, &revision, None)
+}
+
+pub(crate) fn queue_auto_templates_bound(
+    lib: &Library,
+    data_dir: &Path,
+    revision: &TranscriptRevision,
+    expected: Option<&str>,
+) -> Result<Vec<String>> {
+    let meeting_id = revision.meeting();
     let config = Config::load(data_dir)?;
     if config.templates.auto.is_empty() {
         return Ok(Vec::new());
@@ -677,6 +731,8 @@ pub fn queue_auto_templates(
     if !auto_enrich_applies(&config, &registry) {
         return Ok(Vec::new());
     }
+    check_llm_confirmation(&config, &registry, None, expected)?;
+    let (_, provider_confirmation) = llm_confirmation(&config, &registry, None)?;
     let mut queued = Vec::new();
     for id in &config.templates.auto {
         let template = match templates::get(data_dir, id) {
@@ -695,9 +751,10 @@ pub fn queue_auto_templates(
             instructions: None,
             interactive: false,
             auto: true,
+            provider_confirmation: Some(provider_confirmation.clone()),
         };
-        let value = input.to_value()?;
         lib.write(|tx| {
+            let value = bind_publication(tx, revision, input.to_value()?)?;
             Queue::open(tx.root())?.enqueue(
                 tx,
                 TEMPLATE_KIND,

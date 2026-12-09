@@ -260,6 +260,9 @@ fn seed_journals(data_dir: &Path) {
         frames,
         after_gap,
         recovered,
+        owned: true,
+        file_id: None,
+        mark: None,
     };
     let segment = journal::Segment {
         index: 0,
@@ -287,6 +290,7 @@ fn seed_journals(data_dir: &Path) {
             ..SessionMeta::default()
         },
         mic: TrackJournal {
+            checkpoint_mark: None,
             segments: vec![segment.clone()],
             chunks: vec![
                 chunk(0, Some(240_000), false, false),
@@ -296,11 +300,13 @@ fn seed_journals(data_dir: &Path) {
             dropped_frames: 0,
         },
         system: TrackJournal {
+            checkpoint_mark: None,
             segments: vec![segment],
             chunks: vec![chunk(0, Some(240_000), false, false)],
             dropped_frames: 120,
         },
         pauses: Vec::new(),
+        track_pauses: Vec::new(),
         languages: Vec::new(),
         bookmarks: vec![journal::Bookmark {
             at_ns: 1,
@@ -370,10 +376,14 @@ fn counts_are_real_identical_over_cli_and_mcp_and_carry_no_private_data() {
     seed_library(&lib_dir);
     seed_journals(&data_dir);
     let deps = deps(&root);
-    // An initialized profile already has its stable admission inode.
+    // Complete profile admission before checking that diagnostics only reads.
     drop(
-        broscribe_core::maintenance::ModeLease::acquire(&data_dir, std::time::Duration::ZERO)
-            .unwrap(),
+        broscribe_core::maintenance::ModeLease::acquire_with_claims(
+            &data_dir,
+            std::time::Duration::ZERO,
+            Some(&deps.paths.profile_claims()),
+        )
+        .unwrap(),
     );
     Config::update(&data_dir, |config| {
         config.mcp.enabled = Some(true);
@@ -505,6 +515,36 @@ fn counts_are_real_identical_over_cli_and_mcp_and_carry_no_private_data() {
 }
 
 #[test]
+fn r43_bound_profile_reports_a_bad_claims_registry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deps = deps(tmp.path());
+    report(&deps, None);
+    let data = deps.paths.data_dir();
+    let claim = deps.paths.profile_claims().join(
+        broscribe_core::maintenance::profile_id(&data)
+            .unwrap()
+            .unwrap(),
+    );
+    std::fs::write(&claim, b"torn claim").unwrap();
+
+    let library = deps.paths.default_library_dir();
+    Library::open(&library).unwrap();
+    Config::update(&data, |config| {
+        config.mcp.enabled = Some(true);
+        Ok(())
+    })
+    .unwrap();
+    let value = report(&deps, Some(&library));
+    assert_eq!(value["profile_claims_error"], "invalid_input");
+    let (mcp, _) = mcp_diagnostics(&deps, library, data);
+    assert_eq!(mcp, value);
+    let (code, human) = diagnostics(&deps, None, false);
+    assert_eq!(code, 0, "{human}");
+    assert!(human.contains("Couldn't read the profile claims registry"));
+    assert_eq!(std::fs::read(claim).unwrap(), b"torn claim");
+}
+
+#[test]
 fn missing_and_unreadable_inputs_are_reported_never_created() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
@@ -521,11 +561,15 @@ fn missing_and_unreadable_inputs_are_reported_never_created() {
         "diagnostics must not bootstrap its input library"
     );
     let data_dir = root.join("data");
-    let root_entries: Vec<_> = std::fs::read_dir(&root)
+    let mut root_entries: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(root_entries.as_slice(), std::slice::from_ref(&data_dir));
+    root_entries.sort();
+    assert_eq!(
+        root_entries,
+        [deps.paths.profile_claims(), data_dir.clone()]
+    );
     let mut control_entries: Vec<_> = std::fs::read_dir(&data_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -535,6 +579,8 @@ fn missing_and_unreadable_inputs_are_reported_never_created() {
         control_entries,
         [
             data_dir.join(broscribe_core::maintenance::PROFILE_MARKER),
+            data_dir.join(".broscribe-profile-location"),
+            data_dir.join(".broscribe-profile-location.lock"),
             data_dir.join(broscribe_core::maintenance::LOCK_FILE),
         ],
         "only profile admission metadata may be created"

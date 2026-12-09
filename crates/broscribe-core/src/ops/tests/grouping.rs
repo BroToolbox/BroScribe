@@ -220,7 +220,7 @@ fn every_consumer_shows_members_as_their_group_and_unmerge_is_exact() {
     assert!(!text.contains("Bia Example"), "{text}");
     assert!(text.contains("Ana Example reports."), "{text}");
     assert!(
-        !text.contains("Speaker 2") && !text.contains("Speaker 3"),
+        !text.contains("Voice 2") && !text.contains("Voice 3"),
         "{text}"
     );
     assert!(

@@ -29,6 +29,8 @@ pub struct Brand {
     palette: Palette,
     /// Every block of content on the desk.
     pub card: Hsla,
+    /// The field fill against the desk or inside a card.
+    pub field: Hsla,
     /// A box inside a card: the desk colour.
     pub surface_inset: Hsla,
     /// The selected item of a sidebar: a card-coloured pill.
@@ -135,6 +137,7 @@ impl Brand {
         Self {
             palette: p,
             card: colour(p.card),
+            field: colour(p.background),
             surface_inset: colour(p.surface_inset),
             sidebar_selected: colour(p.sidebar_selected),
             chrome: colour(p.chrome),

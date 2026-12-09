@@ -364,7 +364,7 @@ fn write_seed_file(path: &Path, seed: &Seed) -> Result<()> {
     let result = file
         .set_permissions(std::fs::Permissions::from_mode(0o600))
         .and_then(|()| file.write_all(&seed.0))
-        .and_then(|()| file.sync_all());
+        .and_then(|()| broscribe_core::fsutil::sync_file(&file));
     if let Err(error) = result {
         let _ = std::fs::remove_file(path);
         return Err(Error::io_at(path, error));

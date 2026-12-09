@@ -8,9 +8,10 @@
 //! read under the same lock.
 //!
 //! Lock order: the config lock is a leaf. A holder of the library, queue or
-//! session lock may take it; while it is held (inside an
-//! [`Config::update`] closure) nothing takes another lock, touches a
-//! library, runs a model or uses the network.
+//! session lock may take it. A holder must not acquire another lock, run a
+//! model or use the network. [`Config::update`] callbacks also must not touch
+//! the library. Internal writes through an already-held library writer can
+//! use [`Config::with_current`] to keep the policy stable during the save.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+use crate::confirmation::Preview;
 use crate::schema::Handling;
 use crate::{Error, Result, fsutil};
 
@@ -39,6 +41,18 @@ pub const CONFIRM_MIN_SPEECH_S: f64 = 8.0;
 pub const CONFIRM_TARGET_CAPTURE_S: u64 = 15;
 /// Shared capture cap; the CLI records for this long, while the app can stop early.
 pub const CONFIRM_MAX_CAPTURE_S: u64 = 25;
+/// Default minimum talk time for unnamed voices in the main Review queue.
+pub const REVIEW_MIN_SPEECH_S: f64 = 3.0;
+
+fn validate_review_min_speech_s(seconds: f64) -> Result<()> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(Error::InvalidInput(
+            "review_min_speech_s must be a finite number of seconds greater than or equal to zero"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +73,11 @@ pub struct Config {
     pub profile: Profile,
     /// Naming thresholds per speaker-embedding model ID (design §8.3).
     pub identity: BTreeMap<String, Thresholds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_min_speech_s: Option<f64>,
+    /// Second checks of already confirmed names (design §6.4).
+    #[serde(skip_serializing_if = "IdentityCheckConfig::is_default")]
+    pub identity_checks: IdentityCheckConfig,
     /// Explicit grouping choices. Their thresholds live in `identity` and
     /// take precedence over the grouping floor fitted by calibration.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -117,6 +136,29 @@ pub struct Config {
     /// `broscribe-updates` before use.
     #[serde(skip_serializing_if = "UpdateSettings::is_unset")]
     pub updates: UpdateSettings,
+}
+
+/// `[identity_checks]`: independent of the thresholds for suggesting names.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdentityCheckConfig {
+    /// An alert requires a strict majority of reference recordings below
+    /// this cosine similarity. Provisional until calibrated on real data.
+    pub similarity_floor: f32,
+}
+
+impl Default for IdentityCheckConfig {
+    fn default() -> Self {
+        Self {
+            similarity_floor: 0.35,
+        }
+    }
+}
+
+impl IdentityCheckConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -638,6 +680,107 @@ impl ProviderConfig {
     }
 }
 
+/// The one resolved destination used for both disclosure and approval.
+pub struct SearchDestination(Option<RemoteSearchDestination>);
+
+struct RemoteSearchDestination {
+    name: String,
+    origin: String,
+    grant: ProviderConsent,
+    model: Option<String>,
+}
+
+impl SearchDestination {
+    pub fn local() -> Self {
+        Self(None)
+    }
+
+    pub fn remote(name: &str, config: &Config, id: &str) -> Option<Self> {
+        let grant = ProviderConsent::capture(config, id, true)?;
+        Some(Self(Some(RemoteSearchDestination {
+            name: name.to_owned(),
+            origin: grant.origin()?.to_owned(),
+            grant,
+            model: config
+                .provider(id)
+                .and_then(|provider| provider.model.clone()),
+        })))
+    }
+
+    pub fn preview(&self) -> Result<Preview<Option<String>>> {
+        Preview::from_resolved(
+            &self.0,
+            |remote| {
+                remote
+                    .as_ref()
+                    .map(|remote| format!("{} ({})", remote.name, remote.origin))
+            },
+            |remote| match remote {
+                None => ProviderConsent::fingerprint(&Option::<ProviderConsent>::None),
+                Some(remote) => remote.grant.search_fingerprint(remote.model.as_deref()),
+            },
+        )
+    }
+}
+
+/// The grant and destination seen when a request was approved. Comparing
+/// the grant time also detects a withdrawal followed by a fresh approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderConsent {
+    id: String,
+    granted_at: DateTime<FixedOffset>,
+    origin: Option<String>,
+    address: Option<String>,
+}
+
+impl ProviderConsent {
+    pub fn capture(config: &Config, id: &str, http: bool) -> Option<Self> {
+        let provider = config.provider(id).filter(|p| p.enabled)?;
+        let granted_at = provider.consented_at?;
+        let (origin, address) = if http {
+            let url = provider.base_url.as_deref()?;
+            let origin = crate::provider_address::normalized_origin(url).ok()?;
+            // Paths on the same origin can route to different services.
+            let path = url
+                .trim()
+                .split_once("://")?
+                .1
+                .split_once('/')
+                .map_or("", |(_, p)| p);
+            let address = crate::schema::sha256_hex(path.trim_end_matches('/').as_bytes());
+            (Some(origin), Some(address))
+        } else {
+            (None, None)
+        };
+        Some(Self {
+            id: id.into(),
+            granted_at,
+            origin,
+            address,
+        })
+    }
+
+    pub fn origin(&self) -> Option<&str> {
+        self.origin.as_deref()
+    }
+
+    pub fn matches(&self, config: &Config) -> bool {
+        Self::capture(config, &self.id, self.origin.is_some()).as_ref() == Some(self)
+    }
+
+    /// Confirmation for Search binds the configured model as well as the grant.
+    pub fn search_fingerprint(&self, model: Option<&str>) -> Result<String> {
+        Self::fingerprint(&(self, model))
+    }
+
+    /// Opaque confirmation input for the CLI. No URL paths or credentials.
+    pub fn fingerprint(value: &impl Serialize) -> Result<String> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|_| Error::Internal("could not encode provider consent".into()))?;
+        Ok(crate::schema::sha256_hex(&bytes))
+    }
+}
+
 /// Loose BCP 47 check: `en`, `pt-BR`, `zh-Hant-TW`.
 pub fn valid_language_tag(tag: &str) -> bool {
     let mut parts = tag.split('-');
@@ -915,6 +1058,16 @@ impl Config {
         data_dir.join(CONFIG_FILE)
     }
 
+    pub fn review_min_speech_s(&self) -> f64 {
+        self.review_min_speech_s.unwrap_or(REVIEW_MIN_SPEECH_S)
+    }
+
+    pub fn set_review_min_speech_s(&mut self, seconds: f64) -> Result<()> {
+        validate_review_min_speech_s(seconds)?;
+        self.review_min_speech_s = (seconds != REVIEW_MIN_SPEECH_S).then_some(seconds);
+        Ok(())
+    }
+
     /// Reads the config; a missing file gives the defaults (revision 0).
     /// Needs no lock: writes replace the file atomically.
     pub fn load(data_dir: &Path) -> Result<Self> {
@@ -961,13 +1114,13 @@ impl Config {
     /// pre-revision file (revision 0).
     pub fn save(&mut self, data_dir: &Path) -> Result<()> {
         let _lock = ConfigLock::acquire(data_dir)?;
-        let current = Self::load(data_dir)?.revision;
-        if current != self.revision {
+        let current = Self::load(data_dir)?;
+        if current.revision != self.revision {
             return Err(Error::Service {
                 code: CONFIG_STALE,
                 message: format!(
-                    "settings changed since they were read (revision {} is now {current}); reload them and try again",
-                    self.revision
+                    "settings changed since they were read (revision {} is now {}); reload them and try again",
+                    self.revision, current.revision
                 ),
             });
         }
@@ -997,6 +1150,16 @@ impl Config {
         Ok((edited, value))
     }
 
+    /// Hold the config stable during an edit that already owns the library
+    /// writer. The callback uses that writer and must not reacquire either lock.
+    pub(crate) fn with_current<T>(
+        data_dir: &Path,
+        edit: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let _lock = ConfigLock::acquire(data_dir)?;
+        edit(&Self::load(data_dir)?)
+    }
+
     /// Removes a saved recognition hint by its exact text.
     pub fn remove_hotword(&mut self, word: &str) -> bool {
         let count = self.hotwords.len();
@@ -1007,6 +1170,14 @@ impl Config {
     /// Checks what [`Config::load`] would refuse, so no write leaves an
     /// unreadable file.
     fn validate(&self, path: &Path) -> Result<()> {
+        validate_review_min_speech_s(self.review_min_speech_s())
+            .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
+        if !(-1.0..=1.0).contains(&self.identity_checks.similarity_floor) {
+            return Err(Error::InvalidInput(format!(
+                "{}: [identity_checks] similarity_floor must be between -1 and 1",
+                path.display()
+            )));
+        }
         for (model, t) in &self.identity {
             t.validate().map_err(|e| {
                 Error::InvalidInput(format!("{}: [identity.{model:?}] {e}", path.display()))
@@ -1302,6 +1473,37 @@ mod tests {
         let saved = Config::load(dir.path()).unwrap();
         assert_eq!(saved.speaker_naming(model), conservative);
         assert_eq!(saved.speaker_grouping(model), grouping);
+    }
+
+    #[test]
+    fn identity_check_floor_round_trips_independently_of_naming_and_rejects_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = "nemo-titanet-large";
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.identity_checks, IdentityCheckConfig::default());
+        assert_eq!(config.thresholds(model).unwrap().suggest, Some(0.70));
+
+        config.identity_checks.similarity_floor = 0.25;
+        config.save(dir.path()).unwrap();
+        let mut config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.identity_checks.similarity_floor, 0.25);
+        assert_eq!(config.thresholds(model).unwrap().suggest, Some(0.70));
+
+        config.identity_checks.similarity_floor = f32::NAN;
+        assert!(config.save(dir.path()).is_err());
+        assert_eq!(
+            Config::load(dir.path())
+                .unwrap()
+                .identity_checks
+                .similarity_floor,
+            0.25
+        );
+        std::fs::write(
+            Config::path(dir.path()),
+            "[identity_checks]\nsimilarity_floor = 1.1\n",
+        )
+        .unwrap();
+        assert!(Config::load(dir.path()).is_err());
     }
 
     #[test]

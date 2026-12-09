@@ -339,7 +339,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
     if summary.is_none() && templates.is_empty() {
         return Ok(());
     }
-    let names = Names::load(conn, id, true, true)?;
+    let names = Names::load(conn, id, true, true, render::NameStyle::Raw)?;
     let mut rows: Vec<(&str, String, String)> = Vec::new();
     if let Some(s) = summary.filter(|s| !s.trim().is_empty()) {
         rows.push(("summary", String::new(), names.substitute(&s)));
@@ -385,6 +385,7 @@ pub(super) fn refresh_fts(conn: &Connection, id: &str) -> Result<()> {
 struct Names {
     meeting: Meeting,
     people: PeopleLookup,
+    style: render::NameStyle,
 }
 
 impl Names {
@@ -392,7 +393,13 @@ impl Names {
     /// 6 and later only). `labels`: the speakers' tracks and the meeting's
     /// setup, so unnamed speakers show as `meeting.md` shows them, e.g.
     /// `Unknown (mic)` (layout 7 and later only).
-    fn load(conn: &Connection, id: &str, templates: bool, labels: bool) -> Result<Self> {
+    fn load(
+        conn: &Connection,
+        id: &str,
+        templates: bool,
+        labels: bool,
+        style: render::NameStyle,
+    ) -> Result<Self> {
         let meeting_id = MeetingId::parse(id).map_err(|e| bad_row("meeting ID", e))?;
         let mut meeting = Meeting::new(meeting_id, Source::Import, crate::schema::now());
         let track = if labels { "track" } else { "''" };
@@ -485,12 +492,19 @@ impl Names {
         Ok(Self {
             meeting,
             people: PeopleLookup::new(list),
+            style,
         })
     }
 
     /// Stored prose has line labels as person tokens already: no label map.
     fn substitute(&self, text: &str) -> String {
-        render::substitute_speakers(&self.meeting, &BTreeMap::new(), text, &self.people)
+        render::substitute_speakers_as(
+            &self.meeting,
+            &BTreeMap::new(),
+            text,
+            &self.people,
+            self.style,
+        )
     }
 
     /// The person a speaker is named as (`confirmed` or `auto`), else the
@@ -506,12 +520,66 @@ impl Names {
     /// with its placeholders (a line person token) substituted.
     fn label(&self, speaker: Option<SpeakerId>, fallback: Option<String>) -> Option<String> {
         match speaker.filter(|s| self.meeting.speaker(*s).is_some()) {
-            Some(s) => Some(render::speaker_label(&self.meeting, Some(s), &self.people)),
+            Some(s) => Some(render::speaker_label_as(
+                &self.meeting,
+                Some(s),
+                &self.people,
+                self.style,
+            )),
             None => fallback
                 .filter(|n| !n.trim().is_empty())
                 .map(|n| self.substitute(&n)),
         }
     }
+}
+
+/// A full-text query over generated prose, with numbered microphone aliases
+/// that need to be checked against the source row before they can match.
+struct LabelQuery {
+    fts: String,
+    microphones: Vec<(String, Option<SpeakerId>)>,
+}
+
+/// Generated prose can spell an unnamed speaker `Voice N` or `Speaker N`.
+/// Use word boundaries to recognise either in copied prose while leaving
+/// SQLite to handle punctuation in the rest of the query.
+fn label_fts_query(text: &str) -> Option<LabelQuery> {
+    let words: Vec<_> = super::search::search_word_spans(text).collect();
+    let mut clauses = Vec::new();
+    let mut microphones = Vec::new();
+    let mut tail = 0;
+    for (i, pair) in words.windows(2).enumerate() {
+        let [(start, name), (number_start, number)] = [pair[0], pair[1]];
+        let voice = name.eq_ignore_ascii_case("voice");
+        if start < tail
+            || !(voice || name.eq_ignore_ascii_case("speaker"))
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        clauses.extend(fts_query(&text[tail..start]));
+        let end = number_start + number.len();
+        if voice
+            && let Some(&(mic_start, mic)) = words.get(i + 2)
+            && mic.eq_ignore_ascii_case("mic")
+            && text[end..mic_start].trim() == "("
+            && text[mic_start + mic.len()..].starts_with(')')
+        {
+            let literal = format!(r#""Voice {number} mic""#);
+            let speaker = number.parse().ok().and_then(|n| SpeakerId::new(n).ok());
+            clauses.push(format!(r#"({literal} OR "Unknown mic")"#));
+            microphones.push((literal, speaker));
+            tail = mic_start + mic.len() + 1;
+        } else {
+            clauses.push(format!(r#"("Voice {number}" OR "Speaker {number}")"#));
+            tail = end;
+        }
+    }
+    clauses.extend(fts_query(&text[tail..]));
+    (!clauses.is_empty()).then(|| LabelQuery {
+        fts: clauses.join(" AND "),
+        microphones,
+    })
 }
 
 /// Query text with its positional parameters.
@@ -537,11 +605,11 @@ impl Sql {
         meeting: Option<&MeetingId>,
     ) {
         if let Some(since) = since {
-            let n = self.bind(since.timestamp());
+            let n = self.bind(super::schema::start_key(since));
             self.push(&format!(" AND m.started_unix >= ?{n}"));
         }
         if let Some(until) = until {
-            let n = self.bind(until.timestamp());
+            let n = self.bind(super::schema::start_key(until));
             self.push(&format!(" AND m.started_unix < ?{n}"));
         }
         if let Some(id) = meeting {
@@ -552,20 +620,59 @@ impl Sql {
 
     /// Restricts item alias `x` (kind `kind`) to FTS matches of `text`;
     /// `false` when the text has no searchable term (nothing matches).
-    fn text_filter(&mut self, text: Option<&str>, kind: &str, id_column: &str) -> bool {
+    fn text_filter(
+        &mut self,
+        text: Option<&str>,
+        kind: &str,
+        id_column: &str,
+        labels: bool,
+    ) -> bool {
         let Some(text) = text else {
             return true;
         };
-        let Some(q) = fts_query(text) else {
+        let Some(q) = label_fts_query(text) else {
             return false;
         };
-        let n = self.bind(q);
+        let n = self.bind(q.fts);
         let k = self.bind(kind.to_owned());
         self.push(&format!(
             " AND EXISTS (SELECT 1 FROM enrichment_fts f WHERE f.enrichment_fts MATCH ?{n}
-                  AND f.meeting_id = x.meeting_id AND f.kind = ?{k} AND f.item_id = x.{id_column})"
+                  AND f.meeting_id = x.meeting_id AND f.kind = ?{k} AND f.item_id = x.{id_column}"
         ));
+        self.microphone_filters(q.microphones, "x.text", labels);
+        self.push(")");
         true
+    }
+
+    /// Older FTS rows collapse microphone numbers to `Unknown (mic)`. Check
+    /// the original placeholder in that item and the speaker's microphone
+    /// label before accepting the alias. An exact literal match needs no alias.
+    fn microphone_filters(
+        &mut self,
+        microphones: Vec<(String, Option<SpeakerId>)>,
+        source_text: &str,
+        labels: bool,
+    ) {
+        for (literal, speaker) in microphones {
+            let literal = self.bind(literal);
+            self.push(&format!(
+                " AND (f.rowid IN (SELECT rowid FROM enrichment_fts WHERE enrichment_fts MATCH ?{literal})"
+            ));
+            if let Some(speaker) = speaker.filter(|_| labels) {
+                let id = self.bind(speaker.to_string());
+                let reference = self.bind(format!("{{{{{speaker}}}}}"));
+                self.push(&format!(
+                    " OR (instr({source_text}, ?{reference}) > 0 AND EXISTS (
+                          SELECT 1 FROM speakers s
+                          LEFT JOIN people p ON p.id = s.person_id
+                            AND s.assignment IN ('confirmed', 'auto')
+                          WHERE s.meeting_id = f.meeting_id AND s.speaker_id = ?{id}
+                            AND s.label = 'Unknown (mic)'
+                            AND coalesce(trim(p.name) = '' AND NOT p.is_self, 1)))"
+                ));
+            }
+            self.push(")");
+        }
     }
 
     fn limit(&mut self, limit: Option<usize>) {
@@ -593,22 +700,23 @@ type ActionRow = (
     Option<String>,
     bool,
     bool,
-    i64,
+    String,
     i64,
 );
 
 /// The action rows `q` selects, without order or limit; `None` when its
 /// text holds no searchable term (nothing matches).
-fn action_sql(q: &ActionQuery) -> Result<Option<Sql>> {
+fn action_sql(q: &ActionQuery, labels: bool, meetings: &str) -> Result<Option<Sql>> {
     let mut sql = Sql {
-        text: "SELECT m.id, m.title, m.started_at, x.action_id, x.text, x.owner_speaker,
+        text: format!(
+            "SELECT m.id, m.title, m.started_at, x.action_id, x.text, x.owner_speaker,
                       x.owner_name, x.due, x.at_s, x.status, x.status_source,
                       x.status_updated_at, x.stale, e.stale, m.started_unix, x.ord
                FROM actions x
-               JOIN meetings m ON m.id = x.meeting_id
+               JOIN {meetings} m ON m.id = x.meeting_id
                JOIN enrichments e ON e.meeting_id = x.meeting_id
                WHERE 1 = 1"
-            .into(),
+        ),
         params: Vec::new(),
     };
     if let Some(status) = &q.status {
@@ -632,7 +740,7 @@ fn action_sql(q: &ActionQuery) -> Result<Option<Sql>> {
         ));
     }
     sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
-    if !sql.text_filter(q.text.as_deref(), "action", "action_id") {
+    if !sql.text_filter(q.text.as_deref(), "action", "action_id", labels) {
         return Ok(None);
     }
     Ok(Some(sql))
@@ -700,23 +808,26 @@ impl Index {
         if self.version < 6 {
             return Ok(Vec::new());
         }
-        let Some(q) = fts_query(text) else {
+        let Some(q) = label_fts_query(text) else {
             return Ok(Vec::new());
         };
         use super::search::{ELLIPSIS, MARK_END, MARK_START, SNIPPET_TOKENS};
-        let sql = format!(
+        let mut sql = Sql {
+            text: format!(
             "SELECT f.meeting_id, f.item_id, t.template_name,
                     snippet(enrichment_fts, 3, '{MARK_START}', '{MARK_END}', '{ELLIPSIS}', {SNIPPET_TOKENS})
              FROM enrichment_fts f
              JOIN template_results t ON t.meeting_id = f.meeting_id AND t.template_id = f.item_id
-             WHERE enrichment_fts MATCH ?1 AND f.kind = 'template'
-             ORDER BY rank, f.meeting_id, f.item_id
-             LIMIT ?2"
-        );
-        let limit = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-        let mut stmt = self.conn.prepare(&sql).map_err(db)?;
+             WHERE enrichment_fts MATCH ?1 AND f.kind = 'template'"
+            ),
+            params: vec![Value::Text(q.fts)],
+        };
+        sql.microphone_filters(q.microphones, "t.markdown", self.version >= 7);
+        sql.push(" ORDER BY rank, f.meeting_id, f.item_id");
+        sql.limit(limit);
+        let mut stmt = self.conn.prepare(&sql.text).map_err(db)?;
         let rows: Vec<(String, String, String, String)> = stmt
-            .query_map(params![q, limit], |r| {
+            .query_map(params_from_iter(sql.params.iter()), |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .map_err(db)?
@@ -741,7 +852,7 @@ impl Index {
     }
 
     fn list_actions_in_snapshot(&self, q: &ActionQuery) -> Result<Vec<ActionItem>> {
-        let Some(mut sql) = action_sql(q)? else {
+        let Some(mut sql) = action_sql(q, self.version >= 7, self.dated_meetings())? else {
             return Ok(Vec::new());
         };
         sql.push(" ORDER BY m.started_unix DESC, m.id, x.ord");
@@ -769,16 +880,19 @@ impl Index {
                 fp.text("owner", q.owner.as_ref().map(PersonId::as_str));
                 let status = q.status.as_ref().map(enum_str).transpose()?;
                 fp.text("status", status.as_deref());
-                fp.int("since", q.since.map(|t| t.timestamp()));
-                fp.int("until", q.until.map(|t| t.timestamp()));
+                fp.date("since", q.since.as_ref());
+                fp.date("until", q.until.as_ref());
                 fp.text("meeting", q.meeting.as_ref().map(MeetingId::as_str));
                 // As the text filter applies it; `""` matches nothing.
-                let text = q.text.as_deref().map(|t| fts_query(t).unwrap_or_default());
+                let text = q
+                    .text
+                    .as_deref()
+                    .map(|t| label_fts_query(t).map_or_else(String::new, |q| q.fts));
                 fp.text("text", text.as_deref());
                 Ok(())
             },
             |after, take| {
-                let Some(mut sql) = action_sql(q)? else {
+                let Some(mut sql) = action_sql(q, self.version >= 7, self.dated_meetings())? else {
                     return Ok(Vec::new());
                 };
                 match after {
@@ -790,7 +904,7 @@ impl Index {
                     }) => {
                         let condition = after_sql(
                             vec![
-                                ("m.started_unix", Dir::Desc, Value::Integer(*started)),
+                                ("m.started_unix", Dir::Desc, Value::Text(started.clone())),
                                 ("m.id", Dir::Asc, Value::Text(meeting.as_str().to_owned())),
                                 ("x.ord", Dir::Asc, Value::Integer(*ord)),
                             ],
@@ -807,7 +921,7 @@ impl Index {
                 rows.into_iter()
                     .map(|row| {
                         let key = PageKey::Action {
-                            started: row.14,
+                            started: row.14.clone(),
                             meeting: MeetingId::parse(&row.0)
                                 .map_err(|e| bad_row("meeting ID", e))?,
                             ord: row.15,
@@ -888,14 +1002,16 @@ impl Index {
     }
 
     fn list_decisions_in_snapshot(&self, q: &DecisionQuery) -> Result<Vec<DecisionItem>> {
+        let meetings = self.dated_meetings();
         let mut sql = Sql {
-            text: "SELECT m.id, m.title, m.started_at, x.decision_id, x.text, x.by_speaker,
+            text: format!(
+                "SELECT m.id, m.title, m.started_at, x.decision_id, x.text, x.by_speaker,
                           x.by_name, x.at_s, e.stale
                    FROM decisions x
-                   JOIN meetings m ON m.id = x.meeting_id
+                   JOIN {meetings} m ON m.id = x.meeting_id
                    JOIN enrichments e ON e.meeting_id = x.meeting_id
                    WHERE 1 = 1"
-                .into(),
+            ),
             params: Vec::new(),
         };
         if let Some(topic) = q.topic.as_deref().map(fold).filter(|t| !t.is_empty()) {
@@ -906,7 +1022,12 @@ impl Index {
             ));
         }
         sql.meeting_filters(q.since.as_ref(), q.until.as_ref(), q.meeting.as_ref());
-        if !sql.text_filter(q.text.as_deref(), "decision", "decision_id") {
+        if !sql.text_filter(
+            q.text.as_deref(),
+            "decision",
+            "decision_id",
+            self.version >= 7,
+        ) {
             return Ok(Vec::new());
         }
         sql.push(" ORDER BY m.started_unix DESC, m.id, x.ord");
@@ -983,7 +1104,10 @@ fn meeting_names<'a>(
 ) -> Result<&'a Names> {
     if cache.as_ref().is_none_or(|(cached, _)| cached != id) {
         let labels = index.version >= 7;
-        *cache = Some((id.to_owned(), Names::load(&index.conn, id, false, labels)?));
+        *cache = Some((
+            id.to_owned(),
+            Names::load(&index.conn, id, false, labels, index.enrichment_name_style)?,
+        ));
     }
     Ok(&cache.as_ref().expect("filled above").1)
 }

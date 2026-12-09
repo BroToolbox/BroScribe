@@ -28,6 +28,7 @@ fn every_worker_command_refuses_before_config_library_models_or_replay_files() {
         vec!["live-speakers", "synthetic-session"],
         vec!["live-speakers-replay", "--pcm", "must-not-read.pcm"],
         vec!["retention"],
+        vec!["retention-publications", "{}"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_broscribe-worker"))
             .arg("--library")

@@ -2,10 +2,305 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::queue::{JobId, PLAYBACK_KIND, Queue};
-use crate::retention::PLAYBACK_CACHE_DIR;
-use crate::schema::{RecordingState, VoiceprintKind, VoiceprintSource};
+use chrono::{DateTime, FixedOffset, Local};
+
+use crate::cleanup::{self, Target};
+use crate::config::{Config, Retention};
+use crate::process::ProcessProbe;
+use crate::queue::{
+    ENRICH_KIND, Job, JobId, JobState, PLAYBACK_KIND, Queue, RECORD_FINAL_KIND, TEMPLATE_KIND,
+};
+use crate::retention::{self, PLAYBACK_CACHE_DIR, PLAYBACK_WAV_SUFFIX, RetentionStatus};
+use crate::schema::{
+    self, Meeting, Recording, RecordingState, RetentionOverride, VoiceprintKind, VoiceprintSource,
+};
 use crate::{Error, Library, MeetingId, PersonId, Result};
+
+pub struct RecordingKeepEdit {
+    pub recording: Recording,
+    pub due_date_changed: bool,
+}
+
+/// Current consequence of removing a meeting's Keep choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopKeepingEffect {
+    pub policy: Retention,
+    pub status: RetentionStatus,
+}
+
+impl StopKeepingEffect {
+    /// Whether approving `self` authorizes `current`, the consequence decided
+    /// again when the choice is saved: the same policy, and either the same
+    /// consequence or, both ways, a deletion disclosed — "due" and "once
+    /// background work finishes" both told the person the recording goes,
+    /// so work that ends (or starts) in between changes only when (R20A-6).
+    fn covers(&self, current: &Self) -> bool {
+        let discloses_deletion = |effect: &Self| {
+            effect.status.verdict.is_delete()
+                || effect.status.verdict
+                    == retention::Verdict::Keep(retention::KeepReason::LiveJobs)
+        };
+        self.policy == current.policy
+            && (self == current || (discloses_deletion(self) && discloses_deletion(current)))
+    }
+}
+
+pub struct RecordingKeepCheck<'a> {
+    pub approved: Option<&'a StopKeepingEffect>,
+    pub probe: &'a dyn ProcessProbe,
+}
+
+pub enum RecordingKeepOutcome {
+    Changed(RecordingKeepEdit, Option<StopKeepingEffect>),
+    Confirm(StopKeepingEffect),
+}
+
+/// Whether the recording is available for a Keep edit. Owned audio must open.
+pub fn recording_available_for_keep(lib: &Library, meeting: &Meeting) -> Result<bool> {
+    let Some(recording) = &meeting.recording else {
+        return Ok(false);
+    };
+    if recording.state != RecordingState::Available {
+        return Ok(false);
+    }
+    if recording.handling != schema::Handling::Reference
+        && let Some(path) = lib.meeting_audio_path(meeting)?
+    {
+        return cleanup::openable_file(&path);
+    }
+    Ok(true)
+}
+
+/// Set or clear the meeting's Keep choice and refresh its due date. A normal
+/// retention pass owns deletion. A desktop edit or replay supplies the
+/// recording and override it saw, so it cannot change a different choice.
+pub fn set_recording_keep(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    keep: bool,
+    expected: Option<&Recording>,
+) -> Result<RecordingKeepEdit> {
+    match set_recording_keep_checked(lib, data_dir, id, keep, expected, None)? {
+        RecordingKeepOutcome::Changed(edit, _) => Ok(edit),
+        RecordingKeepOutcome::Confirm(_) => unreachable!("no confirmation requested"),
+    }
+}
+
+/// For interactive callers, decide and save under the same library writer.
+/// Approving a disclosure only authorizes the consequence actually shown.
+pub fn set_recording_keep_checked(
+    lib: &Library,
+    data_dir: &Path,
+    id: &MeetingId,
+    keep: bool,
+    expected: Option<&Recording>,
+    check: Option<RecordingKeepCheck<'_>>,
+) -> Result<RecordingKeepOutcome> {
+    super::with_index(lib, |tx, index| {
+        let changed = || Error::Service {
+            code: "meeting_edit_changed",
+            message: "The recording or its retention choice changed.".into(),
+        };
+        let mut meeting = tx.library().load_meeting(id)?;
+        let recording = meeting.recording.as_ref().ok_or_else(|| {
+            expected.map_or_else(
+                || Error::NotFound(format!("{id} has no recording")),
+                |_| changed(),
+            )
+        })?;
+        if expected.is_some_and(|expected| {
+            let mut current = recording.clone();
+            current.delete_after = expected.delete_after;
+            current != *expected
+        }) {
+            return Err(changed());
+        }
+        if !recording_available_for_keep(tx.library(), &meeting)? {
+            return Err(recording_unavailable(id, recording.state));
+        }
+        let previous = recording.retention_override;
+        if !keep && previous == Some(RetentionOverride::DeleteNow) {
+            return Err(Error::InvalidInput(
+                "The recording is scheduled for deletion.".into(),
+            ));
+        }
+        let pending = if keep {
+            cleanup::pending_entry(tx.root(), &Target::Recording(id.clone()))?
+        } else {
+            None
+        };
+        if let Some(entry) = &pending {
+            entry.check_profile(tx.library())?;
+            if !entry.untouched {
+                return Err(entry.error());
+            }
+        }
+        let old_due = recording.delete_after;
+        let (outcome, saved) = Config::with_current(data_dir, |config| {
+            let now = schema::now();
+            let effect = if let Some(check) = check.filter(|_| !keep) {
+                let without_work =
+                    retention::legacy_storage_status(tx.library(), &tx.meeting_dir(id)?, &meeting)
+                        .unwrap_or_else(|| {
+                            retention::explain_after_stop_keeping(&meeting, config, now, false)
+                        });
+                let due_without_work = without_work.verdict.is_delete();
+                // Only what the text says: a queue that cannot be read now
+                // says "due" (the deletion itself plans again).
+                let in_use = due_without_work
+                    && recording_in_use(lib, check.probe, &meeting, now).unwrap_or(false);
+                let status = if in_use {
+                    retention::explain_after_stop_keeping(&meeting, config, now, true)
+                } else {
+                    without_work
+                };
+                let effect = StopKeepingEffect {
+                    policy: config.retention,
+                    status,
+                };
+                if due_without_work && !check.approved.is_some_and(|a| a.covers(&effect)) {
+                    return Ok((RecordingKeepOutcome::Confirm(effect), false));
+                }
+                Some(effect)
+            } else {
+                None
+            };
+            let choice = keep.then_some(RetentionOverride::Keep);
+            meeting.recording.as_mut().unwrap().retention_override = choice;
+            let due = retention::delete_after(&meeting, config);
+            let recording = meeting.recording.as_mut().unwrap();
+            recording.delete_after = due;
+            let edit = RecordingKeepEdit {
+                recording: recording.clone(),
+                due_date_changed: old_due != due,
+            };
+            let saved = previous != choice || edit.due_date_changed;
+            if saved {
+                meeting.updated_at = now;
+                tx.save_meeting(&meeting)?;
+            }
+            Ok((RecordingKeepOutcome::Changed(edit, effect), saved))
+        })?;
+        if saved {
+            index.upsert_meeting(tx, &meeting)?;
+        }
+        if let Some(entry) = pending {
+            cleanup::dismiss(tx, &entry)?;
+        }
+        Ok(outcome)
+    })
+}
+
+/// A job may read the recording until it finishes and releases its lease.
+/// Enrichment blocks retention only while its lease is held. Template jobs
+/// use the transcript alone. A final recording job holds its recording and
+/// capture journal until it reaches `Done` (including after exhausting
+/// retries) so Storage never removes a capture held for recovery.
+pub fn recording_job_in_use(
+    queue: &Queue,
+    job: &Job,
+    probe: &dyn ProcessProbe,
+    now: DateTime<FixedOffset>,
+) -> bool {
+    match job.kind.as_str() {
+        TEMPLATE_KIND => false,
+        ENRICH_KIND => queue.holder(job, probe, now).running(),
+        RECORD_FINAL_KIND => job.state != JobState::Done || queue.holder(job, probe, now).running(),
+        _ => {
+            matches!(
+                job.state,
+                JobState::Queued | JobState::Running | JobState::Analyzed
+            ) || queue.holder(job, probe, now).running()
+        }
+    }
+}
+
+/// Whether a job listed in the meeting's ledger may still read its
+/// recording (the holder state retention uses).
+pub fn recording_in_use(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    meeting: &Meeting,
+    now: DateTime<FixedOffset>,
+) -> Result<bool> {
+    let Some(queue) = Queue::open_existing(lib.root())? else {
+        return Ok(false);
+    };
+    Ok(listed_jobs(lib, &queue, meeting)?
+        .iter()
+        .any(|job| recording_job_in_use(&queue, job, probe, now)))
+}
+
+/// The readable jobs `meeting`'s ledger lists.
+pub fn listed_jobs(lib: &Library, queue: &Queue, meeting: &Meeting) -> Result<Vec<Job>> {
+    let store = crate::ledger::Store::library(queue.root());
+    let ledger = match store.read(&crate::ledger::Owner::Meeting(meeting.id.clone()))? {
+        Some(ledger) => Some(ledger),
+        None => crate::ledger::migrated_ledger(lib, &lib.meeting_dir(&meeting.id)?, meeting)?,
+    };
+    // The removal planner checks every listed folder, including those
+    // with an unreadable job record. Continue looking for readable holders.
+    let mut jobs: Vec<Job> = ledger
+        .iter()
+        .flat_map(crate::ledger::listed_jobs)
+        .filter_map(|id| queue.get(&id).ok())
+        .collect();
+    if let Some(session) = crate::lifecycle::recording_session(meeting) {
+        let final_job = JobId::for_key(RECORD_FINAL_KIND, session);
+        if !jobs.iter().any(|job| job.id == final_job)
+            && let Ok(job) = queue.get(&final_job)
+        {
+            jobs.push(job);
+        }
+    }
+    Ok(jobs)
+}
+
+/// What the recording's retention plan says now, for the meeting's header
+/// and Why?: whether a job may still read it, and — when it is due and no
+/// job holds it — the pending removal its plan would leave
+/// ([`crate::lifecycle::plan_recording_removal`], the plan retention
+/// carries out), instead of a verdict.
+pub fn recording_retention(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    config: &Config,
+    meeting: &Meeting,
+    cache_dir: Option<&Path>,
+    journal_root: Option<&Path>,
+) -> Result<(bool, Option<crate::cleanup::PendingEntry>)> {
+    let now = schema::now();
+    let dir = lib.meeting_dir(&meeting.id)?;
+    let in_use = recording_in_use(lib, probe, meeting, now)?;
+    if retention::legacy_storage_status(lib, &dir, meeting).is_some() {
+        return Ok((in_use, None));
+    }
+    let status = retention::explain(meeting, config, now, in_use);
+    if !status.verdict.is_delete() {
+        return Ok((in_use, None));
+    }
+    let stores = crate::lifecycle::stores(lib, cache_dir, journal_root);
+    let (removal, _) =
+        crate::lifecycle::plan_recording_removal(probe, &stores, meeting, (lib, &dir));
+    Ok((in_use, removal.pending()))
+}
+
+/// Keep and Stop keeping refuse a recording that is no longer available.
+pub const RECORDING_UNAVAILABLE: &str = "recording_unavailable";
+
+fn recording_unavailable(id: &MeetingId, state: RecordingState) -> Error {
+    let what = match state {
+        RecordingState::Deleted => "was already deleted",
+        RecordingState::Missing | RecordingState::Available => "is missing",
+    };
+    Error::Service {
+        code: RECORDING_UNAVAILABLE,
+        message: format!(
+            "The recording of {id} {what}; there is no audio to keep. Nothing was changed."
+        ),
+    }
+}
 
 /// Folder holding the retained source of enrollment voice samples.
 pub const ENROLLMENT_DIR: &str = "enrollment";
@@ -13,6 +308,19 @@ pub const ENROLLMENT_DIR: &str = "enrollment";
 /// Queue key of the `playback-cache` job for one recording.
 pub fn playback_cache_key(meeting: &MeetingId, sha256: &str) -> String {
     format!("{meeting}/{sha256}")
+}
+
+fn profile_playback_key(lib: &Library, meeting: &MeetingId, sha256: &str) -> String {
+    let mut key = playback_cache_key(meeting, sha256);
+    if let Some(destination) = lib.playback_destination() {
+        key.push('/');
+        key.push_str(destination);
+    }
+    key
+}
+
+pub fn playback_cache_job_id(lib: &Library, meeting: &MeetingId, sha256: &str) -> JobId {
+    JobId::for_key(PLAYBACK_KIND, &profile_playback_key(lib, meeting, sha256))
 }
 
 /// Queues the `playback-cache` job for the recording.
@@ -25,18 +333,157 @@ pub fn enqueue_playback_cache(
         Queue::open(tx.root())?.enqueue(
             tx,
             PLAYBACK_KIND,
-            &playback_cache_key(meeting_id, sha256),
+            &profile_playback_key(lib, meeting_id, sha256),
             serde_json::json!({ "meeting_id": meeting_id }),
         )
     })
 }
 
-/// `<cache_dir>/playback/<sha256>.wav` (the folder retention cleans,
-/// [`PLAYBACK_CACHE_DIR`]).
+/// The legacy `<cache_dir>/playback/<sha256>.wav` path. Used to find or
+/// report copies from before recording revisions were stored in the ledger.
 pub fn playback_cache_path(cache_dir: &Path, sha256: &str) -> PathBuf {
     cache_dir
         .join(PLAYBACK_CACHE_DIR)
-        .join(format!("{sha256}.wav"))
+        .join(format!("{sha256}{PLAYBACK_WAV_SUFFIX}"))
+}
+
+/// A candidate for a new playback copy. Slot 1 has no suffix. Callers must
+/// publish exclusively, checking occupied names and ledger reservations.
+pub fn playback_cache_candidate(
+    cache_dir: &Path,
+    started_at: DateTime<FixedOffset>,
+    sha256: &str,
+    slot: usize,
+) -> Result<PathBuf> {
+    if !cleanup::is_sha256(sha256) {
+        return Err(Error::Schema("the recording has an invalid SHA-256".into()));
+    }
+    let started_at = started_at.with_timezone(&Local);
+    let stamp = started_at.format("%Y-%m-%d-%H%M");
+    let prefix = &sha256[..8];
+    let name = if slot == 1 {
+        format!("{stamp}-{prefix}{PLAYBACK_WAV_SUFFIX}")
+    } else {
+        format!("{stamp}-{prefix}-{slot}{PLAYBACK_WAV_SUFFIX}")
+    };
+    Ok(cache_dir.join(PLAYBACK_CACHE_DIR).join(name))
+}
+
+/// Whether `name` is a readable playback copy filename
+/// (`YYYY-MM-DD-HHMM-<8 hex>[-n].wav`, `n >= 2`). Only readable-named copies
+/// may be removed automatically; legacy 64-hex WAVs are never removed.
+pub fn is_readable_playback_cache_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(PLAYBACK_WAV_SUFFIX) else {
+        return false;
+    };
+    let Some((date, tail)) = stem.split_at_checked(15) else {
+        return false;
+    };
+    let Some(rest) = tail.strip_prefix('-') else {
+        return false;
+    };
+    let hash = match rest.split_once('-') {
+        Some((hash, suffix))
+            if suffix
+                .parse::<usize>()
+                .is_ok_and(|n| n >= 2 && n.to_string() == suffix) =>
+        {
+            hash
+        }
+        Some(_) => return false,
+        None => rest,
+    };
+    chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d-%H%M").is_ok()
+        && hash.len() == 8
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The recording hash embedded in an old playback copy's name.
+pub fn legacy_playback_cache_sha(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(PLAYBACK_WAV_SUFFIX)?;
+    let hash = match stem.split_once('.') {
+        Some((hash, token))
+            if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            hash
+        }
+        Some(_) => return None,
+        None => stem,
+    };
+    cleanup::is_sha256(hash).then_some(hash)
+}
+
+/// Finds a playable copy in this meeting's profile ledger by full recording
+/// hash. Older ledgered copies still carry that full hash in the name.
+pub fn ready_playback_cache(
+    lib: &Library,
+    cache_dir: &Path,
+    meeting: &MeetingId,
+    sha256: &str,
+) -> Result<Option<PathBuf>> {
+    find_playback_cache(lib, cache_dir, meeting, sha256, |store, entry| {
+        matches!(
+            crate::ledger::check(store, entry),
+            crate::ledger::Check::Matches
+        )
+        .then(|| store.resolve(entry))
+    })
+}
+
+/// Opens and verifies the selected cache against this meeting's ledger.
+pub fn open_ready_playback_cache(
+    lib: &Library,
+    cache_dir: &Path,
+    meeting: &MeetingId,
+    sha256: &str,
+    path: &Path,
+) -> Result<Option<cleanup::OpenPlaybackCache>> {
+    find_playback_cache(lib, cache_dir, meeting, sha256, |store, entry| {
+        if store.resolve(entry) != path {
+            return None;
+        }
+        cleanup::StoreRoot::open(store.base())
+            .ok()??
+            .open_playback_file(path, &entry.mark)
+    })
+}
+
+fn find_playback_cache<T>(
+    lib: &Library,
+    cache_dir: &Path,
+    meeting: &MeetingId,
+    sha256: &str,
+    mut accept: impl FnMut(&crate::ledger::Store, &crate::ledger::Entry) -> Option<T>,
+) -> Result<Option<T>> {
+    use crate::ledger::{Kind, Mark, Owner, Store};
+
+    let store = Store::cache(cache_dir, lib.root());
+    let Some(ledger) = store.read(&Owner::Meeting(meeting.clone()))? else {
+        return Ok(None);
+    };
+    if !std::fs::symlink_metadata(cache_dir.join(PLAYBACK_CACHE_DIR)).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    if !cleanup::is_sha256(sha256) {
+        return Ok(None);
+    }
+    Ok(ledger.entries.iter().find_map(|entry| {
+        if entry.kind != Kind::PlaybackCache
+            || !matches!(entry.mark, Mark::File { .. })
+            || entry.path.parent() != Some(Path::new(PLAYBACK_CACHE_DIR))
+        {
+            return None;
+        }
+        let recording_sha = entry
+            .recording_sha256
+            .as_deref()
+            .or_else(|| legacy_playback_cache_sha(entry.path.file_name()?.to_str()?));
+        if recording_sha == Some(sha256) {
+            accept(&store, entry)
+        } else {
+            None
+        }
+    }))
 }
 
 // ---- progress events ----
@@ -146,8 +593,14 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
                     "The recording file is missing.".into(),
                 ));
             }
-            let path = playback_cache_path(cache_dir, &rec.sha256);
-            let exists = path.is_file();
+            let ready = ready_playback_cache(lib, cache_dir, meeting_id, &rec.sha256)
+                .ok()
+                .flatten();
+            let exists = ready.is_some();
+            let path = match ready {
+                Some(path) => path,
+                None => playback_cache_candidate(cache_dir, meeting.started_at, &rec.sha256, 1)?,
+            };
             Ok(ClipFiles::Found {
                 audio,
                 mix_required: !rec.sources.is_empty(),

@@ -51,8 +51,17 @@ purpose = "Preserve explicit disabled flags during native menu auto-validation w
 activation = "always"
 files = ["src/app.rs", "src/platform/app_menu.rs"]
 
+[patch.accesskit]
+purpose = "Upgrade to AccessKit 0.25 and its matching desktop adapters to pick up the upstream AT-SPI disabled-state fix (#788). The Linux, macOS and Windows GPUI 0.3.12 manifests select the corresponding adapter releases."
+files = ["Cargo.toml", "src/window.rs", "src/window/a11y.rs"]
+api_change = "Use TreeInfo in the initial and per-frame accessibility tree updates; Tree is a deprecated alias."
+
 [verification]
 base_published_at = "2026-11-09T00:30:37Z"
 base_age_days_minimum = 3
 base_yanked = false
 evidence = "Unchanged crates.io sparse-index records from the Cargo cache; root age checker passed all 992 remaining registry packages."
+
+[notes.macos_menu_actions]
+backend = "../gpui-pre-macos-0.3.12/src/platform.rs"
+limitation = "MacPlatform::set_menus and set_dock_menu share a process-lifetime action table. create_menu_item appends a cloned action without reclaiming the previous menu's entries. BroScribe skips equivalent catalogs, so replacements grow the table only when the installed menu or a command's captured target changes."

@@ -26,7 +26,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use broscribe_platform::release_layout::WINDOWS_FFMPEG;
@@ -48,7 +48,7 @@ use windows::Win32::Security::WinTrust::{
     WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::core::PCWSTR;
 
@@ -415,27 +415,13 @@ fn installation_members(
 
 /// The user must be able to create and remove entries beside the root.
 fn check_writable(parent: &Path) -> Result<()> {
-    let probe = parent.join(format!(".broscribe-update-probe-{}", std::process::id()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map_err(|_| {
-            service(
-                "update_location_unsupported",
-                format!("you cannot replace entries in {}", parent.display()),
-            )
-        })?;
-    std::fs::remove_file(&probe).map_err(|e| Error::io_at(&probe, e))
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    let handle = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .open(dir)
-        .map_err(|e| Error::io_at(dir, e))?;
-    handle.sync_all().map_err(|e| Error::io_at(dir, e))
+    // On Windows tempfile_in creates a unique file with delete-on-close.
+    tempfile::tempfile_in(parent).map(drop).map_err(|_| {
+        service(
+            "update_location_unsupported",
+            format!("you cannot replace entries in {}", parent.display()),
+        )
+    })
 }
 
 impl UpdatePlatform for WindowsUpdatePlatform {
@@ -614,8 +600,9 @@ impl UpdatePlatform for WindowsUpdatePlatform {
         }
     }
 
-    fn sync_dir(&self, dir: &Path) -> Result<()> {
-        sync_dir(dir)
+    fn sync_dir(&self, _dir: &Path) -> Result<()> {
+        // Windows provides no directory fsync here. File contents are synced separately.
+        Ok(())
     }
 
     fn set_executable(&self, _file: &Path, _executable: bool) -> Result<()> {
@@ -650,6 +637,29 @@ impl UpdatePlatform for WindowsUpdatePlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_dir_succeeds_for_an_ordinary_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        WindowsUpdatePlatform::new().sync_dir(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn writability_checks_ignore_stale_probes_and_leave_no_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let stale = format!(".broscribe-update-probe-{}", std::process::id());
+        std::fs::write(parent.join(&stale), b"existing file").unwrap();
+
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| check_writable(parent));
+            let second = scope.spawn(|| check_writable(parent));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        assert_eq!(std::fs::read(parent.join(stale)).unwrap(), b"existing file");
+    }
 
     #[test]
     fn a_handed_off_executable_is_qualified_through_its_own_installation() {

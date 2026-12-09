@@ -22,7 +22,7 @@ impl CaptureEngine for Engine {
             &c.journal_root,
             &c.session_id,
             SessionMeta {
-                library_root: Some(c.library_root),
+                library_root: Some(c.library_root.clone()),
                 setup: c.setup,
                 title: c.title,
                 app: c.app,
@@ -38,6 +38,11 @@ impl CaptureEngine for Engine {
             std::process::id(),
         )?;
         journal.set_started_at(c.started_at.to_utc())?;
+        broscribe_core::ledger::Store::journal(&c.journal_root, &c.library_root).record(
+            &broscribe_core::ledger::Owner::Session(c.session_id.clone()),
+            journal.dir(),
+            broscribe_core::ledger::Kind::Journal,
+        )?;
         for track in Track::ALL {
             journal.begin_segment(track, 0, None, 16000, 0)?;
             journal.append(track, 0, &vec![0.1; 32000])?;
@@ -156,6 +161,13 @@ fn synthetic_command(dir: &Path, name: &str, sh: &str, cmd: &str) -> WorkerComma
     }
 }
 
+fn profile_library(tmp: &Path) -> broscribe_core::Library {
+    broscribe_core::Library::open_existing(tmp.join("library"))
+        .unwrap()
+        .with_cleanup_profile(&tmp.join("data"))
+        .with_playback_cache(&broscribe_platform::stable_path(&tmp.join("cache")))
+}
+
 fn daemon(tmp: &Path) -> Daemon {
     daemon_with_accessory(tmp, None)
 }
@@ -241,7 +253,7 @@ async fn request_reconciliation_does_not_repeat_a_mutation() {
 async fn crashed_worker_retries_then_fails_after_three_attempts() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+    let lib = profile_library(tmp.path());
     let q = Queue::open(lib.root()).unwrap();
     let id = lib
         .write(|tx| q.enqueue(tx, "synthetic-crash", "fixture", serde_json::json!({})))
@@ -310,7 +322,7 @@ async fn socket_subscription_replays_pending_prompts() {
 async fn kick_queue_reports_pending_ids_without_finished_jobs() {
     let tmp = tempfile::tempdir().unwrap();
     let d = daemon(tmp.path());
-    let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+    let lib = profile_library(tmp.path());
     let queue = Queue::open(lib.root()).unwrap();
     let (pending, done) = lib
         .write(|tx| {
@@ -349,7 +361,7 @@ async fn worker_messages_reach_subscribers_and_a_continuation_is_not_a_failure()
         r#"echo {"event":"progress","fraction":0.5,"message":"1 of 2 meetings checked"}"#,
     );
     let d = daemon_with(tmp.path(), worker, None);
-    let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+    let lib = profile_library(tmp.path());
     let queue = Queue::open(lib.root()).unwrap();
     let id = lib
         .write(|tx| queue.enqueue(tx, "synthetic", "continuing", serde_json::json!({})))
@@ -412,7 +424,7 @@ async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
         broscribe_core::config::SpeakerNaming::custom(Some(90.0), Some(80.0), Some(10.0)).unwrap();
     config.set_speaker_naming(&model, naming).unwrap();
     config.save(&data).unwrap();
-    let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+    let lib = profile_library(tmp.path());
     let meeting = |speakers: u32| {
         let mut m = Meeting::new(
             lib.new_meeting_id().unwrap(),
@@ -458,7 +470,7 @@ async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
         .await
         .outcome
         .unwrap();
-    let recheck = learning::job_id(&model);
+    let recheck = learning::profile_job_id(&lib, &model);
     assert_eq!(named["learning"]["job_id"], serde_json::json!(recheck));
     assert_eq!(named["learning"]["source_meeting"], serde_json::json!(a.id));
     assert!(named.get("retro_candidates").is_none());
@@ -689,8 +701,8 @@ impl broscribed::integrations::IntegrationMaintenance for Accounts {
     }
     fn remote_calendar_events(
         &self,
-    ) -> std::result::Result<Vec<broscribe_integrations::CalendarEvent>, IpcError> {
-        Ok(Vec::new())
+    ) -> std::result::Result<broscribed::integrations::CalendarRead, IpcError> {
+        Ok(Default::default())
     }
     fn reload(&self) -> std::result::Result<(), IpcError> {
         self.reloads
@@ -960,7 +972,7 @@ async fn record_worker_consumes_actual_daemon_final_job() {
     .outcome
     .unwrap();
     let result = d.handle(stop_active(&d)).await.outcome.unwrap();
-    let lib = broscribe_core::Library::open(tmp.path().join("library")).unwrap();
+    let lib = profile_library(tmp.path());
     let queue = Queue::open(lib.root()).unwrap();
     let job = queue
         .get(&broscribe_core::queue::JobId::parse(result["job_id"].as_str().unwrap()).unwrap())
@@ -1255,8 +1267,13 @@ impl broscribed::integrations::IntegrationMaintenance for CalendarTicks {
     }
     fn remote_calendar_events(
         &self,
-    ) -> std::result::Result<Vec<broscribe_integrations::CalendarEvent>, IpcError> {
-        Ok(self.1.lock().unwrap().clone())
+    ) -> std::result::Result<broscribed::integrations::CalendarRead, IpcError> {
+        Ok(broscribed::integrations::CalendarRead {
+            cache: broscribe_integrations::CalendarCache {
+                events: self.1.lock().unwrap().clone(),
+            },
+            incomplete: false,
+        })
     }
     fn reload(&self) -> std::result::Result<(), IpcError> {
         Ok(())
@@ -1333,6 +1350,7 @@ async fn google_calendar_authority_reports_only_the_google_generation() {
 
 #[tokio::test]
 async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed_in_caches() {
+    use broscribe_core::lifecycle::{discard_intent_path, journal_root};
     use broscribe_integrations::{
         AccountState, AccountStatus, CalendarCache, CalendarEvent, IntegrationId,
     };
@@ -1394,14 +1412,27 @@ async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed
     }
     let ticks = Arc::new(CalendarTicks::default());
     d.set_integrations(ticks.clone());
+    // The first retention pass reserves capture admission during orphan
+    // recovery. It publishes journal issues after releasing that admission.
+    // Add this fixture after startup so only the background sweep can see it.
+    let session = "s-20260101-000003-abcd";
+    let intent = discard_intent_path(&journal_root(&tmp.path().join("data")), session).unwrap();
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, b"invalid discard intent").unwrap();
     d.start_background();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while ticks.0.load(Ordering::SeqCst) == 0 {
+        while ticks.0.load(Ordering::SeqCst) == 0
+            || !d
+                .state()
+                .journal_issues
+                .iter()
+                .any(|issue| issue.session_id == session)
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("initial calendar tick and retention sweep completed");
     let initial = ticks.0.load(Ordering::SeqCst);
     let result = d
         .handle(Request::new(Call::RecordStart(RecordStartParams {

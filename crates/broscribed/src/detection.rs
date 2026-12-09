@@ -5,7 +5,7 @@ use crate::{
 };
 use broscribe_detect::{DetectEvent, Detector};
 use broscribe_ipc::RecordStartParams;
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 impl Daemon {
     /// Install the platform-backed detector before serving; tests may omit it.
@@ -91,7 +91,10 @@ pub(crate) fn poll(
             return Ok(None);
         };
         detector.set_watched(watched);
-        let polled = detector.poll();
+        let cache = OnceCell::new();
+        let polled = detector.poll_with_policy_cap(|app, at| {
+            crate::calendar::detection_cap(s, &cache, app, at.wall.into())
+        });
         *lock(&s.auto_stop_candidates) = detector
             .candidates()
             .into_iter()

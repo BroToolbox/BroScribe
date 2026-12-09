@@ -5,11 +5,9 @@
 //! [`orphan_temps`] selects (and [`sweep_orphan_temps`] removes) only files
 //! these writes left behind.
 
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write as _};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
@@ -19,6 +17,45 @@ use crate::{Error, Result};
 
 const TEMP_MARK: &str = ".tmp-";
 const TEMP_HEX: usize = 8;
+
+/// The canonical path, so symlink aliases, `.`/`..` and trailing separators
+/// name one folder. A folder that does not exist yet (daemon first start, a
+/// client racing it) resolves its nearest existing ancestor and appends the
+/// rest, so the result is the same before and after the folder is created.
+pub fn stable_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    let base = loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            break canonical;
+        }
+        match (existing.parent(), existing.components().next_back()) {
+            (Some(parent), Some(last)) => {
+                missing.push(last);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    };
+    missing
+        .into_iter()
+        .rev()
+        .fold(base, |mut resolved, component| {
+            match component {
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(name) => resolved.push(name),
+                _ => {}
+            }
+            resolved
+        })
+}
 
 /// Replaces `path` with `bytes` so readers see either the old or the new file.
 /// The parent folder must exist.
@@ -33,7 +70,33 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// is restored on the open file if umask removed any of its bits. Ignored on
 /// platforms without Unix permissions.
 pub fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    replace(path, bytes, mode, true)
+    replace(path, bytes, mode, true, None, || Ok(true))
+}
+
+/// Replaces `path` with `bytes`, setting `*published = true` once the new
+/// file is in place (before the durability folder sync runs).
+pub(crate) fn write_atomic_tracked(path: &Path, bytes: &[u8], published: &mut bool) -> Result<()> {
+    replace(path, bytes, None, true, Some(published), || Ok(true))
+}
+
+/// Checks the destination at publication time. A missing destination is
+/// published without clobbering a file that appears after the check.
+pub fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    replace_existing: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    replace(path, bytes, None, true, None, replace_existing)
+}
+
+/// [`write_atomic_checked`] with Unix permission bits `mode` (e.g. `0o600`).
+pub fn write_atomic_checked_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    replace_existing: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    replace(path, bytes, mode, true, None, replace_existing)
 }
 
 /// [`write_atomic`] whose rename is not made durable: the new content is
@@ -41,10 +104,23 @@ pub fn write_atomic_with_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> R
 /// but after a power loss the old one may come back. For records where the
 /// previous version is as good after a crash (lease renewals).
 pub(crate) fn write_atomic_volatile(path: &Path, bytes: &[u8]) -> Result<()> {
-    replace(path, bytes, None, false)
+    replace(path, bytes, None, false, None, || Ok(true))
 }
 
-fn replace(path: &Path, bytes: &[u8], mode: Option<u32>, durable: bool) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DIR_SYNC_FOR: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    durable: bool,
+    published_out: Option<&mut bool>,
+    replace_existing: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -62,9 +138,11 @@ fn replace(path: &Path, bytes: &[u8], mode: Option<u32>, durable: bool) -> Resul
     ));
     let tmp = dir.join(tmp_name);
 
-    let write = || -> std::io::Result<()> {
+    // Only a temp file this call created is ever removed again.
+    let mut created = false;
+    let mut write = || -> io::Result<File> {
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -73,24 +151,116 @@ fn replace(path: &Path, bytes: &[u8], mode: Option<u32>, durable: bool) -> Resul
         #[cfg(not(unix))]
         let _ = mode;
         let mut f = options.open(&tmp)?;
+        created = true;
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt as _;
             f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
+        sync_file(&f)?;
+        Ok(f)
     };
-    if let Err(e) = write() {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io_at(path, e));
+    let io = |error| Error::io_at(path, error);
+    let published = write().map_err(io).and_then(|mut file| {
+        if replace_existing()? {
+            fs::rename(&tmp, path).map_err(io)?;
+        } else {
+            publish_new_file(path, &mut file, fs::hard_link(&tmp, path))?;
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(())
+    });
+    if let Err(e) = published {
+        if created {
+            let _ = fs::remove_file(&tmp);
+        }
+        return Err(e);
+    }
+    if let Some(flag) = published_out {
+        *flag = true;
     }
     if durable {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC_FOR
+            .get()
+            .is_some_and(|want| path.file_name().and_then(|n| n.to_str()) == Some(want))
+        {
+            FAIL_DIR_SYNC_FOR.set(None);
+            return Err(Error::io_at(
+                dir,
+                io::Error::other("injected post-rename directory sync error"),
+            ));
+        }
         sync_dir(dir)?;
     }
     Ok(())
+}
+
+/// Finishes an exclusive link or rename attempt, copying the synced scratch
+/// handle into an exclusive destination when that operation is unsupported.
+/// The caller owns scratch cleanup and any destination directory sync.
+pub fn publish_new_file(path: &Path, file: &mut File, published: io::Result<()>) -> Result<()> {
+    let result = match published {
+        Err(error) if publication_needs_copy(&error) => crate::cleanup::copy_exclusive(path, file),
+        result => result,
+    };
+    result.map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => Error::AlreadyExists(path.display().to_string()),
+        _ => Error::io_at(path, error),
+    })
+}
+
+pub(crate) fn publication_needs_copy(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let errno = error.raw_os_error();
+        errno == Some(libc::ENOTSUP) || errno == Some(libc::EOPNOTSUPP)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        )
+    }
+}
+
+/// Flushes `file` to durable storage; skipped under the dev-only
+/// `test-no-fsync` feature so tests do not stall on macOS `F_FULLFSYNC`.
+#[inline]
+pub fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    {
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(not(any(test, all(debug_assertions, feature = "test-no-fsync"))))]
+    {
+        file.sync_all()
+    }
+}
+
+/// Flushes `file` data to durable storage (`File::sync_data`); skipped under
+/// the dev-only `test-no-fsync` feature.
+#[inline]
+pub fn sync_file_data(file: &File) -> io::Result<()> {
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    {
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(not(any(test, all(debug_assertions, feature = "test-no-fsync"))))]
+    {
+        file.sync_data()
+    }
 }
 
 /// Syncs folder entries where the platform supports it. Unix filesystems
@@ -99,7 +269,12 @@ fn replace(path: &Path, bytes: &[u8], mode: Option<u32>, durable: bool) -> Resul
 /// contents separately; this does not promise directory-entry persistence
 /// through power loss on platforms that cannot perform the directory sync.
 pub fn sync_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(all(unix, not(any(test, all(debug_assertions, feature = "test-no-fsync")))))]
     {
         let refused = |e: &std::io::Error| {
             matches!(
@@ -113,7 +288,10 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
             Err(e) => Err(Error::io_at(dir, e)),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(all(
+        not(unix),
+        not(any(test, all(debug_assertions, feature = "test-no-fsync")))
+    ))]
     {
         let _ = dir;
         Ok(())
@@ -149,10 +327,25 @@ pub fn create_dir_durable(dir: &Path) -> Result<bool> {
 
 /// Pretty JSON with a trailing newline, written atomically.
 pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
+    write_atomic(path, &json_bytes(path, value)?)
+}
+
+/// [`write_json_atomic`] that sets `*published = true` once the new file is
+/// in place (before the durability folder sync runs).
+pub(crate) fn write_json_atomic_tracked<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+    published: &mut bool,
+) -> Result<()> {
+    write_atomic_tracked(path, &json_bytes(path, value)?, published)
+}
+
+/// The bytes [`write_json_atomic`] writes for `value` at `path`.
+pub fn json_bytes<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| Error::Internal(format!("serialising {}: {e}", path.display())))?;
     bytes.push(b'\n');
-    write_atomic(path, &bytes)
+    Ok(bytes)
 }
 
 /// Reads and parses a JSON file; a missing file is `Error::NotFound`.
@@ -316,6 +509,29 @@ pub fn find_sample_wav(model_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unsupported_hard_link_copies_exclusively() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join("generated.tmp");
+        let path = dir.path().join("generated.json");
+        let mut file = File::create_new(&temp).unwrap();
+        file.write_all(b"verified bytes").unwrap();
+        file.sync_all().unwrap();
+
+        let unsupported = || Err(ErrorKind::Unsupported.into());
+        publish_new_file(&path, &mut file, unsupported()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"verified bytes");
+
+        fs::write(&path, b"existing bytes").unwrap();
+        assert!(matches!(
+            publish_new_file(&path, &mut file, unsupported()),
+            Err(Error::AlreadyExists(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"existing bytes");
+    }
+
     use super::*;
 
     struct Probe {

@@ -62,6 +62,8 @@ pub(crate) struct DiagnosticsReport {
     pub schema: u32,
     pub software: Software,
     pub config: ConfigState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_claims_error: Option<&'static str>,
     pub library: Part<LibraryCounts>,
     pub journals: Part<JournalCounts>,
     pub models: Part<ProfileModels>,
@@ -480,10 +482,10 @@ pub(crate) struct IndexCounts {
     pub pending_people: usize,
 }
 
-fn index(root: &Path) -> Result<IndexCounts> {
-    let health = Index::health(root)?;
+fn index(lib: &Library) -> Result<IndexCounts> {
+    let health = Index::health_for(lib)?;
     Ok(IndexCounts {
-        database: Index::path(root).is_file(),
+        database: Index::path(lib.root()).is_file(),
         rebuild_needed: health.rebuild,
         pending_meetings: health.meetings.len(),
         pending_people: health.people.len(),
@@ -581,7 +583,7 @@ fn known_kind(kind: &str) -> &'static str {
         .unwrap_or("other")
 }
 
-fn library(path: Option<&Path>, profile: Option<&Profile>) -> Part<LibraryCounts> {
+fn library(path: Option<&Path>, profile: Option<&Profile>, data_dir: &Path) -> Part<LibraryCounts> {
     let Some(path) = path else {
         return Part::Unknown {
             reason: UnknownReason::ConfigUnreadable,
@@ -602,14 +604,14 @@ fn library(path: Option<&Path>, profile: Option<&Profile>) -> Part<LibraryCounts
         }
     }
     let lib = match Library::open_existing(path) {
-        Ok(lib) => lib,
+        Ok(lib) => lib.with_cleanup_profile(data_dir),
         Err(Error::NotFound(_)) => return Part::Absent,
         Err(e) => return Part::Unreadable { code: e.code() },
     };
     let root = lib.root();
     Part::Available(LibraryCounts {
         meetings: Part::of(meetings(&lib, profile)),
-        index: Part::of(index(root)),
+        index: Part::of(index(&lib)),
         queue: queue(root),
     })
 }
@@ -782,7 +784,7 @@ pub(crate) fn collect_local(
             Ok(_) => ConfigState::Defaults,
             Err(e) => ConfigState::Unreadable { code: e.code() },
         },
-        library: library(library_path, profile),
+        library: library(library_path, profile, data_dir),
         journals: journals(data_dir),
         models: match profile {
             Some(profile) => Part::of(profile_models(data_dir, profile)),
@@ -1096,7 +1098,7 @@ fn agent_counts(agent: &Agent) -> AgentCounts {
             StoppedRecordingState::Running { .. } => &mut stopped.running,
             StoppedRecordingState::Retrying { .. } => &mut stopped.retrying,
             StoppedRecordingState::Failed { .. } => &mut stopped.failed,
-            StoppedRecordingState::Discarding => &mut stopped.discarding,
+            StoppedRecordingState::Discarding { .. } => &mut stopped.discarding,
         } += 1;
     }
     AgentCounts::Running(Box::new(AgentHealth {
@@ -1380,11 +1382,16 @@ fn reader_capability(
 
 /// The report from the local part and the agent's answer; probes the
 /// capabilities (blocking: call it off async threads).
-pub(crate) fn finish(local: Local, agent: &Agent) -> DiagnosticsReport {
+pub(crate) fn finish(
+    local: Local,
+    agent: &Agent,
+    profile_claims_error: Option<&'static str>,
+) -> DiagnosticsReport {
     DiagnosticsReport {
         schema: SCHEMA,
         software: local.software,
         config: local.config,
+        profile_claims_error,
         library: local.library,
         journals: local.journals,
         models: local.models,
@@ -1413,7 +1420,8 @@ pub(crate) fn run(ctx: &mut Ctx<'_>) -> Result<()> {
             .or_else(|| ctx.paths.library_from_env.clone()),
     };
     let local = collect_local(library_path.as_deref(), config.as_ref(), ctx.data_dir());
-    let report = finish(local, &agent);
+    let profile_claims_error = ctx.admission.and_then(|lease| lease.profile_claims_error());
+    let report = finish(local, &agent, profile_claims_error);
     let value = crate::to_value(&report)?;
     ctx.emit(value, |out| human(out, &report))
 }
@@ -1458,6 +1466,13 @@ fn human(out: &mut dyn Write, r: &DiagnosticsReport) -> std::io::Result<()> {
             ConfigState::Unreadable { code } => format!("unreadable ({code})"),
         }
     )?;
+    if let Some(code) = r.profile_claims_error {
+        writeln!(
+            out,
+            "{} ({code}). Using the existing data folder.",
+            broscribe_core::maintenance::CLAIMS_READ_WARNING,
+        )?;
+    }
     match &r.library {
         Part::Available(lib) => {
             match &lib.meetings {
@@ -1791,6 +1806,7 @@ mod tests {
                 signature_seal_status: None,
             },
             config: ConfigState::Defaults,
+            profile_claims_error: None,
             library: Part::Absent,
             journals: Part::Absent,
             models: Part::Absent,

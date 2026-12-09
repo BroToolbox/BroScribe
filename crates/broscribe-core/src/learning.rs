@@ -4,7 +4,7 @@
 //! any surface, confirmation samples that actually changed a person's
 //! voiceprints, a forgotten voice or person), the write that changes it
 //! first records a request in the library's queue, under the same library
-//! lock: one coalescing [`REIDENTIFY_KIND`] job per speaker-embedding model,
+//! lock: one coalescing [`REIDENTIFY_KIND`] job per profile and embedding model,
 //! keyed by the model. The pipeline's worker runs it: the source meetings
 //! first, then every other `done` meeting in short per-meeting writes, with
 //! the same planner and acceptance policy as `identity re-resolve`.
@@ -21,7 +21,7 @@
 //! the library and checks [`evidence_fingerprint`] under the lock of every
 //! publication.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 
@@ -30,17 +30,45 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Thresholds;
 use crate::ops::{SpeakerChange, SpeakerState};
+use crate::publication::TranscriptRevision;
 use crate::queue::{JOB_JSON, Job, JobId, JobState, Queue};
 use crate::schema::{Assignment, now};
 use crate::{Error, Library, MeetingId, Result, WriteTx, fsutil, paths};
 
-/// Queue kind of identity reevaluation; the key is the speaker-embedding
-/// model ID.
+/// Queue kind of identity reevaluation, one reservation per profile and model.
 pub const REIDENTIFY_KIND: &str = "reidentify";
 
-/// The reevaluation job of `model`.
+/// The legacy reevaluation job of `model`.
 pub fn job_id(model: &str) -> JobId {
     JobId::for_key(REIDENTIFY_KIND, model)
+}
+
+fn profile_key(lib: &Library, model: &str) -> String {
+    lib.job_profile()
+        .map_or_else(|| model.to_owned(), |id| format!("{model}/{id}"))
+}
+
+/// The preferred reservation for this profile and model.
+pub fn profile_job_id(lib: &Library, model: &str) -> JobId {
+    JobId::for_key(REIDENTIFY_KIND, &profile_key(lib, model))
+}
+
+fn existing_recheck(lib: &Library, model: &str) -> Result<Option<Job>> {
+    let preferred = profile_job_id(lib, model);
+    let legacy = job_id(model);
+    for id in std::iter::once(&preferred).chain((preferred != legacy).then_some(&legacy)) {
+        let path = lib
+            .root()
+            .join(paths::QUEUE_DIR)
+            .join(id.as_str())
+            .join(JOB_JSON);
+        match fsutil::read_json::<Job>(&path) {
+            Ok(job) if job.id == *id && lib.can_run_job(&job) => return Ok(Some(job)),
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 /// A recorded reevaluation request.
@@ -69,12 +97,22 @@ pub struct ReidentifyInput {
     /// busy checks never wait for it.
     #[serde(default)]
     pub source_meetings: Vec<MeetingId>,
+    /// Exact source transcripts for requests raised while publishing them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_publications: BTreeMap<MeetingId, TranscriptRevision>,
     /// Source of the latest request, retained after the worklist is drained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_source: Option<MeetingId>,
+    /// Search destination pinned for the whole coalesced recheck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_confirmation: Option<String>,
     /// `done` meetings another job was working on: retried later.
     #[serde(default)]
     pub deferred: Vec<MeetingId>,
+    /// Display paths of unverified captions left in place during this pass, including
+    /// visits before the worker yielded to other jobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_captions: Vec<String>,
     /// The pass in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass: Option<Pass>,
@@ -141,6 +179,12 @@ pub struct InFlight {
     pub meeting_id: MeetingId,
     pub source: bool,
     pub changes: Vec<SpeakerChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_confirmation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<TranscriptRevision>,
 }
 
 /// What reevaluation changed, by speaker: each counts once by its net
@@ -239,6 +283,38 @@ impl AffectedMeeting {
 }
 
 impl LearningReport {
+    /// What changed in the source meetings (or the focused meeting) and elsewhere.
+    pub fn result_lines(&self, focus: Option<(&MeetingId, &str)>, pending: bool) -> Vec<String> {
+        let (first, others): (Vec<_>, Vec<_>) = self
+            .meetings
+            .iter()
+            .partition(|meeting| focus.map_or(meeting.source, |(id, _)| &meeting.meeting_id == id));
+        let so_far = if pending { " so far" } else { "" };
+        let label = focus.map_or("Meetings named in", |(_, label)| label);
+        let mut lines = Vec::new();
+        match counts_text(first) {
+            Some(counts) => lines.push(format!("{label}{so_far}: {counts}.")),
+            None if !pending && focus.is_some() => {
+                lines.push(format!("{label}: no other speaker changed."));
+            }
+            None => {}
+        }
+        match counts_text(others) {
+            Some(counts) => lines.push(format!("Other meetings{so_far}: {counts}.")),
+            None if !pending => lines.push("Other meetings: nothing changed.".to_owned()),
+            None => {}
+        }
+        if !self.unreadable.is_empty() {
+            lines.push(match self.unreadable.len() {
+                1 => "1 meeting couldn't be read. Its speakers didn't change.".into(),
+                count => {
+                    format!("{count} meetings couldn't be read. Their speakers didn't change.")
+                }
+            });
+        }
+        lines
+    }
+
     /// Folds one meeting's committed `changes` in: a speaker changed again
     /// keeps its first `before`; one back where it started drops out.
     pub fn record(&mut self, meeting: &MeetingId, source: bool, changes: &[SpeakerChange]) {
@@ -334,6 +410,34 @@ impl LearningReport {
     }
 }
 
+/// Summed changes across the supplied meetings, omitting zero counts.
+pub fn counts_text<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) -> Option<String> {
+    let (mut named, mut replaced, mut demoted, mut suggested, mut cleared) = (0, 0, 0, 0, 0);
+    for meeting in meetings {
+        named += meeting.newly_named;
+        replaced += meeting.replaced;
+        demoted += meeting.demoted;
+        suggested += meeting.suggested;
+        cleared += meeting.cleared;
+    }
+    let count = |n, one, many| format!("{n} {}", if n == 1 { one } else { many });
+    let parts: Vec<_> = [
+        (named, format!("{named} named automatically")),
+        (replaced, format!("{replaced} replaced")),
+        (demoted, format!("{demoted} returned to review")),
+        (suggested, count(suggested, "suggestion", "suggestions")),
+        (
+            cleared,
+            count(cleared, "suggestion withdrawn", "suggestions withdrawn"),
+        ),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(_, text)| text)
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 /// Records a reevaluation request for `model` in this write, before the
 /// caller changes any evidence: the generation goes up, `source` (when
 /// given) moves to the front of the source meetings, and a finished job is
@@ -344,31 +448,91 @@ pub fn request(
     model: &str,
     source: Option<&MeetingId>,
 ) -> Result<LearningRequest> {
+    request_with_search(tx, model, source, None, None)
+}
+
+/// A live promotion or a sample retraction triggers a recheck from the
+/// transcript being published. The sweep still considers other meetings.
+pub fn request_for_publication(
+    tx: &mut WriteTx<'_>,
+    model: &str,
+    publication: &TranscriptRevision,
+) -> Result<LearningRequest> {
+    request_with_search(
+        tx,
+        model,
+        Some(publication.meeting()),
+        None,
+        Some(publication),
+    )
+}
+
+fn request_with_search(
+    tx: &mut WriteTx<'_>,
+    model: &str,
+    source: Option<&MeetingId>,
+    search_confirmation: Option<&str>,
+    publication: Option<&TranscriptRevision>,
+) -> Result<LearningRequest> {
     if model.trim().is_empty() {
         return Err(Error::InvalidInput(
             "a reevaluation request needs an embedding model".into(),
         ));
     }
+    let search_confirmation = match (
+        tx.learning_search_confirmation.as_deref(),
+        search_confirmation,
+    ) {
+        (Some(bound), Some(explicit)) if bound != explicit => Some(""),
+        (bound, explicit) => explicit.or(bound),
+    }
+    .map(str::to_owned);
+    let search_confirmation = search_confirmation.as_deref();
     let queue = Queue::open(tx.root())?;
     let mut generation = 0;
-    queue.request(tx, REIDENTIFY_KIND, model, |job| {
+    let key = existing_recheck(tx.library(), model)?
+        .filter(|job| job.profile.as_deref() == tx.library().job_profile())
+        .map_or_else(|| profile_key(tx.library(), model), |job| job.key);
+    let job = queue.request(tx, REIDENTIFY_KIND, &key, |job| {
         let idle = job.is_none_or(|j| matches!(j.state, JobState::Done | JobState::Failed));
         let mut input = job.and_then(ReidentifyInput::of).unwrap_or_default();
         input.model = model.to_owned();
         if idle {
             input.report = None;
         }
+        let unfinished = input.requested > input.processed
+            || !input.deferred.is_empty()
+            || input.in_flight.is_some();
+        if idle && !unfinished {
+            input.search_confirmation = search_confirmation.map(str::to_owned);
+        } else if let Some(confirmed) = search_confirmation {
+            // Coalescing cannot widen an earlier request's approval.
+            match &input.search_confirmation {
+                None => input.search_confirmation = Some(confirmed.to_owned()),
+                Some(previous) if previous != confirmed => {
+                    input.search_confirmation = Some(String::new())
+                }
+                Some(_) => {}
+            }
+        }
         input.requested += 1;
         input.requested_source = source.cloned();
         if let Some(m) = source {
             input.source_meetings.retain(|x| x != m);
             input.source_meetings.insert(0, m.clone());
+            if let Some(publication) = publication {
+                input
+                    .source_publications
+                    .insert(m.clone(), publication.clone());
+            } else {
+                input.source_publications.remove(m);
+            }
         }
         generation = input.requested;
         input.to_value()
     })?;
     Ok(LearningRequest {
-        job_id: job_id(model),
+        job_id: job.id,
         generation,
         source_meeting: source.cloned(),
     })
@@ -378,14 +542,24 @@ pub fn request(
 /// `models` and every model that already has a reevaluation job: what
 /// forgetting a voice or person invalidates.
 pub fn request_all(tx: &mut WriteTx<'_>, models: BTreeSet<String>) -> Result<Vec<LearningRequest>> {
+    request_all_with_search(tx, models, None)
+}
+
+pub fn request_all_with_search(
+    tx: &mut WriteTx<'_>,
+    models: BTreeSet<String>,
+    search_confirmation: Option<&str>,
+) -> Result<Vec<LearningRequest>> {
     let mut models = models;
     for job in Queue::open(tx.root())?.list(REIDENTIFY_KIND)? {
-        models.insert(job.key);
+        if let Some(input) = ReidentifyInput::of(&job) {
+            models.insert(input.model);
+        }
     }
     models
         .into_iter()
         .filter(|m| !m.trim().is_empty())
-        .map(|m| request(tx, &m, None))
+        .map(|m| request_with_search(tx, &m, None, search_confirmation, None))
         .collect()
 }
 
@@ -425,13 +599,19 @@ pub fn evidence_fingerprint(lib: &Library) -> Result<String> {
 /// SHA-256 of the file at `path`, streamed in fixed-size blocks; `None`
 /// when it does not exist.
 pub(crate) fn hash_file(path: &std::path::Path) -> Result<Option<[u8; 32]>> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io_at(path, e)),
     };
+    hash_reader(&mut file, path).map(Some)
+}
+
+pub(crate) fn hash_reader(
+    file: &mut impl std::io::Read,
+    path: &std::path::Path,
+) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     let mut block = [0u8; 16 * 1024];
     loop {
@@ -444,7 +624,7 @@ pub(crate) fn hash_file(path: &std::path::Path) -> Result<Option<[u8; 32]>> {
     }
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&hasher.finalize());
-    Ok(Some(digest))
+    Ok(digest)
 }
 
 /// What `learning status` shows: the reevaluation job of one model.
@@ -477,16 +657,8 @@ pub struct LearningStatus {
 /// The reevaluation status of `model`, read from `job.json` without taking
 /// any lock or creating anything; `None` when no request was ever made.
 pub fn status(lib: &Library, model: &str) -> Result<Option<LearningStatus>> {
-    let id = job_id(model);
-    let path = lib
-        .root()
-        .join(paths::QUEUE_DIR)
-        .join(id.as_str())
-        .join(JOB_JSON);
-    let job: Job = match fsutil::read_json(&path) {
-        Ok(job) => job,
-        Err(Error::NotFound(_)) => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(job) = existing_recheck(lib, model)? else {
+        return Ok(None);
     };
     let input = ReidentifyInput::of(&job).unwrap_or_default();
     let stale_after = TimeDelta::from_std(Queue::DEFAULT_HEARTBEAT * Queue::STALE_INTERVALS)
@@ -498,7 +670,7 @@ pub fn status(lib: &Library, model: &str) -> Result<Option<LearningStatus>> {
             .as_ref()
             .is_some_and(|l| l.is_fresh(now(), stale_after));
     Ok(Some(LearningStatus {
-        job_id: id,
+        job_id: job.id,
         model: model.to_owned(),
         state: job.state,
         running,

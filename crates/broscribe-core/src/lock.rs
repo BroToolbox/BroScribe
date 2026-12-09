@@ -18,7 +18,34 @@ impl LibraryLock {
 
     /// Takes the exclusive lock, polling for up to `wait`, else `Error::LibraryBusy`.
     pub fn acquire(root: &Path, wait: Duration) -> Result<LockGuard> {
-        acquire_file(&root.join(paths::LOCK_FILE), root, wait)
+        Self::acquire_with_priority(root, wait, false)
+    }
+
+    /// Take one turn in a batch, after any writers already waiting.
+    pub(crate) fn acquire_batch_turn(root: &Path, wait: Duration) -> Result<LockGuard> {
+        Self::acquire_with_priority(root, wait, true)
+    }
+
+    fn acquire_with_priority(root: &Path, wait: Duration, batch: bool) -> Result<LockGuard> {
+        let path = root.join(".lock-waiters");
+        let deadline = Instant::now() + wait;
+        let gate = open_lock_file(&path)?;
+        // Ordinary writers register together while waiting for .lock. Before
+        // retaking .lock the batch waits for those writers to acquire it.
+        lock_until(&path, root, deadline, || {
+            if batch {
+                gate.try_lock()
+            } else {
+                gate.try_lock_shared()
+            }
+        })?;
+        let guard = acquire_file(
+            &root.join(paths::LOCK_FILE),
+            root,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+        drop(gate);
+        guard
     }
 }
 
@@ -54,6 +81,32 @@ impl QueueLock {
             Err(e) => return Err(Error::io_at(&path, e)),
         };
         lock_file(file, &path, &dir, wait).map(Some)
+    }
+}
+
+/// The cleanup fence on `<library>/.queue/.cleanup-fence` (design.md,
+/// "Deletion and cleanup invariants", 6): a cleanup that removes
+/// recording-derived files holds it from its plan through its last unlink,
+/// and every queue claim takes it before the queue lock, so no job can be
+/// claimed between the plan that decided a recording may go and the commit
+/// that removes it (R19A-1). An OS lock: a crashed holder releases it.
+///
+/// Lock order is library → fence → queue.
+pub struct CleanupFence;
+
+impl CleanupFence {
+    /// How long a claim waits for a cleanup to finish: one meeting's plan
+    /// and commit.
+    pub const CLAIM_WAIT: Duration = Duration::from_secs(10);
+    /// The fence's file inside the queue folder.
+    pub const FILE: &str = ".cleanup-fence";
+
+    /// Takes the fence of the library at `root`, polling for up to `wait`,
+    /// else `Error::LibraryBusy`.
+    pub fn acquire(root: &Path, wait: Duration) -> Result<LockGuard> {
+        let dir = root.join(paths::QUEUE_DIR);
+        std::fs::create_dir_all(&dir).map_err(|e| Error::io_at(&dir, e))?;
+        acquire_file(&dir.join(Self::FILE), &dir, wait)
     }
 }
 
@@ -119,17 +172,26 @@ pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
         .map_err(|e| Error::io_at(path, e))
 }
 
-fn acquire_file(path: &Path, busy: &Path, wait: Duration) -> Result<LockGuard> {
+pub(crate) fn acquire_file(path: &Path, busy: &Path, wait: Duration) -> Result<LockGuard> {
     lock_file(open_lock_file(path)?, path, busy, wait)
 }
 
 /// Locks `file` (at `path`), polling for up to `wait`, else `library_busy`
 /// naming `busy`.
 fn lock_file(file: File, path: &Path, busy: &Path, wait: Duration) -> Result<LockGuard> {
-    let deadline = Instant::now() + wait;
+    lock_until(path, busy, Instant::now() + wait, || file.try_lock())?;
+    Ok(LockGuard { file })
+}
+
+fn lock_until(
+    path: &Path,
+    busy: &Path,
+    deadline: Instant,
+    try_lock: impl Fn() -> std::result::Result<(), TryLockError>,
+) -> Result<()> {
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(LockGuard { file }),
+        match try_lock() {
+            Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {

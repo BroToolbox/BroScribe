@@ -281,6 +281,8 @@ fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    #[cfg(any(test, all(debug_assertions, feature = "test-no-fsync")))]
+    conn.execute_batch("PRAGMA synchronous = OFF")?;
     conn.query_row("PRAGMA journal_mode = DELETE", [], |r| {
         r.get::<_, String>(0)
     })?;

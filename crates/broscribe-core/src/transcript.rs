@@ -11,7 +11,7 @@
 //! - **Label:** a corrected line shows its person's name; every other line
 //!   (and a corrected line whose person has no name) shows its shown
 //!   speaker's label ([`render::speaker_label`]: the person, else
-//!   `Unknown (mic)` or `Speaker N`, `Unknown` without a speaker).
+//!   `Unknown (mic)` or `Voice N`, `Unknown` without a speaker).
 //! - **Provenance:** whether a line correction or the speaker attributes
 //!   the line, the shown speaker's assignment (confirmed, auto, …) and the
 //!   live decision a line correction came from.
@@ -96,6 +96,27 @@ impl TranscriptSegment<'_> {
         self.original_speaker.or(self.speaker)
     }
 
+    pub fn json_speaker_label(&self, meeting: &Meeting, people: &PeopleLookup) -> String {
+        if self.overlapping_speech {
+            OVERLAP_LABEL.to_owned()
+        } else {
+            render::speaker_label_as(meeting, self.speaker, people, NameStyle::Json)
+        }
+    }
+
+    fn matches_label(&self, label: &str) -> bool {
+        let unnamed = self
+            .speaker
+            .filter(|_| self.person_name.is_none() && !self.overlapping_speech);
+        fold(&self.label) == label
+            || (unnamed.is_some()
+                && fold(&render::display_speaker_label(
+                    &self.label,
+                    unnamed,
+                    NameStyle::Plain,
+                )) == label)
+    }
+
     /// The person of the line correction, when one applies.
     pub fn line_person(&self) -> Option<&PersonId> {
         match self.attribution {
@@ -127,6 +148,8 @@ pub enum Who {
     Person(PersonId),
     /// The lines whose shown label is this (case-insensitive, trimmed).
     Label(String),
+    /// Only the unnamed lines of the voice selected through a legacy label.
+    LegacyUnnamedVoice(SpeakerId),
 }
 
 impl Who {
@@ -138,7 +161,10 @@ impl Who {
             } => s.diarized_speaker() == Some(*id),
             Self::Speaker { id, .. } => s.speaker == Some(*id),
             Self::Person(p) => s.person_id.as_ref() == Some(p),
-            Self::Label(label) => fold(&s.label) == fold(label),
+            Self::Label(label) => s.matches_label(&fold(label)),
+            Self::LegacyUnnamedVoice(id) => {
+                s.speaker == Some(*id) && s.person_name.is_none() && !s.overlapping_speech
+            }
         }
     }
 }
@@ -155,7 +181,7 @@ impl TranscriptFilter {
 /// in `meeting`: a speaker ID of the meeting (`not_found` when it has no
 /// such speaker), else the person [`ops::find_person`] names (an
 /// ambiguous name is `invalid_input`), else a label some line of the
-/// meeting shows (`Speaker 2`, `Unknown (mic)`), else `not_found`.
+/// meeting shows (`Voice 2`, `Unknown (mic)`), else `not_found`.
 pub fn resolve_who(
     lib: &Library,
     meeting: &Meeting,
@@ -175,11 +201,25 @@ pub fn resolve_who(
         return Ok(Who::Person(p.id));
     }
     let label = fold(reference);
-    if transcript(meeting, people, &TranscriptFilter::default())
-        .iter()
-        .any(|s| fold(&s.label) == label)
-    {
+    let lines = transcript(meeting, people, &TranscriptFilter::default());
+    if lines.iter().any(|s| s.matches_label(&label)) {
         return Ok(Who::Label(label));
+    }
+    // Earlier versions printed "Speaker N" for these same unnamed lines.
+    if let Some(id) = label
+        .strip_prefix("speaker ")
+        .and_then(|number| number.parse::<u32>().ok())
+        .filter(|number| label == format!("speaker {number}"))
+        .and_then(|number| SpeakerId::new(number).ok())
+    {
+        let legacy = Who::LegacyUnnamedVoice(id);
+        let current = render::voice_label(id.number());
+        if lines
+            .iter()
+            .any(|line| legacy.selects(line) && line.label == current)
+        {
+            return Ok(legacy);
+        }
     }
     Err(not_found())
 }
@@ -188,7 +228,8 @@ pub fn resolve_who(
 pub fn line_matches(line: &TranscriptLine, folded_query: &str) -> bool {
     !folded_query.is_empty()
         && (crate::names::fold_search_text(&line.text).contains(folded_query)
-            || crate::names::fold_search_text(&line.label).contains(folded_query))
+            || crate::names::fold_search_text(&line.speaker_display_name(NameStyle::Plain))
+                .contains(folded_query))
 }
 
 /// The meeting's transcript segments `filter` keeps, in transcript order.
@@ -268,12 +309,35 @@ pub struct TranscriptLine {
 }
 
 impl TranscriptLine {
+    pub fn json_speaker_label(&self, meeting: &Meeting, people: &PeopleLookup) -> String {
+        if let Some(name) = self
+            .line_person
+            .as_ref()
+            .and_then(|id| people.display_name(id))
+        {
+            name.to_owned()
+        } else if self.overlapping_speech {
+            OVERLAP_LABEL.to_owned()
+        } else {
+            render::speaker_label_as(meeting, self.speaker, people, NameStyle::Json)
+        }
+    }
+
+    /// The speaker's label as displayed in a transcript.
+    pub fn speaker_display_name(&self, style: NameStyle) -> String {
+        let unnamed = self
+            .speaker
+            .filter(|_| self.person_id.is_none() && !self.overlapping_speech);
+        render::display_speaker_label(&self.label, unnamed, style)
+    }
+
     /// `[hh:mm:ss] Label: text` with the label written as `style`.
     pub fn display(&self, style: NameStyle) -> String {
+        let label = self.speaker_display_name(style);
         let label = display_label(
-            &self.label,
+            &label,
             self.overlapping_speech && self.line_person.is_some(),
-            style,
+            NameStyle::Raw,
         );
         format_line(self.start, &label, &self.text, NameStyle::Raw)
     }

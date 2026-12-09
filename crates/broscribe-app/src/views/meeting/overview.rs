@@ -1,22 +1,19 @@
 //! The meeting's AI results and the speaker recap that is available before generation.
 
-use super::speakers::speech_length;
+use super::templates::{ResultBlock, markdown_blocks, result_document};
 use super::*;
-use crate::ui::format::{due, percent};
+use crate::ui::format::due;
+use crate::ui::kit::{Checkbox, DateField};
 use crate::ui::rich_text::OpenLink;
-use crate::views::templates::{ResultBlock, markdown_blocks, result_document};
-use gpui::component::checkbox::Checkbox;
-use gpui::component::date_picker::{DatePicker, DatePickerState};
-use gpui::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui::FocusHandle;
+use gpui::base::TestTextExt as _;
+use gpui::component::calendar::Date;
 use gpui::component::popover::Popover;
 use gpui::component::table::{Table, TableCell, TableHead, TableHeader, TableRow};
-use gpui::component::{Disableable as _, IconName};
-use gpui::{FocusHandle, Pixels, relative};
+use gpui::component::{Disableable as _, IconName, Selectable as _};
 use std::rc::Rc;
 
 const READING_MEASURE: f32 = 42.;
-const TABLE_MIN_REM: f32 = 40.;
-const SPEAKER_BAR_HEIGHT: Pixels = px(4.);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortColumn {
@@ -24,14 +21,27 @@ enum SortColumn {
     Due,
 }
 
+impl SortColumn {
+    fn direction(self, descending: bool) -> &'static str {
+        match (self, descending) {
+            (Self::Owner, false) => "A to Z",
+            (Self::Owner, true) => "Z to A",
+            (Self::Due, false) => "Soonest first",
+            (Self::Due, true) => "Latest first",
+        }
+    }
+}
+
 enum ActionEditorKind {
-    Owner(Entity<PersonPicker>),
-    Due(Entity<DatePickerState>),
+    Owner(Entity<PersonPicker>, ops::ActionOwnerExpectation),
+    Due(Entity<DateField>),
 }
 
 struct ActionEditor {
     id: String,
     kind: ActionEditorKind,
+    shown_due: Option<chrono::NaiveDate>,
+    save_focus: FocusHandle,
     _subscription: Option<Subscription>,
 }
 
@@ -39,7 +49,6 @@ struct ActionEditor {
 pub(super) struct Overview {
     summary: Option<(String, Vec<ResultBlock>)>,
     sort: Option<(SortColumn, bool)>,
-    width: Pixels,
     action_editor: Option<ActionEditor>,
     /// The options button the last action editor opened from, by action:
     /// focus goes back to it when the editor closes (ACC-24).
@@ -91,62 +100,19 @@ impl Overview {
 }
 
 impl MeetingView {
-    pub(super) fn enrichment(
-        &self,
-        data: &MeetingData,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let weak = cx.weak_entity();
-        let observed_width = self.overview.width;
-        let width = if observed_width > px(0.) {
-            observed_width
-        } else {
-            window.viewport_size().width - window.rem_size() * 2.
-        };
-        let mut body = div()
-            .id("enrichment-content")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_6()
-            .p_4()
-            .overflow_y_scroll()
-            .track_scroll(&self.enrichment_scroll)
-            .child(
-                gpui::canvas(
-                    move |bounds, window, cx| {
-                        if bounds.size.width != observed_width {
-                            let weak = weak.clone();
-                            window.defer(cx, move |_, cx| {
-                                weak.update(cx, |this, cx| {
-                                    let width = bounds.size.width;
-                                    if this.overview.width != width {
-                                        this.overview.width = width;
-                                        this.generate.update(cx, |panel, cx| {
-                                            panel.set_options_width(width, cx)
-                                        });
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
-                            });
-                        }
-                    },
-                    |_, (), _, _| {},
-                )
-                .w_full()
-                .h(rems(0.))
-                .flex_none()
-                .absolute(),
-            )
-            .children(self.overview_review(data, cx))
-            .children(speakers(data, cx));
-        let mut summary = kit::stack().child(self.generate.clone());
+    pub(super) fn summary_section(&self, generation_below: bool, cx: &Context<Self>) -> AnyElement {
+        let mut summary = kit::stack().w_full().when(generation_below, |summary| {
+            summary.child(self.generate.clone())
+        });
         if let Some((_, blocks)) = &self.overview.summary {
+            let mut document = kit::stack()
+                .id("summary-reading")
+                .debug_selector(|| "summary-reading".into())
+                .w_full()
+                .min_w_0()
+                .max_w(rems(READING_MEASURE));
             if blocks.is_empty() {
-                summary = summary.child(text_line(
+                document = document.child(text_line(
                     "summary-no-text",
                     Role::Label,
                     "The provider returned no summary text for this meeting.",
@@ -156,32 +122,18 @@ impl MeetingView {
                 let open: OpenLink = Rc::new(move |url, _, cx| {
                     templates.update(cx, |tab, cx| tab.open_link(url, cx)).ok();
                 });
-                summary = summary.child(kit::as_ai_result(
-                    kit::stack()
-                        .id("summary-reading")
-                        .debug_selector(|| "summary-reading".into())
-                        .w_full()
-                        .max_w(rems(READING_MEASURE))
-                        .children(result_document("summary", 0, "Summary", blocks, open, cx)),
-                    cx,
-                ));
+                document =
+                    document.children(result_document("summary", 0, "Summary", blocks, open, cx));
             }
+            summary = summary.child(kit::as_ai_result(
+                document.children(self.generate.read(cx).summary_credit(cx)),
+                cx,
+            ));
         }
-        body = body.child(summary);
-        if let Some(result) = &data.meeting.enrichment {
-            body = body
-                .children(self.overview_decisions(data, result, cx))
-                .children(self.overview_actions(
-                    data,
-                    width >= window.rem_size() * TABLE_MIN_REM,
-                    cx,
-                ))
-                .children(topics(result, cx));
-        }
-        body.children(self.overview_timeline(cx)).into_any_element()
+        summary.into_any_element()
     }
 
-    fn overview_decisions(
+    pub(super) fn overview_decisions(
         &self,
         data: &MeetingData,
         result: &Enrichment,
@@ -210,43 +162,53 @@ impl MeetingView {
             div()
                 .id(("decision", ix))
                 .spoken(Role::ListItem, name)
+                .w_full()
+                .min_w_0()
+                .max_w(rems(READING_MEASURE))
                 .flex()
-                .gap_2()
-                .items_start()
+                .flex_col()
+                .gap(kit::SPACE_HALF)
+                .pl(kit::SPACE_3)
+                .border_l_2()
+                .border_color(cx.theme().border)
                 .child(
                     div()
-                        .w(rems(4.))
-                        .flex_none()
-                        .child(timestamp(("decision-at", ix), at, cx)),
+                        .debug_selector(move || format!("decision-body-{ix}"))
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_role(TextRole::Reading)
+                        .child(text),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .max_w(rems(READING_MEASURE))
-                        .child(div().text_role(TextRole::Reading).child(text))
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground)
                         .children(who.map(|name| {
-                            let attribution = format!("Decided by {name}");
-                            div()
-                                .text_role(TextRole::Caption)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(attribution)
-                        })),
+                            text_line(
+                                ("decision-author", ix),
+                                Role::Label,
+                                format!("Decided by {name} ·"),
+                            )
+                            .min_w_0()
+                        }))
+                        .child(kit::focus_target(timestamp(("decision-at", ix), at, cx))),
                 )
         });
         Some(
-            kit::stack()
-                .child(crate::ui::heading("overview-decisions", "Decisions"))
-                .child(
-                    kit::stack()
-                        .id("decisions")
-                        .role(Role::List)
-                        .aria_label("Decisions list")
-                        .gap_2()
-                        .children(items),
-                ),
+            kit::stack().child(
+                kit::stack()
+                    .id("decisions")
+                    .role(Role::List)
+                    .aria_label("Decisions list")
+                    .w_full()
+                    .min_w_0()
+                    .gap(kit::SPACE_3)
+                    .children(items),
+            ),
         )
     }
 
@@ -261,35 +223,60 @@ impl MeetingView {
         }
     }
 
-    fn action_sort(&self, column: SortColumn, cx: &Context<Self>) -> Button {
-        let (id, label) = match column {
-            SortColumn::Owner => ("sort-action-owner", "Sort by owner"),
-            SortColumn::Due => ("sort-action-due", "Sort by due date"),
+    fn action_sort(&self, column: SortColumn, stacked: bool, cx: &Context<Self>) -> Button {
+        let (id, field) = match column {
+            SortColumn::Owner => ("sort-action-owner", "Owner"),
+            SortColumn::Due => ("sort-action-due", "Due"),
         };
         let active = self
             .overview
             .sort
             .filter(|(selected, _)| *selected == column);
-        let (icon, label) = match active {
-            Some((_, true)) => (IconName::SortDescending, format!("{label}, descending")),
-            Some((_, false)) => (IconName::SortAscending, format!("{label}, ascending")),
-            None => (IconName::SortAscending, label.to_owned()),
-        };
+        let name = format!("Sort by {field}");
+        let help = active.map_or_else(
+            || name.clone(),
+            |(_, descending)| format!("{} · press again to reverse", column.direction(descending)),
+        );
         button(id, "", true, cx, move |this: &mut Self, _, cx| {
             this.overview.sort_by(column);
             cx.notify();
         })
         .ghost()
         .xsmall()
-        .icon(icon)
-        .tooltip(label.clone())
-        .accessibility_label(label)
+        .selected(active.is_some())
+        .when(active.is_some() || !stacked, |button| {
+            button.icon(match active {
+                Some((_, true)) => IconName::ChevronDown,
+                Some((_, false)) => IconName::ChevronUp,
+                None => IconName::SortAscending,
+            })
+        })
+        .when(stacked, |button| {
+            button.child(
+                div()
+                    .text_role(TextRole::Caption)
+                    .child(field)
+                    .test_text(field),
+            )
+        })
+        .tooltip(help)
+        .accessibility_label(name)
     }
 
-    fn overview_actions(&self, data: &MeetingData, wide: bool, cx: &Context<Self>) -> Option<Div> {
+    pub(super) fn overview_actions(
+        &self,
+        data: &MeetingData,
+        wide: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let rows = self.overview.rows(data);
+        let detached_editor = self.overview.action_editor.as_ref().and_then(|editor| {
+            (matches!(editor.kind, ActionEditorKind::Due(_))
+                && !rows.iter().any(|row| row.id == editor.id))
+            .then(|| self.action_editor_panel(cx))
+        });
         if rows.is_empty() {
-            return None;
+            return detached_editor;
         }
         let today = chrono::Local::now().date_naive();
         let due_date = |row: &ActionRow| {
@@ -299,10 +286,12 @@ impl MeetingView {
                 (shown, spoken, overdue)
             })
         };
-        let heading = crate::ui::heading("overview-actions", "Action items");
         if !wide {
-            let list = kit::stack()
+            let list = kit::as_inset(kit::stack(), cx)
                 .id("actions-list")
+                .w_full()
+                .min_w_0()
+                .gap_0()
                 .role(Role::List)
                 .aria_label("Action items list")
                 .children(rows.iter().enumerate().map(|(ix, row)| {
@@ -330,34 +319,82 @@ impl MeetingView {
                             )
                             .when(overdue, |el| el.child(attention_badge("Overdue", cx)));
                     }
-                    caption = caption.child(timestamp(("action-at", ix), row.at_s, cx));
+                    caption = caption.child(kit::focus_target(timestamp(
+                        ("action-at", ix),
+                        row.at_s,
+                        cx,
+                    )));
                     kit::stack()
                         .id(("action-summary", ix))
+                        .w_full()
+                        .min_w_0()
+                        .gap(kit::SPACE_1)
+                        .p(kit::SPACE_2)
+                        .when(ix > 0, |row| {
+                            row.border_t_1().border_color(cx.theme().border)
+                        })
                         .role(Role::ListItem)
                         .aria_label(format!("Action {}", ix + 1))
                         .child(
                             div()
                                 .flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_start()
-                                .gap_2()
-                                .child(self.action_checkbox(row, cx))
+                                .gap(kit::SPACE_2)
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .child(kit::focus_target(self.action_checkbox(row, cx))),
+                                )
                                 .child(self.action_text(ix, row, cx).flex_1())
-                                .child(self.action_controls(row, cx)),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .child(kit::focus_target(self.action_controls(row, cx))),
+                                ),
                         )
-                        .child(caption)
-                        .context_menu(Self::action_menu_builder(row, self.busy.is_none(), cx))
+                        .child(caption.pl(kit::CONTROL_SM).max_w_full())
+                        .opens_context_menu(
+                            Self::action_menu_name(row),
+                            Self::action_menu_builder(row, self.busy.is_none(), cx),
+                        )
                 }));
             return Some(
                 kit::stack()
-                    .child(heading)
+                    .w_full()
+                    .min_w_0()
                     .child(
                         div()
                             .flex()
-                            .gap_2()
-                            .child(self.action_sort(SortColumn::Owner, cx))
-                            .child(self.action_sort(SortColumn::Due, cx)),
+                            .flex_wrap()
+                            .gap(kit::SPACE_2)
+                            .items_center()
+                            .child(kit::focus_target(self.action_sort(
+                                SortColumn::Owner,
+                                true,
+                                cx,
+                            )))
+                            .child(kit::focus_target(self.action_sort(
+                                SortColumn::Due,
+                                true,
+                                cx,
+                            )))
+                            .when_some(self.overview.sort, |sort, (column, descending)| {
+                                let words = format!(
+                                    "{} · press again to reverse",
+                                    column.direction(descending)
+                                );
+                                sort.child(
+                                    text_line("action-sort-direction", Role::Label, words.clone())
+                                        .text_role(TextRole::Caption)
+                                        .text_color(cx.theme().muted_foreground)
+                                        .test_text(words),
+                                )
+                            }),
                     )
-                    .child(list),
+                    .child(list)
+                    .children(detached_editor),
             );
         }
 
@@ -370,10 +407,10 @@ impl MeetingView {
                         .gap_1()
                         .child(text_line(("action-column", ix), Role::Label, *name))
                         .when(ix == 2, |el| {
-                            el.child(self.action_sort(SortColumn::Owner, cx))
+                            el.child(self.action_sort(SortColumn::Owner, false, cx))
                         })
                         .when(ix == 3, |el| {
-                            el.child(self.action_sort(SortColumn::Due, cx))
+                            el.child(self.action_sort(SortColumn::Due, false, cx))
                         });
                     let cell = TableHead::new().child(content).px_1();
                     match width {
@@ -384,6 +421,8 @@ impl MeetingView {
             )),
         );
         let table = Table::new()
+            .w_full()
+            .min_w_0()
             .accessibility_label("Action items")
             .child(header)
             .children(rows.iter().enumerate().map(|(ix, row)| {
@@ -415,17 +454,16 @@ impl MeetingView {
                             .w(rems(2.5))
                             .flex_none()
                             .px_1()
-                            .child(self.action_checkbox(row, cx)),
+                            .child(kit::focus_target(self.action_checkbox(row, cx))),
                     )
                     .child(
                         TableCell::new().flex_1().min_w(rems(12.)).px_1().child(
                             self.action_text(ix, row, cx)
                                 .id(("action-context", ix))
-                                .context_menu(Self::action_menu_builder(
-                                    row,
-                                    self.busy.is_none(),
-                                    cx,
-                                )),
+                                .opens_context_menu(
+                                    Self::action_menu_name(row),
+                                    Self::action_menu_builder(row, self.busy.is_none(), cx),
+                                ),
                         ),
                     )
                     .child(
@@ -452,35 +490,41 @@ impl MeetingView {
                                 .flex()
                                 .items_center()
                                 .child(timestamp(("action-at", ix), row.at_s, cx))
-                                .child(self.action_controls(row, cx)),
+                                .child(kit::focus_target(self.action_controls(row, cx))),
                         ),
                     )
             }));
         Some(
-            kit::stack()
-                .child(heading)
-                .child(div().id("actions-table").child(table)),
+            div()
+                .w_full()
+                .child(div().id("actions-table").child(table))
+                .children(detached_editor),
         )
+    }
+
+    /// The action's options menu, named as its options button is.
+    fn action_menu_name(row: &ActionRow) -> String {
+        format!("Options for {}", row.action)
     }
 
     fn action_menu_builder(
         row: &ActionRow,
         enabled: bool,
         cx: &Context<Self>,
-    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<>
-    {
+    ) -> impl Fn(kit::MenuItems, &mut Window, &mut App) -> kit::MenuItems + 'static + use<> {
         let view = cx.weak_entity();
         let row = row.clone();
         move |menu, _, _| {
             let item = |label: &str, status| {
                 let id = row.id.clone();
+                let shown = row.status_version;
                 let view = view.clone();
                 let label = SharedString::from(label.to_owned());
-                PopupMenuItem::new(label)
+                kit::MenuItem::new(label)
                     .disabled(!enabled)
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
-                            this.set_action_status(id.clone(), status, window, cx)
+                            this.set_action_status(id.clone(), shown, status, window, cx)
                         });
                     })
             };
@@ -488,29 +532,44 @@ impl MeetingView {
                 let id = row.id.clone();
                 let view = view.clone();
                 let due = row.due;
-                PopupMenuItem::new(label)
+                kit::MenuItem::new(label)
                     .disabled(!enabled)
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |window, cx| {
                         let _ = view.update(cx, |this, cx| {
                             this.open_action_editor(id.clone(), owner, due, window, cx)
                         });
                     })
             };
-            menu.when(!row.dropped, |menu| {
-                menu.item(if row.done {
-                    item("Reopen", ActionStatus::Open)
-                } else {
-                    item("Mark as done", ActionStatus::Done)
+            let at = row.at_s;
+            menu.width(gpui::rems(16.))
+                .when(!row.dropped, |menu| {
+                    menu.item(if row.done {
+                        item("Reopen", ActionStatus::Open).icon(IconName::Undo)
+                    } else {
+                        item("Mark as done", ActionStatus::Done).icon(IconName::Check)
+                    })
                 })
-            })
-            .item(if row.dropped {
-                item("Restore", ActionStatus::Open)
-            } else {
-                item("Drop", ActionStatus::Dropped)
-            })
-            .separator()
-            .item(edit("Change owner…", true))
-            .item(edit("Change due date…", false))
+                .item(edit("Change owner…", true).icon(IconName::User))
+                .item(edit("Change due date…", false).icon(IconName::Calendar))
+                .when(at.is_finite() && at > 0., |menu| {
+                    let view = view.clone();
+                    menu.item(
+                        kit::MenuItem::new(format!(
+                            "Show in transcript at {}",
+                            crate::views::generate::elapsed_text(at as i64)
+                        ))
+                        .on_click(move |window, cx| {
+                            let _ =
+                                view.update(cx, |this, cx| this.show_transcript_at(at, window, cx));
+                        }),
+                    )
+                })
+                .separator()
+                .item(if row.dropped {
+                    item("Restore", ActionStatus::Open).icon(IconName::Undo)
+                } else {
+                    item("Drop", ActionStatus::Dropped).icon(IconName::Minus)
+                })
         }
     }
 
@@ -520,24 +579,35 @@ impl MeetingView {
             .ghost()
             .small()
             .tooltip("Action options")
-            .accessibility_label(format!("Options for {}", row.action))
-            .when_some(
-                self.overview
-                    .action_opener
-                    .as_ref()
-                    .filter(|(id, _)| id == &row.id),
-                |trigger, (_, focus)| trigger.track_focus(focus),
-            );
-        if !self
+            .accessibility_label(format!("Options for {}", row.action));
+        // The handle focus goes back to from the editor the menu opens.
+        let opener = self
+            .overview
+            .action_opener
+            .as_ref()
+            .filter(|(id, _)| id == &row.id)
+            .map(|(_, focus)| focus.clone());
+        let Some(editor) = self
             .overview
             .action_editor
             .as_ref()
-            .is_some_and(|editor| editor.id == row.id)
-        {
+            .filter(|editor| editor.id == row.id)
+        else {
             return trigger
-                .dropdown_menu(Self::action_menu_builder(row, self.busy.is_none(), cx))
+                .opens_menu(
+                    Self::action_menu_name(row),
+                    Self::action_menu_builder(row, self.busy.is_none(), cx),
+                )
+                .align_end()
+                .row_context_keys()
+                .when_some(opener, |menu, focus| menu.opener(&focus))
                 .into_any_element();
-        }
+        };
+        let date_focus = match &editor.kind {
+            ActionEditorKind::Due(field) => Some(field.read(cx).focus_handle(cx)),
+            ActionEditorKind::Owner(..) => None,
+        };
+        let trigger = trigger.when_some(opener, |trigger, focus| trigger.track_focus(&focus));
         let view = cx.weak_entity();
         let close = cx.listener(|this, open: &bool, window, cx| {
             if !open {
@@ -547,12 +617,17 @@ impl MeetingView {
         Popover::new(format!("action-editor-{}", row.id))
             .trigger(trigger)
             .open(true)
+            .when_some(date_focus, |popover, focus| popover.track_focus(&focus))
             .overlay_closable(false)
             .on_open_change(close)
-            .content(move |_, _, cx| {
-                view.update(cx, |this, cx| this.action_editor_panel(cx))
-                    .unwrap_or_else(|_| div())
-            })
+            .content(kit::layered(
+                "action-editor-layer",
+                "Owner or due date",
+                move |_, _, cx| {
+                    view.update(cx, |this, cx| this.action_editor_panel(cx))
+                        .unwrap_or_else(|_| div())
+                },
+            ))
             .into_any_element()
     }
 
@@ -567,11 +642,24 @@ impl MeetingView {
         if self.busy.is_some() {
             return;
         }
+        self.edit_status.remove(&EditTarget::Action(id.clone()));
         let (kind, subscription) = if owner {
+            let Some(meeting) = self.data.as_ref().map(|data| &data.meeting) else {
+                return;
+            };
+            let Some(action) = meeting
+                .enrichment
+                .as_ref()
+                .and_then(|result| result.actions.iter().find(|action| action.id == id))
+            else {
+                return;
+            };
+            let shown_owner = ops::ActionOwnerExpectation::capture(meeting, action);
             let state = self.state.clone();
             let picker = cx.new(|cx| {
                 let mut picker = PersonPicker::new(state, "Action owner", window, cx);
                 picker.set_existing_only();
+                picker.constrain_results();
                 picker
             });
             let action = id.clone();
@@ -603,16 +691,19 @@ impl MeetingView {
                     }
                 },
             );
-            (ActionEditorKind::Owner(picker), Some(subscription))
+            (
+                ActionEditorKind::Owner(picker, shown_owner),
+                Some(subscription),
+            )
         } else {
-            let date = cx.new(|cx| {
-                let mut date = DatePickerState::new(window, cx);
-                if let Some(due) = due {
-                    date.set_date(due, window, cx);
-                }
-                date
+            self.about_expansion.open(about::Section::Actions);
+            let field = cx.new(|cx| {
+                let mut field =
+                    DateField::single("action-due-date", "Due date", "Choose a date", window, cx);
+                field.set_date(Date::Single(due), window, cx);
+                field
             });
-            (ActionEditorKind::Due(date), None)
+            (ActionEditorKind::Due(field), None)
         };
         if self
             .overview
@@ -625,6 +716,8 @@ impl MeetingView {
         self.overview.action_editor = Some(ActionEditor {
             id,
             kind,
+            shown_due: due,
+            save_focus: cx.focus_handle(),
             _subscription: subscription,
         });
         cx.notify();
@@ -635,9 +728,9 @@ impl MeetingView {
             return div();
         };
         let id = editor.id.clone();
-        let mut panel = div().flex().flex_col().gap_2().w(rems(22.));
+        let mut panel = div().flex().flex_col().gap_2().w(rems(22.)).max_w_full();
         match &editor.kind {
-            ActionEditorKind::Owner(person) => {
+            ActionEditorKind::Owner(person, _) => {
                 panel = panel.child(person.clone()).child(
                     button(
                         "action-clear-owner",
@@ -660,15 +753,16 @@ impl MeetingView {
                     .small(),
                 );
             }
-            ActionEditorKind::Due(date) => {
-                let date = date.clone();
+            ActionEditorKind::Due(field) => {
+                let field = field.clone();
                 panel = panel
                     .child(text_line("action-due-label", Role::Label, "Due date"))
-                    .child(
-                        DatePicker::new(&date)
-                            .placeholder("Choose a date")
-                            .cleanable(true),
-                    )
+                    .child(field.clone())
+                    .children(self.edit_line(
+                        &EditTarget::Action(id.clone()),
+                        "action-due-write",
+                        cx,
+                    ))
                     .child(kit::confirm_actions(
                         button(
                             "action-cancel-due",
@@ -686,7 +780,7 @@ impl MeetingView {
                             true,
                             cx,
                             move |this, window, cx| {
-                                let due = date.read(cx).date_time().start().map(|date| date.date());
+                                let due = field.read(cx).date(cx).start();
                                 this.save_action_edit(
                                     id.clone(),
                                     ops::ActionEdit {
@@ -699,17 +793,30 @@ impl MeetingView {
                                 );
                             },
                         )
+                        .track_focus(&editor.save_focus)
                         .map(|button| kit::primary(button, false, cx)),
                         cx,
                     ));
             }
         }
-        panel
+        panel.when(
+            matches!(editor.kind, ActionEditorKind::Owner(..)),
+            |panel| {
+                panel.children(
+                    self.edit_line(
+                        &EditTarget::Action(editor.id.clone()),
+                        "action-owner-write",
+                        cx,
+                    )
+                    .map(|line| line.debug_selector(|| "action-owner-write".into())),
+                )
+            },
+        )
     }
 
     /// Closes the action editor and gives focus back to the options button
     /// it opened from.
-    fn close_action_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_action_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overview.action_editor.take().is_none() {
             return;
         }
@@ -722,11 +829,32 @@ impl MeetingView {
     fn save_action_edit(
         &mut self,
         action: String,
-        edit: ops::ActionEdit,
+        mut edit: ops::ActionEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_action_editor(window, cx);
+        let due_editor = |view: &MeetingView, cx: &App| {
+            let editor = view.overview.action_editor.as_ref()?;
+            let ActionEditorKind::Due(field) = &editor.kind else {
+                return None;
+            };
+            Some((
+                field.entity_id(),
+                field.read(cx).date(cx).start(),
+                editor.shown_due,
+            ))
+        };
+        let saved_editor = self
+            .overview
+            .action_editor
+            .as_ref()
+            .filter(|editor| editor.id == action);
+        let saving_focus = saved_editor.map(|editor| editor.save_focus.clone());
+        let saving_date = due_editor(self, cx);
+        edit.expected_due = saving_date.map(|(_, _, shown)| shown);
+        if let Some(ActionEditorKind::Owner(_, shown)) = saved_editor.map(|editor| &editor.kind) {
+            edit.expected_owner = Some(shown.clone());
+        }
         let id = self.meeting_id.clone();
         self.run_write_then(
             EditTarget::Action(action.clone()),
@@ -738,8 +866,19 @@ impl MeetingView {
                     ops::edit_action(tx, index, &id, &action, edit)
                 })
             },
-            |_, result, _, _| match result {
-                Ok(_) => Notice::Info("Action updated.".into()),
+            move |view, result, window, cx| match result {
+                Ok(_) => {
+                    if view
+                        .overview
+                        .action_editor
+                        .as_ref()
+                        .is_some_and(|editor| Some(&editor.save_focus) == saving_focus.as_ref())
+                        && due_editor(view, cx) == saving_date
+                    {
+                        view.close_action_editor(window, cx);
+                    }
+                    Notice::Info("Action updated.".into())
+                }
                 Err(error) => Notice::Error(failure_text(
                     "Couldn't update the action.",
                     &meeting_user_text(&error),
@@ -751,6 +890,7 @@ impl MeetingView {
 
     fn action_checkbox(&self, row: &ActionRow, cx: &Context<Self>) -> Checkbox {
         let id = row.id.clone();
+        let shown = row.status_version;
         let pending = self
             .busy
             .as_ref()
@@ -768,7 +908,7 @@ impl MeetingView {
                 } else {
                     ActionStatus::Open
                 };
-                this.set_action_status(id.clone(), status, window, cx);
+                this.set_action_status(id.clone(), shown, status, window, cx);
             }))
     }
 
@@ -785,6 +925,10 @@ impl MeetingView {
             .gap_1()
             .child(
                 div()
+                    .debug_selector(move || format!("action-body-{ix}"))
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
                     .id(("action-text", ix))
                     .spoken(Role::Label, spoken)
                     .text_role(TextRole::Reading)
@@ -803,11 +947,19 @@ impl MeetingView {
             .when(row.dropped, |el| {
                 el.child(kit::badge(kit::BadgeTone::Outline, "Dropped", cx))
             })
-            .children(self.edit_line(
-                &EditTarget::Action(row.id.clone()),
-                ("action-status", ix),
-                cx,
-            ))
+            .when(
+                self.overview
+                    .action_editor
+                    .as_ref()
+                    .is_none_or(|editor| editor.id != row.id),
+                |el| {
+                    el.children(self.edit_line(
+                        &EditTarget::Action(row.id.clone()),
+                        ("action-status", ix),
+                        cx,
+                    ))
+                },
+            )
     }
 }
 
@@ -822,114 +974,33 @@ fn timestamp(id: impl Into<ElementId>, at: f64, cx: &Context<MeetingView>) -> Bu
     .link()
     .small()
     .map(tabular)
-    .accessibility_label(format!("Show in transcript at {}", spoken_position(at)))
+    .tooltip(format!("Show in transcript at {}", spoken_position(at)))
 }
 
-fn speakers(data: &MeetingData, cx: &App) -> Option<Div> {
-    if data.speakers.is_empty() {
-        return None;
-    }
-    let mut ordered: Vec<_> = data.speakers.iter().collect();
-    ordered.sort_by(|a, b| b.talk_s.total_cmp(&a.talk_s));
-    let total: f64 = data
-        .speakers
-        .iter()
-        .chain(&data.speakers_without_evidence)
-        .map(|speaker| speaker.talk_s.max(0.))
-        .sum();
-    let items = ordered.into_iter().enumerate().map(|(ix, speaker)| {
-        let share = if total > 0. {
-            speaker.talk_s.max(0.) / total
-        } else {
-            0.
-        };
-        let unnamed = matches!(speaker.assignment, Assignment::None | Assignment::Suggested);
-        let talk = speech_length(speaker.talk_s, true);
-        let percent = percent((share * 100.).round() as u8);
-        let state = if unnamed { ", needs a name" } else { "" };
-        div()
-            .id(("overview-speaker", ix))
-            .spoken(
-                Role::ListItem,
-                format!(
-                    "{}{state}, {talk} of speech, {percent} of all speech",
-                    speaker.label
-                ),
-            )
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(speaker.label.clone())
-                    .when(unnamed, |el| el.child(attention_badge("Needs a name", cx)))
-                    .child(
-                        div()
-                            .text_role(TextRole::Caption)
-                            .child(speech_length(speaker.talk_s, false)),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(SPEAKER_BAR_HEIGHT)
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(share as f32))
-                            .rounded_full()
-                            .bg(cx.theme().muted_foreground),
-                    ),
-            )
-    });
-    Some(
-        kit::stack()
-            .child(crate::ui::heading("overview-speakers", "Speakers"))
-            .child(
-                kit::stack()
-                    .id("overview-speaker-list")
-                    .role(Role::List)
-                    .aria_label("Speakers by talk time")
-                    .children(items),
-            ),
-    )
-}
-
-fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
+pub(super) fn topics(result: &Enrichment, cx: &App) -> Option<Div> {
     if result.topics.is_empty() {
         return None;
     }
     Some(
-        kit::stack()
-            .child(crate::ui::heading("overview-topics", "Topics"))
-            .child(
-                div()
-                    .id("overview-topic-list")
-                    .role(Role::List)
-                    .aria_label("Topics list")
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(result.topics.iter().enumerate().map(|(ix, topic)| {
-                        kit::tag_chip(topic.clone(), cx)
-                            .id(("overview-topic", ix))
-                            .spoken(Role::ListItem, topic.clone())
-                    })),
-            ),
+        kit::stack().child(
+            div()
+                .id("overview-topic-list")
+                .role(Role::List)
+                .aria_label("Topics list")
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(result.topics.iter().enumerate().map(|(ix, topic)| {
+                    kit::tag_chip(topic.clone(), cx)
+                        .id(("overview-topic", ix))
+                        .spoken(Role::ListItem, topic.clone())
+                })),
+        ),
     )
 }
 
 fn attention_badge(label: &str, cx: &App) -> Div {
-    let warning = cx.theme().warning;
-    kit::badge(kit::BadgeTone::Outline, label.to_owned(), cx)
-        .border_color(warning)
-        .text_color(warning)
+    kit::badge(kit::BadgeTone::Attention, label.to_owned(), cx)
 }
 
 #[cfg(test)]
@@ -961,6 +1032,225 @@ mod tests {
     }
 
     #[gpui::test]
+    fn summary_credit_and_header_actions_fit_in_about(cx: &mut TestAppContext) {
+        use super::super::tests::{
+            meeting_control_bounds, meeting_test_shell, reply, synthetic_cli,
+        };
+        use crate::views::person_picker::fixtures;
+        use broscribe_core::config::ReadingSize;
+
+        let dir = tempfile::tempdir().unwrap();
+        reply(
+            dir.path(),
+            json!({"providers": [{
+                "id": "synthetic",
+                "name": "Local notes model for the synthetic telescope observatory planning team",
+                "purpose": "llm",
+                "location": "local",
+                "enabled": true,
+                "consented": true
+            }]}),
+        );
+        let (app, lib, fixture) =
+            fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let mut enrichment = result();
+        enrichment.stale = false;
+        enrichment.instructions = None;
+        let expected = crate::ui::format::local_date_time(&enrichment.created_at);
+        lib.write(|tx| {
+            let mut meeting = lib.load_meeting(&fixture.meeting)?;
+            meeting.enrichment = Some(enrichment);
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        app.update(cx, |state, cx| state.open_meeting(fixture.meeting, cx));
+        let size = gpui::size(1440_u32.into(), 900_u32.into());
+        let (shell, window) = meeting_test_shell(cx, app.clone(), size);
+        let view = shell.read_with(cx, |shell, _| shell.meeting_view().unwrap().clone());
+        let mut visual = VisualTestContext::from_window(window, cx);
+        for reading_size in [ReadingSize::Standard, ReadingSize::Largest] {
+            app.update(&mut visual, |state, cx| {
+                let mut config = state.config().clone();
+                config.appearance.reading_size = reading_size;
+                state.set_config(config, cx);
+            });
+            visual.run_until_parked();
+            draw(&mut visual);
+            visual.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.focus_about(super::super::about::Section::Summary, window, cx);
+                });
+            });
+            draw(&mut visual);
+            let heading = meeting_control_bounds(&mut visual, "about-summary");
+            let copy = meeting_control_bounds(&mut visual, "overview-copy");
+            let regenerate = meeting_control_bounds(&mut visual, "regenerate");
+            let card = visual.debug_bounds("summary-reading").unwrap();
+            let credit = visual.debug_bounds("enrichment-credit").unwrap();
+            assert!(
+                copy.right() <= regenerate.left(),
+                "{copy:?}, {regenerate:?}"
+            );
+            assert!(
+                regenerate.right() <= card.right(),
+                "{regenerate:?}, {card:?}"
+            );
+            assert!(
+                regenerate.bottom() <= card.top(),
+                "{regenerate:?}, {card:?}"
+            );
+            if reading_size == ReadingSize::Standard {
+                assert!(heading.right() <= copy.left(), "{heading:?}, {copy:?}");
+                assert!(heading.top() <= copy.center().y && copy.center().y <= heading.bottom());
+            } else {
+                assert!(heading.bottom() <= copy.top(), "{heading:?}, {copy:?}");
+            }
+            visual.update(|window, _| {
+                let texts = gpui::base::test_support::texts(window);
+                let text = texts
+                    .iter()
+                    .find(|text| text.text().starts_with("AI summary · Local notes model"))
+                    .expect("full visible summary credit");
+                assert!(text.text().ends_with(&expected), "{text:?}");
+                assert!(card.left() < credit.left() && credit.right() < card.right());
+                assert!(
+                    text.bounds().left() >= credit.left()
+                        && text.bounds().right() <= credit.right(),
+                    "{text:?} in {credit:?}"
+                );
+                if reading_size == ReadingSize::Standard {
+                    assert!(text.bounds().size.height > window.rem_size(), "{text:?}");
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn long_decisions_and_actions_wrap_inside_about_at_both_sizes(cx: &mut TestAppContext) {
+        use super::super::{about::Section, tests::open_edited};
+
+        let (handle, _, _, _, _dir) = open_edited(cx, |meeting, _| {
+            let mut enrichment = result();
+            let sentence =
+                "Send the updated schedule and confirm the crew’s availability for each shift. ";
+            enrichment.decisions[0].text = sentence.repeat(4);
+            enrichment.actions[0].text = sentence.repeat(4);
+            meeting.enrichment = Some(enrichment);
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
+        for rem in [gpui::Pixels::from(16_u32), gpui::Pixels::from(32_u32)] {
+            visual.update(|window, _| window.set_rem_size(rem));
+            draw(&mut visual);
+            for (section, id) in [
+                (Section::Decisions, "decision-body-0"),
+                (Section::Actions, "action-body-0"),
+            ] {
+                handle
+                    .update(&mut visual, |view, window, cx| {
+                        view.focus_about(section, window, cx);
+                    })
+                    .unwrap();
+                draw(&mut visual);
+                let card = visual.debug_bounds("meeting-about").unwrap();
+                let body = visual.debug_bounds(id).unwrap();
+                assert!(card.right() <= 1440_u32.into(), "{card:?}");
+                assert!(
+                    body.left() >= card.left() && body.right() <= card.right(),
+                    "{id} {body:?}, {card:?}"
+                );
+                assert!(body.size.height > rem * 1.375, "{id} {body:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn about_decision_rules_are_separated_at_capture_size(cx: &mut TestAppContext) {
+        use super::super::{about::Section, tests::meeting_control_bounds};
+
+        let (handle, _, _, _, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
+            meeting.enrichment = Some(result());
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
+        for rem in [gpui::Pixels::from(16_u32), gpui::Pixels::from(32_u32)] {
+            visual.update(|window, _| window.set_rem_size(rem));
+            draw(&mut visual);
+            handle
+                .update(&mut visual, |view, window, cx| {
+                    view.focus_about(Section::Decisions, window, cx);
+                })
+                .unwrap();
+            draw(&mut visual);
+            let first = meeting_control_bounds(&mut visual, "decision-at-0");
+            let second = visual.debug_bounds("decision-body-1").unwrap();
+            assert!(
+                second.top() - first.bottom() >= kit::SPACE_3.to_pixels(rem),
+                "{first:?}, {second:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn stacked_action_sort_shows_fields_and_reverses_the_visible_direction(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::{about::Section, tests::meeting_control_bounds};
+
+        let (handle, _, _, _, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
+            meeting.enrichment = Some(result());
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
+        visual.update(|window, _| window.set_rem_size(gpui::Pixels::from(32_u32)));
+        draw(&mut visual);
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.focus_about(Section::Actions, window, cx);
+            })
+            .unwrap();
+        let tree = visual.update(draw_and_read);
+        tree.find("actions-list");
+        let card = visual.debug_bounds("meeting-about").unwrap();
+        for (id, label) in [("sort-action-owner", "Owner"), ("sort-action-due", "Due")] {
+            tree.assert_button_label(id, label);
+            let button = meeting_control_bounds(&mut visual, id);
+            assert!(button.left() >= card.left() && button.right() <= card.right());
+            visual.update(|window, _| {
+                assert!(
+                    gpui::base::test_support::texts(window).iter().any(|text| {
+                        text.text() == label
+                            && text.visible()
+                            && button.contains(&text.bounds().center())
+                    }),
+                    "missing visible {label} in {button:?}"
+                );
+            });
+        }
+        for (id, direction) in [
+            ("sort-action-owner", "A to Z"),
+            ("sort-action-owner", "Z to A"),
+            ("sort-action-due", "Soonest first"),
+            ("sort-action-due", "Latest first"),
+        ] {
+            click(&mut visual, id, Role::Button);
+            let tree = visual.update(draw_and_read);
+            assert!(
+                tree.read(tree.find("action-sort-direction"))
+                    .1
+                    .starts_with(direction)
+            );
+            visual.update(|window, _| {
+                assert!(
+                    gpui::base::test_support::texts(window)
+                        .iter()
+                        .any(|text| text.visible() && text.text().starts_with(direction))
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn overview_reading_order_markdown_credit_and_copy(cx: &mut TestAppContext) {
         let (handle, _, lib, fixture, dir) = super::super::tests::open_edited(cx, |meeting, _| {
             meeting.enrichment = Some(result());
@@ -971,6 +1261,8 @@ mod tests {
                 window.resize(gpui::size(px(1200.), px(1140.)));
                 gpui::init(cx);
                 view.set_tab(MeetingTab::Overview, cx);
+                view.about_expansion
+                    .open(super::super::about::Section::Topics);
             })
             .unwrap();
         cx.run_until_parked();
@@ -978,7 +1270,7 @@ mod tests {
         draw(&mut visual);
         let named = handle
             .update(&mut visual, |view, window, cx| {
-                while_building(|| view.enrichment(view.data.as_ref().unwrap(), window, cx)).1
+                while_building(|| view.about_card(window, cx)).1
             })
             .unwrap();
         assert_distinct(&named, &["action-owner-*", "action-due-*"]);
@@ -1000,11 +1292,11 @@ mod tests {
 
         let tree = visual.update(draw_and_read);
         let outline = [
-            "overview-speakers",
-            "overview-summary",
-            "overview-decisions",
-            "overview-actions",
-            "overview-topics",
+            "about-summary",
+            "about-decisions",
+            "about-actions",
+            "about-topics",
+            "about-speakers",
         ];
         assert!(
             outline
@@ -1012,14 +1304,16 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0] < pair[1])
         );
-        assert!(tree.find("overview-summary") < tree.find("summary-h-0-0"));
+        assert!(tree.all("overview-summary").is_empty());
+        assert!(tree.find("about-summary") < tree.find("summary-h-0-0"));
         assert_eq!(
             tree.read(tree.find("summary-ai-note")),
             ("Label", crate::views::generate::AI_RESULT_NOTE)
         );
         assert_eq!(tree.all("summary-stale").len(), 1);
-        assert!(tree.find("enrichment-credit") < tree.find("summary-stale"));
         assert!(tree.find("summary-stale") < tree.find("summary-h-0-0"));
+        assert!(tree.find("summary-h-0-0") < tree.find("enrichment-credit"));
+        assert!(tree.find("enrichment-credit") < tree.find("summary-ai-note"));
         assert!(
             tree.read(tree.find("enrichment-credit"))
                 .1
@@ -1036,7 +1330,7 @@ mod tests {
         click(&mut visual, "credit-instructions", Role::Link);
         let tree = visual.update(draw_and_read);
         assert_eq!(
-            tree.read(tree.find("credit-instructions-text")),
+            tree.read(tree.find("credit-instructions-words")),
             ("Label", "Use synthetic examples.")
         );
         visual.simulate_keystrokes("escape");
@@ -1065,6 +1359,300 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn meeting_status_refuses_a_stale_control(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        let shown = (&result().actions[0]).into();
+        ops::with_index(&lib, |tx, index| {
+            ops::set_action_status(tx, index, &fixture.meeting, "a1", ActionStatus::Dropped)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| {
+                view.set_action_status("a1".into(), shown, ActionStatus::Done, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(
+            meeting.enrichment.unwrap().actions[0].status,
+            ActionStatus::Dropped
+        );
+        handle
+            .update(cx, |view, _, _| {
+                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("This action item changed")));
+                assert!(view.undo_edits.is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn meeting_due_editor_keeps_its_date_after_a_refusal(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        let due = chrono::NaiveDate::from_ymd_opt(2027, 1, 23).unwrap();
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), false, Some(due), window, cx);
+            })
+            .unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&fixture.meeting)?;
+            meeting.enrichment.as_mut().unwrap().actions.clear();
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| {
+                view.save_action_edit(
+                    "a1".into(),
+                    ops::ActionEdit {
+                        due: Some(due),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |view, _, cx| {
+                let editor = view
+                    .overview
+                    .action_editor
+                    .as_ref()
+                    .expect("retain the draft");
+                let ActionEditorKind::Due(field) = &editor.kind else {
+                    panic!("due date editor")
+                };
+                assert_eq!(field.read(cx).date(cx).start(), Some(due));
+                assert!(matches!(view.last_notice(), Some(Notice::Error(_))));
+                let data = view.data.as_ref().unwrap();
+                assert!(view.overview_actions(data, true, cx).is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn r65_app_due_editor_refuses_to_replace_a_newer_deadline(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        let old = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+        let newer = old.succ_opt().unwrap();
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), false, Some(old), window, cx);
+            })
+            .unwrap();
+        ops::with_index(&lib, |tx, index| {
+            ops::edit_action(
+                tx,
+                index,
+                &fixture.meeting,
+                "a1",
+                ops::ActionEdit {
+                    due: Some(newer),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        handle
+            .update(cx, |view, window, cx| {
+                view.save_action_edit(
+                    "a1".into(),
+                    ops::ActionEdit {
+                        clear_due: true,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.enrichment.unwrap().actions[0].due, Some(newer));
+        handle.update(cx, |view, _, _| {
+            assert!(view.overview.action_editor.is_some());
+            assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("due date changed")));
+        }).unwrap();
+    }
+
+    #[gpui::test]
+    fn r67_largest_owner_picker_preserves_newly_named_speaker_and_fits(cx: &mut TestAppContext) {
+        use super::super::tests::meeting_control_bounds;
+        let speaker = broscribe_core::SpeakerId::new(1).unwrap();
+        let (view, visual, _, lib, fixture, _dir) =
+            super::super::tests::open_edited_rooted(cx, |meeting, _| {
+                meeting.speaker_mut(speaker).unwrap().person_id = None;
+                let mut enrichment = result();
+                enrichment.actions[0].owner_speaker = Some(speaker);
+                meeting.enrichment = Some(enrichment);
+            });
+        lib.write(|tx| {
+            for i in 0..10 {
+                tx.save_person(&broscribe_core::schema::Person::new(
+                    broscribe_core::PersonId::random(),
+                    format!("Synthetic sample {i}"),
+                ))?;
+            }
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Overview, cx);
+            let actions = super::super::about::Section::Actions;
+            view.reveal_about(actions);
+            view.focus_about(actions, window, cx);
+            view.open_action_editor("a1".into(), true, None, window, cx);
+        });
+        visual.run_until_parked();
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                speaker,
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        for edit in [
+            ops::ActionEdit {
+                clear_owner: true,
+                ..Default::default()
+            },
+            ops::ActionEdit {
+                owner: Some(fixture.ana.clone()),
+                ..Default::default()
+            },
+        ] {
+            view.update_in(visual, |view, window, cx| {
+                view.save_action_edit("a1".into(), edit, window, cx);
+            });
+            visual.run_until_parked();
+            let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+            assert_eq!(
+                meeting.enrichment.unwrap().actions[0].owner_speaker,
+                Some(speaker)
+            );
+            view.read_with(visual, |view, _| {
+                assert!(view.overview.action_editor.is_some());
+                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("owner changed")));
+            });
+        }
+        draw(visual);
+        let clear = meeting_control_bounds(visual, "action-clear-owner");
+        let refusal = visual
+            .debug_bounds("action-owner-write")
+            .expect("stale refusal bounds");
+        for bounds in [clear, refusal] {
+            assert!(
+                bounds.top() >= 0_u32.into() && bounds.bottom() <= 900_u32.into(),
+                "{bounds:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn r66_stale_owner_picker_preserves_newer_assignment(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        handle
+            .update(cx, |view, window, cx| {
+                gpui::init(cx);
+                view.open_action_editor("a1".into(), true, None, window, cx);
+            })
+            .unwrap();
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&fixture.meeting)?;
+            meeting.enrichment.as_mut().unwrap().actions[0].owner_name =
+                Some("Synthetic Alex".into());
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        for edit in [
+            ops::ActionEdit {
+                clear_owner: true,
+                ..Default::default()
+            },
+            ops::ActionEdit {
+                owner: Some(fixture.ana.clone()),
+                ..Default::default()
+            },
+        ] {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.save_action_edit("a1".into(), edit, window, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+            assert_eq!(
+                meeting.enrichment.unwrap().actions[0].owner_name.as_deref(),
+                Some("Synthetic Alex")
+            );
+            handle.update(cx, |view, _, _| {
+                assert!(view.overview.action_editor.is_some());
+                assert!(matches!(view.last_notice(), Some(Notice::Error(words)) if words.contains("owner changed")));
+            }).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn r65_app_due_calendar_has_named_keyboard_controls(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) =
+            super::super::tests::open_edited(cx, |meeting, _| meeting.enrichment = Some(result()));
+        cx.simulate_window_resize(handle.into(), crate::ui::windows::px_size((2200., 1800.)));
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        let old = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                gpui::init(cx);
+                view.set_tab(MeetingTab::Overview, cx);
+                view.open_action_editor("a1".into(), false, Some(old), window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let enter = |visual: &mut VisualTestContext| {
+            visual.simulate_keystrokes("enter");
+            visual.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+        };
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("action-due-date-button")),
+            ("Button", "Due date, Saturday 1 January 2000"),
+        );
+        enter(&mut visual);
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("action-due-date-next")),
+            ("Button", "Next month"),
+        );
+        assert_eq!(
+            tree.read(tree.find("action-due-date-day-2000-01-01")),
+            ("Button", "Saturday 1 January 2000, chosen"),
+        );
+        visual.simulate_keystrokes("right");
+        draw(&mut visual);
+        enter(&mut visual);
+        click(&mut visual, "action-save-due", Role::Button);
+        visual.run_until_parked();
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.enrichment.unwrap().actions[0].due, old.succ_opt());
+    }
+
     /// ACC-24: the action editor (owner or due date) closes on Escape and on
     /// Cancel, and focus goes back to the action's options button.
     #[gpui::test]
@@ -1072,7 +1660,7 @@ mod tests {
         let (handle, _, _, _, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
             meeting.enrichment = Some(result());
         });
-        cx.simulate_window_resize(handle.into(), gpui::size(px(1180.), px(1300.)));
+        cx.simulate_window_resize(handle.into(), gpui::size(px(2200.), px(1800.)));
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         handle
             .update(&mut visual, |view, _, cx| {
@@ -1129,12 +1717,130 @@ mod tests {
         closed_on_opener(&mut visual);
     }
 
+    /// Round 16 (focus part 6): an action's options are one named menu
+    /// from its options button or a right click on the action, counted
+    /// from 0 with a separator between its groups.
+    #[gpui::test]
+    fn r16_action_options_menu_is_named_from_its_button_and_a_right_click(cx: &mut TestAppContext) {
+        let (handle, _, _, _, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
+            meeting.enrichment = Some(result());
+        });
+        cx.simulate_window_resize(handle.into(), gpui::size(px(2200.), px(1800.)));
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        handle
+            .update(&mut visual, |view, _, cx| {
+                gpui::init(cx);
+                view.set_tab(MeetingTab::Overview, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        draw(&mut visual);
+        let assert_open = |visual: &mut VisualTestContext, how: &str| {
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.assert_menu("Options for Draft the plan"),
+                [
+                    "Mark as done",
+                    "Change owner…",
+                    "Change due date…",
+                    "Show in transcript at 0:10",
+                    "Drop"
+                ],
+                "{how}"
+            );
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|node| node.role == "Splitter")
+                    .count(),
+                1,
+                "{how}: {tree:?}"
+            );
+        };
+        click(&mut visual, "action-menu-a1", Role::Button);
+        assert_open(&mut visual, "its options button");
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        let text = visual
+            .debug_bounds("action-body-0")
+            .expect("the first action's text");
+        visual.simulate_event(gpui::MouseDownEvent {
+            position: text.center(),
+            button: gpui::MouseButton::Right,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        visual.simulate_event(gpui::MouseUpEvent {
+            position: text.center(),
+            button: gpui::MouseButton::Right,
+            modifiers: gpui::Modifiers::none(),
+            click_count: 1,
+        });
+        visual.run_until_parked();
+        assert_open(&mut visual, "a right click");
+    }
+
+    #[gpui::test]
+    fn r17_action_options_accept_both_context_menu_keys(cx: &mut TestAppContext) {
+        let host = broscribe_platform::HostPlatform::Windows;
+        cx.update(|cx| {
+            let keys = crate::ui::keymap::key_bindings_for(host, cx);
+            cx.bind_keys(keys);
+        });
+        let (handle, _, _, _, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
+            meeting.enrichment = Some(result());
+        });
+        cx.simulate_window_resize(handle.into(), gpui::size(2200_u32.into(), 1800_u32.into()));
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        handle
+            .update(&mut visual, |view, _, cx| {
+                gpui::init(cx);
+                view.set_tab(MeetingTab::Overview, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        draw(&mut visual);
+        let assert_open = |visual: &mut VisualTestContext, how: &str| {
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.assert_menu("Options for Draft the plan"),
+                [
+                    "Mark as done",
+                    "Change owner…",
+                    "Change due date…",
+                    "Show in transcript at 0:10",
+                    "Drop"
+                ],
+                "{how}"
+            );
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|node| node.role == "Splitter")
+                    .count(),
+                1,
+                "{how}: {tree:?}"
+            );
+        };
+        click(&mut visual, "action-menu-a1", Role::Button);
+        assert_open(&mut visual, "its options button");
+        visual.simulate_keystrokes("escape");
+        draw(&mut visual);
+        for key in ["shift-f10", "menu"] {
+            visual.simulate_keystrokes(key);
+            assert_open(&mut visual, key);
+            visual.simulate_keystrokes("escape");
+            draw(&mut visual);
+        }
+    }
+
     #[gpui::test]
     fn overview_table_sort_checkbox_dates_and_timestamp_jumps(cx: &mut TestAppContext) {
         let (handle, _, lib, fixture, _dir) = super::super::tests::open_edited(cx, |meeting, _| {
             meeting.enrichment = Some(result());
         });
-        cx.simulate_window_resize(handle.into(), gpui::size(px(1180.), px(1300.)));
+        cx.simulate_window_resize(handle.into(), gpui::size(px(2100.), px(1650.)));
         let mut visual = VisualTestContext::from_window(handle.into(), cx);
         handle
             .update(&mut visual, |view, _, cx| {
@@ -1274,6 +1980,10 @@ mod tests {
         draw(&mut visual);
         assert_eq!(checked(&mut visual, "action-done-a1"), Some(false));
 
+        let tree = visual.update(draw_and_read);
+        let timestamp = &tree.nodes[tree.find("decision-at-0")];
+        assert_eq!(timestamp.name, "0:00");
+        assert_eq!(timestamp.description, "Show in transcript at 0 seconds");
         click(&mut visual, "decision-at-0", Role::Link);
         let assert_jump = |visual: &mut VisualTestContext, index: usize| {
             handle
@@ -1294,9 +2004,11 @@ mod tests {
             })
             .unwrap();
         let tree = visual.update(draw_and_read);
+        let timestamp = tree.find("action-at-1");
+        assert_eq!(tree.read(timestamp), ("Link", "0:10"));
         assert_eq!(
-            tree.read(tree.find("action-at-1")),
-            ("Link", "Show in transcript at 10 seconds")
+            tree.nodes[timestamp].description,
+            "Show in transcript at 10 seconds"
         );
         click(&mut visual, "action-at-1", Role::Link);
         assert_jump(&mut visual, 1);
@@ -1319,14 +2031,13 @@ mod tests {
         visual.run_until_parked();
         let tree = visual.update(draw_and_read);
         assert_eq!(
-            tree.read(tree.find("overview-speaker-list")),
-            ("List", "Speakers by talk time")
+            tree.read(tree.find("speaker-list")),
+            ("List", "Meeting speakers")
         );
-        let longest = tree.read(tree.find("overview-speaker-0")).1;
-        assert!(longest.starts_with("Speaker 2, needs a name"), "{longest}");
-        assert!(longest.ends_with("75% of all speech"), "{longest}");
+        assert!(tree.find("speaker-talk-2") < tree.find("speaker-talk-1"));
+        assert!(tree.read(tree.find("speaker-talk-2")).1.contains("minute"));
         assert!(tree.all("enrichment-credit").is_empty());
-        assert!(tree.all("overview-topics").is_empty());
+        assert!(tree.all("overview-topic-list").is_empty());
         lib.write(|tx| {
             let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
             meeting.enrichment = Some(Enrichment {
@@ -1340,6 +2051,13 @@ mod tests {
             .update(&mut visual, |view, window, cx| view.reload(window, cx))
             .unwrap();
         visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.about_expansion
+                    .open(super::super::about::Section::Topics);
+                cx.notify();
+            })
+            .unwrap();
         let tree = visual.update(draw_and_read);
         assert_eq!(
             tree.read(tree.find("summary-no-text")),
@@ -1368,15 +2086,87 @@ mod tests {
                 window.draw(cx).clear(cx);
             });
             let width = visual.debug_bounds("summary-reading").unwrap().size.width;
-            assert_eq!(width, px(rem * READING_MEASURE));
+            let card = visual.debug_bounds("meeting-about").unwrap().size.width;
+            assert!(width <= px(rem * READING_MEASURE));
+            assert!(width < card && width > px(rem * 10.));
         }
         visual.simulate_resize(gpui::size(px(550.), px(1000.)));
         visual.run_until_parked();
         draw(&mut visual);
+        handle
+            .update(&mut visual, |view, _, cx| {
+                view.reveal_about(super::super::about::Section::Summary);
+                cx.notify();
+            })
+            .unwrap();
         let tree = visual.update(draw_and_read);
         assert_eq!(
             tree.read(tree.find("actions-list")),
             ("List", "Action items list")
         );
+    }
+    #[gpui::test]
+    fn about_tab_reveals_controls_inside_a_summary_taller_than_the_viewport(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::about::Section;
+        use broscribe_core::config::ReadingSize;
+
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            let (view, visual, _, _, _, _dir) = super::super::tests::open_edited_rooted(
+                cx,
+                |meeting, _| {
+                    let mut enrichment = result();
+                    enrichment.stale = false;
+                    enrichment.summary = (0..20)
+                        .map(|n| format!("Paragraph {n}. The synthetic team agreed on the next steps for the observatory volunteers and telescope stations."))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    // Instructions long enough to scroll their popover.
+                    enrichment.instructions = Some(
+                        (0..12)
+                            .map(|n| format!("Synthetic instruction {n}: keep the observatory rota in plain words."))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                    meeting.enrichment = Some(enrichment);
+                },
+            );
+            crate::ui::kit::use_text_size(visual, size);
+            view.update_in(visual, |view, window, cx| {
+                view.about_expansion.expand_all();
+                view.focus_about(Section::Summary, window, cx);
+            });
+            let stacked = view.read_with(visual, |view, _| view.stacked);
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("About at {size:?}"),
+                if stacked {
+                    "meeting-about-focus-item"
+                } else {
+                    "enrichment-content"
+                },
+                &["custom instructions"],
+            );
+            // The templates section is laid out in the card, not scrolled.
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("Templates in About at {size:?}"),
+                "templates-content",
+                &["Edit templates"],
+            );
+            // The credit's instructions open in a popover whose text scrolls.
+            assert!(crate::ui::kit::tab_to(visual, "custom instructions"));
+            visual.simulate_keystrokes("enter");
+            visual.run_until_parked();
+            assert!(crate::ui::kit::assert_text_region(
+                visual,
+                &format!("Credit instructions at {size:?}"),
+                "credit-instructions-text",
+                "Custom instructions",
+            ));
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+        }
     }
 }

@@ -39,7 +39,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -79,9 +79,7 @@ pub(crate) fn sample(seconds: f64) -> u64 {
     (seconds.max(0.0) * f64::from(RATE)).round() as u64
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use crate::daemon::lock;
 
 fn capture_track(track: Track) -> CaptureTrack {
     match track {
@@ -191,6 +189,8 @@ struct Progress {
     busy_ms: Arc<AtomicU64>,
     /// The worker reported `ready`.
     ready: Arc<AtomicBool>,
+    /// The worker reported itself terminally unavailable, and why (first wins).
+    unavailable: Arc<OnceLock<WorkerProblem>>,
 }
 
 impl Progress {
@@ -202,6 +202,7 @@ impl Progress {
             pending_ms: Arc::new(AtomicU64::new(0)),
             busy_ms: Arc::new(AtomicU64::new(0)),
             ready: Arc::new(AtomicBool::new(false)),
+            unavailable: Arc::new(OnceLock::new()),
         }
     }
 
@@ -231,6 +232,8 @@ enum Ended {
     /// It exited successfully on its own: the session's audio is all
     /// analysed, or its journal is gone. Nothing to restart.
     Finished,
+    /// It reported itself terminally unavailable: never restarted for this stretch.
+    Unavailable(WorkerProblem),
     Failed(WorkerProblem),
 }
 
@@ -422,6 +425,9 @@ impl LivePreview {
             SpeakersEvent::Warning { message } => {
                 tracing::warn!("live speakers: {message}");
             }
+            SpeakersEvent::Unavailable { reason } => {
+                let _ = progress.unavailable.set(reason);
+            }
         }
     }
 
@@ -545,6 +551,14 @@ impl LivePreview {
                 Ended::Stopped => return Run::Stopped,
                 Ended::Disabled => return Run::Disabled,
                 Ended::Finished => return Run::Finished,
+                Ended::Unavailable(reason) => {
+                    tracing::warn!(
+                        ?reason,
+                        "live speakers worker cannot run; not restarting it for this session"
+                    );
+                    self.set_identity(LiveIdentityStatus::Unavailable { reason }, epoch);
+                    return Run::GaveUp;
+                }
                 Ended::Failed(reason) => reason,
             };
             if stop.is_triggered() {
@@ -655,6 +669,8 @@ impl LivePreview {
                         // of life; after it, any valid line.
                         match SpeakersEvent::parse(&line) {
                             Ok(event) => {
+                                let unavailable =
+                                    matches!(event, SpeakersEvent::Unavailable { .. });
                                 if progress.is_ready()
                                     || matches!(
                                         event,
@@ -664,6 +680,9 @@ impl LivePreview {
                                     progress.last_line.store(progress.now(), Ordering::SeqCst);
                                 }
                                 preview.on_event(event, epoch, &progress);
+                                if unavailable {
+                                    return;
+                                }
                             }
                             Err(e) => tracing::warn!("live speakers: {e}"),
                         }
@@ -718,6 +737,10 @@ impl LivePreview {
                 break Ended::Disabled;
             }
             let p = &w.progress;
+            if let Some(&reason) = p.unavailable.get() {
+                let _ = w.child.kill();
+                break Ended::Unavailable(reason);
+            }
             let now = p.now();
             if !p.is_ready() && now > load_ms {
                 tracing::warn!(
@@ -754,14 +777,20 @@ impl LivePreview {
         // Close stdin (the writer ends), reap the child, join the threads:
         // nothing of this worker is published after this returns.
         *lock(&self.input) = None;
-        let ready = w.progress.is_ready();
+        let progress = w.progress.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = w.child.wait();
             let _ = w.writer.join();
             let _ = w.reader.join();
         })
         .await;
-        (ended, ready)
+        // A worker that said it cannot run is terminal, whichever way its end
+        // was noticed first (exit, kill, or the line read after the exit).
+        let ended = match (ended, progress.unavailable.get()) {
+            (Ended::Failed(_), Some(&reason)) => Ended::Unavailable(reason),
+            (ended, _) => ended,
+        };
+        (ended, progress.is_ready())
     }
 
     /// End of stdin asks the worker to exit; kills it if it does not
@@ -778,10 +807,12 @@ impl LivePreview {
 
 /// `record.live`: the snapshot of the active session's preview; another
 /// session (or none) is `stale_session`.
-pub fn snapshot_for(preview: Option<&LivePreview>, session_id: &str) -> Result<Value, IpcError> {
+pub fn snapshot_for(
+    preview: Option<&LivePreview>,
+    session_id: &str,
+) -> Result<LiveSnapshot, IpcError> {
     match preview.filter(|p| p.session_id == session_id) {
-        Some(p) => serde_json::to_value(p.snapshot())
-            .map_err(|e| IpcError::new("internal", format!("serializing live preview: {e}"))),
+        Some(p) => Ok(p.snapshot()),
         None => Err(IpcError::from(lifecycle::stale_session(session_id))),
     }
 }

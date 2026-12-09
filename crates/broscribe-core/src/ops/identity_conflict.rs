@@ -44,7 +44,7 @@ impl IdentityConflict {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let speaker = format!("Speaker {}", speaker.number());
+        let speaker = crate::render::voice_label(speaker.number());
         if let Some(caption) = &self.unlinked_caption {
             return format!(
                 "Review {speaker}. The meeting app showed {caption} and you named these lines {lines}."
@@ -203,12 +203,27 @@ impl UserSpeakerEvidence {
 }
 
 pub fn refresh_identity_conflict_notes(lib: &Library, meeting: &mut Meeting) -> Result<()> {
+    refresh_identity_conflict_notes_with_people(lib, meeting, &[])
+}
+
+/// Include people planned by caption replay when refreshing notes before
+/// their profiles are saved.
+pub fn refresh_identity_conflict_notes_with_people(
+    lib: &Library,
+    meeting: &mut Meeting,
+    people: &[crate::schema::Person],
+) -> Result<()> {
     let notes = if meeting
         .speakers
         .iter()
         .any(|speaker| speaker.identity_conflict.is_some())
     {
-        let names = super::person_names(lib)?;
+        let mut names = super::person_names(lib)?;
+        for person in people {
+            names
+                .entry(person.id.clone())
+                .or_insert_with(|| person.name.clone());
+        }
         meeting
             .speakers
             .iter()

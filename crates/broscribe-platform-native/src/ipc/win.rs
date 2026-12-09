@@ -1,11 +1,13 @@
 //! Windows half: per-user named pipes with a current-user DACL, peer SID
 //! checks on both ends, console control events.
 
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::windows::io::AsRawHandle;
 use std::process::ChildStdin;
 use std::time::{Duration, Instant};
 
+use broscribe_platform::release_layout::is_reparse;
 pub(super) use broscribe_platform_windows::agent_instance_held;
 use broscribe_platform_windows::{PipeSecurity, WinPipeStream};
 use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
@@ -139,15 +141,58 @@ pub(super) fn is_resource_exhaustion(error: &io::Error) -> bool {
 /// The per-user profile folders already carry user-only ACLs; refuse a
 /// reparse point (symlink/junction) that could redirect into another tree.
 pub(super) fn ensure_private_dir(dir: &std::path::Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!("{} is not a plain folder", dir.display()),
-        ));
+    let dir = std::path::absolute(dir)?;
+    let ancestors: Vec<_> = dir.ancestors().collect();
+    for path in ancestors.into_iter().rev() {
+        let meta = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                fs::symlink_metadata(path)?
+            }
+            result => result?,
+        };
+        if !meta.is_dir() || is_reparse(&meta) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("{} is not a plain folder", path.display()),
+            ));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_runtime_dir_refuses_a_junction_before_creating_children() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(tmp.path())
+            .args(["/d", "/c", "mklink", "/j", "redirect", "outside"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let junction = tmp.path().join("redirect");
+        assert!(junction.is_dir());
+        for path in [junction.clone(), junction.join("run")] {
+            assert_eq!(
+                ensure_private_dir(&path).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        assert!(!outside.join("run").exists());
+        let plain = tmp.path().join("profile").join("run");
+        ensure_private_dir(&plain).unwrap();
+        assert!(plain.is_dir());
+    }
 }
 
 pub(super) fn set_stdin_nonblocking(stdin: &ChildStdin) -> io::Result<()> {

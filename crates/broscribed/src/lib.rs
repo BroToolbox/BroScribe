@@ -3,6 +3,7 @@ mod admission;
 pub mod audio_check;
 mod autostop;
 pub mod bus;
+mod calendar;
 pub mod daemon;
 mod detection;
 pub mod integrations;

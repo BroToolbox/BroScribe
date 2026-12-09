@@ -1,11 +1,13 @@
 //! Identify recurring voices and compare duplicate profiles in the review queue.
+mod render;
+
 use std::collections::{HashMap, HashSet};
 
-use broscribe_core::config::Thresholds;
+use crate::ui::kit::Checkbox;
 use broscribe_core::ops::{
-    IdentifyBatch, IdentityGroup, IdentityOccurrence, MergePeople, PersonDuplicate, PersonPair,
+    IdentifyBatch, IdentityGroup, IdentityOccurrence, MergePeople, PersonDuplicate,
+    PersonMergePreview, PersonPair,
 };
-use gpui::component::checkbox::Checkbox;
 use gpui::{Div, base::Disableable as _};
 
 use super::*;
@@ -13,24 +15,76 @@ use crate::views::people::{self, Clip};
 
 #[derive(Default)]
 pub(super) struct Snapshot {
-    pub groups: HashMap<RowKey, Group>,
+    pub groups: HashMap<RowKey, Arc<Group>>,
     pub duplicates: Vec<PersonDuplicate>,
     pub pending: Option<MergePeople>,
     pub group_error: Option<String>,
     pub duplicate_error: Option<String>,
 }
 
+#[derive(Debug)]
 pub(super) struct Group {
-    members: Vec<(IdentityOccurrence, Option<Clip>)>,
-    meetings: usize,
+    pub(super) members: Vec<(IdentityOccurrence, Option<Clip>)>,
+    pub(super) meeting_members: Vec<Vec<usize>>,
 }
 
 impl Group {
-    pub(super) fn caption(&self) -> String {
-        if self.meetings == 1 {
-            format!("{} matching speakers", self.members.len())
+    fn new(members: Vec<(IdentityOccurrence, Option<Clip>)>) -> Self {
+        let mut positions = HashMap::new();
+        let mut meeting_members: Vec<Vec<usize>> = Vec::new();
+        for (ix, (occurrence, _)) in members.iter().enumerate() {
+            let position = *positions.entry(&occurrence.meeting_id).or_insert_with(|| {
+                meeting_members.push(Vec::new());
+                meeting_members.len() - 1
+            });
+            meeting_members[position].push(ix);
+        }
+        Self {
+            members,
+            meeting_members,
+        }
+    }
+
+    pub(super) fn same_selection(shown: Option<&Self>, current: Option<&Self>) -> bool {
+        match (shown, current) {
+            (Some(shown), Some(current)) => shown.matches(current.members.iter().map(|(o, _)| o)),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn matches<'a>(&self, current: impl ExactSizeIterator<Item = &'a IdentityOccurrence>) -> bool {
+        current.len() == self.members.len()
+            && current.zip(&self.members).all(|(current, (shown, _))| {
+                current.key() == shown.key() && current.revision == shown.revision
+            })
+    }
+
+    pub(super) fn validate(&self, lib: &Library, config: &Config) -> Result<()> {
+        let queue = ops::configured_review_queue(lib, config)?;
+        if queue
+            .groups?
+            .iter()
+            .any(|group| self.matches(group.occurrences.iter()))
+        {
+            Ok(())
         } else {
-            format!("{} meetings", self.meetings)
+            Err(broscribe_core::Error::Service {
+                code: "review_selection_changed",
+                message: "The matching voices changed. Review the selection again.".into(),
+            })
+        }
+    }
+
+    pub(super) fn caption(&self) -> String {
+        if self.meeting_count() == 1 {
+            crate::ui::format::count(
+                self.members.len() as u64,
+                "matching speaker",
+                "matching speakers",
+            )
+        } else {
+            format!("{} meetings", self.meeting_count())
         }
     }
 
@@ -41,7 +95,7 @@ impl Group {
 
     /// How many distinct meetings the voice was heard in.
     pub(super) fn meeting_count(&self) -> usize {
-        self.meetings
+        self.meeting_members.len()
     }
 }
 
@@ -86,28 +140,11 @@ impl Snapshot {
                         .skip(1)
                         .map(|(o, _)| (o.meeting_id.clone(), o.speaker_id)),
                 );
-                self.groups.insert(
-                    key,
-                    Group {
-                        members,
-                        meetings: group.meeting_count,
-                    },
-                );
+                self.groups.insert(key, Arc::new(Group::new(members)));
             }
         }
         rows.retain(|row| !folded.contains(&row.key()));
         rows.sort_by_key(|row| ranks.get(&row.key()).copied().unwrap_or(usize::MAX));
-    }
-
-    pub fn load_duplicates(&mut self, lib: &Library, model: &str, thresholds: Option<&Thresholds>) {
-        let result = ops::pending_person_merge(lib).and_then(|pending| {
-            self.pending = pending;
-            ops::person_duplicates(lib, model, thresholds)
-        });
-        match result {
-            Ok(duplicates) => self.duplicates = duplicates,
-            Err(e) => self.duplicate_error = Some(core_user_text(&e)),
-        }
     }
 }
 
@@ -115,46 +152,81 @@ pub(super) struct Identification {
     key: RowKey,
     choice: PersonChoice,
     label: String,
-    members: Vec<(IdentityOccurrence, Option<Clip>)>,
+    pub(super) group: Arc<Group>,
     chosen: Vec<bool>,
+}
+
+impl Identification {
+    pub(super) fn person(&self) -> Option<&PersonId> {
+        match &self.choice {
+            PersonChoice::Existing(id) => Some(id),
+            PersonChoice::Typed(_) => None,
+        }
+    }
+
+    pub(super) fn eligible(&self, ix: usize) -> bool {
+        self.group.members[ix].0.allows(self.person())
+    }
+
+    pub(super) fn chosen(&self, ix: usize) -> bool {
+        self.chosen[ix]
+    }
+
+    pub(super) fn selected(&self) -> impl Iterator<Item = &IdentityOccurrence> {
+        self.group
+            .members
+            .iter()
+            .zip(&self.chosen)
+            .filter_map(|((occurrence, _), chosen)| chosen.then_some(occurrence))
+    }
+
+    pub(super) fn selected_meeting_count(&self) -> usize {
+        self.group
+            .meeting_members
+            .iter()
+            .filter(|indices| indices.iter().any(|&ix| self.chosen(ix)))
+            .count()
+    }
+}
+
+pub(super) struct MergeSelection {
+    preview: PersonMergePreview,
+    keep: PersonId,
 }
 
 #[derive(Default)]
 pub(super) struct ReviewIdentity {
     pub snapshot: Snapshot,
-    pub show_duplicates: bool,
     pub saving: bool,
     pub identify: Option<Identification>,
     undo_edits: Vec<HistoryEntry>,
     redo_edits: Vec<HistoryEntry>,
-    pub(super) merge: Option<(PersonPair, PersonId)>,
+    edit_generation: u64,
+    pub(super) merge: Option<MergeSelection>,
+    pub(super) manual_merge: Option<PersonMergePreview>,
+    manual_merge_request: u64,
 }
 
 impl ReviewIdentity {
     pub fn clear_preview(&mut self) {
-        self.identify = None;
         self.merge = None;
-    }
-
-    pub fn duplicate_summary(&self, loading: bool) -> String {
-        if let Some(cause) = &self.snapshot.duplicate_error {
-            return failure_text("Couldn't compare people.", cause, "");
-        }
-        if loading {
-            return "Comparing voices…".into();
-        }
-        crate::ui::format::count(
-            self.snapshot.duplicates.len() as u64,
-            "possible duplicate",
-            "possible duplicates",
-        )
+        self.manual_merge = None;
+        self.manual_merge_request += 1;
     }
 }
 
 #[derive(Clone)]
 struct HistoryEntry {
+    generation: u64,
     label: &'static str,
-    edit: ops::ReviewEdit,
+    outcome: String,
+    edit: HistoryEdit,
+}
+
+#[derive(Clone)]
+enum HistoryEdit {
+    Identity(Box<ops::ReviewEdit>),
+    Short(ops::BulkDismiss),
 }
 
 impl ReviewIdentity {
@@ -167,46 +239,124 @@ impl ReviewIdentity {
             }
     }
 
-    pub(super) fn remember(&mut self, label: &'static str, edit: Option<ops::ReviewEdit>) {
+    pub(super) fn remember(
+        &mut self,
+        label: &'static str,
+        outcome: String,
+        edit: Option<ops::ReviewEdit>,
+    ) {
         self.redo_edits.clear();
         if let Some(edit) = edit {
-            if self.undo_edits.len() == 20 {
-                self.undo_edits.remove(0);
-            }
-            self.undo_edits.push(HistoryEntry { label, edit });
+            self.push(HistoryEntry {
+                generation: 0,
+                label,
+                outcome,
+                edit: HistoryEdit::Identity(Box::new(edit)),
+            });
         }
+    }
+
+    pub(super) fn remember_short(&mut self, receipt: ops::BulkDismiss) {
+        if !receipt.is_empty() {
+            self.redo_edits.clear();
+            self.push(HistoryEntry {
+                generation: 0,
+                label: "short voice dismissal",
+                outcome: "Short voices dismissed.".into(),
+                edit: HistoryEdit::Short(receipt),
+            });
+        }
+    }
+
+    fn push(&mut self, mut entry: HistoryEntry) {
+        self.edit_generation += 1;
+        entry.generation = self.edit_generation;
+        if self.undo_edits.len() == 20 {
+            self.undo_edits.remove(0);
+        }
+        self.undo_edits.push(entry);
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum ReplayTarget {
+    Edit(u64),
+    Recording(RecordedSpeakerNaming),
+}
+
 enum Write {
-    Identify(IdentifyBatch),
+    Identify(IdentifyBatch, Arc<Group>),
     Merge(MergePeople),
-    Separate(PersonPair),
+    ResumeMerge(MergePeople),
+    Separate(PersonPair, String),
 }
 
 impl ReviewView {
-    pub(super) fn show_duplicates(&mut self, cx: &mut Context<Self>) {
-        if !self.identity.show_duplicates {
-            self.identity.show_duplicates = true;
-            self.identity.clear_preview();
-            self.playback.stop(&self.state, cx);
-            self.end_naming(cx);
-            self.row_popup = None;
-            self.scroll.set_offset(gpui::Point::default());
-            cx.notify();
+    pub(crate) fn preview_people_merge(&mut self, pair: PersonPair, cx: &mut Context<Self>) {
+        if self.saving.is_some() || self.identity.saving {
+            self.wait_for_write(cx);
+            return;
         }
+        self.clear_identity_preview();
+        self.playback.stop(&self.state, cx);
+        self.end_naming(cx);
+        self.row_popup = None;
+        let request = self.identity.manual_merge_request;
+        let app = self.state.read(cx);
+        let lib = app.library().clone();
+        let model = app.config().profile.speaker_embedding.clone();
+        self.message = Some("Loading profiles for comparison…".into());
+        self.message_kind = StatusKind::Pending;
+        let work = cx
+            .background_executor()
+            .spawn(async move { ops::preview_person_merge(&lib, &pair, &model) });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.identity.manual_merge_request != request {
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        view.identity.merge = Some(MergeSelection {
+                            keep: preview.keep.clone(),
+                            preview: preview.clone(),
+                        });
+                        view.identity.manual_merge = Some(preview);
+                        view.reveal_duplicates = true;
+                        view.message = None;
+                    }
+                    Err(error) => {
+                        view.message = Some(failure_text(
+                            "Couldn't open the merge preview.",
+                            &core_user_text(&error),
+                            "",
+                        ));
+                        view.message_kind = StatusKind::Failed;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn identification_for(&self, key: &RowKey) -> Option<&Identification> {
+        self.identity
+            .identify
+            .as_ref()
+            .filter(|preview| &preview.key == key)
     }
 
     pub(super) fn preview_identification(
         &mut self,
         key: RowKey,
+        group: Arc<Group>,
         choice: PersonChoice,
         name: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(group) = self.identity.snapshot.groups.get(&key) else {
-            return;
-        };
         let (label, person) = match &choice {
             PersonChoice::Typed(name) => (name.clone(), None),
             PersonChoice::Existing(id) => {
@@ -223,16 +373,33 @@ impl ReviewView {
         let chosen = group
             .members
             .iter()
-            .map(|(o, _)| o.allows(person))
+            .map(|(o, _)| o.allows(person) && self.focus_includes(&key, &o.meeting_id))
             .collect();
+        self.snapshot_generation += 1;
         self.identity.identify = Some(Identification {
             key,
             choice,
             label: name.unwrap_or(label),
-            members: group.members.clone(),
+            group,
             chosen,
         });
         cx.notify();
+    }
+
+    pub(super) fn set_preview_meeting(&mut self, key: &RowKey, meeting: &MeetingId, include: bool) {
+        let Some(preview) = self
+            .identity
+            .identify
+            .as_mut()
+            .filter(|preview| &preview.key == key)
+        else {
+            return;
+        };
+        for (ix, (occurrence, _)) in preview.group.members.iter().enumerate() {
+            if &occurrence.meeting_id == meeting {
+                preview.chosen[ix] = include && preview.eligible(ix);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -242,7 +409,7 @@ impl ReviewView {
             .identify
             .as_mut()
             .expect("identification preview");
-        for ((occurrence, _), chosen) in preview.members.iter().zip(&mut preview.chosen) {
+        for ((occurrence, _), chosen) in preview.group.members.iter().zip(&mut preview.chosen) {
             *chosen = occurrence.meeting_id == key.0 && occurrence.speaker_id == key.1;
         }
     }
@@ -251,27 +418,66 @@ impl ReviewView {
         let Some(preview) = self.identity.identify.as_ref() else {
             return;
         };
-        let outcome = if preview.label.is_empty() {
-            "Linked".to_owned()
-        } else {
-            format!("Linked {}", preview.label)
-        };
-        let key = preview.key.clone();
-        let occurrences = preview
-            .members
-            .iter()
-            .zip(&preview.chosen)
-            .filter(|(_, chosen)| **chosen)
-            .map(|((occurrence, _), _)| occurrence.clone())
-            .collect();
+        let occurrences: Vec<_> = preview.selected().cloned().collect();
+        if occurrences.is_empty() {
+            self.message_kind = StatusKind::Info;
+            self.message = Some("Select at least one eligible meeting.".into());
+            cx.notify();
+            return;
+        }
         let person = preview.choice.person_ref().into();
-        self.focus_intend(&key, outcome);
         self.write_identity(
-            Write::Identify(IdentifyBatch {
-                person,
-                occurrences,
-            }),
+            Write::Identify(
+                IdentifyBatch {
+                    person,
+                    occurrences,
+                },
+                preview.group.clone(),
+            ),
             cx,
+        );
+    }
+
+    fn confirm_merge(
+        &mut self,
+        merge: MergePeople,
+        kept: &str,
+        removed: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut spec = kit::ConfirmSpec::new(
+            kit::confirm_line("duplicate-merge-title", "Merge profiles?"),
+            "duplicate-merge-body",
+            "duplicate-merge-footer",
+            "duplicate-merge-no",
+            kit::confirm_line("duplicate-merge-yes", "Merge profiles"),
+        );
+        spec.goes = vec![kit::confirm_line(
+            "duplicate-merge-removed",
+            format!("The profile for {removed} will be removed."),
+        )];
+        spec.changes = vec![kit::confirm_line(
+            "duplicate-merge-kept",
+            format!(
+                "Keep the profile for {kept} and transfer the removed profile’s meetings, notes, and voice samples to it."
+            ),
+        )];
+        spec.irreversible = false;
+        spec.success_focus = Some(self.focus_handle.clone());
+        let view = cx.weak_entity();
+        kit::confirm_dialog(
+            self.duplicate_merge_focus.clone(),
+            window,
+            cx,
+            move |_| Some(spec.clone()),
+            |_, _| true,
+            move |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.write_identity(Write::Merge(merge.clone()), cx)
+                })
+                .is_ok()
+            },
         );
     }
 
@@ -286,22 +492,37 @@ impl ReviewView {
         self.playback.stop(&self.state, cx);
         let app = self.state.read(cx);
         let lib = app.library().clone();
-        let model = app.config().profile.speaker_embedding.clone();
-        let thresholds = app.config().thresholds(&model);
+        let config = app.config().clone();
+        let model = config.profile.speaker_embedding.clone();
+        let thresholds = config.thresholds(&model);
+        let merging = matches!(write, Write::Merge(_));
         let focus = match &write {
-            Write::Identify(batch) => batch.occurrences.first().map(|occurrence| {
+            Write::Identify(batch, _) => batch.occurrences.first().map(|occurrence| {
                 (
                     occurrence.meeting_id.clone(),
                     meeting_title(occurrence.meeting_title.as_deref()).to_owned(),
                 )
             }),
-            Write::Merge(_) | Write::Separate(_) => None,
+            Write::Merge(_) | Write::ResumeMerge(_) | Write::Separate(..) => None,
         };
+        let selected = self
+            .identity
+            .identify
+            .as_ref()
+            .map(|identification| identification.key.clone());
         let task = cx.background_executor().spawn(async move {
             let thresholds = thresholds.as_ref();
             ops::with_index(&lib, |tx, index| {
+                if let Write::ResumeMerge(spec) = &write
+                    && ops::pending_person_merge(tx.library())?.as_ref() != Some(spec)
+                {
+                    return Err(broscribe_core::Error::InvalidInput(
+                        "The pending merge changed. Review the latest selection.".into(),
+                    ));
+                }
                 ops::record_review_edit(tx, index, &model, |tx, index| match write {
-                    Write::Identify(batch) => {
+                    Write::Identify(batch, group) => {
+                        group.validate(tx.library(), &config)?;
                         ops::identify_batch(tx, index, &batch, &model, thresholds).map(|result| {
                             let meetings = crate::ui::format::count(
                                 result.meeting_count as u64,
@@ -309,39 +530,70 @@ impl ReviewView {
                                 "meetings",
                             );
                             let learning = result.named.last().map(|named| named.learning.clone());
-                            (
-                                "identification",
-                                format!(
-                                    "Linked {} in {meetings}. Checking other speakers.",
-                                    result.person_name
-                                ),
-                                learning,
-                                true,
-                            )
+                            let named_meetings: Vec<_> = result
+                                .named
+                                .iter()
+                                .filter_map(|named| named.learning.source_meeting.clone())
+                                .collect();
+                            let mut message = format!(
+                                "Linked {} in {meetings}. Checking other speakers.",
+                                result.person_name
+                            );
+                            if !result.skipped_conflicts.is_empty() {
+                                let skipped = crate::ui::format::count(
+                                    result.skipped_conflicts.len() as u64,
+                                    "voice",
+                                    "voices",
+                                );
+                                message.push_str(&format!(
+                                    " Skipped {skipped} with conflicting names."
+                                ));
+                            }
+                            ("identification", message, learning, true, named_meetings)
                         })
                     }
-                    Write::Merge(spec) => ops::merge_people(tx, index, &spec, &model, thresholds)
-                        .map(|result| {
+                    Write::Merge(spec) | Write::ResumeMerge(spec) => {
+                        ops::merge_people(tx, index, &spec, &model, thresholds).map(|result| {
                             let meetings = crate::ui::format::count(
                                 result.meetings_changed as u64,
                                 "meeting",
                                 "meetings",
                             );
+                            let mut message = format!("Profiles merged. Updated {meetings}.");
+                            if !result.left_in_place.is_empty() {
+                                let files = crate::ui::format::count(
+                                    result.left_in_place.len() as u64,
+                                    "file",
+                                    "files",
+                                );
+                                message.push_str(&format!(
+                                    " Left {files} in the source profile folder. See Activity for details."
+                                ));
+                            }
+                            ("profile merge", message, None, true, Vec::new())
+                        })
+                    }
+                    Write::Separate(pair, revision) => {
+                        if !ops::person_duplicates(tx.library(), &model, thresholds)?
+                            .iter()
+                            .any(|candidate| {
+                                candidate.pair == pair && candidate.revision == revision
+                            })
+                        {
+                            return Err(broscribe_core::Error::InvalidInput(
+                                "This duplicate suggestion changed. Review it again.".into(),
+                            ));
+                        }
+                        ops::dismiss_person_duplicate(tx, &pair).map(|()| {
                             (
-                                "profile merge",
-                                format!("Profiles merged. Updated {meetings}."),
+                                "different people decision",
+                                "Marked as different people.".into(),
                                 None,
-                                true,
+                                false,
+                                Vec::new(),
                             )
-                        }),
-                    Write::Separate(pair) => ops::dismiss_person_duplicate(tx, &pair).map(|()| {
-                        (
-                            "different people decision",
-                            "Marked as different people.".into(),
-                            None,
-                            false,
-                        )
-                    }),
+                        })
+                    }
                 })
             })
         });
@@ -350,9 +602,15 @@ impl ReviewView {
             view.update(cx, |view, cx| {
                 view.identity.saving = false;
                 match result {
-                    Ok(((label, message, learning, changed), edit)) => {
-                        view.identity.remember(label, edit);
-                        view.identity.clear_preview();
+                    Ok(((label, message, learning, changed, named), edit)) => {
+                        if let Some(key) = &selected
+                            && !named.is_empty()
+                        {
+                            view.focus_intend(key, message.clone());
+                            view.focus_named(key, named);
+                        }
+                        view.identity.remember(label, message.clone(), edit);
+                        view.clear_identity_preview();
                         view.message = Some(message);
                         view.message_kind = StatusKind::Done;
                         if let Some(focus) = focus {
@@ -369,6 +627,12 @@ impl ReviewView {
                         });
                     }
                     Err(e) => {
+                        if e.code() == "review_selection_changed" {
+                            view.clear_focus_selection();
+                            view.clear_identity_preview();
+                        } else if merging && e.code() == "invalid_input" {
+                            view.clear_identity_preview();
+                        }
                         view.message_kind = StatusKind::Failed;
                         view.message = Some(failure_text(
                             "Couldn't save the decision.",
@@ -383,6 +647,35 @@ impl ReviewView {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn replay_target(&self, redo: bool) -> Option<ReplayTarget> {
+        let stack = if redo {
+            &self.identity.redo_edits
+        } else {
+            &self.identity.undo_edits
+        };
+        stack
+            .last()
+            .map(|entry| ReplayTarget::Edit(entry.generation))
+            .or_else(|| {
+                (!redo)
+                    .then(|| self.latest_live_naming.clone().map(ReplayTarget::Recording))
+                    .flatten()
+            })
+    }
+
+    pub(super) fn replay_shown(
+        &mut self,
+        redo: bool,
+        shown: &ReplayTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.replay_target(redo).as_ref() == Some(shown) {
+            self.replay_identity(redo, cx);
+        } else {
+            self.report_stale_selection(cx);
+        }
     }
 
     pub(super) fn replay_identity(&mut self, redo: bool, cx: &mut Context<Self>) {
@@ -401,15 +694,22 @@ impl ReviewView {
             }
             return;
         };
+        if let HistoryEdit::Short(receipt) = entry.edit {
+            self.replay_short(receipt, entry.label, redo, cx);
+            return;
+        }
         self.identity.saving = true;
-        self.identity.clear_preview();
+        self.clear_identity_preview();
         self.end_naming(cx);
         self.playback.stop(&self.state, cx);
         self.message_kind = StatusKind::Pending;
         self.message = Some(if redo { "Redoing…" } else { "Undoing…" }.into());
         let lib = self.state.read(cx).library().clone();
         let task = cx.background_executor().spawn(async move {
-            let result = entry.edit.replay(&lib, redo);
+            let HistoryEdit::Identity(edit) = &mut entry.edit else {
+                unreachable!("handled above")
+            };
+            let result = edit.replay(&lib, redo);
             (entry, result)
         });
         cx.spawn(async move |view, cx| {
@@ -466,6 +766,85 @@ impl ReviewView {
         cx.notify();
     }
 
+    fn replay_short(
+        &mut self,
+        mut receipt: ops::BulkDismiss,
+        label: &'static str,
+        redo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.identity.saving = true;
+        self.undo = None;
+        self.end_naming(cx);
+        self.playback.stop(&self.state, cx);
+        self.message_kind = StatusKind::Pending;
+        self.message = Some(if redo {
+            "Redoing…".into()
+        } else {
+            "Undoing…".into()
+        });
+        let state = self.state.read(cx);
+        let lib = state.library().clone();
+        let data_dir = state.paths().data_dir.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result =
+                Config::load(&data_dir).and_then(|config| receipt.replay(&lib, &config, redo));
+            (receipt, result)
+        });
+        cx.spawn(async move |view, cx| {
+            let (receipt, result) = task.await;
+            view.update(cx, |view, cx| {
+                view.identity.saving = false;
+                let generation = &mut view.identity.edit_generation;
+                let mut entry = |edit| {
+                    *generation += 1;
+                    HistoryEntry {
+                        generation: *generation,
+                        label,
+                        outcome: "Short voices dismissed.".into(),
+                        edit: HistoryEdit::Short(edit),
+                    }
+                };
+                let (from, to) = if redo {
+                    (&mut view.identity.redo_edits, &mut view.identity.undo_edits)
+                } else {
+                    (&mut view.identity.undo_edits, &mut view.identity.redo_edits)
+                };
+                if !receipt.is_empty() {
+                    from.push(entry(receipt));
+                }
+                match result {
+                    Ok((outcome, opposite)) => {
+                        if !opposite.is_empty() {
+                            to.push(entry(opposite));
+                        }
+                        view.finish_short_decision(
+                            if redo { "Dismissed" } else { "Restored" },
+                            &outcome,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        view.message_kind = StatusKind::Failed;
+                        view.message = Some(failure_text(
+                            if redo {
+                                "Couldn't redo the dismissal."
+                            } else {
+                                "Couldn't undo the dismissal."
+                            },
+                            &core_user_text(&error),
+                            "",
+                        ));
+                        view.reload(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn undo_recording_name(&mut self, entry: super::RecordedSpeakerNaming, cx: &mut Context<Self>) {
         self.identity.saving = true;
         self.message_kind = StatusKind::Pending;
@@ -506,345 +885,6 @@ impl ReviewView {
         .detach();
         cx.notify();
     }
-
-    pub(super) fn render_identity_history(&self, cx: &Context<Self>) -> Div {
-        let button_for = |redo: bool, id, label: &'static str, entry: Option<&HistoryEntry>| {
-            let live = !redo && entry.is_none() && self.latest_live_naming.is_some();
-            let enabled = self.saving.is_none()
-                && !self.identity.saving
-                && (self.identity.can_replay(redo) || live);
-            let action = if live {
-                "Undo name given while recording".to_owned()
-            } else {
-                entry.map_or_else(
-                    || label.to_owned(),
-                    |entry| format!("{label} {}", entry.label),
-                )
-            };
-            let hint = if entry.is_some() || live {
-                action.clone()
-            } else if redo {
-                "No decisions to redo".to_owned()
-            } else {
-                "No decisions to undo".to_owned()
-            };
-            button(id, label, enabled, cx, move |this: &mut Self, _, cx| {
-                this.replay_identity(redo, cx)
-            })
-            .small()
-            .outline()
-            .accessibility_label(action)
-            .tooltip(hint)
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(button_for(
-                false,
-                "review-identity-undo",
-                "Undo",
-                self.identity.undo_edits.last(),
-            ))
-            .child(button_for(
-                true,
-                "review-identity-redo",
-                "Redo",
-                self.identity.redo_edits.last(),
-            ))
-    }
-
-    pub(super) fn render_identity_preview(&self, key: &RowKey, cx: &Context<Self>) -> Option<Div> {
-        let preview = self
-            .identity
-            .identify
-            .as_ref()
-            .filter(|preview| &preview.key == key)?;
-        let enabled = self.saving.is_none() && !self.identity.saving;
-        let meetings = preview
-            .members
-            .iter()
-            .zip(&preview.chosen)
-            .filter(|(_, chosen)| **chosen)
-            .map(|((o, _), _)| &o.meeting_id)
-            .collect::<HashSet<_>>()
-            .len();
-        let count = crate::ui::format::count(meetings as u64, "meeting", "meetings");
-        let confirm = if preview.label.is_empty() {
-            format!("Link in {count}")
-        } else {
-            format!("Link {} in {count}", preview.label)
-        };
-        Some(
-            crate::ui::kit::as_inset(div(), cx)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .child(crate::ui::text_line(
-                    "identify-preview-heading",
-                    Role::Heading,
-                    "Confirm matching voices",
-                ))
-                .children(preview.members.iter().zip(&preview.chosen).enumerate().map(
-                    |(ix, ((o, clip), chosen))| {
-                        let allowed = match &preview.choice {
-                            PersonChoice::Existing(id) => o.allows(Some(id)),
-                            PersonChoice::Typed(_) => o.allows(None),
-                        };
-                        let title = meeting_title(o.meeting_title.as_deref());
-                        let meeting = o.meeting_id.clone();
-                        let label = format!("{} · {title}", speaker_name(o.speaker_id));
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Checkbox::new(("identify-include", ix))
-                                    .label(label)
-                                    .checked(*chosen)
-                                    .disabled(!enabled || !allowed)
-                                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                                        if let Some(preview) = this.identity.identify.as_mut()
-                                            && let Some(chosen) = preview.chosen.get_mut(ix)
-                                        {
-                                            *chosen = *checked;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .children((!allowed).then(|| {
-                                crate::ui::text_line(
-                                    ("identify-rejected", ix),
-                                    Role::Label,
-                                    "Person was rejected for this speaker",
-                                )
-                            }))
-                            .child(
-                                button(
-                                    ("identify-meeting", ix),
-                                    "Open meeting",
-                                    enabled,
-                                    cx,
-                                    move |this: &mut Self, _, cx| {
-                                        this.state.update(cx, |state, cx| {
-                                            state.navigate(Route::meeting(meeting.clone()), cx)
-                                        })
-                                    },
-                                )
-                                .small()
-                                .link(),
-                            )
-                            .children(clip.clone().map(|clip| {
-                                self.identity_play(
-                                    ("identify-sample", ix),
-                                    format!("identify/{}/{}", o.meeting_id, o.speaker_id).into(),
-                                    clip,
-                                    cx,
-                                )
-                            }))
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            button(
-                                "identify-confirm",
-                                confirm,
-                                enabled && meetings > 0,
-                                cx,
-                                |this: &mut Self, _, cx| this.save_identification(cx),
-                            )
-                            .outline(),
-                        )
-                        .child(
-                            button(
-                                "identify-cancel",
-                                "Cancel",
-                                enabled,
-                                cx,
-                                |this: &mut Self, _, cx| {
-                                    this.identity.identify = None;
-                                    this.playback.stop(&this.state, cx);
-                                    cx.notify();
-                                },
-                            )
-                            .outline(),
-                        ),
-                ),
-        )
-    }
-
-    fn identity_play(
-        &self,
-        id: (&'static str, usize),
-        key: SharedString,
-        clip: Clip,
-        cx: &Context<Self>,
-    ) -> Div {
-        let label = if self.playback.is_playing(&key) {
-            "Stop sample"
-        } else {
-            "Play sample"
-        };
-        let playing_key = key.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                button(
-                    id,
-                    label,
-                    !self.identity.saving,
-                    cx,
-                    move |this: &mut Self, _, cx| {
-                        this.playback.toggle(
-                            playing_key.clone(),
-                            clip.clone(),
-                            &this.state,
-                            cx,
-                            playback_of,
-                        );
-                    },
-                )
-                .small()
-                .outline(),
-            )
-            .children(
-                self.playback
-                    .status_of(&key)
-                    .map(|status| div().child(status.to_owned())),
-            )
-    }
-
-    pub(super) fn render_duplicates(&self, cx: &Context<Self>) -> Div {
-        let enabled = !self.identity.saving && self.saving.is_none();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_3()
-            .children(self.identity.snapshot.pending.as_ref().map(|pending| {
-                let pending = pending.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(crate::ui::text_line(
-                        "resume-profile-merge-status",
-                        Role::Status,
-                        "A profile merge is waiting to finish.",
-                    ))
-                    .child(
-                        button(
-                            "resume-profile-merge",
-                            "Resume merge",
-                            enabled,
-                            cx,
-                            move |this: &mut Self, _, cx| {
-                                this.write_identity(Write::Merge(pending.clone()), cx)
-                            },
-                        )
-                        .outline(),
-                    )
-            }))
-            .children(self.identity.snapshot.duplicates.iter().enumerate().map(
-                |(ix, duplicate)| {
-                    self.render_duplicate(
-                        ix,
-                        duplicate,
-                        enabled && self.identity.snapshot.pending.is_none(),
-                        cx,
-                    )
-                },
-            ))
-    }
-
-    pub(super) fn render_duplicate(
-        &self,
-        ix: usize,
-        duplicate: &PersonDuplicate,
-        enabled: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let pair = duplicate.pair.clone();
-        let chosen = self
-            .identity
-            .merge
-            .as_ref()
-            .filter(|(p, _)| p == &pair)
-            .map(|(_, keep)| keep);
-        let suggested = duplicate.keep.clone();
-        let separate = pair.clone();
-        let compare = pair.clone();
-        let names = format!("{} and {}", duplicate.names[0], duplicate.names[1]);
-        let meetings =
-            crate::ui::format::count(duplicate.meeting_count as u64, "meeting", "meetings");
-        div().id(("duplicate-profile-pair", ix)).flex().flex_col().gap_2().py_2()
-            .border_b_1().border_color(cx.theme().border)
-            .child(crate::ui::text_line(("duplicate-names", ix), Role::Heading, names))
-            .child(crate::ui::text_line(("duplicate-voice", ix), Role::Label,
-                format!("Voice similarity {:.2} · {meetings}", duplicate.score)).text_role(TextRole::Caption))
-            .children([&pair.0, &pair.1].into_iter().enumerate().map(|(side, person)| {
-                let at = ix * 2 + side;
-                let name = if duplicate.names[0].eq_ignore_ascii_case(&duplicate.names[1]) {
-                    format!("{} · {person}", duplicate.names[side])
-                } else {
-                    duplicate.names[side].clone()
-                };
-                let clip = duplicate.samples[side].as_ref().and_then(|sample| people::clip_of(person, sample));
-                let about = person.clone();
-                let select = person.clone();
-                let pair = pair.clone();
-                let playback = format!("duplicate/{}/{}/{}", pair.0, pair.1, side);
-                crate::ui::kit::as_inset(div(), cx).flex().flex_wrap().items_center().gap_2().px_3().py_2()
-                    .child(button(("duplicate-profile", at), name.clone(), enabled, cx, move |this: &mut Self, _, cx| {
-                        this.state.update(cx, |state, cx| state.navigate(Route::People { person: Some(about.clone()) }, cx))
-                    }).link().small())
-                    .children(clip.map(|clip| self.identity_play(("duplicate-sample", at),
-                        playback.into(), clip, cx)))
-                    .children(chosen.map(|chosen| {
-                        let label = if chosen == person { "Keep this profile ✓".into() } else { format!("Keep {name}") };
-                        button(("duplicate-keep", at), label, enabled && !duplicate.keep_locked, cx,
-                            move |this: &mut Self, _, cx| {
-                                this.identity.merge = Some((pair.clone(), select.clone()));
-                                cx.notify();
-                            }).small().outline()
-                    }))
-            }))
-            .child(div().flex().flex_wrap().items_center().gap_2().map(|el| {
-                if let Some(keep) = chosen {
-                    let source = if keep == &pair.0 { pair.1 } else { pair.0 };
-                    let spec = MergePeople { keep: keep.clone(), source, revision: duplicate.revision.clone() };
-                    let name = &duplicate.names[usize::from(keep == &duplicate.pair.1)];
-                    let name = if duplicate.names[0].eq_ignore_ascii_case(&duplicate.names[1]) {
-                        format!("{name} · {keep}")
-                    } else {
-                        name.clone()
-                    };
-                    el.child(crate::ui::text_line(("duplicate-merge-description", ix), Role::Label, format!("Keep {name} and transfer the other profile’s meetings, notes, and voice samples.")))
-                        .child(button(("duplicate-confirm", ix), "Merge profiles", enabled, cx,
-                            move |this: &mut Self, _, cx| this.write_identity(Write::Merge(spec.clone()), cx)).outline())
-                        .child(button(("duplicate-cancel", ix), "Cancel", enabled, cx, |this: &mut Self, _, cx| {
-                            this.identity.merge = None;
-                            cx.notify();
-                        }).outline())
-                } else {
-                    el.child(button(("duplicate-review", ix), "Review merge", enabled, cx, move |this: &mut Self, _, cx| {
-                        this.identity.merge = Some((compare.clone(), suggested.clone()));
-                        cx.notify();
-                    }).outline())
-                    .child(button(("duplicate-separate", ix), "Different people", enabled, cx,
-                        move |this: &mut Self, _, cx| this.write_identity(Write::Separate(separate.clone()), cx)).outline())
-                }
-            }))
-    }
 }
 
 #[cfg(test)]
@@ -854,6 +894,372 @@ mod tests {
     use crate::views::person_picker::fixtures::{self, sid};
     use broscribe_core::schema::Source;
     use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    fn explicitly_selected_profiles_use_the_review_confirmation_and_undo(cx: &mut TestAppContext) {
+        use crate::views::retention_fixtures::{due_recording, retention_args, retention_cli};
+        use gpui::component::Root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, fixture) =
+            fixtures::state_with_cli(cx, dir.path(), retention_cli(dir.path()));
+        let other = MeetingId::random();
+        let audio = [&fixture.meeting, &other].map(|id| due_recording(&lib, id));
+        ops::with_index(&lib, |tx, index| {
+            let mut meeting = tx.load_meeting(&fixture.meeting)?;
+            for id in [&fixture.ana, &fixture.jose] {
+                let person = tx.library().load_person(id)?;
+                meeting
+                    .participants
+                    .push(broscribe_core::schema::Participant {
+                        person_id: Some(person.id),
+                        name: Some(person.name),
+                        ..Default::default()
+                    });
+            }
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+        let untouched = lib.load_meeting(&other).unwrap();
+        cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
+        app.update(cx, |state, cx| state.open_review(cx));
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let entity = cx.new(|cx| ReviewView::new(app.clone(), window, cx));
+            view = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let view = view.unwrap();
+        cx.run_until_parked();
+        let pair = PersonPair::new(fixture.ana, fixture.jose);
+        view.update(cx, |view, cx| {
+            assert!(view.identity.snapshot.duplicates.is_empty());
+            view.preview_people_merge(pair.clone(), cx);
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        draw(&mut visual);
+        let keep = view.update(&mut visual, |view, _| {
+            view.identity.manual_merge.as_ref().unwrap().keep.clone()
+        });
+        let source = if keep == pair.0 { pair.1 } else { pair.0 };
+        assert!(lib.load_person(&source).is_ok());
+        click(&mut visual, "duplicate-confirm-0", Role::Button);
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let dialog = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "AlertDialog")
+                .unwrap();
+            assert!(dialog.description.contains("Keep the profile for"));
+            assert!(dialog.description.contains("will be removed"));
+            assert!(
+                gpui::base::test_support::snapshots(window)
+                    .iter()
+                    .any(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|id| id.to_string() == "duplicate-merge-no")
+                            && node.focused() == Some(true)
+                    })
+            );
+        });
+        assert!(lib.load_person(&source).is_ok());
+        click(&mut visual, "duplicate-merge-yes", Role::Button);
+        visual.run_until_parked();
+        assert!(lib.load_person(&source).is_err());
+        let merged = lib.load_meeting(&fixture.meeting).unwrap();
+        assert!(
+            merged
+                .participants
+                .iter()
+                .any(|entry| entry.person_id.as_ref() == Some(&keep))
+        );
+        assert!(
+            merged
+                .participants
+                .iter()
+                .all(|entry| entry.person_id.as_ref() != Some(&source))
+        );
+        click(&mut visual, "review-identity-undo", Role::Button);
+        visual.run_until_parked();
+        assert!(lib.load_person(&source).is_ok());
+        assert_eq!(lib.load_meeting(&other).unwrap(), untouched);
+        assert!(retention_args(dir.path()).is_empty());
+        assert!(audio.iter().all(|path| path.is_file()));
+    }
+
+    #[gpui::test]
+    fn merge_comparison_keeps_the_reviewed_profiles_across_a_refresh(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::click;
+        use gpui::component::Root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, fixture) = fixtures::state(cx, dir.path());
+        for person in [&fixture.ana, &fixture.jose] {
+            fixtures::enroll(&lib, person, &fixtures::voice(1.0));
+        }
+        app.update(cx, |state, cx| state.open_review(cx));
+        let mut entity = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| ReviewView::new(app.clone(), window, cx));
+            entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = entity.unwrap();
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(900.), px(1000.)));
+        view.update(&mut visual, |view, cx| {
+            view.rows.clear();
+            view.primary_len = 0;
+            assert_eq!(view.identity.snapshot.duplicates.len(), 1);
+            cx.notify();
+        });
+        click(&mut visual, "duplicate-review-1", Role::Button);
+        let mut person = lib.load_person(&fixture.jose).unwrap();
+        person.name = "José Updated".into();
+        ops::with_index(&lib, |tx, index| {
+            tx.save_person(&person)?;
+            index.upsert_person(tx, &person)
+        })
+        .unwrap();
+        let fresh = load_review(&lib).unwrap();
+        let revision = fresh.identity.duplicates[0].revision.clone();
+        view.update(&mut visual, |view, cx| {
+            view.apply_rows(view.generation, Ok(fresh), cx);
+            view.rows.clear();
+            view.primary_len = 0;
+            let shown = &view.identity.merge.as_ref().unwrap().preview;
+            assert_ne!(shown.revision, revision);
+            assert!(!shown.names.contains(&person.name));
+        });
+        click(&mut visual, "duplicate-confirm-1", Role::Button);
+        click(&mut visual, "duplicate-merge-yes", Role::Button);
+        visual.run_until_parked();
+        assert!(lib.load_person(&fixture.ana).is_ok());
+        assert!(lib.load_person(&fixture.jose).is_ok());
+        view.update(&mut visual, |view, _| {
+            assert!(view.identity.merge.is_none());
+            assert!(
+                view.message
+                    .as_deref()
+                    .unwrap()
+                    .contains("duplicate suggestion changed")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn stale_separation_and_resume_cannot_write_against_changed_profiles(cx: &mut TestAppContext) {
+        use super::super::tests::open_review_with;
+
+        let (window, _, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+            for person in [&fixture.ana, &fixture.jose] {
+                fixtures::enroll(lib, person, &fixtures::voice(1.0));
+            }
+        });
+        let duplicate = window
+            .update(cx, |view, _, _| {
+                view.identity.snapshot.duplicates[0].clone()
+            })
+            .unwrap();
+        let mut person = lib.load_person(&fixture.jose).unwrap();
+        person.name = "José Updated".into();
+        lib.write(|tx| tx.save_person(&person)).unwrap();
+        window
+            .update(cx, |view, _, cx| {
+                view.write_identity(
+                    Write::Separate(duplicate.pair.clone(), duplicate.revision),
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.message
+                        .as_deref()
+                        .unwrap()
+                        .contains("duplicate suggestion changed")
+                );
+            })
+            .unwrap();
+
+        // The current duplicate would be a valid fresh merge, but there is
+        // no longer a matching pending operation to resume.
+        let current = load_review(&lib).unwrap().identity.duplicates.remove(0);
+        let spec = MergePeople {
+            source: if current.keep == current.pair.0 {
+                current.pair.1
+            } else {
+                current.pair.0
+            },
+            keep: current.keep,
+            revision: current.revision,
+        };
+        window
+            .update(cx, |view, _, cx| {
+                view.write_identity(Write::ResumeMerge(spec), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(lib.load_person(&fixture.ana).is_ok());
+        assert!(lib.load_person(&fixture.jose).is_ok());
+        window
+            .update(cx, |view, _, _| {
+                assert!(
+                    view.message
+                        .as_deref()
+                        .unwrap()
+                        .contains("pending merge changed")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_old_history_control_cannot_undo_the_next_decision(cx: &mut TestAppContext) {
+        use super::super::tests::open_review;
+
+        let (window, _, lib, fixture, _dir) = open_review(cx);
+        let record = |other: PersonId| {
+            let pair = PersonPair::new(fixture.ana.clone(), other);
+            ops::with_index(&lib, |tx, index| {
+                ops::record_review_edit(tx, index, &fixtures::voice_model(), |tx, _| {
+                    ops::dismiss_person_duplicate(tx, &pair)
+                })
+            })
+            .unwrap()
+            .1
+        };
+        let first = record(fixture.jose);
+        let second = record(fixture.ana_other);
+        window
+            .update(cx, |view, _, cx| {
+                assert!(first.is_some() && second.is_some());
+                view.identity
+                    .remember("first separation", "First separation.".into(), first);
+                let shown = view.replay_target(false).unwrap();
+                view.identity
+                    .remember("next separation", "Next separation.".into(), second);
+                view.replay_shown(false, &shown, cx);
+                assert!(!view.identity.saving);
+                assert_eq!(view.identity.undo_edits.len(), 2);
+                assert!(
+                    view.message
+                        .as_deref()
+                        .unwrap()
+                        .contains("selection changed")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn merge_confirmation_is_safe_on_enter_and_restores_focus_on_escape(cx: &mut TestAppContext) {
+        use gpui::base::test_support::snapshots;
+        use gpui::component::{Root, WindowExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, lib, fixture) = fixtures::state(cx, dir.path());
+        cx.update(|cx| cx.bind_keys(crate::ui::keymap::key_bindings(cx)));
+        let pair = PersonPair::new(fixture.ana.clone(), fixture.jose.clone());
+        let keep_side = usize::from(pair.1 == fixture.ana);
+        let mut names = ["José Example".into(), "José Example".into()];
+        names[keep_side] = "Ana Example".into();
+        let duplicate = PersonDuplicate {
+            pair,
+            names,
+            keep: fixture.ana.clone(),
+            keep_locked: false,
+            samples: [None, None],
+            score: 0.97,
+            meeting_count: 2,
+            revision: "fixture".into(),
+        };
+
+        for identify in [false, true] {
+            app.update(cx, |state, cx| {
+                if identify {
+                    state.open_identify(None, cx);
+                } else {
+                    state.open_review(cx);
+                }
+            });
+            let mut view = None;
+            let window = cx.add_window(|window, cx| {
+                let entity = cx.new(|cx| ReviewView::new(app.clone(), window, cx));
+                view = Some(entity.clone());
+                Root::new(entity, window, cx)
+            });
+            let view = view.unwrap();
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(900.), px(1000.)));
+            view.update(&mut visual, |view, cx| {
+                view.rows.clear();
+                view.primary_len = 0;
+                view.identity.snapshot.duplicates = vec![duplicate.clone()];
+                cx.notify();
+            });
+            // Review reserves row zero for the pair explicitly chosen in People.
+            let ix = usize::from(!identify);
+            click(&mut visual, &format!("duplicate-review-{ix}"), Role::Button);
+            click(
+                &mut visual,
+                &format!("duplicate-confirm-{ix}"),
+                Role::Button,
+            );
+            let cancel_focused = |visual: &mut VisualTestContext| {
+                visual.update(|window, cx| {
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    let dialog = tree
+                        .nodes
+                        .iter()
+                        .find(|node| node.role == "AlertDialog")
+                        .unwrap();
+                    assert!(
+                        dialog
+                            .description
+                            .contains("Keep the profile for Ana Example")
+                    );
+                    assert!(
+                        dialog
+                            .description
+                            .contains("The profile for José Example will be removed.")
+                    );
+                    assert!(snapshots(window).iter().any(|node| {
+                        node.path()
+                            .last()
+                            .is_some_and(|id| id.to_string() == "duplicate-merge-no")
+                            && node.focused() == Some(true)
+                    }));
+                });
+            };
+            cancel_focused(&mut visual);
+            visual.simulate_keystrokes("enter");
+            visual.simulate_event(gpui::KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            visual.run_until_parked();
+            cancel_focused(&mut visual);
+            assert!(lib.load_person(&fixture.jose).is_ok());
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            draw(&mut visual);
+            visual.update(|window, cx| {
+                assert!(!window.has_active_dialog(cx));
+                let view = view.read(cx);
+                assert!(view.duplicate_merge_focus.is_focused(window));
+                assert_eq!(view.focus.is_some(), identify);
+                assert!(view.message.is_none());
+            });
+        }
+    }
 
     #[gpui::test]
     fn matching_voices_are_previewed_before_a_single_confirmation(cx: &mut TestAppContext) {
@@ -881,9 +1287,10 @@ mod tests {
         window
             .update(cx, |view, _, cx| {
                 let key = view.rows[0].key();
-                assert_eq!(view.identity.snapshot.groups.get(&key).unwrap().meetings, 2);
+                assert_eq!(view.identity.snapshot.groups[&key].meeting_count(), 2);
                 view.preview_identification(
-                    key,
+                    key.clone(),
+                    view.identity.snapshot.groups[&key].clone(),
                     PersonChoice::Existing(fixture.ana.clone()),
                     Some("Ana Silva".to_owned()),
                     cx,

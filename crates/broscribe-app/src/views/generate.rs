@@ -63,6 +63,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::ui::kit::Button;
+use crate::ui::kit::DialogBody as _;
+use crate::ui::kit::Input;
+use crate::ui::kit::Textarea;
 use broscribe_core::config::{
     Config, INSTRUCTIONS_MAX_CHARS, validate_instructions, validate_model_name,
 };
@@ -73,8 +77,8 @@ use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui::base::SelectableText;
 use gpui::component::ActiveTheme as _;
-use gpui::component::button::{Button, ButtonVariants as _};
-use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui::component::button::ButtonVariants as _;
+use gpui::component::input::{InputEvent, InputState, TextareaState};
 use gpui::component::popover::Popover;
 use gpui::component::{Sizable as _, WindowExt as _};
 use gpui::prelude::FluentBuilder as _;
@@ -441,6 +445,11 @@ pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
                 "{name} is already being generated for this meeting; wait for it to finish."
             ),
         },
+        "consent_required"
+            if e.user_text() == broscribe_core::publication::PROVIDER_APPROVAL_CHANGED =>
+        {
+            e.user_text()
+        }
         "consent_required" => {
             "Turn on this provider and agree to its terms before using it.".to_owned()
         }
@@ -452,6 +461,10 @@ pub fn refusal_text(e: &CliError, target: &GenerationTarget) -> String {
 /// notes. {Cause}.”: the run's failure, its cause as a sentence (left
 /// out when unknown).
 pub fn generation_failure(target: &GenerationTarget, cause: &str) -> String {
+    let cause = crate::generation::generation_recovery(
+        cause,
+        matches!(target, GenerationTarget::Template { .. }),
+    );
     let what = match target {
         GenerationTarget::Summary => "Couldn't generate the summary.".to_owned(),
         GenerationTarget::Template { name, .. } => format!("Couldn't run {name}."),
@@ -532,6 +545,7 @@ pub(crate) struct GenerationSelection {
 #[derive(Clone)]
 struct Submission {
     selection: GenerationSelection,
+    provider_confirmation: String,
     instructions: Option<String>,
 }
 
@@ -1213,7 +1227,7 @@ impl GeneratePanel {
     pub fn open_provider_settings(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |_, cx| {
             cx.emit(crate::state::AppEvent::OpenSettings(Some(
-                crate::state::SettingsPage::AiProviders,
+                crate::state::SettingsPage::SummariesAndTemplates,
             )));
         });
     }
@@ -1370,7 +1384,16 @@ impl GeneratePanel {
         {
             return;
         }
+        let Some(provider_confirmation) = self
+            .row(&provider)
+            .and_then(|row| row.provider_confirmation.clone())
+        else {
+            self.other_error = Some("The provider destination is unavailable. Reopen generation options to refresh the providers.".into());
+            cx.notify();
+            return;
+        };
         let submission = Submission {
+            provider_confirmation,
             selection: GenerationSelection {
                 provider,
                 choice,
@@ -1418,13 +1441,17 @@ impl GeneratePanel {
         let run = self.run;
         self.request = None;
         self.set_phase(Phase::Submitting, cx);
-        let command = generate_args(
+        let mut command = generate_args(
             &self.meeting_id,
             &self.target,
             &provider,
             model.as_deref(),
             instructions.is_some(),
         );
+        command.extend(args([
+            "--expect-providers",
+            &submission.provider_confirmation,
+        ]));
         // The app owns the submission and watches its run after navigation.
         // The CLI reads the durable result baseline atomically with enqueue.
         let watched = WatchedJob {
@@ -1818,8 +1845,6 @@ impl GeneratePanel {
 
     // ---- rendering ----
 
-    /// A named radio option for the provider or model.
-    #[allow(clippy::too_many_arguments)]
     /// The status line: queue position or provider, model and elapsed time
     /// while the job is followed; the outcome after.
     pub fn status(&self, cx: &gpui::App) -> Option<(String, bool)> {
@@ -1922,22 +1947,26 @@ pub(crate) const OPTIONS_CONTEXT: &str = "BroScribeGenerationOptions";
 pub(crate) const AI_RESULT_NOTE: &str = "Written by AI from the transcript. It may contain mistakes. Check names, dates and decisions before you share it.";
 
 fn destination(row: &ProviderRow) -> String {
+    let name = row.origin.as_ref().map_or_else(
+        || row.name.clone(),
+        |origin| format!("{} ({origin})", row.name),
+    );
     let destination = match row.location {
         ProviderLocation::Local => format!(
             "Runs locally via {} (Local). Transcript text, notes and instructions stay on this computer.",
-            row.name
+            name
         ),
         ProviderLocation::Cloud => format!(
             "Sends the transcript text, your notes and instructions to {} (Cloud).",
-            row.name
+            name
         ),
         ProviderLocation::Cli => format!(
             "Sends the transcript text, your notes and instructions to {}. That tool may use its online service.",
-            row.name
+            name
         ),
         ProviderLocation::Unknown => format!(
             "Sends the transcript text, your notes and instructions to {}. Its location is unknown.",
-            row.name
+            name
         ),
     };
     format!(
@@ -1952,7 +1981,8 @@ fn provider_option(row: &ProviderRow) -> OptionItem {
         ProviderLocation::Cli => "Command-line tool",
         ProviderLocation::Unknown => "Location unknown",
     };
-    OptionItem::new(&row.id, format!("{} · {location}", row.name))
+    let destination = row.origin.as_deref().unwrap_or(location);
+    OptionItem::new(&row.id, format!("{} · {destination}", row.name))
 }
 
 type ProviderFocus = std::rc::Rc<std::cell::RefCell<Option<gpui::FocusHandle>>>;
@@ -1997,6 +2027,10 @@ impl GeneratePanel {
     fn generation_fields(&self, provider_focus: Option<ProviderFocus>, cx: &Context<Self>) -> Div {
         let idle = !self.phase.in_flight();
         let rows = self.providers.as_ref().and_then(|v| v.as_ref().ok());
+        // The design draws Provider and Model as dropdown selects, one
+        // control each with the turned-on providers (and their models)
+        // listed in it, not as radio groups; their open lists are named,
+        // counted and placed through `ui::select::option_row`.
         let provider = Picker::new(
             "generate-provider",
             "Provider",
@@ -2007,15 +2041,26 @@ impl GeneratePanel {
         )
         .disabled(!idle)
         .when_some(provider_focus, Picker::track_control_focus);
+        // The options are narrow wherever they open (a 25 rem popover, or
+        // the dialog in a narrow window): each label sits above its control,
+        // so the control has the surface's width. Beside a 6 rem label the
+        // provider's name was cut ("Local notes model · Command-li…") at
+        // every text size.
+        let stacked = true;
         let field = |id, label, control: gpui::AnyElement| {
             div()
+                .w_full()
                 .flex()
                 .gap_2()
-                .items_center()
-                .child(text_line(id, Role::Label, label).w(rems(6.)).flex_none())
-                .child(div().flex_1().min_w_0().child(control))
+                .when_else(stacked, |row| row.flex_col(), |row| row.items_center())
+                .child(
+                    text_line(id, Role::Label, label)
+                        .when(!stacked, |label| label.w(rems(6.)))
+                        .flex_none(),
+                )
+                .child(div().w_full().flex_1().min_w_0().child(control))
         };
-        let mut form = kit::stack().child(field(
+        let mut form = kit::stack().w_full().min_w_0().child(field(
             "generate-provider-label",
             "Provider",
             provider.into_any_element(),
@@ -2078,10 +2123,16 @@ impl GeneratePanel {
                 "generate-model-label",
                 "Model",
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .gap_2()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(model))
+                    .when_else(
+                        self.options_dialog,
+                        |row| row.flex_col().items_start(),
+                        |row| row.items_center(),
+                    )
+                    .child(div().w_full().flex_1().min_w_0().child(model))
                     .child(
                         button(
                             "models-refresh",
@@ -2195,8 +2246,10 @@ impl GeneratePanel {
         if self.options_dialog {
             let panel = cx.weak_entity();
             let close = panel.clone();
-            let width = (window.rem_size() * 25.).min(window.viewport_size().width - gpui::px(24.));
             window.open_dialog(cx, move |dialog, window, cx| {
+                // Follow the text size and window, which can change while open.
+                let width =
+                    (window.rem_size() * 25.).min(window.viewport_size().width - gpui::px(24.));
                 // BroScribe's dialogs stand on the popover ground, not the desk.
                 let dialog = dialog.bg(cx.theme().popover);
                 let content = panel
@@ -2206,7 +2259,7 @@ impl GeneratePanel {
                 dialog
                     .width(width)
                     .close_button(false)
-                    .children(content)
+                    .scroll_body("generate-options-dialog-body", div().children(content))
                     .on_close(move |_, _, cx| {
                         close
                             .update(cx, |panel, cx| {
@@ -2286,7 +2339,14 @@ impl GeneratePanel {
             .on_action(cx.listener(|this, _: &SubmitGeneration, window, cx| {
                 this.submit_options(window, cx);
             }))
-            .child(heading("generate-title", title));
+            // In a narrow panel the options are a toolkit dialog, which
+            // takes its name from this heading; as a popover, its layer
+            // names it.
+            .child(if self.options_dialog {
+                kit::dialog_heading("generate-title", title)
+            } else {
+                heading("generate-title", title)
+            });
         if matches!(&self.providers, Some(Ok(rows)) if !rows.is_empty()) {
             let focus = std::mem::take(&mut self.focus_provider).then(|| {
                 let focus = std::rc::Rc::new(std::cell::RefCell::new(None::<gpui::FocusHandle>));
@@ -2316,9 +2376,17 @@ impl GeneratePanel {
             .instructions_override(cx)
             .as_deref()
             .is_none_or(|text| validate_instructions(text).is_ok());
+        let can_submit = self.can_generate() && instructions_valid;
+        let hint = crate::ui::keymap::shortcuts(
+            broscribe_platform_native::NativePlatform::host_platform(),
+        )
+        .into_iter()
+        .find(|row| row.keys == "secondary-enter" && row.action.partial_eq(&SubmitGeneration))
+        .and_then(|row| row.keystroke(cx));
         body.child(
             div()
                 .flex()
+                .flex_wrap()
                 .justify_end()
                 .gap_2()
                 .child(
@@ -2332,17 +2400,28 @@ impl GeneratePanel {
                     .ghost(),
                 )
                 .child(
-                    button(
-                        "generate",
-                        label,
-                        self.can_generate() && instructions_valid,
+                    kit::primary(
+                        button("generate", label, can_submit, cx, |this, window, cx| {
+                            this.submit_options(window, cx)
+                        }),
+                        !can_submit,
                         cx,
-                        |this, window, cx| this.submit_options(window, cx),
                     )
                     .when_some(self.disabled_reason(), |button, reason| {
                         kit::disable_with_reason(button, true, reason, cx)
                     }),
-                ),
+                )
+                .children(hint.map(|keystroke| {
+                    use gpui::base::TestTextExt as _;
+                    let label = gpui::component::kbd::Kbd::format(&keystroke);
+                    div()
+                        .flex_none()
+                        .self_center()
+                        .text_role(TextRole::Caption)
+                        .text_color(cx.theme().muted_foreground)
+                        .test_text(label.clone())
+                        .child(label)
+                })),
         )
     }
 
@@ -2380,7 +2459,7 @@ impl GeneratePanel {
         let GenerationTarget::Template { id, name } = &self.target else {
             unreachable!("only templates have Run controls");
         };
-        let (verb, label) = if self.has_enrichment() {
+        let (verb, description) = if self.has_enrichment() {
             ("Run again", format!("Run {name} again…"))
         } else {
             ("Run", format!("Run {name}…"))
@@ -2389,7 +2468,8 @@ impl GeneratePanel {
         let trigger = kit::disable_action(
             Button::new(SharedString::from(format!("template-run-{id}")))
                 .label(format!("{verb}…"))
-                .accessibility_label(label)
+                .accessibility_label(format!("{verb}… {name}"))
+                .tooltip(description)
                 .outline()
                 .small()
                 .track_focus(&self.header_focus),
@@ -2441,25 +2521,29 @@ impl GeneratePanel {
                 }
                 cx.notify();
             }))
-            .content(move |popover, window, cx| {
-                entity
-                    .update(cx, |this, cx| {
-                        if this.options_focus_out.is_none() {
-                            this.options_focus_out = Some(cx.on_focus_out(
-                                &popover.focus_handle(cx),
-                                window,
-                                |this, _, _, cx| {
-                                    this.options = None;
-                                    this.options_opener = None;
-                                    this.options_focus_out = None;
-                                    cx.notify();
-                                },
-                            ));
-                        }
-                        this.options_content(window, cx)
-                    })
-                    .unwrap_or_else(|_| div())
-            })
+            .content(kit::layered(
+                "generate-options-layer",
+                "Summary options",
+                move |popover, window, cx| {
+                    entity
+                        .update(cx, |this, cx| {
+                            if this.options_focus_out.is_none() {
+                                this.options_focus_out = Some(cx.on_focus_out(
+                                    &popover.focus_handle(cx),
+                                    window,
+                                    |this, _, _, cx| {
+                                        this.options = None;
+                                        this.options_opener = None;
+                                        this.options_focus_out = None;
+                                        cx.notify();
+                                    },
+                                ));
+                            }
+                            this.options_content(window, cx)
+                        })
+                        .unwrap_or_else(|_| div())
+                },
+            ))
             .into_any_element()
     }
 
@@ -2490,8 +2574,6 @@ impl GeneratePanel {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(heading("overview-summary", "Summary"))
-            .child(div().flex_1())
             .children(self.restore_control(cx))
             .when(has_result, |row| {
                 row.child(
@@ -2527,57 +2609,15 @@ impl GeneratePanel {
         } else {
             header = header.child(self.options_trigger(trigger, enabled, window, cx));
         }
-        let mut panel = kit::stack().child(header);
-        if let Some(credit) = &self.summary_credit {
-            let (words, spoken) = crate::views::meeting::credit_text(
-                "AI summary",
-                &self.name(&credit.provider, cx),
-                credit.model.as_deref(),
-                credit.requested.as_deref(),
-                credit.reported,
-                (
-                    &crate::ui::format::local_date_time(&credit.created),
-                    &crate::ui::format::spoken_date_time(&credit.created),
-                ),
-            );
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .id("enrichment-credit")
-                            .aria_label(spoken)
-                            .role(Role::Label)
-                            .text_role(TextRole::Caption)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(words),
-                    )
-                    .children(
-                        credit
-                            .instructions
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|text| !text.is_empty())
-                            .map(credit_instructions),
-                    ),
-            );
-            if self.stale {
-                panel = panel.child(div().flex().items_center().flex_wrap().gap_2()
-                    .child(status_line("summary-stale", StatusKind::Attention,
-                        "Out of date: the transcript or its names changed after this summary was written.", cx))
-                    .when(enabled, |row| row.child(
-                        button("stale-regenerate", "Regenerate…", true, cx, |this, window, cx| {
-                            this.open_options(OptionsAnchor::Stale, window, cx);
-                        }).link().small())));
-            }
-            panel = panel.child(
-                text_line("summary-ai-note", Role::Label, AI_RESULT_NOTE)
-                    .text_role(TextRole::Caption)
-                    .text_color(crate::ui::brand::brand(cx).ai_foreground),
-            );
+        let mut panel = kit::stack().min_w_0().max_w_full().child(header);
+        if has_result && self.stale {
+            panel = panel.child(div().flex().items_center().flex_wrap().gap_2()
+                .child(status_line("summary-stale", StatusKind::Attention,
+                    "Out of date: the transcript or its names changed after this summary was written.", cx))
+                .when(enabled, |row| row.child(
+                    button("stale-regenerate", "Regenerate…", true, cx, |this, window, cx| {
+                        this.open_options(OptionsAnchor::Stale, window, cx);
+                    }).link().small())));
         }
         if let Some(line) = self.render_status(cx) {
             panel = panel.child(line);
@@ -2616,6 +2656,54 @@ impl GeneratePanel {
         }
         panel
     }
+
+    pub(crate) fn summary_credit(&self, cx: &App) -> Option<Div> {
+        let credit = self.summary_credit.as_ref()?;
+        let (words, spoken) = crate::views::meeting::credit_text(
+            "AI summary",
+            &self.name(&credit.provider, cx),
+            credit.model.as_deref(),
+            credit.requested.as_deref(),
+            credit.reported,
+            (
+                &crate::ui::format::local_date_time(&credit.created),
+                &crate::ui::format::spoken_date_time(&credit.created),
+            ),
+        );
+        #[cfg(test)]
+        let words = gpui::base::TestTextExt::test_text(words.clone(), words);
+        Some(
+            kit::stack()
+                .w_full()
+                .child(
+                    div()
+                        .id("enrichment-credit")
+                        .aria_label(spoken)
+                        .role(Role::Label)
+                        .text_role(TextRole::Caption)
+                        .debug_selector(|| "enrichment-credit".into())
+                        .w_full()
+                        .whitespace_normal()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(words),
+                )
+                .children(
+                    credit
+                        .instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(credit_instructions),
+                )
+                .child(
+                    text_line("summary-ai-note", Role::Label, AI_RESULT_NOTE)
+                        .w_full()
+                        .whitespace_normal()
+                        .text_role(TextRole::Caption)
+                        .text_color(crate::ui::brand::brand(cx).ai_foreground),
+                ),
+        )
+    }
 }
 
 fn credit_instructions(instructions: &str) -> Popover {
@@ -2631,15 +2719,20 @@ fn credit_instructions(instructions: &str) -> Popover {
                 .label("custom instructions")
                 .tooltip(text.clone()),
         )
-        .child(
-            div()
-                .id("credit-instructions-text")
-                .role(Role::Label)
-                .aria_label(text.clone())
+        .child(kit::popover_layer(
+            "credit-instructions-layer",
+            "Custom instructions",
+            kit::scroll_y("credit-instructions-text")
+                .text_region("Custom instructions")
                 .max_h(rems(15.))
-                .overflow_y_scroll()
-                .child(SelectableText::new("credit-instructions-run", text)),
-        )
+                .child(
+                    div()
+                        .id("credit-instructions-words")
+                        .role(Role::Label)
+                        .aria_label(text.clone())
+                        .child(SelectableText::new("credit-instructions-run", text)),
+                ),
+        ))
 }
 
 impl GeneratePanel {
@@ -3072,6 +3165,8 @@ mod tests {
             http,
             location: ProviderLocation::Unknown,
             has_key: None,
+            origin: None,
+            provider_confirmation: Some("synthetic-grant".into()),
         }
     }
 
@@ -3285,12 +3380,12 @@ mod tests {
             dir.join("providers.json"),
             json!({"providers": [
                 {"id": "agent-a", "name": "Synthetic Agent", "purpose": "llm", "location":"cli",
-                 "runtime": "agent-cli", "enabled": true, "consented": true},
+                 "runtime": "agent-cli", "enabled": true, "consented": true, "provider_confirmation": "synthetic-agent-grant"},
                 {"id": "agent-off", "name":"Disabled Synthetic Agent", "purpose": "llm", "runtime": "agent-cli",
                  "enabled": false, "consented": false},
                 {"id": "remote", "name": "Synthetic Remote", "purpose": "llm",
                  "runtime": "openai-compatible-http", "enabled": true,
-                 "consented_at": "2026-11-15T00:00:00+00:00"},
+                 "consented_at": "2026-11-15T00:00:00+00:00", "provider_confirmation": "synthetic-remote-grant"},
                 {"id": "embed", "purpose": "text_embedding",
                  "runtime": "openai-compatible-http", "enabled": true, "consented": true}
             ]})
@@ -3434,6 +3529,7 @@ mod tests {
             kind: Some(ENRICH_KIND.into()),
             meeting_id: None,
             fraction: None,
+            failure_attempt: None,
             message: None,
         }));
         batch
@@ -3515,7 +3611,7 @@ mod tests {
         assert_eq!(
             enrich_calls(f.dir.path()),
             [format!(
-                "--library {} --json enrich {} --queue --provider agent-a --model alpha-1",
+                "--library {} --json enrich {} --queue --provider agent-a --model alpha-1 --expect-providers synthetic-agent-grant",
                 f.lib.root().display(),
                 f.s.meeting
             )]
@@ -3610,6 +3706,7 @@ mod tests {
             kind: Some(ENRICH_KIND.into()),
             meeting_id: None,
             fraction: None,
+            failure_attempt: None,
             message: Some("synthetic provider error".into()),
         }));
         f.app.update(cx, |s, cx| s.apply_worker_batch(failed, cx));
@@ -3702,6 +3799,7 @@ mod tests {
             kind: Some(ENRICH_KIND.into()),
             meeting_id: None,
             fraction: None,
+            failure_attempt: None,
             message: Some(format!(
                 "inference error: synthetic-zq8 returned {PRIVATE}/reply.json (exit status: 9)"
             )),
@@ -3722,7 +3820,13 @@ mod tests {
     fn finish_like_the_worker(f: &Fixture, lease: broscribe_core::queue::LeaseHandle) {
         lease.release(&f.lib).unwrap();
         f.lib
-            .write(|tx| Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND))
+            .write(|tx| {
+                Queue::open(tx.root())?.remove_finished(
+                    tx,
+                    ENRICH_KIND,
+                    &FakeProcessProbe::new(4242),
+                )
+            })
             .unwrap();
         assert_eq!(job_state(f.lib.root(), &f.job).unwrap(), None);
     }
@@ -3851,7 +3955,7 @@ mod tests {
         assert_eq!(
             enrich_calls(f.dir.path()),
             [format!(
-                "--library {} --json enrich {} --queue --provider agent-a",
+                "--library {} --json enrich {} --queue --provider agent-a --expect-providers synthetic-agent-grant",
                 f.lib.root().display(),
                 f.s.meeting
             )]
@@ -3879,7 +3983,7 @@ mod tests {
             .read_with(cx, |p, _| assert!(p.other_error().is_none()));
         assert!(
             enrich_calls(f.dir.path())[1]
-                .ends_with("--queue --provider agent-a --model synthetic-model")
+                .ends_with("--queue --provider agent-a --model synthetic-model --expect-providers synthetic-agent-grant")
         );
 
         // A meeting whose generation is already queued cannot start another.
@@ -4117,6 +4221,107 @@ mod tests {
         draw(&mut visual);
         assert!(f.panel.read_with(&visual, |p, _| p.options.is_none()));
         assert!(enrich_calls(f.dir.path()).is_empty());
+    }
+
+    /// Round 13: the run options open as a dialog in a narrow panel and
+    /// scroll in the kit; at both sizes in a short window, Tab reveals every
+    /// option and passes through the multi-line instructions.
+    #[gpui::test]
+    fn r13_run_options_dialog_tab_reveals_every_option(cx: &mut TestAppContext) {
+        let f = open(cx);
+        // The main window's smallest size.
+        let (panel, visual) = crate::ui::kit::root_window(cx, 600., 420., |window, cx| {
+            cx.new(|cx| {
+                let mut panel = GeneratePanel::new(
+                    f.app.clone(),
+                    f.s.meeting.clone(),
+                    GenerationTarget::Summary,
+                    window,
+                    cx,
+                );
+                panel.set_options_width(gpui::px(420.), cx);
+                panel.ensure_loaded(cx);
+                panel
+            })
+        });
+        crate::ui::kit::dialog_gate::click(visual, "regenerate", Role::Button);
+        assert!(panel.read_with(visual, |panel, _| panel.options_dialog));
+        visual.update(|window, cx| {
+            let primary = crate::ui::kit::painted_primary_actions(window, cx);
+            let keys = if broscribe_platform_native::NativePlatform::host_platform()
+                == broscribe_platform::HostPlatform::MacOs
+            {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            };
+            let keys = gpui::component::kbd::Kbd::format(&gpui::Keystroke::parse(keys).unwrap());
+            assert!(primary.iter().any(|id| id == "generate"));
+            assert!(
+                gpui::base::test_support::texts(window)
+                    .iter()
+                    .any(|text| text.text() == keys)
+            );
+        });
+        crate::ui::kit::assert_tab_region_at_both_sizes(
+            visual,
+            "Run options",
+            "generate-options-dialog-body",
+            &["Provider"],
+        );
+    }
+
+    /// Round 14, part 4 (K4): in a wide window the run options open as a
+    /// popover, where the provider's field sat beside a 6 rem label and its
+    /// name was cut. Labels sit above their fields there too: the provider
+    /// field takes the popover's width, at both sizes.
+    #[gpui::test]
+    fn run_options_popover_gives_the_provider_its_width(cx: &mut TestAppContext) {
+        use crate::ui::kit::dialog_gate::{click, draw};
+        let f = open(cx);
+        let (panel, visual) = crate::ui::kit::root_window(cx, 1440., 900., |window, cx| {
+            cx.new(|cx| {
+                let mut panel = GeneratePanel::new(
+                    f.app.clone(),
+                    f.s.meeting.clone(),
+                    GenerationTarget::Summary,
+                    window,
+                    cx,
+                );
+                panel.ensure_loaded(cx);
+                panel
+            })
+        });
+        for size in [
+            broscribe_core::config::ReadingSize::Standard,
+            broscribe_core::config::ReadingSize::Largest,
+        ] {
+            crate::ui::kit::use_text_size(visual, size);
+            click(visual, "regenerate", Role::Button);
+            draw(visual);
+            assert!(panel.read_with(visual, |panel, _| panel.options.is_some()));
+            assert!(!panel.read_with(visual, |panel, _| panel.options_dialog));
+            let (field, rem) = visual.update(|window, _| {
+                let field = gpui::base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|node| {
+                        node.label() == Some("Provider")
+                            && node.role() == Some(gpui::Role::ComboBox)
+                    })
+                    .expect("the provider field is drawn")
+                    .bounds();
+                (field, window.rem_size())
+            });
+            // The popover is 25 rem wide with 1 rem of padding each side.
+            assert!(
+                field.size.width >= rem * 22.,
+                "{size:?}: the provider field is {:?} wide ({:?} rem)",
+                field.size.width,
+                field.size.width / rem
+            );
+            visual.simulate_keystrokes("escape");
+            draw(visual);
+        }
     }
 
     #[gpui::test]
@@ -4458,7 +4663,7 @@ mod tests {
         f.panel.update(cx, |p, cx| p.open_provider_settings(cx));
         assert_eq!(
             requested.get(),
-            Some(crate::state::SettingsPage::AiProviders)
+            Some(crate::state::SettingsPage::SummariesAndTemplates)
         );
     }
 
@@ -4586,19 +4791,15 @@ mod tests {
             // The meeting needs speaker review, so Overview shows the panel.
             assert!(p.ticking());
         });
-        // Showing its tab starts the timer; another tab stops it.
-        let set_tab = |tab: MeetingTab, cx: &mut TestAppContext| {
-            window
-                .update(cx, |view, _, cx| view.set_tab(tab, cx))
-                .unwrap();
+        // The summary stays visible beside the transcript until its
+        // own disclosure is closed.
+        let toggle_summary = |cx: &mut TestAppContext| {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            crate::ui::kit::dialog_gate::click(&mut visual, "about-summary", Role::Button);
         };
-        set_tab(MeetingTab::Transcript, cx);
+        toggle_summary(cx);
         panel.read_with(cx, |p, _| assert!(!p.ticking()));
-        set_tab(MeetingTab::Overview, cx);
-        panel.read_with(cx, |p, _| assert!(p.ticking()));
-        set_tab(MeetingTab::Templates, cx);
-        panel.read_with(cx, |p, _| assert!(!p.ticking()));
-        set_tab(MeetingTab::Overview, cx);
+        toggle_summary(cx);
         panel.read_with(cx, |p, _| assert!(p.ticking()));
         // Not started here: nothing to announce.
         app.read_with(cx, |s, _| assert!(!s.generations().is_watching(&job)));
@@ -4628,8 +4829,10 @@ mod tests {
             })
             .unwrap();
         lease.release(&lib).unwrap();
-        lib.write(|tx| Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND))
-            .unwrap();
+        lib.write(|tx| {
+            Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
+        })
+        .unwrap();
         window
             .update(cx, |view, window, cx| view.reload(window, cx))
             .unwrap();
@@ -4707,8 +4910,10 @@ mod tests {
             })
             .unwrap();
         lease.release(&lib).unwrap();
-        lib.write(|tx| Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND))
-            .unwrap();
+        lib.write(|tx| {
+            Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
+        })
+        .unwrap();
         app.update(cx, |s, cx| {
             s.apply_worker_batch(event(ProgressEventKind::JobDone, &job), cx)
         });
@@ -4761,7 +4966,7 @@ mod tests {
         cx.run_until_parked();
         let call = enrich_calls(f.dir.path()).pop().unwrap();
         assert!(
-            call.ends_with("--queue --provider agent-a --instructions-stdin"),
+            call.ends_with("--queue --provider agent-a --instructions-stdin --expect-providers synthetic-agent-grant"),
             "{call}"
         );
         assert!(

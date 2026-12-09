@@ -6,6 +6,7 @@ pub mod execution;
 pub mod fakes;
 pub mod http;
 pub mod llm;
+pub mod outbound;
 pub mod preflight;
 pub mod pull;
 pub mod registry;

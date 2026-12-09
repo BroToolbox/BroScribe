@@ -25,7 +25,8 @@ enum Opener {
     Confirm,
     /// A text field (`InputState::new`).
     Field,
-    /// A menu, including submenus and context menus.
+    /// A kit menu (`kit::Menu`), including submenus and context menus:
+    /// Escape closes it and returns to what opened it.
     Menu,
 }
 
@@ -48,80 +49,106 @@ type Surface = (&'static str, &'static str, Opener, usize, Escape);
 
 #[rustfmt::skip]
 const SURFACES: &[Surface] = &[
-    ("menu.rs", "show_shortcuts", Dialog, 1, Component),
+    ("menu.rs", "append_popup_entries", Menu, 1, Component),
+    ("menu.rs", "show_shortcut_dialog", Dialog, 1, Component),
+    ("ui.rs", "new", Field, 1, Persistent),
     ("ui.rs", "open_main_menu", Menu, 1, Component),
-    ("ui.rs", "processing_status", Popover, 1, Component),
+    ("views/actions/mod.rs", "new", Field, 1, Persistent),
+    ("views/activity/actions.rs", "confirm_cleanup_dismissal_with_actions", Confirm, 1, SharedConfirmation),
+    ("views/activity/mod.rs", "new", Popover, 1, Component),
+    // The kit date field's calendar: a kit popover (Escape returns to its
+    // button; actions_date_filter_popover_tab_reveals_and_escape_returns).
+    ("ui/kit/date_field.rs", "new", Popover, 1, Component),
     ("ui.rs", "sync_import_dialog", Dialog, 1, Component),
-    ("ui.rs", "toolbar", Popover, 1, Component),
     ("ui/kit.rs", "confirm_dialog", AlertDialog, 1, Component),
-    ("ui/kit.rs", "open", Menu, 1, Component),
+    // The kit's menu hosts: a button's menu, a right click's and a view's
+    // (round 16): Escape and Tab close the menu on its opener
+    // (r16_meeting_more_menu_is_named_counted_and_separated,
+    // r16_main_menu_is_named_counted_and_tab_closes_it).
+    ("ui/kit/menu.rs", "opens_menu", Menu, 1, Component),
+    ("ui/kit/menu.rs", "render", Menu, 2, Component),
+    ("ui/kit/menu.rs", "show", Menu, 1, Component),
+    ("ui/windows.rs", "quit_dialog", Confirm, 1, SharedConfirmation),
     ("views/delete_meeting.rs", "present", Confirm, 1, SharedConfirmation),
     ("views/generate.rs", "credit_instructions", Popover, 1, Component),
     ("views/generate.rs", "new", Field, 2, In("Run options")),
     ("views/generate.rs", "open_options", Dialog, 1, Component),
     ("views/generate.rs", "options_trigger", Popover, 1, Component),
     ("views/import_sheet.rs", "new", Field, 2, In("Import dialog")),
-    ("views/integrations.rs", "account_menu", Menu, 1, Component),
-    ("views/integrations.rs", "ensure_direct_inputs", Field, 1, Persistent),
-    ("views/integrations.rs", "open_catalog", Dialog, 1, Component),
-    ("views/integrations.rs", "open_confirmation", Confirm, 1, SharedConfirmation),
-    ("views/integrations.rs", "open_delegated", Dialog, 1, Component),
-    ("views/integrations.rs", "open_delegated", Field, 2, In("delegated calendar dialog")),
-    ("views/integrations.rs", "secret_input", Field, 1, Persistent),
-    ("views/library.rs", "filters_button", Popover, 1, Component),
-    ("views/library.rs", "import_run_row", Menu, 1, Component),
-    ("views/library.rs", "new", Field, 1, Persistent),
-    ("views/library.rs", "open_row_menu", Menu, 1, Component),
-    ("views/library.rs", "render_row", Menu, 1, Component),
-    ("views/library.rs", "toolbar_controls", Menu, 1, Component),
-    ("views/meeting.rs", "meeting_tabs", Menu, 1, Component),
-    ("views/meeting.rs", "new", Field, 2, In("Add tag and Find in transcript")),
-    ("views/meeting.rs", "present_export_from", Dialog, 1, Component),
-    ("views/meeting.rs", "start_rename_from", Field, 1, In("Rename meeting")),
+    ("views/settings/integrations.rs", "account_menu", Menu, 1, Component),
+    ("views/settings/integrations.rs", "ensure_direct_inputs", Field, 1, Persistent),
+    ("views/settings/integrations.rs", "open_catalog", Dialog, 1, Component),
+    ("views/settings/integrations.rs", "open_confirmation", Confirm, 1, SharedConfirmation),
+    ("views/settings/integrations.rs", "open_delegated", Dialog, 1, Component),
+    ("views/settings/integrations.rs", "open_delegated", Field, 2, In("delegated calendar dialog")),
+    ("views/settings/integrations.rs", "secret_input", Field, 1, Persistent),
+    ("views/library/render.rs", "filters_button", Popover, 1, Component),
+    ("views/library/render.rs", "import_run_row", Menu, 1, Component),
+    ("views/library/mod.rs", "show_row_menu", Menu, 1, Component),
+    ("views/library/mod.rs", "new", Field, 1, Persistent),
+    ("views/library/render.rs", "toolbar_controls", Menu, 1, Component),
+    ("views/meeting/mod.rs", "new", Field, 2, In("Add tag and Find in transcript")),
+    ("views/meeting/mod.rs", "new", Popover, 2, Component),
+    ("views/meeting/mod.rs", "present_export_from", Dialog, 1, Component),
+    ("views/meeting/mod.rs", "start_rename_from", Field, 1, In("Rename meeting")),
     ("views/meeting/header.rs", "more_menu", Menu, 1, Component),
+    ("views/meeting/recording_actions.rs", "confirm_stop_keeping", Confirm, 1, SharedConfirmation),
+    ("views/meeting/recording_actions.rs", "show_delete_recording_confirmation", Confirm, 1, SharedConfirmation),
+    ("views/meeting/recording_actions.rs", "confirm_transcription", Confirm, 1, SharedConfirmation),
     ("views/meeting/overview.rs", "action_controls", Menu, 1, Component),
     ("views/meeting/overview.rs", "action_controls", Popover, 1, Component),
     ("views/meeting/overview.rs", "overview_actions", Menu, 2, Component),
-    ("views/meeting/saved_transcript.rs", "line_naming_popover", Popover, 1, Component),
+    ("ui/naming_popover.rs", "open", Popover, 1, Component),
     ("views/meeting/saved_transcript.rs", "open_transcript_menu", Menu, 1, Component),
     ("views/meeting/speakers.rs", "open_speaker_menu", Menu, 2, Component),
-    ("views/panel/view.rs", "live_row", Menu, 1, Component),
-    ("views/panel/view.rs", "more_actions", Popover, 1, Component),
+    ("views/meeting/speakers.rs", "toggle_speaker_details", Popover, 1, Component),
+    ("views/panel/dock_view.rs", "person_actions", Menu, 1, Component),
+    ("views/panel/view/render.rs", "track_problems", Popover, 1, Component),
+    ("views/panel/view/render.rs", "open_more_menu", Menu, 1, Component),
+    ("views/panel/view/render.rs", "show_window_help", Dialog, 1, Component),
+    ("views/panel/view.rs", "confirm_draft_close", Confirm, 1, SharedConfirmation),
     ("views/panel/view.rs", "new", Field, 2, Persistent),
-    ("views/panel/view.rs", "open_transcript_menu", Menu, 1, Component),
+    ("views/panel/view.rs", "show_transcript_menu", Menu, 1, Component),
     ("views/panel/view.rs", "present_discard", Confirm, 1, SharedConfirmation),
     ("views/panel/view.rs", "present_journal_resolution", Confirm, 1, SharedConfirmation),
-    ("views/panel/view.rs", "render", Popover, 1, Component),
     ("views/panel/view.rs", "sync_titles", Field, 1, In("recording title editor")),
-    ("views/people.rs", "ask_forget_from", Confirm, 1, SharedConfirmation),
-    ("views/people.rs", "directory_popover", Popover, 1, Component),
-    ("views/people.rs", "new", Field, 1, In("directory popover")),
-    ("views/people.rs", "new", Field, 1, Persistent),
-    ("views/people.rs", "open_editor", Field, 4, In("person editor")),
+    ("views/people/mod.rs", "ask_forget_from", Confirm, 1, SharedConfirmation),
+    ("views/people/mod.rs", "open_row_menu", Menu, 1, Component),
+    ("views/people/mod.rs", "new", Popover, 1, Component),
+    ("views/people/render.rs", "directory_popover", Popover, 1, Component),
+    ("views/people/own_voice.rs", "open_own_voice", Dialog, 1, Component),
+    ("views/people/mod.rs", "new", Field, 1, In("directory popover")),
+    ("views/people/mod.rs", "new", Field, 1, Persistent),
+    ("views/people/mod.rs", "open_editor", Field, 4, In("person editor")),
     ("views/person_picker.rs", "new_unfocused", Field, 1, In("person picker")),
-    ("views/providers.rs", "ask_to_remove_key", Confirm, 1, SharedConfirmation),
-    ("views/providers.rs", "masked_key_input", Field, 1, Persistent),
-    ("views/providers.rs", "open_http_form", Dialog, 1, Component),
-    ("views/providers.rs", "open_http_form", Field, 2, In("provider dialog")),
-    ("views/providers.rs", "show_terms", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "confirm_enrollment_delete", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "confirm_library", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "confirm_model_removal", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "new", Field, 4, Persistent),
-    ("views/settings.rs", "open_retention_confirm_dialog", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "request_model", Confirm, 1, SharedConfirmation),
-    ("views/settings.rs", "should_close", AlertDialog, 1, Component),
+    ("views/settings/providers.rs", "ask_to_remove_key", Confirm, 1, SharedConfirmation),
+    ("views/settings/providers.rs", "masked_key_input", Field, 1, Persistent),
+    ("views/settings/providers.rs", "open_http_form", Dialog, 1, Component),
+    ("views/settings/providers.rs", "open_http_form", Field, 2, In("provider dialog")),
+    ("views/settings/providers.rs", "show_terms", Confirm, 1, SharedConfirmation),
+    ("views/today/mod.rs", "new", Popover, 1, Component),
+    ("views/review/identity.rs", "confirm_merge", Confirm, 1, SharedConfirmation),
+    ("views/review/mod.rs", "open_row_menu", Menu, 1, Component),
+    ("views/review/short_reviews.rs", "confirm_short_dismissal", Confirm, 1, SharedConfirmation),
+    ("views/settings/maintenance.rs", "confirm_maintenance", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "confirm_enrollment_delete", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "confirm_library", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "confirm_model_removal", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "new", Field, 4, Persistent),
+    ("views/settings/mod.rs", "open_retention_confirm_dialog", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "request_model", Confirm, 1, SharedConfirmation),
+    ("views/settings/mod.rs", "resolve_exit_draft", AlertDialog, 1, Component),
     ("views/settings/speaker_grouping.rs", "new", Field, 2, In("Custom speaker grouping")),
     ("views/settings/speaker_naming.rs", "new", Field, 3, In("Custom speaker naming")),
     ("views/settings/uninstall.rs", "open_uninstall", AlertDialog, 1, Component),
-    ("views/setup.rs", "all_steps", Menu, 1, Component),
-    ("views/setup.rs", "new", Field, 5, In("Setup Assistant")),
-    ("views/templates.rs", "confirm_template_change", Confirm, 1, SharedConfirmation),
-    ("views/templates.rs", "mount_editor", Dialog, 1, Component),
-    ("views/templates.rs", "open_editor", Field, 4, In("template editor dialog")),
-    ("views/templates.rs", "render", Menu, 1, Component),
-    ("views/templates.rs", "request_editor_close", Confirm, 1, SharedConfirmation),
-    ("views/update.rs", "open_replacement", Confirm, 1, SharedConfirmation),
+    ("views/setup/render/chrome.rs", "all_steps", Menu, 1, Component),
+    ("views/setup/mod.rs", "new", Field, 5, In("Setup Assistant")),
+    ("views/settings/templates.rs", "confirm_template_change", Confirm, 1, SharedConfirmation),
+    ("views/settings/templates.rs", "mount_editor", Dialog, 1, Component),
+    ("views/settings/templates.rs", "open_editor", Field, 4, In("template editor dialog")),
+    ("views/settings/templates.rs", "render", Menu, 1, Component),
+    ("views/settings/templates.rs", "request_editor_close", Confirm, 1, SharedConfirmation),
+    ("views/settings/update.rs", "open_replacement", Confirm, 1, SharedConfirmation),
 ];
 
 /// One opener found in the sources: file, enclosing function, kind.
@@ -193,9 +220,9 @@ impl<'ast> Visit<'ast> for Openers {
                 .collect();
             let tail: Vec<&str> = names.iter().rev().take(2).map(String::as_str).collect();
             match tail.as_slice() {
-                ["new", "Popover"] => self.record(Opener::Popover),
+                ["new", "Popover" | "KitPopover"] => self.record(Opener::Popover),
                 ["new", "InputState" | "TextareaState"] => self.record(Opener::Field),
-                ["build", "PopupMenu"] => self.record(Opener::Menu),
+                ["open" | "open_below", "RowPopup"] | ["open", "Menu"] => self.record(Opener::Menu),
                 ["confirm_dialog", ..] => self.record(Opener::Confirm),
                 _ => {}
             }
@@ -207,7 +234,7 @@ impl<'ast> Visit<'ast> for Openers {
         match call.method.to_string().as_str() {
             "open_dialog" => self.record(Opener::Dialog),
             "open_alert_dialog" => self.record(Opener::AlertDialog),
-            "context_menu" | "dropdown_menu" | "dropdown_menu_with_anchor" | "submenu" => {
+            "opens_menu" | "opens_context_menu" | "submenu" => {
                 self.record(Opener::Menu);
             }
             _ => {}
@@ -367,6 +394,17 @@ pub(crate) mod check {
         panic!("Tab never reached {id}");
     }
 
+    /// Simulate a native key press and release for controls that activate on release.
+    pub(crate) fn press(visual: &mut gpui::VisualTestContext, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    }
+
     /// Opens the surface with the keyboard from the button `trigger` (Tab to
     /// it, Return), checks `content` is drawn, then that Escape closes it and
     /// leaves focus on `trigger`.
@@ -376,7 +414,7 @@ pub(crate) mod check {
         content: &str,
     ) {
         tab_to(vcx, trigger);
-        vcx.simulate_keystrokes("enter");
+        press(vcx, "enter");
         vcx.run_until_parked();
         assert!(drawn(vcx, content), "{trigger} opened {content}");
         vcx.simulate_keystrokes("escape");

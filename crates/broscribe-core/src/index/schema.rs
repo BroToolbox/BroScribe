@@ -1,5 +1,7 @@
 //! Index DDL and schema-version handling.
 
+use chrono::{DateTime, FixedOffset};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::db;
@@ -8,7 +10,10 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 9;
+pub const INDEX_SCHEMA_VERSION: u32 = 12;
+pub(super) const PRECISE_START_VERSION: u32 = 12;
+/// The last layout that stored a meeting's blanket unnamed voice tally.
+pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
 
 /// The oldest layout [`migrate`] upgrades in place, step by step:
 /// - 4 → 5 added two `enrichments` columns, which every pre-5 row has at
@@ -28,7 +33,9 @@ pub const INDEX_SCHEMA_VERSION: u32 = 9;
 /// - 8 → 9 added each person's `hue`. Rows written before 9 hold 0, which
 ///   reads as the hue derived from the ID: no person had a stored hue
 ///   before 9, so that is the hue their file gives too, and no rebuild is
-///   needed.
+///   needed;
+/// - 9 → 10 added meeting-row and Review evidence that needs to be
+///   backfilled from meeting files. Person relations are already current.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
@@ -46,7 +53,7 @@ CREATE TABLE meetings(
     dir TEXT NOT NULL,
     title TEXT,
     started_at TEXT NOT NULL,
-    started_unix INTEGER NOT NULL,
+    started_unix TEXT NOT NULL,
     duration_s REAL NOT NULL,
     source TEXT NOT NULL,
     app TEXT,
@@ -55,7 +62,11 @@ CREATE TABLE meetings(
     recording_state TEXT,
     processing_status TEXT NOT NULL,
     window_revision TEXT NOT NULL,
-    setup TEXT
+    setup TEXT,
+    has_live_review INTEGER NOT NULL DEFAULT 0,
+    has_live_naming INTEGER NOT NULL DEFAULT 0,
+    review_audio TEXT,
+    provisional_session_id TEXT
 );
 CREATE INDEX meetings_started ON meetings(started_unix);
 CREATE INDEX meetings_app ON meetings(app_fold);
@@ -70,6 +81,8 @@ CREATE TABLE speakers(
     talk_s REAL NOT NULL,
     track TEXT NOT NULL DEFAULT '',
     label TEXT NOT NULL DEFAULT '',
+    review_evidence TEXT,
+    check_evidence TEXT,
     PRIMARY KEY(meeting_id, speaker_id)
 ) WITHOUT ROWID;
 CREATE INDEX speakers_person ON speakers(person_id);
@@ -375,6 +388,25 @@ pub(super) fn identity(conn: &Connection, name: &str) -> Result<(String, String,
     Ok(out)
 }
 
+/// Fixed-width fields sort by instant, including pre-epoch dates and leap seconds.
+pub(super) fn start_key(at: &DateTime<FixedOffset>) -> String {
+    let seconds = (at.timestamp() ^ i64::MIN) as u64;
+    format!("{seconds:020}.{:010}", at.timestamp_subsec_nanos())
+}
+
+pub(super) fn register_start_key(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "meeting_start_key",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |args| {
+            let at = DateTime::parse_from_rfc3339(args.get_raw(0).as_str()?)
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+            Ok(start_key(&at))
+        },
+    )
+}
+
 /// Upgrades layout `from` (see [`is_migratable`]) to
 /// [`INDEX_SCHEMA_VERSION`] one step at a time, keeping every row and the
 /// completeness mark: the same result as a rebuild. Runs inside the
@@ -428,6 +460,30 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
     if from <= 8 {
         conn.execute_batch("ALTER TABLE people ADD COLUMN hue INTEGER NOT NULL DEFAULT 0;")?;
     }
+    if from <= 9 {
+        conn.execute_batch(
+            "ALTER TABLE meetings ADD COLUMN has_live_review INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE meetings ADD COLUMN has_live_naming INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE meetings ADD COLUMN review_audio TEXT;
+             ALTER TABLE meetings ADD COLUMN provisional_session_id TEXT;
+             ALTER TABLE speakers ADD COLUMN review_evidence TEXT;
+             ALTER TABLE speakers ADD COLUMN check_evidence TEXT;",
+        )?;
+        mark_review_rebuild_required(conn)?;
+    } else if from == STORED_VOICE_TALLY_VERSION {
+        // The v10 Review evidence already supports the live placement rule.
+        conn.execute_batch("ALTER TABLE meetings DROP COLUMN unnamed_voice_count;")?;
+    }
+    if from < PRECISE_START_VERSION {
+        register_start_key(conn)?;
+        conn.execute_batch(
+            "DROP INDEX meetings_started;
+             ALTER TABLE meetings DROP COLUMN started_unix;
+             ALTER TABLE meetings ADD COLUMN started_unix TEXT NOT NULL DEFAULT '';
+             UPDATE meetings SET started_unix = meeting_start_key(started_at);
+             CREATE INDEX meetings_started ON meetings(started_unix);",
+        )?;
+    }
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
         [INDEX_SCHEMA_VERSION.to_string()],
@@ -440,12 +496,28 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
 /// Whether an in-place upgrade left rows written by an older layout that
 /// only [`super::Index::rebuild`] makes current.
 pub(super) fn rebuild_required(conn: &Connection) -> Result<bool> {
+    Ok(relations_rebuild_required(conn)? || review_rebuild_required(conn)?)
+}
+
+pub(super) fn relations_rebuild_required(conn: &Connection) -> Result<bool> {
+    has_mark(conn, "rebuild_required")
+}
+
+pub(super) fn review_rebuild_required(conn: &Connection) -> Result<bool> {
+    has_mark(conn, "review_rebuild_required")
+}
+
+pub(super) fn mark_review_rebuild_required(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('review_rebuild_required', '1')",
+        [],
+    )?;
+    Ok(())
+}
+
+fn has_mark(conn: &Connection, key: &str) -> Result<bool> {
     let mark: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'rebuild_required'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()
         .map_err(db)?;
     Ok(mark.is_some())
@@ -453,8 +525,11 @@ pub(super) fn rebuild_required(conn: &Connection) -> Result<bool> {
 
 /// Clears the mark of [`rebuild_required`] (inside a rebuild).
 pub(super) fn clear_rebuild_required(conn: &Connection) -> Result<()> {
-    conn.execute("DELETE FROM meta WHERE key = 'rebuild_required'", [])
-        .map_err(db)?;
+    conn.execute(
+        "DELETE FROM meta WHERE key IN ('rebuild_required', 'review_rebuild_required')",
+        [],
+    )
+    .map_err(db)?;
     Ok(())
 }
 

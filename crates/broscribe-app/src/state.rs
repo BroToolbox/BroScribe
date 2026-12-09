@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use broscribe_core::config::Config;
 use broscribe_core::index::{Index, SearchQuery};
@@ -27,12 +27,15 @@ use chrono::{DateTime, FixedOffset};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::Shared;
-use gpui::{AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Task};
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, EventEmitter, Task, WeakEntity,
+};
 
 use crate::generation::{
     GenerationSubmission, GenerationWatcher, JobRead, NotificationSink, Outcome, WatchedJob,
     finished_outcome, generation_cause, notification, read_job,
 };
+use crate::jobs::activity::{ActivityFeed, ActivityProvider};
 use crate::jobs::{
     self, CRASH_RESTART_DELAY, ChildKind, CliError, CliRunner, DEFERRED_WAKEUP_MIN, JobsStatus,
     MAX_CONSECUTIVE_CRASHES, WorkerBatch, WorkerControl, WorkerMsg, WorkerState,
@@ -88,10 +91,26 @@ struct DeferredWakeup {
 /// The main area's content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    Library { selected: Option<MeetingId> },
-    LibraryPerson { person: PersonId },
-    ReviewQueue,
-    People { person: Option<PersonId> },
+    Today,
+    Meetings,
+    Meeting {
+        id: MeetingId,
+    },
+    /// Meetings with a person filter applied from a person's page.
+    LibraryPerson {
+        person: PersonId,
+    },
+    People {
+        person: Option<PersonId>,
+    },
+    Review,
+    Identify {
+        meeting: Option<MeetingId>,
+    },
+    Search {
+        query: String,
+    },
+    Actions,
 }
 
 impl Route {
@@ -99,19 +118,19 @@ impl Route {
         Self::People { person: None }
     }
 
-    pub fn library() -> Self {
-        Self::Library { selected: None }
-    }
-
     pub fn meeting(id: MeetingId) -> Self {
-        Self::Library { selected: Some(id) }
+        Self::Meeting { id }
     }
 
     pub fn selected_meeting(&self) -> Option<&MeetingId> {
         match self {
-            Self::Library { selected } => selected.as_ref(),
+            Self::Meeting { id } => Some(id),
             _ => None,
         }
+    }
+
+    pub(crate) fn is_review(&self) -> bool {
+        matches!(self, Self::Review | Self::Identify { .. })
     }
 }
 
@@ -121,29 +140,32 @@ pub enum SettingsPage {
     General,
     Recording,
     Transcription,
-    Storage,
-    AiProviders,
-    Summaries,
-    Templates,
+    Voices,
+    #[serde(alias = "ai_providers", alias = "summaries", alias = "templates")]
+    SummariesAndTemplates,
+    Search,
     Calendars,
+    Storage,
     AiTools,
     Privacy,
     Updates,
+    HelpAndDiagnostics,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::Recording,
         Self::Transcription,
-        Self::Storage,
-        Self::AiProviders,
-        Self::Summaries,
-        Self::Templates,
+        Self::Voices,
+        Self::SummariesAndTemplates,
+        Self::Search,
         Self::Calendars,
+        Self::Storage,
         Self::AiTools,
         Self::Privacy,
         Self::Updates,
+        Self::HelpAndDiagnostics,
     ];
 
     pub fn title(self) -> &'static str {
@@ -151,14 +173,15 @@ impl SettingsPage {
             Self::General => "General",
             Self::Recording => "Recording",
             Self::Transcription => "Transcription",
-            Self::Storage => "Storage",
-            Self::AiProviders => "AI providers",
-            Self::Summaries => "Summaries",
-            Self::Templates => "Templates",
+            Self::Voices => "Voices",
+            Self::SummariesAndTemplates => "Summaries and templates",
+            Self::Search => "Search",
             Self::Calendars => "Calendars",
+            Self::Storage => "Storage",
             Self::AiTools => "AI tools",
             Self::Privacy => "Privacy",
             Self::Updates => "Updates",
+            Self::HelpAndDiagnostics => "Help and diagnostics",
         }
     }
 
@@ -166,21 +189,26 @@ impl SettingsPage {
         match self {
             Self::General => "How BroScribe starts and looks.",
             Self::Recording => "What BroScribe records and when.",
-            Self::Transcription => "How speech becomes text, names and searchable meetings.",
-            Self::Storage => "Where meetings live and how long recordings are kept.",
-            Self::AiProviders => {
-                "Off until you turn one on. Turning one on sends transcript text to it."
-            }
-            Self::Summaries => "What your AI provider writes from a transcript.",
-            Self::Templates => {
-                "Documents your AI provider can write from a meeting, such as a follow-up email."
-            }
+            Self::Transcription => "How speech becomes text and how speakers are grouped.",
+            Self::Voices => "Your voice reading and suggested names.",
+            Self::SummariesAndTemplates => "What your AI provider writes from a transcript.",
+            Self::Search => "How BroScribe finds meetings by meaning.",
             Self::Calendars => "Name meetings and their participants from your calendar.",
+            Self::Storage => "Where meetings live and how long recordings are kept.",
             Self::AiTools => "Let AI tools such as Claude Code and Codex search your meetings.",
             Self::Privacy => "What stays on this computer and what can leave it.",
             Self::Updates => "Which version you have and how it updates.",
+            Self::HelpAndDiagnostics => "Keyboard shortcuts, diagnostics and version information.",
         }
     }
+}
+
+/// Explicit links can target a section of the combined settings pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummarySettingsSection {
+    Providers,
+    AutomaticSummaries,
+    Templates,
 }
 
 /// Why the library the saved settings name is not the open one
@@ -225,14 +253,31 @@ pub(crate) fn agent_runs_elsewhere(agent: &Path, open: &Path) -> bool {
 /// Emitted by [`AppState`] for listeners outside the view tree (the status item).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppEvent {
+    OpenMeetingLine {
+        id: MeetingId,
+        segment: u32,
+    },
+    ConfirmRetriedDeletion {
+        id: MeetingId,
+        recording_plan: Option<serde_json::Value>,
+    },
+    OpenMatchedMeetingLine {
+        id: MeetingId,
+        segment: u32,
+        snippet: String,
+    },
+    PreviewPeopleMerge(broscribe_core::ops::PersonPair),
     ReviewCountChanged(usize),
     LibraryChanged(Changes),
     MeetingDeleted(MeetingId),
     OpenMainWindow,
     SetupFinished,
     OpenSettings(Option<SettingsPage>),
+    OpenSummarySettings(SummarySettingsSection),
     OpenWordList,
+    FocusImports(gpui::WindowId),
     OpenRecordingControls,
+    OpenRecordingSession(String),
     OpenRecordingSetup,
     OpenLoginItems,
     OpenMicrophonePrivacy,
@@ -243,8 +288,52 @@ pub enum AppEvent {
 #[derive(Clone, Debug, Default)]
 struct ReviewCount {
     generation: u64,
+    request: u64,
+    badge_only: bool,
     count: Option<usize>,
     error: Option<String>,
+    view: Option<WeakEntity<crate::views::review::ReviewView>>,
+    reader: Arc<ReviewReader>,
+    open_duplicates: std::cell::Cell<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IndexUpgrade {
+    #[default]
+    Idle,
+    Checking,
+    Updating,
+    Ready,
+    Failed(String),
+}
+
+impl IndexUpgrade {
+    pub(crate) fn progress(&self) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some("Checking the library index…"),
+            Self::Updating => Some("Updating the library index…"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn blocks_review(&self) -> bool {
+        self.progress().is_some() || matches!(self, Self::Failed(_))
+    }
+}
+
+/// A view reload and a background badge refresh share one reader. A newer
+/// request invalidates queued work before it opens the library.
+#[derive(Debug, Default)]
+pub(crate) struct ReviewReader {
+    gate: Mutex<()>,
+    generation: AtomicU64,
+}
+
+impl ReviewReader {
+    pub(crate) fn run<T>(&self, generation: u64, read: impl FnOnce() -> T) -> Option<T> {
+        let _gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        (self.generation.load(Ordering::Acquire) == generation).then(read)
+    }
 }
 
 /// The background speaker recheck as last read ([`AppState::recheck`]).
@@ -276,7 +365,9 @@ impl AppStateInit {
         admission: Arc<broscribe_core::maintenance::ModeLease>,
     ) -> Result<Self> {
         let cli = CliRunner::new(cli, library.root().into(), &paths, admission.clone())?;
-        let library = library.with_mode_lease(admission.clone())?;
+        let library = library
+            .with_mode_lease(admission.clone())?
+            .with_playback_cache(&broscribe_platform::stable_path(&paths.cache_dir));
         Ok(Self {
             paths,
             config,
@@ -302,16 +393,14 @@ pub struct AppState {
     /// [`crate::daemon::AgentLibrary::Unknown`] with no daemon client.
     agent_library: crate::daemon::AgentLibraryFlag,
     route: Route,
-    /// "Identify voices" was asked for (`Some(meeting)` scopes it to one
-    /// meeting); the review queue takes it when shown.
-    identify_request: Option<Option<MeetingId>>,
     search: MeetingSearch,
     review: ReviewCount,
+    index_upgrade: IndexUpgrade,
     meetings_revision: u64,
     people_revision: u64,
     jobs: JobsStatus,
     job_meeting_titles: HashMap<MeetingId, Option<String>>,
-    dismissed_job_failures: std::collections::HashSet<String>,
+    dismissed_job_failures: std::collections::HashMap<String, std::collections::HashSet<String>>,
     worker: WorkerControl,
     /// Set while a job waits for its `not_before` and this app's worker
     /// runs the queue (no agent).
@@ -320,6 +409,7 @@ pub struct AppState {
     cli: CliRunner,
     daemon: Option<Entity<crate::daemon::DaemonClient>>,
     agent_starter: Option<gpui::WeakEntity<crate::launch::AgentStarter>>,
+    notifications: Option<gpui::WeakEntity<crate::notify::NotificationHost>>,
     local_jobs_allowed: bool,
     player: Option<Box<dyn AudioPlayer>>,
     pub(crate) playback_rate: f32,
@@ -332,6 +422,7 @@ pub struct AppState {
     generation_providers: Option<(String, ProviderLookup)>,
     pub(crate) last_generation: Option<GenerationSelection>,
     model_downloads: Entity<crate::views::setup::ModelDownloads>,
+    activity: Entity<ActivityFeed>,
     watch: Option<LibraryWatch>,
     /// Voice samples for the pickers' closest voices.
     samples: Option<SamplesCache>,
@@ -348,7 +439,7 @@ pub struct AppState {
     /// Meeting views alive now (one per window at most).
     shown_meetings: Vec<ShownMeeting>,
     meeting_places: std::collections::VecDeque<(MeetingId, MeetingPlace)>,
-    meeting_deletion: Option<(String, bool)>,
+    meeting_deletion: Option<(String, bool, Option<String>, Option<PathBuf>)>,
     shown_token: u64,
     _worker_pump: Task<()>,
 }
@@ -358,16 +449,33 @@ impl EventEmitter<AppEvent> for AppState {}
 impl AppState {
     pub fn new(init: AppStateInit, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = jobs::worker_channel();
+        let activity = cx.new(|_| ActivityFeed::default());
+        let model_downloads = cx.new(|_| crate::views::setup::ModelDownloads::default());
+        cx.observe(&model_downloads, |state, downloads, cx| {
+            let items = downloads.read(cx).activity_items();
+            state
+                .activity
+                .update(cx, |feed, cx| feed.set_local_items("setup", items, cx));
+        })
+        .detach();
+        let imports = crate::views::import_sheet::ImportRuns::global(cx);
+        cx.observe(&imports, |state, imports, cx| {
+            let items = imports.read(cx).activity_items();
+            state
+                .activity
+                .update(cx, |feed, cx| feed.set_local_items("imports", items, cx));
+        })
+        .detach();
         Self {
             paths: init.paths,
             launch_library_setting: init.config.library.clone(),
             retention_choices: Arc::default(),
             agent_library: crate::daemon::AgentLibraryFlag::default(),
             config: init.config,
-            route: Route::library(),
-            identify_request: None,
+            route: Route::Today,
             search: MeetingSearch::default(),
             review: ReviewCount::default(),
+            index_upgrade: IndexUpgrade::default(),
             meetings_revision: 0,
             people_revision: 0,
             jobs: JobsStatus::default(),
@@ -379,6 +487,7 @@ impl AppState {
             cli: init.cli,
             daemon: None,
             agent_starter: None,
+            notifications: None,
             local_jobs_allowed: true,
             library: init.library,
             player: None,
@@ -388,7 +497,8 @@ impl AppState {
             model_lists: ModelLists::default(),
             generation_providers: None,
             last_generation: None,
-            model_downloads: cx.new(|_| Default::default()),
+            model_downloads,
+            activity,
             watch: None,
             samples: None,
             setup_assistants: 0,
@@ -409,6 +519,15 @@ impl AppState {
         &self.model_downloads
     }
 
+    pub fn activity(&self) -> &Entity<ActivityFeed> {
+        &self.activity
+    }
+
+    pub(crate) fn refresh_activity(&self, cx: &mut App) {
+        self.activity
+            .update(cx, |feed, cx| feed.refresh(&self.library, cx));
+    }
+
     pub fn paths(&self) -> &ResolvedPaths {
         &self.paths
     }
@@ -422,7 +541,24 @@ impl AppState {
         if config.revision() < self.config.revision() || config == self.config {
             return;
         }
+        let review_changed = self.config.review_min_speech_s() != config.review_min_speech_s()
+            || self.config.identity_checks != config.identity_checks
+            || self.config.profile.speaker_embedding != config.profile.speaker_embedding
+            || self
+                .config
+                .thresholds(&self.config.profile.speaker_embedding)
+                != config.thresholds(&config.profile.speaker_embedding);
+        let retention_changed = self.config.retention != config.retention;
         self.config = config;
+        if retention_changed {
+            self.refresh_activity(cx);
+        }
+        if review_changed {
+            self.refresh_review_count(cx);
+            if self.search.generation() > 0 {
+                self.rerun_search(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -493,11 +629,22 @@ impl AppState {
 
     /// Speakers waiting for review; `None` until first counted.
     pub fn review_count(&self) -> Option<usize> {
-        self.review.count
+        if self.index_upgrade.blocks_review() {
+            None
+        } else {
+            self.review.count
+        }
     }
 
     pub fn review_count_error(&self) -> Option<&str> {
-        self.review.error.as_deref()
+        match &self.index_upgrade {
+            IndexUpgrade::Failed(error) => Some(error),
+            _ => self.review.error.as_deref(),
+        }
+    }
+
+    pub(crate) fn index_upgrade(&self) -> &IndexUpgrade {
+        &self.index_upgrade
     }
 
     /// Bumped whenever meetings may have changed on disk; views showing
@@ -522,15 +669,35 @@ impl AppState {
     }
 
     pub(crate) fn shown_job_failure(&self) -> Option<&jobs::FailedJob> {
-        self.jobs
-            .recent_failures
-            .iter()
-            .rev()
-            .find(|job| !self.dismissed_job_failures.contains(&job.job_id))
+        let mut seen = std::collections::HashSet::new();
+        self.jobs.recent_failures.iter().rev().find(|job| {
+            seen.insert(job.job_id.as_str())
+                && job
+                    .failure_attempt
+                    .as_deref()
+                    .is_some_and(|attempt| !self.job_failure_dismissed(&job.job_id, attempt))
+        })
     }
 
-    pub(crate) fn dismiss_job_failure(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.dismissed_job_failures.insert(id) {
+    pub(crate) fn job_failure_dismissed(&self, id: &str, attempt: &str) -> bool {
+        self.dismissed_job_failures
+            .get(id)
+            .is_some_and(|dismissed| dismissed.contains(attempt))
+    }
+
+    pub(crate) fn dismiss_job_failure(
+        &mut self,
+        id: String,
+        attempt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .dismissed_job_failures
+            .entry(id)
+            .or_default()
+            .insert(attempt)
+        {
+            self.activity.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
     }
@@ -640,19 +807,24 @@ impl AppState {
         let generation = self.recheck.generation;
         let lib = self.library.clone();
         let model = self.config.profile.speaker_embedding.clone();
+        let current_jobs = [
+            broscribe_core::learning::profile_job_id(&lib, &model),
+            broscribe_core::learning::job_id(&model),
+        ];
         let other_model_job = self
             .recheck_request
             .as_ref()
             .filter(|request| {
-                request.source_meeting.is_none()
-                    && request.job_id != broscribe_core::learning::job_id(&model)
+                request.source_meeting.is_none() && !current_jobs.contains(&request.job_id)
             })
             .map(|request| request.job_id.clone());
         let task = cx.background_executor().spawn(async move {
             let model = if let Some(id) = other_model_job
                 && let Some(queue) = broscribe_core::queue::Queue::open_existing(lib.root())?
             {
-                queue.get(&id)?.key
+                let job = queue.get(&id)?;
+                broscribe_core::learning::ReidentifyInput::of(&job)
+                    .map_or(model, |input| input.model)
             } else {
                 model
             };
@@ -782,6 +954,9 @@ impl AppState {
             daemon.compare_agent_library_with(open);
             daemon.agent_library().clone()
         });
+        self.activity.update(cx, |activity, cx| {
+            activity.observe_daemon(&daemon, self.library.clone(), cx);
+        });
         self.daemon = Some(daemon);
         // Installation is checked asynchronously. Fail closed until known.
         self.local_jobs_allowed = false;
@@ -794,6 +969,16 @@ impl AppState {
 
     pub(crate) fn agent_starter(&self) -> Option<Entity<crate::launch::AgentStarter>> {
         self.agent_starter.as_ref()?.upgrade()
+    }
+
+    pub fn attach_notifications(&mut self, host: &Entity<crate::notify::NotificationHost>) {
+        self.notifications = Some(host.downgrade());
+    }
+
+    pub(crate) fn notifications(&self) -> Option<Entity<crate::notify::NotificationHost>> {
+        self.notifications
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
     }
 
     pub fn daemon(&self) -> Option<&Entity<crate::daemon::DaemonClient>> {
@@ -837,6 +1022,7 @@ impl AppState {
                     .clone()
                     .or_else(|| self.generation.meeting_for(&progress.job_id).cloned()),
                 fraction: progress.fraction,
+                failure_attempt: progress.failure_attempt.clone(),
                 message: progress.message.clone(),
             })
         };
@@ -856,6 +1042,7 @@ impl AppState {
             self.recheck_committed(cx);
         }
         if changed {
+            self.refresh_activity(cx);
             self.resolve_job_meetings(cx);
             self.check_generations(cx);
             cx.notify();
@@ -975,6 +1162,7 @@ impl AppState {
         id: MeetingId,
         title: &str,
         cleanup: u64,
+        left: Option<crate::views::removal_result::LeftInPlace>,
         cx: &mut Context<Self>,
     ) {
         self.meeting_places.retain(|(meeting, _)| meeting != &id);
@@ -985,15 +1173,37 @@ impl AppState {
                 " {files} couldn't be removed yet. BroScribe retries the cleanup."
             ));
         }
-        self.meeting_deletion = Some((text, cleanup > 0));
+        let (details, folder) = match left {
+            Some(result) => {
+                if !result.words.is_empty() {
+                    text.push(' ');
+                    text.push_str(&result.words);
+                }
+                let details = result.details.clone();
+                let folder = result.folder.clone();
+                self.activity.update(cx, |feed, cx| {
+                    feed.removal_completed(format!("Deleted “{title}”"), result, cx);
+                });
+                (Some(details), folder)
+            }
+            None => (None, None),
+        };
+        self.meeting_deletion = Some((text, cleanup > 0, details, folder));
         cx.emit(AppEvent::MeetingDeleted(id));
         cx.notify();
     }
 
-    pub(crate) fn meeting_deletion(&self) -> Option<(&str, bool)> {
+    pub(crate) fn meeting_deletion(&self) -> Option<(&str, bool, Option<&str>, Option<&Path>)> {
         self.meeting_deletion
             .as_ref()
-            .map(|(text, attention)| (text.as_str(), *attention))
+            .map(|(text, attention, details, folder)| {
+                (
+                    text.as_str(),
+                    *attention,
+                    details.as_deref(),
+                    folder.as_deref(),
+                )
+            })
     }
 
     pub(crate) fn meeting_place(&self, id: &MeetingId) -> Option<MeetingPlace> {
@@ -1013,7 +1223,7 @@ impl AppState {
     /// Whether the user sees meeting `id` now: it is the route, its view is
     /// mounted, and that view's window is the active window.
     pub fn meeting_in_view(&self, id: &MeetingId, cx: &App) -> bool {
-        matches!(&self.route, Route::Library { selected: Some(shown) } if shown == id)
+        matches!(&self.route, Route::Meeting { id: shown } if shown == id)
             && self
                 .shown_meetings
                 .iter()
@@ -1115,21 +1325,111 @@ impl AppState {
 
     // ---- navigation ----
 
-    /// Opens the review queue in its focused "Identify voices" mode, for
-    /// every waiting voice or (`Some`) the voices heard in one meeting.
-    pub fn open_identify(&mut self, meeting: Option<MeetingId>, cx: &mut Context<Self>) {
-        self.identify_request = Some(meeting);
-        self.route = Route::ReviewQueue;
+    pub(crate) fn open_meeting(&mut self, id: MeetingId, cx: &mut Context<Self>) {
+        self.navigate(Route::meeting(id), cx);
+    }
+
+    pub(crate) fn open_cleanup_retry_confirmation(
+        &mut self,
+        reply: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use broscribe_core::cleanup::Target;
+        let target = reply["target"]
+            .as_str()
+            .and_then(|key| Target::parse(key).ok());
+        let (id, recording_plan) = match (reply["state"].as_str(), target) {
+            (Some("confirm_meeting"), Some(Target::Meeting(id))) => (id, None),
+            (Some("confirm_recording"), Some(Target::Recording(id)))
+                if reply["recording_preview"]["recording_fence"].is_string() =>
+            {
+                (id, Some(reply["recording_preview"].clone()))
+            }
+            _ => return false,
+        };
+        self.refresh_activity(cx);
+        cx.emit(AppEvent::OpenMainWindow);
+        let state = cx.weak_entity();
+        // Opening the main window queues activation of its subscription.
+        // Emit after OpenMainWindow so delivery is queued behind activation.
+        cx.defer(move |cx| {
+            let _ = state.update(cx, |_, cx| {
+                cx.emit(AppEvent::ConfirmRetriedDeletion { id, recording_plan });
+            });
+        });
+        true
+    }
+
+    /// Opens the transcript at the segment that contains the requested line.
+    pub(crate) fn open_meeting_at_line(
+        &mut self,
+        id: MeetingId,
+        segment: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_meeting(id.clone(), cx);
+        cx.emit(AppEvent::OpenMeetingLine { id, segment });
+    }
+
+    /// Opens a result whose highlighted excerpt is owned by another surface.
+    pub(crate) fn open_meeting_at_line_with_snippet(
+        &mut self,
+        id: MeetingId,
+        segment: u32,
+        snippet: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_meeting(id.clone(), cx);
+        cx.emit(AppEvent::OpenMatchedMeetingLine {
+            id,
+            segment,
+            snippet,
+        });
+    }
+
+    pub(crate) fn open_person(&mut self, person: PersonId, cx: &mut Context<Self>) {
+        self.navigate(
+            Route::People {
+                person: Some(person),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn open_review(&mut self, cx: &mut Context<Self>) {
+        self.navigate(Route::Review, cx);
+    }
+
+    pub(crate) fn open_review_duplicates(&mut self, cx: &mut Context<Self>) {
+        self.review.open_duplicates.set(true);
+        self.open_review(cx);
         cx.notify();
     }
 
-    /// The pending [`Self::open_identify`] request, taken once.
-    pub fn take_identify_request(&mut self) -> Option<Option<MeetingId>> {
-        self.identify_request.take()
+    pub(crate) fn take_review_duplicates_request(&self) -> bool {
+        self.route == Route::Review && self.review.open_duplicates.replace(false)
+    }
+
+    pub(crate) fn open_people_merge(
+        &mut self,
+        pair: broscribe_core::ops::PersonPair,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_review(cx);
+        cx.emit(AppEvent::PreviewPeopleMerge(pair));
+    }
+
+    /// Opens the review queue in its focused "Identify voices" mode, for
+    /// every waiting voice or (`Some`) the voices heard in one meeting.
+    pub fn open_identify(&mut self, meeting: Option<MeetingId>, cx: &mut Context<Self>) {
+        self.navigate(Route::Identify { meeting }, cx);
     }
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
         if self.route != route {
+            if route != Route::Review {
+                self.review.open_duplicates.set(false);
+            }
             self.route = route;
             cx.notify();
         }
@@ -1179,12 +1479,16 @@ impl AppState {
 
     fn run_search(&mut self, job: PageJob, cx: &mut Context<Self>) {
         cx.notify();
+        if self.index_upgrade.progress().is_some() {
+            return;
+        }
         let generation = job.generation();
         let root = self.library.root().to_path_buf();
         let cli = self.cli.clone();
+        let config = self.config.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { job.run(&root, &cli) });
+            .spawn(async move { job.run(&root, &cli, &config) });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             this.update(cx, |state, cx| state.apply_search(generation, outcome, cx))
@@ -1195,21 +1499,119 @@ impl AppState {
 
     // ---- review count ----
 
-    /// Recounts speakers waiting for review on the background executor.
-    pub fn refresh_review_count(&mut self, cx: &mut Context<Self>) {
+    /// Starts or retries the app's legacy index backfill without blocking GPUI.
+    pub fn check_index_upgrade(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.index_upgrade,
+            IndexUpgrade::Idle | IndexUpgrade::Failed(_)
+        ) {
+            return;
+        }
+        self.index_upgrade = IndexUpgrade::Checking;
+        self.next_review_read();
+        cx.notify();
+        let lib = self.library.clone();
+        let root = lib.root().to_owned();
+        let executor = cx.background_executor().clone();
+        let probe = executor.spawn(async move { Index::review_upgrade_pending(&root) });
+        cx.spawn(async move |this, cx| {
+            let result = match probe.await {
+                Ok(true) => {
+                    if this
+                        .update(cx, |state, cx| {
+                            state.index_upgrade = IndexUpgrade::Updating;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    executor
+                        .spawn(async move { lib.write(|tx| Index::upgrade_review_evidence(tx)) })
+                        .await
+                }
+                Ok(false) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |state, cx| {
+                state.index_upgrade = match result {
+                    Ok(()) => IndexUpgrade::Ready,
+                    Err(error) => {
+                        tracing::warn!(code = error.code(), "updating the library index");
+                        IndexUpgrade::Failed(jobs::failure_text(
+                            "Couldn't update the library index.",
+                            &jobs::core_user_text(&error),
+                            "",
+                        ))
+                    }
+                };
+                state.rerun_search(cx);
+                state.refresh_review_count(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn next_review_read(&mut self) -> (u64, Arc<ReviewReader>) {
         self.review.generation += 1;
         let generation = self.review.generation;
+        self.review
+            .reader
+            .generation
+            .store(generation, Ordering::Release);
+        (generation, Arc::clone(&self.review.reader))
+    }
+
+    pub(crate) fn review_read_request(&self) -> u64 {
+        self.review.request
+    }
+
+    pub(crate) fn begin_review_snapshot(
+        &mut self,
+        view: WeakEntity<crate::views::review::ReviewView>,
+    ) -> (u64, Arc<ReviewReader>) {
+        self.review.view = Some(view);
+        if std::mem::take(&mut self.review.badge_only) {
+            self.next_review_read()
+        } else {
+            (self.review.generation, Arc::clone(&self.review.reader))
+        }
+    }
+
+    /// An open Review view supplies the badge from its own snapshot. Other
+    /// routes request only the lightweight count.
+    pub fn refresh_review_count(&mut self, cx: &mut Context<Self>) {
+        self.review.request += 1;
+        let (generation, reader) = self.next_review_read();
+        if self.index_upgrade.blocks_review() {
+            cx.notify();
+            return;
+        }
+        if self.route().is_review()
+            && self
+                .review
+                .view
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_some()
+        {
+            self.review.badge_only = false;
+            cx.notify();
+            return;
+        }
+        self.review.badge_only = true;
         let root = self.library.root().to_path_buf();
-        let task = self.cli.spawn(
-            cx.background_executor(),
-            async move { read_review_count(&root) },
-        );
+        let config = self.config.clone();
+        let task = self.cli.spawn(cx.background_executor(), async move {
+            reader.run(generation, || read_review_count(&root, &config))
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |state, cx| {
-                state.apply_review_count(generation, result, cx)
-            })
-            .ok();
+            if let Some(result) = task.await {
+                this.update(cx, |state, cx| {
+                    state.apply_review_count(generation, result, cx)
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -1222,7 +1624,16 @@ impl AppState {
         result: Result<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if generation != self.review.generation {
+        self.apply_review_snapshot_count(generation, result.as_ref().copied(), cx)
+    }
+
+    pub(crate) fn apply_review_snapshot_count(
+        &mut self,
+        generation: u64,
+        result: std::result::Result<usize, &Error>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if generation != self.review.generation || self.index_upgrade.blocks_review() {
             return false;
         }
         match result {
@@ -1235,7 +1646,7 @@ impl AppState {
             }
             Err(e) => {
                 tracing::warn!(code = e.code(), "reading the review count");
-                self.review.error = Some(jobs::core_user_text(&e));
+                self.review.error = Some(jobs::core_user_text(e));
             }
         }
         cx.notify();
@@ -1247,6 +1658,22 @@ impl AppState {
     /// Applies external changes reported by the library watcher.
     pub fn library_changed(&mut self, changes: &Changes, cx: &mut Context<Self>) {
         if changes.is_empty() {
+            return;
+        }
+        if changes.queue || changes.queue_records || changes.pending || changes.affects_meetings() {
+            self.refresh_activity(cx);
+        }
+        // Job record changes include lease heartbeats. Activity observes them
+        // without disturbing the rest of the app. A pending removal can also
+        // change the open meeting's recording status.
+        if (changes.queue_records || changes.pending)
+            && !changes.queue
+            && !changes.affects_meetings()
+            && !changes.people
+        {
+            if changes.pending {
+                cx.emit(AppEvent::LibraryChanged(changes.clone()));
+            }
             return;
         }
         if changes.affects_meetings() {
@@ -1271,6 +1698,8 @@ impl AppState {
     /// Reloads everything shown (window activation, launch) and starts the
     /// worker when jobs are pending. Never resets a crash circuit.
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.check_index_upgrade(cx);
+        self.refresh_activity(cx);
         self.meetings_revision += 1;
         self.people_revision += 1;
         self.rerun_search(cx);
@@ -1287,6 +1716,7 @@ impl AppState {
         if self.watch.is_none() {
             self.refresh_all(cx);
         } else {
+            self.refresh_activity(cx);
             self.process_jobs(cx);
             self.check_generations(cx);
             self.refresh_recheck(cx);
@@ -1303,6 +1733,7 @@ impl AppState {
     /// enqueues work (import, naming, retry, playback). Being a user action,
     /// it also resets the crash circuit so the worker gets another try.
     pub fn kick_jobs(&mut self, cx: &mut Context<Self>) {
+        self.refresh_activity(cx);
         self.worker.crashes = 0;
         self.process_jobs(cx);
     }
@@ -1351,10 +1782,10 @@ impl AppState {
             return;
         }
         self.worker.checking = true;
-        let root = self.library.root().to_path_buf();
         let now = (self.clock)();
+        let library = self.library.clone();
         let task = self.cli.spawn(cx.background_executor(), async move {
-            jobs::has_pending_jobs(&root, &*NativePlatform::process_probe(), now)
+            jobs::has_pending_jobs(&library, &*NativePlatform::process_probe(), now)
         });
         cx.spawn(async move |this, cx| {
             let pending = task.await;
@@ -1543,6 +1974,7 @@ impl AppState {
         }
         self.check_generations(cx);
         if changed {
+            self.refresh_activity(cx);
             self.resolve_job_meetings(cx);
             cx.notify();
         }
@@ -1656,9 +2088,9 @@ impl AppState {
 }
 
 /// Speakers waiting for review; 0 when the index does not exist yet.
-fn read_review_count(root: &Path) -> Result<usize> {
+fn read_review_count(root: &Path, config: &Config) -> Result<usize> {
     match Library::open_existing(root)
-        .and_then(|lib| broscribe_core::ops::review_naming_count(&lib))
+        .and_then(|lib| broscribe_core::ops::review_count(&lib, config))
     {
         Ok(count) => Ok(count),
         Err(Error::NotFound(_)) if !Index::path(root).exists() => Ok(0),
@@ -1967,11 +2399,13 @@ mod tests {
         let launches: Rc<RefCell<Vec<Vec<OsString>>>> = Rc::default();
         let count = || launches.borrow().len();
         let library = Library::open(dir.path().join("lib")).unwrap();
-        let lib = library.clone();
         let paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         let data = paths.data_dir.clone();
         let config = Config::default();
         let model = config.profile.speaker_embedding.clone();
+        let init =
+            crate::test_support::app_init(paths, config, library, dir.path().join("broscribe"));
+        let lib = init.library.clone();
 
         // A `done` meeting another job works on, and a naming's recheck
         // that a worker runs and puts back to wait for it.
@@ -2026,12 +2460,7 @@ mod tests {
         lib.write(|tx| queue.set_state(tx, &other, JobState::Done, None))
             .unwrap();
 
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(paths, config, library, dir.path().join("broscribe")),
-                cx,
-            )
-        });
+        let state = cx.new(|cx| AppState::new(init, cx));
         state.update(cx, |s, _| {
             let launches = launches.clone();
             s.worker.set_launcher(move |_, args, _| {
@@ -2124,7 +2553,6 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path().join("lib")).unwrap();
-        let lib = library.clone();
         let state = cx.new(|cx| {
             AppState::new(
                 crate::test_support::app_init(
@@ -2136,6 +2564,7 @@ mod tests {
                 cx,
             )
         });
+        let lib = state.read_with(cx, |state, _| state.library().clone());
         let launches = Rc::new(Cell::new(0_usize));
         state.update(cx, |s, _| {
             let launches = launches.clone();
@@ -2213,6 +2642,7 @@ mod tests {
             meeting_id: None,
             phase: phase.into(),
             fraction: Some(0.5),
+            failure_attempt: None,
             message: Some("Transcribing".into()),
         };
         let deliver = |cx: &mut TestAppContext, progress: &broscribe_ipc::JobProgress| {

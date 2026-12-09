@@ -1118,6 +1118,7 @@ class PackagingScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("disk image notarization Invalid", result.stderr)
         log = self.dist / "notarization-dmg-00000000-0000-0000-0000-00000000000a.log"
+        self.assertEqual(stat.S_IMODE(self.dist.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
         self.assertNotIn("example.invalid", log.read_text())
         self.assertEqual(sorted(p.name for p in self.dist.iterdir()), sorted([log.name, f"{STEM}.zip"]))
@@ -1130,12 +1131,16 @@ class PackagingScriptTests(unittest.TestCase):
         self.assertFalse(self.report.exists())
 
     def test_distribution_needs_a_developer_id_and_the_zip(self):
-        for identity in ("-", "Apple Development: Synthetic", ""):
+        for identity in ("-", "Apple Development: Synthetic", "", "not-a-sha1"):
             with self.subTest(identity=identity):
                 result = self.run_script("BroScribeRelease", BROSCRIBE_SIGN_IDENTITY=identity)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("Developer ID Application identity", result.stderr)
         self.assertFalse(any(call.startswith(("hdiutil", "xcrun notarytool")) for call in self.calls()))
+        sha1 = "0123456789abcdef0123456789abcdef01234567"
+        result = self.run_script("BroScribeRelease", BROSCRIBE_SIGN_IDENTITY=sha1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(f"--sign {sha1} " in call for call in self.calls()))
         (self.dist / f"{STEM}.zip").unlink()
         result = self.run_script("BroScribeRelease")
         self.assertEqual(result.returncode, 1)

@@ -773,6 +773,41 @@ fn prepare_install_refuses_changed_staging_and_discard_moves_it_aside() {
 }
 
 #[test]
+fn install_keeps_changed_stage_discardable_after_admission() {
+    struct ChangeStage(PathBuf);
+
+    impl InstallLease for ChangeStage {
+        fn fence(&self) -> u64 {
+            1
+        }
+
+        fn confirm(&self) -> broscribe_core::Result<()> {
+            std::fs::write(&self.0, b"changed after admission").unwrap();
+            Ok(())
+        }
+    }
+
+    let world = World::new();
+    let staged = staged_elsewhere(&world);
+    let lease = ChangeStage(staged.payload.join("user-file"));
+    let mut updater = world.updater();
+    assert_eq!(
+        updater
+            .install(&expect(&staged), &lease, &Cancel::new())
+            .unwrap_err()
+            .code(),
+        codes::VERIFICATION_FAILED
+    );
+    let kept = updater.discard().unwrap().expect("changed staging is kept");
+    assert_eq!(
+        std::fs::read(kept.join("incoming/BroScribe.app/user-file")).unwrap(),
+        b"changed after admission"
+    );
+    assert_eq!(updater.status().unwrap(), UpdateStatus::Idle);
+    assert_eq!(world.installed(), identity("1.0.0", 10));
+}
+
+#[test]
 fn discard_quarantines_a_stage_with_missing_build_info_and_allows_another_download() {
     let world = World::new();
     let staged = staged_elsewhere(&world);

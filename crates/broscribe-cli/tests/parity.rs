@@ -611,6 +611,103 @@ fn cli_and_mcp_read_the_same_rows() {
     assert!(rows(&mcp[0], "results")[0]["transcript_uri"].is_string());
 }
 
+/// R13A-5: action and decision rows name an unnamed speaker `Speaker N` in
+/// JSON while the index stores the app's `Voice N`; filtering by either
+/// spelling finds the same rows, on CLI and MCP, without a reindex. A word
+/// that only looks like a label (no number after it) is not respelled.
+#[test]
+fn action_and_decision_filters_match_the_speaker_names_json_returns() {
+    let f = Fixture::new();
+    let one = f.ids[3].as_str().to_owned();
+    for (command, key, number) in [("actions", "actions", 1), ("decisions", "decisions", 2)] {
+        let all = f.cli_ok(&[command, "--meeting", &one]);
+        let text = rows(&all, key)[0]["text"].as_str().unwrap().to_owned();
+        assert!(
+            text.starts_with(&format!("Speaker {number} ")),
+            "JSON keeps the machine label: {text}"
+        );
+        for spelling in [format!("Speaker {number}"), format!("Voice {number}")] {
+            let hits = f.cli_ok(&[command, "--meeting", &one, "--query", &spelling]);
+            assert_eq!(
+                rows(&hits, key).len(),
+                1,
+                "{command} --query {spelling:?}: {hits}"
+            );
+        }
+        let other = f.cli_ok(&[command, "--meeting", &one, "--query", "Speaker 7"]);
+        assert!(rows(&other, key).is_empty(), "{other}");
+    }
+    let mcp = f.mcp(vec![
+        (
+            "list_action_items",
+            json!({ "meeting_id": one, "query": "Speaker 1 writes", "limit": 50 }),
+        ),
+        (
+            "list_decisions",
+            json!({ "meeting_id": one, "query": "Speaker 2", "limit": 50 }),
+        ),
+    ]);
+    assert_eq!(rows(&mcp[0], "actions").len(), 1, "{}", mcp[0]);
+    assert_eq!(rows(&mcp[1], "decisions").len(), 1, "{}", mcp[1]);
+}
+
+#[test]
+fn copied_generated_prose_and_numbered_microphones_filter_the_same_in_cli_and_mcp() {
+    let f = Fixture::new();
+    let library = Library::open(f.lib()).unwrap();
+    let meeting_id = &f.ids[3];
+    let mut meeting = library.load_meeting(meeting_id).unwrap();
+    meeting.tracks.push(Track {
+        id: "mic".into(),
+        role: TrackRole::Mic,
+    });
+    meeting.speakers[1].track = "mic".into();
+    let enrichment = meeting.enrichment.as_mut().unwrap();
+    enrichment.actions[0].text = "Ask {{S1}}, then ship.".into();
+    // The FTS row has "Unknown (mic)" and also mentions a non-microphone
+    // voice. Only the exact microphone number should resolve the alias.
+    enrichment.decisions[0].text = "{{S2}} agreed with {{S1}}.".into();
+    library
+        .write(|tx| {
+            tx.save_meeting(&meeting)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+    let id = meeting_id.as_str();
+    let actions = f.cli_ok(&["actions", "--meeting", id]);
+    let copied = rows(&actions, "actions")[0]["text"].as_str().unwrap();
+    assert_eq!(copied, "Ask Speaker 1, then ship.");
+    let decisions = f.cli_ok(&["decisions", "--meeting", id]);
+    assert_eq!(
+        rows(&decisions, "decisions")[0]["text"],
+        "Unknown (mic) agreed with Speaker 1."
+    );
+    let cases = [
+        ("actions", "list_action_items", copied, 1),
+        ("decisions", "list_decisions", "Voice 2 (mic)", 1),
+        (
+            "decisions",
+            "list_decisions",
+            "“Voice 2 (mic)” agreed with Speaker 1.",
+            1,
+        ),
+        ("decisions", "list_decisions", "Voice 1 (mic)", 0),
+        ("decisions", "list_decisions", "Voice 99 (mic)", 0),
+    ];
+    let mcp = f.mcp(
+        cases
+            .iter()
+            .map(|(_, tool, query, _)| (*tool, json!({ "meeting_id": id, "query": query })))
+            .collect(),
+    );
+    for ((command, _, query, count), mcp) in cases.into_iter().zip(mcp) {
+        let cli = f.cli_ok(&[command, "--meeting", id, "--query", query]);
+        assert_eq!(rows(&cli, command).len(), count, "{query:?}: {cli}");
+        assert_eq!(rows(&mcp, command), rows(&cli, command), "{query:?}");
+    }
+}
+
 #[test]
 fn show_and_get_meeting_project_the_same_enrichment() {
     let f = Fixture::new();
@@ -1646,7 +1743,7 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     assert_eq!(f.cli_ok(&["templates", "result", &first, "bant"]), mcp[2]);
     assert_eq!(
         mcp[2]["markdown"],
-        "## Budget\n\nSpeaker 1 holds the budget for memo 0."
+        "## Budget\n\nVoice 1 holds the budget for memo 0."
     );
     assert_eq!(
         f.cli_ok(&["templates", "result", &first, "retired"]),
@@ -1688,8 +1785,8 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
     assert_eq!(full["omitted"], json!([]));
     let text = mcp[6]["content"].as_str().unwrap();
     for part in [
-        "Speaker 1 holds the budget for memo 0.",
-        "Budget recap 0 by Speaker 2.",
+        "Voice 1 holds the budget for memo 0.",
+        "Budget recap 0 by Voice 2.",
         "We should ship the pricing memo number 0",
         "| Status | Action | Owner | Due | At |",
     ] {
@@ -2111,7 +2208,7 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
             handling: Handling::Copy,
             path: "audio.wav".into(),
             original_path: None,
-            sha256: "ab".repeat(32),
+            sha256: broscribe_core::schema::sha256_hex(b"synthetic"),
             source_sha256: None,
             sources: Vec::new(),
             bytes: 9,
@@ -2121,6 +2218,14 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
         tx.save_meeting(&meeting)
     })
     .unwrap();
+    // As the import that places it lists it.
+    broscribe_core::ledger::Store::library(lib.root())
+        .record(
+            &broscribe_core::ledger::Owner::Meeting(id.clone()),
+            &audio,
+            broscribe_core::ledger::Kind::Recording,
+        )
+        .unwrap();
     Config::update(&f.data_dir(), |config| {
         config.retention = Retention::DeleteImmediately {
             wait_until_named: false,
@@ -2140,16 +2245,39 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
 }
 
 #[test]
-fn edit_session_naming_runs_retention_after_the_decision() {
-    use broscribe_core::{config::Retention, schema::Person};
+fn edit_session_naming_limits_retention_to_its_meeting() {
+    use broscribe_core::config::Retention;
+    use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
     use std::io::Write;
     use std::process::{Command, Stdio};
     let f = Fixture::new();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
+    let other = &f.ids[1];
     let person = lib.new_person_id();
-    lib.write(|tx| tx.save_person(&Person::new(person.clone(), "Robin Synthetic")))
-        .unwrap();
+    let audio = |id| lib.meeting_dir(id).unwrap().join("audio.wav");
+    lib.write(|tx| {
+        tx.save_person(&Person::new(person.clone(), "Robin Synthetic"))?;
+        for id in [id, other] {
+            let mut meeting = tx.load_meeting(id)?;
+            meeting.recording = Some(Recording {
+                state: RecordingState::Available,
+                handling: Handling::Copy,
+                path: "audio.wav".into(),
+                original_path: None,
+                sha256: broscribe_core::schema::sha256_hex(id.as_str().as_bytes()),
+                source_sha256: None,
+                sources: Vec::new(),
+                bytes: 9,
+                retention_override: None,
+                delete_after: None,
+            });
+            std::fs::write(audio(id), b"synthetic").unwrap();
+            tx.save_meeting(&meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
     let enrollment = lib.person_dir(&person).join("enrollment");
     std::fs::create_dir(&enrollment).unwrap();
     let reading = enrollment.join("reading.wav");
@@ -2182,7 +2310,11 @@ fn edit_session_naming_runs_retention_after_the_decision() {
         person.as_str(),
         "{response}"
     );
-    assert!(!reading.exists());
+    // The confirmation job still needs the edited meeting's recording.
+    // The unrelated recording is equally due and has no job holding it.
+    assert!(audio(id).is_file());
+    assert_eq!(std::fs::read(audio(other)).unwrap(), b"synthetic");
+    assert_eq!(std::fs::read(reading).unwrap(), b"synthetic reading");
 }
 
 #[test]
@@ -2335,8 +2467,17 @@ fn cancel_fences_reused_jobs_and_restore_consumes_just_the_previous_result() {
     .unwrap();
     let (_, too_late) = f.cli(&["queue", "cancel", job.as_str(), "--run", &published]);
     assert_eq!(too_late["error"]["code"], "generation_finished");
+    // Requeueing fences the old worker but keeps the folder reserved while
+    // it can still write. The replacement can claim after the worker exits.
+    assert!(
+        queue
+            .claim(&lib, &job, &FakeProcessProbe::new(1))
+            .unwrap()
+            .is_none()
+    );
+    drop(running);
     let lease = queue
-        .claim(&lib, &job, &FakeProcessProbe::new(1))
+        .claim(&lib, &job, &FakeProcessProbe::new(2))
         .unwrap()
         .unwrap();
     lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
@@ -2404,5 +2545,48 @@ fn cancel_fences_reused_jobs_and_restore_consumes_just_the_previous_result() {
         !current
             .previous_template_results
             .contains_key(&template_date.0)
+    );
+}
+
+#[test]
+fn activity_json_and_mcp_list_the_same_jobs() {
+    use broscribe_core::queue::{ENRICH_KIND, Queue};
+
+    let fixture = Fixture::new();
+    let library = Library::open_existing(fixture.lib()).unwrap();
+    let meeting = library.load_meeting(&fixture.ids[0]).unwrap();
+    let queue = Queue::open(library.root()).unwrap();
+    let job = library
+        .write(|tx| {
+            queue.enqueue(
+                tx,
+                ENRICH_KIND,
+                meeting.id.as_str(),
+                json!({"meeting_id": meeting.id}),
+            )
+        })
+        .unwrap();
+    let reply = fixture.cli_ok(&["activity"]);
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["id"], job.as_str());
+    assert_eq!(items[0]["kind"], "summary");
+    assert_eq!(items[0]["state"], "queued");
+    assert_eq!(items[0]["meeting"]["id"], meeting.id.as_str());
+    assert_eq!(items[0]["meeting"]["title"], json!(meeting.title));
+    assert_eq!(items[0]["progress"]["fraction"], Value::Null);
+    let run = queue.get(&job).unwrap().generation_run.unwrap();
+    assert_eq!(
+        items[0]["actions"][0],
+        json!({"verb": "cancel", "command": ["queue", "cancel", job.as_str(), "--run", run]})
+    );
+    assert_eq!(fixture.mcp(vec![("list_activity", json!({}))]), [reply]);
+    let text = fixture.cli_text(&["activity"]);
+    assert!(
+        text.lines().map(str::trim).any(|line| {
+            line.starts_with("broscribe --library ")
+                && line.ends_with(&format!(" queue cancel {job} --run {run}"))
+        }),
+        "{text}"
     );
 }

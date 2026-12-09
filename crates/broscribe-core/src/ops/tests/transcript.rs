@@ -92,8 +92,8 @@ fn every_front_end_reads_one_order_label_and_provenance() {
         vec![
             "Ana Example",
             "Ana Example",
-            "Speaker 2",
-            "Speaker 2",
+            "Voice 2",
+            "Voice 2",
             "Unknown (mic)",
             BIA_NAME,
             "Unknown"
@@ -119,7 +119,7 @@ fn every_front_end_reads_one_order_label_and_provenance() {
     assert_eq!(corrected.line_person(), Some(&pid(BIA)));
     assert_eq!(corrected.live_decision, Some(7));
     assert_eq!(
-        corrected.speaker_label, "Speaker 2",
+        corrected.speaker_label, "Voice 2",
         "the speaker is untouched"
     );
 
@@ -140,7 +140,7 @@ fn lines_merge_one_speaker_and_split_at_a_correction() {
         shape,
         vec![
             (vec![0, 1], "Ana Example"),
-            (vec![2, 3], "Speaker 2"),
+            (vec![2, 3], "Voice 2"),
             (vec![4], "Unknown (mic)"),
             (vec![6], BIA_NAME),
             (vec![7], "Unknown"),
@@ -217,8 +217,10 @@ fn one_filter_rule_for_speakers_people_labels_and_times() {
     assert_eq!(pick("ana example"), vec![0, 1]);
     assert_eq!(pick(BIA_NAME), vec![6], "lines corrected to her");
     assert_eq!(pick(&pid(ANA).to_string()), vec![0, 1]);
-    assert_eq!(pick(" speaker 2 "), vec![2, 3], "a shown label");
+    assert_eq!(pick(" voice 2 "), vec![2, 3], "a shown label");
+    assert_eq!(pick(" speaker 2 "), vec![2, 3], "legacy unnamed label");
     assert_eq!(pick("Unknown (mic)"), vec![4]);
+    assert_eq!(pick("Voice 3 (mic)"), vec![4]);
     assert!(matches!(
         resolve_who(&lib, &m, &people, "S9"),
         Err(Error::NotFound(_))

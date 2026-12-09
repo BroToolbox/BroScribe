@@ -28,7 +28,7 @@ pub mod setup;
 pub mod synth;
 
 pub use activity::{VadConfig, energy_vad, frame_energies, frame_len};
-pub use aec::{AEC_MIN_ERLE_DB, erle_db, estimate_erle_db, run_aec};
+pub use aec::{AEC_MIN_ERLE_DB, erle_db, run_aec};
 pub use align::{AlignConfig, Alignment, WindowLag, align_reference, estimate_alignment};
 pub use audio_check::{
     AudioCheckReport, AudioCheckThresholds, TestSignalSpec, analyze_audio_check, test_signal,

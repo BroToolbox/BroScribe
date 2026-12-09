@@ -16,6 +16,8 @@ use crate::ui::kit::{StatusKind, button, status_line};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::ui::kit::Button;
+use crate::ui::kit::Checkbox;
 use broscribe_core::MeetingId;
 use broscribe_core::config::Config;
 use broscribe_core::export::{
@@ -26,13 +28,11 @@ use broscribe_core::schema::Meeting;
 use broscribe_platform::paths::{AppPaths, FileActions, SavePath};
 use broscribe_platform_native::NativePlatform;
 use gpui::base::ElementExt as _;
-use gpui::component::button::Button;
-use gpui::component::checkbox::Checkbox;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, rems,
+    Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div, rems,
 };
 
 use crate::jobs::{ChildKind, CliError, failure_text, sentence};
@@ -249,8 +249,45 @@ pub(super) fn choose_export_path(
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LastFileAction {
+    Reveal(PathBuf),
+    OpenWithSystem(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_FILE_ACTION: std::cell::RefCell<Option<LastFileAction>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_file_action() -> Option<LastFileAction> {
+    LAST_FILE_ACTION.with(|slot| slot.borrow_mut().take())
+}
+
 pub(super) fn reveal_file(path: &Path, cx: &App) {
+    #[cfg(test)]
+    {
+        let _ = cx;
+        LAST_FILE_ACTION
+            .with(|slot| *slot.borrow_mut() = Some(LastFileAction::Reveal(path.to_path_buf())));
+    }
+    #[cfg(not(test))]
     GpuiFileActions.reveal(cx, path);
+}
+
+pub(super) fn open_folder(path: &Path, cx: &App) {
+    #[cfg(test)]
+    {
+        let _ = cx;
+        LAST_FILE_ACTION.with(|slot| {
+            *slot.borrow_mut() = Some(LastFileAction::OpenWithSystem(path.to_path_buf()));
+        });
+    }
+    #[cfg(not(test))]
+    cx.open_with_system(path);
 }
 
 pub(super) async fn remember_export_dir(
@@ -287,6 +324,7 @@ pub struct ExportForm {
     format: ExportFormat,
     running: bool,
     focus_first: bool,
+    scroll: gpui::ScrollHandle,
     notice: Option<(String, bool)>,
 }
 
@@ -302,6 +340,7 @@ impl ExportForm {
             format: ExportFormat::Markdown,
             running: false,
             focus_first: true,
+            scroll: gpui::ScrollHandle::new(),
             notice: None,
         }
     }
@@ -430,7 +469,7 @@ impl ExportForm {
 }
 
 impl Render for ExportForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let idle = !self.running;
         let mut sections = div()
@@ -442,22 +481,18 @@ impl Render for ExportForm {
             .gap_2();
         for (ix, choice) in self.sections.iter().enumerate() {
             let mut text = choice.label.clone();
-            let mut aria = choice.label.clone();
             if !choice.available {
                 text.push_str(" (none yet)");
-                aria.push_str(", not available for this meeting");
             } else if choice.stale {
                 text.push_str(" (predates transcript changes)");
-                aria.push_str(", predates transcript changes");
             }
-            sections = sections.child(
+            sections = sections.child(crate::ui::kit::focus_target(
                 Checkbox::new(("export-section", ix))
-                    .label(SharedString::from(text))
-                    .accessibility_label(aria)
+                    .label(text)
                     .checked(choice.checked && choice.available)
                     .disabled(!idle || !choice.available)
                     .on_change(cx.listener(move |this, _, _, cx| this.toggle_section(ix, cx))),
-            );
+            ));
         }
         let formats = [
             ("export-md", "Markdown (.md)", ExportFormat::Markdown),
@@ -465,7 +500,7 @@ impl Render for ExportForm {
             ("export-json", "JSON (.json)", ExportFormat::Json),
         ];
         let mut format_row = crate::ui::kit::ChoiceGroup::new(
-            div().flex().flex_wrap().gap_2().items_center(),
+            crate::ui::kit::choice_row(),
             "export-formats",
             "Format",
         );
@@ -483,24 +518,26 @@ impl Render for ExportForm {
         let timestamps = self.timestamps;
         let chosen = !self.chosen().is_empty();
         let initial_focus = std::mem::take(&mut self.focus_first);
-        let mut el = div().id("export-form")
+        let mut el = crate::ui::kit::scroll_y("export-form").track_scroll(&self.scroll)
+            .debug_selector(|| "export-form".into())
             .role(Role::Group)
             .aria_label("Export options")
             .flex().flex_col().gap_3()
-            .max_h(rems(32.5))
-            .overflow_y_scroll()
+            .max_h((window.viewport_size().height - crate::ui::kit::SPACE_8.to_pixels(window.rem_size()))
+                .max(crate::ui::kit::CONTROL_LG.to_pixels(window.rem_size()))
+                .min(rems(32.5).to_pixels(window.rem_size())))
             .when(initial_focus, |el| el.on_prepaint(|_, window, cx| {
                 window.defer(cx, |window, cx| window.focus_next(cx));
             }))
             .child(crate::ui::heading("export-include", "Include"))
             .child(sections)
-            .child(
+            .child(crate::ui::kit::focus_target(
                 Checkbox::new("export-timestamps")
                     .label("Include timestamps")
                     .checked(timestamps)
                     .disabled(!idle)
                     .on_change(cx.listener(move |this, checked, _, cx| this.set_timestamps(*checked, cx))),
-            )
+            ))
             .child(crate::ui::kit::field("export-format-label", "Format", None, |_| format_row, cx))
             .when(self.sections.iter().any(|section| section.section == ExportSection::Transcript && section.checked), |el| {
                 el.child(text_line("export-local-note", Role::Note,
@@ -526,7 +563,7 @@ impl Render for ExportForm {
                 .flex()
                 .gap_2()
                 .justify_end()
-                .child(
+                .child(crate::ui::kit::focus_target(
                     button(
                         "export-close",
                         "Cancel",
@@ -535,8 +572,8 @@ impl Render for ExportForm {
                         |this: &mut Self, _, cx| this.close(cx),
                     )
                     .outline(),
-                )
-                .child(
+                ))
+                .child(crate::ui::kit::focus_target(
                     Button::new("export-save")
                         .label(if self.running {
                             "Exporting…"
@@ -547,7 +584,7 @@ impl Render for ExportForm {
                         .small()
                         .disabled(!idle || !chosen)
                         .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
-                ),
+                )),
         )
     }
 }
@@ -555,6 +592,7 @@ impl Render for ExportForm {
 #[cfg(test)]
 mod tests {
     use broscribe_core::Library;
+    use broscribe_core::config::ReadingSize;
     use gpui::{AppContext as _, TestAppContext};
     use serde_json::json;
 
@@ -675,6 +713,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn integ15_export_tab_reveals_all_selected_templates(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, lib, fixture) = fixtures::state(cx, dir.path());
+        let mut meeting = generated_meeting(&lib, &fixture.meeting);
+        let template = meeting.template_results[0].clone();
+        meeting.template_results = (0..24)
+            .map(|i| {
+                let mut result = template.clone();
+                result.template_id = format!("fixture-{i}");
+                result.template_name = format!("Synthetic export template {i}");
+                result
+            })
+            .collect();
+        let (_, visual) = crate::ui::kit::root_window(cx, 560., 600., |_, cx| {
+            cx.new(|_| ExportForm::new(state, meeting))
+        });
+        let required = (0..24)
+            .map(|i| format!("Synthetic export template {i}"))
+            .collect::<Vec<_>>();
+        let required = required.iter().map(String::as_str).collect::<Vec<_>>();
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            crate::ui::kit::use_text_size(visual, size);
+            crate::ui::kit::assert_tab_region(
+                visual,
+                &format!("Export at {size:?}"),
+                "export-form",
+                &required,
+            );
+        }
+    }
+
+    #[gpui::test]
     fn form_offers_present_sections_and_exports_through_the_cli(cx: &mut TestAppContext) {
         use crate::test_support::{ps_path, ps_str, write_cli};
         let dir = tempfile::tempdir().unwrap();
@@ -704,6 +774,14 @@ mod tests {
             .find(|c| c.section == ExportSection::Summary)
             .unwrap();
         assert!(!summary.available && !summary.checked);
+        let (_, visual) = cx.add_window_view(|_, _| ExportForm::new(app.clone(), bare));
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("export-section-1")),
+                ("CheckBox", "Summary (none yet)")
+            );
+        });
 
         let mut meeting = generated_meeting(&lib, &s.meeting);
         meeting.notes.push(broscribe_core::schema::Note {

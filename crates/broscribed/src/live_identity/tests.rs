@@ -403,7 +403,7 @@ fn seg_on(track: Track, start: f64, end: f64) -> LiveSegment {
 
 /// `record.live` for "s1", as a client decodes it.
 fn record_live(preview: &LivePreview) -> LiveSnapshot {
-    serde_json::from_value(snapshot_for(Some(preview), "s1").unwrap()).unwrap()
+    snapshot_for(Some(preview), "s1").unwrap()
 }
 
 fn turn_ids(snapshot: &LiveSnapshot) -> Vec<String> {
@@ -997,6 +997,67 @@ async fn record_live_speakers_heartbeats_and_warnings_before_ready_are_no_sign_o
         !states.iter().any(LiveIdentityState::is_available),
         "{states:?}"
     );
+}
+
+#[tokio::test]
+async fn record_live_speakers_terminal_worker_problem_is_unavailable_and_never_restarted() {
+    let loading = speakers_line(&SpeakersEvent::Loading {
+        diarizer: "d".into(),
+        embedder: "e".into(),
+        elapsed_ms: 0,
+    });
+    for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
+        let unavailable = speakers_line(&SpeakersEvent::Unavailable { reason });
+        for linger in [false, true] {
+            let then = if linger {
+                "exec cat >/dev/null"
+            } else {
+                "exit 1"
+            };
+            let spawns = tempfile::tempdir().unwrap();
+            let count = spawns.path().join("spawns");
+            let script = format!(
+                "echo spawn >> '{}'; printf '%s\\n' '{loading}' '{unavailable}'; {then}",
+                count.display()
+            );
+            let ps = format!(
+                "fx_append {count} ('spawn'+[char]10); \
+                 fx_echo {loading}; fx_echo {unavailable}; {then}",
+                count = ps_str(count.to_str().unwrap()),
+                loading = ps_str(&loading),
+                unavailable = ps_str(&unavailable),
+                then = if linger { "fx_drain_stdin" } else { "exit 1" },
+            );
+            let states = identity_states(
+                script_worker(&script, &ps),
+                quick_settings(),
+                Duration::from_millis(1500),
+                None,
+            )
+            .await;
+            let problems: Vec<&LiveIdentityStatus> = states
+                .iter()
+                .map(|s| &s.status)
+                .filter(|s| {
+                    matches!(
+                        s,
+                        LiveIdentityStatus::Restarting { .. }
+                            | LiveIdentityStatus::Unavailable { .. }
+                    )
+                })
+                .collect();
+            assert_eq!(
+                problems,
+                [&LiveIdentityStatus::Unavailable { reason }],
+                "{reason:?} {then}: {states:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&count).unwrap(),
+                "spawn\n",
+                "{reason:?} {then}"
+            );
+        }
+    }
 }
 
 /// The next `live_identity` state with status `want`.

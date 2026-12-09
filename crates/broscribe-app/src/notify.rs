@@ -42,11 +42,14 @@ fn is_update_notice(id: &str) -> bool {
         .is_ok_and(|number| number.to_string() == build)
 }
 
+pub(crate) const FINAL_PREFIX: &str = "final-";
+
 #[derive(Clone, Debug)]
 pub enum NotificationEvent {
     FallbackChanged,
     OpenMainWindow,
     OpenMeeting(String),
+    FinalMeetingUnavailable(&'static str),
     OpenPanel,
     OpenRecording(String),
     OpenLibrary,
@@ -308,12 +311,21 @@ impl NotificationHost {
                     if this
                         .update(cx, |this, cx| {
                             let Some(serial) = serial else {
-                                if action.action == "open" && is_update_notice(&action.id) {
+                                if action.action == "open"
+                                    && (is_update_notice(&action.id)
+                                        || action.id.starts_with(FINAL_PREFIX))
+                                {
                                     this.act(&action.id, "open", cx);
                                 }
                                 return;
                             };
                             if this.delivery_serial(&action.id) != Some(serial) {
+                                if this.delivery_serial(&action.id).is_none()
+                                    && action.action == "open"
+                                    && action.id.starts_with(FINAL_PREFIX)
+                                {
+                                    this.act(&action.id, "open", cx);
+                                }
                                 return;
                             }
                             if let Some(claim) = &mut this.update_claim
@@ -560,7 +572,7 @@ impl NotificationHost {
         {
             return;
         }
-        if request.id.starts_with("final-")
+        if request.id.starts_with(FINAL_PREFIX)
             && let Some(id) = request
                 .meeting_id
                 .as_deref()
@@ -569,7 +581,16 @@ impl NotificationHost {
                 .app_state
                 .as_ref()
                 .and_then(gpui::WeakEntity::upgrade)
-                .is_some_and(|state| state.read(cx).meeting_in_view(&id, cx))
+                .is_some_and(|state| {
+                    let state = state.read(cx);
+                    state.meeting_in_view(&id, cx)
+                        && request.id
+                            == NotificationRequest::final_transcript_id(
+                                &self.data_dir,
+                                state.library().root(),
+                                &id,
+                            )
+                })
         {
             // Final jobs replay pending notices in the stream and in snapshots.
             // Record suppression before telling the agent to clear its entry.
@@ -604,6 +625,22 @@ impl NotificationHost {
         } else {
             self.post(request, cx);
         }
+    }
+
+    /// Reports a stale command when neither window can show the refusal.
+    pub fn post_menu_refusal(&mut self, reason: &str, cx: &mut Context<Self>) {
+        // Each refusal is a new event. Distinct native IDs keep overlapping
+        // asynchronous deliveries from replacing each other.
+        self.post_new(
+            NotificationRequest {
+                id: format!("menu-command-unavailable-{:032x}", rand::random::<u128>()),
+                title: crate::menu::MENU_REFUSAL_TITLE.into(),
+                body: reason.into(),
+                actions: Vec::new(),
+                meeting_id: None,
+            },
+            cx,
+        );
     }
 
     /// The main window closed while the app and its background work stay up.
@@ -760,10 +797,69 @@ impl NotificationHost {
         self.state.dismissed.insert(id.to_owned());
         self.dismiss(id, cx);
     }
+    fn open_final_meeting(&mut self, id: &str, cx: &mut Context<Self>) {
+        const WRONG_LIBRARY: &str =
+            "Open the library and profile where the meeting was recorded, then find it there.";
+        let Some(state) = self.app_state.as_ref().and_then(gpui::WeakEntity::upgrade) else {
+            cx.emit(NotificationEvent::FinalMeetingUnavailable(WRONG_LIBRARY));
+            return;
+        };
+        let library = state.read(cx).library().clone();
+        let data = self.data_dir.clone();
+        let id = id.to_owned();
+        let checking = cx.background_executor().spawn({
+            let id = id.clone();
+            async move {
+                let meeting = id[FINAL_PREFIX.len()..]
+                    .splitn(3, '-')
+                    .nth(2)
+                    .and_then(|meeting| broscribe_core::MeetingId::parse(meeting).ok())
+                    .filter(|meeting| {
+                        id == NotificationRequest::final_transcript_id(
+                            &data,
+                            library.root(),
+                            meeting,
+                        )
+                    })
+                    .ok_or(WRONG_LIBRARY)?;
+                if !matches!(library.meeting_exists(&meeting), Ok(true)) {
+                    return Err("The meeting is missing or unavailable in this library.");
+                }
+                Ok(meeting.to_string())
+            }
+        });
+        cx.spawn(async move |host, cx| {
+            let result = checking.await;
+            let _ = host.update(cx, |host, cx| match result {
+                Ok(meeting) => {
+                    host.dismiss_local(&id, cx);
+                    cx.emit(NotificationEvent::OpenMeeting(meeting));
+                    host.daemon
+                        .read(cx)
+                        .request_reporting(
+                            Call::NotificationAction {
+                                notification_id: id,
+                                action: "open".into(),
+                            },
+                            |_| false,
+                            cx,
+                        )
+                        .detach();
+                }
+                Err(reason) => cx.emit(NotificationEvent::FinalMeetingUnavailable(reason)),
+            });
+        })
+        .detach();
+    }
+
     pub fn act(&mut self, id: &str, action: &str, cx: &mut Context<Self>) {
         if action == "open" && is_update_notice(id) {
             self.dismiss_local(id, cx);
             cx.emit(NotificationEvent::OpenUpdates);
+            return;
+        }
+        if action == "open" && id.starts_with(FINAL_PREFIX) {
+            self.open_final_meeting(id, cx);
             return;
         }
         let Some(request) = self.state.pending.get(id) else {
@@ -864,8 +960,12 @@ impl NotificationHost {
                     }
                     Err(error) if notification_not_found(&error) => {
                         this.dismiss(&id, cx);
-                        if action == "open" && id.starts_with("failed-") {
-                            cx.emit(NotificationEvent::OpenLibrary);
+                        if action == "open" {
+                            if let Some(meeting) = meeting {
+                                cx.emit(NotificationEvent::OpenMeeting(meeting));
+                            } else if id.starts_with("failed-") {
+                                cx.emit(NotificationEvent::OpenLibrary);
+                            }
                         }
                     }
                     Err(_) => {
@@ -950,6 +1050,42 @@ fn claim_caption_tip(data_dir: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn r21_menu_refusals_each_reach_the_notifier(cx: &mut gpui::TestAppContext) {
+        struct NoCalls;
+        impl crate::daemon::Transport for NoCalls {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached client")
+            }
+            fn call(&self, _: Call) -> Result<serde_json::Value, IpcError> {
+                panic!("menu refusals never call the agent")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let notifier = broscribe_platform::fakes::FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let host = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(NoCalls), cx);
+            NotificationHost::attach(daemon, Box::new(notifier.clone()), dir.path().into(), cx)
+        });
+        let first = "The recording changed. Open the menu again.";
+        let second = "The meeting changed. Open the menu again.";
+        host.update(cx, |host, cx| host.post_menu_refusal(first, cx));
+        let first_id = notifier.actions.lock().unwrap()[0].id.clone();
+        host.update(cx, |host, cx| {
+            host.dismiss_local(&first_id, cx);
+            assert!(!host.state.pending.contains_key(&first_id));
+            host.post_menu_refusal(second, cx);
+            host.post_menu_refusal(second, cx);
+        });
+        let notices = notifier.actions.lock().unwrap();
+        let bodies: Vec<_> = notices.iter().map(|notice| notice.body.as_str()).collect();
+        assert_eq!(bodies, [first, second, second]);
+        let ids: BTreeSet<_> = notices.iter().map(|notice| &notice.id).collect();
+        assert_eq!(ids.len(), notices.len());
+    }
 
     #[gpui::test]
     fn only_ask_fallbacks_present_controls_and_terminal_notices_keep_their_destination(
@@ -1116,7 +1252,7 @@ mod tests {
         ));
     }
     #[gpui::test]
-    fn final_notices_deduplicate_open_on_click_and_clear_when_the_meeting_is_focused(
+    fn r67_final_notices_deduplicate_open_and_suppress_only_in_scope(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::state::Route;
@@ -1150,10 +1286,18 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let (app, _, synthetic) = fixtures::state(cx, dir.path());
+        let (app, library, synthetic) = fixtures::state(cx, dir.path());
         let id = synthetic.meeting;
-        let open_id = "m-000123";
-        assert_ne!(open_id, id.as_str());
+        let other = library.new_meeting_id().unwrap();
+        library
+            .write(|tx| {
+                let mut meeting = tx.load_meeting(&id)?;
+                meeting.id = other.clone();
+                tx.create_meeting_dir(&meeting)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        let open_id = other.as_str();
         let route = Route::meeting(id.clone());
         let window = cx.add_window(|_, _| gpui::Empty);
         app.update(cx, |app, cx| {
@@ -1186,7 +1330,11 @@ mod tests {
             (host, daemon)
         });
         let request = |id: &str| NotificationRequest {
-            id: format!("final-{id}"),
+            id: NotificationRequest::final_transcript_id(
+                dir.path(),
+                library.root(),
+                &broscribe_core::MeetingId::parse(id).unwrap(),
+            ),
             title: "Final transcript ready".into(),
             body: "A synthetic meeting is ready.".into(),
             actions: vec![broscribe_ipc::NotificationButton {
@@ -1215,7 +1363,10 @@ mod tests {
         assert_eq!(&*opened.borrow(), &[open_id]);
         assert_eq!(
             &*routing.0.lock().unwrap(),
-            &[(focus.id, "dismiss".into()), (hidden.id, "open".into()),]
+            &[
+                (focus.id.clone(), "dismiss".into()),
+                (hidden.id, "open".into()),
+            ]
         );
 
         let generation = NotificationRequest {
@@ -1244,6 +1395,122 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(&*opened.borrow(), &[open_id, open_id]);
         assert_eq!(routing.0.lock().unwrap().len(), 2, "generation is local");
+
+        // A focused copy with the same meeting ID cannot acknowledge either origin.
+        let other_scope = dir.path().join("other-scope");
+        let ids = [
+            (dir.path(), other_scope.as_path()),
+            (&other_scope, library.root()),
+        ]
+        .map(|(data, root)| NotificationRequest::final_transcript_id(data, root, &id));
+        daemon.update(cx, |daemon, cx| {
+            for id in &ids {
+                daemon.received(
+                    Event::Notification(NotificationRequest {
+                        id: id.clone(),
+                        ..focus.clone()
+                    }),
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        let posts = notifier.actions.lock().unwrap();
+        assert_eq!(
+            posts[3..].iter().map(|post| &post.id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(routing.0.lock().unwrap().len(), 2);
+    }
+
+    #[gpui::test]
+    fn r66_final_notice_opens_offline_only_in_its_original_library(cx: &mut gpui::TestAppContext) {
+        use crate::views::person_picker::fixtures;
+        use broscribe_platform::fakes::FakeNotifier;
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Offline;
+        impl crate::daemon::Transport for Offline {
+            fn subscribe(&self) -> Result<Box<dyn crate::daemon::EventStream>, IpcError> {
+                unreachable!("detached")
+            }
+            fn call(&self, call: Call) -> Result<serde_json::Value, IpcError> {
+                match call {
+                    Call::NotificationAction {
+                        notification_id, ..
+                    } => Err(IpcError::new(
+                        "offline",
+                        format!("notification {notification_id}"),
+                    )),
+                    other => panic!("unexpected call {other:?}"),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, library, synthetic) = fixtures::state(cx, dir.path());
+        let id = synthetic.meeting.to_string();
+        let notifier = FakeNotifier::default();
+        *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let (host, daemon) = cx.update(|cx| {
+            let daemon = DaemonClient::detached(Arc::new(Offline), cx);
+            let host = NotificationHost::attach(
+                daemon.clone(),
+                Box::new(notifier.clone()),
+                dir.path().into(),
+                cx,
+            );
+            host.update(cx, |host, _| host.follow_meeting_focus(&app));
+            let opened = opened.clone();
+            cx.subscribe(&host, move |_, event: &NotificationEvent, _| match event {
+                NotificationEvent::OpenMeeting(id) => opened.borrow_mut().push(Ok(id.clone())),
+                NotificationEvent::FinalMeetingUnavailable(reason) => {
+                    opened.borrow_mut().push(Err(*reason));
+                }
+                _ => {}
+            })
+            .detach();
+            (host, daemon)
+        });
+
+        let request = |id: &str| NotificationRequest {
+            id: NotificationRequest::final_transcript_id(
+                dir.path(),
+                library.root(),
+                &broscribe_core::MeetingId::parse(id).unwrap(),
+            ),
+            title: "Final transcript ready".into(),
+            body: "A synthetic meeting is ready.".into(),
+            actions: Vec::new(),
+            meeting_id: Some(id.into()),
+        };
+
+        let first = request(&id);
+        daemon.update(cx, |daemon, cx| {
+            daemon.received(Event::Notification(first.clone()), cx);
+        });
+        cx.run_until_parked();
+        assert!(notifier.act(&first.id, "open"));
+        cx.run_until_parked();
+        assert_eq!(&*opened.borrow(), &[Ok(id.clone())]);
+
+        assert!(notifier.act_on_retained(&first.id, "open"));
+        cx.run_until_parked();
+        assert_eq!(opened.borrow().len(), 2);
+
+        let other = NotificationRequest::final_transcript_id(
+            dir.path(),
+            &dir.path().join("another-library"),
+            &synthetic.meeting,
+        );
+        assert!(notifier.act_on_retained(&other, "open"));
+        assert!(notifier.act_on_retained(&format!("final-{id}"), "open"));
+        cx.run_until_parked();
+        assert!(opened.borrow()[2..].iter().all(Result::is_err));
+        assert_eq!(opened.borrow().len(), 4);
+        // Keep the host subscribed through retained callbacks.
+        drop(host);
     }
 
     fn prompt() -> NotificationRequest {

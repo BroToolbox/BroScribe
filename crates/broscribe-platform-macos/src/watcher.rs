@@ -29,6 +29,12 @@ pub struct MacLibraryWatcher;
 
 impl LibraryWatcher for MacLibraryWatcher {
     fn watch(&self, root: &Path, on_change: ChangeCallback) -> Result<Box<dyn WatchHandle>> {
+        Ok(Box::new(Self::start(root, on_change)?))
+    }
+}
+
+impl MacLibraryWatcher {
+    fn start(root: &Path, on_change: ChangeCallback) -> Result<MacWatchHandle> {
         if !root.is_dir() {
             return Err(Error::NotFound(format!(
                 "library folder {}",
@@ -92,7 +98,7 @@ impl LibraryWatcher for MacLibraryWatcher {
             )));
         }
         handle.started = true;
-        Ok(Box::new(handle))
+        Ok(handle)
     }
 }
 
@@ -186,61 +192,192 @@ impl Drop for MacWatchHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::ffi::CString;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use super::*;
 
-    fn collect_for(rx: &mpsc::Receiver<Vec<PathBuf>>, wait: Duration) -> Vec<PathBuf> {
-        let deadline = Instant::now() + wait;
-        let mut all = Vec::new();
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match rx.recv_timeout(left) {
-                Ok(batch) => all.extend(batch),
-                Err(_) => break,
-            }
+    fn deliver_native_paths(sender: &Sender<RawChange>, root: &Path, paths: &[&str]) {
+        let paths: Vec<_> = paths
+            .iter()
+            .map(|path| CString::new(root.join(path).as_os_str().as_bytes()).unwrap())
+            .collect();
+        let mut pointers: Vec<_> = paths.iter().map(|path| path.as_ptr()).collect();
+        let mut flags: Vec<FSEventStreamEventFlags> = vec![0; paths.len()];
+        let mut ids: Vec<FSEventStreamEventId> = vec![0; paths.len()];
+        // SAFETY: Each C string and array stays alive through the callback.
+        // The callback reads the sender and does not dereference the stream.
+        unsafe {
+            on_events(
+                std::ptr::null(),
+                std::ptr::from_ref(sender).cast_mut().cast(),
+                paths.len(),
+                NonNull::from(pointers.as_mut_slice()).cast(),
+                NonNull::from(flags.as_mut_slice()).cast(),
+                NonNull::from(ids.as_mut_slice()).cast(),
+            );
         }
-        all
     }
 
     #[test]
-    fn reports_meeting_writes_and_queue_jobs_but_ignores_lock_and_heartbeats() {
+    fn reports_job_records_separately_from_new_jobs_and_ignores_lock() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        let canonical_root = root.canonicalize().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let debouncer = ChangeDebouncer::spawn(
+            LibraryChangeFilter::new(root),
+            Box::new(move |paths| tx.send(paths).unwrap()),
+        )
+        .unwrap();
+        let sender = debouncer.sender();
+        let expect = |events: &[&str], paths: &[&str]| {
+            deliver_native_paths(&sender, &canonical_root, events);
+            let expected: BTreeSet<_> = paths.iter().map(|path| root.join(path)).collect();
+            let mut pending = expected.clone();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !pending.is_empty() {
+                let batch = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|err| panic!("waiting for {pending:?}: {err}"));
+                for path in batch {
+                    assert!(expected.contains(&path), "unexpected change {path:?}");
+                    pending.remove(&path);
+                }
+            }
+        };
+        expect(
+            &[".lock", ".queue/j-new/job.json", ".queue/j-new"],
+            &[".queue", ".queue/j-new/job.json"],
+        );
+        expect(
+            &[
+                ".lock",
+                ".queue/j-existing/.job.json.tmp",
+                ".queue/j-existing/job.json",
+            ],
+            &[".queue/j-existing/job.json"],
+        );
+        expect(&["2026/11/meeting/meeting.json"], &["2026/11/meeting"]);
+        drop(sender);
+        debouncer.shutdown();
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    fn expect_changes<const N: usize>(
+        phase: &str,
+        prepare: impl FnOnce(&Path),
+        change: impl Fn(&Path, usize) -> [PathBuf; N],
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture");
+        std::fs::create_dir(&fixture).unwrap();
+        prepare(&fixture);
+        // Pre-watch writes may still reach FSEvents after the stream starts.
+        // Stage under a sibling path so they cannot satisfy a test assertion.
+        let root = dir.path().join("library");
+        std::fs::rename(fixture, &root).unwrap();
         let (tx, rx) = mpsc::channel();
         let handle = MacLibraryWatcher
-            .watch(root, Box::new(move |paths| tx.send(paths).unwrap()))
+            .watch(&root, Box::new(move |paths| tx.send(paths).unwrap()))
             .unwrap();
 
-        std::fs::write(root.join(".lock"), b"1").unwrap();
-        std::fs::create_dir_all(root.join(".queue/j-1")).unwrap();
-        std::fs::write(root.join(".queue/j-1/job.json"), b"{}").unwrap();
-        // A new job directory wakes idle workers; the lock and job.json heartbeats don't.
-        let noise = collect_for(&rx, Duration::from_millis(1500));
-        let queue = root.join(".queue");
-        assert!(
-            noise.iter().all(|p| p == &queue),
-            "unexpected changes: {noise:?}"
-        );
-        std::fs::write(root.join(".queue/j-1/job.json"), b"{\"a\":1}").unwrap();
-        std::fs::write(root.join(".lock"), b"2").unwrap();
-        let heartbeat = collect_for(&rx, Duration::from_millis(1500));
-        assert!(heartbeat.is_empty(), "unexpected changes: {heartbeat:?}");
-
-        let meeting = root.join("2026/11/2026-11-14-1000-sync-abc123");
-        std::fs::create_dir_all(&meeting).unwrap();
-        let started = Instant::now();
-        std::fs::write(meeting.join("meeting.json"), b"{}").unwrap();
-        let batch = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("no change within 2 s");
-        assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(batch.contains(&meeting), "{batch:?}");
-        assert!(batch.iter().all(|p| p == &meeting), "{batch:?}");
-
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut retry_at = Instant::now();
+        let mut attempt = 0;
+        let mut expected = [(); N].map(|()| BTreeSet::new());
+        let mut seen = [false; N];
+        let observe = |batch: Vec<PathBuf>,
+                       expected: &[BTreeSet<PathBuf>; N],
+                       seen: &mut [bool; N]| {
+            for path in batch {
+                if path == root {
+                    // A native rescan provides no evidence about a specific path.
+                    continue;
+                }
+                let kind = expected.iter().position(|paths| paths.contains(&path));
+                let kind = kind.unwrap_or_else(|| panic!("{phase}: unexpected change {path:?}"));
+                seen[kind] = true;
+            }
+        };
+        while !seen.iter().all(|seen| *seen) {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "{phase}: timed out after {attempt} writes, received {seen:?}, expected {expected:?}"
+            );
+            // A successful stream start does not acknowledge the first write.
+            // Give fseventsd time to catch up under load before adding new
+            // writes. Fresh paths let us retry a creation the stream missed.
+            if now >= retry_at {
+                for (paths, path) in expected.iter_mut().zip(change(&root, attempt)) {
+                    paths.insert(path);
+                }
+                attempt += 1;
+                retry_at = Instant::now() + Duration::from_secs(5);
+            }
+            let wait = deadline
+                .min(retry_at)
+                .saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(batch) => observe(batch, &expected, &mut seen),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(err) => panic!("{phase}: watcher disconnected: {err}"),
+            }
+        }
         handle.stop();
-        std::fs::write(meeting.join("meeting.json"), b"{\"x\":1}").unwrap();
-        assert!(collect_for(&rx, Duration::from_millis(800)).is_empty());
+        for batch in rx.try_iter() {
+            observe(batch, &expected, &mut seen);
+        }
+        change(&root, attempt);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    #[ignore = "requires live FSEvents delivery from macOS"]
+    fn native_stream_reports_library_changes() {
+        expect_changes(
+            "new job",
+            |root| std::fs::create_dir(root.join(".queue")).unwrap(),
+            |root, attempt| {
+                std::fs::write(root.join(".lock"), b"new").unwrap();
+                let queue = root.join(".queue");
+                let job = queue.join(format!("j-{attempt}"));
+                std::fs::create_dir(&job).unwrap();
+                let record = job.join("job.json");
+                std::fs::write(&record, b"{}").unwrap();
+                [queue, record]
+            },
+        );
+        expect_changes(
+            "job heartbeat",
+            |root| {
+                let job = root.join(".queue/j-existing");
+                std::fs::create_dir_all(&job).unwrap();
+                std::fs::write(job.join("job.json"), b"{}").unwrap();
+                std::fs::write(root.join(".lock"), b"initial").unwrap();
+            },
+            |root, attempt| {
+                std::fs::write(root.join(".lock"), attempt.to_string()).unwrap();
+                let record = root.join(".queue/j-existing/job.json");
+                let staged = record.with_file_name(format!(".job.json.tmp-{attempt}"));
+                std::fs::write(&staged, format!(r#"{{"heartbeat":{attempt}}}"#)).unwrap();
+                std::fs::rename(staged, &record).unwrap();
+                [record]
+            },
+        );
+        expect_changes(
+            "meeting write",
+            |root| std::fs::create_dir_all(root.join("2026/11")).unwrap(),
+            |root, attempt| {
+                let meeting = root.join(format!("2026/11/2026-11-14-1000-sync-{attempt}"));
+                std::fs::create_dir(&meeting).unwrap();
+                std::fs::write(meeting.join("meeting.json"), b"{}").unwrap();
+                [meeting]
+            },
+        );
     }
 
     #[test]

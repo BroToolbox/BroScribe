@@ -4,7 +4,10 @@
 //! connection never owns the capture path or another subscriber's queue.
 use crate::Daemon;
 use broscribe_ipc::{AgentBuild, AgentPing, Call, IpcError, Request, Response};
-use broscribe_platform_native::ipc::{self, Connection, Listener};
+use broscribe_platform_native::{
+    NativePlatform,
+    ipc::{self, Connection, Listener},
+};
 use std::io;
 
 /// Synchronous process owner: no effect-bearing value escapes admission, and
@@ -14,9 +17,10 @@ where
     F: FnOnce(std::sync::Arc<broscribe_core::maintenance::ModeLease>) -> Fut,
     Fut: Future<Output = broscribe_core::Result<()>>,
 {
-    let lease = std::sync::Arc::new(broscribe_core::maintenance::ModeLease::acquire(
+    let lease = std::sync::Arc::new(broscribe_core::maintenance::ModeLease::acquire_with_claims(
         data_dir,
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+        Some(&NativePlatform::paths().profile_claims()),
     )?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -192,7 +196,11 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
                     .write_line(event.to_line().map_err(io::Error::other)?)
                     .await?;
             }
-            while let Some(event) = sub.next().await {
+            while let Some(event) = tokio::select! {
+                event = sub.next() => event,
+                // A subscription is output-only. EOF wakes it even while idle.
+                result = read.read_line() => return result.map(|_| ()),
+            } {
                 write
                     .write_line(event.to_line().map_err(io::Error::other)?)
                     .await?;
@@ -214,6 +222,42 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_subscriber_disconnect_releases_connection() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let daemon = crate::daemon::tests::fake_recording_daemon(temp.path());
+        let snapshot_len = daemon.subscription_snapshot().len();
+        let endpoint = ipc::Endpoint::new(temp.path());
+        let mut listener = Listener::bind(temp.path()).unwrap();
+        let server_daemon = daemon.clone();
+        let mut server = tokio::spawn(async move {
+            serve_connection(server_daemon, listener.accept().await.unwrap()).await
+        });
+        tokio::task::spawn_blocking(move || {
+            let client = ipc::Client::connect_daemon(&endpoint, Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let mut subscription = client.subscribe().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            for _ in 0..snapshot_len {
+                assert!(subscription.next_event_before(deadline).unwrap().is_some());
+            }
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        if result.is_err() {
+            server.abort();
+        }
+        result
+            .expect("idle subscription stayed open")
+            .unwrap()
+            .unwrap();
+        assert_eq!(daemon.shared.bus.subscriber_count(), 0);
+    }
 
     #[tokio::test]
     async fn maintenance_responder_acknowledges_a_stop_hold() {

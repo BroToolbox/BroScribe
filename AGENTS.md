@@ -18,8 +18,9 @@ Read [docs/design.md](docs/design.md) first. It is the source of truth for what 
 
 ## Dependencies (supply chain)
 
-- No crate version younger than **3 days**. `.cargo/config.toml` sets `registry.global-min-publish-age = "3 days"`, enforced by the pinned **Rust/Cargo 1.100.0** toolchain (`rust-toolchain.toml`).
+- The minimum crate age is **3 days**. `.cargo/config.toml` sets `registry.global-min-publish-age = "3 days"`, enforced by the pinned **Rust/Cargo 1.100.0** toolchain (`rust-toolchain.toml`).
 - **Every change to `Cargo.lock` must pass `scripts/check-publish-age.py`** before it is committed. The script checks every locked crates.io package against its publish time. When it flags a package, run the `cargo update -p … --precise …` it suggests, then check again. Cargo 1.100 keeps whatever is already locked, so this check stays required after the upgrade.
+- An owner-approved exception must name the exact crate and version, reason, approver and expiry in `scripts/publish-age-exceptions.toml`. A Cargo age override applies only to the exact `cargo update --precise` command for that version. The check rejects yanked versions and fails until expired entries are removed.
 - Rust 1.100.0 was adopted on **2026-11-16**, after its three-day minimum age. Keep the same `[registry]` age setting in `~/.cargo/config.toml` for Cargo commands outside this repository.
 - Before the first build, run `third_party/sherpa-onnx/fetch.sh`: it fetches the native libraries and checks them against `SHA256SUMS` (design §13).
 - Keep spikes and experiments inside this repo (`spikes/`, excluded from the workspace) so they inherit its Cargo configuration.

@@ -161,3 +161,20 @@ impl Fixture {
         p
     }
 }
+
+/// Inspect the real files at a fault boundary, before pipeline cleanup
+/// clears the queue. An additional writer needs a cleanup classifier.
+pub fn assert_job_artifacts_listed(dir: &Path) {
+    use broscribe_core::cleanup::JobArtifact;
+
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(JobArtifact::classify)
+                .is_some(),
+            "queue artifact missing from the cleanup inventory: {path:?}",
+        );
+    }
+}

@@ -1,5 +1,6 @@
+use crate::ui::kit::Input;
 use broscribe_core::config::{Config, SpeakerGrouping, SpeakerGroupingPreset};
-use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::input::{InputEvent, InputState};
 
 use super::{ChoiceGroup, SettingsView, core_user_text, error_line, kit, muted};
 use gpui::component::ActiveTheme as _;

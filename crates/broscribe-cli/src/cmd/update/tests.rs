@@ -1911,6 +1911,9 @@ fn windows_secondary_uninstall_keeps_the_record_until_the_helper_receipt_succeed
                         all_profiles_secrets: false,
                         skip_credentials: false,
                         revoke_at_google: false,
+                        confirmation: None,
+                        after_app_exit: None,
+                        report_file: None,
                     },
                 )
                 .unwrap();
@@ -2053,7 +2056,8 @@ fn windows_cli_and_default_settings_uninstall_retire_interrupted_helper_runs_aft
         };
         let (code, report) = world.run_with(&deps, flags);
         assert_eq!(code, 0, "{report}");
-        assert_eq!(data.exists(), from_settings, "{report}");
+        assert!(data.join(broscribe_core::maintenance::LOCK_FILE).is_file());
+        assert_eq!(Config::path(&data).exists(), from_settings, "{report}");
         assert!(reference.is_file() && run.is_dir());
         assert!(
             report["steps"].as_array().unwrap().iter().any(|step| {
@@ -4340,19 +4344,26 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
         ] {
             fsutil::write_atomic(&data.join(name), bytes.as_bytes()).unwrap();
         }
-        fsutil::write_json_atomic(
+        // Journal evidence carries its writers' proofs; uninstall removes it only through them.
+        broscribe_core::cleanup::write_journal_metadata(
             &session_path.join("roster.json"),
             &json!({"observed_s":0.1,"members":[{"name":"Sample Attendee","is_self":false}]}),
         )
         .unwrap();
-        fsutil::write_atomic(
-            &session_path.join("captions.jsonl"),
-            b"{\"type\":\"synthetic caption\"}\n",
+        let captions = session_path.join("captions.jsonl");
+        let caption_bytes = b"{\"type\":\"synthetic caption\"}\n";
+        fsutil::write_atomic(&captions, caption_bytes).unwrap();
+        broscribe_core::cleanup::record_journal_metadata_mark_checked(
+            &captions,
+            None,
+            &broscribe_core::ledger::full_bytes_mark(caption_bytes),
         )
         .unwrap();
-        CalendarCache::default()
-            .save_private(&session_path.join("calendar.json"))
-            .unwrap();
+        broscribe_core::cleanup::write_journal_metadata(
+            &session_path.join("calendar.json"),
+            &CalendarCache::default(),
+        )
+        .unwrap();
         fsutil::write_json_atomic(
             &data.join("ui-state.json"),
             &json!({"settings_page":"general"}),
@@ -4454,12 +4465,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
                 tx.save_person(&person)?;
                 tx.save_meeting(&meeting)?;
                 index.upsert_meeting(tx, &meeting)?;
-                broscribe_core::queue::Queue::open(tx.root())?.enqueue(
-                    tx,
-                    broscribe_core::queue::VECTORS_KIND,
-                    meeting.id.as_str(),
-                    json!({"meeting_id": meeting.id}),
-                )?;
+                broscribe_core::queue::request_vectors(tx, &meeting.id, None)?;
                 Ok(dir)
             })
             .unwrap();
@@ -4644,8 +4650,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             data.join(".broscribe-profile"),
             data.join("ui-state.json"),
             data.join("mcp-registrations.json"),
-            session_path.join("calendar.json"),
-            session_path.join("roster.json"),
+            // An interrupted journal evidence temp is unproven: kept and reported.
             result,
             updates.join("install-record.json"),
             updates.join("runner-handoff.json"),
@@ -4689,6 +4694,8 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
         for path in &unknown {
             std::fs::write(path, "synthetic user file").unwrap();
         }
+        let admission = data.join(maintenance::LOCK_FILE);
+        let journal_owned = crate::cmd::uninstall::clean_journal_files(&data, true, false).unwrap();
         let preview = broscribe_platform::profile_cleanup::clean(
             &data,
             "data",
@@ -4699,9 +4706,11 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
         .unwrap();
         for kept in &preview.kept {
             assert!(
-                unknown
-                    .iter()
-                    .any(|path| broscribe_platform::same_path(path, kept)),
+                broscribe_platform::same_path(&admission, kept)
+                    || journal_owned.contains(kept)
+                    || unknown
+                        .iter()
+                        .any(|path| broscribe_platform::same_path(path, kept)),
                 "unexpected writer output {}",
                 kept.display()
             );
@@ -4712,6 +4721,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             &cache,
             &unknown
                 .iter()
+                .chain(&journal_owned)
                 .filter(|p| p.starts_with(&data) || p.starts_with(&cache))
                 .cloned()
                 .collect::<Vec<_>>(),
@@ -4737,6 +4747,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             .collect();
         let expected: std::collections::BTreeSet<_> = unknown
             .iter()
+            .chain([&admission])
             .flat_map(|path| {
                 path.ancestors().take_while(|parent| {
                     parent.starts_with(&data)
@@ -4747,7 +4758,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             .map(broscribe_platform::stable_path)
             .collect();
         assert_eq!(kept, expected, "{report}");
-        assert_eq!(data.exists(), with_unknown);
+        assert!(admission.is_file());
         assert_eq!(cache.exists(), with_unknown);
         assert_eq!(library.exists(), with_unknown);
         assert!(!world.root.exists() && !world.staging().exists());
@@ -4857,6 +4868,7 @@ fn assert_windows_allowlist(data: &Path, cache: &Path, unknown: &[PathBuf]) {
                 cache_copy.join(path.strip_prefix(cache).unwrap())
             }
         })
+        .chain([data_copy.join(broscribe_core::maintenance::LOCK_FILE)])
         .collect();
     assert_eq!(kept, expected);
     assert_eq!(data_copy.exists(), !unknown.is_empty());

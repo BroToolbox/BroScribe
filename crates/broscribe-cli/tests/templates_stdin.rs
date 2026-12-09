@@ -303,6 +303,33 @@ fn template_definitions_come_from_stdin() {
     );
 }
 
+#[test]
+fn template_removal_checks_the_confirmed_definition() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tmp.path();
+    for (command, first, id) in [("delete", "new", "weekly-recap"), ("reset", "edit", "bant")] {
+        let shown = ok(
+            tmp,
+            &["templates", first, id, "--stdin"],
+            r#"{"name":"Weekly recap","body":"First instructions."}"#,
+        );
+        ok(tmp, &["templates", "auto", "add", id], "");
+        let current = ok(
+            tmp,
+            &["templates", "edit", id, "--stdin"],
+            r#"{"body":"Newer instructions."}"#,
+        );
+        let expect = shown["template"]["definition_sha256"].as_str().unwrap();
+        assert_eq!(
+            fails(tmp, &["templates", command, id, "--expect", expect], ""),
+            "preview_changed",
+        );
+        assert_eq!(ok(tmp, &["templates", "show", id], ""), current);
+        let expect = current["template"]["definition_sha256"].as_str().unwrap();
+        ok(tmp, &["templates", command, id, "--expect", expect], "");
+    }
+}
+
 /// Definitions and saved instructions live in the data directory: changing
 /// them through a mistyped `--library` never creates that library.
 #[test]

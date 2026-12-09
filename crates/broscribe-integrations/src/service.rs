@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
+use broscribe_core::config::Config;
 use broscribe_platform::{
     BrowserLauncher, CalendarAuthorization, CalendarProvider, SecretStore, SystemCalendar,
     SystemCalendarInfo, TrustStore,
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, GoogleCalendar};
 use crate::config::{
-    GOOGLE_DIRECTORY_READONLY, admin_controlled_scopes, directory_requested, scopes,
+    GOOGLE_DIRECTORY_READONLY, admin_controlled_scopes, directory_requested, edit_client_id, scopes,
 };
 use crate::http::Http;
 use crate::oauth::{OAuthClient, Tokens};
@@ -662,11 +663,8 @@ impl Integrations {
                 "only Google uses a configured client secret".into(),
             ));
         }
-        self.state(id, |_, _| {
-            self.secrets
-                .set(&client_secret_key(id), secret)
-                .map_err(Into::into)
-        })
+        self.configure_google_client(None, Some(secret), false)?;
+        Ok(())
     }
 
     /// Removes the stored Google client secret and reports whether one was stored;
@@ -680,19 +678,80 @@ impl Integrations {
                 "only Google uses a configured client secret".into(),
             ));
         }
-        self.state(id, |_, s| {
-            if s.status != AccountStatus::SignedOut {
+        self.configure_google_client(None, None, true)
+            .map(|(_, removed)| removed.unwrap_or(false))
+    }
+
+    /// Serializes Google client setup with sign-in and refresh. Save the ID first so
+    /// a failed config write cannot overwrite or remove the working secret.
+    /// Returns the previous settings if an ID was supplied and the outcome of an explicit clear.
+    pub fn configure_google_client(
+        &self,
+        client_id: Option<String>,
+        secret: Option<&str>,
+        clear: bool,
+    ) -> Result<(Option<IntegrationSettings>, Option<bool>)> {
+        let id = IntegrationId::Google;
+        self.state(id, |_, state| {
+            if clear && state.status != AccountStatus::SignedOut {
                 return Err(service_error(
                     "sign_out_first",
                     "sign out of Google before removing its client secret",
                 ));
             }
             let key = client_secret_key(id);
-            let stored = self.secrets.get(&key)?.is_some();
-            if stored {
-                self.secrets.delete(&key)?;
+            let removed = clear
+                .then(|| self.secrets.get(&key).map(|value| value.is_some()))
+                .transpose()?;
+            let mut edit = None;
+            let result: Result<_> = (|| {
+                let previous = client_id
+                    .map(|client_id| {
+                        Config::update(&self.data_dir, |config| {
+                            let before = config.integration.get(id.as_str()).cloned();
+                            let previous = edit_client_id(config, id, client_id)?;
+                            edit = Some((before, config.integration[id.as_str()].clone()));
+                            Ok(previous)
+                        })
+                        .map(|(_, previous)| previous)
+                    })
+                    .transpose()?;
+                // shortcut: the two stores commit separately, stage versions if crash recovery is needed.
+                if let Some(secret) = secret {
+                    self.secrets.set(&key, secret)?;
+                } else if removed == Some(true) {
+                    self.secrets.delete(&key)?;
+                }
+                Ok((previous, removed))
+            })();
+            // A config sync can fail after rename. Restore only our own saved table.
+            if let Err(error) = &result
+                && let Some((before, after)) = edit
+                && before.as_ref() != Some(&after)
+            {
+                // The Linux store may still apply a timed-out change after this return.
+                if error.code() == broscribe_platform::secret::TIMEOUT_CODE {
+                    return Err(service_error(
+                        error.code(),
+                        "Google client ID saved, but the secret store did not confirm the change",
+                    ));
+                }
+                Config::update(&self.data_dir, |config| {
+                    if config.integration.get(id.as_str()) == Some(&after) {
+                        match before {
+                            Some(before) => config.integration.insert(id.to_string(), before),
+                            None => config.integration.remove(id.as_str()),
+                        };
+                    }
+                    Ok(())
+                })
+                .map_err(|_| service_error(
+                    "google_client_setup_incomplete",
+                    concat!("Google client setup failed and the previous client ID could not be restored. ",
+                        "Retry setup with the matching client ID and secret.")
+                ))?;
             }
-            Ok(stored)
+            result
         })
     }
 
@@ -850,15 +909,14 @@ impl Integrations {
             ));
         }
         self.run_attempt(id, attempt, || {
-            let oauth = self.oauth(id)?;
-            // Google refuses a desktop client's code exchange without its secret: fail
-            // before the browser opens instead of after the user consented.
-            if !oauth.has_client_secret() {
-                return Err(client_secret_missing());
-            }
-            let generation = self.state(id, |_, s| {
+            let (oauth, generation) = self.state(id, |_, s| {
+                let oauth = self.oauth(id)?;
+                // Refuse a missing desktop client secret before opening the browser.
+                if !oauth.has_client_secret() {
+                    return Err(client_secret_missing());
+                }
                 self.require_current_client(id, &oauth.client_id)?;
-                Ok(s.generation)
+                Ok((oauth, s.generation))
             })?;
             let tokens = self.perform_oauth(&oauth, attempt)?;
             let settings = self.config.settings(id);
@@ -1396,7 +1454,12 @@ impl Integrations {
         {
             return Ok(current);
         }
-        let mut oauth = self.oauth(id)?;
+        let mut oauth = self.state(id, |_, state| {
+            Self::fence(id, current.generation, state)?;
+            let oauth = self.oauth(id)?;
+            self.require_current_client(id, &oauth.client_id)?;
+            Ok(oauth)
+        })?;
         // Refresh within the stored grant: a scope the configuration added after sign-in
         // needs an explicit sign-in, never a silent refresh. An unknown grant sends none.
         oauth.scopes = current.scopes.clone();
@@ -1867,8 +1930,8 @@ impl Integrations {
     /// Downloads outside all locks; commits only if this account, its directory grant, the
     /// current Workspace configuration and the person's existence still match. Photos live
     /// under the account generation, so a later sign-in or sign-out fences them even if their
-    /// removal fails. Caller invokes `forget_person_photos` after removing a person, so a
-    /// concurrent forget either prevents this commit or removes its result under the same lock.
+    /// removal fails. Forget takes the same lock through profile and photo removal, so a
+    /// concurrent forget either prevents this commit or includes its result.
     pub fn cache_photo(
         &self,
         id: IntegrationId,

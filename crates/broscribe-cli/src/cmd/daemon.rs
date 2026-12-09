@@ -76,6 +76,7 @@ const SERVICE_CODES: &[&str] = &[
     IpcError::STALE_READER,
     "partial_outcome",
     "cancelled",
+    "already_detected",
     // Integration service failures (`IntegrationError::public`).
     "denied",
     "timeout",

@@ -10,7 +10,8 @@ use std::path::Path;
 
 use broscribe_core::config::Config;
 use broscribe_core::ops;
-use broscribe_core::queue::{CONFIRM_KIND, JobId, Queue, VECTORS_KIND};
+use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
+use broscribe_core::queue::{JobId, Queue};
 use broscribe_core::{Error, Library, MeetingId, Result, SpeakerId};
 use serde_json::{Value, json};
 
@@ -26,20 +27,13 @@ fn queue_vector_refresh(
     if separated.is_empty() {
         return Ok(None);
     }
-    Queue::open(tx.root())?
-        .enqueue(
-            tx,
-            VECTORS_KIND,
-            meeting.as_str(),
-            json!({ "meeting_id": meeting }),
-        )
-        .map(Some)
+    broscribe_core::queue::request_vectors(tx, meeting, None).map(Some)
 }
 
-/// A write's JSON result and the meetings whose retention may have changed.
+/// A write's JSON result and the revisions eligible for follow-up retention.
 pub struct WriteOutcome {
     pub value: Value,
-    pub touched: Vec<MeetingId>,
+    pub publications: Vec<RetentionTarget>,
 }
 
 fn to_value<T: serde::Serialize>(v: &T) -> Result<Value> {
@@ -76,7 +70,7 @@ pub fn meeting_tag(
     let tags = ops::with_index(lib, |tx, index| ops::tag(tx, index, &id, add, remove))?;
     Ok(WriteOutcome {
         value: json!({ "meeting_id": id, "tags": tags }),
-        touched: Vec::new(),
+        publications: Vec::new(),
     })
 }
 
@@ -101,9 +95,12 @@ pub fn speaker_name(
         // The speaker actually named: the group's kept speaker for a member.
         let named = outcome.speaker_id;
         let key = format!("{mid}/{named}/{}/{model}", outcome.person_id);
-        let job = Queue::open(tx.root())?.enqueue(
+        let publication = match &outcome.retention {
+            Some(target) => target.revision().clone(),
+            None => TranscriptRevision::capture(&tx.load_meeting(&mid)?)?,
+        };
+        let job = Queue::open(tx.root())?.enqueue_confirmation(
             tx,
-            CONFIRM_KIND,
             &key,
             json!({
                 "meeting_id": mid,
@@ -111,6 +108,7 @@ pub fn speaker_name(
                 "person_id": outcome.person_id,
                 "model": model,
             }),
+            &publication,
         )?;
         let refresh = queue_vector_refresh(tx, &mid, &outcome.separated)?;
         Ok((outcome, job, refresh))
@@ -126,7 +124,7 @@ pub fn speaker_name(
     }
     Ok(WriteOutcome {
         value,
-        touched: vec![mid],
+        publications: outcome.retention.into_iter().collect(),
     })
 }
 
@@ -156,51 +154,34 @@ pub fn speaker_reject(
     }
     Ok(WriteOutcome {
         value,
-        touched: vec![mid],
+        publications: outcome.retention.into_iter().collect(),
     })
 }
 
-/// `people forget` / `people forget-voice` (the kept enrollment passage
-/// goes with the voice). Once the forget committed, the directory photo
-/// purge never fails it: as in the CLI and app, `photos` reports the purge
-/// (`complete`, or `partial` with sanitized per-integration failures) and
-/// `photos_error` a purge that could not run, beside the success.
+/// `people forget` / `people forget-voice`, including the directory photo
+/// inventory for a full forget.
 pub fn person_forget(
     lib: &Library,
     data_dir: &Path,
     person: &str,
     voice_only: bool,
 ) -> Result<WriteOutcome> {
-    let outcome = ops::with_index(lib, |tx, index| {
-        if voice_only {
-            ops::forget_voice(tx, index, person)
-        } else {
-            ops::forget_person(tx, index, person)
-        }
-    })?;
-    let mut value = to_value(&outcome)?;
-    if !voice_only {
-        match broscribe_integrations::forget_person_photos(data_dir, outcome.person_id.as_str()) {
-            Ok(purge) => value["photos"] = to_value(&purge)?,
-            Err(error) => {
-                tracing::warn!(
-                    code = error.code(),
-                    "cached photos of a forgotten person remain"
-                );
-                value["photos"] = json!({
-                    "status": broscribe_integrations::PhotoPurgeStatus::Partial
-                });
-                value["photos_error"] = to_value(&error.public())?;
-            }
-        }
-    }
+    let outcome = broscribe_integrations::with_forget(
+        lib,
+        data_dir,
+        broscribe_integrations::ForgetSubject::Reference(person),
+        voice_only,
+        || Ok(()),
+        |_, _, outcome| Ok(outcome),
+    )?;
     Ok(WriteOutcome {
-        value,
-        touched: Vec::new(),
+        value: broscribe_integrations::forget_result(&outcome, voice_only)?,
+        publications: Vec::new(),
     })
 }
 
-/// Enqueues a job (existing `(kind, key)` jobs are returned unchanged).
+/// Seeds a job for daemon tests.
+#[cfg(test)]
 pub fn enqueue(lib: &Library, kind: &str, key: &str, input: Value) -> Result<JobId> {
     lib.write(|tx| Queue::open(tx.root())?.enqueue(tx, kind, key, input))
 }
@@ -267,10 +248,24 @@ mod tests {
         assert!(photos.iter().all(|path| !path.exists()));
     }
 
-    /// IN14: a photo store that cannot be purged after the forget committed is
-    /// reported beside the success, sanitized, and never undoes the forget.
     #[test]
-    fn a_partial_photo_purge_after_forget_is_reported_beside_the_success() {
+    fn r27_forget_ipc_reports_pending_when_queued_hints_cannot_be_scrubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path().join("library")).unwrap();
+        let person = broscribe_core::schema::Person::new(lib.new_person_id(), "Alex Example");
+        lib.write(|tx| tx.save_person(&person)).unwrap();
+        let hints = lib.root().join(".queue/j-00000000000000aa/hints.json");
+        std::fs::create_dir_all(hints.parent().unwrap()).unwrap();
+        std::fs::write(&hints, "{ torn").unwrap();
+        for voice_only in [true, false] {
+            let reply = person_forget(&lib, tmp.path(), person.id.as_str(), voice_only).unwrap();
+            assert_eq!(reply.value["state"], "pending");
+            assert_eq!(reply.value["person_deleted"], false);
+        }
+    }
+
+    #[test]
+    fn a_blocked_photo_keeps_the_ipc_forget_pending() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let lib = Library::open(tmp.path().join("library")).unwrap();
@@ -286,19 +281,11 @@ mod tests {
             .join("2")
             .join(format!("{}.img", person.id));
         std::fs::create_dir_all(&blocked).unwrap();
-        let out = person_forget(&lib, &data, person.id.as_str(), false).unwrap();
-        assert_eq!(out.value["person_id"], json!(person.id));
-        assert_eq!(out.value["photos"]["status"], "partial");
-        assert_eq!(out.value["photos"]["failures"][0]["integration"], "google");
-        let text = out.value.to_string();
-        assert!(
-            !text.contains(tmp.path().to_string_lossy().as_ref()),
-            "{text}"
-        );
-        assert!(
-            lib.load_person(&person.id).is_err(),
-            "the forget stays committed"
-        );
+        let error = person_forget(&lib, &data, person.id.as_str(), false)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "cleanup_pending");
+        assert!(lib.load_person(&person.id).is_ok());
     }
 
     /// Naming a grouped member over IPC names the group's kept speaker: the
@@ -358,19 +345,32 @@ mod tests {
         assert_eq!(out.value["speaker_id"], json!(kept.to_string()));
         assert_eq!(out.value["redirected_from"], json!(member.to_string()));
         let person = out.value["person_id"].as_str().unwrap().to_owned();
-        let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+        let jobs = Queue::open(lib.root())
+            .unwrap()
+            .list(broscribe_core::queue::CONFIRM_KIND)
+            .unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, format!("{}/{kept}/{person}/{model}", m.id));
         assert_eq!(jobs[0].input["speaker_id"], json!(kept.to_string()));
         assert_eq!(out.value["confirm_job_id"], json!(jobs[0].id));
-        let refreshes = || Queue::open(lib.root()).unwrap().list(VECTORS_KIND).unwrap();
+        let refreshes = || {
+            Queue::open(lib.root())
+                .unwrap()
+                .list(broscribe_core::queue::VECTORS_KIND)
+                .unwrap()
+        };
         assert!(refreshes().is_empty(), "no separation, no refresh");
         assert!(out.value.get("refresh_vectors_job_id").is_none());
         // Core requested the speaker recheck, keyed by model, with this
         // meeting first and no names in the stored job.
         let recheck = Queue::open(lib.root())
             .unwrap()
-            .get(&broscribe_core::learning::job_id(&model))
+            .get(
+                &broscribe_core::queue::JobId::parse(
+                    out.value["learning"]["job_id"].as_str().unwrap(),
+                )
+                .unwrap(),
+            )
             .unwrap();
         assert_eq!(recheck.kind, broscribe_core::learning::REIDENTIFY_KIND);
         assert_eq!(out.value["learning"]["job_id"], json!(recheck.id));
@@ -379,9 +379,14 @@ mod tests {
         let stored = recheck.input.to_string();
         assert!(!stored.contains("Ana Example"), "{stored}");
         assert!(out.value.get("retro_candidates").is_none());
-        assert!(out.touched == vec![m.id.clone()]);
-
         let saved = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            out.publications,
+            [TranscriptRevision::capture(&saved)
+                .unwrap()
+                .retention_target()
+                .unwrap()]
+        );
         let named = saved.speaker(kept).unwrap();
         assert_eq!(
             named.person_id.as_ref().map(|p| p.as_str()),
@@ -454,7 +459,14 @@ mod tests {
         let jobs = refreshes();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].key, m.id.as_str());
-        assert_eq!(jobs[0].input, json!({ "meeting_id": m.id }));
+        let revision = broscribe_core::index::Index::open_readonly(lib.root())
+            .unwrap()
+            .window_revision(&m.id)
+            .unwrap();
+        assert_eq!(
+            jobs[0].input,
+            json!({ "meeting_id": m.id, "search_revision": revision })
+        );
         assert_eq!(out.value["refresh_vectors_job_id"], json!(jobs[0].id));
     }
 }

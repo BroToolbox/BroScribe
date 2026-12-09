@@ -92,7 +92,7 @@ pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
         },
         resolve_at(page.as_ref(), now),
     )?;
-    let index = Index::open_readonly(lib.root())?;
+    let index = Index::open_readonly(lib.root())?.with_json_enrichment_labels(ctx.json);
     let (items, value): (Vec<ActionItem>, Value) = match &page {
         None => {
             let items = index.list_actions(&q)?;
@@ -183,7 +183,9 @@ pub(super) fn decisions(ctx: &mut Ctx<'_>, mut a: DecisionsArgs) -> Result<()> {
         },
         ctx.deps.clock.now(),
     )?;
-    let items = Index::open_readonly(lib.root())?.list_decisions(&q)?;
+    let items = Index::open_readonly(lib.root())?
+        .with_json_enrichment_labels(ctx.json)
+        .list_decisions(&q)?;
     ctx.emit(json!({ "decisions": to_value(&items)? }), |out| {
         if items.is_empty() {
             writeln!(out, "No decisions.")?;

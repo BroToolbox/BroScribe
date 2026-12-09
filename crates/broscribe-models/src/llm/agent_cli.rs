@@ -11,12 +11,13 @@ use serde_json::Value;
 
 use super::detect::{Detection, SearchPaths, agent_child_path, detect};
 use super::json::{check_schema, parse_json_text, unwrap_envelope};
-use super::process::{MAX_STDOUT, RunSpec, Sandbox, child_env, run};
+use super::process::{MAX_STDOUT, PromptApproval, RunSpec, Sandbox, child_env, run_authorized};
 use super::registry::{
     OutputSource, PromptTransport, ProviderEntry, ProviderRuntime, ReportedModel, StderrHeader,
 };
 use super::{Completion, LlmProvider};
 use crate::execution::ExecutionContext;
+use crate::outbound::{OutboundProvider, RequestScope};
 
 const PROMPT_FILE: &str = "prompt.txt";
 const SCHEMA_FILE: &str = "schema.json";
@@ -32,12 +33,13 @@ pub struct AgentCliProvider {
     model: Option<String>,
     /// Contains every call's process tree.
     execution: ExecutionContext,
+    outbound: Option<OutboundProvider>,
 }
 
 impl AgentCliProvider {
     /// Detects the CLI (probes contained by `execution`, a usable detection
     /// reused) and builds the provider; see [`Self::from_detection`].
-    pub fn new(
+    pub(super) fn new(
         entry: &ProviderEntry,
         config: &ProviderConfig,
         search: &SearchPaths,
@@ -58,7 +60,7 @@ impl AgentCliProvider {
     /// model flag was not detected (never silently dropped). Every call runs
     /// as a tree contained by `execution`, with the CLI's folder and the
     /// dirs of `search` (the detection's) on its `PATH`.
-    pub fn from_detection(
+    fn from_detection(
         entry: &ProviderEntry,
         config: &ProviderConfig,
         detection: Detection,
@@ -129,7 +131,13 @@ impl AgentCliProvider {
             binary,
             model,
             execution: execution.clone(),
+            outbound: None,
         })
+    }
+
+    pub(super) fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
+        self.outbound = Some(outbound);
+        self
     }
 
     pub fn detection(&self) -> &Detection {
@@ -165,7 +173,13 @@ impl AgentCliProvider {
         argv
     }
 
-    fn call(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
+    fn call(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<Completion> {
         let id = &self.entry.id;
         let sandbox = Sandbox::new()?;
         let schema_json = serde_json::to_string(schema)
@@ -196,7 +210,7 @@ impl AgentCliProvider {
             )));
         }
         let env = child_env(std::env::vars_os(), &self.child_path);
-        let out = run(
+        let out = run_authorized(
             &RunSpec {
                 program: &self.binary,
                 args: &argv,
@@ -207,6 +221,11 @@ impl AgentCliProvider {
                 timeout,
             },
             &self.execution,
+            &PromptApproval {
+                provider: self.outbound.as_ref(),
+                model: self.model.as_deref(),
+                scope,
+            },
         )?;
         // stderr may echo the prompt: report only its size.
         if !out.status.success() {
@@ -357,7 +376,17 @@ impl LlmProvider for AgentCliProvider {
     }
 
     fn complete_json(&self, prompt: &str, schema: &Value, timeout: Duration) -> Result<Completion> {
-        self.call(prompt, schema, timeout)
+        self.call(prompt, schema, timeout, None)
+    }
+
+    fn complete_scoped(
+        &self,
+        prompt: &str,
+        schema: &Value,
+        timeout: Duration,
+        scope: &RequestScope<'_>,
+    ) -> Result<Completion> {
+        self.call(prompt, schema, timeout, Some(scope))
     }
 }
 

@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 tempfile.workspace = true
 sha2.workspace = true
 # The updater's own archive reader configuration (already locked).

@@ -12,6 +12,8 @@ const BIA: &str = "p-b2b2b2";
 const MA: &str = "m-0000a1";
 const MB: &str = "m-0000b2";
 const MC: &str = "m-0000c3";
+const MD: &str = "m-0000d4";
+const ME: &str = "m-0000e5";
 
 fn pid(s: &str) -> PersonId {
     PersonId::parse(s).unwrap()
@@ -82,6 +84,25 @@ fn confirmed_print(person: &PersonId, v: &[f32], start: f64) -> Voiceprint {
     vp
 }
 
+pub(super) fn kept_enrollment(lib: &Library, person: &PersonId, bytes: &[u8]) -> String {
+    let sha = schema::sha256_hex(bytes);
+    let name = format!("{sha}.wav");
+    let enrollment = lib.person_dir(person).join(ENROLLMENT_DIR);
+    fs::create_dir_all(&enrollment).unwrap();
+    fs::write(enrollment.join(&name), bytes).unwrap();
+    let mut print = confirmed_print(person, &basis(0), 12.0);
+    print.source.kind = VoiceprintKind::Enrollment;
+    print.id = print.source.id_for(
+        person,
+        MODEL,
+        schema::VoiceprintOrigin::Recording { sha256: &sha },
+    );
+    print.source.sha256 = Some(sha);
+    lib.write(|tx| tx.upsert_voiceprints(person, vec![print]))
+        .unwrap();
+    name
+}
+
 /// A library holding `people` (with optional voices) and `meetings`, indexed.
 fn setup(people: Vec<(Person, Vec<Vec<f32>>)>, meetings: Vec<Meeting>) -> (TempDir, Library) {
     let tmp = tempfile::tempdir().unwrap();
@@ -130,6 +151,8 @@ fn identity_checks_revisit_old_and_new_names_without_changing_them() {
             meeting(MA, 2, vec![spk(1, Some(basis(0)))]),
             meeting(MB, 3, vec![spk(1, Some(basis(1)))]),
             meeting(MC, 4, vec![spk(1, Some(basis(1)))]),
+            meeting(MD, 5, vec![spk(1, Some(basis(1)))]),
+            meeting(ME, 6, vec![spk(1, Some(basis(1)))]),
         ],
     );
     let name = |meeting: &str, name: &str| {
@@ -138,25 +161,32 @@ fn identity_checks_revisit_old_and_new_names_without_changing_them() {
         })
         .unwrap()
     };
-    let check = || identity_checks(&lib, Some(&ana), MODEL, None).unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let check = || identity_checks(&lib, Some(&ana), &config).unwrap();
     name(MA, ANA);
     assert_eq!(check().compared, 0, "a speaker cannot corroborate itself");
     name(MB, ANA);
+    assert_eq!(check().compared, 0, "one reference does not suffice");
+    name(MC, ANA);
+    assert_eq!(check().compared, 0, "two references do not suffice");
+    name(MD, ANA);
     let results = check();
-    assert_eq!(results.compared, 2);
-    assert_eq!(results.alerts.len(), 2);
+    assert_eq!(results.compared, 4);
+    assert_eq!(results.alerts.len(), 1);
     assert!(results.alerts.iter().all(|alert| alert.person_name == "Me"));
     let historical = results.alerts[0].decision.clone();
     assert_eq!(historical.meeting_id, mid(MA));
-    let keep = || lib.write(|tx| keep_identification(tx, &historical, MODEL, None));
+    let keep = || lib.write(|tx| keep_identification(tx, &historical, &config));
     keep().unwrap();
     keep().unwrap();
-    assert_eq!(check().alerts[0].decision.meeting_id, mid(MB));
-    assert_eq!(lib.load_voiceprints(&ana).unwrap().embeddings.len(), 2);
+    assert!(check().alerts.is_empty());
+    assert!(check().groups.is_empty());
+    assert_eq!(lib.load_voiceprints(&ana).unwrap().embeddings.len(), 4);
 
-    name(MC, ANA);
+    name(ME, ANA);
     let results = check();
-    assert_eq!(results.compared, 3);
+    assert_eq!(results.compared, 5);
     assert_eq!(results.alerts.len(), 1);
     assert_eq!(results.alerts[0].decision.meeting_id, mid(MA));
     assert_ne!(results.alerts[0].decision.revision, historical.revision);
@@ -164,7 +194,7 @@ fn identity_checks_revisit_old_and_new_names_without_changing_them() {
         keep().is_err(),
         "a decision cannot acknowledge new evidence"
     );
-    for id in [MA, MB, MC] {
+    for id in [MA, MB, MC, MD, ME] {
         let meeting = lib.load_meeting(&mid(id)).unwrap();
         let speaker = meeting.speaker(sid(1)).unwrap();
         assert_eq!(speaker.assignment, Assignment::Confirmed);
@@ -173,7 +203,7 @@ fn identity_checks_revisit_old_and_new_names_without_changing_them() {
 
     name(MA, "Bia Example");
     assert!(check().alerts.is_empty());
-    assert_eq!(lib.load_voiceprints(&ana).unwrap().embeddings.len(), 2);
+    assert_eq!(lib.load_voiceprints(&ana).unwrap().embeddings.len(), 4);
     with_index(&lib, |tx, index| forget_voice(tx, index, ANA)).unwrap();
     assert!(!lib.person_dir(&ana).join("identity-checks.json").exists());
     assert_eq!(check().compared, 0);
@@ -201,21 +231,279 @@ fn identity_checks_count_each_confirmed_recording_once() {
             Strength::Confirmed,
         )
     };
-    let mut prints = (0..4)
-        .map(|i| print(MB, f64::from(i), 0))
-        .collect::<Vec<_>>();
-    prints.extend([print(MC, 0.0, 1), print("m-0000d4", 0.0, 1)]);
-    let mut weak = print("m-0000e5", 0.0, 0);
+    let mut same_recording = print(MB, 1.0, 0);
+    same_recording.source.sha256 = Some("b".repeat(64));
+    let mut reimport = print(ME, 0.0, 0);
+    reimport
+        .source
+        .sha256
+        .clone_from(&same_recording.source.sha256);
+    let mut weak = print("m-0000f5", 0.0, 0);
     weak.strength = Strength::Weak;
     let mut other_model = print("m-0000f6", 0.0, 0);
     other_model.model = "other-model".into();
-    prints.extend([weak, other_model]);
+    let wrong_dimension = new_voiceprint(
+        &ana,
+        MODEL,
+        &meeting("m-0000f7", 3, vec![]),
+        &[1.0, 0.0],
+        0.0,
+        1.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    let prints = vec![
+        print(MB, 0.0, 0),
+        same_recording,
+        reimport,
+        print(MC, 0.0, 1),
+        print(MA, 0.0, 1),
+        weak,
+        other_model,
+        wrong_dimension,
+    ];
     lib.write(|tx| tx.upsert_voiceprints(&ana, prints)).unwrap();
-    let checks = identity_checks(&lib, None, MODEL, None).unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let check = || identity_checks(&lib, None, &config).unwrap();
+    assert_eq!(check().compared, 0, "only two independent recordings");
+
+    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![print(MD, 0.0, 1)]))
+        .unwrap();
+    let checks = check();
     assert_eq!(checks.compared, 1);
     assert_eq!(checks.alerts.len(), 1);
     assert_eq!(checks.alerts[0].decision.meeting_id, mid(MA));
     assert!(checks.alerts[0].score.abs() < f32::EPSILON);
+    assert_eq!(checks.alerts[0].reference_recordings, 3);
+    assert_eq!(checks.alerts[0].recordings_below_floor, 2);
+
+    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![print("m-0000f8", 0.0, 0)]))
+        .unwrap();
+    assert_eq!(check().compared, 1);
+    assert!(check().alerts.is_empty(), "ties do not flag a name");
+}
+
+#[test]
+fn identity_checks_apply_minimum_speech_and_group_distinct_meetings_by_person_id() {
+    let ana = pid(ANA);
+    let bia = pid(BIA);
+    let confirmed = |id, voice, talk_s, person: &PersonId| {
+        let mut speaker = spk(id, Some(voice));
+        speaker.assignment = Assignment::Confirmed;
+        speaker.person_id = Some(person.clone());
+        speaker.talk_s = talk_s;
+        speaker
+    };
+    let moderate = basis(0)
+        .into_iter()
+        .zip(basis(1))
+        .map(|(a, b)| 3.0 * a + 4.0 * b)
+        .collect();
+    let mut unnamed = spk(5, None);
+    unnamed.talk_s = 3.0;
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(ana.clone(), "Ana Example"), vec![]),
+            (Person::new(bia.clone(), "Ana Example"), vec![]),
+        ],
+        vec![
+            meeting(
+                MA,
+                2,
+                vec![
+                    confirmed(1, basis(1), 2.99, &ana),
+                    confirmed(2, basis(1), 3.0, &ana),
+                    confirmed(3, basis(1), 4.0, &ana),
+                    confirmed(4, basis(1), 7.0, &bia),
+                    unnamed,
+                ],
+            ),
+            meeting(
+                MB,
+                3,
+                vec![
+                    confirmed(1, basis(1), 6.0, &ana),
+                    confirmed(2, moderate, 3.0, &ana),
+                ],
+            ),
+        ],
+    );
+    lib.write(|tx| {
+        for (person, direction) in [(&ana, 0), (&bia, 2)] {
+            let prints = [MC, MD, ME]
+                .into_iter()
+                .map(|id| {
+                    new_voiceprint(
+                        person,
+                        MODEL,
+                        &meeting(id, 4, vec![]),
+                        &basis(direction),
+                        0.0,
+                        3.0,
+                        VoiceprintKind::Confirmation,
+                        Strength::Confirmed,
+                    )
+                })
+                .collect();
+            tx.upsert_voiceprints(person, prints)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let checks = identity_checks(&lib, None, &config).unwrap();
+    assert_eq!(checks.compared, 5);
+    assert_eq!(checks.alerts.len(), 4, "only strong mismatches alert");
+    assert_eq!(checks.alerts[0].talk_s, 3.0);
+    assert_eq!(checks.alerts[0].decision.speaker_id, sid(2));
+    assert_eq!(
+        checks.groups.len(),
+        2,
+        "equal names still have distinct IDs"
+    );
+    assert_eq!(checks.groups[0].person_id, ana);
+    assert_eq!(checks.groups[0].meeting_count, 2);
+    assert_eq!(checks.groups[0].alert_indices, [0, 1, 3]);
+    assert_eq!(checks.groups[1].person_id, bia);
+    assert_eq!(checks.groups[1].meeting_count, 1);
+    assert_eq!(checks.groups[1].alert_indices, [2]);
+    assert_eq!(
+        review_count(&lib, &config).unwrap(),
+        3,
+        "two confirmed-name groups and one unnamed voice"
+    );
+
+    let decision = &checks.alerts[0].decision;
+    config.set_review_min_speech_s(3.01).unwrap();
+    let checks = identity_checks(&lib, None, &config).unwrap();
+    assert_eq!(checks.alerts.len(), 3);
+    assert_eq!(
+        review_count(&lib, &config).unwrap(),
+        2,
+        "the unnamed voice is now too short"
+    );
+    assert!(
+        lib.write(|tx| keep_identification(tx, decision, &config))
+            .is_err()
+    );
+
+    config.set_review_min_speech_s(6.01).unwrap();
+    assert_eq!(
+        review_count(&lib, &config).unwrap(),
+        1,
+        "only one person's group remains"
+    );
+
+    // The moderate score is 0.6, so it only alerts when the floor exceeds it.
+    config.set_review_min_speech_s(3.0).unwrap();
+    config.identity_checks.similarity_floor = 0.6;
+    let checks = identity_checks(&lib, None, &config).unwrap();
+    assert_eq!(checks.alerts.len(), 4);
+    config.identity_checks.similarity_floor = 0.7;
+    let checks = identity_checks(&lib, None, &config).unwrap();
+    assert_eq!(checks.alerts.len(), 5);
+    assert_eq!(checks.alerts[4].decision.speaker_id, sid(2));
+}
+
+#[test]
+fn review_checks_replace_pending_reassignments_and_reanalysis_with_canonical_evidence() {
+    let ana = pid(ANA);
+    let bia = pid(BIA);
+    let confirmed = |id, person: &PersonId, direction| {
+        let mut speaker = spk(id, Some(basis(direction)));
+        speaker.assignment = Assignment::Confirmed;
+        speaker.person_id = Some(person.clone());
+        speaker
+    };
+    let a = meeting(MA, 1, vec![confirmed(1, &ana, 1)]);
+    let b = meeting(MB, 2, Vec::new());
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(ana.clone(), "Ana Example"), vec![]),
+            (Person::new(bia.clone(), "Bia Example"), vec![]),
+        ],
+        vec![a.clone(), b.clone()],
+    );
+    lib.write(|tx| {
+        for (person, direction) in [(&ana, 0), (&bia, 1)] {
+            let prints = [MC, MD, ME]
+                .into_iter()
+                .map(|reference| {
+                    new_voiceprint(
+                        person,
+                        MODEL,
+                        &meeting(reference, 3, Vec::new()),
+                        &basis(direction),
+                        1.0,
+                        5.0,
+                        VoiceprintKind::Confirmation,
+                        Strength::Confirmed,
+                    )
+                })
+                .collect();
+            tx.upsert_voiceprints(person, prints)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let detail = || {
+        let work = review_work(&lib, &config).unwrap();
+        assert_eq!(review_count(&lib, &config).unwrap(), work.decision_count());
+        work.identity_checks.unwrap()
+    };
+    assert_eq!(detail().alerts[0].decision.person_id, ana);
+
+    let mut reassigned = a;
+    reassigned.speakers[0].person_id = Some(bia.clone());
+    lib.write(|tx| tx.save_meeting(&reassigned)).unwrap();
+    assert!(
+        detail().alerts.is_empty(),
+        "the newly assigned voice matches its own references"
+    );
+
+    let mut reanalyzed = b;
+    reanalyzed.speaker_namespace = "synthetic-reanalysis".into();
+    reanalyzed.speakers.push(confirmed(1, &bia, 2));
+    reanalyzed
+        .segments
+        .push(seg(1, 1, 8.0, "Synthetic new speaker clip"));
+    reanalyzed.recording = Some(schema::Recording {
+        state: RecordingState::Available,
+        handling: schema::Handling::Copy,
+        path: "audio.m4a".into(),
+        original_path: None,
+        sha256: "bc".repeat(32),
+        bytes: 1,
+        source_sha256: None,
+        sources: Vec::new(),
+        retention_override: None,
+        delete_after: None,
+    });
+    lib.write(|tx| tx.save_meeting(&reanalyzed)).unwrap();
+    let pending = Index::pending_review_meetings(lib.root()).unwrap();
+    assert_eq!(pending, BTreeSet::from([mid(MA), mid(MB)]));
+    let index = Index::open_unmigrated(lib.root()).unwrap();
+    assert_eq!(
+        index
+            .identity_check_evidence(&BTreeSet::new())
+            .unwrap()
+            .len(),
+        1
+    );
+    let checks = detail();
+    assert_eq!(checks, identity_checks(&lib, None, &config).unwrap());
+    assert_eq!(checks.groups[0].person_id, bia);
+    assert_eq!(checks.alerts.len(), 1);
+    let alert = &checks.alerts[0];
+    assert_eq!(alert.decision.meeting_id, mid(MB));
+    assert_eq!(alert.decision.person_id, bia);
+    let sample = alert.occurrence_sample.as_ref().unwrap();
+    assert_eq!(sample.speaker_namespace, reanalyzed.speaker_namespace);
+    assert_eq!(sample.start, 8.0);
 }
 
 fn md(lib: &Library, id: &str) -> String {
@@ -533,9 +821,6 @@ fn rejection_persists_through_rebuild_and_confirmed_is_kept() {
 }
 
 fn write_hints(lib: &Library) -> std::path::PathBuf {
-    let dir = lib.root().join(paths::QUEUE_DIR).join("j-0123456789abcdef");
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(HINTS_JSON);
     let hints = serde_json::json!({
         "schema_version": 1,
         "meeting_id": MB,
@@ -550,8 +835,34 @@ fn write_hints(lib: &Library) -> std::path::PathBuf {
             {"speaker": "S2", "majority_key": "bia sample"}
         ]
     });
-    fsutil::write_json_atomic(&path, &hints).unwrap();
+    let (_, path) = write_hint_job(lib, "readable", &serde_json::to_vec(&hints).unwrap());
     path
+}
+
+fn write_hint_job(lib: &Library, key: &str, bytes: &[u8]) -> (crate::queue::JobId, PathBuf) {
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| queue.enqueue(tx, crate::queue::MANIFEST_KIND, key, serde_json::json!({})))
+        .unwrap();
+    queue.write_metadata(&job, HINTS_JSON, bytes).unwrap();
+    let path = queue.job_dir(&job).join(HINTS_JSON);
+    (job, path)
+}
+
+#[test]
+fn r65_forget_voice_keeps_and_reports_hints_without_job() {
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(vec![(ana, Vec::new())], Vec::new());
+    let id = "j-0123456789abcdef";
+    let path = lib.root().join(paths::QUEUE_DIR).join(id).join(HINTS_JSON);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let notes = format!(r#"{{"unrelated_project":[{{"person_id":"{ANA}","note":"personal"}}]}}"#);
+    fs::write(&path, &notes).unwrap();
+    let out = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), notes);
+    assert_eq!(out.hints_removed, 0);
+    assert!(out.hints_unscrubbed.iter().any(|entry| entry.contains(id)));
+    assert!(forgotten_since(&lib, ANA).unwrap().is_some());
 }
 
 #[test]
@@ -659,6 +970,70 @@ fn forget_person_anonymises() {
     lib.write(|tx| Index::rebuild(tx)).unwrap();
     let idx = Index::open_readonly(lib.root()).unwrap();
     assert!(idx.search_meetings(&by_person).unwrap().is_empty());
+}
+
+/// Cleanup class (forget): a hint file that cannot be read or is damaged
+/// keeps the forget pending. Tombstones fence its hints while each
+/// inaccessible job is reported and waits for retry.
+#[test]
+fn forget_reports_hint_files_it_could_not_scrub() {
+    let mut rng = Rng::new(7);
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (_tmp, lib) = setup(
+        vec![(ana, rng.voices(0, 2, 0.03))],
+        vec![meeting(MA, 10, Vec::new())],
+    );
+    let readable = write_hints(&lib);
+    let (torn_job, torn) = write_hint_job(&lib, "torn", b"{ torn");
+    let (closed_job, closed_path) = write_hint_job(&lib, "closed", &fs::read(readable).unwrap());
+    let closed = closed_path.parent().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let out = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(closed, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let out = out.unwrap();
+    assert!(!out.voiceprints_deleted, "the forget is still pending");
+    assert_eq!(out.hints_removed, 3, "the readable file was scrubbed");
+    let mut expected = vec![format!("hints of job {torn_job}: schema")];
+    if cfg!(unix) {
+        expected.insert(0, format!("hints of job {closed_job}: io"));
+    }
+    let mut reported = out.hints_unscrubbed.clone();
+    reported.sort();
+    expected.sort();
+    assert_eq!(reported, expected);
+    let target = crate::cleanup::Target::Voice(pid(ANA));
+    let entry = crate::cleanup::pending_entry(lib.root(), &target)
+        .unwrap()
+        .unwrap();
+    assert!(!entry.untouched);
+    assert!(
+        forgotten_since(&lib, ANA).unwrap().is_some(),
+        "fenced by its tombstone"
+    );
+
+    // Readable again: forgetting again removes its entries.
+    let again = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA)).unwrap();
+    assert_eq!(
+        again.hints_unscrubbed,
+        [format!("hints of job {torn_job}: schema")]
+    );
+    assert_eq!(again.hints_removed, if cfg!(unix) { 3 } else { 0 });
+    fs::remove_file(torn).unwrap();
+    let finished = with_index(&lib, |tx, idx| forget_voice(tx, idx, ANA)).unwrap();
+    assert!(finished.voiceprints_deleted && finished.hints_unscrubbed.is_empty());
+    assert!(
+        crate::cleanup::pending_entry(lib.root(), &target)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -782,9 +1157,15 @@ fn review_separates_untranscribed_clusters_without_resolving_them() {
     let original = m.clone();
     let (_tmp, lib) = setup(Vec::new(), vec![m.clone()]);
     let rows = review_queue(&lib, Some(1)).unwrap();
-    assert_eq!(rows.iter().filter(|r| !r.without_transcript).count(), 1);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| !r.without_transcript && !r.too_short)
+            .count(),
+        1
+    );
     assert_eq!(rows.iter().filter(|r| r.without_transcript).count(), 2);
-    assert_eq!(review_naming_count(&lib).unwrap(), 2);
+    assert_eq!(rows.iter().filter(|r| r.too_short).count(), 1);
+    assert_eq!(review_naming_count(&lib).unwrap(), 1);
     assert_eq!(lib.load_meeting(&mid(MA)).unwrap(), original);
 
     // The index still lacks this word: only canonical evidence can classify it.
@@ -851,7 +1232,7 @@ fn review_separates_untranscribed_clusters_without_resolving_them() {
     let rows = review_queue(&lib, None).unwrap();
     assert!(
         rows.iter()
-            .all(|r| !r.without_transcript && r.sample_text_error.is_some())
+            .all(|r| !r.without_transcript && !r.too_short && r.sample_text_error.is_some())
     );
     assert_eq!(review_naming_count(&lib).unwrap(), rows.len());
 }
@@ -977,7 +1358,7 @@ fn speaker_is_not_scored_against_its_own_auto_sample() {
 }
 
 #[test]
-fn forget_refuses_unreadable_meetings_and_changes_nothing() {
+fn forget_is_pending_on_an_unreadable_meeting_and_changes_nothing() {
     let mut rng = Rng::new(9);
     let ana = Person::new(pid(ANA), "Ana Example");
     let mut s1 = spk(1, Some(rng.voice(0, 0.03)));
@@ -990,8 +1371,11 @@ fn forget_refuses_unreadable_meetings_and_changes_nothing() {
     let bad = lib.meeting_dir(&mid(MB)).unwrap().join(paths::MEETING_JSON);
     fs::write(&bad, "{ not json").unwrap();
 
+    // The meeting may name the person: the forget is pending on it, with
+    // the one instruction, and nothing changes.
     let err = with_index(&lib, |tx, idx| forget_person(tx, idx, ANA)).unwrap_err();
-    assert!(err.to_string().contains("unreadable"), "{err}");
+    assert_eq!(err.code(), crate::cleanup::PENDING, "{err}");
+    assert!(err.to_string().contains("is damaged"), "{err}");
     assert!(
         lib.person_dir(&pid(ANA))
             .join(paths::VOICEPRINTS_JSON)
@@ -1000,6 +1384,20 @@ fn forget_refuses_unreadable_meetings_and_changes_nothing() {
     let m = lib.load_meeting(&mid(MA)).unwrap();
     assert_eq!(m.speaker(sid(1)).unwrap().person_id, Some(pid(ANA)));
     assert_eq!(forgotten_since(&lib, ANA).unwrap(), None);
+    let target = crate::cleanup::Target::Person(pid(ANA));
+    let entry = crate::cleanup::pending_entry(lib.root(), &target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.items[0].path, bad);
+    // Following the instruction lets Try again (the same forget) finish.
+    fs::rename(&bad, _tmp.path().join("kept-meeting.json")).unwrap();
+    let out = with_index(&lib, |tx, idx| forget_person(tx, idx, ANA)).unwrap();
+    assert!(out.person_deleted);
+    assert!(
+        crate::cleanup::pending_entry(lib.root(), &target)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1015,14 +1413,30 @@ fn forget_person_deletes_unreadable_person_and_writes_tombstones() {
     }
     assert_eq!(forgotten_since(&lib, "someone else").unwrap(), None);
 
-    // An unreadable person.md does not stop forget-person by ID.
+    // R15A-3: a person.md that is there but does not read holds the names
+    // a queued hint may know the person by only. Forget by ID is pending
+    // on it, changing nothing, until it reads again (it used to delete the
+    // profile and report nothing pending, so no retry could find those
+    // hints); restored, the forget goes through.
     let bia = Person::new(pid(BIA), "Bia Sample");
     lib.write(|tx| tx.save_person(&bia)).unwrap();
     let md = lib.person_dir(&pid(BIA)).join(paths::PERSON_MD);
+    let good = fs::read(&md).unwrap();
     fs::write(&md, "---\nnot: [valid\n").unwrap();
+    let refused = with_index(&lib, |tx, idx| forget_person(tx, idx, BIA)).unwrap_err();
+    assert_eq!(refused.code(), crate::cleanup::PENDING, "{refused}");
+    let entry =
+        crate::cleanup::pending_entry(lib.root(), &crate::cleanup::Target::Person(pid(BIA)))
+            .unwrap()
+            .unwrap();
+    assert_eq!(entry.items[0].path, md);
+    assert!(md.exists(), "nothing changed");
+    assert_eq!(forgotten_since(&lib, BIA).unwrap(), None);
+    fs::write(&md, good).unwrap();
     let out = with_index(&lib, |tx, idx| forget_person(tx, idx, BIA)).unwrap();
     assert!(out.person_deleted);
     assert!(!lib.person_dir(&pid(BIA)).exists());
+    assert!(name_forgotten_since(&lib, "Bia Sample").unwrap().is_some());
 }
 
 #[test]
@@ -2563,3 +2977,53 @@ mod person;
 mod review;
 mod templates;
 mod transcript;
+fn seed_search_approval(lib: &Library, id: &MeetingId, state: crate::queue::JobState) {
+    lib.write(|tx| {
+        let queue = crate::queue::Queue::open(tx.root())?;
+        let job = crate::queue::request_vectors(tx, id, Some("original-narrow-destination"))?;
+        queue.set_state(tx, &job, state, Some("synthetic previous attempt".into()))
+    })
+    .unwrap();
+}
+
+fn assert_search_refresh_preserved(lib: &Library, id: &MeetingId) {
+    let queue = crate::queue::Queue::open(lib.root()).unwrap();
+    let job = queue
+        .get(&crate::queue::JobId::for_key(
+            crate::queue::VECTORS_KIND,
+            id.as_str(),
+        ))
+        .unwrap();
+    assert_eq!(job.state, crate::queue::JobState::Queued);
+    assert_eq!(
+        job.input["search_confirmation"],
+        "original-narrow-destination"
+    );
+    let index = crate::index::Index::open_readonly(lib.root()).unwrap();
+    assert_eq!(
+        job.input["search_revision"].as_str(),
+        index.window_revision(id).unwrap().as_deref()
+    );
+}
+
+#[test]
+fn review_history_requeues_finished_search_without_widening_approval() {
+    use crate::queue::JobState;
+    for state in [JobState::Failed, JobState::Done] {
+        let a = meeting(MA, 1, vec![spk(1, Some(basis(0)))]);
+        let line = segment_fingerprint(&a.segments[0]);
+        let (_tmp, lib) = setup(
+            vec![(Person::new(pid(ANA), "Rina Example"), vec![])],
+            vec![a],
+        );
+        let (_, edit) = with_index(&lib, |tx, index| {
+            record_review_edit(tx, index, MODEL, |tx, index| {
+                set_utterance_people(tx, index, &mid(MA), &[line], Some(ANA), MODEL)
+            })
+        })
+        .unwrap();
+        seed_search_approval(&lib, &mid(MA), state);
+        edit.unwrap().replay(&lib, false).unwrap();
+        assert_search_refresh_preserved(&lib, &mid(MA));
+    }
+}

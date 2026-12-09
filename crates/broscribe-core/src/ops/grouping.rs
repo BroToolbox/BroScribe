@@ -20,6 +20,7 @@ use super::{sample_of_speaker, save_and_index};
 use crate::config::Thresholds;
 use crate::identity::{self, MergeInput};
 use crate::index::Index;
+use crate::publication::TranscriptRevision;
 use crate::schema::{
     Assignment, GroupOrigin, Meeting, ReviewSource, Speaker, SpeakerGroup, Strength,
     VoiceprintKind, Voiceprints,
@@ -763,10 +764,10 @@ pub fn group_speakers(
     meeting.speaker_groups.sort_by_key(|g| g.kept);
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
-    crate::learning::request(tx, model, Some(meeting_id))?;
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
     super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);
+    crate::learning::request_for_publication(tx, model, &TranscriptRevision::capture(&meeting)?)?;
     save_and_index(tx, index, &mut meeting)?;
     super::sync_weak_samples(tx, &meeting, &renamed)?;
     Ok(GroupOutcome {

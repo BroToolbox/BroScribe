@@ -15,7 +15,7 @@ use crate::analyze::{MAX_CLEAN_TURNS, MIN_CLEAN_S, Turn, embed_ranges, speaker_r
 use crate::manifest::{SpeakerHint, match_person};
 use crate::ranges::{self, Range};
 
-pub const HINTS_SCHEMA_VERSION: u32 = 1;
+pub use broscribe_core::ops::HINTS_SCHEMA_VERSION;
 /// A single clean range at least this long is split into halves.
 pub const SPLIT_SINGLE_S: f64 = 3.0;
 /// Least overlap with a person's hints for a speaker to be labelled with them.
@@ -114,8 +114,34 @@ impl HintsFile {
         fsutil::read_json(path)
     }
 
-    pub fn write(&self, path: &Path) -> Result<()> {
-        fsutil::write_json_atomic(path, self)
+    pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| broscribe_core::Error::Schema(format!("{}: {e}", path.display())))
+    }
+
+    pub fn rewrite_checked(
+        &self,
+        queue: &broscribe_core::queue::Queue,
+        id: &broscribe_core::queue::JobId,
+        before: &broscribe_core::ledger::Mark,
+    ) -> Result<()> {
+        let name = broscribe_core::ops::HINTS_JSON;
+        queue.rewrite_metadata(
+            id,
+            name,
+            before,
+            &fsutil::json_bytes(&queue.job_dir(id).join(name), self)?,
+        )
+    }
+
+    /// Writes the leased job's `hints.json`, listed with its mark so only
+    /// these bytes are ever removed as the job's own.
+    pub fn write_for(&self, lease: &broscribe_core::queue::LeaseHandle) -> Result<()> {
+        let path = lease.job_dir().join(broscribe_core::ops::HINTS_JSON);
+        lease.write_metadata(
+            broscribe_core::ops::HINTS_JSON,
+            &fsutil::json_bytes(&path, self)?,
+        )
     }
 
     /// Drops the people forgotten (`people forget`, `forget-voice`) since

@@ -68,7 +68,7 @@ export CARGO_TARGET_DIR="$target_dir"
 app="${2:-$target_dir/BroScribe.app}"
 dist="$target_dir/dist"
 if [[ ! -d "$app" ]]; then echo "Missing app bundle: $app" >&2; exit 1; fi
-if [[ "${BROSCRIBE_SIGN_IDENTITY:-}" != 'Developer ID Application:'* ]]; then
+if ! is_distribution_sign_identity "${BROSCRIBE_SIGN_IDENTITY:-}"; then
     echo 'Set BROSCRIBE_SIGN_IDENTITY to the Developer ID Application identity; it also signs the disk image.' >&2
     exit 1
 fi
@@ -124,39 +124,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$work/submission.zip"
 
-set +e
-bounded "$notary_wall" xcrun notarytool submit "$work/submission.zip" "${notary_auth[@]}" --wait --timeout "$notary_timeout" \
-    --output-format json >"$work/submit.json"
-submit_status=$?
-set -e
-read_field() {
-    python3 -c 'import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))
-except (OSError, ValueError):
-    print("")' "$work/submit.json" "$1"
-}
-submission="$(read_field id)"
-status="$(read_field status)"
-
-if [[ "$status" != Accepted ]]; then
-    echo "notarization ${status:-failed} (notarytool exit ${submit_status})" >&2
-    if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
-        if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
-            redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
-            if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
-            log="$dist/notarization-${submission}.log"
-            python3 "$repo/scripts/release-metadata.py" notary-log \
-                --in "$work/notary-log.json" --out "$log" "${redact[@]}"
-            echo "sanitized notarization log: $log" >&2
-        else
-            echo "could not retrieve the notarization log for submission $submission" >&2
-        fi
-    else
-        echo "notarytool returned no submission id; nothing was accepted" >&2
-    fi
-    exit 1
-fi
+notarize_and_log "$work/submission.zip" notarization notarization \
+    "$work" "$dist" "$repo" "$target_dir" "$notary_wall" "$notary_timeout" "${notary_auth[@]}"
+submission="$NOTARY_SUBMISSION"
+status="$NOTARY_STATUS"
 
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"

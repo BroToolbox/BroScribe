@@ -123,9 +123,12 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('security delete-keychain "$keychain"', build)
         self.assertIn('BROSCRIBE_NOTARY_KEYCHAIN="$keychain" scripts/notarize-macos.sh', build)
         notary = (REPO / "scripts/notarize-macos.sh").read_text(encoding="utf-8")
+        common = (REPO / "scripts/common.sh").read_text(encoding="utf-8")
         self.assertIn('notary_auth+=(--keychain "$BROSCRIBE_NOTARY_KEYCHAIN")', notary)
+        self.assertIn('notarize_and_log ', notary)
+        self.assertIn('"${notary_auth[@]}"', notary)
         for command in ("submit", "log"):
-            self.assertRegex(notary, rf'notarytool {command} [^\n]+ "\$\{{notary_auth\[@\]\}}"')
+            self.assertRegex(common, rf'notarytool {command} [^\n]+ "\$\{{notary_auth\[@\]\}}"')
 
     def test_macos_compiles_before_exposing_signing_credentials(self):
         build = self.jobs["build"]

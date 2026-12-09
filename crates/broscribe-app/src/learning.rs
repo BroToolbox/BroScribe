@@ -7,7 +7,9 @@
 //! meeting named in first. Counts and meeting titles only, never people's
 //! names. Nothing here runs the recheck or names anybody.
 
-use broscribe_core::learning::{self, AffectedMeeting, LearningRequest, LearningStatus};
+use broscribe_core::learning::{
+    self, AffectedMeeting, LearningRequest, LearningStatus, counts_text,
+};
 use broscribe_core::queue::JobState;
 use broscribe_core::{Error, Library, MeetingId, Result};
 use gpui::component::button::ButtonVariants as _;
@@ -18,7 +20,7 @@ use gpui::{
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use crate::state::{AppState, Route};
+use crate::state::AppState;
 use crate::ui::kit::{self, StatusKind, button};
 use crate::ui::text_line;
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
@@ -75,42 +77,6 @@ fn ordered(meetings: &[AffectedMeeting]) -> impl Iterator<Item = &AffectedMeetin
         .iter()
         .filter(|m| m.source)
         .chain(meetings.iter().filter(|m| !m.source))
-}
-
-/// Summed counts of `meetings`, zeros left out: "2 named automatically,
-/// 1 replaced, 1 returned to review, 3 suggestions"; `None` when nothing
-/// changed.
-pub fn counts_text<'a>(meetings: impl IntoIterator<Item = &'a AffectedMeeting>) -> Option<String> {
-    let (mut named, mut replaced, mut demoted, mut suggested, mut cleared) = (0, 0, 0, 0, 0);
-    for m in meetings {
-        named += m.newly_named;
-        replaced += m.replaced;
-        demoted += m.demoted;
-        suggested += m.suggested;
-        cleared += m.cleared;
-    }
-    let parts: Vec<String> = [
-        (named, format!("{named} named automatically")),
-        (replaced, format!("{replaced} replaced")),
-        (demoted, format!("{demoted} returned to review")),
-        (
-            suggested,
-            crate::ui::format::count(suggested as u64, "suggestion", "suggestions"),
-        ),
-        (
-            cleared,
-            crate::ui::format::count(
-                cleared as u64,
-                "suggestion withdrawn",
-                "suggestions withdrawn",
-            ),
-        ),
-    ]
-    .into_iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(_, text)| text)
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// Which meeting a recheck text puts first.
@@ -212,11 +178,7 @@ pub(crate) fn render_recheck<V: 'static>(
                 format!("Open meeting · {title}"),
                 true,
                 cx,
-                move |_, _, cx| {
-                    state.update(cx, |state, cx| {
-                        state.navigate(Route::meeting(id.clone()), cx)
-                    })
-                },
+                move |_, _, cx| state.update(cx, |state, cx| state.open_meeting(id.clone(), cx)),
             )
             .link()
             .small()
@@ -339,33 +301,8 @@ pub fn recheck_lines(
         .as_ref()
         .filter(|r| since.is_none_or(|g| r.generation >= g));
     match report {
-        Some(r) => {
-            let (first, others): (Vec<&AffectedMeeting>, Vec<&AffectedMeeting>) = match focus {
-                Some(f) => r.meetings.iter().partition(|m| m.meeting_id == *f.meeting),
-                None => r.meetings.iter().partition(|m| m.source),
-            };
-            let so_far = if pending { " so far" } else { "" };
-            let label = focus.map_or("Meetings named in", |f| f.label);
-            match counts_text(first.iter().copied()) {
-                Some(counts) => lines.push(format!("{label}{so_far}: {counts}.")),
-                None if !pending && focus.is_some() => {
-                    lines.push(format!("{label}: no other speaker changed."));
-                }
-                None => {}
-            }
-            match counts_text(others.iter().copied()) {
-                Some(counts) => lines.push(format!("Other meetings{so_far}: {counts}.")),
-                None if !pending => lines.push("Other meetings: nothing changed.".to_owned()),
-                None => {}
-            }
-            if !r.unreadable.is_empty() {
-                lines.push(match r.unreadable.len() {
-                    1 => "1 meeting couldn't be read. Its speakers didn't change.".into(),
-                    count => {
-                        format!("{count} meetings couldn't be read. Their speakers didn't change.")
-                    }
-                });
-            }
+        Some(report) => {
+            lines.extend(report.result_lines(focus.map(|f| (f.meeting, f.label)), pending));
         }
         None if !pending && status.state != JobState::Failed => {
             lines.push("Other speakers are up to date.".to_owned());

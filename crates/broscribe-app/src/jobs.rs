@@ -50,6 +50,8 @@ use serde::Deserialize;
 
 use crate::state::AppState;
 
+pub mod activity;
+
 /// Overrides the CLI binary the app spawns (development and tests).
 pub const CLI_BIN_ENV: &str = "BROSCRIBE_CLI_BIN";
 /// The CLI binary's file name; the bundle ships it next to the app binary
@@ -144,6 +146,8 @@ pub struct ProgressEvent {
     pub kind: Option<String>,
     #[serde(default)]
     pub meeting_id: Option<broscribe_core::MeetingId>,
+    #[serde(default)]
+    pub failure_attempt: Option<String>,
     /// 0.0–1.0 within the current job.
     #[serde(default)]
     pub fraction: Option<f64>,
@@ -410,6 +414,7 @@ pub struct FailedJob {
     pub job_id: String,
     pub kind: Option<String>,
     pub meeting_id: Option<broscribe_core::MeetingId>,
+    pub failure_attempt: Option<String>,
     pub message: Option<String>,
 }
 
@@ -423,6 +428,7 @@ pub struct JobsStatus {
     pub completed: u64,
     /// Newest last, at most 20.
     pub recent_failures: VecDeque<FailedJob>,
+    failure_events: u64,
     /// Status of the last crashed worker.
     pub last_crash: Option<String>,
     /// UI updates applied so far (each one is a coalesced batch).
@@ -488,7 +494,8 @@ impl JobsStatus {
                     self.completed += 1;
                     return true;
                 }
-                self.record_failure(FailedJob {
+                let had_active = previous.is_some();
+                let failed = FailedJob {
                     job_id,
                     kind: ev
                         .kind
@@ -496,15 +503,43 @@ impl JobsStatus {
                     meeting_id: ev
                         .meeting_id
                         .or_else(|| previous.and_then(|p| p.meeting_id)),
+                    failure_attempt: ev.failure_attempt,
                     message: ev.message,
-                });
+                };
+                let mut earlier = self
+                    .recent_failures
+                    .iter()
+                    .rev()
+                    .filter(|f| f.job_id == failed.job_id);
+                let repeated = match &failed.failure_attempt {
+                    Some(attempt) => {
+                        earlier.any(|prior| prior.failure_attempt.as_ref() == Some(attempt))
+                    }
+                    None => {
+                        !had_active
+                            && earlier.next().is_some_and(|last| {
+                                last.kind == failed.kind
+                                    && last.meeting_id == failed.meeting_id
+                                    && last.message == failed.message
+                            })
+                    }
+                };
+                if repeated {
+                    return had_active;
+                }
+                self.record_failure(failed);
                 true
             }
         }
     }
 
     /// Adds a failed job to [`Self::recent_failures`] (bounded).
-    pub fn record_failure(&mut self, failed: FailedJob) {
+    pub fn record_failure(&mut self, mut failed: FailedJob) {
+        if failed.failure_attempt.is_none() {
+            // An older agent or a failure without a durable queue record.
+            self.failure_events += 1;
+            failed.failure_attempt = Some(format!("event:{}", self.failure_events));
+        }
         if self.recent_failures.len() == RECENT_FAILURES {
             self.recent_failures.pop_front();
         }
@@ -568,12 +603,13 @@ pub fn retry_delay(attempts: u32) -> Duration {
 ///
 /// [`QueueSnapshot::pending_work`]: broscribe_core::queue::QueueSnapshot::pending_work
 pub fn has_pending_jobs(
-    library_root: &Path,
+    library: &Library,
     probe: &dyn ProcessProbe,
     now: DateTime<FixedOffset>,
 ) -> Result<QueueCheck> {
-    let queue = Queue::open(library_root)?;
-    let snap = queue.snapshot()?;
+    let queue = Queue::open(library.root())?;
+    let mut snap = queue.snapshot()?;
+    snap.jobs.retain(|job| library.can_run_job(job));
     let work = snap.pending_work(probe, &retry_delay);
     // Due jobs that waited for a time; `runnable` is in the snapshot's order.
     let mut runnable = work.runnable.iter().peekable();
@@ -588,9 +624,7 @@ pub fn has_pending_jobs(
     if !work.exhausted.is_empty() {
         // Bookkeeping only: a busy library must not hide pending work. An
         // exhausted job is never runnable, so the plan above stands.
-        match Library::open(library_root)
-            .and_then(|lib| lib.write(|tx| queue.fail_exhausted(tx, probe)))
-        {
+        match library.write(|tx| queue.fail_exhausted(tx, probe)) {
             Ok(failed) => {
                 tracing::info!("queue: {} crashed job(s) out of attempts", failed.len());
                 for id in failed {
@@ -601,6 +635,9 @@ pub fn has_pending_jobs(
                         meeting_id: job
                             .as_ref()
                             .and_then(broscribe_core::queue::Job::meeting_id),
+                        failure_attempt: job
+                            .as_ref()
+                            .and_then(broscribe_core::queue::Job::failure_attempt),
                         message: Some(
                             job.and_then(|j| j.error)
                                 .unwrap_or_else(|| "worker crashed".into()),
@@ -1247,6 +1284,9 @@ pub fn core_user_text(error: &Error) -> String {
         // path: said in words.
         Error::AlreadyExists(_) => "It already exists.".to_owned(),
         Error::Service { message, .. } => refusal_text(message),
+        Error::IdentityRepairPreviewChanged { .. } => {
+            "Someone's voice samples changed or are unavailable since the preview.".to_owned()
+        }
         Error::Io { source, .. } => io_user_text(source),
         Error::Schema(_) | Error::Decode(_) => DATA_UNREADABLE.to_owned(),
         Error::LeaseLost(_) => LEASE_LOST.to_owned(),
@@ -1254,6 +1294,15 @@ pub fn core_user_text(error: &Error) -> String {
         Error::Internal(_) => INTERNAL.to_owned(),
         Error::ModelMissing(_) => "A model it needs isn't installed.".to_owned(),
         Error::DaemonUnavailable(_) => "BroScribe Agent isn't running.".to_owned(),
+        Error::ConsentRequired(message)
+            if matches!(
+                message.as_str(),
+                broscribe_core::publication::PROVIDER_APPROVAL_CHANGED
+                    | broscribe_core::publication::SEARCH_APPROVAL_CHANGED
+            ) =>
+        {
+            message.clone()
+        }
         Error::ConsentRequired(_) => "The provider isn't turned on.".to_owned(),
         Error::ReauthRequired(_) => "You need to sign in again.".to_owned(),
         Error::NotConfigured(_) => "It isn't set up yet.".to_owned(),
@@ -1618,6 +1667,37 @@ impl CliRunner {
 
     pub fn cli(&self) -> &Path {
         &self.cli
+    }
+
+    pub(crate) fn uninstall_after_exit(
+        &self,
+        mut args: Vec<OsString>,
+        preview: String,
+        executor: &BackgroundExecutor,
+    ) -> Task<Result<PathBuf>> {
+        let this = self.clone();
+        executor.spawn(async move {
+            let folder = tempfile::Builder::new()
+                .prefix("broscribe-removal-")
+                .tempdir()?;
+            let report = folder.path().join("report.json");
+            args.extend([
+                "--confirmation".into(),
+                preview.into(),
+                "--after-app-exit".into(),
+                std::process::id().to_string().into(),
+                "--report-file".into(),
+                report.clone().into_os_string(),
+            ]);
+            let mut command = this.command(&args, true);
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            NativePlatform::spawn_update_runner(&mut command)?;
+            let _ = folder.keep();
+            Ok(report)
+        })
     }
 
     pub fn children(&self) -> &CliChildren {
@@ -2101,7 +2181,7 @@ const OPERATIONS: &[(&str, &[&str])] = &[
     ("reprocess", &[]),
     (
         "retention",
-        &["apply", "policy", "keep", "delete-now", "explain"],
+        &["apply", "policy", "keep", "delete-now", "explain", "older"],
     ),
     ("search", &[]),
     ("setup", &["voice", "try"]),
@@ -2184,9 +2264,9 @@ fn cli_result(status: ExitStatus, out: &[u8]) -> std::result::Result<serde_json:
         return Err(CliError::answered(code, message));
     }
     if !status.success()
-        && !value
-            .as_ref()
-            .is_some_and(|report| report["uninstall_report"] == true)
+        && !value.as_ref().is_some_and(|report| {
+            report["uninstall_report"] == true || report["repair_report"] == true
+        })
     {
         return Err(CliError::new(
             "exit",
@@ -2224,6 +2304,20 @@ mod tests {
         let status = ExitStatus::from_raw(2);
         let report = br#"{"uninstall_report":true,"dry_run":true,"ready":false,"steps":[]}"#;
         assert_eq!(cli_result(status, report).unwrap()["ready"], false);
+    }
+
+    #[test]
+    fn settings_reads_a_repair_report_with_a_nonzero_exit() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        #[cfg(unix)]
+        let status = ExitStatus::from_raw(1 << 8);
+        #[cfg(windows)]
+        let status = ExitStatus::from_raw(1);
+        let report = br#"{"repair_report":true,"status":"partly_done","scopes":{"index":{"status":"preview_changed"}}}"#;
+        assert_eq!(cli_result(status, report).unwrap()["status"], "partly_done");
     }
 
     /// WRT-04: every kind of failure has words of its own; none shows its
@@ -2971,6 +3065,7 @@ mod tests {
             kind: None,
             meeting_id: None,
             fraction: Some(fraction),
+            failure_attempt: None,
             message: None,
         })
     }
@@ -3009,6 +3104,7 @@ mod tests {
                 kind: None,
                 meeting_id: None,
                 fraction: Some(1.0),
+                failure_attempt: None,
                 message: Some("decoding".into()),
             })
         );
@@ -3053,6 +3149,7 @@ mod tests {
                 kind: None,
                 meeting_id: None,
                 fraction: None,
+                failure_attempt: None,
                 message: None,
             })
         };
@@ -3444,15 +3541,15 @@ exit 3
         let dir = tempfile::tempdir().unwrap();
         let lib = broscribe_core::Library::open(dir.path()).unwrap();
         let probe = FakeProcessProbe::new(1);
-        assert!(!has_pending_jobs(lib.root(), &probe, now()).unwrap().pending);
+        assert!(!has_pending_jobs(&lib, &probe, now()).unwrap().pending);
         let queue = Queue::open(lib.root()).unwrap();
         let id = lib
             .write(|tx| queue.enqueue(tx, "import", "k1", serde_json::json!({})))
             .unwrap();
-        assert!(has_pending_jobs(lib.root(), &probe, now()).unwrap().pending);
+        assert!(has_pending_jobs(&lib, &probe, now()).unwrap().pending);
         lib.write(|tx| queue.set_state(tx, &id, JobState::Done, None))
             .unwrap();
-        let idle = has_pending_jobs(lib.root(), &probe, now()).unwrap();
+        let idle = has_pending_jobs(&lib, &probe, now()).unwrap();
         assert!(!idle.pending);
         assert_eq!(idle.wake_at, None);
 
@@ -3474,10 +3571,10 @@ exit 3
         })
         .unwrap();
         lease.release(&lib).unwrap();
-        let early = has_pending_jobs(lib.root(), &probe, now()).unwrap();
+        let early = has_pending_jobs(&lib, &probe, now()).unwrap();
         assert!(!early.pending);
         assert_eq!(early.wake_at, Some(due));
-        let late = has_pending_jobs(lib.root(), &probe, due).unwrap();
+        let late = has_pending_jobs(&lib, &probe, due).unwrap();
         assert!(late.pending);
         assert_eq!(late.wake_at, Some(due));
     }
@@ -3505,7 +3602,7 @@ exit 3
         lease.fail(&lib, "synthetic transient failure").unwrap();
         // Its live worker still holds it: left to that worker.
         app.set_alive(4242, true);
-        let held = has_pending_jobs(lib.root(), &app, now()).unwrap();
+        let held = has_pending_jobs(&lib, &app, now()).unwrap();
         assert!(!held.pending);
         assert_eq!(held.wake_at, None);
         lease.release(&lib).unwrap();
@@ -3513,14 +3610,10 @@ exit 3
         let failed = queue.get(&id).unwrap();
         assert_eq!((failed.state, failed.attempts), (JobState::Failed, 1));
         let retry_at = failed.updated_at + TimeDelta::from_std(retry_delay(1)).unwrap();
-        let early = has_pending_jobs(lib.root(), &app, now()).unwrap();
+        let early = has_pending_jobs(&lib, &app, now()).unwrap();
         assert!(!early.pending);
         assert_eq!(early.wake_at, Some(retry_at));
-        assert!(
-            has_pending_jobs(lib.root(), &app, retry_at)
-                .unwrap()
-                .pending
-        );
+        assert!(has_pending_jobs(&lib, &app, retry_at).unwrap().pending);
 
         // A later `not_before` still bounds it.
         let job_json = queue.job_dir(&id).join(JOB_JSON);
@@ -3528,7 +3621,7 @@ exit 3
         let later = retry_at + TimeDelta::seconds(120);
         stored.not_before = Some(later);
         write_json_atomic(&job_json, &stored).unwrap();
-        let bounded = has_pending_jobs(lib.root(), &app, retry_at).unwrap();
+        let bounded = has_pending_jobs(&lib, &app, retry_at).unwrap();
         assert!(!bounded.pending);
         assert_eq!(bounded.wake_at, Some(later));
 
@@ -3538,7 +3631,7 @@ exit 3
         stored.updated_at = now() - TimeDelta::seconds(60);
         write_json_atomic(&job_json, &stored).unwrap();
         let before = now();
-        let due = has_pending_jobs(lib.root(), &app, before).unwrap();
+        let due = has_pending_jobs(&lib, &app, before).unwrap();
         assert!(due.pending);
         assert!(due.wake_at.is_some_and(|at| before <= at && at <= now()));
 
@@ -3558,7 +3651,7 @@ exit 3
         let lease = queue.claim(&lib, &interactive, &worker).unwrap().unwrap();
         lease.fail(&lib, "synthetic failure").unwrap();
         lease.release(&lib).unwrap();
-        let never = has_pending_jobs(lib.root(), &app, now() + TimeDelta::days(1)).unwrap();
+        let never = has_pending_jobs(&lib, &app, now() + TimeDelta::days(1)).unwrap();
         assert!(!never.pending);
         assert_eq!(never.wake_at, None);
     }
@@ -3583,18 +3676,19 @@ exit 3
         // The app sees no runnable work, but no longer leaves the job stranded:
         // it is failed and reported, since no worker ever will.
         let app = FakeProcessProbe::new(900);
-        let check = has_pending_jobs(lib.root(), &app, broscribe_core::schema::now()).unwrap();
+        let check = has_pending_jobs(&lib, &app, broscribe_core::schema::now()).unwrap();
         assert!(!check.pending);
+        let job = queue.get(&id).unwrap();
         assert_eq!(
             check.crashed,
             [FailedJob {
                 job_id: id.to_string(),
                 kind: Some("import".into()),
                 meeting_id: None,
+                failure_attempt: job.failure_attempt(),
                 message: Some("worker crashed".into()),
             }]
         );
-        let job = queue.get(&id).unwrap();
         assert_eq!(job.state, JobState::Failed);
         assert_eq!(job.error.as_deref(), Some("worker crashed"));
         let mut status = JobsStatus::default();
@@ -3606,7 +3700,7 @@ exit 3
             .unwrap();
         assert_eq!(queue.get(&id).unwrap().state, JobState::Queued);
         assert!(
-            has_pending_jobs(lib.root(), &app, broscribe_core::schema::now())
+            has_pending_jobs(&lib, &app, broscribe_core::schema::now())
                 .unwrap()
                 .pending
         );
@@ -3646,7 +3740,7 @@ exit 3
             return;
         }
         let pending = has_pending_jobs(
-            lib.root(),
+            &lib,
             &FakeProcessProbe::new(900),
             broscribe_core::schema::now(),
         );

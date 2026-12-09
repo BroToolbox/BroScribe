@@ -1,0 +1,1794 @@
+//! Presentation for the Meetings list, search results and import runs.
+
+use super::*;
+
+use crate::ui::format::{
+    format_clock, length, local_date_time, local_time, spoken_date_time, spoken_length,
+    spoken_position,
+};
+use crate::ui::kit::Button;
+use crate::ui::kit::Checkbox;
+use crate::ui::kit::Input;
+use crate::ui::kit::{InSet as _, OpensMenu as _, SetSize as _};
+use crate::ui::select::Picker;
+use crate::ui::type_scale::{TextRole, TextRoleExt as _, tabular};
+use crate::ui::{text_line, title};
+use crate::views::import_sheet::{ImportRunStatus, file_label};
+use broscribe_core::index::MetadataMatch;
+use broscribe_core::schema::ProcessingStatus;
+use gpui::component::button::ButtonVariants as _;
+use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Div, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Role, Stateful, StatefulInteractiveElement as _, Styled as _, div, rems, size,
+};
+
+const FIRST_DAY_HEIGHT: gpui::Rems = kit::CONTROL_MD;
+const DAY_HEIGHT: gpui::Rems = kit::CONTROL_LG;
+// Virtual rows reserve two lines each for the title and facts. Narrow rows
+// also reserve room for the flag and avatar stack to wrap below the facts.
+const ROW_HEIGHT: gpui::Rems = rems(5.25);
+const COMPACT_ROW_HEIGHT: gpui::Rems = rems(8.);
+const MATCH_EXTRA_HEIGHT: gpui::Rems = kit::CONTROL_SM;
+const INLINE_FILTERS_MIN_WIDTH: gpui::Rems = rems(60.);
+// The prototype stacks the side below 38 rem of content. Allow for the
+// page's gutters as well when measuring the whole window.
+const WIDE_ROW_MIN_WIDTH: gpui::Rems = rems(41.);
+
+pub(crate) fn render(view: &Entity<LibraryView>, _: &App) -> AnyElement {
+    view.clone().into_any_element()
+}
+
+#[derive(IntoElement)]
+pub(crate) struct IndexBanner(pub Entity<LibraryView>);
+
+impl gpui::RenderOnce for IndexBanner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.0.update(cx, |library, cx| {
+            let banner = library.index_banner_state(cx);
+            div()
+                .when(banner.missing || banner.needs_repair, |el| {
+                    el.child(library.index_attention(banner.missing, cx))
+                })
+                .when_some(banner.status, |el, (kind, text)| {
+                    el.child(kit::banner(
+                        "library-index-status",
+                        kind,
+                        kind.role(),
+                        text,
+                        cx,
+                    ))
+                })
+        })
+    }
+}
+
+#[derive(IntoElement)]
+pub(crate) struct LibraryToolbar {
+    pub library: Entity<LibraryView>,
+    pub hide_import: bool,
+    pub hide_search: bool,
+}
+
+impl gpui::RenderOnce for LibraryToolbar {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (controls, actions) = self.library.update(cx, |library, cx| {
+            let empty = library.empty_library(cx);
+            let actions = matches!(
+                library.state.read(cx).route(),
+                crate::state::Route::Search { .. }
+            )
+            .then(|| {
+                kit::text_action(
+                    "search-all-action-items",
+                    "All action items",
+                    cx,
+                    |library, _, cx| {
+                        library.state.update(cx, |state, cx| {
+                            state.navigate(crate::state::Route::Actions, cx);
+                        });
+                    },
+                )
+            });
+            (
+                library.toolbar_controls(self.hide_import, !self.hide_search, empty, cx),
+                actions,
+            )
+        });
+        div()
+            .flex_none()
+            .when_some(actions, |toolbar, actions| {
+                toolbar
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(actions)
+            })
+            .child(controls)
+    }
+}
+
+fn labelled_picker(id: impl Into<gpui::ElementId>, label: &'static str, picker: Picker) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(kit::SPACE_1)
+        .child(text_line(id, Role::Label, label).text_role(TextRole::Caption))
+        .child(picker)
+}
+
+impl LibraryView {
+    pub(super) fn row_menu_items(
+        menu: kit::MenuItems,
+        view: gpui::WeakEntity<Self>,
+        id: MeetingId,
+        retry_available: Option<bool>,
+    ) -> kit::MenuItems {
+        let command = |label, action| {
+            let view = view.clone();
+            let id = id.clone();
+            kit::MenuItem::new(label).on_click(move |window, cx| {
+                let _ = view.update(cx, |view, cx| view.run_row_command(&id, action, window, cx));
+            })
+        };
+        use gpui::assets::IconName;
+        let reveal = broscribe_platform_native::NativePlatform::host_platform().reveal_label();
+        let delete = command(crate::menu::DELETE_MEETING_LABEL, Some(RowCommand::Delete))
+            .icon(IconName::Trash)
+            .shortcut_for(crate::menu::DeleteMeeting);
+        menu.item(command("Open", None).icon(IconName::ExternalLink))
+            .when_some(retry_available, |menu, available| {
+                menu.item(
+                    command("Try transcribing again…", Some(RowCommand::TranscribeAgain))
+                        .icon(IconName::RefreshCw)
+                        .disabled(!available)
+                        .when(!available, |item| {
+                            item.detail("The recording is unavailable.")
+                        }),
+                )
+            })
+            .item(
+                command(crate::menu::RENAME_LABEL, Some(RowCommand::Rename))
+                    .icon(IconName::Pencil)
+                    .shortcut_for(crate::menu::RenameMeeting),
+            )
+            .item(command("Export…", Some(RowCommand::Export)).icon(IconName::Download))
+            .item(command("Add tag…", Some(RowCommand::AddTag)).icon(IconName::Tag))
+            .item(
+                kit::MenuItem::new(reveal)
+                    .icon(IconName::Folder)
+                    .on_click(move |_, cx| {
+                        if let Some(view) = view.upgrade() {
+                            let library = view.read(cx).state.read(cx).library().clone();
+                            let id = id.clone();
+                            let task = cx
+                                .background_executor()
+                                .spawn(async move { library.meeting_dir(&id) });
+                            cx.spawn(async move |cx| {
+                                if let Ok(path) = task.await {
+                                    cx.update(|cx| cx.reveal_path(&path));
+                                }
+                            })
+                            .detach();
+                        }
+                    }),
+            )
+            .separator()
+            .item(delete)
+    }
+
+    // ---- rendering ----
+
+    fn toolbar_controls(
+        &self,
+        hide_import: bool,
+        show_search: bool,
+        search_disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .when(show_search, |el| {
+                el.child(self.search_control(search_disabled, cx))
+            })
+            .when(!hide_import, |el| {
+                // The split button's two halves share one reveal target.
+                el.child(kit::focus_target(
+                    div()
+                        .debug_selector(|| "library-import".into())
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new("library-import-button")
+                                .debug_selector(|| "library-import-button".into())
+                                .label("Import…")
+                                .ghost()
+                                .tooltip_with_action("Import recordings", &ImportRecordings, None)
+                                .on_click(cx.listener(|this, _, _, cx| this.choose_import(cx)))
+                                .into_native(),
+                        )
+                        .child(
+                            gpui::component::button::Button::new("library-import-more")
+                                .dropdown_caret(true)
+                                .ghost()
+                                .accessibility_label("More import options")
+                                // The commands' actions bubble from the
+                                // button through the library root, which
+                                // handles them.
+                                .opens_menu("More import options", |menu, _, _| {
+                                    menu.item(
+                                        kit::MenuItem::new("Import recordings…")
+                                            .icon(gpui::assets::IconName::FileText)
+                                            .action(Box::new(ImportRecordings)),
+                                    )
+                                    .item(
+                                        kit::MenuItem::new("Import folder…")
+                                            .icon(gpui::assets::IconName::Folder)
+                                            .action(Box::new(ImportFolder)),
+                                    )
+                                }),
+                        ),
+                ))
+            })
+    }
+
+    fn search_control(&self, disabled: bool, cx: &Context<Self>) -> Stateful<Div> {
+        // The text editor owns keyboard focus, even when its frame is disabled.
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .tab_stop(!disabled);
+        div()
+            .id("library-search-control")
+            .debug_selector(|| "library-search-control".into())
+            .w_full()
+            .max_w(rems(18.))
+            .when(disabled, |el| {
+                el.tooltip(kit::title_tooltip("No meetings to search yet"))
+            })
+            .capture_key_down(cx.listener(Self::on_search_key))
+            .child(
+                Input::new(&self.search_input)
+                    .disabled(disabled)
+                    .prefix(crate::ui::icons::icon(crate::ui::icons::SEARCH))
+                    .aria_label("Search within filters")
+                    .cleanable(true),
+            )
+    }
+
+    fn filters_button(&mut self, cx: &Context<Self>) -> impl IntoElement {
+        let library = cx.weak_entity();
+        let active = self.filter_values().into_iter().flatten().count();
+        let focus_first = std::mem::take(&mut self.focus_first_filter);
+        gpui::component::popover::Popover::new("library-filters-popover")
+            .trigger(
+                Button::new("library-open-filters")
+                    .debug_selector(|| "library-open-filters".into())
+                    .label(if active == 0 {
+                        "Filters".into()
+                    } else {
+                        format!("Filters · {active}")
+                    })
+                    .when(active > 0, |button| {
+                        button
+                            .accessibility_label(format!("Filters, {active} active"))
+                            .tooltip(format!("{active} active filters"))
+                    })
+                    .icon(gpui::assets::IconName::ListFilter)
+                    .dropdown_caret(true)
+                    .outline()
+                    .small(),
+            )
+            .open(self.filters_open)
+            .on_open_change(cx.listener(|this, open, _, cx| {
+                this.filters_open = *open;
+                this.focus_first_filter = *open;
+                cx.notify();
+            }))
+            .content(kit::layered(
+                "library-filters-layer",
+                "Filters",
+                move |_, window, cx| {
+                    let max_height = window.viewport_size().height * 0.65;
+                    let fields = library
+                        .update(cx, |this, cx| this.filter_fields(focus_first, cx))
+                        .unwrap_or_else(|_| div());
+                    kit::ScrollArea::from_div(fields.id("library-filter-fields")).max_h(max_height)
+                },
+            ))
+    }
+
+    fn filter_fields(&self, focus_first: bool, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_3)
+            .w(rems(16.))
+            .max_w_full()
+            .p(kit::SPACE_2)
+            .children(self.filter_pickers(focus_first, false, cx))
+            .children(self.custom_date_field())
+            .child(self.filter_checks(cx))
+            .child(self.clear_filters_button("popover-clear-filters", cx))
+    }
+
+    fn filter_pickers(
+        &self,
+        focus_first: bool,
+        inline: bool,
+        cx: &Context<Self>,
+    ) -> impl Iterator<Item = Div> {
+        let date_options =
+            DateFilter::PRESETS.map(|(_, value, label)| OptionItem::new(value, label));
+        let selected_date = match self.filters.date {
+            _ if self.custom_date_open => "custom",
+            Some(DateFilter::Custom(..)) => "custom",
+            Some(date) => {
+                DateFilter::PRESETS
+                    .iter()
+                    .find(|(value, _, _)| *value == date)
+                    .unwrap()
+                    .1
+            }
+            None => "",
+        };
+        [
+            (
+                "person",
+                "Person",
+                Picker::new(
+                    "filter-person",
+                    "Person",
+                    self.choices.people.clone(),
+                    &self.filters.person,
+                    cx,
+                    |this, value, _, cx| {
+                        this.filters.person = value.to_owned();
+                        this.search_now(cx);
+                    },
+                )
+                .clearable("Anyone")
+                .focus_on_mount(focus_first),
+            ),
+            (
+                "tag",
+                "Tag",
+                Picker::new(
+                    "filter-tag",
+                    "Tag",
+                    self.choices.tags.clone(),
+                    &self.filters.tag,
+                    cx,
+                    |this, value, _, cx| {
+                        this.filters.tag = value.to_owned();
+                        this.search_now(cx);
+                    },
+                )
+                .clearable("Any tag"),
+            ),
+            (
+                "app",
+                "App",
+                Picker::new(
+                    "filter-app",
+                    "App",
+                    self.apps()
+                        .iter()
+                        .map(|app| OptionItem::new(app.clone(), self.choices.app_name(app)))
+                        .collect(),
+                    self.filters.app.as_deref().unwrap_or_default(),
+                    cx,
+                    |this, value, _, cx| this.set_app_filter(non_blank(value), cx),
+                )
+                .clearable("Any app"),
+            ),
+            (
+                "source",
+                "Source",
+                Picker::new(
+                    "filter-source",
+                    "Source",
+                    vec![
+                        OptionItem::new("recorded", "Recorded"),
+                        OptionItem::new("imported", "Imported"),
+                    ],
+                    match self.filters.source {
+                        Some(Source::Recording) => "recorded",
+                        Some(Source::Import) => "imported",
+                        None => "",
+                    },
+                    cx,
+                    |this, value, _, cx| {
+                        this.set_source_filter(
+                            match value {
+                                "recorded" => Some(Source::Recording),
+                                "imported" => Some(Source::Import),
+                                _ => None,
+                            },
+                            cx,
+                        )
+                    },
+                )
+                .clearable("Recorded and imported"),
+            ),
+            (
+                "date",
+                "Date",
+                Picker::new(
+                    "filter-date",
+                    "Date",
+                    date_options
+                        .into_iter()
+                        .chain([OptionItem::new("custom", "Custom range…")])
+                        .collect(),
+                    selected_date,
+                    cx,
+                    |this, value, _, cx| {
+                        this.custom_date_open = value == "custom";
+                        if this.custom_date_open {
+                            cx.notify();
+                        } else {
+                            this.filters.date = DateFilter::PRESETS
+                                .iter()
+                                .find(|(_, key, _)| *key == value)
+                                .map(|(date, _, _)| *date);
+                            this.search_now(cx);
+                        }
+                    },
+                )
+                .clearable("Any time"),
+            ),
+        ]
+        .into_iter()
+        .map(move |(id, label, picker)| {
+            if inline {
+                div()
+                    .w(rems(7.))
+                    .max_w_full()
+                    .child(picker.placeholder(label))
+            } else {
+                labelled_picker(format!("filter-{id}-label"), label, picker)
+            }
+        })
+    }
+
+    fn custom_date_field(&self) -> Option<Div> {
+        (self.custom_date_open || matches!(self.filters.date, Some(DateFilter::Custom(..)))).then(
+            || {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(kit::SPACE_1)
+                    .child(text_line(
+                        "filter-range-label",
+                        Role::Label,
+                        "Custom date range",
+                    ))
+                    // A named button that opens the calendar (the toolkit's
+                    // picker could not be named).
+                    .child(self.date_picker.clone())
+            },
+        )
+    }
+
+    fn sort_picker(&self, cx: &Context<Self>) -> Div {
+        div()
+            .debug_selector(|| "library-sort-control".into())
+            .w(rems(9.))
+            .max_w_full()
+            .child(
+                Picker::new(
+                    "filter-sort",
+                    "Sort",
+                    vec![
+                        OptionItem::new("newest", "Newest first"),
+                        OptionItem::new("oldest", "Oldest first"),
+                    ],
+                    match self.filters.order {
+                        MeetingOrder::Newest => "newest",
+                        MeetingOrder::Oldest => "oldest",
+                    },
+                    cx,
+                    |this, value, _, cx| {
+                        this.filters.order = if value == "oldest" {
+                            MeetingOrder::Oldest
+                        } else {
+                            MeetingOrder::Newest
+                        };
+                        this.search_now(cx);
+                    },
+                )
+                .disabled(!self.filters(cx).text.trim().is_empty()),
+            )
+    }
+
+    fn filter_checks(&self, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_3)
+            .child(
+                Checkbox::new("filter-needs-names")
+                    .debug_selector(|| "filter-needs-names".into())
+                    .label("Needs names")
+                    .checked(self.filters.needs_names == Some(true))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.filters.needs_names = checked.then_some(true);
+                        this.search_now(cx);
+                    })),
+            )
+            .child(
+                Checkbox::new("filter-has-summary")
+                    .debug_selector(|| "filter-has-summary".into())
+                    .label("Has a summary")
+                    .checked(self.filters.has_summary == Some(true))
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.filters.has_summary = checked.then_some(true);
+                        this.search_now(cx);
+                    })),
+            )
+    }
+
+    fn filter_bar(&mut self, narrow: bool, cx: &Context<Self>) -> Div {
+        div()
+            .debug_selector(|| "library-filter-bar".into())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .when(narrow, |bar| bar.child(self.filters_button(cx)))
+            .when(!narrow, |bar| {
+                bar.children(self.filter_pickers(false, true, cx))
+                    .children(self.custom_date_field())
+                    .child(self.filter_checks(cx))
+            })
+            .when(narrow && self.embedded, |bar| {
+                bar.child(self.search_control(false, cx))
+            })
+            .child(self.sort_picker(cx).ml_auto())
+    }
+
+    fn clear_filters_button(&self, id: &'static str, cx: &Context<Self>) -> Button {
+        Button::new(id)
+            .debug_selector(move || id.into())
+            .label("Clear filters")
+            .small()
+            .ghost()
+            .disabled(self.filter_values().iter().all(Option::is_none))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.reset_filters(window, cx);
+                if id == "clear-library-filters" {
+                    this.focus.focus(window, cx);
+                }
+                this.search_now(cx);
+            }))
+    }
+
+    fn filter_tokens(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let values = self.filter_values();
+        if values.iter().all(Option::is_none) {
+            return None;
+        }
+        let selected = crate::ui::brand::brand(cx);
+        let row = div()
+            .id("library-filter-tokens")
+            .role(Role::Group)
+            .aria_label("Active filters")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        Some(
+            row.children(values.into_iter().enumerate().filter_map(|(index, value)| {
+                let value = value?;
+                Some(
+                    kit::tag_chip(
+                        text_line(("library-filter-value", index), Role::Label, value.clone())
+                            .min_w_0()
+                            .whitespace_normal(),
+                        cx,
+                    )
+                    .bg(cx.theme().list_active)
+                    .text_color(selected.selected_foreground)
+                    .max_w_full()
+                    .child(
+                        Button::new(("library-filter-token", index))
+                            .debug_selector(move || format!("library-filter-token-{index}"))
+                            .icon(crate::ui::icons::DISMISS)
+                            .accessibility_label(format!("Remove filter {value}"))
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                match index {
+                                    0 => this.filters.person.clear(),
+                                    1 => this.filters.tag.clear(),
+                                    2 => this.filters.app = None,
+                                    3 => this.filters.source = None,
+                                    4 => {
+                                        this.filters.date = None;
+                                        this.clear_custom_date(window, cx);
+                                    }
+                                    5 => this.filters.needs_names = None,
+                                    6 => this.filters.has_summary = None,
+                                    _ => return,
+                                }
+                                this.focus.focus(window, cx);
+                                this.search_now(cx);
+                            })),
+                    ),
+                )
+            }))
+            .child(self.clear_filters_button("clear-library-filters", cx)),
+        )
+    }
+
+    pub(crate) fn import_rows(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let runs = self.runs.read(cx);
+        let summary = runs.summary_runs();
+        let total = summary.clone().count();
+        if total == 0 {
+            return None;
+        }
+        let waiting = summary
+            .clone()
+            .filter(|run| run.status == ImportRunStatus::Waiting)
+            .count();
+        let unfinished = summary.clone().any(|run| run.unfinished());
+        let failed = summary.clone().filter(|run| run.failed()).count();
+        let finished = summary
+            .clone()
+            .filter(|run| run.status.is_finished())
+            .count();
+        let active = runs.progress();
+        let (kind, words) = if let Some((position, total, run)) = active {
+            (
+                kit::StatusKind::Pending,
+                format!(
+                    "Importing {position} of {total} · {}",
+                    file_label(&run.path)
+                ),
+            )
+        } else if waiting > 0 {
+            (
+                kit::StatusKind::Pending,
+                format!("{waiting} waiting to import"),
+            )
+        } else if unfinished {
+            (kit::StatusKind::Attention, "Import unfinished".to_owned())
+        } else if failed > 0 {
+            (
+                kit::StatusKind::Failed,
+                format!("Imported {} of {total} · {failed} failed", total - failed),
+            )
+        } else {
+            (
+                kit::StatusKind::Done,
+                format!("Imported {total} of {total}"),
+            )
+        };
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(kit::status_line("library-import-summary", kind, words, cx))
+            .when(runs.is_busy(), |row| {
+                row.child(
+                    kit::progress(
+                        "library-import-progress",
+                        format!("Imports: {finished} of {total} finished"),
+                        finished as f32 / total as f32,
+                    )
+                    .small(),
+                )
+            })
+            .child(
+                kit::disclosure(
+                    "library-import-details",
+                    "Details",
+                    self.import_details,
+                    cx,
+                    |this, _, cx| {
+                        this.import_details = !this.import_details;
+                        cx.notify();
+                    },
+                )
+                .debug_selector(|| "library-import-details".into()),
+            )
+            .when(waiting >= 2, |row| {
+                row.child(
+                    Button::new("library-import-cancel-remaining")
+                        .label("Cancel remaining")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.runs
+                                .update(cx, |runs, cx| runs.cancel_waiting(None, cx));
+                        })),
+                )
+            })
+            .when(!runs.is_busy(), |row| {
+                row.child(
+                    Button::new("library-import-dismiss")
+                        .label("Dismiss")
+                        .ghost()
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.runs.update(cx, |runs, cx| runs.dismiss_summary(cx));
+                            this.import_details = true;
+                            cx.notify();
+                        })),
+                )
+            });
+        Some(kit::as_inset(div().id("library-imports"), cx)
+            .debug_selector(|| "library-imports".into())
+            .role(Role::Group).aria_label("Imports")
+            .track_focus(&self.import_focus).flex().flex_col()
+            .gap(kit::SPACE_2).p(kit::SPACE_3).child(row)
+            .when(active.is_some(), |list| list.child(text_line(
+                "library-import-wait", Role::Label,
+                "Long recordings can take several minutes. You can keep working. The meeting appears in the list when it’s ready.",
+            ).text_role(TextRole::Caption)))
+            .when(self.import_details, |list| list.child(
+                // Long batches scroll inside Details, with their run text wrapped.
+                kit::scroll_y("library-import-run-list").flex().flex_col().gap_1()
+                    .min_h(kit::CONTROL_LG).max_h(rems(10.))
+                    .children(summary.map(|run| self.import_run_row(run, cx))),
+            )))
+    }
+
+    fn import_run_row(
+        &self,
+        run: &crate::views::import_sheet::ImportRun,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = run.id;
+        let name = file_label(&run.path);
+        let kind = match &run.status {
+            ImportRunStatus::Waiting | ImportRunStatus::Running => kit::StatusKind::Pending,
+            ImportRunStatus::Done(_) if run.unfinished() => kit::StatusKind::Attention,
+            ImportRunStatus::Done(_) => kit::StatusKind::Done,
+            ImportRunStatus::Failed(_) => kit::StatusKind::Failed,
+        };
+        let open = match &run.status {
+            ImportRunStatus::Done(outcome) => {
+                let name_fallback = (!run.is_manifest()).then_some(name.as_str());
+                let meetings = outcome.meetings(name_fallback).collect::<Vec<_>>();
+                match meetings.as_slice() {
+                    [] => None,
+                    [(meeting, title)] => {
+                        let meeting = meeting.clone();
+                        let target = if run.is_manifest() {
+                            format!("{title} from {name}")
+                        } else {
+                            title.clone()
+                        };
+                        Some(
+                            Button::new(("import-open", id))
+                                .debug_selector(|| "import-open-meeting".into())
+                                .label("Open meeting")
+                                .accessibility_label(format!("Open meeting {target}"))
+                                .ghost()
+                                .small()
+                                .tooltip(format!("Imported from {name}"))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(LibraryEvent::SelectMeeting {
+                                        id: meeting.clone(),
+                                        segment: None,
+                                        action: None,
+                                    });
+                                }))
+                                .into_any_element(),
+                        )
+                    }
+                    meetings => {
+                        let view = cx.weak_entity();
+                        let meetings = meetings.to_vec();
+                        Some(
+                            Button::new(("import-open-many", id))
+                                .label("Open meeting…")
+                                .accessibility_label(format!("Open meeting… from {name}"))
+                                .ghost()
+                                .small()
+                                .tooltip(format!("Choose a meeting imported from {name}"))
+                                .opens_menu(
+                                    format!("Open meeting… from {name}"),
+                                    move |menu, _, _| {
+                                        meetings.iter().fold(menu, |menu, (id, title)| {
+                                            let view = view.clone();
+                                            let id = id.clone();
+                                            menu.item(kit::MenuItem::new(title.clone()).on_click(
+                                                move |_, cx| {
+                                                    let _ = view.update(cx, |_, cx| {
+                                                        cx.emit(LibraryEvent::SelectMeeting {
+                                                            id: id.clone(),
+                                                            segment: None,
+                                                            action: None,
+                                                        })
+                                                    });
+                                                },
+                                            ))
+                                        })
+                                    },
+                                )
+                                .into_any_element(),
+                        )
+                    }
+                }
+            }
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_2)
+            .child(
+                kit::status_line(("library-import", id), kind, run.words(), cx)
+                    .debug_selector(|| "library-import-run-status".into())
+                    .flex_grow(1.)
+                    .min_w_0(),
+            )
+            .when(run.status == ImportRunStatus::Waiting, |row| {
+                row.child(
+                    Button::new(("import-cancel-waiting", id))
+                        .label("Cancel")
+                        .accessibility_label(format!("Cancel import of {name}"))
+                        .ghost()
+                        .small()
+                        .tooltip(format!("Cancel import of {name}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.runs
+                                .update(cx, |runs, cx| runs.cancel_waiting(Some(id), cx));
+                        })),
+                )
+            })
+            .when(run.can_retry(), |row| {
+                row.child(
+                    Button::new(("import-retry", id))
+                        .debug_selector(|| "import-retry-run".into())
+                        .label("Try again")
+                        .accessibility_label(format!("Try again importing {name}"))
+                        .ghost()
+                        .small()
+                        .tooltip(format!("Retry importing {name}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |state, cx| {
+                                state.retry_import(id, &this.runs, cx);
+                            });
+                        })),
+                )
+            })
+            .children(open)
+    }
+
+    /// `transcripts_unknown`: the transcript search failed, so only the
+    /// title, people and tag matches are known.
+    fn empty_state(
+        &self,
+        filtering: bool,
+        transcripts_unknown: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        if filtering || transcripts_unknown {
+            let query = self.state.read(cx).search().query().text.clone();
+            let filters: Vec<_> = self.filter_values().into_iter().flatten().collect();
+            let heading = query.as_ref().map_or_else(
+                || "No meetings match these filters".to_owned(),
+                |query| format!("No results for “{query}”"),
+            );
+            let description = div()
+                .id("library-no-match-description")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(transcripts_unknown, |el| {
+                    el.child(text_line(
+                        "library-no-match",
+                        Role::Status,
+                        no_match_message(true),
+                    ))
+                })
+                .when(!filters.is_empty(), |el| {
+                    el.child(text_line(
+                        "library-no-match-filters",
+                        Role::Label,
+                        format!("Filtered by {}.", filters.join(" and ")),
+                    ))
+                });
+            let clear_search = query.is_some().then(|| {
+                Button::new("library-clear-search")
+                    .label("Clear search")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.search_now(cx);
+                        this.focus_search(window, cx);
+                    }))
+            });
+            let clear_filters = (!filters.is_empty())
+                .then(|| self.clear_filters_button("library-clear-no-match-filters", cx));
+            let (primary, secondary) = if clear_search.is_some() {
+                (clear_search, clear_filters)
+            } else {
+                (clear_filters, None)
+            };
+            return kit::empty_state(
+                "library-no-match-title",
+                heading,
+                description,
+                false,
+                primary,
+                secondary,
+                cx,
+            )
+            .into_any_element();
+        }
+        let ready = self.daemon_connected;
+        // Always the primary action here (it is only offered when the agent
+        // is connected), so its record dot is in the label colour.
+        let words = "Start recording";
+        let start = Button::new("library-start-recording")
+            .accessibility_label(words)
+            .child(kit::record_dot(true, false, cx))
+            .child(words)
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::menu::BeginRecording), cx);
+            });
+        let choose = Button::new("library-choose")
+            .debug_selector(|| "library-choose".into())
+            .label("Import recordings…")
+            .on_click(cx.listener(|this, _, _, cx| this.choose_recordings(cx)));
+        let (primary, secondary) = if ready {
+            (start, Some(choose))
+        } else {
+            (choose, None)
+        };
+        div()
+            .id("library-drop-zone")
+            .role(Role::Group)
+            .aria_label("No meetings yet")
+            .flex()
+            .flex_col()
+            .flex_grow_1()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .m_4()
+            .p_8()
+            .rounded(theme.radius_lg)
+            .border_2()
+            .border_dashed()
+            .border_color(theme.input)
+            .text_color(theme.muted_foreground)
+            .child(kit::empty_state(
+                "library-empty-title",
+                "No meetings yet",
+                text_line(
+                    "library-empty-drop-hint",
+                    Role::Label,
+                    "Record a call or import recordings you already have. You can also drop files or folders here.",
+                ),
+                true,
+                Some(primary),
+                secondary,
+                cx,
+            ))
+            .when_some(self.transcription_block.clone(), |el, words| {
+                el.child(kit::status_line(
+                    "library-transcription-blocked",
+                    kit::StatusKind::Attention,
+                    words,
+                    cx,
+                ))
+                .child(
+                    Button::new("library-download-settings")
+                        .label("Open settings")
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |_, cx| {
+                                cx.emit(crate::state::AppEvent::OpenSettings(Some(
+                                    crate::state::SettingsPage::Transcription,
+                                )));
+                            })
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn index_attention(&self, missing: bool, cx: &Context<Self>) -> Div {
+        let (label, words) = if missing {
+            (
+                "Rebuild index",
+                "The library index is missing. Your meetings are safe in their folders.",
+            )
+        } else {
+            (
+                "Repair index",
+                "The library index needs repair. Your meetings are safe in their folders.",
+            )
+        };
+        kit::banner(
+            "library-index-attention",
+            kit::StatusKind::Attention,
+            Role::Status,
+            words,
+            cx,
+        )
+        .child(
+            kit::button(
+                "library-index-repair",
+                label,
+                !self
+                    .index_repair
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == kit::StatusKind::Pending),
+                cx,
+                |this, _, cx| this.repair_index(cx),
+            )
+            .ghost(),
+        )
+    }
+
+    fn render_row(
+        &self,
+        row: usize,
+        hits: &[MeetingHit],
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        match self.rows.get(row) {
+            Some(LibraryRow::Day(label)) => {
+                let heading = crate::ui::heading(("library-day", row), label.clone())
+                    .text_role(TextRole::Label)
+                    .font_weight(FontWeight::SEMIBOLD);
+                let group_size = self.rows[row + 1..]
+                    .iter()
+                    .take_while(|item| matches!(item, LibraryRow::Meeting(_)))
+                    .count();
+                div()
+                    .h(day_height(row))
+                    .w_full()
+                    .flex()
+                    .items_end()
+                    .gap(kit::SPACE_2)
+                    .pb(kit::SPACE_1)
+                    .child(heading)
+                    .when(group_size > 0, |group| {
+                        group.child(
+                            div()
+                                .text_role(TextRole::Caption)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(count(group_size as u64, "meeting", "meetings")),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Some(LibraryRow::Meeting(i)) if *i < hits.len() => self
+                .render_meeting(row, &hits[*i], window, cx)
+                .into_any_element(),
+            Some(LibraryRow::Now) => self.render_now(row, window, cx).into_any_element(),
+            _ => div().h(ROW_HEIGHT).into_any_element(),
+        }
+    }
+
+    fn render_meeting(
+        &self,
+        row: usize,
+        hit: &MeetingHit,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let search = self.state.read(cx).search();
+        let searching = search.query().text.is_some();
+        let compact = compact_rows(window);
+        let selected = self.selected == Some(row);
+        let focused = self.focus.contains_focused(window, cx);
+        let title = broscribe_ipc::recording_words::meeting_title(hit.title.as_deref());
+        let age = (Local::now().date_naive() - hit.started_at.with_timezone(&Local).date_naive())
+            .num_days();
+        let time = if !searching && (0..=1).contains(&age) {
+            local_time(&hit.started_at)
+        } else {
+            local_date_time(&hit.started_at)
+        };
+        let people_count = hit.row.people_count.max(hit.participant_count);
+        let people = (people_count > 0).then(|| count(people_count.into(), "person", "people"));
+        let person = search
+            .query()
+            .person
+            .as_deref()
+            .map(|id| self.choices.person_name(id))
+            .or_else(|| hit.matched_person.clone())
+            .map(|name| format!("with {name}"));
+        let source = match hit.source {
+            Source::Import => "Imported file".to_owned(),
+            Source::Recording => hit
+                .app
+                .as_deref()
+                .map_or_else(|| "Recorded".to_owned(), |app| self.choices.app_name(app)),
+        };
+        let duration = length(hit.duration_s);
+        let facts: Vec<_> = [
+            Some(time.as_str()),
+            Some(duration.as_str()),
+            Some(source.as_str()),
+            person.as_deref(),
+            people.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let flag = row_flag(hit);
+        let avatars: Vec<_> = hit
+            .row
+            .participants
+            .iter()
+            .map(|person| {
+                if person.is_self {
+                    kit::AvatarIdentity::Me
+                } else {
+                    kit::AvatarIdentity::Person {
+                        name: &person.display_name,
+                        hue: person.hue,
+                    }
+                }
+            })
+            .collect();
+        let transcript = search.transcript_match(&hit.meeting_id);
+        let metadata = hit
+            .snippet
+            .as_deref()
+            .filter(|_| transcript.is_none())
+            .map(plain_snippet);
+        let metadata_label = match (hit.metadata_match, metadata) {
+            (Some(MetadataMatch::Title), _) => Some("Matched in title".to_owned()),
+            (Some(MetadataMatch::Tags), Some(text)) => Some(format!("Matched in tags: {text}")),
+            (Some(MetadataMatch::People), text) => hit
+                .matched_person
+                .clone()
+                .or(text)
+                .map(|name| format!("Matched in people: {name}")),
+            _ => None,
+        };
+        let match_label = transcript
+            .map(|hit| {
+                format!(
+                    "match in transcript: {} at {}, {}",
+                    hit.speaker,
+                    spoken_position(hit.start),
+                    plain_snippet(&hit.snippet)
+                )
+            })
+            .or_else(|| metadata_label.clone());
+        let mut label = format!(
+            "{title}, {}, {}",
+            spoken_date_time(&hit.started_at),
+            spoken_length(hit.duration_s)
+        );
+        for fact in [
+            person.as_deref(),
+            people.as_deref(),
+            Some(source.as_str()),
+            flag.as_ref().map(|(_, words)| words.as_str()),
+            match_label.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            label.push_str(", ");
+            label.push_str(fact);
+        }
+        if !avatars.is_empty() {
+            label.push_str(", Participants: ");
+            label.push_str(
+                &avatars
+                    .iter()
+                    .map(|avatar| avatar.accessible_name().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+
+        let context_id = hit.meeting_id.clone();
+        let menu_id = hit.meeting_id.clone();
+        let open_id = hit.meeting_id.clone();
+        let first = row == 0 || matches!(self.rows.get(row - 1), Some(LibraryRow::Day(_)));
+        let last = !matches!(self.rows.get(row + 1), Some(LibraryRow::Meeting(_)));
+        let theme = cx.theme();
+        let row_body = kit::meeting_row_content(
+            &kit::MeetingRow {
+                title,
+                facts: &facts,
+                flag: flag.as_ref().map(|(kind, words)| (*kind, words.as_str())),
+                people: &avatars,
+                selected,
+                list_focused: focused,
+            },
+            if compact {
+                kit::MeetingRowLayout::VirtualCompact
+            } else {
+                kit::MeetingRowLayout::Virtual
+            },
+            cx,
+        )
+        .py(kit::SPACE_1);
+        kit::selected_row(
+            div()
+                .id(("library-meeting", row))
+                .debug_selector(move || format!("library-meeting-{row}"))
+                .w_full()
+                .h(meeting_height(compact, searching))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .bg(theme.background)
+                .border_color(theme.border)
+                .border_l_1()
+                .border_r_1()
+                .border_b_1()
+                .when(first, |row| row.border_t_1().rounded_t(kit::RADIUS_INSET))
+                .when(last, |row| row.rounded_b(kit::RADIUS_INSET)),
+            selected,
+            focused,
+            cx,
+        )
+        .role(Role::ListBoxOption)
+        .aria_label(label)
+        .aria_selected(selected)
+        .in_set(self.positions[row], self.set_size)
+        .when(selected && focused, |row| row.aria_active_descendant())
+        .tooltip(kit::title_tooltip(title.to_owned()))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if this.row_meeting(row, cx).as_ref() == Some(&open_id) {
+                this.focus.focus(window, cx);
+                this.open_row(row, window, cx);
+            }
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(row_body)
+                .when(searching, |column| {
+                    let line = tabular(div())
+                        .px(kit::SPACE_4)
+                        .pb(kit::SPACE_2)
+                        .truncate()
+                        .text_role(TextRole::Caption)
+                        .text_color(kit::row_metadata_colour(selected, cx));
+                    column.child(if let Some(hit) = transcript {
+                        line.child(highlighted_snippet(
+                            &format!("{} · {} · “", hit.speaker, format_clock(hit.start)),
+                            &format!("{}”", hit.snippet),
+                            cx,
+                        ))
+                    } else {
+                        line.children(metadata_label)
+                    })
+                }),
+        )
+        .child(
+            div().flex_none().pr(kit::SPACE_2).child(
+                Button::new(("library-row-more", row))
+                    .debug_selector(move || format!("library-row-more-{row}"))
+                    .icon(gpui::assets::IconName::Ellipsis)
+                    .accessibility_label(format!("Actions for {title}"))
+                    .tooltip("Meeting actions (Shift-F10)")
+                    .small()
+                    .ghost()
+                    .tab_stop(false)
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            if this.row_meeting(row, cx).as_ref() == Some(&menu_id) {
+                                this.select(Some(row), cx);
+                                this.open_row_menu_at(
+                                    menu_id.clone(),
+                                    event.position(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            ),
+        )
+        .on_mouse_down(
+            gpui::MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                // A right click opens the same menu as Shift+F10 and the
+                // row's More button.
+                if this.row_meeting(row, cx).as_ref() == Some(&context_id) {
+                    this.select(Some(row), cx);
+                    this.open_row_menu_at(context_id.clone(), event.position, window, cx);
+                }
+                cx.stop_propagation();
+            }),
+        )
+        .into_any_element()
+    }
+
+    fn render_now(&self, row: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let now = self
+            .now
+            .as_ref()
+            .expect("Now is projected from this recording");
+        let session = now.session.clone();
+        let selected = self.selected == Some(row);
+        let focused = self.focus.contains_focused(window, cx);
+        let app = now.app.as_deref().map(|app| self.choices.app_name(app));
+        let label = [
+            Some(now.title.as_str()),
+            Some(now.phase),
+            app.as_deref(),
+            now.stop_reason,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(", ");
+        let color = kit::row_metadata_colour(selected, cx);
+        let glyph = match now.phase {
+            "Paused" => crate::ui::icons::icon(crate::ui::icons::PAUSE).into_any_element(),
+            "Stopped early" => {
+                kit::glyph(kit::StatusKind::Attention.glyph_path(), cx.theme().warning)
+                    .into_any_element()
+            }
+            _ => kit::record_dot(false, false, cx).into_any_element(),
+        };
+        kit::list_row("library-now", selected, focused, cx)
+            .role(Role::ListBoxOption)
+            .aria_label(label)
+            .aria_selected(selected)
+            .in_set(0, self.set_size)
+            .when(selected && focused, |row| row.aria_active_descendant())
+            .h(ROW_HEIGHT)
+            .flex_col()
+            .justify_center()
+            .gap_0p5()
+            .px(kit::SPACE_4)
+            .child(div().min_w_0().child(kit::row_body(
+                now.title.clone(),
+                None::<String>,
+                selected,
+                cx,
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_role(TextRole::Caption)
+                    .text_color(color)
+                    .child(glyph)
+                    .child(now.phase)
+                    .children(app.map(|name| div().truncate().child(format!("· {name}")))),
+            )
+            .when_some(now.stop_reason, |row, reason| {
+                row.tooltip(kit::title_tooltip(reason))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.now.as_ref().is_some_and(|now| now.session == session) {
+                    this.focus.focus(window, cx);
+                    this.open_row(row, window, cx);
+                }
+            }))
+    }
+
+    pub(super) fn measure_rows(&mut self, window: &Window, cx: &App) {
+        let search = self.state.read(cx).search();
+        let rem = window.rem_size();
+        let compact = compact_rows(window);
+        let key = (rem, search.query().text.is_some(), compact);
+        if self.measured == Some(key) {
+            return;
+        }
+        self.measured = Some(key);
+        self.sizes = Rc::new(
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let height = match row {
+                        LibraryRow::Day(_) => day_height(index),
+                        LibraryRow::Meeting(_) => meeting_height(compact, key.1),
+                        LibraryRow::Now => ROW_HEIGHT,
+                    };
+                    size(px(0.), rem * height.0)
+                })
+                .collect(),
+        );
+    }
+
+    fn meeting_list(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let list = kit::virtual_rows(
+            cx.entity(),
+            "library-meetings-list",
+            self.sizes.clone(),
+            &self.scroll,
+            |this, range, window, cx| {
+                if range.end >= this.rows.len().saturating_sub(PAGE_THRESHOLD) {
+                    this.defer_load_more(cx);
+                }
+                let hits = this.state.read(cx).search().results();
+                range
+                    .map(|row| this.render_row(row, hits, window, cx))
+                    .collect()
+            },
+        )
+        .size_full();
+        div()
+            .id("library-meetings")
+            .debug_selector(|| "library-meetings-viewport".into())
+            .role(Role::ListBox)
+            .aria_label("Meetings")
+            .set_size(self.set_size)
+            .track_focus(&self.focus.clone().tab_index(0).tab_stop(true))
+            .key_context("LibraryList")
+            .flex_1()
+            .min_h(rems(10.))
+            .on_key_down(cx.listener(Self::on_list_key))
+            .on_action(cx.listener(|this, _: &kit::OpenRowMenu, window, cx| {
+                this.open_row_menu(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::menu::RenameMeeting, window, cx| {
+                    if let Some(id) = this.selected_id.clone() {
+                        this.run_row_command(&id, Some(RowCommand::Rename), window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::menu::DeleteMeeting, window, cx| {
+                    if let Some(id) = this.selected_id.clone() {
+                        this.run_row_command(&id, Some(RowCommand::Delete), window, cx);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .child(list)
+    }
+
+    fn initial_placeholders(&self, cx: &App) -> impl IntoElement {
+        let muted = cx.theme().muted;
+        div()
+            .id("library-loading-placeholders")
+            .debug_selector(|| "library-loading-placeholders".into())
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
+            .children((0..6).map(|_| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_2()
+                    .w_full()
+                    .h(ROW_HEIGHT)
+                    .px_3()
+                    .child(
+                        div()
+                            .w(gpui::relative(0.4))
+                            .h(rems(0.625))
+                            .rounded_full()
+                            .bg(muted),
+                    )
+                    .child(
+                        div()
+                            .w(gpui::relative(0.65))
+                            .h(rems(0.5))
+                            .rounded_full()
+                            .bg(muted),
+                    )
+            }))
+    }
+}
+
+fn compact_rows(window: &Window) -> bool {
+    window.viewport_size().width < window.rem_size() * WIDE_ROW_MIN_WIDTH.0
+}
+
+fn day_height(row: usize) -> gpui::Rems {
+    if row == 0 {
+        FIRST_DAY_HEIGHT
+    } else {
+        DAY_HEIGHT
+    }
+}
+
+fn meeting_height(compact: bool, searching: bool) -> gpui::Rems {
+    let height = if compact {
+        COMPACT_ROW_HEIGHT
+    } else {
+        ROW_HEIGHT
+    };
+    if searching {
+        height + MATCH_EXTRA_HEIGHT
+    } else {
+        height
+    }
+}
+
+fn row_flag(hit: &MeetingHit) -> Option<(kit::FlagKind, String)> {
+    use kit::FlagKind::{Attention, Failed, Pending};
+    match hit.processing_status {
+        ProcessingStatus::Queued => Some((Pending, "Queued".into())),
+        ProcessingStatus::Analyzed => Some((Pending, "Identifying speakers…".into())),
+        ProcessingStatus::Provisional => Some((Pending, "Draft transcript".into())),
+        ProcessingStatus::Failed => Some((Failed, "Couldn't transcribe".into())),
+        ProcessingStatus::Done => hit.row.unnamed_voice_count.filter(|n| *n > 0).map(|n| {
+            (
+                Attention,
+                count(n.into(), "voice to name", "voices to name"),
+            )
+        }),
+    }
+}
+
+impl Render for LibraryView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.measure_rows(window, cx);
+        self.restore_pending_scroll(cx);
+        let (
+            count,
+            error,
+            transcript_error,
+            empty,
+            loading,
+            more,
+            page_failed,
+            index_missing,
+            searching_transcripts,
+        ) = {
+            let search = self.state.read(cx).search();
+            let count = search.results().len();
+            (
+                count,
+                search.failure().cloned(),
+                search.transcript_error().cloned(),
+                count == 0 && matches!(search.loading(), None | Some(Load::Refresh)),
+                search.loading(),
+                search.has_more(),
+                search.page_failed(),
+                search.index_missing(),
+                search.searching_transcripts(),
+            )
+        };
+        // The input entity changes on each key. The list only depends on the
+        // query submitted by the debounce and on immediate filter choices.
+        let filtering =
+            self.state.read(cx).search().query().text.is_some() || self.filters.is_filtering();
+        let empty_library = self.empty_library(cx);
+        let toolbar =
+            (!self.embedded).then(|| self.toolbar_controls(false, true, empty_library, cx));
+        let imports = self.import_rows(cx);
+        let needs_repair = error
+            .as_ref()
+            .is_some_and(|error| error.code == "index_repair");
+        let body = if error.is_none() && empty && self.now.is_none() && !index_missing {
+            kit::scroll_y("library-empty-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(self.empty_state(filtering, transcript_error.is_some(), cx))
+                .into_any_element()
+        } else if self.show_loading && self.now.is_none() {
+            self.initial_placeholders(cx).into_any_element()
+        } else {
+            // The list box is one Tab stop; arrow keys move its selection.
+            kit::focus_target(self.meeting_list(cx)).into_any_element()
+        };
+        let summary_words = if filtering && (self.show_loading || count > 0) {
+            let mut words = summary(count, loading, more);
+            if searching_transcripts && loading != Some(Load::Search) {
+                words.push_str(" · searching transcripts…");
+            }
+            Some(words)
+        } else if self.show_loading {
+            Some("Loading meetings…".into())
+        } else if count > 0 || self.now.is_some() {
+            let count = self.set_size - usize::from(self.now.is_some());
+            Some(if more {
+                format!("{count}+ meetings")
+            } else {
+                crate::ui::format::count(count as u64, "meeting", "meetings")
+            })
+        } else {
+            None
+        };
+        let narrow = window.viewport_size().width < window.rem_size() * INLINE_FILTERS_MIN_WIDTH.0;
+        let header = (!empty_library).then(|| {
+            div()
+                .id("library-list-header")
+                .role(Role::Group)
+                .aria_label("Meeting filters and sort")
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_2)
+                .child(self.filter_bar(narrow, cx))
+                .children(self.filter_tokens(cx).map(|tokens| {
+                    kit::ScrollArea::from_div(tokens).max_h(window.viewport_size().height * 0.18)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(kit::SPACE_2)
+                        .children(summary_words.map(|words| {
+                            text_line("library-summary", Role::Status, words)
+                                .text_role(TextRole::Label)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        }))
+                        .when(self.embedded && !narrow, |line| {
+                            line.child(self.search_control(false, cx).ml_auto())
+                        }),
+                )
+        });
+        let row_menu = self.row_menu.as_ref().map(|open| open.render());
+        // The list takes the room the page leaves. At large text in a short
+        // window the page scrolls instead of pushing its controls off it.
+        kit::scroll_y("library")
+            .role(Role::Main)
+            .aria_label(if self.embedded { "Meetings" } else { "Library" })
+            .track_focus(&self.view_focus)
+            // A click on blank space keeps focus where it is (the list or
+            // a field) instead of moving it to the root; children that take
+            // focus on a click have done so before this runs.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.row_menu_lookup.take().is_some() {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ImportRecordings, _, cx| this.choose_recordings(cx)))
+            .on_action(cx.listener(|this, _: &ImportFolder, _, cx| this.choose_folder(cx)))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .gap(kit::SPACE_2)
+            .p(if self.embedded && !narrow {
+                kit::DESK_PADDING
+            } else {
+                kit::SPACE_4
+            })
+            .when(!self.embedded, |el| {
+                el.child(title("library-title", "Library"))
+            })
+            .children(toolbar)
+            .children(header)
+            .children(self.state.read(cx).meeting_deletion().map(
+                |(text, attention, details, folder)| {
+                    kit::status_line(
+                        "library-deleted-meeting",
+                        if attention {
+                            kit::StatusKind::Attention
+                        } else {
+                            kit::StatusKind::Done
+                        },
+                        text.to_owned(),
+                        cx,
+                    )
+                    .when_some(folder, |status, folder| {
+                        status.child(crate::views::removal_result::show_folder(
+                            "library-deletion-show-folder",
+                            folder.to_path_buf(),
+                            cx,
+                        ))
+                    })
+                    .when_some(details, |status, details| {
+                        status.child(crate::views::removal_result::copy_details(
+                            "library-deletion-copy",
+                            details.to_owned(),
+                            cx,
+                        ))
+                    })
+                },
+            ))
+            .children(imports.map(|imports| imports.flex_none()))
+            .when(!self.embedded && (index_missing || needs_repair), |el| {
+                el.child(self.index_attention(index_missing, cx))
+            })
+            .when_some(
+                self.index_repair.as_ref().filter(|_| !self.embedded),
+                |el, (kind, text)| {
+                    el.child(kit::status_line(
+                        "library-index-status",
+                        *kind,
+                        text.clone(),
+                        cx,
+                    ))
+                },
+            )
+            .when_some(
+                error.as_ref().filter(|_| !page_failed && !needs_repair),
+                |el, error| {
+                    el.child(kit::retry_line_with_id(
+                        "library-search-error",
+                        "library-search-retry",
+                        search_failure(&sentence(error.user_text())),
+                        cx,
+                        |this, window, cx| {
+                            this.retry_search(cx);
+                            this.focus_search(window, cx);
+                        },
+                    ))
+                },
+            )
+            .when_some(transcript_error, |el, transcript_error| {
+                // Metadata results are usable even if the transcript page failed.
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::CONTROL_GAP)
+                        .child(kit::status_line(
+                            "library-transcript-error",
+                            kit::StatusKind::Attention,
+                            transcript_error_message(
+                                &transcript_error.message,
+                                transcript_error.retry_more,
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            kit::button(
+                                "library-transcript-retry",
+                                "Try again",
+                                true,
+                                cx,
+                                |this: &mut Self, _, cx| this.retry_transcripts(cx),
+                            )
+                            .debug_selector(|| "library-transcript-retry".into())
+                            .small()
+                            .ghost()
+                            .accessibility_label("Try again"),
+                        ),
+                )
+            })
+            .child(body)
+            .when_some(
+                error.filter(|_| page_failed && !needs_repair && loading != Some(Load::More)),
+                |el, error| {
+                    el.child(kit::retry_line_with_id(
+                        "library-page-error",
+                        "library-page-retry",
+                        failure_text("Couldn't load more meetings.", error.user_text(), ""),
+                        cx,
+                        |this, window, cx| {
+                            this.load_more(cx);
+                            this.focus_list(window, cx);
+                        },
+                    ))
+                },
+            )
+            .when(loading == Some(Load::More), |el| {
+                el.child(
+                    text_line(
+                        "library-page-loading",
+                        Role::Status,
+                        "Loading more meetings…",
+                    )
+                    .text_role(TextRole::Caption),
+                )
+            })
+            .children(row_menu)
+    }
+}

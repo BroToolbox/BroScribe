@@ -39,6 +39,7 @@ pub mod calendar;
 pub mod config;
 mod encode;
 mod error;
+mod forget;
 mod http;
 pub mod loopback;
 mod oauth;
@@ -65,16 +66,20 @@ pub use broscribe_core::calendar::{
 };
 pub use calendar::{
     Attendee, CalendarCache, CalendarEvent, CalendarParticipant, CalendarPrior, TitleSource,
+    upcoming,
 };
 pub use config::{
     Endpoints, GraphDirectory, IntegrationId, IntegrationSettings, IntegrationsConfig,
     InvalidTables, SignInFlow,
 };
 pub use error::{IntegrationError, PublicError, Result};
+pub use forget::{
+    ForgetSubject, PLAYBACK_ORPHAN_GRACE, forget_result, preview_forget, sweep_profile_caches,
+    sweep_profile_caches_at, with_forget,
+};
 pub use store::{
-    AccountInfo, AccountState, AccountStatus, Capabilities, Capability, PhotoPurge,
-    PhotoPurgeFailure, PhotoPurgeStatus, account_dir, account_generation, cached_photos,
-    client_secret_key, forget_person_photos, tokens_secret_key,
+    AccountInfo, AccountState, AccountStatus, Capabilities, Capability, account_dir,
+    account_generation, cached_photos, client_secret_key, tokens_secret_key,
 };
 
 #[cfg(test)]

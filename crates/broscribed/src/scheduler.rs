@@ -12,14 +12,10 @@ use broscribe_ipc::{Event, JobProgress, NotificationRequest, StoppedRecordingSta
 use chrono::{DateTime, FixedOffset};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
-
-/// Jobs a worker left unfinished on purpose, with when to offer them again:
-/// a manifest entry its still-running import has not reached, or an
-/// analyzed entry waiting for the rest of its batch. They count no attempt.
-static WAITING: LazyLock<Mutex<HashMap<JobId, Instant>>> = LazyLock::new(Mutex::default);
 
 /// The longest retry delay, however many attempts were spent.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(3600);
@@ -30,17 +26,10 @@ const EXHAUSTED: &str = "worker exhausted its attempts";
 /// How long a run waits for its exited worker's last stdout lines.
 const DRAIN: Duration = Duration::from_secs(1);
 
-/// Until when `id` waits; a passed deadline is forgotten.
-fn waiting_until(id: &JobId) -> Option<Instant> {
-    let mut waiting = lock(&WAITING);
-    match waiting.get(id) {
-        Some(until) if Instant::now() < *until => Some(*until),
-        Some(_) => {
-            waiting.remove(id);
-            None
-        }
-        None => None,
-    }
+/// Until when `id` waits, if its deadline has not passed.
+fn waiting_until(s: &Shared, id: &JobId, now: Instant) -> Option<Instant> {
+    let waiting = lock(&s.waiting);
+    waiting.get(id).copied().filter(|until| now < *until)
 }
 
 /// The delay before a job that spent `attempts` runs again.
@@ -52,9 +41,12 @@ fn retry_delay(s: &Shared, attempts: u32) -> Duration {
     }
 }
 
-/// The recording session a record job works on.
-fn session_of(job: &Job) -> &str {
-    job.input["session_id"].as_str().unwrap_or(&job.key)
+/// The local stopped recording a final job works on.
+fn local_session_of<'a>(s: &Shared, job: &'a Job) -> Option<&'a str> {
+    let session = job.key.as_str();
+    s.lib
+        .matches_recording_job_journal(job, session, &s.cfg.journal_root().join(session))
+        .then_some(session)
 }
 
 /// How long from `at` until `t`; zero once it passed.
@@ -86,18 +78,25 @@ fn next(s: &Shared) -> Result<Scan> {
     let queue = Queue::open(s.lib.root())?;
     let probe = s.probe.as_ref();
     let delay = |attempts| retry_delay(s, attempts);
-    let mut snap = queue.snapshot()?;
+    let local_snapshot = || -> Result<_> {
+        let mut snap = queue.snapshot()?;
+        snap.jobs.retain(|job| s.lib.can_run_job(job));
+        Ok(snap)
+    };
+    let mut snap = local_snapshot()?;
     let mut pending = snap.pending_work(probe, &delay);
     if !pending.exhausted.is_empty() {
         // Crashed holders whose run was the last attempt: failed for good,
         // then read again so every state below sees it.
         s.lib.write(|tx| queue.fail_exhausted(tx, probe))?;
-        snap = queue.snapshot()?;
+        snap = local_snapshot()?;
         pending = snap.pending_work(probe, &delay);
     }
     let at = snap.at();
     let runnable: HashSet<&JobId> = pending.runnable.iter().collect();
     let recording = s.is_recording();
+    let now = Instant::now();
+    lock(&s.waiting).retain(|_, until| now < *until);
     let mut scan = Scan {
         wake_in: pending.wake_at.map(|t| until(at, t)),
         ..Scan::default()
@@ -115,16 +114,17 @@ fn next(s: &Shared) -> Result<Scan> {
         }
         if j.attempts >= s.cfg.max_attempts {
             // The daemon's limit, when below the queue's own.
-            if j.state != JobState::Failed {
-                s.lib.write(|tx| {
-                    queue.set_state(tx, &j.id, JobState::Failed, Some(EXHAUSTED.into()))
-                })?;
+            if j.state != JobState::Failed
+                && s.lib.write(|tx| {
+                    queue.fail_at_attempt_limit(tx, j, probe, s.cfg.max_attempts, EXHAUSTED)
+                })?
+            {
                 exhausted.insert(j.id.clone());
             }
             continue;
         }
-        if let Some(until) = waiting_until(&j.id) {
-            let left = until.saturating_duration_since(Instant::now());
+        if let Some(until) = waiting_until(s, &j.id, now) {
+            let left = until.saturating_duration_since(now);
             scan.wake_in = Some(scan.wake_in.map_or(left, |w| w.min(left)));
             scan.deferred += 1;
             continue;
@@ -146,6 +146,9 @@ fn next(s: &Shared) -> Result<Scan> {
         if j.kind != RECORD_FINAL_KIND || j.state == JobState::Done {
             continue;
         }
+        let Some(session) = local_session_of(s, j) else {
+            continue;
+        };
         // A candidate has not started. In particular, a library-switch
         // hold can still refuse its reservation; progress marks it running.
         let state = if queue.is_held(j, probe) {
@@ -185,7 +188,7 @@ fn next(s: &Shared) -> Result<Scan> {
                 ahead: ranks.get(&j.id).copied().unwrap_or(0),
             }
         };
-        scan.stopped.insert(session_of(j).to_owned(), state);
+        scan.stopped.insert(session.to_owned(), state);
     }
     Ok(scan)
 }
@@ -199,22 +202,35 @@ fn apply(s: &Shared, scan: &Scan) -> bool {
         state.deferred = scan.deferred;
         changed
     };
+    let restored = crate::daemon::restore_final_verifications(s, &scan.stopped);
     let stopped_changed = crate::daemon::set_stopped_states(s, &scan.stopped);
-    jobs_changed || stopped_changed
+    jobs_changed || restored || stopped_changed
+}
+
+pub(crate) fn restore_stopped(s: &Shared) {
+    match next(s) {
+        Ok(scan) => {
+            apply(s, &scan);
+        }
+        Err(error) => tracing::warn!(code = error.code(), "restoring stopped recording states"),
+    }
 }
 
 pub(crate) async fn run(s: Arc<Shared>) {
     while !s.shutdown.is_triggered() {
         let result = tokio::task::spawn_blocking({
             let s = s.clone();
-            move || next(&s)
+            move || {
+                let scan = next(&s)?;
+                let changed = apply(&s, &scan);
+                Ok::<_, broscribe_core::Error>((scan, changed))
+            }
         })
         .await;
         // Jobs enqueued by other processes are found at the next poll.
         let mut sleep = s.cfg.poll_every;
         match result {
-            Ok(Ok(scan)) => {
-                let changed = apply(&s, &scan);
+            Ok(Ok((scan, changed))) => {
                 if let Some(job) = scan.job
                     && run_job(&s, job).await
                 {
@@ -244,6 +260,7 @@ fn job_progress(
         job_id: job.id.to_string(),
         kind: job.kind.clone(),
         meeting_id: job.meeting_id(),
+        failure_attempt: None,
         phase: phase.into(),
         fraction,
         message,
@@ -252,14 +269,25 @@ fn job_progress(
 
 /// Publishes a job's progress. `message` is the worker's own text (counts
 /// and phases, never transcript text or names).
-fn progress(s: &Shared, job: &Job, phase: &str, fraction: Option<f64>, message: Option<String>) {
-    let event = job_progress(job, phase, fraction, message);
+fn progress(
+    s: &Shared,
+    job: &Job,
+    phase: &str,
+    fraction: Option<f64>,
+    message: Option<String>,
+    failure_attempt: Option<String>,
+) {
+    let mut event = job_progress(job, phase, fraction, message);
+    event.failure_attempt = failure_attempt;
     lock(&s.jobs).running = Some(event.clone());
-    if job.kind == RECORD_FINAL_KIND && matches!(phase, "started" | "progress") {
+    if job.kind == RECORD_FINAL_KIND
+        && matches!(phase, "started" | "progress")
+        && let Some(session) = local_session_of(s, job)
+    {
         // The stopped list follows the run; this event carries each step to
         // subscribers, the next state published carries the latest.
         let states = HashMap::from([(
-            session_of(job).to_owned(),
+            session.to_owned(),
             StoppedRecordingState::Running { fraction },
         )]);
         crate::daemon::set_stopped_states(s, &states);
@@ -305,7 +333,7 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
     if !s.reserve_job(started) {
         return false;
     }
-    progress(s, &job, "started", Some(0.0), None);
+    progress(s, &job, "started", Some(0.0), None, None);
     s.publish_state();
     let id = job.id.to_string();
     let mut cmd = s
@@ -345,7 +373,17 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
                     if line.message.is_some() {
                         *lock(&*last) = line.message.clone();
                     }
-                    progress(&s2, &job2, phase, line.fraction, line.message);
+                    let failure_attempt = line
+                        .failure_attempt
+                        .filter(|_| line.job_id.as_deref() == Some(job2.id.as_str()));
+                    progress(
+                        &s2,
+                        &job2,
+                        phase,
+                        line.fraction,
+                        line.message,
+                        failure_attempt,
+                    );
                 }
             });
             let exit = tokio::select! {
@@ -383,31 +421,51 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
     };
     let s2 = s.clone();
     let job2 = job.clone();
-    let complete = tokio::task::spawn_blocking(move || match exit {
-        // A planned stop is no crash: its claim is released without an
-        // attempt, and no crash takeover runs.
-        Exit::Stopped { pid, token } => release_stopped(&s2, &job2.id, pid, token.as_deref()),
-        Exit::Exited(success) => reconcile(&s2, &job2, success),
+    let complete = tokio::task::spawn_blocking(move || {
+        let ended = match exit {
+            // A planned stop is no crash: its claim is released without an
+            // attempt, and no crash takeover runs.
+            Exit::Stopped { pid, token } => release_stopped(&s2, &job2.id, pid, token.as_deref()),
+            Exit::Exited(success) => reconcile(&s2, &job2, success),
+        }?;
+        let failure_attempt = if ended == Reconciled::Failed {
+            Queue::open(s2.lib.root())
+                .and_then(|queue| queue.get(&job2.id))
+                .ok()
+                .and_then(|stored| stored.failure_attempt_after(&job2))
+        } else {
+            None
+        };
+        Ok::<_, broscribe_core::Error>((ended, failure_attempt))
     })
     .await;
-    let ended = match complete {
+    let (ended, failure_attempt) = match complete {
         Ok(Ok(ended)) => ended,
         Ok(Err(e)) => {
             tracing::warn!("reconciling a worker run failed: {}", e.code());
-            Reconciled::Failed
+            (Reconciled::Failed, None)
         }
-        Err(_) => Reconciled::Failed,
+        Err(_) => (Reconciled::Failed, None),
     };
     let done = ended == Reconciled::Done;
     let message = lock(&*last_message).take();
-    progress(s, &job, ended.phase(), done.then_some(1.0), message);
+    progress(
+        s,
+        &job,
+        ended.phase(),
+        done.then_some(1.0),
+        message,
+        failure_attempt,
+    );
     lock(&s.jobs).running = None;
-    if done && job.kind == RECORD_FINAL_KIND {
+    if done
+        && job.kind == RECORD_FINAL_KIND
+        && let Some(session) = local_session_of(s, &job)
+    {
         let s2 = s.clone();
-        let job2 = job.clone();
+        let session = session.to_owned();
         let ready = tokio::task::spawn_blocking(move || {
-            let session_id = session_of(&job2);
-            // One scan serves both the saved list and the notification.
+            let session_id = session.as_str();
             let meeting = saved_meeting(&s2, session_id);
             crate::daemon::recording_saved_as(
                 &s2,
@@ -416,7 +474,7 @@ async fn run_job(s: &Arc<Shared>, job: Job) -> bool {
                     .as_ref()
                     .map(|m| (m.id.to_string(), m.title.clone())),
             );
-            meeting.map(|m| ready_notification(&m))
+            meeting.map(|m| ready_notification(&m, &s2.cfg.data_dir, s2.lib.root()))
         })
         .await;
         if let Ok(Some(notification)) = ready {
@@ -468,7 +526,7 @@ fn reconcile(s: &Shared, old: &Job, success: bool) -> Result<Reconciled> {
         Err(e) => return Err(e),
     };
     if current.state == JobState::Done {
-        lock(&WAITING).remove(&old.id);
+        lock(&s.waiting).remove(&old.id);
         return Ok(Reconciled::Done);
     }
     // Another worker may have won the lease between selection and spawn.
@@ -479,18 +537,27 @@ fn reconcile(s: &Shared, old: &Job, success: bool) -> Result<Reconciled> {
         // A worker that exits cleanly without completing the job left it
         // waiting on purpose: no attempt is spent, and it is offered again
         // after a delay instead of right away.
-        lock(&WAITING).insert(old.id.clone(), Instant::now() + s.cfg.retry_backoff);
+        lock(&s.waiting).insert(old.id.clone(), Instant::now() + s.cfg.retry_backoff);
         return Ok(Reconciled::Waiting);
     }
     if current.lease.is_some() {
-        // The child crashed holding the lease. Taking the dead lease over
-        // counts the attempt (and fails the job once none are left).
-        if let Some(lease) = queue.claim(&s.lib, &old.id, s.probe.as_ref())? {
-            lease.release(&s.lib)?;
-            s.lib.write(|tx| {
-                queue.set_state(tx, &old.id, JobState::Failed, Some("worker crashed".into()))
-            })?;
+        if matches!(current.state, JobState::Running | JobState::Analyzed)
+            && !s
+                .lib
+                .write(|tx| queue.fail_crashed_holder(tx, &current, s.probe.as_ref()))?
+        {
+            return Ok(match queue.get(&old.id) {
+                Ok(job) if job.state == JobState::Done => Reconciled::Done,
+                _ => Reconciled::Waiting,
+            });
         }
+    } else if current.state == JobState::Queued
+        && current.attempts == 0
+        && current.updated_at != old.updated_at
+    {
+        // A claim always leaves Queued, so the run restarted the job on
+        // purpose (an automatic deletion's restarted save): no crash.
+        return Ok(Reconciled::Waiting);
     } else if current.updated_at == old.updated_at || current.state != JobState::Failed {
         // The child crashed before claiming (plain claims count nothing) or
         // after releasing the job unfinished: either way the crash consumes
@@ -508,32 +575,12 @@ fn reconcile(s: &Shared, old: &Job, success: bool) -> Result<Reconciled> {
     Ok(Reconciled::Failed)
 }
 
-/// The saved (done) meeting of recording `session_id`, from one scan of the
-/// library. Unreadable or unrelated meetings are skipped: they never hide
-/// the saved one.
+/// The saved meeting proved by this profile's capture or final job.
 fn saved_meeting(s: &Shared, session_id: &str) -> Option<schema::Meeting> {
-    let source_id = format!("recording:{session_id}");
-    let dirs = match s.lib.list_meeting_dirs() {
-        Ok(dirs) => dirs,
-        Err(e) => {
-            tracing::warn!(
-                "listing meetings for a saved recording failed: {}",
-                e.code()
-            );
-            return None;
-        }
-    };
-    dirs.iter()
-        .find_map(|dir| match s.lib.load_meeting_at(dir) {
-            Ok(m) => (m.source == schema::Source::Recording
-                && m.source_id.as_deref() == Some(&source_id)
-                && m.processing.status == schema::ProcessingStatus::Done)
-                .then_some(m),
-            Err(e) => {
-                tracing::debug!(code = e.code(), "skipping an unreadable meeting");
-                None
-            }
-        })
+    broscribe_core::lifecycle::session_meetings(&s.lib, &s.cfg.journal_root(), session_id)
+        .ok()?
+        .into_iter()
+        .find(|meeting| meeting.processing.status == schema::ProcessingStatus::Done)
 }
 
 /// The speakers of `meeting` still waiting for a name, as the meeting shows
@@ -549,7 +596,11 @@ fn speakers_needing_name(meeting: &schema::Meeting) -> usize {
 /// "Final transcript ready" for the meeting final job `job` saved. The
 /// meeting's title goes in the body only, in the curly quotes user-supplied
 /// text gets inside a sentence.
-fn ready_notification(meeting: &schema::Meeting) -> NotificationRequest {
+fn ready_notification(
+    meeting: &schema::Meeting,
+    data: &Path,
+    library: &Path,
+) -> NotificationRequest {
     let title = meeting
         .title
         .as_deref()
@@ -562,7 +613,7 @@ fn ready_notification(meeting: &schema::Meeting) -> NotificationRequest {
         n => format!("{n} speakers in “{title}” need a name."),
     };
     NotificationRequest {
-        id: format!("final-{}", meeting.id),
+        id: NotificationRequest::final_transcript_id(data, library, &meeting.id),
         title: broscribe_platform_native::NativePlatform::notification_title(
             "Final Transcript Ready",
             "Final transcript ready",
@@ -577,6 +628,7 @@ pub(crate) fn pending(shared: &Shared) -> Result<Vec<JobId>> {
     Ok(Queue::open(shared.lib.root())?
         .jobs()?
         .into_iter()
+        .filter(|job| shared.lib.can_run_job(job))
         .filter(|job| job.is_claimable() && job.attempts < shared.cfg.max_attempts)
         .map(|job| job.id)
         .collect())
@@ -634,6 +686,69 @@ mod tests {
         daemon_with(tmp, crate::WorkerCommand::new("/bin/false"))
     }
 
+    #[test]
+    fn scan_cannot_fail_a_job_completed_after_the_snapshot() {
+        use broscribe_platform::ProcessProbe;
+
+        #[derive(Default)]
+        struct ScanProbe(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+        impl ProcessProbe for ScanProbe {
+            fn is_alive(&self, pid: u32) -> bool {
+                if let Some(complete) = lock(&self.0).take() {
+                    complete();
+                }
+                pid == self.current_pid()
+            }
+            fn current_pid(&self) -> u32 {
+                std::process::id()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemon = daemon(tmp.path());
+        let probe = Arc::new(ScanProbe::default());
+        let shared = Arc::get_mut(&mut daemon.shared).unwrap();
+        shared.cfg.max_attempts = 1;
+        shared.cfg.retry_backoff = Duration::ZERO;
+        shared.probe = probe.clone();
+        let lib = &shared.lib;
+        let queue = Queue::open(lib.root()).unwrap();
+        let enqueue = |key| {
+            lib.write(|tx| queue.enqueue(tx, "synthetic", key, serde_json::json!({})))
+                .unwrap()
+        };
+        let id = enqueue("late-completion");
+        let lease = queue.claim(lib, &id, &*probe).unwrap().unwrap();
+        lease.fail(lib, "first attempt").unwrap();
+        lease.release(lib).unwrap();
+        queue
+            .claim(lib, &id, &*probe)
+            .unwrap()
+            .unwrap()
+            .release(lib)
+            .unwrap();
+        // Inspecting a different job's lease happens after the snapshot.
+        let _other = queue
+            .claim(lib, &enqueue("other"), &*probe)
+            .unwrap()
+            .unwrap();
+        let (worker_lib, worker_queue, worker_id) = (lib.clone(), queue.clone(), id.clone());
+        *lock(&probe.0) = Some(Box::new(move || {
+            let worker = FakeProcessProbe::new(std::process::id());
+            let lease = worker_queue
+                .claim(&worker_lib, &worker_id, &worker)
+                .unwrap()
+                .unwrap();
+            lease
+                .commit(&worker_lib, JobState::Done, |_, _| Ok(()))
+                .unwrap();
+            lease.release(&worker_lib).unwrap();
+        }));
+
+        next(shared).unwrap();
+        assert_eq!(queue.get(&id).unwrap().state, JobState::Done);
+    }
+
     #[tokio::test]
     async fn stopped_recording_waits_until_its_job_is_reserved() {
         use broscribe_ipc::{Call, Request};
@@ -650,8 +765,17 @@ mod tests {
         let lib = &d.shared.lib;
         let queue = Queue::open(lib.root()).unwrap();
         let session = "synthetic-session";
-        lib.write(|tx| queue.enqueue(tx, RECORD_FINAL_KIND, session, serde_json::json!({})))
-            .unwrap();
+        lib.write(|tx| {
+            queue.enqueue(
+                tx,
+                RECORD_FINAL_KIND,
+                session,
+                serde_json::json!({
+                    "session_id": session, "journal_dir": d.shared.cfg.journal_root().join(session),
+                }),
+            )
+        })
+        .unwrap();
 
         let scan = next(&d.shared).unwrap();
         assert_eq!(
@@ -723,11 +847,47 @@ mod tests {
                     tx,
                     RECORD_FINAL_KIND,
                     session,
-                    serde_json::json!({ "session_id": session }),
+                    serde_json::json!({ "session_id": session,
+                        "journal_dir": daemon.shared.cfg.journal_root().join(session) }),
                 )
             })
             .unwrap();
+        std::fs::write(
+            queue
+                .job_dir(&id)
+                .join(broscribe_core::lifecycle::RECORD_MEETING_ID_FILE),
+            meeting.id.as_str(),
+        )
+        .unwrap();
+        // The record job's publication makes its folder the meeting's.
+        broscribe_core::ledger::Store::library(lib.root())
+            .adopt(session, &meeting.id)
+            .unwrap();
         (id, meeting)
+    }
+
+    #[test]
+    fn queue_scan_leaves_removal_pending_after_the_holder_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = daemon(tmp.path());
+        let s = &d.shared;
+        let (job, meeting) = saved_recording(&d, "s-synthetic-wait");
+        let q = Queue::open(s.lib.root()).unwrap();
+        let live = q.claim(&s.lib, &job, s.probe.as_ref()).unwrap().unwrap();
+        let opts = broscribe_core::lifecycle::DeleteOptions {
+            journal_root: s.cfg.journal_root(),
+            cache_dir: Some(s.cfg.cache_dir.clone()),
+        };
+        let report =
+            broscribe_core::lifecycle::delete_meeting(&s.lib, s.probe.as_ref(), &opts, &meeting.id)
+                .unwrap();
+        assert!(report.pending.is_some());
+        next(s).unwrap();
+        assert!(s.lib.meeting_exists(&meeting.id).unwrap());
+        live.commit(&s.lib, JobState::Done, |_, _| Ok(())).unwrap();
+        live.release(&s.lib).unwrap();
+        next(s).unwrap();
+        assert!(s.lib.meeting_exists(&meeting.id).unwrap());
     }
 
     /// The job progress events published for job `id`, as `(phase,
@@ -761,7 +921,14 @@ mod tests {
             })
             .unwrap();
         for phase in ["started", "progress", "failed"] {
-            progress(&daemon.shared, &queue.get(&id).unwrap(), phase, None, None);
+            progress(
+                &daemon.shared,
+                &queue.get(&id).unwrap(),
+                phase,
+                None,
+                None,
+                None,
+            );
             let event = events.try_next().unwrap();
             let Event::JobProgress(job) = event else {
                 panic!("expected job progress")
@@ -779,7 +946,11 @@ mod tests {
         let _subscriber = daemon.subscribe();
         let (_, meeting) = saved_recording(&daemon, "synthetic");
         let saved = saved_meeting(&daemon.shared, "synthetic").unwrap();
-        let notification = ready_notification(&saved);
+        let notification = ready_notification(
+            &saved,
+            &daemon.shared.cfg.data_dir,
+            daemon.shared.lib.root(),
+        );
         assert!(notification.actions.is_empty());
         assert_eq!(
             notification.meeting_id.as_deref(),
@@ -838,7 +1009,11 @@ mod tests {
         title: Option<&str>,
         speakers: &[fn(&mut schema::Speaker)],
     ) -> NotificationRequest {
-        ready_notification(&meeting_with(title, speakers))
+        ready_notification(
+            &meeting_with(title, speakers),
+            Path::new("data"),
+            Path::new("library"),
+        )
     }
 
     fn sid(n: u32) -> broscribe_core::SpeakerId {
@@ -912,7 +1087,8 @@ mod tests {
             );
             assert!(notification.actions.is_empty());
             assert_eq!(notification.meeting_id.as_deref(), Some("m-0000aa"));
-            assert_eq!(notification.id, "final-m-0000aa");
+            assert!(notification.id.starts_with("final-"));
+            assert!(notification.id.ends_with("-m-0000aa"));
         }
     }
 
@@ -972,7 +1148,7 @@ mod tests {
                 [sid(2)],
                 schema::GroupOrigin::User,
             ));
-            ready_notification(&meeting).body
+            ready_notification(&meeting, Path::new("data"), Path::new("library")).body
         };
         assert_eq!(
             grouped(&[unnamed, unnamed, unnamed]),
@@ -1057,6 +1233,36 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// Fable low 2: a run whose job failed for good and was restarted in
+    /// the same process (an automatic deletion) exits with failure; the
+    /// restarted job spends no attempt and is not called a crash.
+    #[tokio::test]
+    async fn r78_a_job_restarted_by_its_own_run_is_no_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = daemon(tmp.path());
+        let lib = &daemon.shared.lib;
+        let queue = Queue::open(lib.root()).unwrap();
+        let id = lib
+            .write(|tx| queue.enqueue(tx, "synthetic", "restarted", serde_json::json!({})))
+            .unwrap();
+        let old = queue.get(&id).unwrap();
+        let child = FakeProcessProbe::new(4242);
+        let lease = queue.claim(lib, &id, &child).unwrap().unwrap();
+        lease.fail(lib, "synthetic failure").unwrap();
+        lease.release(lib).unwrap();
+        lib.write(|tx| queue.enqueue(tx, "synthetic", "restarted", serde_json::json!({})))
+            .unwrap();
+        assert_eq!(
+            reconcile(&daemon.shared, &old, false).unwrap(),
+            Reconciled::Waiting
+        );
+        let job = queue.get(&id).unwrap();
+        assert_eq!(
+            (job.state, job.attempts, job.error),
+            (JobState::Queued, 0, None)
+        );
     }
 
     #[tokio::test]
@@ -1273,7 +1479,9 @@ mod tests {
         let lib = &daemon.shared.lib;
         let probe = daemon.shared.probe.as_ref();
         let queue = Queue::open(lib.root()).unwrap();
-        let enqueue_final = |session: &str, input: serde_json::Value| {
+        let enqueue_final = |session: &str, mut input: serde_json::Value| {
+            input["journal_dir"] =
+                serde_json::json!(daemon.shared.cfg.journal_root().join(session));
             lib.write(|tx| queue.enqueue(tx, RECORD_FINAL_KIND, session, input))
                 .unwrap()
         };
@@ -1337,7 +1545,10 @@ mod tests {
                     tx,
                     RECORD_FINAL_KIND,
                     session,
-                    serde_json::json!({ "session_id": session }),
+                    serde_json::json!({
+                        "session_id": session,
+                        "journal_dir": daemon.shared.cfg.journal_root().join(session),
+                    }),
                 )
             })
             .unwrap();
@@ -1388,5 +1599,42 @@ mod tests {
             ]
         );
         assert_eq!(queue.get(&id).unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_backoffs_are_scoped_per_daemon_and_pruned_when_expired() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let daemon_a = daemon(tmp_a.path());
+        let daemon_b = daemon(tmp_b.path());
+        let queue_a = Queue::open(daemon_a.shared.lib.root()).unwrap();
+        let queue_b = Queue::open(daemon_b.shared.lib.root()).unwrap();
+        let id_a = daemon_a
+            .shared
+            .lib
+            .write(|tx| queue_a.enqueue(tx, "synthetic", "same-key", serde_json::json!({})))
+            .unwrap();
+        let id_b = daemon_b
+            .shared
+            .lib
+            .write(|tx| queue_b.enqueue(tx, "synthetic", "same-key", serde_json::json!({})))
+            .unwrap();
+        assert_eq!(id_a, id_b);
+
+        let stale_id = JobId::for_key("synthetic", "deleted-job");
+        {
+            let mut waiting = lock(&daemon_a.shared.waiting);
+            waiting.insert(id_a.clone(), Instant::now() + Duration::from_secs(60));
+            waiting.insert(stale_id.clone(), Instant::now() - Duration::from_secs(1));
+        }
+
+        let scan_a = next(&daemon_a.shared).unwrap();
+        assert_eq!((scan_a.waiting, scan_a.deferred), (0, 1));
+        assert!(scan_a.job.is_none());
+        assert!(!lock(&daemon_a.shared.waiting).contains_key(&stale_id));
+
+        let scan_b = next(&daemon_b.shared).unwrap();
+        assert_eq!(scan_b.job.map(|j| j.id), Some(id_b));
+        assert_eq!((scan_b.waiting, scan_b.deferred), (1, 0));
     }
 }

@@ -13,8 +13,8 @@ gpui::actions!(startup, [RetryStartup, QuitFailedStartup]);
 gpui::actions!(transient, [CancelTransient]);
 
 const TRANSIENT_EDITORS: &str =
-    "MeetingView || (SetupAssistant && !Select && !List && !PopupMenu) || RecordingTitleEditor";
-const CANCELABLE_SURFACE: &str = "Dialog || PopoverContent || PopupMenu || Select || MeetingView || SetupAssistant || RecordingTitleEditor || PersonEditor || PersonPicker";
+    "MeetingView || (SetupAssistant && !Select && !List && !KitMenu) || RecordingTitleEditor";
+const CANCELABLE_SURFACE: &str = "Dialog || PopoverContent || KitMenu || Select || MeetingView || SetupAssistant || RecordingTitleEditor || PersonEditor || PersonPicker";
 
 pub(super) fn bind_startup_error(cx: &mut App) {
     cx.bind_keys([
@@ -32,19 +32,34 @@ pub(crate) struct Shortcut {
 }
 
 impl Shortcut {
-    pub fn binding(self, cx: &App) -> gpui::Result<KeyBinding> {
-        let context = self
-            .context
+    pub fn binding(&self, cx: &App) -> gpui::Result<KeyBinding> {
+        self.binding_for(self.action.boxed_clone(), self.context, cx)
+    }
+
+    fn binding_for(
+        &self,
+        action: Box<dyn Action>,
+        context: Option<&str>,
+        cx: &App,
+    ) -> gpui::Result<KeyBinding> {
+        let context = context
             .map(|context| KeyBindingContextPredicate::parse(context).map(Rc::new))
             .transpose()?;
         Ok(KeyBinding::load(
-            self.keys,
-            self.action,
-            context,
-            false,
-            None,
-            cx,
+            self.keys, action, context, false, None, cx,
         )?)
+    }
+
+    pub(crate) fn keystroke(&self, cx: &App) -> Option<gpui::Keystroke> {
+        use gpui::AsKeystroke as _;
+        Some(
+            self.binding(cx)
+                .ok()?
+                .keystrokes()
+                .first()?
+                .as_keystroke()
+                .clone(),
+        )
     }
 }
 
@@ -87,8 +102,8 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         ("Hide other apps", HideOtherApps, mac.then_some("alt-cmd-h"), None),
         ("Enter or exit full screen", ToggleFullScreen, mac.then_some("ctrl-cmd-f"), main),
         ("Show or hide the sidebar", ToggleSidebar, Some(if mac { "ctrl-cmd-s" } else { "f9" }), main),
-        ("Larger text", LargerText, Some("secondary-="), None),
         ("Larger text", LargerText, Some("secondary-+"), None),
+        ("Larger text", LargerText, Some("secondary-="), None),
         ("Smaller text", SmallerText, Some("secondary--"), None),
         ("Standard text size", StandardTextSize, Some("secondary-0"), None),
         ("Keyboard shortcuts", KeyboardShortcuts, Some("secondary-/"), None),
@@ -100,15 +115,17 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         ("Start recording", BeginRecording, Some("secondary-shift-r"), None),
         ("Pause or resume recording", PauseOrResumeRecording, Some("secondary-shift-p"), None),
         ("Add bookmark", AddBookmark, Some("secondary-d"), None),
-        ("Show recording controls", ShowRecordingControls, Some(if mac { "alt-cmd-r" } else { "secondary-shift-k" }), None),
+        ("Add note", AddRecordingNote, Some("secondary-shift-n"), None),
+        ("Show recording window", ShowRecordingControls, Some(if mac { "alt-cmd-r" } else { "secondary-shift-k" }), None),
     );
     group!("Go and find";
         ("Back", NavigateBack, Some(if mac { "secondary-[" } else { "alt-left" }), outside_input),
         ("Forward", NavigateForward, Some(if mac { "secondary-]" } else { "alt-right" }), outside_input),
-        ("Library", ShowLibrary, Some("secondary-1"), None),
-        ("Review queue", ShowReviewQueue, Some("secondary-2"), None),
+        ("Today", ShowToday, Some("secondary-1"), None),
+        ("Meetings", ShowLibrary, Some("secondary-2"), None),
         ("People", ShowPeople, Some("secondary-3"), None),
-        ("Search meetings", SearchMeetings, Some(if mac { "alt-cmd-f" } else { "secondary-e" }), None),
+        ("Review", ShowReviewQueue, Some("secondary-4"), None),
+        ("Search BroScribe", SearchMeetings, Some(if mac { "alt-cmd-f" } else { "secondary-e" }), None),
         ("Find in this view", FindInView, Some("secondary-f"), main),
         ("Find next", FindNext, Some("secondary-g"), main),
         ("Find previous", FindPrevious, Some("secondary-shift-g"), main),
@@ -116,12 +133,10 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         ("Find previous", FindPrevious, (!mac).then_some("shift-f3"), main),
         ("Import recordings", ImportRecordings, Some("secondary-o"), None),
     );
-    let windows = host == HostPlatform::Windows;
     group!("Edit";
         ("Undo", Undo, Some("secondary-z"), None),
-        ("Redo", Redo, (!mac && !windows).then_some("secondary-y"), None),
         ("Redo", Redo, Some("secondary-shift-z"), None),
-        ("Redo", Redo, windows.then_some("secondary-y"), None),
+        ("Redo", Redo, (!mac).then_some("secondary-y"), None),
         ("Cut", Cut, Some("secondary-x"), None),
         ("Copy", Copy, Some("secondary-c"), None),
         ("Paste", Paste, Some("secondary-v"), None),
@@ -131,9 +146,12 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         ("Play or pause meeting", ToggleMeetingPlaybackShortcut, Some("space"), Some("MeetingView && !Input && !MeetingControls && !SpeakerList")),
         ("Back 15 seconds", BackFifteenSecondsShortcut, Some("shift-left"), playback),
         ("Forward 15 seconds", ForwardFifteenSecondsShortcut, Some("shift-right"), playback),
-        ("Next meeting tab", NextMeetingTab, Some("ctrl-tab"), Some("MeetingView")),
-        ("Previous meeting tab", PreviousMeetingTab, Some("ctrl-shift-tab"), Some("MeetingView")),
-        ("Rename meeting", RenameMeeting, (!mac).then_some("f2"), outside_input),
+        ("Next meeting section", NextMeetingTab, Some("ctrl-tab"), Some("MeetingView")),
+        ("Previous meeting section", PreviousMeetingTab, Some("ctrl-shift-tab"), Some("MeetingView")),
+        ("Export meeting", ExportMeeting, Some(if host == HostPlatform::Linux { "ctrl-shift-x" } else { "secondary-shift-e" }), Some("MeetingView && !Input")),
+        ("Previous meeting", PreviousMeeting, Some(if mac { "alt-cmd-up" } else { "alt-up" }), Some("MeetingView && !Input")),
+        ("Next meeting", NextMeeting, Some(if mac { "alt-cmd-down" } else { "alt-down" }), Some("MeetingView && !Input")),
+        ("Rename meeting", RenameMeeting, Some("f2"), Some("(BroScribeMain || LibraryList) && !Input")),
         ("Delete meeting", DeleteMeeting, Some(if mac { "secondary-backspace" } else { "delete" }), delete_meeting),
     );
     group!("Transcript";
@@ -145,8 +163,8 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
         ("Remove focused tag", RemoveMeetingTag, Some("delete"), Some("MeetingTag")),
     );
     group!("Lists";
-        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("shift-f10"), Some("LibraryList || PeopleList || Transcript || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
-        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("menu"), Some("LibraryList || PeopleList || Transcript || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
+        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("shift-f10"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
+        ("Open row menu", super::kit::OpenRowMenu, (!mac).then_some("menu"), Some("LibraryList || PeopleList || Transcript || KitRowMenuButton || (SpeakerList && !Input) || (ReviewQueue && !Input)")),
     );
     use crate::views::people::{
         CancelPersonEdit, ForgetSelectedPerson, KeepEditingPerson, SavePerson,
@@ -188,10 +206,20 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
 /// Installs the same bindings that the native menus, popup menu, tooltip
 /// actions and the Keyboard shortcuts dialog use.
 pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
-    key_bindings_for(
-        broscribe_platform_native::NativePlatform::host_platform(),
-        cx,
-    )
+    let host = broscribe_platform_native::NativePlatform::host_platform();
+    let mut bindings = key_bindings_for(host, cx);
+    if has_global_menu_bar(host) {
+        for shortcut in shortcuts(host) {
+            if let Some(action) = catalog_key_binding(shortcut.action.as_ref())
+                // This context is only used to advertise AppKit equivalents.
+                // The normal key bindings continue to handle GPUI keystrokes.
+                && let Ok(binding) = shortcut.binding_for(action, Some("BroScribeNativeMenu"), cx)
+            {
+                bindings.push(binding);
+            }
+        }
+    }
+    bindings
 }
 
 pub(crate) fn key_bindings_for(host: HostPlatform, cx: &App) -> Vec<KeyBinding> {
@@ -218,6 +246,18 @@ mod tests {
         (HostPlatform::Windows, OperatingSystem::Windows),
         (HostPlatform::Linux, OperatingSystem::Linux),
     ];
+
+    #[test]
+    fn stop_and_save_has_no_shortcut_on_any_platform() {
+        for (host, _) in PLATFORMS {
+            assert!(
+                shortcuts(host)
+                    .iter()
+                    .all(|row| !row.action.partial_eq(&StopAndSaveRecording)),
+                "{host:?} binds Stop and save"
+            );
+        }
+    }
 
     #[test]
     fn playback_keys_do_not_become_native_menu_equivalents() {
@@ -252,6 +292,20 @@ mod tests {
     }
 
     #[test]
+    fn r21_neon_linux_export_avoids_the_ibus_emoji_shortcut() {
+        let linux = shortcuts(HostPlatform::Linux);
+        let export = linux
+            .iter()
+            .find(|row| row.action.partial_eq(&ExportMeeting))
+            .unwrap();
+        let os = OperatingSystem::Linux;
+        assert_ne!(
+            Keystroke::parse_with_os(export.keys, os).unwrap(),
+            Keystroke::parse_with_os("ctrl-shift-e", os).unwrap(),
+        );
+    }
+
+    #[test]
     fn keymap_has_no_collisions() {
         for (host, os) in PLATFORMS {
             let mut seen = HashMap::new();
@@ -273,12 +327,11 @@ mod tests {
                     "ctrl-escape",
                     "ctrl-shift-escape",
                     "ctrl-shift-u",
-                    "ctrl-shift-e",
-                    "ctrl-shift-s",
                 ]
             };
             let reserved: Vec<_> = reserved
                 .iter()
+                .chain((host == HostPlatform::Linux).then_some(&"ctrl-shift-e"))
                 .map(|key| Keystroke::parse_with_os(key, os).unwrap())
                 .collect();
             for row in shortcuts(host) {
@@ -383,12 +436,14 @@ mod tests {
         for (host, os) in PLATFORMS {
             let mac = host == HostPlatform::MacOs;
             let expected: &[(&dyn Action, &str)] = &[
-                (&ShowLibrary, "secondary-1"),
-                (&ShowReviewQueue, "secondary-2"),
+                (&ShowToday, "secondary-1"),
+                (&ShowLibrary, "secondary-2"),
                 (&ShowPeople, "secondary-3"),
+                (&ShowReviewQueue, "secondary-4"),
                 (&BeginRecording, "secondary-shift-r"),
                 (&PauseOrResumeRecording, "secondary-shift-p"),
                 (&AddBookmark, "secondary-d"),
+                (&AddRecordingNote, "secondary-shift-n"),
                 (
                     &ShowRecordingControls,
                     if mac { "alt-cmd-r" } else { "ctrl-shift-k" },
@@ -400,6 +455,17 @@ mod tests {
                 (&KeyboardShortcuts, "secondary-/"),
                 (&ImportRecordings, "secondary-o"),
                 (&CloseWindow, "secondary-w"),
+                (
+                    &ExportMeeting,
+                    if host == HostPlatform::Linux {
+                        "ctrl-shift-x"
+                    } else {
+                        "secondary-shift-e"
+                    },
+                ),
+                (&RenameMeeting, "f2"),
+                (&PreviousMeeting, if mac { "alt-cmd-up" } else { "alt-up" }),
+                (&NextMeeting, if mac { "alt-cmd-down" } else { "alt-down" }),
             ];
             let rows = shortcuts(host);
             for (action, chord) in expected {
@@ -411,11 +477,6 @@ mod tests {
                     action.name()
                 );
             }
-            assert!(
-                rows.iter()
-                    .all(|row| !row.action.partial_eq(&StopAndSaveRecording)
-                        && !row.action.partial_eq(&ExportMeeting))
-            );
             assert_eq!(
                 rows.iter()
                     .any(|row| row.action.partial_eq(&ShowMainMenu) && row.keys == "f10"),

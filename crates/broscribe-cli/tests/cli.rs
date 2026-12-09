@@ -8,7 +8,7 @@ use std::time::Duration;
 use broscribe_cli::{Deps, run};
 use broscribe_core::config::{CONFIRM_MAX_CAPTURE_S, CONFIRM_MIN_SPEECH_S, Config};
 use broscribe_core::lock::LibraryLock;
-use broscribe_core::queue::Queue;
+use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, MeetingId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
@@ -19,6 +19,9 @@ use broscribe_platform::fakes::{
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
 use broscribe_platform::{DecoderChain, resolve_paths};
 use serde_json::Value;
+
+#[path = "cli/forget_cleanup.rs"]
+mod forget_cleanup;
 
 /// Writes 16-bit PCM mono WAV at 16 kHz.
 fn write_wav(path: &Path, samples: &[f32]) {
@@ -80,7 +83,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let tmp = tempfile::tempdir_in(broscribe_platform::plain_verbatim(&parent)).unwrap();
         std::fs::create_dir_all(tmp.path().join("in")).unwrap();
         let deps = Deps {
             clock: broscribe_cli::system_clock(),
@@ -182,7 +186,10 @@ impl Fixture {
     }
 
     fn library(&self) -> Library {
-        Library::open_existing(self.lib()).unwrap()
+        Library::open_existing(self.lib())
+            .unwrap()
+            .with_cleanup_profile(&self.data_dir())
+            .with_playback_cache(&broscribe_platform::stable_path(&self.cache_dir()))
     }
 }
 
@@ -571,6 +578,162 @@ fn manifest_reports_a_bad_entry_and_imports_the_rest() {
 }
 
 #[test]
+fn r39_manifest_job_folders_belong_to_individual_entries() {
+    let f = Fixture::new();
+    let path = f.tmp.path().join("manifest.json");
+    let manifest = serde_json::json!({
+        "format": "broscribe-import-manifest",
+        "version": 1,
+        "meetings": [
+            {"source_id": "synthetic-1", "audio_path": f.wav("one.wav")},
+            {"source_id": "synthetic-2", "audio_path": f.phrase_wav("two.wav", 400.0)},
+        ],
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        f.json(&["import", "--manifest", path.to_str().unwrap()])["analyzed"],
+        2
+    );
+    let lib = f.library();
+    // Completion removes the checkpoints, so inspect their recorded owners.
+    use broscribe_core::ledger::{Owner, Store};
+    use broscribe_core::queue::{JobId, MANIFEST_KIND};
+    let expected = ["synthetic-1", "synthetic-2"].map(|key| JobId::for_key(MANIFEST_KIND, key));
+    let store = Store::library(lib.root());
+    let mut jobs = std::collections::BTreeSet::new();
+    for dir in lib.list_meeting_dirs().unwrap() {
+        let meeting = lib.load_meeting_at(&dir).unwrap();
+        let ledger = store.read(&Owner::Meeting(meeting.id)).unwrap().unwrap();
+        let job = ledger
+            .entries
+            .into_iter()
+            .find(|entry| expected.iter().any(|id| entry.path.ends_with(id.as_str())))
+            .unwrap();
+        assert!(jobs.insert(job.path));
+    }
+    assert_eq!(jobs.len(), 2);
+    let dir = lib.list_meeting_dirs().unwrap().pop().unwrap();
+    let meeting = lib.load_meeting_at(&dir).unwrap();
+    let result = f.json(&["delete", meeting.id.as_str(), "--yes"]);
+    assert_eq!(result["state"], "deleted", "{result}");
+    let original = meeting.recording.unwrap().original_path.unwrap();
+    let expected = serde_json::json!([{ "path": original, "reason": "original" }]);
+    assert_eq!(result["left_in_place"], expected, "{result}");
+}
+
+#[test]
+fn r39_delete_confirmation_rejects_a_changed_plan() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f).to_string();
+    let preview = f.json(&["delete", &id, "--dry-run"]);
+    let token = preview["preview_confirmation"]
+        .as_str()
+        .expect("preview digest");
+    let lib = f.library();
+    let meeting = lib.load_meeting(&MeetingId::parse(&id).unwrap()).unwrap();
+    let dir = lib.meeting_dir(&meeting.id).unwrap();
+    let audio = dir.join(meeting.recording.unwrap().path);
+    std::fs::write(&audio, b"replacement recording").unwrap();
+    let refreshed = f.json(&["delete", &id, "--yes", "--expect-preview", token]);
+    assert_eq!(refreshed["preview_changed"], true, "{refreshed}");
+    assert!(dir.join("meeting.json").is_file());
+    assert!(audio.is_file());
+    let token = refreshed["preview_confirmation"].as_str().unwrap();
+    assert_eq!(
+        f.json(&["delete", &id, "--yes", "--expect-preview", token])["state"],
+        "deleted"
+    );
+    assert!(audio.is_file());
+}
+
+#[test]
+fn r39_recording_confirmation_rejects_a_changed_plan() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let m = lib.load_meeting(&id).unwrap();
+    let file = lib
+        .meeting_dir(&id)
+        .unwrap()
+        .join(m.recording.unwrap().path);
+    let original = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"changed").unwrap();
+    let preview = f.json(&["retention", "delete-now", id.as_str(), "--dry-run"]);
+    let fence = preview["recording_fence"].as_str().unwrap();
+    std::fs::write(&file, original).unwrap();
+    let result = f.json(&[
+        "retention",
+        "delete-now",
+        id.as_str(),
+        "--yes",
+        "--expected-recording",
+        fence,
+    ]);
+    assert_eq!(result["preview_changed"], true, "{result}");
+    assert!(file.is_file());
+}
+
+#[test]
+fn unchanged_manifest_replay_keeps_owned_audio_when_retention_becomes_due() {
+    let f = Fixture::new();
+    let path = f.tmp.path().join("manifest.json");
+    let manifest = serde_json::json!({
+        "format": "broscribe-import-manifest",
+        "version": 1,
+        "meetings": [{"source_id": "synthetic-1", "audio_path": f.wav("one.wav")}],
+    });
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+    let mut config = Config::load(&f.data_dir()).unwrap();
+    config.retention = broscribe_core::config::Retention::KeepForever;
+    config.save(&f.data_dir()).unwrap();
+    let args = [
+        "import",
+        "--manifest",
+        path.to_str().unwrap(),
+        "--handling",
+        "copy",
+    ];
+    assert_eq!(f.json(&args)["analyzed"], 1);
+    let lib = f.library();
+    let dir = lib.list_meeting_dirs().unwrap().pop().unwrap();
+    let first = lib.load_meeting_at(&dir).unwrap();
+    let audio = dir.join(&first.recording.as_ref().unwrap().path);
+    assert!(audio.is_file());
+
+    config.retention = broscribe_core::config::Retention::DeleteImmediately {
+        wait_until_named: false,
+    };
+    config.save(&f.data_dir()).unwrap();
+    let replay = f.json(&args);
+    assert_eq!(replay["analyzed"], 0);
+    assert_eq!(replay["existing"], 1);
+    let current = lib.load_meeting_at(&dir).unwrap();
+    assert_eq!(first.segments, current.segments);
+    assert_eq!(first.speakers, current.speakers);
+    assert!(
+        audio.is_file(),
+        "unchanged manifest replay removed owned audio"
+    );
+
+    // A genuinely new publication still follows the newly due policy.
+    let other = f.phrase_wav("two.wav", 400.0);
+    let mut manifest = manifest;
+    manifest["meetings"][0] = serde_json::json!({"source_id": "synthetic-2", "audio_path": other});
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(f.json(&args)["analyzed"], 1);
+    let other = lib
+        .list_meeting_dirs()
+        .unwrap()
+        .into_iter()
+        .find(|p| p != &dir)
+        .unwrap();
+    let recording = lib.load_meeting_at(&other).unwrap().recording.unwrap();
+    assert!(!other.join(recording.path).is_file());
+    assert!(audio.is_file());
+}
+
+#[test]
 fn settings_remove_word_matches_the_saved_term() {
     let f = Fixture::new();
     let file = f.tmp.path().join("words.txt");
@@ -596,6 +759,74 @@ fn settings_remove_word_matches_the_saved_term() {
     assert_eq!(
         f.json(&["settings", "word-list"])["words"],
         serde_json::json!(["Acorn Labs"])
+    );
+}
+
+#[test]
+fn settings_replace_words_saves_the_complete_list_only_over_its_baseline() {
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let (code, help, _) = fixture.run(&["settings", "replace-words", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        help.contains("baseline") && help.contains("--json"),
+        "{help}"
+    );
+    assert_ne!(fixture.run(&["settings", "replace-words"]).0, 0);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let call = |args: &[&str], input: &str| binary_stdin(tmp.path(), tmp.path(), args, input);
+    let edit = |input: Value| {
+        call(
+            &["settings", "replace-words", "--spec-stdin"],
+            &input.to_string(),
+        )
+    };
+    let seed = json!(["Sabiá release", "Acorn Labs"]);
+    assert_eq!(
+        edit(json!({ "baseline": [], "words": seed })),
+        (true, json!({ "words": seed, "changed": true }))
+    );
+    let (ok, listed) = call(&["settings", "word-list"], "");
+    assert!(ok);
+    let baseline = &listed["words"];
+    assert_eq!(baseline, &seed);
+
+    // A separate Settings write leaves this editor's list baseline valid.
+    assert!(call(&["settings", "default-language", "pt-BR"], "").0);
+    let next = json!(["Acorn Release", "Sabiá release", "#Orchard"]);
+    assert_eq!(
+        edit(json!({
+            "baseline": baseline,
+            "words": ["  Acorn Release ", "", "Sabiá release", "Acorn Release", "#Orchard"]
+        })),
+        (true, json!({ "words": next, "changed": true }))
+    );
+    let saved = Config::load(&data).unwrap();
+    assert_eq!(saved.default_language.as_deref(), Some("pt-BR"));
+
+    let (ok, stale) = edit(json!({ "baseline": baseline, "words": [] }));
+    assert!(!ok);
+    assert_eq!(stale["error"]["code"], "word_list_changed", "{stale}");
+    for input in [
+        json!({ "words": [] }),
+        json!({ "baseline": next }),
+        json!({ "baseline": next, "words": ["two\nlines"] }),
+    ] {
+        let (ok, error) = edit(input);
+        assert!(!ok);
+        assert_eq!(error["error"]["code"], "invalid_input", "{error}");
+    }
+    assert_eq!(
+        edit(json!({ "baseline": next, "words": next })),
+        (true, json!({ "words": next, "changed": false }))
+    );
+    assert_eq!(Config::load(&data).unwrap().revision(), saved.revision());
+    assert_eq!(
+        edit(json!({ "baseline": next, "words": [] })),
+        (true, json!({ "words": [], "changed": true }))
     );
 }
 
@@ -756,6 +987,17 @@ fn import_one(f: &Fixture, name: &str) -> String {
 }
 
 #[test]
+fn import_succeeds_with_a_damaged_pending_removal_list() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let list = lib.root().join(broscribe_core::cleanup::PENDING_FILE);
+    std::fs::write(&list, b"damaged list").unwrap();
+    let id = MeetingId::parse(&import_one(&f, "fresh.wav")).unwrap();
+    assert!(lib.meeting_exists(&id).unwrap());
+    assert_eq!(std::fs::read(&list).unwrap(), b"damaged list");
+}
+
+#[test]
 fn queue_work_runs_jobs_with_json_progress_and_status() {
     let f = Fixture::new();
     let id = import_one(&f, "q.wav");
@@ -818,17 +1060,11 @@ fn queue_work_runs_jobs_with_json_progress_and_status() {
     assert_eq!(done, 3, "{out}");
     assert!(events.iter().all(|e| e["event"] != "job_failed"), "{out}");
 
-    let sha = lib
-        .load_meeting(&MeetingId::parse(&id).unwrap())
-        .unwrap()
-        .recording
-        .unwrap()
-        .sha256;
+    let playback = f.json(&["meeting", "prepare-audio", &id]);
+    assert_eq!(playback["ready"], true, "{playback}");
     assert!(
-        f.cache_dir()
-            .join("playback")
-            .join(format!("{sha}.wav"))
-            .is_file()
+        Path::new(playback["cache"].as_str().unwrap()).is_file(),
+        "{playback}"
     );
     // Finished jobs are cleared, except the speaker recheck, which keeps
     // its committed counts for later readers.
@@ -1308,6 +1544,72 @@ fn set_suggest(f: &Fixture, suggest: Option<f32>) {
 }
 
 #[test]
+fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence() {
+    use broscribe_core::ops::{name_speaker, with_index};
+    use broscribe_core::schema::{Centroid, Meeting, Person, ProcessingStatus, Source, Speaker};
+    use broscribe_core::{PersonId, SpeakerId};
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let model = Config::default().profile.speaker_embedding;
+    let person = Person::new(PersonId::parse("p-000001").unwrap(), "Synthetic Lee");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+    let speaker_id = SpeakerId::new(1).unwrap();
+    for n in 1..=5 {
+        let id = MeetingId::parse(&format!("m-{n:06}")).unwrap();
+        let mut meeting = Meeting::new(
+            id.clone(),
+            Source::Import,
+            chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+        );
+        meeting.processing.status = ProcessingStatus::Done;
+        let mut speaker = Speaker::new(speaker_id, "t0");
+        speaker.talk_s = 5.0;
+        let voice = if n <= 2 { [1.0, 0.0] } else { [0.0, 1.0] };
+        speaker.centroid = Some(Centroid::new(&model, &voice, 1));
+        meeting.speakers.push(speaker);
+        with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            name_speaker(
+                tx,
+                index,
+                &id,
+                speaker_id,
+                person.id.as_str(),
+                vec![],
+                &model,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let checks = f.json(&["people", "recheck"]);
+    assert_eq!(checks["compared"], 5);
+    assert_eq!(
+        checks["groups"],
+        serde_json::json!([{
+            "person_id": person.id,
+            "person_name": "Synthetic Lee",
+            "meeting_count": 2,
+            "alert_indices": [0, 1],
+        }])
+    );
+    let alerts = checks["alerts"].as_array().unwrap();
+    assert_eq!(alerts.len(), 2);
+    for (i, alert) in alerts.iter().enumerate() {
+        assert_eq!(alert["decision"]["meeting_id"], format!("m-{:06}", i + 1));
+        assert!(alert["decision"]["revision"].is_string());
+        assert_eq!(alert["talk_s"], 5.0);
+        assert_eq!(alert["score"], 0.0);
+        assert_eq!(alert["reference_recordings"], 4);
+        assert_eq!(alert["recordings_below_floor"], 3);
+        assert_eq!(alert["similarity_floor"].as_f64().unwrap() as f32, 0.35);
+    }
+}
+
+#[test]
 fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
     use broscribe_core::identity::MAX_CONFIRMED;
     use broscribe_core::queue::Queue;
@@ -1376,7 +1678,10 @@ fn both_self_enrollment_paths_cap_confirmed_samples_and_request_rechecking() {
         );
         let queue = Queue::open(lib.root()).unwrap();
         let job = queue
-            .get(&broscribe_core::learning::job_id(&model))
+            .get(&broscribe_core::learning::profile_job_id(
+                &f.library(),
+                &model,
+            ))
             .unwrap();
         assert_eq!(
             broscribe_core::learning::ReidentifyInput::of(&job)
@@ -2138,6 +2443,1367 @@ fn setup_try_preserves_source_with_or_without_saving_a_meeting() {
 }
 
 #[test]
+fn confirmed_repair_reports_completed_scopes_and_kicks_recheck_when_index_changes() {
+    let (code, report, notes) = run_repair_with_pending_deletion();
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["status"], "partly_done", "{report}");
+    let scopes = &report["scopes"];
+    for scope in ["temps", "identity"] {
+        assert_eq!(scopes[scope]["status"], "done", "{report}");
+    }
+    assert_eq!(scopes["temps"]["removed"], 1);
+    assert_eq!(scopes["deletions"]["status"], "done");
+    assert_eq!(scopes["deletions"]["finished"], 0);
+    assert_eq!(scopes["identity"]["samples_removed"], 1);
+    assert_eq!(scopes["identity"]["rechecks_requested"], 1);
+    assert_eq!(scopes["index"]["status"], "preview_changed");
+    assert!(
+        scopes["index"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Meeting files changed")
+    );
+    assert_eq!(report["agent_notified"], false);
+    assert!(notes.contains("rechecked in the background"), "{notes}");
+}
+
+#[test]
+fn r27_discard_legacy_deletion_keeps_journal_and_intent_obligations() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let deleting = lib.root().join(".deleting");
+    let journal = f.data_dir().join("journal");
+    let session = journal.join("s-0000a2");
+    std::fs::create_dir_all(&session).unwrap();
+    let audio = session.join("synthetic.wav");
+    std::fs::write(&audio, b"synthetic audio").unwrap();
+    life::write_discard_intent(&journal, "s-0000a2").unwrap();
+    let intent = life::discard_intent_path(&journal, "s-0000a2").unwrap();
+    std::fs::create_dir_all(&deleting).unwrap();
+    let marker = deleting.join("m-0000a2.json");
+    std::fs::write(
+        &marker,
+        serde_json::json!({
+            "meeting_id": "m-0000a2", "journal_root": journal, "session_id": "s-0000a2",
+            "owns_journal": true, "created_at": broscribe_core::schema::now(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let list = f.json(&["cleanup", "list"]);
+    assert_pending(
+        &serde_json::json!({ "pending": list["pending"][0] }),
+        &session,
+        "legacy",
+    );
+    std::fs::write(&marker, b"damaged marker").unwrap();
+    move_out(&f, &marker);
+    let target = "meeting:m-0000a2";
+    let retry = f.json(&["cleanup", "retry", target]);
+    assert_eq!(retry["state"], "pending");
+    assert_pending(&retry, &session, "legacy");
+    assert!(audio.exists());
+    move_out(&f, &session);
+    let retry = f.json(&["cleanup", "retry", target]);
+    assert_eq!(retry["state"], "pending");
+    assert_pending(&retry, &intent, "legacy");
+    move_out(&f, &intent);
+    assert_eq!(f.json(&["cleanup", "retry", target])["state"], "deleted");
+}
+
+fn list_session_journal(lib: &Library, root: &Path, session: &str, journal: &Path) {
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    Store::journal(root, lib.root())
+        .record(&Owner::Session(session.into()), journal, Kind::Journal)
+        .unwrap();
+}
+
+#[test]
+fn r47_cleanup_retry_confirms_only_the_listed_legacy_discard() {
+    use broscribe_core::cleanup::{self, Doubt, PendingEntry, Target};
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let data_dir = f.data_dir();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let lib = Library::open(f.lib())
+        .unwrap()
+        .with_cleanup_profile(&data_dir);
+    let root = life::journal_root(&data_dir.canonicalize().unwrap());
+    let session = "s-0000a2";
+    let journal = root.join(session);
+    let audio = journal.join("mic/000000.f32");
+    std::fs::create_dir_all(audio.parent().unwrap()).unwrap();
+    std::fs::write(&audio, [0u8; 16]).unwrap();
+    let mark = broscribe_core::ledger::file_mark(&audio).unwrap();
+    let file_id = cleanup::file_identity(&std::fs::File::open(&audio).unwrap()).unwrap();
+    let manifest = serde_json::json!({
+        "version": broscribe_core::lifecycle::SESSION_MANIFEST_VERSION, "session_id": session, "state": "stopped", "owner_pid": 4242,
+        "started_at": "2026-11-02T10:00:00Z",
+        "meta": {"library_root": lib.root().canonicalize().unwrap()},
+        "mic": {"chunks": [{"seq": 0, "owned": true, "mark": mark, "file_id": file_id}]},
+    });
+    std::fs::write(journal.join("session.json"), manifest.to_string()).unwrap();
+    list_session_journal(&lib, &root, session, &journal);
+    let intent = life::discard_intent_path(&root, session).unwrap();
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, serde_json::json!({
+        "session_id": session, "created_at": broscribe_core::schema::now(), "journal_only": true,
+    }).to_string()).unwrap();
+
+    let entry: PendingEntry = serde_json::from_value(serde_json::json!({
+        "target": Target::Session(session.into()), "profile": root,
+        "items": [{"path": journal, "reason": Doubt::ConfirmDiscard}],
+        "advice": cleanup::ADVICE, "at": broscribe_core::schema::now(),
+    }))
+    .unwrap();
+    let entry_token = lib
+        .write(|tx| cleanup::put_pending(tx, &entry))
+        .unwrap()
+        .retry_token();
+    let target = "session:s-0000a2";
+    let retry = ["cleanup", "retry", target, "--expect-entry", &entry_token];
+    let preview = f.json(&retry);
+    assert_eq!(preview["target"], target);
+    let preview = &preview["discard_preview"];
+    // macOS's default temporary directory can use the /var symlink.
+    let expected_audio = audio.canonicalize().unwrap();
+    assert!(preview["files"].as_array().unwrap().iter().any(|file| {
+        Path::new(file.as_str().unwrap()).canonicalize().unwrap() == expected_audio
+    }));
+    assert!(audio.exists());
+    let token = preview["token"].as_str().unwrap();
+    let mut confirm = vec!["--json"];
+    confirm.extend(retry);
+    confirm.extend(["--confirm-discard", token]);
+    std::fs::write(&audio, b"changed synthetic audio").unwrap();
+    let (code, out, err) = f.run(&confirm);
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(format!("{out}{err}").contains("preview_changed"));
+    assert!(audio.exists());
+    std::fs::write(&audio, [0u8; 16]).unwrap();
+    assert_eq!(f.json(&confirm[1..])["state"], "deleted");
+    assert!(!journal.exists());
+}
+
+/// What the one removal left pending (design.md "Deletion and cleanup
+/// invariants"): the items of `v`'s `pending` entry with their reasons,
+/// after checking the matching waiting or recovery instruction.
+fn pending_items(v: &Value) -> Vec<(String, String)> {
+    let entry = &v["pending"];
+    let items = entry["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no pending items: {v}"));
+    let advice = if items
+        .iter()
+        .all(|i| matches!(i["reason"].as_str(), Some("in_use" | "recording_in_use")))
+    {
+        "Try again when it finishes."
+    } else {
+        broscribe_core::cleanup::ADVICE
+    };
+    assert_eq!(entry["advice"], advice, "{v}");
+    items
+        .iter()
+        .map(|i| {
+            (
+                i["path"].as_str().unwrap().to_owned(),
+                i["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `path` with `reason` is among the pending items of `v`.
+fn assert_pending(v: &Value, path: &Path, reason: &str) {
+    let items = pending_items(v);
+    assert!(
+        items
+            .iter()
+            .any(|(p, r)| Path::new(p) == path && r == reason),
+        "{} {reason} not in {items:#?}",
+        path.display()
+    );
+}
+
+/// Moves `path` out of the library, kept beside the test's data: what the
+/// one instruction asks.
+fn move_out(f: &Fixture, path: &Path) {
+    let kept = f.data_dir().parent().unwrap().join("kept-outside");
+    std::fs::create_dir_all(&kept).unwrap();
+    let n = std::fs::read_dir(&kept).unwrap().count();
+    std::fs::rename(path, kept.join(n.to_string())).unwrap();
+}
+
+// ---- R13A: deletion, discard and retention regressions (CLI) ----
+//
+// The round-13 reproductions, kept as written against the public surface:
+// each failed on `redesign/integration-16`.
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// An imported copy of the synthetic conversation; its ID.
+fn copied_meeting(f: &Fixture) -> MeetingId {
+    let v = f.json(&[
+        "import",
+        f.wav("copied.wav").to_str().unwrap(),
+        "--handling",
+        "copy",
+    ]);
+    MeetingId::parse(v["meeting_id"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn r43_deletions_report_legacy_playback_copies() {
+    for recording_only in [false, true] {
+        let f = Fixture::new();
+        let id = copied_meeting(&f);
+        let lib = f.library();
+        let sha = lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+        let cache_dir = f.cache_dir();
+        let file = broscribe_core::ops::playback_cache_path(&cache_dir, &sha);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        write_wav(&file, &sine(250.0, 0.5, 0.1));
+        let original = std::fs::read(&file).unwrap();
+        assert!(
+            broscribe_core::ops::ready_playback_cache(&lib, &cache_dir, &id, &sha)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut command = if recording_only {
+            vec!["retention", "delete-now", id.as_str(), "--dry-run"]
+        } else {
+            vec!["delete", id.as_str(), "--dry-run"]
+        };
+        let preview = f.json(&command);
+        command.pop();
+        command.push("--yes");
+        let result = f.json(&command);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        if recording_only {
+            assert_eq!(result["deleted"], true);
+        } else {
+            assert_eq!(result["state"], "deleted");
+        }
+        assert!(
+            result["left_in_place_details"]
+                .as_str()
+                .is_some_and(|details| details.contains(file.to_str().unwrap()))
+        );
+        let expected = serde_json::json!({ "path": file, "reason": "unlisted" });
+        for reply in [preview, result] {
+            let left = reply["left_in_place"].as_array().unwrap();
+            assert!(left.contains(&expected), "{reply}");
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r43_prepare_audio_restarts_a_retained_completed_job() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let queue = Queue::open(lib.root()).unwrap();
+    let prepare = || f.json(&["meeting", "prepare-audio", id.as_str()]);
+    let first = prepare();
+    let job = first["job_id"].as_str().unwrap().parse().unwrap();
+    let file = Path::new(first["cache"].as_str().unwrap());
+
+    // The worker must keep this completed job because a meeting uses its staged audio.
+    let staged = queue.job_dir(&job).join("audio.wav");
+    let mut dependent = lib.load_meeting(&id).unwrap();
+    dependent.id = "m-030aac".parse().unwrap();
+    let reference = dependent.recording.as_mut().unwrap();
+    std::fs::copy(lib.meeting_dir(&id).unwrap().join(&reference.path), &staged).unwrap();
+    reference.handling = broscribe_core::schema::Handling::Reference;
+    reference.path = staged.clone();
+    lib.write(|tx| {
+        tx.create_meeting_dir(&dependent)?;
+        tx.save_meeting(&dependent)
+    })
+    .unwrap();
+
+    f.json(&["queue", "work"]);
+    assert_eq!(prepare()["ready"], true);
+    assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
+
+    write_wav(file, &sine(440.0, 1.0, 0.1));
+    let replacement = std::fs::read(file).unwrap();
+    let retry = prepare();
+    assert_eq!(retry["ready"], false);
+    assert_eq!(retry["job_id"], first["job_id"]);
+    assert_eq!(queue.get(&job).unwrap().state, JobState::Queued);
+    f.json(&["queue", "work"]);
+    let ready = prepare();
+    assert_eq!(ready["ready"], true);
+    assert_ne!(ready["cache"], first["cache"]);
+    assert_eq!(std::fs::read(file).unwrap(), replacement);
+    assert!(staged.is_file());
+}
+
+/// A finished import job of the meeting's recording with a staged copy left
+/// in its folder: the job and the copy.
+#[cfg(unix)]
+fn finished_job_with_copy(f: &Fixture, id: &MeetingId) -> (broscribe_core::queue::JobId, PathBuf) {
+    let lib = f.library();
+    let sha = lib.load_meeting(id).unwrap().recording.unwrap().sha256;
+    let q = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| q.enqueue(tx, "import", &sha, serde_json::json!({ "sha256": sha })))
+        .unwrap();
+    let lease = q
+        .claim(&lib, &job, f.deps.process.as_ref())
+        .unwrap()
+        .unwrap();
+    lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+    lease.release(&lib).unwrap();
+    let audio = q.job_dir(&job).join("audio.wav");
+    std::fs::write(&audio, [1, 2, 3]).unwrap();
+    lib.write(|tx| q.record_owned_file(tx, &job, &audio))
+        .unwrap();
+    (job, audio)
+}
+
+/// R13A-2: a finished job folder that cannot be read when the delete is
+/// confirmed may hold the recording's staged copy; the delete is pending on
+/// it and changes nothing (it used to answer `deleted` and leave the copy).
+/// Readable again, the delete removes it.
+#[test]
+#[cfg(unix)]
+fn deleting_with_an_unreadable_finished_job_is_pending_and_changes_nothing() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let lib = f.library();
+    let job_dir = Queue::open(lib.root()).unwrap().job_dir(&job);
+    let preview = f.json(&["delete", id.as_str(), "--dry-run"]);
+    assert_eq!(preview["state"], "planned");
+    chmod(&job_dir, 0o000);
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    chmod(&job_dir, 0o700);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &job_dir, "unreadable");
+    assert!(lib.meeting_exists(&id).unwrap());
+    assert!(audio.is_file());
+
+    let done = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(done["state"], "deleted", "{done}");
+    assert!(!audio.exists());
+    assert!(!broscribe_core::lifecycle::meeting_deleted(&lib, &id));
+}
+
+/// R13A-1: a deletion stopped by a staged copy it could not remove stays
+/// pending (never `deleted`); the job folder is then reused under a live
+/// lease: Try again is pending on the folder in use and leaves the copy;
+/// once the reused job settles, Try again removes it and finishes.
+#[test]
+#[cfg(unix)]
+fn try_again_waits_while_a_reused_job_holds_the_staged_copy() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let job_dir = q.job_dir(&job);
+    // Readable, so the plan proves it; its copy cannot be removed.
+    chmod(&job_dir, 0o500);
+    let first = f.json(&["delete", id.as_str(), "--yes"]);
+    chmod(&job_dir, 0o700);
+    assert_eq!(first["state"], "cleanup_pending", "{first}");
+    assert_pending(&first, &audio, "not_removed");
+    assert!(life::meeting_deleted(&lib, &id) && audio.exists());
+    assert!(
+        lib.meeting_exists(&id).unwrap(),
+        "stopped before the folder"
+    );
+    let activity = f.json(&["activity"]);
+    let command = activity["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == format!("cleanup-meeting:{id}"))
+        .unwrap()["actions"][0]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect::<Vec<_>>();
+
+    let sha = q.get(&job).unwrap().key;
+    lib.write(|tx| q.restart_finished(tx, "import", &sha, serde_json::json!({ "sha256": sha })))
+        .unwrap();
+    let live = q
+        .claim(&lib, &job, f.deps.process.as_ref())
+        .unwrap()
+        .unwrap();
+    let target = format!("meeting:{id}");
+    let v = f.json(&["cleanup", "retry", &target]);
+    assert_eq!(v["state"], "pending", "{v}");
+    assert_pending(&v, &job_dir, "in_use");
+    let (_, refused) = json_fail(&f, &["cleanup", "dismiss", &target]);
+    assert_eq!(
+        refused["error"]["code"], "cleanup_cannot_dismiss",
+        "{refused}"
+    );
+    assert!(audio.is_file(), "the reused folder is left alone");
+
+    live.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+    live.release(&lib).unwrap();
+    let (_, stale) = json_fail(&f, &command);
+    assert_eq!(stale["error"]["code"], "cleanup_not_pending", "{stale}");
+    assert!(lib.meeting_exists(&id).unwrap() && audio.is_file());
+    let v = f.json(&["cleanup", "retry", &target]);
+    assert_eq!(v["state"], "deleted", "{v}");
+    assert!(!life::meeting_deleted(&lib, &id));
+    assert!(!audio.exists());
+    assert!(!lib.meeting_exists(&id).unwrap());
+}
+
+/// A recording meeting of synthetic session `session`: the copied import
+/// turned into one (its audio stays the copy's).
+#[cfg(unix)]
+fn recording_meeting(
+    f: &Fixture,
+    session: &str,
+    status: broscribe_core::schema::ProcessingStatus,
+) -> MeetingId {
+    use broscribe_core::schema::Source;
+    let id = copied_meeting(f);
+    f.library()
+        .write(|tx| {
+            tx.update_meeting(&id, |m| {
+                m.source = Source::Recording;
+                m.source_id = Some(format!("recording:{session}"));
+                m.processing.status = status;
+                Ok(())
+            })
+        })
+        .unwrap();
+    id
+}
+
+#[test]
+#[cfg(unix)]
+fn r27_discard_pending_request_cannot_be_dismissed() {
+    use broscribe_core::{lifecycle as life, schema::ProcessingStatus};
+
+    let f = Fixture::new();
+    let session = "s-synthetic-discard";
+    let id = recording_meeting(&f, session, ProcessingStatus::Provisional);
+    let lib = f.library().with_cleanup_profile(&f.data_dir());
+    let root = life::journal_root(&f.data_dir());
+    let journal = root.join(session);
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(
+        journal.join(life::SESSION_MANIFEST),
+        serde_json::json!({
+            "version": broscribe_core::lifecycle::SESSION_MANIFEST_VERSION, "session_id": session, "state": "recording", "owner_pid": std::process::id(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let audio = journal.join("synthetic.wav");
+    std::fs::write(&audio, b"synthetic audio").unwrap();
+    life::write_discard_intent(&root, session).unwrap();
+    let report = life::discard_session(
+        &lib,
+        f.deps.process.as_ref(),
+        &life::DeleteOptions {
+            journal_root: root.clone(),
+            cache_dir: None,
+        },
+        session,
+        life::CaptureOwnership::Agent { live: true },
+    )
+    .unwrap();
+    assert!(report.pending.unwrap().untouched);
+
+    let target = format!("session:{session}");
+    let activity = f.json(&["activity"]);
+    let row = activity["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == format!("cleanup-{target}"))
+        .unwrap();
+    let (code, refusal) = json_fail(&f, &["cleanup", "dismiss", &target]);
+    assert_ne!(code, 0, "{row}, {refusal}");
+    assert_eq!(refusal["error"]["code"], "cleanup_cannot_dismiss");
+    assert_eq!(row["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(row["actions"][0]["verb"], "retry");
+    assert_eq!(
+        f.json(&["cleanup", "list"])["pending"][0]["target"]["id"],
+        session
+    );
+    assert!(life::publication_blocked(lib.root(), &journal, session));
+    assert!(audio.is_file() && lib.meeting_exists(&id).unwrap());
+}
+
+/// The folder name alone cannot establish the remaining audio’s owner.
+#[test]
+#[cfg(unix)]
+fn deleting_a_recording_preserves_an_unverified_session_folder() {
+    use broscribe_core::lifecycle as life;
+    use broscribe_core::schema::ProcessingStatus;
+
+    let f = Fixture::new();
+    let session = "s-synthetic-test";
+    let id = recording_meeting(&f, session, ProcessingStatus::Done);
+    let journal = life::journal_root(&f.data_dir()).join(session);
+    std::fs::create_dir_all(&journal).unwrap();
+    let chunk = journal.join("mic-0001.f32");
+    std::fs::write(&chunk, b"synthetic").unwrap();
+
+    // No ledger links it to the meeting: it stays, and the deletion is not
+    // held back by it.
+    let report = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert!(chunk.is_file() && !f.library().meeting_exists(&id).unwrap());
+}
+
+/// R14A-1: a finished import whose `job.json` is gone keeps the staged copy
+/// in its folder without a file mark. A folder that cannot be listed first
+/// holds deletion pending. Once readable, deletion reports the unmarked copy.
+#[test]
+#[cfg(unix)]
+fn deleting_reports_a_staged_copy_whose_job_record_is_gone() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let lib = f.library();
+    let job_dir = Queue::open(lib.root()).unwrap().job_dir(&job);
+    std::fs::remove_file(job_dir.join("job.json")).unwrap();
+
+    chmod(&job_dir, 0o000);
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    chmod(&job_dir, 0o700);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &job_dir, "unreadable");
+    assert!(lib.meeting_exists(&id).unwrap() && audio.is_file());
+
+    let report = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert!(audio.is_file());
+    assert!(
+        report["left_in_place"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({ "path": audio, "reason": "unlisted" }))
+    );
+    assert!(!broscribe_core::lifecycle::meeting_deleted(&lib, &id));
+}
+
+/// A stopped recording `s` with a final record job that recorded meeting
+/// `m-00abcd` and left its unpublished audio in the library: the journal
+/// root, the job's folder and the audio.
+#[cfg(unix)]
+fn unpublished_record(f: &Fixture, s: &str) -> (PathBuf, PathBuf, PathBuf) {
+    use broscribe_core::lifecycle as life;
+    let lib = Library::open(f.lib()).unwrap();
+    let journals = life::journal_root(&f.data_dir());
+    let journal = journals.join(s);
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::write(
+        journal.join(life::SESSION_MANIFEST),
+        serde_json::json!({"version": broscribe_core::lifecycle::SESSION_MANIFEST_VERSION, "session_id": s, "state": "stopped", "owner_pid": 44,
+            "started_at": "2026-11-16T10:00:00Z",
+            "meta": {"library_root": lib.root().canonicalize().unwrap()}})
+        .to_string(),
+    )
+    .unwrap();
+    let q = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                "record-final",
+                s,
+                serde_json::json!({ "session_id": s, "journal_dir": journal }),
+            )
+        })
+        .unwrap();
+    let job_dir = q.job_dir(&job);
+    q.write_metadata(&job, life::RECORD_MEETING_ID_FILE, b"m-00abcd")
+        .unwrap();
+    let output = lib.root().join("2026/11/2026-11-16-1000-untitled-00abcd");
+    std::fs::create_dir_all(&output).unwrap();
+    let audio = output.join("audio.m4a");
+    std::fs::write(&audio, b"synthetic").unwrap();
+    // What capture and the failed attempt listed: the journal for the
+    // session, then (publication reserved m-00abcd) its folder and audio.
+    {
+        use broscribe_core::ledger::{Kind, Owner, Store};
+        let reserved = MeetingId::parse("m-00abcd").unwrap();
+        let journal_store = Store::journal(&journals, lib.root());
+        journal_store
+            .record(&Owner::Session(s.into()), &journal, Kind::Journal)
+            .unwrap();
+        journal_store.adopt(s, &reserved).unwrap();
+        let store = Store::library(lib.root());
+        store.adopt(s, &reserved).unwrap();
+        store
+            .record(&Owner::Meeting(reserved.clone()), &output, Kind::Folder)
+            .unwrap();
+        store
+            .record(&Owner::Meeting(reserved), &audio, Kind::Recording)
+            .unwrap();
+    }
+    life::write_discard_intent(&journals, s).unwrap();
+    (journals, job_dir, audio)
+}
+
+/// R14A-2: the discarded session's own final record job lost its input and
+/// holds a state this build cannot read. Its kind and key name the session,
+/// so the discard is pending on it, keeping the intent, journal, job and
+/// audio (it used to answer complete, drop the journal and intent and leave
+/// the job and audio). Readable again, the discard removes them all.
+#[test]
+#[cfg(unix)]
+fn discard_keeps_everything_while_its_own_record_job_cannot_be_read() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let s = "s-synthetic-test";
+    let (journals, job_dir, audio) = unpublished_record(&f, s);
+    let lib = f.library();
+    let file = job_dir.join("job.json");
+    let good = std::fs::read(&file).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&good).unwrap();
+    damaged.as_object_mut().unwrap().remove("input");
+    damaged["state"] = Value::from("paused");
+    std::fs::write(&file, damaged.to_string()).unwrap();
+    let opts = life::DeleteOptions {
+        journal_root: journals.clone(),
+        cache_dir: None,
+    };
+    let none = life::CaptureOwnership::NoneRunning;
+
+    let pending = life::discard_session(&lib, f.deps.process.as_ref(), &opts, s, none).unwrap();
+    assert!(!pending.complete, "{pending:?}");
+    let entry = pending.pending.expect("its own record job cannot be read");
+    assert!(
+        entry
+            .items
+            .iter()
+            .any(|i| i.path == job_dir && i.reason == broscribe_core::cleanup::Doubt::Unreadable),
+        "{entry:#?}"
+    );
+    assert!(life::has_discard_intent(&journals, s));
+    assert!(journals.join(s).join(life::SESSION_MANIFEST).exists());
+    assert!(file.exists() && audio.exists());
+
+    std::fs::write(&file, &good).unwrap();
+    let report = life::discard_session(&lib, f.deps.process.as_ref(), &opts, s, none).unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.unpublished_removed, 1);
+    assert!(!audio.exists() && !job_dir.exists());
+    assert!(!life::has_discard_intent(&journals, s));
+}
+
+fn owned_hints(lib: &Library, key: &str, people: Value) -> PathBuf {
+    let queue = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| {
+            queue.enqueue(
+                tx,
+                broscribe_core::queue::MANIFEST_KIND,
+                key,
+                serde_json::json!({}),
+            )
+        })
+        .unwrap();
+    let hints = serde_json::json!({
+        "schema_version": broscribe_core::ops::HINTS_SCHEMA_VERSION,
+        "meeting_id": "m-00abcd", "sha256": "a".repeat(64), "model": "fake", "people": people,
+    });
+    queue
+        .write_metadata(&job, "hints.json", hints.to_string().as_bytes())
+        .unwrap();
+    queue.job_dir(&job).join("hints.json")
+}
+
+/// R14A-4: a full forget scrubs the readable hint file, reports the one it
+/// could not read and removes the profile. Retried by person ID once the
+/// file reads again, it removes the name-only hint there too (it used to
+/// report nothing pending while the name and sample stayed): the forget
+/// keeps the name's digest in the ID's tombstone until then, and drops it
+/// once nothing is left to scrub.
+#[test]
+#[cfg(unix)]
+fn retrying_a_full_forget_by_id_scrubs_a_name_only_hint() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let id = lib.new_person_id();
+    let person = broscribe_core::schema::Person::new(id.clone(), "Fixture Person");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+    let people = serde_json::json!([{"person_key": "fixture person",
+        "name": "Fixture Person", "samples": [{"start": 0.0, "end": 2.0, "dim": 2,
+        "vector_b64": "AACAPgAAQD8="}]}]);
+    let files = ["a", "b"].map(|key| owned_hints(&lib, key, people.clone()));
+    chmod(&files[0], 0o000);
+    let first = f.json(&["people", "forget", id.as_str(), "--yes"]);
+    chmod(&files[0], 0o600);
+    assert_eq!(first["hints_removed"], 1, "{first}");
+    assert_eq!(
+        first["hints_unscrubbed"].as_array().unwrap().len(),
+        1,
+        "{first}"
+    );
+    assert_eq!(first["state"], "pending");
+    assert_eq!(first["person_deleted"], false);
+
+    let retry = f.json(&["cleanup", "retry", &format!("person:{id}")]);
+    assert_eq!(retry["state"], "deleted", "{retry}");
+    let retry = &retry["forget"];
+    assert_eq!(retry["hints_removed"], 1, "{retry}");
+    assert_eq!(retry["hints_unscrubbed"], serde_json::json!([]), "{retry}");
+    let left = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(
+        !left.contains("Fixture Person") && !left.contains("AACAPgAAQD8="),
+        "{left}"
+    );
+    for entry in std::fs::read_dir(lib.root().join("people/.forgotten")).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(
+            !text.contains("scrub:"),
+            "the digests go once scrubbed: {text}"
+        );
+    }
+}
+
+/// A finished import job of the meeting's recording with a staged copy,
+/// whose last holder is a live process that renewed its lease `age_s` ago.
+#[cfg(unix)]
+fn stalled_holder(f: &Fixture, id: &MeetingId, age_s: i64) -> (PathBuf, PathBuf) {
+    let (job, audio) = finished_job_with_copy(f, id);
+    let file = Queue::open(f.lib()).unwrap().job_dir(&job).join("job.json");
+    set_lease_age(&file, age_s);
+    (file, audio)
+}
+
+#[cfg(unix)]
+fn set_lease_age(file: &Path, age_s: i64) {
+    let mut record: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    record["lease"] = serde_json::json!({"pid": std::process::id(), "token": "synthetic",
+        "renewed_at": broscribe_core::schema::now() - chrono::TimeDelta::seconds(age_s)});
+    std::fs::write(file, record.to_string()).unwrap();
+}
+
+/// R14A-5: a finished job's live holder renewed its lease a minute ago:
+/// stale for claims, but inside the revoked-holder grace, so it may still
+/// write into its folder. Deleting the meeting keeps the staged copy and
+/// the marker and says why (it used to remove the copy and answer
+/// `deleted`); once the grace is over, the delete finishes.
+#[test]
+#[cfg(unix)]
+fn deleting_waits_for_a_stalled_holder_before_removing_its_staged_copy() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (record, audio) = stalled_holder(&f, &id, 60);
+    let first = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(first["state"], "cleanup_pending", "{first}");
+    assert_pending(&first, audio.parent().unwrap(), "in_use");
+    assert_eq!(first["cleanup_failures"][0], "1 item may still be in use.");
+    assert!(audio.is_file(), "the holder's folder is left alone");
+    assert!(life::meeting_deleted(&f.library(), &id));
+    assert!(f.library().meeting_exists(&id).unwrap(), "nothing removed");
+
+    set_lease_age(&record, 3_600);
+    let done = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(done["state"], "deleted", "{done}");
+    assert!(!audio.exists());
+    assert!(!life::meeting_deleted(&f.library(), &id));
+}
+
+#[test]
+#[cfg(unix)]
+fn r43_delete_now_previews_related_removals_and_keep_in_plain_text() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let mut meeting = lib.load_meeting(&id).unwrap();
+    meeting.recording.as_mut().unwrap().delete_after = Some(broscribe_core::schema::now());
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let audio = lib.meeting_audio_path(&meeting).unwrap().unwrap();
+    let sha = meeting.recording.as_ref().unwrap().sha256.clone();
+    let cache =
+        broscribe_core::ops::playback_cache_candidate(&f.cache_dir(), meeting.started_at, &sha, 1)
+            .unwrap();
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"synthetic cache").unwrap();
+    list_playback_cache(&f, &id, &cache);
+    let (_, staged) = finished_job_with_copy(&f, &id);
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    Store::library(lib.root())
+        .record(
+            &Owner::Meeting(id.clone()),
+            staged.parent().unwrap(),
+            Kind::Job,
+        )
+        .unwrap();
+    std::fs::write(&audio, b"changed synthetic recording").unwrap();
+
+    let (code, out, err) = f.run(&["retention", "delete-now", id.as_str(), "--dry-run"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (preview, command) = out.split_once("Run this command to confirm").unwrap();
+    let (_, rest) = preview
+        .split_once("What goes:")
+        .unwrap_or_else(|| panic!("{out}"));
+    let (goes, rest) = rest.split_once("What changes:").unwrap();
+    let (changes, stays) = rest.split_once("What stays:").unwrap();
+    assert!(
+        goes.contains(cache.file_name().unwrap().to_str().unwrap()),
+        "{out}"
+    );
+    assert!(
+        goes.lines()
+            .any(|line| line == format!("  {}", staged.display())),
+        "{out}"
+    );
+    assert!(
+        changes.contains("clear the scheduled deletion date"),
+        "{out}"
+    );
+    assert!(
+        changes.contains("Choose Stop keeping to use the Storage rule again."),
+        "{out}"
+    );
+    assert!(
+        stays
+            .lines()
+            .any(|line| line.starts_with(&format!("  {} — ", audio.display())))
+            && stays.contains("transcript"),
+        "{out}"
+    );
+    assert!(
+        preview.ends_with("Nothing has been deleted yet.\n"),
+        "{out}"
+    );
+    assert!(cache.is_file() && staged.is_file(), "{out}");
+
+    let token = command.split_whitespace().last().unwrap();
+    let (code, out, err) = f.run(&[
+        "retention",
+        "delete-now",
+        id.as_str(),
+        "--yes",
+        "--expected-recording",
+        token,
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(audio.is_file());
+    assert!(!cache.exists() && !staged.exists(), "{out}");
+    assert!(out.contains(audio.to_str().unwrap()), "{out}");
+    assert!(out.contains("changed since BroScribe created it"), "{out}");
+    assert!(
+        out.contains("Choose Stop keeping to use the Storage rule again."),
+        "{out}"
+    );
+    let recording = lib.load_meeting(&id).unwrap().recording.unwrap();
+    assert_eq!(
+        recording.retention_override,
+        Some(broscribe_core::schema::RetentionOverride::Keep)
+    );
+    assert_eq!(recording.delete_after, None);
+}
+
+#[test]
+fn r40_retention_counts_only_recordings_it_removes() {
+    let f = Fixture::new();
+    let [kept, gone, absent] = [240.0, 360.0, 480.0].map(|frequency| {
+        let source = f.passage_wav(&format!("{frequency}.wav"), frequency);
+        let imported = f.json(&["import", source.to_str().unwrap(), "--handling", "copy"]);
+        let id = MeetingId::parse(imported["meeting_id"].as_str().unwrap()).unwrap();
+        let lib = f.library();
+        lib.meeting_audio_path(&lib.load_meeting(&id).unwrap())
+            .unwrap()
+            .unwrap()
+    });
+    std::fs::write(&kept, b"changed synthetic recording").unwrap();
+    std::fs::remove_file(absent).unwrap();
+    let bytes = std::fs::metadata(&gone).unwrap().len();
+
+    let preview = f.json(&["retention", "apply", "--dry-run", "--policy", "processed"]);
+    assert_eq!(preview["recordings"], 1, "{preview}");
+    assert_eq!(preview["recordings_left_in_place"], 1, "{preview}");
+    assert_eq!(preview["recordings_already_absent"], 1, "{preview}");
+    assert_eq!(preview["bytes"], bytes, "{preview}");
+
+    Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::parse_cli("processed").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (code, out, err) = f.run(&["retention", "apply"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains(&format!("Deleted 1 recording(s) ({bytes} bytes)")),
+        "{out}"
+    );
+    assert!(out.contains("1 recording(s) left in place"), "{out}");
+    assert!(kept.is_file());
+    assert!(!gone.exists());
+}
+
+/// R14A-5: `retention delete-now` deletes the recording but leaves the
+/// staged copy a stalled live holder may still write, listing it as pending
+/// (it used to remove it); a later retention pass removes it once the
+/// grace is over.
+#[test]
+#[cfg(unix)]
+fn delete_now_refuses_a_stalled_holders_staged_copy_until_stale() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (record, audio) = stalled_holder(&f, &id, 60);
+    // Refused without saving a pending request while the holder is still fresh.
+    let (code, refused) = json_fail(&f, &["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_ne!(code, 0, "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("briefly using this recording’s job folder")),
+        "{refused}"
+    );
+    assert!(!f.lib().join(broscribe_core::cleanup::PENDING_FILE).exists());
+    assert!(audio.is_file(), "the holder's folder is left alone");
+
+    set_lease_age(&record, 3_600);
+    let deleted = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert!(!audio.exists());
+}
+
+/// Delete recording reports a staged copy that lost its per-file mark when
+/// the job record was removed.
+#[test]
+#[cfg(unix)]
+fn delete_now_reports_a_staged_copy_whose_job_record_is_gone() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let job_dir = Queue::open(f.lib()).unwrap().job_dir(&job);
+    std::fs::remove_file(job_dir.join("job.json")).unwrap();
+    let v = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_eq!(v["deleted"], true, "{v}");
+    assert!(v.get("pending_copies").is_none(), "{v}");
+    assert!(audio.is_file());
+    assert!(
+        v["left_in_place"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({ "path": audio, "reason": "unlisted" }))
+    );
+}
+
+/// Self-attack (R14A-1's class, only copies): the recording's import job
+/// folder lost its record but keeps a move journal beside the staged audio
+/// (the user's only copy of a moved file). The delete refuses before any
+/// change, as it does for a readable job holding one (it used to go ahead
+/// without seeing the folder).
+#[test]
+#[cfg(unix)]
+fn a_record_less_import_folder_holding_a_move_journal_keeps_the_delete_pending() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let job_dir = Queue::open(f.lib()).unwrap().job_dir(&job);
+    std::fs::remove_file(job_dir.join("job.json")).unwrap();
+    std::fs::write(job_dir.join("move.json"), b"{}").unwrap();
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &job_dir, "only_copy");
+    assert!(f.library().meeting_exists(&id).unwrap());
+    assert!(audio.is_file() && job_dir.join("move.json").is_file());
+}
+
+/// Self-attack (R14A-4's class): a retry by person ID whose ID tombstone
+/// (holding the digests the retry matches by) cannot be read fails and
+/// changes nothing, instead of scrubbing less than it reports; readable
+/// again, it removes the hint.
+#[test]
+#[cfg(unix)]
+fn a_forget_retry_refuses_while_the_person_tombstone_cannot_be_read() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let id = lib.new_person_id();
+    let person = broscribe_core::schema::Person::new(id.clone(), "Fixture Person");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+    let file = owned_hints(
+        &lib,
+        "retry",
+        serde_json::json!([{"person_key": "fixture person", "name": "Fixture Person"}]),
+    );
+    chmod(&file, 0o000);
+    let first = f.json(&["people", "forget", id.as_str(), "--yes"]);
+    chmod(&file, 0o600);
+    assert_eq!(
+        first["hints_unscrubbed"].as_array().unwrap().len(),
+        1,
+        "{first}"
+    );
+    let tombstone = std::fs::read_dir(lib.root().join("people/.forgotten"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| std::fs::read_to_string(p).unwrap().contains("scrub:"))
+        .expect("the ID's tombstone keeps the digests");
+
+    chmod(&tombstone, 0o000);
+    let (code, v) = json_fail(&f, &["people", "forget", id.as_str(), "--yes"]);
+    chmod(&tombstone, 0o600);
+    assert_eq!(code, 1, "{v}");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("Fixture Person")
+    );
+
+    let retry = f.json(&["people", "forget", id.as_str(), "--yes"]);
+    assert_eq!(retry["hints_removed"], 1, "{retry}");
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("Fixture Person")
+    );
+}
+
+/// Self-attack (R14A-2's way out): the refusal says to move an unreadable
+/// record's folder aside whole (`queue prune --quarantine-invalid`). Done
+/// for the session's own final record job, the next discard still reads the
+/// meeting ID in the quarantined folder and removes the unpublished audio
+/// (it would otherwise answer complete and leave it with nothing naming it).
+#[test]
+#[cfg(unix)]
+fn discard_after_quarantining_its_own_record_job_removes_the_unpublished_audio() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let s = "s-synthetic-test";
+    let (journals, job_dir, audio) = unpublished_record(&f, s);
+    let lib = f.library();
+    let file = job_dir.join("job.json");
+    let mut damaged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    damaged["state"] = Value::from("paused");
+    std::fs::write(&file, damaged.to_string()).unwrap();
+    let q = Queue::open(lib.root()).unwrap();
+    let job = broscribe_core::queue::JobId::for_key("record-final", s);
+    let moved = lib.write(|tx| q.quarantine_invalid(tx, &job)).unwrap();
+    assert!(moved.is_some() && !job_dir.exists());
+
+    let opts = life::DeleteOptions {
+        journal_root: journals.clone(),
+        cache_dir: None,
+    };
+    let report = life::discard_session(
+        &lib,
+        f.deps.process.as_ref(),
+        &opts,
+        s,
+        life::CaptureOwnership::NoneRunning,
+    )
+    .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.unpublished_removed, 1, "{report:?}");
+    assert!(!audio.exists(), "the unpublished audio goes");
+    assert!(
+        moved.unwrap().exists(),
+        "the quarantined folder is the user's to look at"
+    );
+}
+
+/// R13A-4: with deletion due immediately and the naming hold off, a full
+/// reprocess that turns a failed transcription into a finished one with
+/// identical content applies retention: it is a new finalisation (it used
+/// to keep the recording as unchanged Search work).
+#[test]
+#[cfg(unix)]
+fn full_reprocess_finalising_a_failed_meeting_applies_due_retention() {
+    use broscribe_core::config::Retention;
+    use broscribe_core::publication::TranscriptRevision;
+    use broscribe_core::schema::{ProcessingStatus, RecordingState};
+
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    f.json(&["reprocess", id.as_str()]);
+    let lib = f.library();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            m.processing.status = ProcessingStatus::Failed;
+            m.processing.error = Some("synthetic failure".into());
+            Ok(())
+        })
+    })
+    .unwrap();
+    let before = lib.load_meeting(&id).unwrap();
+    let audio = lib
+        .meeting_dir(&id)
+        .unwrap()
+        .join(&before.recording.as_ref().unwrap().path);
+    assert!(audio.is_file());
+    let mut c = Config::load(&f.data_dir()).unwrap();
+    c.retention = Retention::DeleteImmediately {
+        wait_until_named: false,
+    };
+    c.save(&f.data_dir()).unwrap();
+    f.json(&["reprocess", id.as_str()]);
+    let after = lib.load_meeting(&id).unwrap();
+    assert_eq!(after.processing.status, ProcessingStatus::Done);
+    assert_eq!(
+        TranscriptRevision::capture(&after).unwrap(),
+        TranscriptRevision::capture(&before).unwrap(),
+        "identical content"
+    );
+    assert_eq!(
+        after.recording.as_ref().unwrap().state,
+        RecordingState::Deleted
+    );
+    assert!(!audio.exists());
+}
+
+fn run_repair_with_pending_deletion() -> (i32, Value, String) {
+    use broscribe_core::{
+        index::Index,
+        paths,
+        queue::{JobState, Queue},
+        schema::{Meeting, Person, Source, Voiceprints, now},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EditDuringSweep {
+        meeting_path: PathBuf,
+        replacement: Vec<u8>,
+        temp_checks: AtomicUsize,
+    }
+
+    impl broscribe_core::process::ProcessProbe for EditDuringSweep {
+        fn is_alive(&self, pid: u32) -> bool {
+            // The orphan is inspected once during admission and again during
+            // cleanup, under the writer lock. Simulate an external file edit.
+            if pid == 999 && self.temp_checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::write(&self.meeting_path, &self.replacement).unwrap();
+            }
+            false
+        }
+
+        fn current_pid(&self) -> u32 {
+            4242
+        }
+    }
+
+    let mut f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let mut edited = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now());
+    let deleted = Meeting::new(MeetingId::parse("m-0000a2").unwrap(), Source::Import, now());
+    let person = Person::new(
+        broscribe_core::PersonId::parse("p-0000a1").unwrap(),
+        "Avery Example",
+    );
+    let mut voiceprints = Voiceprints::empty(person.id.clone());
+    voiceprints.embeddings.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "broken-example", "model": "synthetic-model", "dim": 1, "vector_b64": "!",
+            "source": {"kind": "enrollment", "start": 0.0, "end": 1.0},
+            "strength": "confirmed", "created_at": now(),
+        }))
+        .unwrap(),
+    );
+    lib.write(|tx| {
+        tx.save_person(&person)?;
+        tx.save_voiceprints(&voiceprints)?;
+        Index::rebuild(tx)?;
+        for meeting in [&edited, &deleted] {
+            tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let deleting = lib.root().join(".deleting");
+    std::fs::create_dir(&deleting).unwrap();
+    let marker = deleting.join(format!("{}.json", deleted.id));
+    std::fs::write(&marker, serde_json::to_vec(&serde_json::json!({
+        "meeting_id": deleted.id, "journal_root": f.data_dir().join("journal"), "created_at": now(),
+    })).unwrap()).unwrap();
+    let orphan = deleting.join(".meeting.json.tmp-999-0000abcd");
+    std::fs::write(&orphan, b"synthetic orphan").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+
+    let scopes = "temps,deletions,identity,index";
+    let preview = f.json(&["library", "repair", "--only", scopes, "--dry-run"]);
+    let expected = preview["preview_confirmation"].as_str().unwrap();
+    edited.title = Some("Synthetic edit during repair".into());
+    f.deps.process = Box::new(EditDuringSweep {
+        meeting_path: lib
+            .meeting_dir(&edited.id)
+            .unwrap()
+            .join(paths::MEETING_JSON),
+        replacement: serde_json::to_vec(&edited).unwrap(),
+        temp_checks: AtomicUsize::new(0),
+    });
+    let (code, out, notes) = f.run(&[
+        "--json",
+        "library",
+        "repair",
+        "--only",
+        scopes,
+        "--yes",
+        "--expect-preview",
+        expected,
+    ]);
+    assert!(!orphan.exists());
+    assert!(marker.exists());
+    assert!(lib.meeting_exists(&deleted.id).unwrap());
+    assert!(
+        lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .is_empty()
+    );
+    let queue = Queue::open_existing(lib.root()).unwrap().unwrap();
+    assert_eq!(
+        queue
+            .get(&broscribe_core::learning::profile_job_id(
+                &f.library(),
+                "synthetic-model"
+            ))
+            .unwrap()
+            .state,
+        JobState::Queued
+    );
+    assert!(
+        Index::health(lib.root())
+            .unwrap()
+            .meetings
+            .contains(&edited.id)
+    );
+    (code, serde_json::from_str(&out).unwrap(), notes)
+}
+
+#[test]
+fn confirmed_incremental_index_repair_skips_a_malformed_meeting() {
+    use broscribe_core::{
+        index::Index,
+        paths,
+        schema::{Meeting, Source, now},
+    };
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let good = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now());
+    let bad = Meeting::new(MeetingId::parse("m-0000a2").unwrap(), Source::Import, now());
+    lib.write(|tx| {
+        Index::rebuild(tx)?;
+        for meeting in [&good, &bad] {
+            tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(
+        lib.meeting_dir(&bad.id).unwrap().join(paths::MEETING_JSON),
+        "{ not JSON",
+    )
+    .unwrap();
+
+    let preview = f.json(&["library", "repair", "--only", "index", "--dry-run"]);
+    assert_eq!(preview["scopes"]["index"]["pending"]["rebuild"], false);
+    assert_eq!(
+        preview["scopes"]["index"]["pending"]["meetings"],
+        serde_json::json!([good.id, bad.id])
+    );
+    assert_eq!(
+        preview["scopes"]["index"]["pending"]["skipped_meetings"],
+        serde_json::json!([bad.id])
+    );
+    let report = f.json(&[
+        "library",
+        "repair",
+        "--only",
+        "index",
+        "--yes",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ]);
+    assert_eq!(report["scopes"]["index"]["repaired"]["meetings"], 1);
+    assert_eq!(report["scopes"]["index"]["repaired"]["skipped"], 1);
+    assert_eq!(
+        report["scopes"]["index"]["pending"]["meetings"],
+        serde_json::json!([bad.id])
+    );
+    assert_eq!(
+        Index::open_readonly(lib.root())
+            .unwrap()
+            .meeting_ids()
+            .unwrap(),
+        vec![good.id]
+    );
+}
+
+#[test]
+fn index_repair_keeps_full_rebuild_counts_when_a_meeting_is_unreadable() {
+    use broscribe_core::{
+        index::Index,
+        paths,
+        schema::{Meeting, Source, now},
+    };
+
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let good = Meeting::new(MeetingId::parse("m-0000a1").unwrap(), Source::Import, now());
+    let bad = Meeting::new(MeetingId::parse("m-0000a2").unwrap(), Source::Import, now());
+    lib.write(|tx| {
+        for meeting in [&good, &bad] {
+            tx.create_meeting_dir(meeting)?;
+            tx.save_meeting(meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(
+        lib.meeting_dir(&bad.id).unwrap().join(paths::MEETING_JSON),
+        "{ not JSON",
+    )
+    .unwrap();
+    std::fs::remove_dir_all(lib.root().join(paths::INDEX_DIR)).unwrap();
+
+    let preview = f.json(&["library", "repair", "--only", "index", "--dry-run"]);
+    assert_eq!(preview["scopes"]["index"]["pending"]["rebuild"], true);
+    let report = f.json(&["library", "repair", "--only", "index", "--yes"]);
+    let repaired = &report["scopes"]["index"]["repaired"];
+    assert_eq!(repaired["meetings"], 0);
+    assert_eq!(repaired["skipped"], 0);
+    assert_eq!(repaired["rebuilt"]["meetings"], 1);
+    assert_eq!(repaired["rebuilt"]["skipped"], 1);
+    assert_eq!(
+        Index::open_readonly(lib.root())
+            .unwrap()
+            .meeting_ids()
+            .unwrap(),
+        vec![good.id]
+    );
+}
+
+#[test]
 fn import_respects_automatic_and_explicit_language_for_files_and_folders() {
     let f = Fixture::new();
     Config::update(&f.data_dir(), |config| {
@@ -2327,6 +3993,128 @@ fn retention_commands_and_filter_only_search() {
     let (code, text, _) = f.run(&["transcript", &id]);
     assert_eq!(code, 0);
     assert!(text.contains("pricing"));
+}
+
+#[test]
+#[cfg(unix)]
+fn retention_apply_plain_text_counts_only_removed_recordings() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let meeting = lib.load_meeting(&id).unwrap();
+    let path = lib.meeting_audio_path(&meeting).unwrap().unwrap();
+    let sha = meeting.recording.as_ref().unwrap().sha256.clone();
+    let cache =
+        broscribe_core::ops::playback_cache_candidate(&f.cache_dir(), meeting.started_at, &sha, 1)
+            .unwrap();
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"synthetic cache").unwrap();
+    list_playback_cache(&f, &id, &cache);
+    std::fs::write(&path, b"changed synthetic file").unwrap();
+    delete_immediately(&f);
+    let (code, out, err) = f.run(&["retention", "apply", "--meeting", id.as_str()]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(path.is_file());
+    assert!(!cache.exists());
+    assert!(out.contains("Deleted 0 recording(s)"), "{out}");
+    assert!(out.contains(path.to_str().unwrap()), "{out}");
+    assert!(out.contains("changed since BroScribe created it"), "{out}");
+}
+
+#[test]
+fn retention_stop_keeping_restores_the_policy_on_the_next_pass() {
+    let f = Fixture::new();
+    let id = import_one(&f, "stop-keeping.wav");
+    f.json(&["retention", "keep", &id]);
+    broscribe_core::config::Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        f.json(&["retention", "apply", "--meeting", &id])["deleted"],
+        serde_json::json!([])
+    );
+    let cleared = f.json(&["retention", "stop-keeping", &id]);
+    assert!(cleared["retention_override"].is_null(), "{cleared}");
+    assert_eq!(cleared["recording_state"], "available");
+    let preview = f.json(&["retention", "explain", &id]);
+    assert_eq!(preview["meetings"][0]["reason"], "immediately", "{preview}");
+    let applied = f.json(&["retention", "apply", "--meeting", &id]);
+    assert_eq!(applied["deleted"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn retention_apply_previews_due_meeting_overrides_under_keep_forever() {
+    use broscribe_core::schema::{RecordingState, RetentionOverride};
+
+    let f = Fixture::new();
+    let id = MeetingId::parse(&import_one(&f, "due-override.wav")).unwrap();
+    let lib = f.library();
+    let path = lib
+        .meeting_dir(&id)
+        .unwrap()
+        .join(lib.load_meeting(&id).unwrap().recording.unwrap().path);
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&id)?;
+        meeting.recording.as_mut().unwrap().retention_override = Some(RetentionOverride::DeleteNow);
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    let preview = f.json(&["retention", "apply", "--dry-run", "--policy", "keep"]);
+    assert_eq!(preview["recordings"], 1);
+    assert!(path.is_file());
+    let applied = f.json(&["retention", "apply", "--expect-policy", "keep"]);
+    assert_eq!(applied["recordings"], 1);
+    assert!(!path.exists());
+    assert_eq!(
+        lib.load_meeting(&id).unwrap().recording.unwrap().state,
+        RecordingState::Deleted
+    );
+}
+
+#[test]
+fn retention_apply_publications_only_deletes_for_the_current_revision() {
+    use broscribe_core::publication::TranscriptRevision;
+    use broscribe_core::schema::RetentionOverride;
+
+    let f = Fixture::new();
+    let id = MeetingId::parse(&import_one(&f, "publication.wav")).unwrap();
+    let lib = f.library();
+    let (published, current, audio) = lib
+        .write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            let recording = meeting.recording.as_mut().unwrap();
+            recording.retention_override = Some(RetentionOverride::DeleteNow);
+            let audio = lib.meeting_dir(&id)?.join(&recording.path);
+            let published = TranscriptRevision::capture(&meeting)?;
+            meeting.segments[0]
+                .text
+                .push_str(" A later transcript edit.");
+            tx.save_meeting(&meeting)?;
+            Ok((published, TranscriptRevision::capture(&meeting)?, audio))
+        })
+        .unwrap();
+    let apply = |input: &str| {
+        binary_stdin(
+            f.tmp.path(),
+            f.tmp.path(),
+            &["retention", "apply-publications"],
+            input,
+        )
+    };
+    for revisions in [vec![], vec![published]] {
+        let (ok, report) = apply(&serde_json::to_string(&revisions).unwrap());
+        assert!(ok, "{report}");
+        assert_eq!(report["recordings"], 0);
+        assert!(audio.is_file());
+    }
+    let (ok, report) = apply(&serde_json::to_string(&[current]).unwrap());
+    assert!(ok, "{report}");
+    assert_eq!(report["recordings"], 1);
+    assert!(!audio.exists());
 }
 
 #[test]
@@ -2682,31 +4470,93 @@ fn try_it_superseded_session_saves_no_meeting() {
 }
 
 #[test]
+fn repeated_speaker_rejection_cannot_trigger_retention() {
+    let f = Fixture::new();
+    let id = import_one(&f, "repeated-rejection.wav");
+    let lib = f.library();
+    let meeting_id = MeetingId::parse(&id).unwrap();
+    let meeting = lib.load_meeting(&meeting_id).unwrap();
+    let audio = lib.meeting_audio_path(&meeting).unwrap().unwrap();
+    let person = broscribe_core::schema::Person::new(lib.new_person_id(), "Riley Synthetic");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+    let speaker = meeting.speakers[0].id.to_string();
+    let reject = ["speakers", "reject", &id, &speaker, person.id.as_str()];
+    f.json(&reject);
+    Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+
+    f.json(&reject);
+    assert!(audio.is_file());
+    assert_eq!(
+        lib.load_meeting(&meeting_id)
+            .unwrap()
+            .recording
+            .unwrap()
+            .state,
+        broscribe_core::schema::RecordingState::Available
+    );
+}
+
+#[test]
 fn queue_confirmation_commit_runs_after_naming_retention() {
+    use broscribe_core::publication::TranscriptRevision;
+    use broscribe_core::schema::RecordingState;
+
     let f = Fixture::new();
     let id = import_one(&f, "retained-until-confirm.wav");
-    let named = f.json(&["speakers", "name", &id, "S1", "Robin Synthetic"]);
-    f.json(&["speakers", "name", &id, "S2", "Morgan Synthetic"]);
+    let other_path = f.tmp.path().join("in").join("unrelated-due.wav");
+    let mut other_samples = conversation();
+    other_samples[0] = 0.5;
+    write_wav(&other_path, &other_samples);
+    let other = f.json(&["import", other_path.to_str().unwrap()]);
+    let other = other["meeting_id"].as_str().unwrap();
+    assert_ne!(id, other);
+    let lib = f.library();
+    let mid = MeetingId::parse(&id).unwrap();
     let mut config = Config::load(&f.data_dir()).unwrap();
+    // Match the daemon's centroid-only naming. A synchronous CLI name
+    // would already have saved the samples and make the worker a no-op.
+    let named = broscribe_core::ops::with_index(&lib, |tx, index| {
+        broscribe_core::ops::name_speaker(
+            tx,
+            index,
+            &mid,
+            broscribe_core::SpeakerId::parse("S1")?,
+            "Robin Synthetic",
+            Vec::new(),
+            &config.profile.speaker_embedding,
+        )
+    })
+    .unwrap();
+    f.json(&["speakers", "name", &id, "S2", "Morgan Synthetic"]);
+    f.json(&["speakers", "name", other, "S1", "Robin Synthetic"]);
+    f.json(&["speakers", "name", other, "S2", "Morgan Synthetic"]);
     config.retention = broscribe_core::config::Retention::DeleteImmediately {
         wait_until_named: true,
     };
     config.save(&f.data_dir()).unwrap();
-    let lib = f.library();
     let queue = Queue::open(lib.root()).unwrap();
     lib.write(|tx| {
-        queue.enqueue(
+        let revision = TranscriptRevision::capture(&tx.load_meeting(&mid)?)?;
+        queue.enqueue_confirmation(
             tx,
-            "confirm-samples",
             "retention-confirm",
             serde_json::json!({
-                "meeting_id": id, "speaker_id": "S1", "person_id": named["person_id"],
+                "meeting_id": id, "speaker_id": "S1", "person_id": named.person_id,
                 "model": config.profile.speaker_embedding,
             }),
+            &revision,
         )
     })
     .unwrap();
-    let mid = MeetingId::parse(&id).unwrap();
+    let other = MeetingId::parse(other).unwrap();
+    let untouched = lib.load_meeting(&other).unwrap();
+    let untouched_audio = lib.meeting_audio_path(&untouched).unwrap().unwrap();
     assert!(
         lib.meeting_audio_path(&lib.load_meeting(&mid).unwrap())
             .unwrap()
@@ -2715,8 +4565,10 @@ fn queue_confirmation_commit_runs_after_naming_retention() {
     f.json(&["queue", "work"]);
     assert_eq!(
         lib.load_meeting(&mid).unwrap().recording.unwrap().state,
-        broscribe_core::schema::RecordingState::Deleted
+        RecordingState::Deleted
     );
+    assert_eq!(lib.load_meeting(&other).unwrap(), untouched);
+    assert!(untouched_audio.is_file());
 }
 
 #[test]
@@ -3807,7 +5659,10 @@ fn queue_discard_setup_removes_only_setup_imports_of_ended_or_named_sessions() {
             .write(|tx| queue.enqueue(tx, "import", name, input))
             .unwrap();
         // A killed child left its staged copy behind.
-        std::fs::copy(&wav, queue.job_dir(&id).join("audio.wav")).unwrap();
+        let staged = queue.job_dir(&id).join("audio.wav");
+        std::fs::copy(&wav, &staged).unwrap();
+        lib.write(|tx| queue.record_owned_file(tx, &id, &staged))
+            .unwrap();
         id
     };
     let killed = enqueue("killed.wav", Some("killed"), "copy");
@@ -3824,6 +5679,7 @@ fn queue_discard_setup_removes_only_setup_imports_of_ended_or_named_sessions() {
     // Startup recovery: every import whose session ended.
     let out = f.json(&["queue", "discard-setup"]);
     assert_eq!(out["discarded"], serde_json::json!([ended.to_string()]));
+    assert_eq!(out["unchecked"], serde_json::json!([]), "{out}");
     assert!(!queue.job_dir(&ended).exists());
     // Never a move (its staged file is the user's original) or an ordinary import.
     assert!(queue.job_dir(&moved).join("audio.wav").is_file());
@@ -4015,6 +5871,57 @@ fn import_enrich_queues_requested_passes_and_auto_enrich_automatic_ones() {
 }
 
 #[test]
+fn import_enrich_refuses_a_transcript_changed_before_summary_reservation() {
+    let f = Fixture::new();
+    let (llm_port, requests) = observe_requests();
+    enable_http(&f, "openai-http", llm_port);
+    let lib_path = f.lib();
+    let (search_port, search) = serve_once_with(
+        serde_json::json!({"data":[{"index":0,"embedding":[1.0,0.0]}]}).to_string(),
+        move || {
+            // Search starts after import publication and before the summary
+            // job is reserved. Publish a different revision in that gap.
+            let lib = Library::open(&lib_path).unwrap();
+            let ids = lib.list_meeting_ids().unwrap();
+            assert_eq!(ids.len(), 1);
+            broscribe_core::ops::with_index(&lib, |tx, index| {
+                let mut meeting = tx.load_meeting(&ids[0])?;
+                meeting.segments[0].text = "A later synthetic transcript.".into();
+                tx.save_meeting(&meeting)?;
+                index.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+        },
+    );
+    enable_http(&f, "openai-embeddings", search_port);
+    let source = f.wav("superseded-import.wav");
+    let result = f.json(&["import", source.to_str().unwrap(), "--enrich"]);
+    assert_eq!(
+        result["enrichment"]["queued"],
+        serde_json::json!([]),
+        "{result}"
+    );
+    assert_eq!(
+        result["enrichment"]["failed"][0]["code"], "consent_required",
+        "{result}"
+    );
+    assert!(
+        Queue::open(f.lib())
+            .unwrap()
+            .list(broscribe_core::queue::ENRICH_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(search.join().unwrap().contains("/embeddings"));
+    let _ = f.json(&["queue", "work"]);
+    assert_eq!(
+        requests(),
+        0,
+        "a later transcript must receive no LLM requests"
+    );
+}
+
+#[test]
 fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
     use broscribe_core::config::{AutoEnrich, ProviderConfig};
     use broscribe_core::queue::{ENRICH_KIND, JobId, JobState};
@@ -4042,7 +5949,7 @@ fn import_enrich_reports_busy_meetings_without_hiding_queued_work() {
         JobId::parse(first_import["enrichment"]["queued"][0].as_str().unwrap()).unwrap();
     let second_job =
         JobId::parse(second_import["enrichment"]["queued"][0].as_str().unwrap()).unwrap();
-    let lib = Library::open(f.lib()).unwrap();
+    let lib = f.library();
     let queue = Queue::open(f.lib()).unwrap();
     let lease = queue
         .claim(&lib, &second_job, f.deps.process.as_ref())
@@ -4663,9 +6570,14 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
 
     // A current registry marker authorises a switch through Settings' strict
     // path, but a damaged payload must leave the active model alone.
-    let file = &entry.files[0];
-    let target = store.model_dir(unused).unwrap().join(file.file_name());
-    std::fs::write(&target, b"ready").unwrap();
+    let dir = store.model_dir(unused).unwrap();
+    let target = dir.join(entry.files[0].file_name());
+    for file in &entry.files {
+        std::fs::File::create(dir.join(file.file_name()))
+            .unwrap()
+            .set_len(file.bytes)
+            .unwrap();
+    }
     store
         .mark_verified(&broscribe_models::VerifiedMarker {
             id: unused.into(),
@@ -4677,11 +6589,15 @@ fn model_removal_protects_configured_roles_and_in_progress_downloads() {
                     sha256: file.sha256.clone(),
                 })
                 .collect(),
-            files: vec![broscribe_models::store::InstalledFile {
-                path: file.file_name().into(),
-                bytes: 5,
-                sha256: String::new(),
-            }],
+            files: entry
+                .files
+                .iter()
+                .map(|file| broscribe_models::store::InstalledFile {
+                    path: file.file_name().into(),
+                    bytes: file.bytes,
+                    sha256: file.sha256.clone(),
+                })
+                .collect(),
         })
         .unwrap();
     assert_eq!(
@@ -4891,11 +6807,11 @@ fn interrupted_move_import(f: &Fixture) -> Value {
     write_wav(&moved, &audio);
     let v = f.json(&["import", moved.to_str().unwrap(), "--handling", "move"]);
     let lib = f.library();
-    let recording = lib
+    let meeting = lib
         .load_meeting(&MeetingId::parse(v["meeting_id"].as_str().unwrap()).unwrap())
-        .unwrap()
-        .recording
         .unwrap();
+    let publication = broscribe_core::publication::TranscriptRevision::capture(&meeting).unwrap();
+    let recording = meeting.recording.unwrap();
     let source = recording.original_path.clone().unwrap();
     let queue = Queue::open(lib.root()).unwrap();
     let job = lib
@@ -4919,9 +6835,10 @@ fn interrupted_move_import(f: &Fixture) -> Value {
             "source": source,
             "staged": "staged.wav",
             "sha256": recording.sha256,
-            "bytes": 0,
+            "bytes": recording.bytes,
             "renamed": true,
             "state": "source_removed",
+            "publication": publication,
         })
         .to_string(),
     )
@@ -5017,6 +6934,119 @@ fn imported_meeting(f: &Fixture, name: &str) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+#[test]
+fn bulk_summary_preview_counts_due_synthetic_audio_in_its_scope_without_writing() {
+    use broscribe_core::config::{ProviderConfig, Retention};
+    use broscribe_core::schema::{Enrichment, now};
+
+    let f = Fixture::new();
+    let eligible = MeetingId::parse(&import_one(&f, "needs-summary.wav")).unwrap();
+    // Use distinct audio so both imports have their own meeting.
+    let other_path = f.tmp.path().join("in").join("has-summary.wav");
+    let mut other_audio = conversation();
+    other_audio[0] = 0.5;
+    write_wav(&other_path, &other_audio);
+    let other = f.json(&["import", other_path.to_str().unwrap()]);
+    let other = MeetingId::parse(other["meeting_id"].as_str().unwrap()).unwrap();
+    assert_ne!(eligible, other);
+    let lib = f.library();
+    let paths = [&eligible, &other].map(|id| {
+        let recording = lib.load_meeting(id).unwrap().recording.unwrap();
+        lib.meeting_dir(id).unwrap().join(recording.path)
+    });
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&other)?;
+        meeting.enrichment = Some(
+            serde_json::from_value::<Enrichment>(serde_json::json!({
+                "provider": "synthetic", "created_at": now(), "summary": "Synthetic summary"
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    Config::update(&f.data_dir(), |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        let id = "openai-embeddings";
+        config.profile.text_embedding = id.into();
+        config.providers.insert(
+            id.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(now()),
+                model: Some("synthetic-search".into()),
+                base_url: Some("https://search.example.invalid/v1".into()),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    enable_http(&f, "openai-http", 9);
+    let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(preview["meetings"], 1);
+    assert_eq!(preview["after_save"]["retention"]["recordings"], 1);
+    assert_eq!(preview["after_save"]["retention"]["policy"], "processed");
+    assert_eq!(
+        preview["after_save"]["remote_search_provider"],
+        "OpenAI-compatible embeddings API (https://search.example.invalid)"
+    );
+    assert!(!preview.to_string().contains("/v1"));
+    assert_eq!(paths.map(std::fs::read).map(Result::unwrap), before);
+    assert!(lib.load_meeting(&eligible).unwrap().enrichment.is_none());
+
+    let recheck = f.json(&["identity", "re-resolve", "--dry-run"]);
+    assert_eq!(
+        recheck["after_save"]["remote_search_provider"],
+        preview["after_save"]["remote_search_provider"]
+    );
+    assert_eq!(recheck["after_save"]["retention"]["policy"], "processed");
+
+    let repair = f.json(&[
+        "library",
+        "repair",
+        "--only",
+        "deletions,identity",
+        "--dry-run",
+    ]);
+    assert_eq!(repair["retention_policy"], "processed");
+    assert_eq!(
+        repair["scopes"]["deletions"]["unreadable_deletion_markers"],
+        0
+    );
+    assert_eq!(
+        repair["remote_search_provider"],
+        preview["after_save"]["remote_search_provider"]
+    );
+
+    let index = broscribe_core::index::Index::path(lib.root());
+    std::fs::remove_file(&index).unwrap();
+    let rebuild = f.json(&["index", "rebuild", "--dry-run"]);
+    assert_eq!(
+        rebuild["remote_search_provider"],
+        preview["after_save"]["remote_search_provider"]
+    );
+    assert!(!index.exists(), "a dry run must not rebuild the index");
+
+    Config::update(&f.data_dir(), |config| {
+        config
+            .providers
+            .get_mut("openai-embeddings")
+            .unwrap()
+            .base_url = Some("http://localhost:11434/v1".into());
+        Ok(())
+    })
+    .unwrap();
+    let local = f.json(&["index", "rebuild", "--dry-run"]);
+    assert_eq!(
+        local["remote_search_provider"],
+        "OpenAI-compatible embeddings API (http://localhost:11434)"
+    );
 }
 
 #[test]
@@ -5144,6 +7174,95 @@ fn reprocess_runs_leased_and_excludes_a_queued_reprocessing() {
     assert_eq!(jobs[0].state, JobState::Queued, "{:?}", jobs[0]);
     // The queued request is left as it was, never replaced by this one.
     assert_eq!(jobs[0].input["asr_only"], true, "{}", jobs[0].input);
+}
+
+#[test]
+fn reprocess_queue_pins_the_speech_models_across_settings_changes() {
+    use broscribe_core::queue::REPROCESS_KIND;
+    use broscribe_pipeline::reprocess::{SpeechProfile, profile_named};
+
+    for name in [None, Some("whisper-small")] {
+        let f = Fixture::new();
+        let id = imported_meeting(&f, "reprocess-pinned.wav");
+        let queue = Queue::open(f.lib()).unwrap();
+        let mut settings = Config::load(&f.data_dir()).unwrap();
+        let choices = f.json(&["models", "list"]);
+        let stale = choices["active_speech_profile"]["speech_profile_fingerprint"]
+            .as_str()
+            .unwrap();
+        settings.profile.asr = "synthetic-selected-asr".into();
+        settings.save(&f.data_dir()).unwrap();
+
+        let (code, v) = json_fail(
+            &f,
+            &[
+                "reprocess",
+                &id,
+                "--queue",
+                "--expect-speech-profile",
+                stale,
+            ],
+        );
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (1, Some("preview_changed"))
+        );
+        let (code, v) = json_fail(&f, &["reprocess", &id, "--queue", "--profile", "unknown"]);
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (1, Some("invalid_input"))
+        );
+        assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+
+        let resolved = SpeechProfile::from(&profile_named(&settings.profile, name).unwrap());
+        let mut args = vec!["reprocess", &id, "--queue"];
+        if let Some(name) = name {
+            let choice = choices["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == name)
+                .unwrap();
+            let fingerprint = choice["speech_profile_fingerprint"].as_str().unwrap();
+            args.extend(["--profile", name, "--expect-speech-profile", fingerprint]);
+        }
+        let v = f.json(&args);
+        assert_eq!(v["queued"], true);
+        assert_eq!(v["meeting_id"], id);
+        assert_eq!(v["agent_notified"], false);
+        let jobs = queue.list(REPROCESS_KIND).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(v["job_id"], job.id.as_str());
+        assert_eq!(
+            v["speech_profile"],
+            serde_json::to_value(&resolved).unwrap()
+        );
+        assert_eq!(job.input["speech_profile"], v["speech_profile"]);
+        assert_eq!(job.input["profile"].as_str(), name);
+
+        settings.profile.vad = "synthetic-new-vad".into();
+        settings.profile.asr = "synthetic-new-asr".into();
+        settings.profile.diarization = "synthetic-new-diarization".into();
+        settings.profile.speaker_embedding = "synthetic-new-embedding".into();
+        settings.save(&f.data_dir()).unwrap();
+        f.json(&["queue", "work"]);
+        let meeting = f
+            .library()
+            .load_meeting(&MeetingId::parse(&id).unwrap())
+            .unwrap();
+        assert_eq!(meeting.models.vad.as_deref(), Some(resolved.vad.as_str()));
+        assert_eq!(meeting.models.asr.as_deref(), Some(resolved.asr.as_str()));
+        assert_eq!(
+            meeting.models.diarization.as_deref(),
+            Some(resolved.diarization.as_str())
+        );
+        assert_eq!(
+            meeting.models.speaker_embedding.as_deref(),
+            Some(resolved.speaker_embedding.as_str())
+        );
+        assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -5752,6 +7871,13 @@ fn providers_test_names_only_the_model_that_ran() {
 /// A loopback server answering one request with `body`; joining it gives
 /// that request (head and body).
 fn serve_once(body: String) -> (u16, std::thread::JoinHandle<String>) {
+    serve_once_with(body, || {})
+}
+
+fn serve_once_with(
+    body: String,
+    on_request: impl FnOnce() + Send + 'static,
+) -> (u16, std::thread::JoinHandle<String>) {
     use std::io::{BufRead, BufReader, Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5775,6 +7901,7 @@ fn serve_once(body: String) -> (u16, std::thread::JoinHandle<String>) {
         let mut payload = vec![0u8; len];
         reader.read_exact(&mut payload).unwrap();
         request.push_str(&String::from_utf8(payload).unwrap());
+        on_request();
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -5783,6 +7910,943 @@ fn serve_once(body: String) -> (u16, std::thread::JoinHandle<String>) {
         request
     });
     (port, server)
+}
+
+fn enable_http(f: &Fixture, id: &str, port: u16) {
+    use broscribe_core::config::ProviderConfig;
+    Config::update(&f.data_dir(), |config| {
+        config.providers.insert(
+            id.into(),
+            ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("synthetic-model".into()),
+                base_url: Some(format!("http://127.0.0.1:{port}/private-path")),
+            },
+        );
+        if id == "openai-embeddings" {
+            config.profile.text_embedding = id.into();
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A destination which records unintended connections without hanging its caller.
+fn observe_requests() -> (u16, impl FnOnce() -> usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let finished = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = finished.clone();
+    let thread = std::thread::spawn(move || {
+        let mut requests = 0;
+        loop {
+            let done = finished.load(Ordering::Acquire);
+            match listener.accept() {
+                Ok(_) => requests += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if done {
+                        return requests;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("test listener: {e}"),
+            }
+        }
+    });
+    (port, move || {
+        stop.store(true, Ordering::Release);
+        thread.join().unwrap()
+    })
+}
+
+#[test]
+fn bulk_summary_does_not_send_search_excerpts_after_consent_is_revoked() {
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "revoke-during-summary.wav");
+    let other_path = f.tmp.path().join("in").join("already-summarised.wav");
+    let mut other_samples = conversation();
+    other_samples[0] = 0.5;
+    write_wav(&other_path, &other_samples);
+    let other = f.json(&["import", other_path.to_str().unwrap()]);
+    let other = MeetingId::parse(other["meeting_id"].as_str().unwrap()).unwrap();
+    let edited = MeetingId::parse(&meeting).unwrap();
+    assert_ne!(edited, other);
+    let lib = f.library();
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&other)?;
+        meeting.enrichment = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "synthetic", "created_at": broscribe_core::schema::now(),
+                "summary": "Existing synthetic summary."
+            }))
+            .unwrap(),
+        );
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    let [edited_audio, other_audio] = [&edited, &other].map(|id| {
+        let recording = lib.load_meeting(id).unwrap().recording.unwrap();
+        lib.meeting_dir(id).unwrap().join(recording.path)
+    });
+    assert!(edited_audio.is_file() && other_audio.is_file());
+    Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let (search_port, requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", search_port);
+
+    let data_dir = f.data_dir();
+    let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
+    let (llm_port, call) = serve_once_with(
+        serde_json::json!({
+            "choices":[{"message":{"content":summary.to_string()}}]
+        })
+        .to_string(),
+        move || {
+            Config::update(&data_dir, |config| {
+                let search = config.providers.get_mut("openai-embeddings").unwrap();
+                search.enabled = false;
+                search.consented_at = None;
+                Ok(())
+            })
+            .unwrap();
+        },
+    );
+    enable_http(&f, "openai-http", llm_port);
+    let response = f.json(&["enrich", "--all", "--missing-only", "--yes"]);
+    assert_eq!(response["enriched"][0]["meeting_id"], meeting, "{response}");
+    assert!(!edited_audio.exists());
+    assert!(other_audio.is_file());
+    assert!(call.join().unwrap().contains("/chat/completions"));
+    assert_eq!(requests(), 0, "revoked Search received a connection");
+}
+
+#[test]
+fn confirmed_maintenance_refuses_a_new_search_destination() {
+    let f = Fixture::new();
+    imported_meeting(&f, "preview-destination.wav");
+    enable_http(&f, "openai-http", 9);
+    let operations = [
+        vec!["enrich", "--all", "--missing-only"],
+        vec!["identity", "re-resolve"],
+        vec!["index", "rebuild"],
+        vec!["library", "repair", "--only", "identity"],
+    ];
+    let preview = |operation: &[&str]| {
+        let mut args = operation.to_vec();
+        args.push("--dry-run");
+        f.json(&args)
+    };
+    let local = operations.each_ref().map(|operation| preview(operation));
+    let (approved_port, approved_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", approved_port);
+    let approved = operations.each_ref().map(|operation| preview(operation));
+    let (unapproved_port, unapproved_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", unapproved_port);
+    let search_report = |index: usize, answer: &Value| {
+        if index < 2 {
+            answer["after_save"].clone()
+        } else {
+            answer.clone()
+        }
+    };
+    for (index, operation) in operations.into_iter().enumerate() {
+        let local_search = search_report(index, &local[index]);
+        assert!(local_search["remote_search_provider"].is_null());
+        let approved_search = search_report(index, &approved[index]);
+        let label = approved_search["remote_search_provider"].as_str().unwrap();
+        assert!(label.contains(&format!("http://127.0.0.1:{approved_port}")));
+        assert!(!label.contains("private-path"));
+        for shown in [&local[index], &approved[index]] {
+            let search = search_report(index, shown);
+            let mut args = operation.clone();
+            if index == 0 || index == 3 {
+                args.push("--yes");
+            }
+            if index == 2 {
+                args.extend([
+                    "--expect-search",
+                    search["search_confirmation"].as_str().unwrap(),
+                ]);
+            } else {
+                args.extend([
+                    "--expect-preview",
+                    shown["preview_confirmation"].as_str().unwrap(),
+                ]);
+            }
+            let (code, answer) = json_fail(&f, &args);
+            assert_eq!(code, 1, "{answer}");
+            assert_eq!(answer["error"]["code"], "preview_changed", "{answer}");
+        }
+    }
+    assert_eq!(approved_requests(), 0);
+    assert_eq!(unapproved_requests(), 0);
+}
+
+#[test]
+fn r54_maintenance_accepts_unchanged_plans_and_reports_bulk_summary_retention() {
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "maintenance-preview-round-trip.wav");
+    let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
+    let (port, call) = serve_once(
+        serde_json::json!({
+            "choices": [{"message": {"content": summary.to_string()}}]
+        })
+        .to_string(),
+    );
+    enable_http(&f, "openai-http", port);
+
+    for operation in [
+        vec!["identity", "re-resolve"],
+        vec!["library", "repair", "--only", "index,identity"],
+    ] {
+        let mut dry_run = operation.clone();
+        dry_run.push("--dry-run");
+        let preview = f.json(&dry_run);
+        let mut apply = operation;
+        if apply[0] == "library" {
+            apply.push("--yes");
+        }
+        apply.extend([
+            "--expect-preview",
+            preview["preview_confirmation"].as_str().unwrap(),
+        ]);
+        assert_eq!(f.json(&apply)["dry_run"], false);
+    }
+
+    Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    let apply = [
+        "enrich",
+        "--all",
+        "--missing-only",
+        "--yes",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ];
+    let result = f.json(&apply);
+    assert_eq!(result["enriched"][0]["meeting_id"], meeting);
+    assert_eq!(result["retention"]["recordings"], 1, "{result}");
+    assert!(call.join().unwrap().contains("/chat/completions"));
+    let (code, response) = json_fail(&f, &apply);
+    assert_eq!(code, 1, "{response}");
+    assert_eq!(response["error"]["code"], "preview_changed", "{response}");
+}
+
+#[test]
+fn r54_voice_recheck_reports_completed_follow_up_retention() {
+    let f = Fixture::new();
+    let id = MeetingId::parse(&imported_meeting(&f, "recheck-retention.wav")).unwrap();
+    let lib = f.library();
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&id)?;
+        meeting.speakers[0].assignment = broscribe_core::schema::Assignment::Suggested;
+        meeting.speakers[0].suggestion = Some(broscribe_core::schema::Suggestion {
+            person_id: broscribe_core::PersonId::parse("p-000001")?,
+            score: 0.9,
+        });
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    Config::update(&f.data_dir(), |config| {
+        config.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let preview = f.json(&["identity", "re-resolve", "--dry-run"]);
+    assert_eq!(
+        preview["after_save"]["retention"]["recordings"], 1,
+        "{preview}"
+    );
+    let result = f.json(&[
+        "identity",
+        "re-resolve",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ]);
+    assert_eq!(result["retention"]["recordings"], 1, "{result}");
+}
+
+#[test]
+fn confirmed_bulk_summary_refuses_an_edited_transcript_in_the_same_scope() {
+    let f = Fixture::new();
+    let meeting = MeetingId::parse(&imported_meeting(&f, "approved-transcript.wav")).unwrap();
+    let (port, requests) = observe_requests();
+    enable_http(&f, "openai-http", port);
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(preview["meetings"], 1);
+    let lib = f.library();
+    lib.write(|tx| {
+        let mut current = tx.load_meeting(&meeting)?;
+        current.segments[0].text = "Replacement synthetic speech.".into();
+        tx.save_meeting(&current)
+    })
+    .unwrap();
+
+    let (code, response) = json_fail(
+        &f,
+        &[
+            "enrich",
+            "--all",
+            "--missing-only",
+            "--yes",
+            "--expect-preview",
+            preview["preview_confirmation"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "{response}");
+    assert_eq!(response["error"]["code"], "preview_changed");
+    assert!(lib.load_meeting(&meeting).unwrap().enrichment.is_none());
+    assert_eq!(requests(), 0);
+}
+
+#[test]
+fn confirmed_bulk_summary_keeps_its_result_when_retention_changes_after_admission() {
+    use broscribe_core::config::Retention;
+
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "retention-during-summary.wav");
+    let id = MeetingId::parse(&meeting).unwrap();
+    let lib = f.library();
+    let recording = lib.load_meeting(&id).unwrap().recording.unwrap();
+    let audio = lib.meeting_dir(&id).unwrap().join(recording.path);
+    Config::update(&f.data_dir(), |config| {
+        config.retention = Retention::KeepForever;
+        Ok(())
+    })
+    .unwrap();
+
+    let data_dir = f.data_dir();
+    let summary = serde_json::json!({"summary":"A synthetic summary.", "decisions":[], "actions":[], "topics":[], "keywords":[], "tags":[]});
+    let (port, call) = serve_once_with(
+        serde_json::json!({"choices":[{"message":{"content":summary.to_string()}}]}).to_string(),
+        move || {
+            Config::update(&data_dir, |config| {
+                config.retention = Retention::DeleteImmediately {
+                    wait_until_named: false,
+                };
+                Ok(())
+            })
+            .unwrap();
+        },
+    );
+    enable_http(&f, "openai-http", port);
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    assert_eq!(preview["after_save"]["retention"]["recordings"], 0);
+    let (code, output, notes) = f.run(&[
+        "--json",
+        "enrich",
+        "--all",
+        "--missing-only",
+        "--yes",
+        "--expect-preview",
+        preview["preview_confirmation"].as_str().unwrap(),
+    ]);
+
+    assert_eq!(code, 0, "{output}\n{notes}");
+    let response: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(response["enriched"][0]["meeting_id"], meeting);
+    assert!(call.join().unwrap().contains("/chat/completions"));
+    assert!(notes.contains("preview_changed"), "{notes}");
+    assert!(lib.load_meeting(&id).unwrap().enrichment.is_some());
+    assert!(audio.is_file());
+}
+
+#[test]
+fn summary_and_template_refuse_replaced_approved_provider() {
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "generation-destination.wav");
+    let (old_port, old_requests) = observe_requests();
+    let (new_port, new_requests) = observe_requests();
+    enable_http(&f, "openai-http", old_port);
+    let preview = f.json(&["enrich", "--all", "--missing-only", "--dry-run"]);
+    let list = f.json(&["providers", "list"]);
+    let provider = list["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "openai-http")
+        .unwrap();
+    let approved = provider["provider_confirmation"].as_str().unwrap();
+    assert!(
+        preview["summary_providers"][0]
+            .as_str()
+            .unwrap()
+            .contains(&format!("127.0.0.1:{old_port}"))
+    );
+    f.json(&[
+        "enrich",
+        &meeting,
+        "--queue",
+        "--provider",
+        "openai-http",
+        "--expect-providers",
+        approved,
+    ]);
+    f.json(&[
+        "templates",
+        "run",
+        &meeting,
+        "bant",
+        "--queue",
+        "--provider",
+        "openai-http",
+        "--expect-providers",
+        approved,
+    ]);
+
+    enable_http(&f, "openai-http", new_port);
+    for command in [
+        vec![
+            "enrich",
+            "--all",
+            "--missing-only",
+            "--yes",
+            "--expect-providers",
+            preview["provider_confirmation"].as_str().unwrap(),
+        ],
+        vec![
+            "templates",
+            "run",
+            &meeting,
+            "bant",
+            "--provider",
+            "openai-http",
+            "--expect-providers",
+            approved,
+        ],
+    ] {
+        let (code, answer) = json_fail(&f, &command);
+        assert_eq!(code, 1, "{answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            if command[0] == "enrich" {
+                "preview_changed"
+            } else {
+                "consent_required"
+            },
+            "{answer}",
+        );
+    }
+    let (_, _, err) = f.run(&["queue", "work"]);
+    let jobs = Queue::open(f.lib()).unwrap().jobs().unwrap();
+    for kind in ["enrich", "template"] {
+        let job = jobs.iter().find(|job| job.kind == kind).expect(kind);
+        assert_eq!(job.state, JobState::Failed, "{job:?} {err}");
+    }
+    assert_eq!(old_requests(), 0);
+    assert_eq!(new_requests(), 0);
+}
+
+#[test]
+fn search_model_selection_rejects_a_stale_picker_grant_without_writes() {
+    use broscribe_core::config::ProviderConsent;
+
+    let f = Fixture::new();
+    imported_meeting(&f, "search-picker.wav");
+    let (old_port, old_requests) = observe_requests();
+    let (new_port, new_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", old_port);
+    let shown = Config::load(&f.data_dir()).unwrap();
+    let grant = ProviderConsent::capture(&shown, "openai-embeddings", true).unwrap();
+    assert_eq!(
+        grant.origin(),
+        Some(format!("http://127.0.0.1:{old_port}").as_str())
+    );
+    let displayed = grant
+        .search_fingerprint(
+            shown
+                .provider("openai-embeddings")
+                .and_then(|p| p.model.as_deref()),
+        )
+        .unwrap();
+    enable_http(&f, "openai-embeddings", new_port);
+    Config::update(&f.data_dir(), |config| {
+        config.profile.text_embedding = Config::default().profile.text_embedding;
+        Ok(())
+    })
+    .unwrap();
+
+    let (code, response) = json_fail(
+        &f,
+        &[
+            "models",
+            "use",
+            "text_embedding",
+            "openai-embeddings",
+            "--expect-search",
+            &displayed,
+        ],
+    );
+    assert_eq!(code, 1, "{response}");
+    assert_eq!(response["error"]["code"], "preview_changed", "{response}");
+    assert_eq!(
+        Config::load(&f.data_dir()).unwrap().profile.text_embedding,
+        Config::default().profile.text_embedding,
+    );
+    let queue = Queue::open(f.lib()).unwrap();
+    assert!(
+        queue
+            .list(broscribe_core::queue::VECTORS_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(old_requests(), 0);
+    assert_eq!(new_requests(), 0);
+}
+
+#[test]
+fn refreshing_vectors_rechecks_the_job_between_http_batches() {
+    use broscribe_core::index::Index;
+    use broscribe_core::learning::InFlight;
+    use broscribe_core::ops::{SpeakerChange, SpeakerState};
+    use broscribe_core::queue::{JobId, VECTORS_KIND};
+    use broscribe_pipeline::reresolve::{RERESOLVE_IN_FLIGHT, re_resolve};
+
+    let f = Fixture::new();
+    let id = MeetingId::parse(&imported_meeting(&f, "search-narrowed.wav")).unwrap();
+    let library = f.library();
+    library
+        .write(|tx| {
+            let mut meeting = tx.library().load_meeting(&id)?;
+            let segment = meeting.segments[0].clone();
+            meeting.segments = (0..70)
+                .map(|i| {
+                    let mut segment = segment.clone();
+                    segment.id = i;
+                    segment.start = f64::from(i) * 60.0;
+                    segment.end = segment.start + 1.0;
+                    segment.text = format!("Original window {i}.");
+                    segment.words.clear();
+                    segment
+                })
+                .collect();
+            tx.save_meeting(&meeting)?;
+            Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+        })
+        .unwrap();
+
+    let config = Config::load(&f.data_dir()).unwrap();
+    let local = broscribe_pipeline::vectors::search_confirmation(&config, &f.data_dir()).unwrap();
+    let revised_lib = library.clone();
+    let revised_id = id.clone();
+    let body = serde_json::json!({
+        "data": vec![serde_json::json!({"embedding": [1.0, 0.0]}); 64],
+    });
+    let (port, first) = serve_once_with(body.to_string(), move || {
+        // The worker is waiting for its first HTTP response. Recover a
+        // local-only recheck whose revised transcript reached the file.
+        let checkpoint = revised_lib.root().join(RERESOLVE_IN_FLIGHT);
+        revised_lib
+            .write(|tx| {
+                let mut meeting = tx.library().load_meeting(&revised_id)?;
+                let speaker = &meeting.speakers[0];
+                let after = SpeakerState::of(speaker);
+                let mut before = after.clone();
+                before.assignment = broscribe_core::schema::Assignment::Suggested;
+                broscribe_core::fsutil::write_json_atomic(
+                    &checkpoint,
+                    &InFlight {
+                        meeting_id: revised_id.clone(),
+                        source: false,
+                        changes: vec![SpeakerChange {
+                            meeting_id: revised_id.clone(),
+                            speaker_id: speaker.id,
+                            before,
+                            after,
+                        }],
+                        search_confirmation: Some(local),
+                        publication: None,
+                        search_revision: None,
+                    },
+                )?;
+                for segment in &mut meeting.segments {
+                    segment.text.push_str(" Unapproved revised text.");
+                }
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+        re_resolve(&revised_lib, "synthetic-speaker-model", None).unwrap();
+        assert!(!checkpoint.exists());
+        let job = Queue::open(revised_lib.root())
+            .unwrap()
+            .get(&JobId::for_key(VECTORS_KIND, revised_id.as_str()))
+            .unwrap();
+        assert_eq!(job.state, JobState::Running);
+        assert_eq!(job.input["search_confirmation"], "");
+    });
+    enable_http(&f, "openai-embeddings", port);
+    f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+    let queue = Queue::open(f.lib()).unwrap();
+    assert_eq!(queue.list(VECTORS_KIND).unwrap().len(), 1);
+    let done = f.json(&["queue", "work"]);
+    assert_eq!(done["done"], 1, "{done}");
+    assert_eq!(done["failed"], 0, "{done}");
+    assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
+    let first = first.join().unwrap();
+    assert!(first.contains("Original window"));
+    assert!(!first.contains("Unapproved revised text"));
+}
+
+#[test]
+fn transcribe_again_local_preview_cannot_authorize_a_restored_search_provider() {
+    use broscribe_core::queue::REPROCESS_KIND;
+
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "search-registry-change.wav");
+    let (port, requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", port);
+    let registry = f.data_dir().join("models.toml");
+    // A local entry shadows this already-consented provider until removed.
+    std::fs::write(
+        &registry,
+        r#"
+[[model]]
+id = "openai-embeddings"
+roles = ["text_embedding"]
+runtime = "model2vec"
+license = "MIT"
+license_verified = true
+"#,
+    )
+    .unwrap();
+    let config = Config::load(&f.data_dir()).unwrap();
+    let resolved = broscribe_pipeline::vectors::search_destination(&config, &f.data_dir()).unwrap();
+    let search = &f.json(&["models", "list"])["search"];
+    assert!(search["remote_search_provider"].is_null(), "{search}");
+    let local = search["search_confirmation"].as_str().unwrap();
+    std::fs::remove_file(registry).unwrap();
+    // Rendering a destination already resolved for display uses that same
+    // value for its token, even after the underlying registry has changed.
+    let pair = resolved.preview().unwrap();
+    assert!(pair.label.is_none());
+    assert_eq!(pair.token, local);
+    let restored = &f.json(&["models", "list"])["search"];
+    assert!(
+        restored["remote_search_provider"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("127.0.0.1:{port}"))
+    );
+    assert_ne!(restored["search_confirmation"], local);
+    let (code, answer) = json_fail(
+        &f,
+        &["reprocess", &meeting, "--queue", "--expect-search", local],
+    );
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["error"]["code"], "preview_changed", "{answer}");
+    assert!(
+        Queue::open(f.lib())
+            .unwrap()
+            .list(REPROCESS_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(requests(), 0);
+}
+
+#[test]
+fn r58_reprocess_rejects_a_token_from_before_the_recording_was_frozen() {
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    use broscribe_core::queue::REPROCESS_KIND;
+    use broscribe_core::retention::reprocess_preview;
+
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "recording-origin.wav");
+    let lib = f.library();
+    let meeting = lib.load_meeting(&MeetingId::parse(&id).unwrap()).unwrap();
+    let config = Config::load(&f.data_dir()).unwrap();
+    let preview =
+        reprocess_preview(&lib, &meeting, &config, broscribe_core::schema::now()).unwrap();
+    let store = Store::library(lib.root());
+    let mut ledger = store.read(&Owner::Meeting(meeting.id)).unwrap().unwrap();
+    ledger
+        .entries
+        .iter_mut()
+        .find(|entry| entry.kind == Kind::Recording)
+        .unwrap()
+        .legacy = Some(true);
+    store.write(&ledger).unwrap();
+    let args = [
+        "reprocess",
+        &id,
+        "--queue",
+        "--expect-retention",
+        &preview.token,
+    ];
+    let (code, answer) = json_fail(&f, &args);
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["error"]["code"], "preview_changed");
+    let queue = Queue::open(f.lib()).unwrap();
+    assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+}
+
+#[test]
+fn transcribe_again_rechecks_retention_after_waiting_for_the_writer() {
+    use broscribe_core::queue::REPROCESS_KIND;
+    use broscribe_core::retention::reprocess_preview;
+    use broscribe_core::schema::RetentionOverride;
+
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "retention-writer.wav");
+    let lib = f.library();
+    let meeting = MeetingId::parse(&id).unwrap();
+    let config = Config::load(&f.data_dir()).unwrap();
+    let preview = reprocess_preview(
+        &lib,
+        &lib.load_meeting(&meeting).unwrap(),
+        &config,
+        broscribe_core::schema::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        preview.label,
+        broscribe_core::retention::ReprocessRetention::Keep
+    );
+
+    let (code, answer) = std::thread::scope(|scope| {
+        let (ready, waiting) = std::sync::mpsc::sync_channel(0);
+        let mut command = None;
+        lib.write(|tx| {
+            let f = &f;
+            let id = &id;
+            let token = &preview.token;
+            command = Some(scope.spawn(move || {
+                ready.send(()).unwrap();
+                json_fail(
+                    f,
+                    &["reprocess", id, "--queue", "--expect-retention", token],
+                )
+            }));
+            waiting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!command.as_ref().unwrap().is_finished());
+            let mut saved = tx.load_meeting(&meeting)?;
+            saved.recording.as_mut().unwrap().retention_override =
+                Some(RetentionOverride::DeleteNow);
+            tx.save_meeting(&saved)
+        })
+        .unwrap();
+        command.unwrap().join().unwrap()
+    });
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["error"]["code"], "preview_changed", "{answer}");
+    assert!(
+        Queue::open(f.lib())
+            .unwrap()
+            .list(REPROCESS_KIND)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        lib.meeting_audio_path(&lib.load_meeting(&meeting).unwrap())
+            .unwrap()
+            .unwrap()
+            .is_file()
+    );
+}
+
+#[test]
+fn confirmed_retention_refuses_a_new_recording_under_the_same_policy() {
+    let f = Fixture::new();
+    let id = imported_meeting(&f, "retention-confirmation.wav");
+    let lib = f.library();
+    let id = MeetingId::parse(&id).unwrap();
+    let before = f.json(&["retention", "apply", "--dry-run", "--policy", "keep"]);
+    let token = before["preview_confirmation"].as_str().unwrap();
+    lib.write(|tx| {
+        let mut meeting = tx.load_meeting(&id)?;
+        meeting.recording.as_mut().unwrap().retention_override =
+            Some(broscribe_core::schema::RetentionOverride::DeleteNow);
+        tx.save_meeting(&meeting)
+    })
+    .unwrap();
+    let (code, answer) = json_fail(
+        &f,
+        &[
+            "retention",
+            "apply",
+            "--expect-policy",
+            "keep",
+            "--expect-preview",
+            token,
+        ],
+    );
+    assert_eq!(code, 1, "{answer}");
+    assert_eq!(answer["error"]["code"], "preview_changed", "{answer}");
+    let current = f.json(&["retention", "apply", "--dry-run", "--policy", "keep"]);
+    assert_eq!(current["recordings"], 1);
+    let applied = f.json(&[
+        "retention",
+        "apply",
+        "--expect-policy",
+        "keep",
+        "--expect-preview",
+        current["preview_confirmation"].as_str().unwrap(),
+    ]);
+    assert_eq!(applied["recordings"], 1, "{applied}");
+}
+
+#[test]
+fn queued_reprocessing_approved_for_local_search_never_sends_to_a_new_server() {
+    use broscribe_core::queue::{REPROCESS_KIND, VECTORS_KIND};
+
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "reprocessing-search.wav");
+    let config = Config::load(&f.data_dir()).unwrap();
+    let confirmed =
+        broscribe_pipeline::vectors::search_confirmation(&config, &f.data_dir()).unwrap();
+    f.json(&[
+        "reprocess",
+        &meeting,
+        "--queue",
+        "--expect-search",
+        &confirmed,
+    ]);
+    let queue = Queue::open(f.lib()).unwrap();
+    let jobs = queue.list(REPROCESS_KIND).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].input["search_confirmation"], confirmed);
+
+    let (port, requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", port);
+    let selected = f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+    assert_eq!(selected["refresh_queued"], 1, "{selected}");
+    assert_eq!(queue.list(VECTORS_KIND).unwrap().len(), 1);
+    let report = f.json(&["queue", "work"]);
+    assert_eq!(report["done"], 2, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    assert!(queue.list(REPROCESS_KIND).unwrap().is_empty());
+    assert!(queue.list(VECTORS_KIND).unwrap().is_empty());
+    assert_eq!(requests(), 0);
+}
+
+#[test]
+fn a_new_search_model_choice_replaces_older_role_only_work() {
+    use broscribe_core::queue::VECTORS_KIND;
+
+    let f = Fixture::new();
+    imported_meeting(&f, "search-new-role.wav");
+    let (old_port, old_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", old_port);
+    f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+    let queue = Queue::open(f.lib()).unwrap();
+    let initial = queue.list(VECTORS_KIND).unwrap();
+    assert_eq!(initial.len(), 1);
+    let (new_port, new_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", new_port);
+    f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+    let changed = queue.list(VECTORS_KIND).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].id, initial[0].id);
+    assert_ne!(
+        changed[0].input["search_confirmation"],
+        initial[0].input["search_confirmation"]
+    );
+    assert_eq!(
+        changed[0].input["search_confirmation"],
+        broscribe_pipeline::vectors::search_confirmation(
+            &Config::load(&f.data_dir()).unwrap(),
+            &f.data_dir(),
+        )
+        .unwrap()
+    );
+    assert_eq!(old_requests(), 0);
+    assert_eq!(new_requests(), 0);
+}
+
+#[test]
+fn queued_search_model_refresh_does_not_follow_a_replacement_server() {
+    let f = Fixture::new();
+    imported_meeting(&f, "index-queue-destination.wav");
+    let (old_port, old_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", old_port);
+    let approved = Config::load(&f.data_dir()).unwrap();
+    let selection = f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+    assert_eq!(selection["refresh_queued"], 1, "{selection}");
+    let queue = Queue::open(f.lib()).unwrap();
+    let job = &queue.list(broscribe_core::queue::VECTORS_KIND).unwrap()[0];
+    assert!(job.input["search_confirmation"].is_string());
+    let (new_port, new_requests) = observe_requests();
+    enable_http(&f, "openai-embeddings", new_port);
+    let (_, _, err) = f.run(&["queue", "work"]);
+    let failed = queue.get(&job.id).unwrap();
+    assert_eq!(failed.state, JobState::Failed, "{failed:?} {err}");
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Search destination")
+    );
+    Config::update(&f.data_dir(), |config| {
+        config.providers.insert(
+            "openai-embeddings".into(),
+            approved.providers["openai-embeddings"].clone(),
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(!failed.is_claimable(), "{failed:?}");
+    assert!(
+        queue
+            .claim(&f.library(), &job.id, f.deps.process.as_ref())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(old_requests(), 0);
+    assert_eq!(new_requests(), 0);
+}
+
+#[test]
+fn consent_confirmation_does_not_enable_a_different_http_server() {
+    let f = Fixture::new();
+    let first = "http://127.0.0.1:11111";
+    let next = "http://127.0.0.1:22222/v1";
+    f.json(&[
+        "providers",
+        "configure",
+        "openai-embeddings",
+        "--base-url",
+        next,
+        "--model",
+        "synthetic",
+    ]);
+    let (code, response) = json_fail(
+        &f,
+        &[
+            "providers",
+            "enable",
+            "openai-embeddings",
+            "--accept",
+            "--expect-origin",
+            first,
+        ],
+    );
+    assert_eq!(code, 1, "{response}");
+    assert_eq!(response["error"]["code"], "consent_required");
+    assert!(
+        !Config::load(&f.data_dir())
+            .unwrap()
+            .provider("openai-embeddings")
+            .unwrap()
+            .is_consented()
+    );
 }
 
 /// `providers test` of an HTTP embedding provider names the model the
@@ -5919,6 +8983,225 @@ fn commands_on_existing_data_never_create_a_missing_library() {
             "{command:?} created an empty library"
         );
     }
+}
+
+#[test]
+fn audit_export_preserves_profile_config() {
+    let f = Fixture::new();
+    let input = f.wav("synthetic-transcript.wav");
+    let imported = f.json(&["import", input.to_str().unwrap()]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    let data = f.data_dir();
+    Config::default().save(&data).unwrap();
+    let config = data.join("config.toml");
+    let before = std::fs::read(&config).unwrap();
+    let assert_refused = |destination: &Path| {
+        let (code, out, err) = f.run(&[
+            "--json",
+            "export",
+            id,
+            "--out",
+            destination.to_str().unwrap(),
+        ]);
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        assert_eq!(code, 1, "{out}{err}");
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(result["error"]["code"], "invalid_input");
+    };
+    assert_refused(&config);
+    #[cfg(unix)]
+    {
+        let alias = f.tmp.path().join("profile-alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        assert_refused(&alias.join("config.toml"));
+    }
+
+    let outside = f.tmp.path().join("synthetic-transcript.md");
+    std::fs::write(&outside, "previous export").unwrap();
+    f.json(&["export", id, "--out", outside.to_str().unwrap()]);
+    assert!(
+        std::fs::read_to_string(outside)
+            .unwrap()
+            .contains("pricing")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_exports_reject_non_utf8_destinations_before_writing() {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let f = Fixture::new();
+    let input = f.wav("synthetic-export.wav");
+    let imported = f.json(&["import", input.to_str().unwrap(), "--handling", "reference"]);
+    let id = imported["meeting_id"].as_str().unwrap();
+    for (command, name) in [
+        (vec!["export", id], b"transcript-\xff.txt".as_slice()),
+        (
+            vec!["meeting", "clip", id, "--from", "0", "--to", "1"],
+            b"clip-\xff.wav".as_slice(),
+        ),
+    ] {
+        let target = f.tmp.path().join(OsString::from_vec(name.to_vec()));
+        for json in [true, false] {
+            let mut argv = vec!["broscribe".into(), "--library".into(), f.lib().into()];
+            if json {
+                argv.push("--json".into());
+            }
+            argv.extend(command.iter().map(OsString::from));
+            argv.extend(["--out".into(), target.clone().into()]);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(argv, &f.deps, &mut out, &mut err);
+            assert!(!target.exists());
+            assert_eq!(code, 1);
+            if json {
+                let result: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(result["error"]["code"], "invalid_input", "{command:?}");
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&err).contains("UTF-8"),
+                    "{command:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_import_commit_drops_participant_forgotten_during_decode() {
+    use broscribe_core::{Result, ops, schema::Person};
+    use broscribe_platform::{MediaDecoder, MediaInfo, PcmSink};
+
+    struct ForgetDuringDecode {
+        lib: Library,
+        person_id: broscribe_core::PersonId,
+    }
+
+    impl MediaDecoder for ForgetDuringDecode {
+        fn name(&self) -> &str {
+            "forget-during-decode"
+        }
+
+        fn probe(&self, path: &Path) -> Result<MediaInfo> {
+            SymphoniaDecoder::new().probe(path)
+        }
+
+        fn decode(&self, path: &Path, sink: &mut dyn PcmSink) -> Result<MediaInfo> {
+            ops::with_index(&self.lib, |tx, index| {
+                let outcome = ops::forget_person(tx, index, self.person_id.as_str())?;
+                assert!(outcome.person_deleted);
+                Ok(())
+            })?;
+            SymphoniaDecoder::new().decode(path, sink)
+        }
+    }
+
+    let mut f = Fixture::new();
+    let old = f.wav("a-existing.wav");
+    let existing = f.json(&["import", old.to_str().unwrap()]);
+    let new = old.with_file_name("b-new.wav");
+    write_wav(&new, &sine(330.0, 10.0, 0.5));
+    let lib = Library::open(f.lib()).unwrap();
+    let forgotten = Person::new(lib.new_person_id(), "Robin Synthetic");
+    let retained = Person::new(lib.new_person_id(), "Casey Synthetic");
+    lib.write(|tx| {
+        tx.save_person(&forgotten)?;
+        tx.save_person(&retained)
+    })
+    .unwrap();
+    f.deps.decoder = DecoderChain::new(vec![Box::new(ForgetDuringDecode {
+        lib: lib.clone(),
+        person_id: forgotten.id.clone(),
+    })]);
+    let result = f.json(&[
+        "import",
+        old.parent().unwrap().to_str().unwrap(),
+        "--participant",
+        "Robin Synthetic <robin@example.invalid>",
+        "--participant",
+        "Casey Synthetic",
+    ]);
+    assert_eq!(result["failed"].as_array().unwrap().len(), 0, "{result}");
+    let imported = result["imported"].as_array().unwrap();
+    assert_eq!(imported.len(), 2);
+    assert_eq!(imported[0]["meeting_id"], existing["meeting_id"]);
+    assert_eq!(imported[0]["already_exists"], true);
+    assert_eq!(imported[1]["already_exists"], false);
+    let links: Vec<_> = imported
+        .iter()
+        .map(|outcome| {
+            let id: MeetingId = serde_json::from_value(outcome["meeting_id"].clone()).unwrap();
+            let meeting = lib.load_meeting(&id).unwrap();
+            assert_eq!(
+                meeting.participants[0].name.as_deref(),
+                Some("Robin Synthetic")
+            );
+            assert_eq!(
+                meeting.participants[0].email.as_deref(),
+                Some("robin@example.invalid")
+            );
+            assert_eq!(
+                meeting.participants[1].person_id.as_ref(),
+                Some(&retained.id)
+            );
+            meeting.participants[0].person_id.clone()
+        })
+        .collect();
+    assert_eq!(links, [None, None]);
+}
+
+#[test]
+fn audit_manifest_preview_requires_explicit_audio_path_to_exist() {
+    let f = Fixture::new();
+    let wav = f.wav("synthetic-source.wav");
+    let missing = wav.with_file_name("missing.wav");
+    let manifest = f.tmp.path().join("manifest.json");
+    let entry = serde_json::json!({"sources": [{"path": wav, "role": "mic"}]});
+    let mut missing_entry = entry.clone();
+    missing_entry["audio_path"] = serde_json::json!(missing);
+    std::fs::write(
+        &manifest,
+        serde_json::json!({
+            "format": "broscribe-import-manifest",
+            "version": 2,
+            "meetings": [entry, missing_entry],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = f.json(&[
+        "import",
+        "--manifest",
+        manifest.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    assert_eq!(report["recordings"], serde_json::json!([wav]));
+    assert_eq!(report["skipped"], serde_json::json!([missing]));
+}
+
+#[test]
+fn audit_folder_import_refuses_a_title_in_preview_and_apply() {
+    let f = Fixture::new();
+    let wav = f.wav("synthetic-folder-audio.wav");
+    let folder = wav.parent().unwrap().to_str().unwrap();
+    let answers = [false, true].map(|dry_run| {
+        let mut args = vec!["--json", "import", folder, "--title", "Explicit title"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (code, out, _) = f.run(&args);
+        let result: Value = serde_json::from_str(&out).unwrap();
+        (code, result["error"]["code"].clone())
+    });
+    assert_eq!(
+        answers,
+        [
+            (1, Value::from("invalid_input")),
+            (1, Value::from("invalid_input"))
+        ]
+    );
+    assert!(!f.lib().exists());
 }
 
 #[test]
@@ -6169,4 +9452,2087 @@ fn parity_setup_checks_show_pin_saved_audio_and_voice_readings() {
     let plan = f.json(&["setup", "model-check"]);
     assert!(plan["download_bytes"].as_u64().unwrap() > 0);
     assert!(plan["low_disk"].is_boolean());
+}
+
+#[test]
+fn short_review_list_settings_and_fenced_dry_run_report_retention() {
+    use broscribe_core::config::Retention;
+    use broscribe_core::retention::{self, KeepReason, Verdict};
+    use broscribe_core::schema::Assignment;
+
+    let mut fixture = Fixture::new();
+    let root = fixture.tmp.path();
+    fixture.deps.paths = Box::new(FakePaths::new(root));
+    let id = MeetingId::parse(&import_one(&fixture, "short-voices.wav")).unwrap();
+    let library = fixture.library();
+    library
+        .write(|tx| {
+            let mut meeting = tx.load_meeting(&id)?;
+            assert_eq!(meeting.speakers.len(), 2);
+            meeting.speakers[0].talk_s = 2.999;
+            meeting.speakers[1].talk_s = 3.0;
+            for speaker in &mut meeting.speakers {
+                speaker.assignment = Assignment::None;
+                speaker.person_id = None;
+                speaker.suggestion = None;
+                speaker.centroid = None;
+            }
+            tx.save_meeting(&meeting)?;
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+    Config::update(&fixture.data_dir(), |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: true,
+        };
+        Ok(())
+    })
+    .unwrap();
+    let setting = |args: &[&str]| fixture.json(args)["review_min_speech_s"].clone();
+    assert_eq!(setting(&["settings", "review-min-speech-s"]), 3.0);
+    let normal = fixture.json(&["speakers", "review", "--limit", "1"]);
+    assert_eq!(normal["speakers"].as_array().unwrap().len(), 1);
+    assert_eq!(normal["speakers"][0]["too_short"], false);
+    assert_eq!(normal["too_short"][0]["too_short"], true);
+    let only = fixture.json(&["speakers", "review", "--too-short"]);
+    assert!(only["speakers"].as_array().unwrap().is_empty());
+    assert_eq!(only["too_short"], normal["too_short"]);
+    assert_eq!(setting(&["settings", "review-min-speech-s", "3.1"]), 3.1);
+    let preview = fixture.json(&["speakers", "dismiss-short", "--dry-run"]);
+    assert_eq!(preview["voices"], 2);
+    assert_eq!(preview["meetings"], 1);
+    assert_eq!(preview["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["recordings"][0]["meeting_id"], id.as_str());
+    assert_eq!(preview["recordings"][0]["eligible_after_s"], 600);
+    let (code, words, error) = fixture.run(&["speakers", "dismiss-short", "--dry-run"]);
+    assert_eq!(code, 0, "{error}");
+    assert!(
+        words.contains("2 voices in 1 meeting")
+            && words.contains("600 seconds")
+            && words.contains("cannot bring deleted audio back"),
+        "{words}"
+    );
+    assert_eq!(
+        broscribe_core::ops::review_dismissed_count(&library).unwrap(),
+        0
+    );
+    let (code, _, _) = fixture.run(&["speakers", "dismiss-short"]);
+    assert_eq!(code, 2);
+
+    // Another meeting arrives after the preview. Its only unnamed voice
+    // must keep holding its recording until that occurrence is previewed.
+    let new_id = library
+        .write(|tx| {
+            let mut arriving = tx.load_meeting(&id)?;
+            let source = library.meeting_audio_path(&arriving)?.unwrap();
+            arriving.id = MeetingId::random();
+            arriving.speakers.truncate(1);
+            let speaker = arriving.speakers[0].id;
+            arriving
+                .segments
+                .retain(|line| line.speaker == Some(speaker));
+            let dir = tx.create_meeting_dir(&arriving)?;
+            std::fs::copy(source, dir.join(&arriving.recording.as_ref().unwrap().path)).unwrap();
+            tx.save_meeting(&arriving)?;
+            broscribe_core::index::Index::rebuild(tx)?;
+            Ok(arriving.id)
+        })
+        .unwrap();
+    let (ok, error) = binary_stdin(root, root, &["speakers", "dismiss-short", "--yes"], "");
+    assert!(!ok, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_input", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--fence-stdin")
+    );
+    assert_eq!(
+        broscribe_core::ops::review_dismissed_count(&library).unwrap(),
+        0
+    );
+
+    Config::update(&fixture.data_dir(), |config| {
+        config.retention = Retention::KeepForever;
+        Ok(())
+    })
+    .unwrap();
+    let (ok, refused) = binary_stdin(
+        root,
+        root,
+        &["speakers", "dismiss-short", "--yes", "--fence-stdin"],
+        &preview.to_string(),
+    );
+    assert!(!ok, "{refused}");
+    assert_eq!(refused["error"]["code"], "preview_changed", "{refused}");
+    assert_eq!(
+        broscribe_core::ops::review_dismissed_count(&library).unwrap(),
+        0
+    );
+
+    Config::update(&fixture.data_dir(), |config| {
+        config.retention = Retention::DeleteImmediately {
+            wait_until_named: true,
+        };
+        Ok(())
+    })
+    .unwrap();
+
+    let (ok, applied) = binary_stdin(
+        root,
+        root,
+        &["speakers", "dismiss-short", "--yes", "--fence-stdin"],
+        &preview.to_string(),
+    );
+    assert!(ok, "{applied}");
+    assert_eq!(applied["changed"].as_array().unwrap().len(), 2);
+    assert!(
+        applied["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| target["meeting_id"] == id.as_str())
+    );
+    assert_eq!(
+        fixture.json(&["speakers", "review", "--dismissed"])["dismissed"],
+        2
+    );
+    let current = fixture.json(&["speakers", "dismiss-short", "--dry-run"]);
+    assert_eq!(current["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(current["recordings"][0]["meeting_id"], new_id.as_str());
+    assert_eq!(current["recordings"][0]["eligible_after_s"], 600);
+    let arriving = library.load_meeting(&new_id).unwrap();
+    let config = Config::load(&fixture.data_dir()).unwrap();
+    assert_eq!(
+        retention::eligible(
+            &arriving,
+            &config,
+            broscribe_core::schema::now() + retention::DISMISS_GRACE,
+            false
+        ),
+        Verdict::Keep(KeepReason::WaitingForNames)
+    );
+}
+
+#[test]
+fn restarted_search_job_cannot_send_to_a_replacement_server() {
+    use broscribe_core::queue::{JobId, JobState, VECTORS_KIND, request_vectors};
+
+    for state in [JobState::Failed, JobState::Done] {
+        let f = Fixture::new();
+        let meeting: broscribe_core::MeetingId =
+            imported_meeting(&f, "narrow-search.wav").parse().unwrap();
+        let (original, original_requests) = observe_requests();
+        enable_http(&f, "openai-embeddings", original);
+        let selection = f.json(&["models", "use", "text_embedding", "openai-embeddings"]);
+        assert_eq!(selection["refresh_queued"], 1);
+        let (replacement, replacement_requests) = observe_requests();
+        enable_http(&f, "openai-embeddings", replacement);
+        let lib = f.library();
+        let queue = Queue::open(f.lib()).unwrap();
+        let job_id = JobId::for_key(VECTORS_KIND, &meeting.to_string());
+        let approved = queue.get(&job_id).unwrap().input["search_confirmation"].clone();
+        lib.write(|tx| {
+            queue.set_state(tx, &job_id, state, None)?;
+            request_vectors(tx, &meeting, None)?;
+            Ok(())
+        })
+        .unwrap();
+        let job = queue.get(&job_id).unwrap();
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(job.input["search_confirmation"], approved);
+        let (_, _, err) = f.run(&["queue", "work"]);
+        assert_eq!(queue.get(&job_id).unwrap().state, JobState::Failed, "{err}");
+        assert_eq!(original_requests(), 0);
+        assert_eq!(replacement_requests(), 0);
+    }
+}
+
+#[test]
+fn queued_summary_and_template_refuse_a_different_transcript_at_dispatch() {
+    use broscribe_core::queue::JobState;
+
+    let f = Fixture::new();
+    let meeting = imported_meeting(&f, "generation-revision.wav");
+    let (port, requests) = observe_requests();
+    enable_http(&f, "openai-http", port);
+    f.json(&["enrich", &meeting, "--queue", "--provider", "openai-http"]);
+    f.json(&[
+        "templates",
+        "run",
+        &meeting,
+        "bant",
+        "--queue",
+        "--provider",
+        "openai-http",
+    ]);
+    let lib = broscribe_core::Library::open(f.lib()).unwrap();
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        let mut saved = tx.load_meeting(&meeting.parse().unwrap())?;
+        saved.segments[0].text.push_str(" A subsequent local edit.");
+        tx.save_meeting(&saved)?;
+        index.upsert_meeting(tx, &saved)
+    })
+    .unwrap();
+
+    let (_, _, err) = f.run(&["queue", "work"]);
+    let jobs = Queue::open(f.lib()).unwrap().jobs().unwrap();
+    for kind in ["enrich", "template"] {
+        let job = jobs.iter().find(|job| job.kind == kind).expect(kind);
+        assert_eq!(job.state, JobState::Failed, "{job:?} {err}");
+        assert_eq!(
+            job.error.as_deref(),
+            Some("The transcript changed. Summarise again."),
+            "{job:?}"
+        );
+        assert!(!job.is_claimable(), "{job:?}");
+    }
+    assert_eq!(requests(), 0);
+}
+
+// ---- Part 4 (council round 15): ownership and holder rules in cleanup ----
+
+/// R15A-3: full forget by person ID while `person.md` exists but cannot be
+/// read refuses and changes nothing (it used to delete the profile, report
+/// nothing pending and leave a name-only hint with its voice sample that
+/// no retry could ever match). With access back, the forget removes them.
+#[test]
+#[cfg(unix)]
+fn r15a3_forget_is_pending_while_the_profile_cannot_be_read() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let id = lib.new_person_id();
+    let person = broscribe_core::schema::Person::new(id.clone(), "Fixture Person");
+    lib.write(|tx| tx.save_person(&person)).unwrap();
+    let hints = owned_hints(
+        &lib,
+        "profile",
+        serde_json::json!([{
+            "person_key": "fixture person", "name": "Fixture Person",
+            "samples": [{"vector_b64":"AACAPgAAQD8="}],
+        }]),
+    );
+    let profile = lib.person_dir(&id).join("person.md");
+    chmod(&profile, 0o000);
+    let (code, v) = json_fail(&f, &["people", "forget", id.as_str(), "--yes"]);
+    let listed = f.json(&["cleanup", "list"]);
+    chmod(&profile, 0o600);
+    // Pending on the profile, in plain words with the one instruction; the
+    // item and its path are in `cleanup list`.
+    assert_eq!(code, 1, "{v}");
+    assert_eq!(v["error"]["code"], "cleanup_pending", "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Restore access to the person profile"),
+        "{message}"
+    );
+    assert!(!message.contains("person.md"), "{message}");
+    assert_eq!(listed["pending"][0]["target"]["kind"], "person", "{listed}");
+    assert_eq!(
+        listed["pending"][0]["items"][0]["path"],
+        Value::from(profile.to_string_lossy().as_ref()),
+        "{listed}"
+    );
+    assert!(profile.is_file());
+    assert!(
+        std::fs::read_to_string(&hints)
+            .unwrap()
+            .contains("AACAPgAAQD8=")
+    );
+
+    let done = f.json(&["people", "forget", id.as_str(), "--yes"]);
+    assert_eq!(done["person_deleted"], true, "{done}");
+    assert_eq!(done["hints_removed"], 1, "{done}");
+    assert!(
+        !std::fs::read_to_string(&hints)
+            .unwrap()
+            .contains("AACAPgAAQD8=")
+    );
+}
+
+/// Imports one synthetic manifest entry whose external source ID is
+/// `source_id`; the imported meeting.
+#[cfg(unix)]
+fn manifest_meeting(f: &Fixture, source_id: &str) -> broscribe_core::schema::Meeting {
+    let manifest = f.tmp.path().join("manifest.json");
+    let entry = serde_json::json!({"format": "broscribe-import-manifest", "version": 1,
+        "meetings": [{"audio_path": f.wav("import.wav"), "source_id": source_id,
+        "title": "Synthetic import"}]});
+    std::fs::write(&manifest, entry.to_string()).unwrap();
+    f.json(&["import", "--manifest", manifest.to_str().unwrap()]);
+    let lib = f.library();
+    let meeting = lib
+        .load_meeting_at(&lib.list_meeting_dirs().unwrap()[0])
+        .unwrap();
+    assert_eq!(meeting.source, broscribe_core::schema::Source::Import);
+    assert_eq!(meeting.source_id.as_deref(), Some(source_id));
+    meeting
+}
+
+/// R15A-4: an imported meeting whose external source ID reads
+/// `recording:<session>` is no recording. Deleting it leaves that stopped
+/// session's final record job, its meeting-ID record and its unpublished
+/// audio alone (it used to cancel the job and remove its folder).
+#[test]
+#[cfg(unix)]
+fn r15a4_deleting_an_import_never_touches_a_recordings_final_job() {
+    let f = Fixture::new();
+    let s = "s-unrelated";
+    let meeting = manifest_meeting(&f, &format!("recording:{s}"));
+    let (journals, job_dir, audio) = unpublished_record(&f, s);
+    let report = f.json(&["delete", meeting.id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert_eq!(report["jobs_cancelled"], 0, "{report}");
+    assert!(
+        job_dir
+            .join(broscribe_core::lifecycle::RECORD_MEETING_ID_FILE)
+            .is_file()
+    );
+    let job = Queue::open(f.lib())
+        .unwrap()
+        .get(&broscribe_core::queue::JobId::for_key("record-final", s))
+        .unwrap();
+    assert_eq!(job.state, JobState::Queued, "{job:?}");
+    assert!(journals.join(s).is_dir() && audio.is_file());
+}
+
+/// Self-attack (R15A-4, the other direction): discarding recording `s`
+/// never deletes an imported meeting whose external source ID reads
+/// `recording:<s>`; the session's own unpublished audio still goes.
+#[test]
+#[cfg(unix)]
+fn discarding_a_recording_never_deletes_an_import_whose_source_id_looks_like_it() {
+    use broscribe_core::lifecycle as life;
+
+    let f = Fixture::new();
+    let s = "s-unrelated";
+    let meeting = manifest_meeting(&f, &format!("recording:{s}"));
+    let (journals, _, audio) = unpublished_record(&f, s);
+    let opts = life::DeleteOptions {
+        journal_root: journals.clone(),
+        cache_dir: None,
+    };
+    let lib = f.library();
+    let report = life::discard_session(
+        &lib,
+        f.deps.process.as_ref(),
+        &opts,
+        s,
+        life::CaptureOwnership::NoneRunning,
+    )
+    .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.meetings_deleted, 0, "{report:?}");
+    assert!(lib.meeting_exists(&meeting.id).unwrap());
+    assert!(!audio.exists(), "the session's own unpublished audio goes");
+}
+
+/// Self-attack (R15A-4's class, recordings): a recording's source ID is in
+/// the session namespace, so a manifest job whose external source ID
+/// happens to read `recording:<session>`, for other audio, is not the
+/// recording's: deleting the recording leaves it alone.
+#[test]
+#[cfg(unix)]
+fn deleting_a_recording_never_cancels_a_manifest_job_named_like_its_session() {
+    use broscribe_core::schema::ProcessingStatus;
+
+    let f = Fixture::new();
+    let s = "s-synthetic-test";
+    let id = recording_meeting(&f, s, ProcessingStatus::Done);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let key = format!("recording:{s}");
+    let other_audio = "d".repeat(64);
+    let job = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                broscribe_core::queue::MANIFEST_KIND,
+                &key,
+                serde_json::json!({ "source_id": key, "sha256": other_audio }),
+            )
+        })
+        .unwrap();
+    let report = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert_eq!(report["jobs_cancelled"], 0, "{report}");
+    assert_eq!(q.get(&job).unwrap().state, JobState::Queued);
+}
+
+/// The recording's import job folder lost its record but keeps a verified
+/// move journal: the user's original was renamed into it. Returns the job
+/// folder and the staged original.
+#[cfg(unix)]
+fn record_less_move(f: &Fixture, id: &MeetingId) -> (PathBuf, PathBuf) {
+    let (job, audio) = finished_job_with_copy(f, id);
+    let dir = Queue::open(f.lib()).unwrap().job_dir(&job);
+    std::fs::remove_file(dir.join("job.json")).unwrap();
+    let sha = f
+        .library()
+        .load_meeting(id)
+        .unwrap()
+        .recording
+        .unwrap()
+        .sha256;
+    let original = f.tmp.path().join("in/copied.wav");
+    std::fs::rename(&original, &audio).unwrap();
+    let journal = serde_json::json!({"source": original, "staged": "audio.wav", "sha256": sha,
+        "bytes": std::fs::metadata(&audio).unwrap().len(), "renamed": true, "state": "verified"});
+    std::fs::write(dir.join("move.json"), journal.to_string()).unwrap();
+    (dir, audio)
+}
+
+/// R15A-5: `retention delete-now` admits a record-less import folder of the
+/// recording with a verified move journal as the delete does: the plan
+/// names it (`only_copy_in_flight`) and `--yes` refuses before saving the
+/// override (it used to delete the recording and report nothing pending).
+/// Both refusals name the file to move out; once it is out of the library,
+/// both go through (the delete's refusal used to repeat forever: the
+/// journal alone kept it), and the stale folder goes whole.
+#[test]
+#[cfg(unix)]
+fn r15a5_a_record_less_move_holds_retention_back_until_its_file_is_moved_out() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (dir, audio) = record_less_move(&f, &id);
+    let job = dir.file_name().unwrap().to_str().unwrap().to_owned();
+
+    let plan = f.json(&["retention", "delete-now", id.as_str(), "--dry-run"]);
+    assert_eq!(plan["verdict"], "cannot_inspect", "{plan}");
+    assert_pending(&plan, &dir, "only_copy");
+    let _ = job;
+    let v = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_eq!(v["deleted"], false, "{v}");
+    assert_pending(&v, &dir, "only_copy");
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &dir, "only_copy");
+    let lib = f.library();
+    let rec = lib.load_meeting(&id).unwrap().recording.unwrap();
+    assert_eq!(rec.state, broscribe_core::schema::RecordingState::Available);
+    assert!(audio.is_file());
+
+    // Following the instruction: the folder moves out, kept.
+    move_out(&f, &dir);
+    let retried = f.json(&["cleanup", "retry", &format!("recording:{id}")]);
+    assert_eq!(retried["state"], "deleted", "{retried}");
+    let gone = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(gone["state"], "deleted", "{gone}");
+    assert!(!dir.exists(), "the stale journal's folder went whole");
+}
+
+#[test]
+#[cfg(unix)]
+fn r22_retry_requires_a_pending_meeting_or_person() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let named = f.json(&["speakers", "name", id.as_str(), "S1", "Robin Synthetic"]);
+    let person = broscribe_core::PersonId::parse(named["person_id"].as_str().unwrap()).unwrap();
+    let lib = f.library();
+    for target in [format!("meeting:{id}"), format!("person:{person}")] {
+        let (_, answer) = json_fail(&f, &["cleanup", "retry", &target]);
+        assert_eq!(answer["error"]["code"], "cleanup_not_pending", "{answer}");
+        assert!(lib.meeting_exists(&id).unwrap());
+        assert!(lib.load_person(&person).is_ok());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r23_wait_is_queued() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let sha = q.get(&job).unwrap().key;
+    lib.write(|tx| q.restart_finished(tx, "import", &sha, serde_json::json!({ "sha256": sha })))
+        .unwrap();
+    let live = q
+        .claim(&lib, &job, f.deps.process.as_ref())
+        .unwrap()
+        .unwrap();
+    let target = format!("meeting:{id}");
+    let pending = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(pending["state"], "cleanup_pending", "{pending}");
+
+    let feed = f.json(&["activity"]);
+    let row = feed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == format!("cleanup-{target}"))
+        .unwrap();
+    assert_eq!(row["state"], "queued", "{row}");
+    let words = row["progress"]["words"].as_str().unwrap();
+    assert!(words.contains("Waiting for the job to finish"), "{row}");
+    assert!(!words.contains(broscribe_core::cleanup::ADVICE), "{row}");
+    assert!(audio.exists());
+    live.release(&lib).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn dismiss_clears_an_untouched_removal() {
+    let mut f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (blocked, audio) = record_less_move(&f, &id);
+    let target = format!("meeting:{id}");
+    let pending = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(pending["state"], "cleanup_pending", "{pending}");
+    assert!(blocked.exists());
+    let other = Box::new(FakePaths::new(f.tmp.path().join("other-profile")));
+    let original = std::mem::replace(&mut f.deps.paths, other);
+    let list = f.json(&["cleanup", "list"]);
+    assert_eq!(list["pending"][0]["can_retry"], false, "{list}");
+    for action in ["retry", "dismiss"] {
+        let (_, error) = json_fail(&f, &["cleanup", action, &target]);
+        assert_eq!(error["error"]["code"], "cleanup_other_profile", "{error}");
+    }
+    f.deps.paths = original;
+    let result = f.json(&["cleanup", "dismiss", &target]);
+    assert_eq!(result["state"], "dismissed", "{result}");
+    assert_eq!(
+        f.json(&["cleanup", "list"])["pending"],
+        serde_json::json!([])
+    );
+    assert!(audio.exists() && f.library().meeting_exists(&id).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+fn r25_keep_clears_the_untouched_recording_removal() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (blocked, _) = record_less_move(&f, &id);
+    let pending = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_pending(&pending, &blocked, "only_copy");
+    f.json(&["retention", "keep", id.as_str()]);
+
+    assert_eq!(
+        f.json(&["cleanup", "list"])["pending"],
+        serde_json::json!([])
+    );
+    let lib = f.library();
+    let meeting = lib.load_meeting(&id).unwrap();
+    assert_eq!(
+        meeting.recording.as_ref().unwrap().retention_override,
+        Some(broscribe_core::schema::RetentionOverride::Keep)
+    );
+    let audio = lib.meeting_audio_path(&meeting).unwrap().unwrap();
+    assert!(std::fs::File::open(audio).is_ok());
+}
+
+#[test]
+#[cfg(unix)]
+fn listing_keeps_a_moved_recording_pending_until_its_record_is_restored() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let dir = f.library().meeting_dir(&id).unwrap();
+    let record = dir.join("meeting.json");
+    let original = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"{ damaged").unwrap();
+    delete_immediately(&f);
+    let applied = f.json(&["retention", "apply"]);
+    assert_eq!(
+        applied["pending"][0]["items"][0]["reason"],
+        "restore_meeting"
+    );
+    let moved = f.tmp.path().join("moved-recording");
+    std::fs::rename(&dir, &moved).unwrap();
+    let list = f.json(&["cleanup", "list"]);
+    assert_eq!(list["pending"].as_array().unwrap().len(), 1);
+    let target = format!("recording:{id}");
+    let answer = f.json(&["cleanup", "retry", &target]);
+    assert_eq!(answer["state"], "pending", "{answer}");
+    assert_eq!(answer["pending"]["items"], list["pending"][0]["items"]);
+    std::fs::rename(moved, &dir).unwrap();
+    std::fs::write(record, original).unwrap();
+    assert_eq!(f.json(&["cleanup", "retry", &target])["state"], "deleted");
+    assert!(!f.lib().join(broscribe_core::cleanup::PENDING_FILE).exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn r22_retry_names_the_reading_when_its_pending_profile_was_moved_out() {
+    let f = Fixture::new();
+    let lib = Library::open(f.lib()).unwrap();
+    let person = lib.new_person_id();
+    let folder = lib.person_dir(&person);
+    let profile = folder.join("person.md");
+    let reading = folder.join("enrollment/reading.wav");
+    std::fs::create_dir_all(reading.parent().unwrap()).unwrap();
+    write_wav(&reading, &conversation());
+    std::fs::write(&profile, b"\xff\xfe unreadable").unwrap();
+    delete_immediately(&f);
+    let applied = f.json(&["retention", "apply"]);
+    assert_eq!(applied["pending"][0]["target"]["id"], person.as_str());
+    move_out(&f, &profile);
+
+    let target = format!("readings:{person}");
+    let answer = f.json(&["cleanup", "retry", &target]);
+    assert_eq!(answer["state"], "pending", "{answer}");
+    let items = pending_items(&answer);
+    assert_eq!(items.len(), 1);
+    assert_eq!(Path::new(&items[0].0), reading);
+    move_out(&f, &reading);
+    assert_eq!(f.json(&["cleanup", "retry", &target])["state"], "gone");
+    assert_eq!(
+        f.json(&["cleanup", "list"])["pending"],
+        serde_json::json!([])
+    );
+}
+
+/// Self-attack (R15A-5's class, automatic retention): a record-less move
+/// folder is never cleaned by retention: the recording's removal is pending
+/// on it (`only_copy`), never done silently around it.
+#[test]
+#[cfg(unix)]
+fn retention_reports_a_record_less_move_it_leaves() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (_, audio) = record_less_move(&f, &id);
+    let lib = f.library();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            let rec = m.recording.as_mut().unwrap();
+            rec.retention_override = Some(broscribe_core::schema::RetentionOverride::DeleteNow);
+            Ok(())
+        })
+    })
+    .unwrap();
+    // Pending on the folder keeping the user's original: nothing goes,
+    // nothing is reported deleted.
+    let report = f.json(&["retention", "apply"]);
+    assert!(report["deleted"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(
+        report["pending"][0]["items"][0]["reason"], "only_copy",
+        "{report}"
+    );
+    assert!(audio.is_file(), "the user's original stays");
+}
+
+/// Self-attack (R15A-5's class, stranded moves): an import job failed for
+/// good while keeping a moved original in its folder. The delete refuses
+/// and names the file. Moving it out lets the delete go on and leaves the
+/// unmarked move journal in the folder.
+#[test]
+#[cfg(unix)]
+fn a_stranded_move_holds_a_delete_back_only_until_its_file_is_moved_out() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let q = Queue::open(f.lib()).unwrap();
+    let dir = q.job_dir(&job);
+    let lib = f.library();
+    lib.write(|tx| {
+        q.set_state(
+            tx,
+            &job,
+            JobState::Failed,
+            Some("the move was left unfinished".into()),
+        )
+    })
+    .unwrap();
+    let sha = lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+    let journal = serde_json::json!({"source": f.tmp.path().join("in/gone.wav"),
+        "staged": "audio.wav", "sha256": sha, "bytes": 3, "renamed": true,
+        "state": "verified"});
+    std::fs::write(dir.join("move.json"), journal.to_string()).unwrap();
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &audio, "only_copy");
+    assert!(lib.meeting_exists(&id).unwrap() && audio.is_file());
+
+    move_out(&f, &audio);
+    let done = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(done["state"], "deleted", "{done}");
+    let journal = dir.join("move.json");
+    assert!(journal.is_file());
+    assert!(
+        done["left_in_place"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({ "path": journal, "reason": "unlisted" }))
+    );
+    assert!(q.get(&job).is_err());
+}
+
+/// Self-attack (R15A-5's class, unreadable journal): a move journal that
+/// does not read may protect anything, so the refusal never asks to move
+/// "the file" (the journal) out, which would leave the audio unprotected:
+/// it asks to move the whole folder out, and that lets the delete go on.
+#[test]
+#[cfg(unix)]
+fn an_unreadable_move_journal_asks_for_the_whole_folder() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let dir = Queue::open(f.lib()).unwrap().job_dir(&job);
+    std::fs::remove_file(dir.join("job.json")).unwrap();
+    std::fs::write(dir.join("move.json"), b"{ torn").unwrap();
+    let v = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(v["state"], "cleanup_pending", "{v}");
+    assert_pending(&v, &dir, "only_copy");
+    let _ = job;
+    let aside = f.tmp.path().join("set-aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    let done = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(done["state"], "deleted", "{done}");
+    assert!(aside.join("audio.wav").is_file(), "{audio:?} kept outside");
+}
+
+/// A running setup Try-it import of ended setup session `old-setup` with a
+/// staged copy, whose live holder renewed its lease `age_s` ago.
+#[cfg(unix)]
+fn running_setup_import(f: &Fixture, age_s: i64) -> (PathBuf, PathBuf) {
+    let lib = Library::open(f.lib()).unwrap();
+    let admission =
+        broscribe_core::maintenance::ModeLease::acquire(&f.data_dir(), std::time::Duration::ZERO)
+            .unwrap();
+    let lib = lib.with_mode_lease(std::sync::Arc::new(admission)).unwrap();
+    let q = Queue::open(lib.root()).unwrap();
+    f.set_session(Some("new-setup"));
+    let wav = f.wav("old-setup.wav");
+    let input = serde_json::json!({"path": wav, "sha256": "old-setup-key", "handling": "copy",
+        "setup_session": [f.data_dir(), "old-setup"]});
+    let id = lib
+        .write(|tx| q.enqueue(tx, "import", "old-setup-key", input))
+        .unwrap();
+    let dir = q.job_dir(&id);
+    let audio = dir.join("audio.wav");
+    std::fs::copy(&wav, &audio).unwrap();
+    lib.write(|tx| q.record_owned_file(tx, &id, &audio))
+        .unwrap();
+    let record = dir.join("job.json");
+    let mut r: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    r["state"] = Value::from("running");
+    std::fs::write(&record, r.to_string()).unwrap();
+    set_lease_age(&record, age_s);
+    (record, audio)
+}
+
+/// R15A-6: the setup sweep takes a job over only once its earlier holder
+/// can no longer write into its folder (the shared holder rule, decided
+/// under the queue lock by the takeover): a live holder that renewed a
+/// minute ago keeps its job and staged copy (it used to be taken over with
+/// the claim timeout and removed); past the grace, the sweep discards it.
+#[test]
+#[cfg(unix)]
+fn r15a6_setup_recovery_waits_for_a_stalled_holder() {
+    let f = Fixture::new();
+    let (record, audio) = running_setup_import(&f, 60);
+    let first = f.json(&["queue", "discard-setup"]);
+    assert_eq!(first["discarded"], serde_json::json!([]), "{first}");
+    assert!(audio.is_file() && record.is_file());
+
+    set_lease_age(&record, 3_600);
+    let later = f.json(&["queue", "discard-setup"]);
+    assert_eq!(later["discarded"].as_array().unwrap().len(), 1, "{later}");
+    assert!(!audio.exists() && !record.exists());
+}
+
+/// Self-attack (R15A-2's usability): a saved recording that lost its
+/// `source_id` never holds a discard back: a discard deletes only
+/// provisional meetings, so it goes on and touches nothing of it.
+#[test]
+#[cfg(unix)]
+fn a_saved_meeting_naming_no_session_does_not_hold_a_discard_back() {
+    use broscribe_core::lifecycle as life;
+    use broscribe_core::schema::ProcessingStatus;
+
+    let f = Fixture::new();
+    let saved = recording_meeting(&f, "s-saved-earlier", ProcessingStatus::Done);
+    let lib = f.library();
+    lib.write(|tx| {
+        tx.update_meeting(&saved, |m| {
+            m.source_id = None;
+            Ok(())
+        })
+    })
+    .unwrap();
+    let s = "s-synthetic-a";
+    let (root, _, audio) = unpublished_record(&f, s);
+    let opts = life::DeleteOptions {
+        journal_root: root.clone(),
+        cache_dir: None,
+    };
+    let report = life::discard_session(
+        &lib,
+        f.deps.process.as_ref(),
+        &opts,
+        s,
+        life::CaptureOwnership::NoneRunning,
+    )
+    .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert!(report.saved_meeting.is_none());
+    assert!(lib.meeting_exists(&saved).unwrap() && !audio.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn r16a1_delete_keeps_a_final_job_with_the_same_bare_key_as_the_manifest_id() {
+    let f = Fixture::new();
+    let session = "s-synthetic-47";
+    let meeting = manifest_meeting(&f, session);
+    let (journals, job, audio) = unpublished_record(&f, session);
+
+    let report = f.json(&["delete", meeting.id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert_eq!(report["jobs_cancelled"], 0, "{report}");
+    assert!(job.join("meeting-id").is_file() && journals.join(session).is_dir() && audio.is_file());
+}
+
+#[cfg(unix)]
+fn external_manifest_copy(f: &Fixture, id: &MeetingId) -> (PathBuf, PathBuf) {
+    let lib = f.library();
+    let meeting = lib.load_meeting(id).unwrap();
+    assert!(meeting.source_id.is_none());
+    let rec = meeting.recording.unwrap();
+    let q = Queue::open(lib.root()).unwrap();
+    let key = "synthetic-archive-47";
+    let job = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                broscribe_core::queue::MANIFEST_KIND,
+                key,
+                serde_json::json!({"source_id": key, "sha256": rec.sha256}),
+            )
+        })
+        .unwrap();
+    let dir = q.job_dir(&job);
+    let audio = dir.join("audio.wav");
+    std::fs::copy(lib.meeting_dir(id).unwrap().join(rec.path), &audio).unwrap();
+    (dir, audio)
+}
+
+#[cfg(unix)]
+fn saved_recording_without_source_id(f: &Fixture) -> (MeetingId, PathBuf, PathBuf) {
+    use broscribe_core::{lifecycle as life, schema::ProcessingStatus};
+
+    let session = "s-synthetic-partial";
+    let id = recording_meeting(f, session, ProcessingStatus::Done);
+    let lib = f.library();
+    let (journals, job, _) = unpublished_record(f, session);
+    let journal = journals.join(session);
+    let manifest = journal.join(life::SESSION_MANIFEST);
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    meta["started_at"] = serde_json::to_value(lib.load_meeting(&id).unwrap().started_at).unwrap();
+    std::fs::write(&manifest, meta.to_string()).unwrap();
+    std::fs::write(journal.join("system-000000.pcm"), [0u8; 32]).unwrap();
+    std::fs::write(job.join(life::RECORD_MEETING_ID_FILE), id.as_str()).unwrap();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            m.source_id = None;
+            Ok(())
+        })
+    })
+    .unwrap();
+    (id, journal, job)
+}
+
+#[test]
+#[cfg(unix)]
+fn r16a5_scheduler_exhaustion_preserves_setup_staging_until_holder_grace_ends() {
+    let f = Fixture::new();
+    let (record, audio) = running_setup_import(&f, 60);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    j["attempts"] = Value::from(2);
+    std::fs::write(&record, j.to_string()).unwrap();
+    let exhaust = || {
+        lib.write(|tx| q.fail_exhausted(tx, f.deps.process.as_ref()))
+            .unwrap()
+    };
+
+    assert!(exhaust().is_empty(), "scheduler dropped an active holder");
+    let first = f.json(&["queue", "discard-setup"]);
+    assert_eq!(first["discarded"], serde_json::json!([]), "{first}");
+    assert!(record.is_file() && audio.is_file());
+
+    set_lease_age(&record, 3_600);
+    assert_eq!(exhaust().len(), 1);
+    let later = f.json(&["queue", "discard-setup"]);
+    assert_eq!(later["discarded"].as_array().unwrap().len(), 1, "{later}");
+    assert!(!record.exists() && !audio.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn r16a6_protected_invalid_job_recovery_advice_unblocks_delete_and_retention() {
+    for retention in [false, true] {
+        let f = Fixture::new();
+        let id = copied_meeting(&f);
+        let (dir, audio) = record_less_move(&f, &id);
+        std::fs::write(dir.join("job.json"), b"{").unwrap();
+        let args = if retention {
+            vec!["retention", "delete-now", id.as_str(), "--yes"]
+        } else {
+            vec!["delete", id.as_str(), "--yes"]
+        };
+        let answer = f.json(&args);
+        assert!(
+            answer["state"] == "cleanup_pending" || answer["deleted"] == false,
+            "{answer}"
+        );
+        assert!(
+            pending_items(&answer)
+                .iter()
+                .any(|(p, _)| Path::new(p) == dir),
+            "{answer}"
+        );
+        assert!(audio.is_file());
+        let rescued = f.tmp.path().join("rescued");
+        std::fs::rename(dir, &rescued).unwrap();
+        let done = f.json(&args);
+        if retention {
+            assert_eq!(done["deleted"], true, "{done}");
+        } else {
+            assert_eq!(done["state"], "deleted", "{done}");
+        }
+        assert!(rescued.join("audio.wav").is_file());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r17_probe_import_hash_cannot_equal_a_manifest_source_id() {
+    let f = Fixture::new();
+    let external = "e".repeat(64);
+    let meeting = manifest_meeting(&f, &external);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let other = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                "import",
+                &external,
+                serde_json::json!({"sha256": external}),
+            )
+        })
+        .unwrap();
+
+    let report = f.json(&["delete", meeting.id.as_str(), "--yes"]);
+    assert_eq!(report["jobs_cancelled"], 0, "{report}");
+    assert_eq!(q.get(&other).unwrap().state, JobState::Queued);
+}
+
+#[test]
+#[cfg(unix)]
+fn r17_probe_direct_worker_claim_cannot_drop_an_exhausted_live_holder() {
+    let f = Fixture::new();
+    let (record, audio) = running_setup_import(&f, 60);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let id = broscribe_core::queue::JobId::parse(j["id"].as_str().unwrap()).unwrap();
+    j["attempts"] = Value::from(2);
+    std::fs::write(&record, j.to_string()).unwrap();
+
+    assert!(
+        q.claim(&lib, &id, f.deps.process.as_ref())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(q.get(&id).unwrap().state, JobState::Running);
+    assert!(q.get(&id).unwrap().lease.is_some());
+    assert_eq!(
+        f.json(&["queue", "discard-setup"])["discarded"],
+        serde_json::json!([])
+    );
+    assert!(audio.is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn r16f8_meeting_delete_keeps_the_stalled_last_attempts_copy_after_the_queue_scan() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let (job, audio) = finished_job_with_copy(&f, &id);
+    let q = Queue::open(lib.root()).unwrap();
+    let record = q.job_dir(&job).join("job.json");
+    let mut j: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    j["state"] = Value::from("running");
+    j["attempts"] = Value::from(2);
+    std::fs::write(&record, j.to_string()).unwrap();
+    set_lease_age(&record, 60);
+
+    let probe = f.deps.process.as_ref();
+    let scan = q
+        .snapshot()
+        .unwrap()
+        .pending_work(probe, &|_| Duration::ZERO);
+    let exhausted = lib.write(|tx| q.fail_exhausted(tx, probe)).unwrap();
+    let args = ["delete", id.as_str(), "--yes"];
+    let pending = f.json(&args);
+    assert_eq!(pending["state"], "cleanup_pending", "{pending}");
+    assert!(scan.exhausted.is_empty() && scan.runnable.is_empty() && scan.wake_at.is_some());
+    assert!(exhausted.is_empty() && audio.is_file());
+
+    set_lease_age(&record, 3_600);
+    assert_eq!(f.json(&args)["state"], "deleted");
+    assert!(!audio.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn r16f9_manifest_source_ids_and_meeting_ids_and_hashes_are_distinct() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let sha = lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+    let q = Queue::open(lib.root()).unwrap();
+    let jobs: Vec<_> = [id.as_str(), sha.as_str()]
+        .into_iter()
+        .map(|key| {
+            let job = lib
+                .write(|tx| {
+                    q.enqueue(
+                        tx,
+                        broscribe_core::queue::MANIFEST_KIND,
+                        key,
+                        serde_json::json!({"source_id": key, "sha256": "e".repeat(64)}),
+                    )
+                })
+                .unwrap();
+            std::fs::write(q.job_dir(&job).join("audio.wav"), b"unrelated audio").unwrap();
+            job
+        })
+        .collect();
+
+    let answer = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(answer["state"], "deleted", "{answer}");
+    assert_eq!(answer["jobs_cancelled"], 0, "{answer}");
+    for job in jobs {
+        assert_eq!(q.get(&job).unwrap().state, JobState::Queued);
+        assert!(q.job_dir(&job).join("audio.wav").is_file());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r17_probe_recordless_audio_with_a_different_fingerprint_stays() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let (dir, audio) = external_manifest_copy(&f, &id);
+    std::fs::remove_file(dir.join("job.json")).unwrap();
+    write_wav(&audio, &sine(330.0, 3.0, 0.5));
+
+    let report = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(report["state"], "deleted", "{report}");
+    assert!(audio.is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn r17_probe_a_manifest_hash_shaped_folder_key_cannot_authorize_cleanup() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let hash = lib.load_meeting(&id).unwrap().recording.unwrap().sha256;
+    let q = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                broscribe_core::queue::MANIFEST_KIND,
+                &hash,
+                serde_json::json!({"source_id": hash, "sha256": "e".repeat(64)}),
+            )
+        })
+        .unwrap();
+    let dir = q.job_dir(&job);
+    let audio = dir.join("audio.wav");
+    write_wav(&audio, &sine(330.0, 3.0, 0.5));
+    std::fs::remove_file(dir.join("job.json")).unwrap();
+
+    assert_eq!(
+        f.json(&["delete", id.as_str(), "--yes"])["state"],
+        "deleted"
+    );
+    assert!(audio.is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn r17_probe_a_matching_journal_timestamp_is_not_enough_to_delete_it() {
+    let f = Fixture::new();
+    let (id, journal, job) = saved_recording_without_source_id(&f);
+    let lib = f.library();
+    std::fs::remove_dir_all(&job).unwrap();
+
+    let args = ["delete", id.as_str(), "--yes"];
+    // A timestamp never names a journal: no ledger of the meeting lists it,
+    // so it stays where it is.
+    let answer = f.json(&args);
+    assert_eq!(answer["state"], "deleted", "{answer}");
+    assert!(journal.is_dir() && !lib.meeting_exists(&id).unwrap());
+}
+
+#[cfg(unix)]
+fn cleanup_manifest(f: &Fixture, source_id: Option<&str>) -> Value {
+    let path = f.tmp.path().join("cleanup-manifest.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "format": "broscribe-import-manifest",
+            "version": 1,
+            "meetings": [{
+                "audio_path": f.wav("copied.wav"),
+                "source_id": source_id,
+                "speaker_hints": [{"name": "Synthetic Example", "ranges": [[0.5, 4.5]]}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.json(&["import", "--manifest", path.to_str().unwrap()])
+}
+
+#[test]
+#[cfg(unix)]
+fn r17a1_manifest_dedup_never_adopts_an_external_id_into_a_recording() {
+    let f = Fixture::new();
+    let (id, _, _) = saved_recording_without_source_id(&f);
+    std::fs::remove_dir_all(f.lib().join("2026/11/2026-11-16-1000-untitled-00abcd")).unwrap();
+
+    let result = cleanup_manifest(&f, Some("recording:s-other-stop"));
+    assert_eq!(result["existing"], 1, "{result}");
+    assert!(f.library().load_meeting(&id).unwrap().source_id.is_none());
+}
+
+#[test]
+#[cfg(unix)]
+fn r18_probe_external_ids_do_not_claim_recording_ids_in_manifest_lookup() {
+    let f = Fixture::new();
+    let session = "s-synthetic-in-library";
+    let recorded = recording_meeting(&f, session, broscribe_core::schema::ProcessingStatus::Done);
+    let source_id = format!("recording:{session}");
+    let other = f.passage_wav("distinct.wav", 900.);
+    let path = f.tmp.path().join("namespace-manifest.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "format": "broscribe-import-manifest",
+            "version": 1,
+            "meetings": [{"audio_path":other, "source_id":source_id}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let args = ["import", "--manifest", path.to_str().unwrap()];
+    assert_eq!(f.json(&args)["resolved"], 1);
+    assert_eq!(f.json(&args)["existing"], 1);
+    let lib = f.library();
+    let saved = lib.load_meeting(&recorded).unwrap();
+    assert_eq!(saved.source_id.as_deref(), Some(source_id.as_str()));
+    assert_eq!(saved.source, broscribe_core::schema::Source::Recording);
+}
+
+#[test]
+#[cfg(unix)]
+fn r18_probe_delete_scrubs_a_settled_jobs_target_hint_checkpoint() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let (job, _) = finished_job_with_copy(&f, &id);
+    let folder = Queue::open(lib.root()).unwrap().job_dir(&job);
+    let hints = folder.join("hints.json");
+    let checkpoint = serde_json::json!({"meeting_id": id}).to_string();
+    Queue::open(lib.root())
+        .unwrap()
+        .write_metadata(&job, "hints.json", checkpoint.as_bytes())
+        .unwrap();
+
+    let answer = f.json(&["delete", id.as_str(), "--yes"]);
+    assert_eq!(answer["state"], "deleted", "{answer}");
+    assert!(!hints.exists());
+}
+
+#[cfg(unix)]
+fn delete_immediately(f: &Fixture) {
+    Config::update(&f.data_dir(), |c| {
+        c.retention = broscribe_core::config::Retention::DeleteImmediately {
+            wait_until_named: false,
+        };
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn r18a6_keep_refuses_a_recording_that_is_already_deleted() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let deleted = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    let meeting_file = lib.meeting_dir(&id).unwrap().join("meeting.json");
+    let saved = std::fs::read(&meeting_file).unwrap();
+
+    for command in ["keep", "stop-keeping"] {
+        let (code, refused) = json_fail(&f, &["retention", command, id.as_str()]);
+        assert_eq!(code, 1, "{command}: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "recording_unavailable",
+            "{refused}"
+        );
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("already deleted")),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&meeting_file).unwrap(),
+        saved,
+        "nothing changed"
+    );
+    let record = lib.load_meeting(&id).unwrap().recording.unwrap();
+    assert_eq!(
+        record.state,
+        broscribe_core::schema::RecordingState::Deleted
+    );
+    assert_eq!(
+        record.retention_override,
+        Some(broscribe_core::schema::RetentionOverride::DeleteNow)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn r18a4_a_blocked_move_waits_before_the_scheduler_runs_it_again() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let original = f.tmp.path().join("in/copied.wav").canonicalize().unwrap();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            let r = m.recording.as_mut().unwrap();
+            r.handling = broscribe_core::schema::Handling::Move;
+            r.original_path = Some(original.clone());
+            Ok(())
+        })
+    })
+    .unwrap();
+    let rec = lib.load_meeting(&id).unwrap().recording.unwrap();
+    let dest = lib.meeting_dir(&id).unwrap().join(&rec.path);
+    let q = Queue::open(lib.root()).unwrap();
+    let jid = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                "import",
+                &rec.sha256,
+                serde_json::json!({"path": original, "sha256": rec.sha256}),
+            )
+        })
+        .unwrap();
+    std::fs::write(
+        q.job_dir(&jid).join("move.json"),
+        serde_json::json!({"source": original, "staged": "audio.wav", "dest": dest, "sha256": rec.sha256, "bytes": rec.bytes, "state": "committed", "renamed": false}).to_string(),
+    )
+    .unwrap();
+    let probe = f.deps.process.as_ref();
+    let pending = || {
+        q.snapshot()
+            .unwrap()
+            .pending_work(probe, &|_| Duration::from_secs(3600))
+    };
+
+    chmod(&dest, 0);
+    let (code, out, err) = f.run(&["--json", "queue", "work", "--once"]);
+    let job = q.get(&jid).unwrap();
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(
+        job.attempts, 0,
+        "a blocked check spends no processing attempt"
+    );
+    let work = pending();
+    assert!(!work.runnable.contains(&jid), "{work:?}");
+    let wake = work.wake_at.expect("the blocked move waits for a deadline");
+    assert_eq!(Some(wake), job.not_before);
+    assert!(wake > broscribe_core::schema::now());
+    // Another automatic pass before the deadline leaves it waiting.
+    f.run(&["--json", "queue", "work", "--once"]);
+    let again = q.get(&jid).unwrap();
+    assert_eq!((again.updated_at, again.attempts), (job.updated_at, 0));
+
+    // After access returns and the deadline passes, it settles.
+    chmod(&dest, 0o600);
+    let path = q.job_dir(&jid).join("job.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["not_before"] = Value::from("2000-01-01T00:00:00+00:00");
+    std::fs::write(&path, record.to_string()).unwrap();
+    assert!(pending().runnable.contains(&jid));
+    f.json(&["queue", "work", "--once"]);
+    assert!(q.get(&jid).is_err() || q.get(&jid).unwrap().state == JobState::Done);
+    assert!(dest.exists());
+}
+
+/// Round 18 Fable 9 (item 8): a manifest whose meeting uses another
+/// speaker model names that meeting, and following the advice — running
+/// the same import again, the app's Try again — re-embeds it and resolves
+/// the batch instead of repeating the same result.
+#[test]
+#[cfg(unix)]
+fn r18_fable9_retrying_a_manifest_reembeds_the_meetings_it_names() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let model = lib.load_meeting(&id).unwrap().speakers[0]
+        .centroid
+        .as_ref()
+        .unwrap()
+        .model
+        .clone();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            for speaker in &mut m.speakers {
+                if let Some(c) = speaker.centroid.as_mut() {
+                    c.model = "foreign-model".into();
+                }
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+
+    let first = cleanup_manifest(&f, None);
+    assert_eq!(first["rerun_requested"], true, "{first}");
+    assert_eq!(first["retry_reason"], "reembed_meetings", "{first}");
+    assert_eq!(first["reembed_meetings"][0], id.as_str(), "{first}");
+    assert_eq!(first["resolved"], 0, "{first}");
+
+    let retry = cleanup_manifest(&f, None);
+    assert_eq!(retry["rerun_requested"], false, "{retry}");
+    assert!(retry["retry_reason"].is_null(), "{retry}");
+    assert_eq!(retry["resolved"], 1, "{retry}");
+    let meeting = lib.load_meeting(&id).unwrap();
+    assert!(
+        meeting
+            .speakers
+            .iter()
+            .filter_map(|s| s.centroid.as_ref())
+            .all(|c| c.model == model),
+        "the retry re-embedded the meeting with {model}"
+    );
+}
+
+/// Part 7 probe: Keep and Stop keeping against retention and delete. A
+/// Keep under an immediate policy holds the next pass; a recording that
+/// retention deleted, or a meeting that was deleted, is reported as it is
+/// and nothing is saved.
+#[test]
+#[cfg(unix)]
+fn r19_probe_keep_and_stop_keeping_race_retention_and_delete() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let audio = lib
+        .meeting_dir(&id)
+        .unwrap()
+        .join(lib.load_meeting(&id).unwrap().recording.unwrap().path);
+    let kept = f.json(&["retention", "keep", id.as_str()]);
+    assert_eq!(kept["retention_override"], "keep", "{kept}");
+    delete_immediately(&f);
+    let pass = f.json(&["retention", "apply"]);
+    assert_eq!(pass["deleted"].as_array().map(Vec::len), Some(0), "{pass}");
+    assert!(audio.exists());
+
+    // The file went behind BroScribe's back: Keep says so, changes nothing.
+    let hidden = audio.with_extension("hidden");
+    std::fs::rename(&audio, &hidden).unwrap();
+    let (code, missing) = json_fail(&f, &["retention", "stop-keeping", id.as_str()]);
+    assert_eq!(
+        (code, &missing["error"]["code"]),
+        (1, &Value::from("recording_unavailable")),
+        "{missing}"
+    );
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is missing")
+    );
+    std::fs::rename(&hidden, &audio).unwrap();
+
+    f.json(&["retention", "stop-keeping", id.as_str()]);
+    let pass = f.json(&["retention", "apply"]);
+    assert_eq!(pass["deleted"].as_array().map(Vec::len), Some(1), "{pass}");
+    for command in ["keep", "stop-keeping"] {
+        let (code, refused) = json_fail(&f, &["retention", command, id.as_str()]);
+        assert_eq!(
+            (code, &refused["error"]["code"]),
+            (1, &Value::from("recording_unavailable")),
+            "{refused}"
+        );
+    }
+    let record = lib.load_meeting(&id).unwrap().recording.unwrap();
+    assert_eq!(record.retention_override, None);
+
+    f.json(&["delete", id.as_str(), "--yes"]);
+    let (code, gone) = json_fail(&f, &["retention", "keep", id.as_str()]);
+    assert_eq!(
+        (code, &gone["error"]["code"]),
+        (1, &Value::from("not_found")),
+        "{gone}"
+    );
+}
+
+// ---- Part 8 (council round 19: R19A-1..8, Fable 9-11) ----
+
+/// R19A-1: a retryable failed reprocess job (lease released) is claimed
+/// while retention's locked plan runs. The claim waits for the cleanup
+/// fence: when it gets the job, the commit the plan decided has finished
+/// (the audio is gone), never between the plan and the unlink.
+#[test]
+#[cfg(unix)]
+fn r19a1_a_claim_during_retention_waits_for_its_commit() {
+    use broscribe_core::process::ProcessProbe;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Runs its hook (until it says it fired) whenever the holder of the
+    /// sentinel job is asked about.
+    struct Hook<F>(AtomicBool, F);
+    impl<F: Fn() -> bool + Send + Sync> ProcessProbe for Hook<F> {
+        fn is_alive(&self, pid: u32) -> bool {
+            if pid == 32121 && !self.0.load(Ordering::SeqCst) && (self.1)() {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            pid != 32121
+        }
+        fn current_pid(&self) -> u32 {
+            1234
+        }
+    }
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let audio = lib
+        .meeting_audio_path(&lib.load_meeting(&id).unwrap())
+        .unwrap()
+        .unwrap();
+    let (retryable, sentinel_job) = lib
+        .write(|tx| {
+            Ok((
+                q.enqueue(
+                    tx,
+                    "reprocess",
+                    id.as_str(),
+                    serde_json::json!({"meeting_id": id}),
+                )?,
+                q.enqueue(
+                    tx,
+                    "playback-cache",
+                    "clock",
+                    serde_json::json!({"meeting_id": id}),
+                )?,
+            ))
+        })
+        .unwrap();
+    let worker = FakeProcessProbe::new(22222);
+    let first = q.claim(&lib, &retryable, &worker).unwrap().unwrap();
+    first.fail(&lib, "synthetic").unwrap();
+    first.release(&lib).unwrap();
+    // A settled job whose holder the probe asks about: the hook.
+    let sentinel = q
+        .claim(&lib, &sentinel_job, &FakeProcessProbe::new(32121))
+        .unwrap()
+        .unwrap();
+    sentinel
+        .commit(&lib, JobState::Done, |_, _| Ok(()))
+        .unwrap();
+    // Keep the probe hook without a lease that could still be committing.
+    let path = q.job_dir(&sentinel_job).join("job.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["lease"]["renewed_at"] =
+        serde_json::json!(broscribe_core::schema::now() - chrono::TimeDelta::hours(1));
+    std::fs::write(path, record.to_string()).unwrap();
+    // The meeting's ledger lists it, as its writer would.
+    broscribe_core::ledger::Store::library(lib.root())
+        .record(
+            &broscribe_core::ledger::Owner::Meeting(id.clone()),
+            &q.job_dir(&sentinel_job),
+            broscribe_core::ledger::Kind::Job,
+        )
+        .unwrap();
+    delete_immediately(&f);
+    let cfg = Config::load(&f.data_dir()).unwrap();
+    let audio_at_claim = Mutex::new(None);
+    let claimed = Mutex::new(None);
+    std::thread::scope(|scope| {
+        let probe = Hook(AtomicBool::new(false), || {
+            // Only once the library lock is held: the locked plan.
+            let busy = lib
+                .clone()
+                .with_lock_wait(Duration::ZERO)
+                .write(|_| Ok(()))
+                .is_err();
+            if !busy {
+                return false;
+            }
+            let (q, lib, worker, audio, job) = (&q, &lib, &worker, &audio, &retryable);
+            let (at_claim, claimed) = (&audio_at_claim, &claimed);
+            scope.spawn(move || {
+                let lease = q.claim(lib, job, worker).unwrap();
+                *at_claim.lock().unwrap() = Some(audio.exists());
+                *claimed.lock().unwrap() = Some(lease);
+            });
+            // Long enough for an unfenced claim to land before the commit.
+            std::thread::sleep(Duration::from_millis(300));
+            true
+        });
+        let report = broscribe_pipeline::retention::apply(
+            &lib,
+            &cfg,
+            &probe,
+            &broscribe_pipeline::retention::RetentionOptions {
+                meetings: Some(vec![id.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            probe.0.load(Ordering::SeqCst),
+            "the hook ran in the locked plan"
+        );
+        assert_eq!(report.deleted.len(), 1, "{report:?}");
+        assert_eq!(report.kept_for_live_jobs, 0);
+    });
+    assert_eq!(
+        *audio_at_claim.lock().unwrap(),
+        Some(false),
+        "the claim got the job only after the commit removed the audio"
+    );
+    let lease = claimed.into_inner().unwrap().unwrap();
+    assert!(
+        lease.is_some(),
+        "the retry is admitted once the commit ends"
+    );
+    assert!(!audio.exists());
+    lease.unwrap().release(&lib).unwrap();
+    sentinel.release(&lib).unwrap();
+}
+
+/// A blocked playback unlink leaves both files for retry after the meeting
+/// record has been updated.
+#[test]
+#[cfg(unix)]
+fn r19a3_a_playback_cache_left_behind_is_reported_and_removed_later() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let meeting = lib.load_meeting(&id).unwrap();
+    let rec = meeting.recording.as_ref().unwrap();
+    let dir = f
+        .cache_dir()
+        .join(broscribe_core::retention::PLAYBACK_CACHE_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache = broscribe_core::ops::playback_cache_candidate(
+        &f.cache_dir(),
+        meeting.started_at,
+        &rec.sha256,
+        1,
+    )
+    .unwrap();
+    let audio = lib.meeting_dir(&id).unwrap().join(&rec.path);
+    std::fs::copy(&audio, &cache).unwrap();
+    list_playback_cache(&f, &id, &cache);
+    chmod(&dir, 0o500);
+    let answer = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    let (code, out, _) = f.run(&["retention", "apply", "--meeting", id.as_str()]);
+    chmod(&dir, 0o700);
+    // The operation stays pending until the cache and audio are removed.
+    assert_eq!(answer["deleted"], false, "{answer}");
+    assert_pending(&answer, &cache, "not_removed");
+    assert_eq!(
+        answer["pending_summary"],
+        "1 item couldn't be removed; 1 wasn't removed yet."
+    );
+    assert_eq!(answer["recording_state"], "deleted", "{answer}");
+    assert!(audio.exists() && cache.exists());
+    assert_eq!(code, 0);
+    assert!(out.contains("pending"), "{out}");
+    assert!(out.contains(broscribe_core::cleanup::ADVICE), "{out}");
+    let retry = f.json(&["cleanup", "retry", &format!("recording:{id}")]);
+    assert_eq!(retry["state"], "deleted", "{retry}");
+    assert!(!cache.exists() && !audio.exists(), "{retry}");
+}
+
+/// R19A-6: a manifest naming a foreign-model meeting whose recording is
+/// gone is no retry: the reason says the recording is unavailable, names
+/// the meeting, and no run asks to be repeated.
+#[test]
+#[cfg(unix)]
+fn r19a6_a_reembedding_without_audio_is_not_offered_again() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            for s in &mut m.speakers {
+                if let Some(c) = s.centroid.as_mut() {
+                    c.model = "foreign-model".into();
+                }
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    let first = cleanup_manifest(&f, None);
+    assert_eq!(first["reembed_meetings"][0], id.as_str(), "{first}");
+    let audio = lib
+        .meeting_audio_path(&lib.load_meeting(&id).unwrap())
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(audio).unwrap();
+    for _ in 0..2 {
+        let v = cleanup_manifest(&f, None);
+        assert_eq!(v["retry_reason"], "reembed_unavailable", "{v}");
+        assert_eq!(v["rerun_requested"], false, "{v}");
+        assert!(v["reembed_meetings"].is_null(), "{v}");
+        assert_eq!(
+            v["reembed_unavailable"][0]["meeting_id"],
+            id.as_str(),
+            "{v}"
+        );
+        assert!(
+            v["notes"].to_string().contains("put it back where it was"),
+            "{v}"
+        );
+        assert_eq!(v["reembed_unavailable"][0]["reason"], "missing", "{v}");
+    }
+    // R20B-6: a recording deleted by retention cannot come back (importing
+    // the original finds this meeting unchanged): the note says so and
+    // never offers a restore.
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            m.recording.as_mut().unwrap().state = broscribe_core::schema::RecordingState::Deleted;
+            Ok(())
+        })
+    })
+    .unwrap();
+    let v = cleanup_manifest(&f, None);
+    assert_eq!(v["reembed_unavailable"][0]["reason"], "deleted", "{v}");
+    let notes = v["notes"].to_string();
+    assert!(notes.contains("recording was deleted"), "{v}");
+    assert!(
+        !notes.contains("put it back") && !notes.contains("import"),
+        "{v}"
+    );
+}
+
+/// R20A-8: a re-embedding that ran on a readable recording and found no
+/// speech it could use is no retry to offer again: the next run says so
+/// (`reason: no_usable_speech`) and asks for no rerun.
+#[test]
+#[cfg(unix)]
+fn r20a8_a_reembedding_that_finds_no_speech_is_not_offered_again() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    lib.write(|tx| {
+        tx.update_meeting(&id, |m| {
+            for s in &mut m.speakers {
+                if let Some(c) = s.centroid.as_mut() {
+                    c.model = "foreign-model".into();
+                }
+            }
+            // No speech left to embed for any speaker.
+            m.segments.clear();
+            Ok(())
+        })
+    })
+    .unwrap();
+    let first = cleanup_manifest(&f, None);
+    assert_eq!(first["reembed_meetings"][0], id.as_str(), "{first}");
+    for _ in 0..2 {
+        let v = cleanup_manifest(&f, None);
+        assert_eq!(v["rerun_requested"], false, "{v}");
+        assert_eq!(v["retry_reason"], "reembed_unavailable", "{v}");
+        assert_eq!(
+            v["reembed_unavailable"][0]["reason"], "no_usable_speech",
+            "{v}"
+        );
+        assert!(
+            v["notes"]
+                .to_string()
+                .contains("found no speech it could use"),
+            "{v}"
+        );
+    }
+}
+
+/// R19A-7: Keep refuses an owned recording whose path is a dangling
+/// symlink (or a folder): available means it opens as audio.
+#[test]
+#[cfg(unix)]
+fn r19a7_keep_refuses_a_recording_that_does_not_open() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let audio = lib
+        .meeting_audio_path(&lib.load_meeting(&id).unwrap())
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    std::os::unix::fs::symlink(audio.with_extension("absent"), &audio).unwrap();
+    let (code, refused) = json_fail(&f, &["retention", "keep", id.as_str()]);
+    assert_eq!(code, 1, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "recording_unavailable",
+        "{refused}"
+    );
+    std::fs::remove_file(&audio).unwrap();
+    std::fs::create_dir(&audio).unwrap();
+    let (code, refused) = json_fail(&f, &["retention", "keep", id.as_str()]);
+    assert_eq!(
+        (code, &refused["error"]["code"]),
+        (1, &Value::from("recording_unavailable"))
+    );
+    assert!(
+        lib.load_meeting(&id)
+            .unwrap()
+            .recording
+            .unwrap()
+            .retention_override
+            .is_none(),
+        "nothing was saved"
+    );
+}
+
+/// Part 8 probe (interleaving): a claim made while a meeting deletion
+/// plans and commits waits for the cleanup fence as well.
+#[test]
+#[cfg(unix)]
+fn r20_probe_a_claim_waits_for_a_held_cleanup_fence() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let q = Queue::open(lib.root()).unwrap();
+    let job = lib
+        .write(|tx| {
+            q.enqueue(
+                tx,
+                "reprocess",
+                id.as_str(),
+                serde_json::json!({"meeting_id": id}),
+            )
+        })
+        .unwrap();
+    let fence = broscribe_core::lock::CleanupFence::acquire(lib.root(), Duration::ZERO).unwrap();
+    let started = std::time::Instant::now();
+    let waited = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| q.claim(&lib, &job, f.deps.process.as_ref()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!claim.is_finished(), "a claim passed a held fence");
+        drop(fence);
+        claim.join().unwrap()
+    });
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    waited.unwrap().unwrap().release(&lib).unwrap();
+}
+
+/// Part 8 probe (symlinks): a cache replaced by a link stays in place and is
+/// reported; the recording itself still goes (round 43: a link affects only
+/// the entries through it). The outside file is never touched.
+#[test]
+#[cfg(unix)]
+fn r20_probe_a_linked_playback_cache_is_left_in_place_not_followed() {
+    let f = Fixture::new();
+    let id = copied_meeting(&f);
+    let lib = f.library();
+    let meeting = lib.load_meeting(&id).unwrap();
+    let audio = lib.meeting_audio_path(&meeting).unwrap().unwrap();
+    let rec = meeting.recording.unwrap();
+    let dir = f
+        .cache_dir()
+        .join(broscribe_core::retention::PLAYBACK_CACHE_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = f.tmp.path().join("outside.wav");
+    std::fs::write(&outside, b"synthetic").unwrap();
+    let link = broscribe_core::ops::playback_cache_candidate(
+        &f.cache_dir(),
+        meeting.started_at,
+        &rec.sha256,
+        1,
+    )
+    .unwrap();
+    std::fs::write(&link, b"synthetic cache").unwrap();
+    list_playback_cache(&f, &id, &link);
+    // The cache BroScribe made was replaced by a link: it is no longer what
+    // the ledger lists, so it stays (reported), and what it points at too.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let answer = f.json(&["retention", "delete-now", id.as_str(), "--yes"]);
+    assert_eq!(answer["deleted"], true, "{answer}");
+    assert_eq!(
+        answer["left_in_place"][0]["path"],
+        link.display().to_string()
+    );
+    assert_eq!(answer["left_in_place"][0]["reason"], "changed", "{answer}");
+    assert!(!audio.exists());
+    assert_eq!(std::fs::read_link(&link).unwrap(), outside);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"synthetic");
+}
+
+/// Lists `file` in meeting `id`'s ledger of the fixture's cache, as the
+/// playback writer does.
+fn list_playback_cache(f: &Fixture, id: &MeetingId, file: &Path) {
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    Store::cache(&f.cache_dir(), f.library().root())
+        .record(&Owner::Meeting(id.clone()), file, Kind::PlaybackCache)
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[path = "cli/removal_cut.rs"]
+mod removal_cut;
+
+#[cfg(unix)]
+mod r33_references {
+    use super::*;
+
+    fn playback(f: &Fixture, name: &str) -> PathBuf {
+        let dir = f.cache_dir().join("playback");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn r33_cache_import_survives_switching_libraries() {
+        let f = Fixture::new();
+        let original = playback(&f, &format!("{}.wav", "a".repeat(64)));
+        write_wav(&original, &conversation());
+        let imported = f.json(&[
+            "import",
+            original.to_str().unwrap(),
+            "--handling",
+            "reference",
+        ]);
+        let id = MeetingId::parse(imported["meeting_id"].as_str().unwrap()).unwrap();
+        let lib = f.library();
+        let second = Library::open(f.tmp.path().join("second-library")).unwrap();
+        for library in [&lib, &second] {
+            broscribe_integrations::sweep_profile_caches(library, &f.data_dir(), &f.cache_dir());
+        }
+        let recording = lib.load_meeting(&id).unwrap().recording.unwrap();
+        assert!(lib.meeting_dir(&id).unwrap().join(recording.path).is_file());
+        assert_eq!(recording.handling, broscribe_core::schema::Handling::Copy);
+        assert!(imported["copied_from_managed_storage"].as_bool().unwrap());
+    }
+
+    fn legacy_reference(retention: bool) {
+        let f = Fixture::new();
+        let first = copied_meeting(&f);
+        let lib = f.library();
+        let hash = lib.load_meeting(&first).unwrap().recording.unwrap().sha256;
+        if retention {
+            f.json(&["retention", "policy", "keep", "--yes"]);
+            f.json(&["retention", "delete-now", first.as_str(), "--yes"]);
+        }
+        let source = f.wav("legacy.wav");
+        write_wav(&source, &sine(250.0, 3.0, 0.2));
+        let imported = f.json(&[
+            "import",
+            source.to_str().unwrap(),
+            "--handling",
+            "reference",
+        ]);
+        let second = MeetingId::parse(imported["meeting_id"].as_str().unwrap()).unwrap();
+        let original = playback(&f, &format!("{hash}.wav"));
+        let export = playback(&f, &format!("{hash}-personal-export.wav"));
+        std::fs::rename(source, &original).unwrap();
+        std::fs::write(&export, b"synthetic export").unwrap();
+        let mut meeting = lib.load_meeting(&second).unwrap();
+        let recording = meeting.recording.as_mut().unwrap();
+        recording.path = original.clone();
+        recording.original_path = Some(original.clone());
+        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        if retention {
+            f.json(&["retention", "apply"]);
+        } else {
+            assert_eq!(
+                f.json(&["delete", first.as_str(), "--yes"])["state"],
+                "deleted"
+            );
+        }
+        assert!(original.is_file());
+        assert!(export.is_file());
+    }
+
+    #[test]
+    fn r33_retention_preserves_existing_cache_references() {
+        legacy_reference(true);
+    }
+
+    #[test]
+    fn r33_meeting_deletion_preserves_existing_cache_references() {
+        legacy_reference(false);
+    }
+
+    fn dismiss_and_delete(f: &mut Fixture) -> PathBuf {
+        let id = copied_meeting(f);
+        let lib = f.library();
+        let mut meeting = lib.load_meeting(&id).unwrap();
+        meeting.title = Some("Synthetic closed review".into());
+        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        let marker = lib.root().join(".deleting").join(format!("{id}.json"));
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"{").unwrap();
+        f.json(&["cleanup", "list"]);
+        f.deps.paths = Box::new(FakePaths::new(f.tmp.path().join("profile-b")));
+        f.json(&[
+            "cleanup",
+            "dismiss",
+            &format!("meeting:{id}"),
+            "--from-other-profile",
+        ]);
+        assert_eq!(
+            f.json(&["delete", id.as_str(), "--yes"])["state"],
+            "deleted"
+        );
+        assert_eq!(
+            f.json(&["cleanup", "list"])["pending"],
+            serde_json::json!([])
+        );
+        assert!(marker.is_file());
+        marker
+    }
+
+    #[test]
+    fn r33_dismissed_legacy_marker_allows_orphan_cache_sweep() {
+        let mut f = Fixture::new();
+        let marker = dismiss_and_delete(&mut f);
+        let gone = MeetingId::parse(marker.file_stem().unwrap().to_str().unwrap()).unwrap();
+        let orphan = broscribe_core::ops::playback_cache_candidate(
+            &f.cache_dir(),
+            broscribe_core::schema::now(),
+            &"f".repeat(64),
+            1,
+        )
+        .unwrap();
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, b"synthetic cache").unwrap();
+        list_playback_cache(&f, &gone, &orphan);
+        let t0 = broscribe_core::schema::now();
+        broscribe_integrations::sweep_profile_caches_at(
+            &f.library(),
+            &f.data_dir(),
+            &f.cache_dir(),
+            t0,
+        );
+        assert!(orphan.is_file(), "phase 1 keeps copy during 24 h grace");
+        broscribe_integrations::sweep_profile_caches_at(
+            &f.library(),
+            &f.data_dir(),
+            &f.cache_dir(),
+            t0 + broscribe_integrations::PLAYBACK_ORPHAN_GRACE,
+        );
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn r33_completed_deletion_scrubs_dismissed_meeting_title() {
+        let mut f = Fixture::new();
+        dismiss_and_delete(&mut f);
+        let state =
+            std::fs::read_to_string(f.lib().join(broscribe_core::cleanup::PENDING_FILE)).unwrap();
+        assert!(!state.contains("Synthetic closed review"), "{state}");
+    }
+}
+
+#[test]
+fn r41_reference_imports_copy_from_a_library_awaiting_index_rebuild() {
+    let source = Fixture::new();
+    let original = source.wav("synthetic-original.wav");
+    let moved = source.json(&["import", original.to_str().unwrap(), "--handling", "move"]);
+    let owner = MeetingId::parse(moved["meeting_id"].as_str().unwrap()).unwrap();
+    let lib = source.library();
+    let folder = lib.meeting_dir(&owner).unwrap();
+    let audio = folder.join(lib.load_meeting(&owner).unwrap().recording.unwrap().path);
+    let index = lib.root().join(".index");
+    let parked = source.tmp.path().join("parked-index");
+    std::fs::rename(&index, &parked).unwrap();
+
+    let imported: Vec<_> = [&audio, &folder]
+        .into_iter()
+        .map(|path| {
+            let target = Fixture::new();
+            let report =
+                target.json(&["import", path.to_str().unwrap(), "--handling", "reference"]);
+            let row = report["imported"].get(0).unwrap_or(&report);
+            let id = MeetingId::parse(row["meeting_id"].as_str().unwrap()).unwrap();
+            (target, id, row["copied_from_managed_storage"].clone())
+        })
+        .collect();
+
+    std::fs::rename(parked, index).unwrap();
+    let removed = source.json(&["retention", "delete-now", owner.as_str(), "--yes"]);
+    assert_eq!(removed["deleted"], true, "{removed}");
+    assert!(!audio.exists());
+    for (target, id, copied) in imported {
+        assert_eq!(
+            target.json(&["meeting", "check-recording", id.as_str()])["state"],
+            "available"
+        );
+        assert_eq!(copied, true);
+    }
+}
+
+#[test]
+fn r39_library_reference_imports_copy_instead() {
+    use broscribe_core::schema::Handling;
+
+    let source = Fixture::new();
+    let target = Fixture::new();
+    let source_lib = Library::open(source.lib()).unwrap();
+    let source_dir = source_lib.root().join("inbox");
+    std::fs::create_dir_all(&source_dir).unwrap();
+    let single = source_dir.join("single.wav");
+    write_wav(&single, &conversation());
+    let imported = target.json(&[
+        "import",
+        single.to_str().unwrap(),
+        "--handling",
+        "reference",
+    ]);
+    assert_eq!(imported["copied_from_managed_storage"], true, "{imported}");
+
+    let folder = source_dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let track = folder.join("track.wav");
+    write_wav(&track, &sine(250.0, 3.0, 0.2));
+    let imported = target.json(&[
+        "import",
+        folder.to_str().unwrap(),
+        "--handling",
+        "reference",
+    ]);
+    assert_eq!(
+        imported["imported"][0]["copied_from_managed_storage"], true,
+        "{imported}"
+    );
+
+    std::fs::remove_file(track).unwrap();
+    let lib = target.library();
+    let dirs = lib.list_meeting_dirs().unwrap();
+    assert_eq!(dirs.len(), 2);
+    for dir in dirs {
+        let recording = lib.load_meeting_at(&dir).unwrap().recording.unwrap();
+        assert_eq!(recording.handling, Handling::Copy);
+        assert!(dir.join(recording.path).is_file());
+    }
 }

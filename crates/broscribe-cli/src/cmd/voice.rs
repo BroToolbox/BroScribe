@@ -60,8 +60,8 @@ use broscribe_core::config::{CONFIRM_MAX_CAPTURE_S, CONFIRM_MIN_SPEECH_S, Config
 use broscribe_core::identity;
 use broscribe_core::ops::{self, ConfirmationSample};
 use broscribe_core::schema::{
-    self, Handling, LanguageSpan, Person, Segment, Strength, Voiceprint, VoiceprintKind,
-    VoiceprintOrigin, VoiceprintSource,
+    self, Handling, LanguageSpan, Segment, Strength, Voiceprint, VoiceprintKind, VoiceprintOrigin,
+    VoiceprintSource,
 };
 use broscribe_core::{Error, Library, PersonId, Result, fsutil};
 use broscribe_ipc::Call;
@@ -244,25 +244,43 @@ impl Drop for PrivateDir {
     }
 }
 
+/// Whether `folder` is where the agent makes setup sample folders: directly
+/// under `<cache>/helper-capture`.
+fn agent_made(folder: &Path, cache_dir: &Path) -> bool {
+    folder.parent() == Some(cache_dir.join("helper-capture").as_path())
+}
+
 /// Removes `<root>/<pid>` folders of CLI runs whose process is gone (killed
-/// before its own cleanup). Live runs' folders are never touched.
+/// before its own cleanup). Live runs' folders are never touched, and only
+/// real folders go (never a file or link someone put there). What cannot be
+/// listed or looked at stays, with a warning; the next run sweeps again.
 fn sweep_dead_runs(root: &Path, probe: &dyn ProcessProbe) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
+    let entries = match broscribe_core::cleanup::io_entries(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(error = %e.kind(), "listing stale capture folders");
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
-        if pid != probe.current_pid() && !probe.is_alive(pid) {
-            let path = entry.path();
-            if let Err(e) = fs::remove_dir_all(&path) {
-                tracing::warn!(path = %path.display(), error = %e, "removing a stale capture folder");
+        if pid == probe.current_pid() || probe.is_alive(pid) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e.kind(), "a stale capture folder could not be checked");
+                continue;
             }
+        }
+        let path = entry.path();
+        if let Err(e) = fs::remove_dir_all(&path) {
+            tracing::warn!(path = %path.display(), error = %e, "removing a stale capture folder");
         }
     }
 }
@@ -469,7 +487,11 @@ fn capture_by_agent(
             Error::Internal("BroScribe Agent’s sample is not in its own folder".into())
         })?;
     let decoded = decode_16k(&ctx.deps.decoder, &path);
-    if let Err(e) = fs::remove_dir_all(&folder)
+    // Removed only where the agent makes its sample folders: a folder
+    // elsewhere, whatever its name, is never proven to be BroScribe's.
+    if !agent_made(&folder, &ctx.paths.cache_dir) {
+        tracing::warn!("setup capture: sample folder kept: not in the agent's capture folder");
+    } else if let Err(e) = fs::remove_dir_all(&folder)
         && e.kind() != ErrorKind::NotFound
     {
         tracing::warn!(error = %e.kind(), "setup capture: sample folder not removed");
@@ -747,14 +769,6 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
     }
     if value["committed"] == true {
         let _ = super::kick_agent(ctx);
-        let current = ctx.config()?;
-        super::after_naming(ctx, &lib, &current, Some(&[]));
-        if value["enrollment_file"]
-            .as_str()
-            .is_some_and(|path| !Path::new(path).is_file())
-        {
-            value["enrollment_file"] = Value::Null;
-        }
     }
     ctx.emit(value.clone(), |out| {
         let unconfirmed = value["reason"] == "confirmation_unconfirmed";
@@ -1226,15 +1240,23 @@ fn enroll_passage(
         Ok(Some((me, kept)))
     })?;
     Ok(match committed {
-        Some((me, kept)) => json!({
-            "committed": true,
-            "person_id": me.id,
-            "model": model,
-            "voiceprints": samples.len(),
-            "enrollment_file": kept,
-            "checks": checks,
-            "confirmation": confirmation,
-        }),
+        Some((me, kept)) => {
+            if kept.is_some()
+                && let Err(e) =
+                    broscribe_pipeline::retention::apply_to_enrollment(lib, &data_dir, &me.id)
+            {
+                ctx.note(format!("note: retention not applied: {e}"));
+            }
+            json!({
+                "committed": true,
+                "person_id": me.id,
+                "model": model,
+                "voiceprints": samples.len(),
+                "enrollment_file": kept.filter(|path| path.is_file()),
+                "checks": checks,
+                "confirmation": confirmation,
+            })
+        }
         None => json!({
             "committed": false,
             "reason": "session_superseded",
@@ -1299,19 +1321,19 @@ fn enrollment_voiceprint(
 /// files were removed. Call under the library lock.
 pub(crate) fn remove_enrollment_files(person_dir: &Path) -> Result<usize> {
     let dir = person_dir.join(ENROLLMENT_DIR);
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Error::io_at(&dir, e)),
-    };
     let mut removed = 0;
-    for entry in entries {
-        let path = entry.map_err(|e| Error::io_at(&dir, e))?.path();
-        if path.is_file() {
-            fs::remove_file(&path).map_err(|e| Error::io_at(&path, e))?;
+    for entry in broscribe_core::cleanup::entries(&dir)? {
+        let path = entry.path();
+        // A reading whose type cannot be read is an error, never skipped
+        // and counted as deleted. A link goes as a link.
+        let file_type = entry.file_type().map_err(|e| Error::io_at(&path, e))?;
+        if (file_type.is_file() || file_type.is_symlink())
+            && broscribe_core::cleanup::remove_file(&path)?
+        {
             removed += 1;
         }
     }
+    // Only an empty folder goes; anything else left in it stays.
     let _ = fs::remove_dir(&dir);
     Ok(removed)
 }
@@ -1345,7 +1367,7 @@ fn voice_from_meeting(
         Err(e) => return Err(e),
     };
     let data_dir = ctx.data_dir().to_path_buf();
-    let (me, outcome): (Person, ops::NameOutcome) = ops::with_index(lib, |tx, index| {
+    let (me, outcome) = ops::with_index(lib, |tx, index| {
         let (me, _) = upsert_me(tx, index, name, emails)?;
         let outcome = ops::name_speaker(tx, index, &mid, sid, me.id.as_str(), samples, &model)?;
         Config::update(&data_dir, |config| {
@@ -1355,7 +1377,9 @@ fn voice_from_meeting(
         })?;
         Ok((me, outcome))
     })?;
-    super::after_naming(ctx, lib, config, Some(std::slice::from_ref(&mid)));
+    if let Some(target) = &outcome.retention {
+        super::retain_publications(ctx, lib, std::slice::from_ref(target.revision()));
+    }
     let agent_notified = super::kick_recheck(ctx);
     let value = json!({
         "committed": true,
@@ -1567,7 +1591,8 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
                 names.insert(speaker.id, name.to_owned());
             }
         }
-        super::after_identity(ctx, &lib, &config, Some(std::slice::from_ref(&m.id)));
+        super::import::refresh_import_search(ctx, &lib, &config, outcome.publication.as_slice());
+        super::retain_publications(ctx, &lib, outcome.publication.as_slice());
         (m.segments, m.duration_s, Some(m.id))
     } else {
         let audio = decode_16k(&deps.decoder, &path)?;
@@ -1825,7 +1850,7 @@ mod tests {
         models.asr = Box::new(CheckingAsr(log.clone()));
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path().join("library")).unwrap();
-        lib.write(|tx| tx.save_person(&Person::new(lib.new_person_id(), "Ana Synthetic")))
+        lib.write(|tx| tx.save_person(&schema::Person::new(lib.new_person_id(), "Ana Synthetic")))
             .unwrap();
         let samples: Vec<f32> = (0..32_000)
             .map(|i| 0.5 * (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin())

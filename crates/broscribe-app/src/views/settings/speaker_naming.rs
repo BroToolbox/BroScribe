@@ -1,6 +1,7 @@
+use crate::ui::kit::Input;
 use broscribe_core::config::{Config, SpeakerNaming, SpeakerNamingPreset};
 use gpui::component::ActiveTheme as _;
-use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::input::{InputEvent, InputState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -316,7 +317,7 @@ mod tests {
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         visual.update(|window, cx| {
             view.update(cx, |view, cx| {
-                view.set_page(SettingsPage::Transcription, window, cx);
+                view.set_page(SettingsPage::Voices, window, cx);
                 view.speaker_naming.custom_open = true;
                 view.speaker_naming.suggest.update(cx, |input, cx| {
                     input.set_value("91", window, cx);

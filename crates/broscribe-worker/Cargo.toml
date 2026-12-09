@@ -23,6 +23,7 @@ serde_json.workspace = true
 broscribe-models = { workspace = true, features = ["metal"] }
 
 [dev-dependencies]
+broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 broscribe-capture.workspace = true
 tempfile.workspace = true
 

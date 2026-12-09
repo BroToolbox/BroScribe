@@ -1,5 +1,5 @@
 //! U56 mounted checks in the main window: focus targets when views open and
-//! close (ACC-07), the jobs popover's Escape (ACC-24) and layouts at 200 %
+//! close (ACC-07), Activity’s Escape (ACC-24) and layouts at 200 %
 //! text (ACC-31).
 
 use broscribe_core::config::ReadingSize;
@@ -11,7 +11,7 @@ use super::*;
 
 /// The main window inside gpui-component's `Root`, as the app opens it, so
 /// Tab, popovers, dialogs and the theme's rem size behave as they ship.
-fn root_shell<'a>(
+pub(crate) fn root_shell<'a>(
     state: &Entity<AppState>,
     cx: &'a mut TestAppContext,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext) {
@@ -55,6 +55,7 @@ fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
                 meeting_id: None,
                 phase: "started".into(),
                 fraction: None,
+                failure_attempt: None,
                 message: None,
             },
             cx,
@@ -63,7 +64,7 @@ fn job(state: &Entity<AppState>, vcx: &mut VisualTestContext, id: &str) {
     vcx.run_until_parked();
 }
 
-/// ACC-24: the "+N more" jobs popover opens from the keyboard, Escape closes
+/// ACC-24: Activity opens from the keyboard, Escape closes
 /// it and focus stays on its button.
 #[gpui::test]
 fn jobs_popover_closes_on_escape_back_to_its_button(cx: &mut TestAppContext) {
@@ -75,16 +76,17 @@ fn jobs_popover_closes_on_escape_back_to_its_button(cx: &mut TestAppContext) {
     vcx.update(|window, cx| main.read(cx).sidebar_rows[0].clone().focus(window, cx));
     job(&state, vcx, "synthetic-a");
     job(&state, vcx, "synthetic-b");
-    // F6 reaches the status area, as a keyboard user gets there.
+    // F6 reaches the toolbar, then Tab reaches Activity in that area.
+    let toolbar = main.read_with(vcx, |main, _| main.toolbar_focus.clone());
     for _ in 0..6 {
-        let status = main.read_with(vcx, |main, _| main.status_focus.clone());
-        if vcx.update(|window, cx| status.contains_focused(window, cx)) {
+        if vcx.update(|window, cx| toolbar.contains_focused(window, cx)) {
             break;
         }
         vcx.simulate_keystrokes("f6");
         vcx.run_until_parked();
     }
-    check::keyboard_open_then_escape(vcx, "jobs-more", "jobs");
+    assert!(vcx.update(|window, cx| toolbar.contains_focused(window, cx)));
+    check::keyboard_open_then_escape(vcx, "toolbar-activity", "activity-jobs");
 }
 
 /// ACC-07: each view takes focus on its main target when it opens: the
@@ -152,14 +154,14 @@ fn navigation_focuses_each_views_main_target(cx: &mut TestAppContext) {
         );
     });
 
-    state.update(vcx, |state, cx| state.navigate(Route::ReviewQueue, cx));
+    state.update(vcx, |state, cx| state.navigate(Route::Review, cx));
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         let review = main.read(cx).review_view().expect("Review opened").clone();
         assert!(review.focus_handle(cx).contains_focused(window, cx));
     });
 
-    state.update(vcx, |state, cx| state.navigate(Route::library(), cx));
+    state.update(vcx, |state, cx| state.navigate(Route::Meetings, cx));
     vcx.run_until_parked();
     vcx.update(|window, cx| {
         let shell = main.read(cx);

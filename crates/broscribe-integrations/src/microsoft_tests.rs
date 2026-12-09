@@ -321,7 +321,7 @@ fn verified_two_tenant_accounts_never_share_ids_credentials_selection_or_photos(
     );
     assert!(!photoa.exists());
     assert!(photob.exists());
-    forget_person_photos(h.tmp.path(), "p-abc123").unwrap();
+    crate::forget::forget_test_photos(h.tmp.path(), "p-abc123").unwrap();
     assert!(!photob.exists());
 }
 

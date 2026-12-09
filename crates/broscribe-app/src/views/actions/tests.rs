@@ -1,0 +1,1156 @@
+//! Synthetic library fixtures and mounted keyboard/accessibility checks.
+
+use std::sync::Arc;
+
+use broscribe_core::config::{Config, ReadingSize};
+use broscribe_core::index::{ActionItem, ActionQuery, Index};
+use broscribe_core::schema::{Meeting, Person, Segment, Source as MeetingSource, StatusSource};
+use broscribe_core::{Library, PersonId, ops};
+use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
+use broscribe_platform::resolve_paths;
+use gpui::component::Root;
+use gpui::component::searchable_list::SearchableListItem as _;
+use gpui::{App, AppContext as _, TestAppContext, VisualTestContext, px, size};
+use serde_json::json;
+
+use super::*;
+use crate::ui::a11y_tree::draw_and_read;
+use crate::views::setup::SetupDeps;
+
+#[cfg(test)]
+#[gpui::test]
+fn due_filter_precedes_first_group_and_item_at_both_text_sizes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 24);
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    let capture_size = size(px(1440.), px(900.));
+    visual.simulate_resize(capture_size);
+    let first_row = visual.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            // Both synthetic tasks are due on this date, including on Sundays.
+            let results = view.results.as_mut().unwrap();
+            results.today = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+            let first = &results.actions[0];
+            let id = format!("action-item-row-{}-{}", first.meeting_id, first.action_id);
+            view.rebuild();
+            cx.notify();
+            id
+        })
+    });
+    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+        let row = visual.update(|window, cx| {
+            crate::ui::apply_reading_size(reading, cx);
+            draw_and_read(window, cx);
+            assert_eq!(window.viewport_size(), capture_size);
+            assert_eq!(render::wide(window), reading == ReadingSize::Standard);
+            let snapshots = gpui::base::test_support::snapshots(window);
+            let due = snapshots
+                .iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|id| id.to_string() == "input")
+                        && node
+                            .path()
+                            .iter()
+                            .any(|id| id.to_string() == "actions-due-filter")
+                })
+                .expect("due-date filter trigger");
+            let heading = snapshots
+                .iter()
+                .find(|node| node.label() == Some("Due this week"))
+                .expect("first due group heading");
+            let row = snapshots
+                .iter()
+                .find(|node| {
+                    node.path()
+                        .last()
+                        .is_some_and(|id| id.to_string() == first_row)
+                })
+                .expect("first action row");
+            for node in [heading, row] {
+                assert!(
+                    node.visible() && due.visible(),
+                    "{reading:?}: {due:?}, {node:?}"
+                );
+                assert!(
+                    due.bounds().bottom() <= node.bounds().top(),
+                    "{reading:?}: due-date trigger {:?} must be above {:?}",
+                    due.bounds(),
+                    node.bounds()
+                );
+            }
+            row.bounds()
+        });
+        let list_id = if reading == ReadingSize::Standard {
+            "actions-list"
+        } else {
+            "actions-and-decisions-list"
+        };
+        let viewport = visual.debug_bounds(list_id).unwrap();
+        let track = gpui::component::scroll::Scrollbar::width();
+        assert!(
+            row.right() <= viewport.right() - track,
+            "{reading:?}: action card {row:?} encroaches on the scrollbar in {viewport:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn actions_tab_reveals_virtual_row_controls(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 24);
+    let app = state(cx, dir.path(), lib);
+    let (_view, visual) = mount_in_shell(app.clone(), cx);
+    let [width, height] = [1440., 900.].map(gpui::Pixels::from);
+    visual.simulate_resize(size(width, height));
+    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+        shell_text_size(&app, visual, reading);
+        // Wide windows show actions and decisions in two lists, both
+        // `actions-rows` lists.
+        crate::ui::kit::assert_tab_region(
+            visual,
+            "Actions",
+            "actions-rows",
+            &["Due date", "Meeting date range"],
+        );
+    }
+}
+
+/// The date filter's calendar is a kit popover: at both sizes Tab reveals
+/// its presets, calendar and Clear, and Escape closes it back to its
+/// button.
+#[cfg(test)]
+#[gpui::test]
+fn actions_date_filter_popover_tab_reveals_and_escape_returns(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 4);
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+        shell_text_size(&app, visual, reading);
+        view.update_in(visual, |view, window, cx| {
+            view.dates.update(cx, |dates, cx| dates.open(window, cx));
+        });
+        visual.run_until_parked();
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Date filter at {reading:?}"),
+            "actions-dates-popover-panel",
+            &["Today", "Last 7 days", "Last 30 days"],
+        );
+        assert!(crate::ui::kit::tab_to(visual, "Last 7 days"));
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let dates = view.read(cx).dates.read(cx);
+            assert!(
+                !dates.is_open(cx),
+                "{reading:?}: Escape closes the calendar"
+            );
+            assert!(
+                gpui::Focusable::focus_handle(dates, cx).is_focused(window),
+                "{reading:?}: focus returns to the date button"
+            );
+        });
+    }
+}
+
+/// Round 14, council (Fable #4): the When filter was the toolkit's date
+/// picker, a Tab stop with no accessible name (only a group around it was
+/// named). It is a button named for what it filters and what it holds;
+/// the keyboard opens its calendar and picks a preset range, which filters
+/// the list.
+#[cfg(test)]
+#[gpui::test]
+fn actions_date_filter_is_named_and_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 4);
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    // A key pressed and released: buttons act on the release.
+    fn press(visual: &mut VisualTestContext, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        visual.run_until_parked();
+    }
+    assert!(
+        crate::ui::kit::tab_to(visual, "Meeting date range, not set"),
+        "Tab reaches the named date filter"
+    );
+    press(visual, "enter");
+    assert!(
+        crate::ui::kit::tab_to(visual, "Last 7 days"),
+        "the calendar's presets are reached by Tab"
+    );
+    press(visual, "enter");
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(
+        view.read_with(visual, |view, _| view.filters.dates),
+        Some((today - chrono::Days::new(6), today))
+    );
+    let name = visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.nodes[tree.find("actions-dates-button")].name.clone()
+    });
+    assert!(
+        name.starts_with("Meeting date range, "),
+        "the button says what it holds: \"{name}\""
+    );
+}
+
+/// Round 14: the action list is a Tab stop (its arrow keys move the
+/// selection; it used to say so to a div that ignored it). When the wheel
+/// has moved its selected row out of view, Tab back to the list shows that
+/// row again, at both sizes, so Enter and Space never act out of view. The
+/// text size change in between swaps the wide lists for the combined one
+/// while the list holds focus: focus moves to the combined list.
+#[cfg(test)]
+#[gpui::test]
+fn r14_action_list_is_a_tab_stop_that_shows_its_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 24);
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount_in_shell(app.clone(), cx);
+    visual.update(|window, _| window.activate_window());
+    for reading in [ReadingSize::Standard, ReadingSize::Largest] {
+        shell_text_size(&app, visual, reading);
+        // Wide windows show the action list; narrow ones one combined list.
+        let pane = visual.update(|window, _| Pane::Actions.in_layout(window));
+        if reading == ReadingSize::Largest {
+            let focus = view.read_with(visual, |view, _| view.panes[pane.slot()].focus.clone());
+            assert!(
+                visual.update(|window, _| focus.is_focused(window)),
+                "focus followed the list into the combined layout"
+            );
+        }
+        let label = if pane == Pane::Actions {
+            "Action item list"
+        } else {
+            "Action items and decisions"
+        };
+        assert!(
+            crate::ui::kit::tab_to(visual, label),
+            "{reading:?}: Tab reaches {label:?}"
+        );
+        visual.simulate_keystrokes("home");
+        crate::ui::kit::dialog_gate::draw(visual);
+        let (list, selected) = view.read_with(visual, |view, _| {
+            let list = &view.panes[pane.slot()];
+            let selected = view.rows[pane.slot()]
+                .iter()
+                .position(|row| list.selected.is_some() && view.selection(row) == list.selected);
+            (
+                list.list.clone(),
+                selected.expect("Home selects the first row"),
+            )
+        });
+        crate::ui::kit::wheel_to_edge(visual, &list, true);
+        assert_ne!(
+            list.item_is_above_viewport(selected),
+            Some(false),
+            "{reading:?}"
+        );
+        assert!(crate::ui::kit::tab_to(visual, label));
+        assert_eq!(
+            (
+                list.item_is_above_viewport(selected),
+                list.item_is_below_viewport(selected)
+            ),
+            (Some(false), Some(false)),
+            "{reading:?}: the focused list shows its selected row"
+        );
+    }
+}
+
+fn seed(lib: &Library, extra: usize) -> (MeetingId, MeetingId, PersonId) {
+    let start = chrono::Local::now().fixed_offset();
+    let first = MeetingId::parse("m-0000a1").unwrap();
+    let second = MeetingId::parse("m-0000b1").unwrap();
+    let person = PersonId::parse("p-0000e1").unwrap();
+    let make =
+        |id, title, start, count| {
+            let mut meeting = Meeting::new(id, MeetingSource::Import, start);
+            meeting.title = Some(title);
+            meeting.duration_s = 60.;
+            meeting.segments = vec![Segment {
+                id: 17,
+                track: "mic".into(),
+                speaker: None,
+                start: 6.,
+                end: 10.,
+                text: "A synthetic source line.".into(),
+                words: vec![],
+                speech_overlap: vec![],
+            }];
+            let mut actions = vec![json!({
+                "id": "action-1",
+                "text": "Calibrate compass",
+                "at_s": 8.,
+                "owner_name": "P1",
+                "due": "2000-01-01"
+            })];
+            actions.extend((0..count).map(|i| {
+            json!({"id": format!("extra-{i}"), "text": format!("Synthetic action {i}"), "at_s": 8.})
+        }));
+            meeting.enrichment = Some(serde_json::from_value(json!({
+            "provider": "synthetic",
+            "created_at": start,
+            "summary": "Synthetic summary",
+            "topics": ["Navigation"],
+            "line_people": { "P1": person.as_str() },
+            "decisions": [{"id":"decision-1","text":"Use compass","at_s":8.,"by_name":"P1"}],
+            "actions": actions,
+        })).unwrap());
+            meeting
+        };
+    let one = make(first.clone(), "Synthetic trial".to_owned(), start, extra);
+    let two = make(
+        second.clone(),
+        "Synthetic rehearsal".to_owned(),
+        start - chrono::Days::new(5),
+        0,
+    );
+    ops::with_index(lib, |tx, index| {
+        let mut person = Person::new(person.clone(), "Rivo Example");
+        person.aliases.push("Návigator".into());
+        tx.save_person(&person)?;
+        index.upsert_person(tx, &person)?;
+        for meeting in [one, two] {
+            tx.create_meeting_dir(&meeting)?;
+            tx.save_meeting(&meeting)?;
+            index.upsert_meeting(tx, &meeting)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    (first, second, person)
+}
+
+fn items(lib: &Library) -> Vec<ActionItem> {
+    Index::open_readonly(lib.root())
+        .unwrap()
+        .list_actions(&ActionQuery::default())
+        .unwrap()
+}
+
+#[test]
+fn a_new_library_is_empty_and_a_missing_existing_index_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let filter = Filters::default();
+    let results = data::read(&lib, &filter, None).unwrap();
+    assert!(results.actions.is_empty());
+    assert!(results.decisions.is_empty());
+    assert!(!Index::path(lib.root()).exists());
+
+    seed(&lib, 0);
+    std::fs::remove_file(Index::path(lib.root())).unwrap();
+    assert_eq!(
+        data::read(&lib, &filter, None).err().unwrap().code(),
+        "actions_index_missing",
+    );
+}
+
+#[test]
+fn filters_use_index_semantics_and_only_their_own_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (first, _, person) = seed(&lib, 2);
+    let mut filter = Filters {
+        words: "compass".into(),
+        owner: Some(person),
+        dates: Some((
+            chrono::Local::now().date_naive(),
+            chrono::Local::now().date_naive(),
+        )),
+        due: Due::Overdue,
+        topic: Some("navigation".into()),
+        ..Default::default()
+    };
+    let result = data::read(&lib, &filter, None).unwrap();
+    assert_eq!(result.actions.len(), 1);
+    assert_eq!(result.actions[0].meeting_id, first);
+    assert_eq!(result.actions[0].owner.as_deref(), Some("Rivo Example"));
+    assert_eq!(result.decisions.len(), 1);
+    assert_eq!(result.decisions[0].by.as_deref(), Some("Rivo Example"));
+
+    filter.status = Status::Done;
+    let result = data::read(&lib, &filter, Some(result.catalog)).unwrap();
+    assert!(result.actions.is_empty());
+    assert_eq!(result.decisions.len(), 1);
+    filter.topic = Some("Unrelated".into());
+    let result = data::read(&lib, &filter, Some(result.catalog)).unwrap();
+    assert!(result.decisions.is_empty());
+    assert_eq!(result.catalog.meetings.len(), 2);
+}
+
+#[test]
+fn word_filters_share_options_until_the_catalog_is_refreshed() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (first, _, person) = seed(&lib, 0);
+    let original = data::read(&lib, &Filters::default(), None).unwrap().catalog;
+    let filter = Filters {
+        words: "nomatches".into(),
+        ..Default::default()
+    };
+    let filtered = data::read(&lib, &filter, Some(original.clone())).unwrap();
+    assert!(filtered.actions.is_empty());
+    assert!(Arc::ptr_eq(&original.owners, &filtered.catalog.owners));
+    assert!(Arc::ptr_eq(&original.meetings, &filtered.catalog.meetings));
+    assert!(Arc::ptr_eq(&original.topics, &filtered.catalog.topics));
+    assert!(original.owners[0].matches("navigator"));
+
+    ops::with_index(&lib, |tx, index| {
+        let mut person = lib.load_person(&person)?;
+        person.aliases = vec!["Cartographer".into()];
+        tx.save_person(&person)?;
+        index.upsert_person(tx, &person)?;
+        ops::set_title(tx, index, &first, "Renamed trial")?;
+        Ok(())
+    })
+    .unwrap();
+    let refreshed = data::read(&lib, &filter, None).unwrap().catalog;
+    assert!(refreshed.owners[0].matches("cartographer"));
+    assert!(!refreshed.owners[0].matches("navigator"));
+    assert!(refreshed.meetings.iter().any(|option| {
+        option.value == first.as_str() && option.label.as_ref() == "Renamed trial"
+    }));
+}
+
+#[test]
+fn updates_and_undo_are_fenced_by_meeting_and_shown_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (first, second, _) = seed(&lib, 0);
+    let actions = items(&lib);
+    let item = actions
+        .iter()
+        .find(|item| item.meeting_id == first)
+        .unwrap();
+    let shown = Edit::toggle(item);
+    let undo = data::write(&lib, shown.clone()).unwrap();
+    let done = items(&lib)
+        .into_iter()
+        .find(|item| item.meeting_id == first)
+        .unwrap();
+    assert_eq!(done.status, ActionStatus::Done);
+    assert_eq!(done.status_source, StatusSource::User);
+    assert!(done.status_updated_at.is_some());
+    assert_eq!(
+        data::write(&lib, shown).err().unwrap().code(),
+        "action_changed"
+    );
+    assert!(
+        items(&lib)
+            .iter()
+            .any(|item| item.meeting_id == second && item.status == ActionStatus::Open)
+    );
+    data::write(&lib, undo.clone()).unwrap();
+    assert!(
+        items(&lib)
+            .iter()
+            .all(|item| item.status == ActionStatus::Open
+                && item.status_source == StatusSource::Llm
+                && item.status_updated_at.is_none())
+    );
+    let saved = lib.load_meeting(&first).unwrap().enrichment.unwrap();
+    assert_eq!(saved.actions[0].status, ActionStatus::Open);
+    assert_eq!(saved.actions[0].status_source, StatusSource::Llm);
+    assert_eq!(saved.actions[0].status_updated_at, None);
+    let mut regenerated = saved.clone();
+    regenerated.actions.clear();
+    broscribe_pipeline::enrich::merge_user_actions(&mut regenerated, Some(&saved.actions));
+    assert!(regenerated.actions.is_empty());
+    assert_eq!(
+        data::write(&lib, undo).err().unwrap().code(),
+        "action_changed"
+    );
+}
+
+#[test]
+fn undo_restores_the_previous_user_status_and_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (first, _, _) = seed(&lib, 0);
+    let previous = ops::with_index(&lib, |tx, index| {
+        ops::set_action_status(tx, index, &first, "action-1", ActionStatus::Done)
+    })
+    .unwrap();
+    let done = items(&lib)
+        .into_iter()
+        .find(|item| item.meeting_id == first)
+        .unwrap();
+    let undo = data::write(&lib, Edit::toggle(&done)).unwrap();
+    data::write(&lib, undo).unwrap();
+
+    let meeting = lib.load_meeting(&first).unwrap();
+    assert_eq!(meeting.enrichment.unwrap().actions, vec![previous]);
+    let restored = items(&lib)
+        .into_iter()
+        .find(|item| item.meeting_id == first)
+        .unwrap();
+    assert_eq!(restored.status, ActionStatus::Done);
+    assert_eq!(restored.status_source, StatusSource::User);
+    assert_eq!(restored.status_updated_at, done.status_updated_at);
+}
+
+#[test]
+fn only_current_timestamps_inside_a_line_open_a_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path()).unwrap();
+    let (meeting, _, _) = seed(&lib, 0);
+    let mut source = Source {
+        meeting,
+        action: true,
+        id: "action-1".into(),
+        at: 8.,
+        stale: false,
+    };
+    assert_eq!(source.segment(&lib), Some(17));
+    source.stale = true;
+    assert_eq!(source.segment(&lib), None);
+    source.stale = false;
+    source.at = 5.;
+    assert_eq!(source.segment(&lib), None);
+    source.id = "decision-1".into();
+    source.action = false;
+    source.at = 8.;
+    assert_eq!(source.segment(&lib), Some(17));
+
+    ops::with_index(&lib, |tx, index| {
+        let mut meeting = tx.load_meeting(&source.meeting)?;
+        meeting.enrichment.as_mut().unwrap().actions[0].at_s = 5.;
+        let mut overlap = meeting.segments[0].clone();
+        overlap.id = 18;
+        overlap.track = "system".into();
+        meeting.segments.push(overlap);
+        tx.save_meeting(&meeting)?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    assert_eq!(source.segment(&lib), None, "overlapping lines");
+    source.action = true;
+    source.id = "action-1".into();
+    source.at = 5.;
+    assert_eq!(source.segment(&lib), None, "timestamp in a gap");
+}
+
+fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity<AppState> {
+    state_with_cli(cx, dir, lib, dir.join("no-such-cli"))
+}
+
+fn state_with_cli(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    lib: Library,
+    cli: std::path::PathBuf,
+) -> Entity<AppState> {
+    let mut config = Config::default();
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    let state = cx.new(|cx| {
+        AppState::new(
+            crate::test_support::app_init(
+                resolve_paths(&FakePaths::new(dir)).unwrap(),
+                config,
+                lib,
+                cli,
+            ),
+            cx,
+        )
+    });
+    state.update(cx, |state, cx| state.set_local_jobs_allowed(false, cx));
+    state
+}
+
+fn mount(
+    state: Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> (Entity<ActionsView>, &mut VisualTestContext) {
+    cx.update(crate::ui::theme::init);
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (_, visual) = cx.add_window_view({
+        let slot = slot.clone();
+        move |window, cx| {
+            window.resize(size(px(1280.), px(900.)));
+            let view = cx.new(|cx| {
+                let mut view = ActionsView::new(state, window, cx);
+                view.show(true, window, cx);
+                view
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        }
+    });
+    let view = slot.borrow_mut().take().unwrap();
+    visual.run_until_parked();
+    (view, visual)
+}
+
+/// The Actions page in the app's own window, its toolbar and sidebar
+/// around it, for the Tab-through tests: every lap crosses the shell's stops
+/// too (round 15, council: Astra B, Fable #5).
+fn mount_in_shell(
+    state: Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> (Entity<ActionsView>, &mut VisualTestContext) {
+    cx.update(crate::ui::theme::init);
+    let mut config = state.read_with(cx, |state, _| state.config().clone());
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    state.update(cx, |state, cx| {
+        state.set_config(config, cx);
+        state.navigate(Route::Actions, cx);
+    });
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (_, visual) = cx.add_window_view({
+        let slot = slot.clone();
+        move |window, cx| {
+            window.resize(size(px(1280.), px(900.)));
+            let main = cx.new(|cx| {
+                MainWindow::new(
+                    state,
+                    SetupDeps {
+                        mic: Arc::new(FakeMicCapture::new(16_000)),
+                        system: Arc::new(FakeSystemInfo::default()),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(main.clone());
+            Root::new(main, window, cx)
+        }
+    });
+    let main = slot.borrow_mut().take().unwrap();
+    visual.run_until_parked();
+    let view = main.read_with(visual, |main, _| main.actions_surface().view().clone());
+    (view, visual)
+}
+
+/// Round 16 (found moving the Tab-through tests into the real shell): at
+/// Largest in a window as short as the app allows, the toolbar leaves the
+/// page a strip, and the filters were drawn below the window's edge. The
+/// page scrolls: Tab reaches and reveals its filters and its rows.
+#[gpui::test]
+fn r16_actions_page_reaches_its_filters_and_rows_in_a_short_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 6);
+    let app = state(cx, dir.path(), lib);
+    let (_, visual) = mount_in_shell(app.clone(), cx);
+    crate::ui::kit::resize(visual, 900., 420.);
+    for (size, name) in [
+        (ReadingSize::Standard, "Standard"),
+        (ReadingSize::Largest, "Largest"),
+    ] {
+        shell_text_size(&app, visual, size);
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Actions in a short window at {name}"),
+            "actions-page",
+            &[
+                "Meeting",
+                "Done: Synthetic action 0",
+                "Done: Synthetic action 5",
+            ],
+        );
+    }
+}
+
+/// Set the reading size in the app's settings, as the shell reads it, and
+/// prove it took.
+fn shell_text_size(state: &Entity<AppState>, visual: &mut VisualTestContext, size: ReadingSize) {
+    state.update(visual, |state, cx| {
+        let mut config = state.config().clone();
+        config.appearance.reading_size = size;
+        state.set_config(config, cx);
+    });
+    crate::ui::kit::use_text_size(visual, size);
+}
+
+/// With no action items, the page's empty state scrolls in a short window;
+/// its action stays reachable at both sizes.
+#[gpui::test]
+fn r13_empty_actions_page_tab_reveals_its_action(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let app = state(cx, dir.path(), lib);
+    let (_, visual) = mount_in_shell(app.clone(), cx);
+    crate::ui::kit::resize(visual, 900., 420.);
+    for (size, name) in [
+        (ReadingSize::Standard, "Standard"),
+        (ReadingSize::Largest, "Largest"),
+    ] {
+        shell_text_size(&app, visual, size);
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Empty Actions at {name}"),
+            "actions-page",
+            &[],
+        );
+    }
+}
+
+#[gpui::test]
+fn owner_filter_can_select_by_alias_after_a_words_filter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (_, _, owner) = seed(&lib, 0);
+    ops::with_index(&lib, |tx, index| {
+        let other = Person::new(PersonId::parse("p-0000e2").unwrap(), "Aven Example");
+        tx.save_person(&other)?;
+        index.upsert_person(tx, &other)
+    })
+    .unwrap();
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    visual.simulate_input("compass");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    crate::ui::kit::dialog_gate::draw(visual);
+    let trigger = visual.update(|window, _| {
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| {
+                node.path()
+                    .last()
+                    .is_some_and(|id| id.to_string() == "input")
+                    && node
+                        .path()
+                        .iter()
+                        .any(|id| id.to_string() == "actions-owner-filter")
+            })
+            .expect("owner filter trigger")
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(trigger, gpui::Modifiers::none());
+    crate::ui::kit::dialog_gate::draw(visual);
+    visual.simulate_input("nav");
+    crate::ui::kit::dialog_gate::draw(visual);
+    visual.simulate_keystrokes("down enter");
+    visual.run_until_parked();
+    visual.update(|_, cx| {
+        let filters = &view.read(cx).filters;
+        assert_eq!(filters.words, "compass");
+        assert_eq!(filters.owner.as_ref(), Some(&owner));
+    });
+}
+
+#[gpui::test]
+fn wide_rows_have_unique_ids_that_survive_filtering(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, _) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib);
+    let (view, visual) = mount(app, cx);
+    let first_action = format!("action-item-row-{first}-action-1");
+    let second_action = format!("action-item-row-{second}-action-1");
+    let first_decision = format!("decision-row-{first}-decision-1");
+    let second_decision = format!("decision-row-{second}-decision-1");
+
+    visual.update(|window, cx| {
+        assert!(render::wide(window));
+        let tree = draw_and_read(window, cx);
+        let source = tree.assert_button_label("decision-source-0", "Decided at 0:08");
+        assert_eq!(source.description, "Open the transcript at 8 seconds");
+        for id in [
+            &first_action,
+            &second_action,
+            &first_decision,
+            &second_decision,
+        ] {
+            let rows = tree.all(id);
+            assert_eq!(rows.len(), 1, "{id}");
+            assert_eq!(tree.nodes[rows[0]].role, "ListItem");
+        }
+        view.update(cx, |view, cx| {
+            view.filters.meeting = Some(second);
+            view.filter_changed(false, cx);
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(tree.all(&first_action).is_empty());
+        assert!(tree.all(&first_decision).is_empty());
+        assert_eq!(tree.all(&second_action).len(), 1);
+        assert_eq!(tree.all(&second_decision).len(), 1);
+    });
+}
+
+#[gpui::test]
+fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
+    use crate::views::retention_fixtures::{due_recording, retention_args, retention_cli};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, second, _) = seed(&lib, 75);
+    let audio = [&first, &second].map(|id| due_recording(&lib, id));
+    let app = state_with_cli(cx, dir.path(), lib.clone(), retention_cli(dir.path()));
+    app.update(cx, |state, cx| state.navigate(Route::Actions, cx));
+    let (view, visual) = mount(app, cx);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.assert_heading("action-items-heading", 2);
+        tree.assert_heading("decisions-heading", 2);
+        assert_eq!(
+            tree.read(tree.find("actions-status-filter")),
+            ("RadioGroup", "Action item status")
+        );
+        assert_eq!(
+            tree.read(tree.find("actions-list")),
+            ("List", "Action item list")
+        );
+        assert_eq!(
+            tree.read(tree.find("action-item-done-0")),
+            ("CheckBox", "Done: Calibrate compass")
+        );
+        assert_eq!(
+            tree.read(tree.find("action-item-owner-0")),
+            ("Label", "Rivo Example")
+        );
+        assert!(
+            tree.all("action-item-text-74").is_empty(),
+            "offscreen rows are virtual"
+        );
+    });
+    crate::ui::kit::dialog_gate::click(visual, "actions-status-choice-1", gpui::Role::RadioButton);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(view.read(cx).filters.status, Status::Done);
+        draw_and_read(window, cx).assert_heading("no-action-items", 2);
+    });
+    visual.simulate_keystrokes("left");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(view.read(cx).filters.status, Status::Open);
+        let focus = view.read(cx).panes[Pane::Actions.slot()].focus.clone();
+        focus.focus(window, cx);
+    });
+    visual.simulate_keystrokes("home space");
+    visual.run_until_parked();
+    assert_eq!(
+        items(&lib)
+            .into_iter()
+            .find(|item| item.meeting_id == first)
+            .unwrap()
+            .status,
+        ActionStatus::Done
+    );
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("actions-undo")),
+            ("Button", "Undo status change for Calibrate compass")
+        );
+    });
+    crate::ui::kit::dialog_gate::click(visual, "actions-undo", gpui::Role::Button);
+    visual.run_until_parked();
+    assert!(
+        items(&lib)
+            .iter()
+            .all(|item| item.status == ActionStatus::Open)
+    );
+    assert!(retention_args(dir.path()).is_empty());
+    assert!(audio.iter().all(|path| path.is_file()));
+
+    visual.update(|window, cx| {
+        crate::ui::apply_reading_size(ReadingSize::Largest, cx);
+        window.resize(size(px(800.), px(640.)));
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("actions-and-decisions-list")),
+            ("List", "Action items and decisions")
+        );
+        assert!(tree.all("decisions-list").is_empty());
+    });
+}
+
+#[gpui::test]
+fn r21_neon_actions_find_focuses_the_words_filter(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 2);
+    cx.update(|cx| {
+        let bindings = crate::menu::key_bindings(cx);
+        cx.bind_keys(bindings);
+    });
+    let (view, visual) = mount_in_shell(state(cx, dir.path(), lib), cx);
+    visual.update(|window, cx| {
+        view.read(cx).panes[Pane::Actions.slot()]
+            .focus
+            .clone()
+            .focus(window, cx);
+        draw_and_read(window, cx);
+    });
+    visual.simulate_keystrokes("secondary-f");
+    visual.update(|window, cx| {
+        assert!(
+            view.read(cx)
+                .words
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
+#[gpui::test]
+fn r21_neon_actions_undo_shortcut_reverses_the_last_status_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, _) = seed(&lib, 2);
+    cx.update(|cx| {
+        let bindings = crate::menu::key_bindings(cx);
+        cx.bind_keys(bindings);
+    });
+    let (view, visual) = mount_in_shell(state(cx, dir.path(), lib.clone()), cx);
+    visual.update(|window, cx| {
+        view.read(cx).panes[Pane::Actions.slot()]
+            .focus
+            .clone()
+            .focus(window, cx);
+        draw_and_read(window, cx);
+    });
+    let status = || {
+        items(&lib)
+            .into_iter()
+            .find(|item| item.meeting_id == first)
+            .unwrap()
+            .status
+    };
+    visual.simulate_keystrokes("home space");
+    visual.run_until_parked();
+    assert_eq!(status(), ActionStatus::Done);
+    visual.simulate_keystrokes("secondary-z");
+    visual.run_until_parked();
+    assert_eq!(status(), ActionStatus::Open);
+}
+
+#[gpui::test]
+fn r21_neon_actions_edit_menu_is_bound_to_the_shown_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, _) = seed(&lib, 2);
+    let state = state(cx, dir.path(), lib.clone());
+    cx.update(|cx| crate::menu::install_app_menu(Some(&state), |_, _| {}, cx));
+    let (view, visual) = mount_in_shell(state, cx);
+    let focus_list = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.activate_window();
+            view.read(cx).panes[Pane::Actions.slot()]
+                .focus
+                .clone()
+                .focus(window, cx);
+            draw_and_read(window, cx);
+        });
+    };
+    let command = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            cx.get_menus()
+                .unwrap()
+                .into_iter()
+                .find(|menu| menu.name == "Edit")
+                .unwrap()
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    gpui::OwnedMenuItem::Action {
+                        name,
+                        action,
+                        disabled: false,
+                        ..
+                    } if name == "Undo Action Item Status Change" => Some(action),
+                    _ => None,
+                })
+                .expect("Edit menu must show the pending action item undo")
+        })
+    };
+    let status = || {
+        items(&lib)
+            .into_iter()
+            .find(|item| item.meeting_id == first)
+            .unwrap()
+            .status
+    };
+
+    focus_list(visual);
+    visual.simulate_keystrokes("home space");
+    visual.run_until_parked();
+    assert_eq!(status(), ActionStatus::Done);
+    let retired = command(visual);
+    let undo = command(visual);
+    visual.update(|window, cx| window.dispatch_action(undo, cx));
+    visual.run_until_parked();
+    assert_eq!(status(), ActionStatus::Open);
+
+    focus_list(visual);
+    visual.simulate_keystrokes("home space");
+    visual.run_until_parked();
+    assert_eq!(status(), ActionStatus::Done);
+    let _current = command(visual);
+    visual.update(|window, cx| window.dispatch_action(retired, cx));
+    visual.run_until_parked();
+    assert_eq!(
+        status(),
+        ActionStatus::Done,
+        "an older menu cannot undo the newer edit"
+    );
+}
+
+#[gpui::test]
+fn undo_focuses_the_visible_list_after_resizing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 0);
+    let app = state(cx, dir.path(), lib.clone());
+    let (view, visual) = mount(app, cx);
+
+    for (before, width, after) in [
+        (Pane::Actions, 800., Pane::Combined),
+        (Pane::Combined, 1280., Pane::Actions),
+    ] {
+        visual.update(|window, cx| {
+            assert_eq!(before.in_layout(window), before);
+            let focus = view.read(cx).panes[before.slot()].focus.clone();
+            focus.focus(window, cx);
+        });
+        visual.simulate_keystrokes("home space");
+        visual.run_until_parked();
+        assert!(
+            items(&lib)
+                .iter()
+                .any(|item| item.status == ActionStatus::Done)
+        );
+
+        visual.simulate_resize(size(px(width), px(900.)));
+        crate::ui::kit::dialog_gate::click(visual, "actions-undo", gpui::Role::Button);
+        visual.update(|window, cx| {
+            assert_eq!(before.in_layout(window), after);
+            let panes = &view.read(cx).panes;
+            assert!(panes[after.slot()].focus.is_focused(window));
+            assert!(!panes[before.slot()].focus.is_focused(window));
+        });
+        assert!(
+            items(&lib)
+                .iter()
+                .all(|item| item.status == ActionStatus::Open)
+        );
+    }
+}
+
+#[gpui::test]
+fn search_toolbar_carries_words_and_source_opens_the_transcript(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    let (first, _, _) = seed(&lib, 0);
+    let app = state(cx, dir.path(), lib);
+    cx.update(crate::ui::theme::init);
+    app.update(cx, |state, cx| {
+        state.navigate(
+            Route::Search {
+                query: "compass".into(),
+            },
+            cx,
+        )
+    });
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (_, visual) = cx.add_window_view({
+        let slot = slot.clone();
+        let app = app.clone();
+        move |window, cx| {
+            let main = cx.new(|cx| {
+                MainWindow::new(
+                    app,
+                    SetupDeps {
+                        mic: Arc::new(FakeMicCapture::new(16_000)),
+                        system: Arc::new(FakeSystemInfo::default()),
+                    },
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(main.clone());
+            Root::new(main, window, cx)
+        }
+    });
+    let main = slot.borrow_mut().take().unwrap();
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("search-all-action-items")),
+            ("Button", "All action items")
+        );
+    });
+    crate::ui::kit::dialog_gate::click(visual, "search-all-action-items", gpui::Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(app.read(cx).route(), &Route::Actions);
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("action-item-text-0")),
+            ("Label", "Calibrate compass")
+        );
+    });
+    crate::ui::kit::dialog_gate::click(visual, "action-item-meeting-0", gpui::Role::Button);
+    visual.run_until_parked();
+    visual.update(|_, cx: &mut App| {
+        assert_eq!(app.read(cx).route(), &Route::meeting(first));
+        assert_eq!(
+            main.read(cx).meeting_view().unwrap().read(cx).tab(),
+            crate::views::meeting::MeetingTab::Transcript
+        );
+    });
+}
+
+/// Round 14: the Actions list draws only the rows in view, and Tab
+/// reached only their controls: from the last drawn row it left the list,
+/// so the actions below the fold could not be marked done from the
+/// keyboard. Tab and Shift+Tab now walk every row.
+#[gpui::test]
+fn r14_actions_tab_reaches_rows_below_the_fold(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("lib")).unwrap();
+    seed(&lib, 40);
+    let app = state(cx, dir.path(), lib);
+    let (_view, visual) = mount_in_shell(app.clone(), cx);
+    visual.simulate_resize(size(gpui::Pixels::from(1440.), gpui::Pixels::from(900.)));
+    for (reading, name) in [
+        (ReadingSize::Standard, "Standard"),
+        (ReadingSize::Largest, "Largest"),
+    ] {
+        shell_text_size(&app, visual, reading);
+        crate::ui::kit::assert_tab_region(
+            visual,
+            &format!("Actions at {name}"),
+            "actions-rows",
+            &[
+                "Done: Synthetic action 0",
+                "Done: Synthetic action 39",
+                "Decided at",
+            ],
+        );
+    }
+}

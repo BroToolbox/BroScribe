@@ -109,6 +109,8 @@ pub(crate) struct SearchFilters<'a> {
     pub topic: Option<&'a str>,
     pub app: Option<&'a str>,
     pub source: Option<broscribe_core::schema::Source>,
+    pub needs_names: Option<bool>,
+    pub has_summary: Option<bool>,
     pub since: Option<&'a str>,
     pub until: Option<&'a str>,
     pub meeting: Option<&'a str>,
@@ -230,6 +232,7 @@ pub(crate) fn templates_view(
 pub(crate) fn template_row(t: &Template, config: &Config) -> Result<Value> {
     let mut v = crate::to_value(t)?;
     v["auto"] = json!(config.templates.auto.contains(&t.id));
+    v["definition_sha256"] = json!(broscribe_core::confirmation::digest(t)?);
     Ok(v)
 }
 
@@ -340,6 +343,8 @@ pub(crate) fn search_query(f: &SearchFilters<'_>, at: DateTime<Utc>) -> Result<S
         topic: f.topic.map(str::to_owned),
         app: f.app.map(str::to_owned),
         source: f.source,
+        needs_names: f.needs_names,
+        has_summary: f.has_summary,
         since: bound(f.since, false, at)?,
         until: bound(f.until, true, at)?,
         meeting: meeting(f.meeting)?,

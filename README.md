@@ -54,10 +54,10 @@ When BroScribe detects that a call has ended, you have 10 seconds to choose
 **Keep recording** before it saves. By default, a recording you start yourself
 continues until you stop it. BroScribe then transcribes the recording on your computer with local speech
 models and works out who said what. In your first meetings speakers appear as
-*Speaker 1*, *Speaker 2*: name a voice once and BroScribe suggests that person in
+*Voice 1*, *Voice 2*: name a voice once and BroScribe suggests that person in
 later meetings and can name strong matches automatically. The review queue
 lets you confirm or correct uncertain matches. On 0.3.0 and later, choose how
-strict matching is in **Settings → Transcription → Speaker naming**. Corrections
+strict matching is in **Settings → Voices → Speaker naming**. Corrections
 with enough clean audio can improve future matches. Record your own voice during
 setup and BroScribe can recognize your lines on your microphone track and show
 them under your name.

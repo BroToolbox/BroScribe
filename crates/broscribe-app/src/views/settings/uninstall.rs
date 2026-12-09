@@ -1,7 +1,9 @@
 //! The Settings confirmation uses the same plan and execution as the CLI.
 
 use super::*;
-use gpui::component::{WindowExt as _, checkbox::Checkbox};
+use crate::ui::kit::Checkbox;
+use crate::ui::kit::DialogBody as _;
+use gpui::component::WindowExt as _;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -12,11 +14,10 @@ struct Selection {
 
 impl Selection {
     fn command(self, apply: bool) -> Vec<OsString> {
-        let mut args = super::args([
-            "uninstall",
-            if apply { "--yes" } else { "--dry-run" },
-            "--from-settings",
-        ]);
+        let mut args = super::args(["uninstall", if apply { "--yes" } else { "--dry-run" }]);
+        if !apply {
+            args.push("--from-settings".into());
+        }
         if self.data {
             args.push("--remove-data".into());
         }
@@ -30,6 +31,7 @@ impl Selection {
 #[derive(Clone, Deserialize)]
 struct Report {
     ready: bool,
+    confirmation: Option<String>,
     steps: Vec<Step>,
     manual_steps: Vec<String>,
 }
@@ -125,8 +127,11 @@ impl SettingsView {
             let phase = state.phase.clone();
             let applying = matches!(phase, Phase::Applying);
             let preview = matches!(phase, Phase::Loading | Phase::Preview(_));
-            let ready = matches!(&phase, Phase::Preview(report) if report.ready);
+            let ready = matches!(&phase, Phase::Preview(report) if report.ready && report.confirmation.is_some());
             let finished = matches!(phase, Phase::Result(_));
+            // A failed check or removal asks nothing: only Close is left
+            // (round 15: it still asked "Uninstall BroScribe?").
+            let failed = matches!(phase, Phase::Failed(_));
             let quit = matches!(&phase, Phase::Result(report) if report.requires_quit());
             let mut body = div().flex().flex_col().gap_2();
             match &phase {
@@ -134,7 +139,7 @@ impl SettingsView {
                 Phase::Applying => body = body.child(text_line("uninstall-applying", Role::Status, "Uninstalling BroScribe…")),
                 Phase::Failed(message) => body = body.child(text_line("uninstall-failed", Role::Alert, message.clone())),
                 Phase::Preview(report) | Phase::Result(report) => {
-                    let mut steps = div().id("uninstall-steps").max_h(gpui::rems(13.75)).overflow_y_scroll()
+                    let mut steps = kit::scroll_y("uninstall-steps").text_region("Uninstall steps").max_h(gpui::rems(13.75))
                         .flex().flex_col().gap_2();
                     for (i, step) in report.steps.iter().enumerate() {
                         steps = steps.child(text_line(("uninstall-step", i), Role::Label, step.text()));
@@ -160,6 +165,10 @@ impl SettingsView {
                     }));
                 }
             }
+            let drafts = super::exit_drafts_pending(cx);
+            if drafts && (preview || quit) {
+                body = body.child(text_line("uninstall-drafts", Role::Alert, super::EXIT_DRAFTS));
+            }
             let parent_focus = entity.read(cx).uninstall_focus.clone();
             let dismiss = Button::new("uninstall-dismiss")
                 .label(if quit { "Quit BroScribe" } else if preview { "Cancel" } else { "Close" })
@@ -167,8 +176,10 @@ impl SettingsView {
                 .disabled(applying)
                 .track_focus(&cancel)
                 .on_click(move |_, window, cx| {
-                    if quit { cx.quit(); }
-                    else { window.close_dialog(cx); parent_focus.focus(window, cx); }
+                    if quit {
+                        if super::exit_drafts_pending(cx) { window.refresh(); }
+                        else { cx.quit(); }
+                    } else { window.close_dialog(cx); parent_focus.focus(window, cx); }
                 });
             let mut footer = div().flex().justify_end().gap(kit::CONTROL_GAP);
             if preview {
@@ -189,18 +200,41 @@ impl SettingsView {
                 if !applying && focus_result.replace(false) { cancel.focus(window, cx); }
                 footer = footer.child(dismiss);
             }
-            dialog.title(if finished { "BroScribe removal" } else { "Uninstall BroScribe?" })
+            let owner = owner.clone();
+            dialog.title(crate::ui::kit::dialog_heading("uninstall-title", if finished || failed { "BroScribe removal" } else { "Uninstall BroScribe?" }))
                 .bg(cx.theme().popover)
-                .width(px(530.))
+                .width(window.rem_size() * 33.)
                 .entrance(gpui::component::dialog::DialogEntrance::None)
                 .keyboard(!applying && !quit)
+                .on_cancel(move |_, _, cx| {
+                    owner.upgrade().is_none_or(|view| {
+                        let phase = &view.read(cx).uninstall.phase;
+                        !matches!(phase, Phase::Applying)
+                            && !matches!(phase, Phase::Result(report) if report.requires_quit())
+                    })
+                })
                 .on_ok(|_, _, _| false)
-                .child(body)
+                .scroll_body("uninstall-body", body)
                 .footer(footer)
         });
     }
 
     fn load_uninstall(&mut self, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let confirmation = if apply {
+            if self.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
+                window.refresh();
+                return;
+            }
+            let Phase::Preview(report) = &self.uninstall.phase else {
+                return;
+            };
+            let Some(token) = &report.confirmation else {
+                return;
+            };
+            Some(token.clone())
+        } else {
+            None
+        };
         self.uninstall.revision += 1;
         let revision = self.uninstall.revision;
         self.uninstall.phase = if apply {
@@ -221,22 +255,55 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             flush.await;
             let Ok(task) = this.update(cx, |this, cx| {
-                this.state.read(cx).run_cli(args, ChildKind::Command, cx)
+                let state = this.state.read(cx);
+                if let Some(token) = confirmation {
+                    if this.has_unsaved_edits(cx) || super::other_window_drafts(cx) {
+                        return Task::ready(Err(super::EXIT_DRAFTS.into()));
+                    }
+                    let task =
+                        state
+                            .cli()
+                            .uninstall_after_exit(args, token, cx.background_executor());
+                    cx.background_executor().spawn(async move {
+                        task.await
+                            .map(|path| Report {
+                                ready: true,
+                                confirmation: None,
+                                steps: vec![Step {
+                                    action: "Remove BroScribe after it quits".into(),
+                                    path: Some(path.display().to_string()),
+                                    status: "pending".into(),
+                                    detail: Some(
+                                        "The uninstall report will be written here.".into(),
+                                    ),
+                                }],
+                                manual_steps: Vec::new(),
+                            })
+                            .map_err(|error| {
+                                failure_text(
+                                    "Couldn't schedule uninstall.",
+                                    &core_user_text(&error),
+                                    "Try again.",
+                                )
+                            })
+                    })
+                } else {
+                    let task = state.run_cli(args, ChildKind::Command, cx);
+                    cx.background_executor().spawn(async move {
+                        let value = task.await.map_err(|e| e.user_text())?;
+                        serde_json::from_value::<Report>(value).map_err(|_| {
+                            "BroScribe returned an unreadable uninstall report.".to_owned()
+                        })
+                    })
+                }
             }) else {
                 if suspended {
                     let _ = cx.update(|_, cx| crate::ui_state::resume_after_failed_uninstall(cx));
                 }
                 return;
             };
-            let answer = task.await;
-            let refused = answer
-                .as_ref()
-                .is_err_and(|e| e.from_cli || e.code == "spawn");
-            let result = answer.map_err(|e| e.user_text()).and_then(|value| {
-                serde_json::from_value::<Report>(value)
-                    .map_err(|_| "BroScribe returned an unreadable uninstall report.".to_owned())
-            });
-            if suspended && (refused || matches!(&result, Ok(report) if !report.requires_quit())) {
+            let result = task.await;
+            if suspended && result.is_err() {
                 let _ = cx.update(|_, cx| crate::ui_state::resume_after_failed_uninstall(cx));
             }
             let _ = this.update_in(cx, |this, window, cx| {
@@ -260,6 +327,36 @@ impl SettingsView {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn r21_settings_file_close_is_blocked_while_uninstalling(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (handle, settings) = super::super::tests::open_settings_for_close_tests(dir.path(), cx);
+        let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+        visual.update(|window, cx| {
+            settings.update(cx, |view, cx| {
+                view.open_uninstall(window, cx);
+                // Stand in for a launched uninstall without running any CLI.
+                view.uninstall.revision += 1;
+                view.uninstall.phase = Phase::Applying;
+                cx.notify();
+            });
+        });
+        cx.update(crate::menu::select_file_close);
+        assert!(
+            cx.windows().contains(&handle),
+            "uninstall must keep Settings open"
+        );
+        visual.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            tree.find("uninstall-applying");
+        });
+        visual.simulate_keystrokes("secondary-w");
+        visual.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            assert!(settings.read(cx).uninstall.applying());
+        });
+    }
+
     #[test]
     fn uninstall_only_requires_quit_when_a_step_ran_or_is_pending() {
         for (status, quit) in [
@@ -270,6 +367,7 @@ mod tests {
         ] {
             let report = Report {
                 ready: false,
+                confirmation: None,
                 steps: vec![Step {
                     action: "Synthetic removal step".into(),
                     path: None,

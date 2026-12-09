@@ -119,6 +119,11 @@ pub(crate) fn one_voice_transcript(
     })
 }
 
+/// Most 3 s slices sampled across a single-person track for voice-conflict
+/// checks and centroid extraction; keeps long tracks bounded while still
+/// sampling evenly from start to finish.
+const MAX_SINGLE_PERSON_SLICES: usize = 24;
+
 /// ASR and centroid extraction without diarization for a known single-person track.
 /// Multiple incompatible voice embeddings in clean VAD regions trigger normal
 /// diarization instead; a manifest hint never forces different voices together.
@@ -128,7 +133,7 @@ pub(crate) fn single_person(
     languages: &[LanguageSpan],
 ) -> Result<Analysis> {
     let (regions, turns) = one_voice_turns(samples, models, languages)?;
-    let ranges: Vec<_> = turns
+    let mut ranges: Vec<_> = turns
         .iter()
         .filter(|t| t.end - t.start >= analyze::MIN_CLEAN_S)
         .flat_map(|t| {
@@ -137,14 +142,32 @@ pub(crate) fn single_person(
             (0..count).map(move |i| (t.start + i as f64 * step, t.start + (i + 1) as f64 * step))
         })
         .collect();
+    if ranges.len() > MAX_SINGLE_PERSON_SLICES {
+        let n = ranges.len();
+        ranges = (0..MAX_SINGLE_PERSON_SLICES)
+            .map(|i| ranges[i * (n - 1) / (MAX_SINGLE_PERSON_SLICES - 1)])
+            .collect();
+    }
     let vectors = analyze::embed_ranges(samples, &ranges, models.embedder.as_ref())?;
+    // L2-normalize once before pairwise dot products; zero-norm vectors stay
+    // `None` and count as conflicting, matching `cosine() == -1.0 < 0.5`.
+    let normalized: Vec<Option<Vec<f32>>> = vectors
+        .iter()
+        .map(|(_, v)| {
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            (!v.is_empty() && norm > 0.0).then(|| v.iter().map(|x| x / norm).collect())
+        })
+        .collect();
     // A deliberately conservative conflict gate: uncertain evidence preserves
     // the participant mapping rather than inventing additional speakers.
-    if vectors
-        .iter()
-        .enumerate()
-        .any(|(i, (_, a))| vectors[i + 1..].iter().any(|(_, b)| cosine(a, b) < 0.5))
-    {
+    if normalized.iter().enumerate().any(|(i, a)| {
+        normalized[i + 1..].iter().any(|b| match (a, b) {
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() < 0.5
+            }
+            _ => true,
+        })
+    }) {
         let turns = analyze::label_turns(&models.diarizer.diarize(samples)?);
         let speakers = analyze::build_speakers(samples, &turns, models.embedder.as_ref())?;
         return Ok(Analysis {
@@ -275,25 +298,7 @@ pub(crate) fn sort(out: &mut Analysis) {
         .sort_by(|a, b| a.start.total_cmp(&b.start));
 }
 
-/// Indices of the microphone and system tracks when `roles` holds exactly
-/// one of each: only then are they analyzed as a pair (echo cancellation,
-/// segment-level Me verification). Any other mix is analyzed per track.
-pub(crate) fn mic_system_pair(
-    roles: impl IntoIterator<Item = TrackRole>,
-) -> Option<(usize, usize)> {
-    let (mut mic, mut system) = (Vec::new(), Vec::new());
-    for (i, role) in roles.into_iter().enumerate() {
-        match role {
-            TrackRole::Mic => mic.push(i),
-            TrackRole::System => system.push(i),
-            _ => {}
-        }
-    }
-    match (mic.as_slice(), system.as_slice()) {
-        (&[mic], &[system]) => Some((mic, system)),
-        _ => None,
-    }
-}
+pub(crate) use broscribe_core::schema::mic_system_pair;
 
 /// Me's evidence as stored now, which a mic + system pair of `sources` is
 /// analyzed against (Me's confirmed prints derived from a `held_out` meeting
@@ -686,7 +691,9 @@ pub(crate) fn encode_sources(
         let mut decoded = Level::default();
         decoders.decode_track(out, i, &mut decoded)?;
         if decoded.rate != TARGET_RATE
-            || decoded.frames.abs_diff(frames) > TARGET_RATE as usize / 10
+            || frames.saturating_sub(decoded.frames) > TARGET_RATE as usize / 10
+            || decoded.frames.saturating_sub(frames) as u64
+                > broscribe_capture::finalize::encoded_frame_tolerance(frames as u64)
         {
             return Err(Error::Decode(format!(
                 "encoded track {i} failed rate/length verification"
@@ -906,6 +913,56 @@ mod participant_tests {
             &[],
         )
         .unwrap();
+        assert_eq!(analysis.speakers.len(), 2);
+    }
+
+    #[test]
+    fn multitrack_single_person_caps_embeddings_and_catches_mid_track_voice_switch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct CountingEmbedder {
+            inner: Box<dyn broscribe_models::SpeakerEmbedder + Send>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl broscribe_models::SpeakerEmbedder for CountingEmbedder {
+            fn model_id(&self) -> &str {
+                self.inner.model_id()
+            }
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+            fn embed(&self, samples: &[f32]) -> Result<Option<Vec<f32>>> {
+                self.calls.fetch_add(1, SeqCst);
+                self.inner.embed(samples)
+            }
+        }
+
+        // 120 s of one voice => 40 three-second slices before capping.
+        let long_single = conversation(&[(Some(0), 120.0)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut set = models();
+        set.diarizer = Box::new(RejectDiarization);
+        set.embedder = Box::new(CountingEmbedder {
+            inner: set.embedder,
+            calls: calls.clone(),
+        });
+        let analysis = single_person(&long_single, &mut set, &[]).unwrap();
+        assert_eq!(analysis.speakers.len(), 1);
+        assert!(
+            calls.load(SeqCst) <= 24,
+            "single_person should cap sampled slices, got {} embed calls",
+            calls.load(SeqCst)
+        );
+        let centroid = analysis.speakers[0].centroid.as_ref().unwrap();
+        assert!(
+            centroid.ranges.len() <= 24,
+            "centroid ranges should be capped, got {}",
+            centroid.ranges.len()
+        );
+
+        // Even subsampling still catches a distinct voice appearing mid-track.
+        let switched = conversation(&[(Some(0), 60.0), (Some(1), 15.0), (Some(0), 60.0)]);
+        let analysis = single_person(&switched, &mut models(), &[]).unwrap();
         assert_eq!(analysis.speakers.len(), 2);
     }
     #[test]

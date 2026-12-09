@@ -163,6 +163,9 @@ pub fn generation_cause(stored: &str) -> String {
         return String::new();
     }
     let queue_words = match stored {
+        broscribe_core::publication::TRANSCRIPT_CHANGED => {
+            Some(broscribe_core::publication::TRANSCRIPT_CHANGED)
+        }
         "interrupted" => Some("It was stopped before it finished."),
         "worker crashed" => Some("BroScribe's background worker stopped unexpectedly."),
         "worker exhausted its attempts" => Some("Every attempt stopped unexpectedly."),
@@ -181,6 +184,14 @@ pub fn generation_cause(stored: &str) -> String {
         Some(Error::Inference(_) | Error::Schema(_) | Error::Decode(_)) => AI_UNUSABLE.to_owned(),
         Some(error) => crate::jobs::core_user_text(&error),
         None => SOMETHING_WRONG.to_owned(),
+    }
+}
+
+pub(crate) fn generation_recovery(cause: &str, template: bool) -> &str {
+    if template && cause == broscribe_core::publication::TRANSCRIPT_CHANGED {
+        "The transcript changed. Run the template again."
+    } else {
+        cause
     }
 }
 
@@ -275,7 +286,7 @@ pub fn notification(
             "Template result not generated",
             format!(
                 "BroScribe couldn't run “{name}” for “{meeting}”. {}",
-                cause(message)
+                cause(generation_recovery(message, true))
             ),
         ),
     };
@@ -514,8 +525,10 @@ mod tests {
             })
             .unwrap();
         lease.release(lib).unwrap();
-        lib.write(|tx| Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND))
-            .unwrap();
+        lib.write(|tx| {
+            Queue::open(tx.root())?.remove_finished(tx, ENRICH_KIND, &FakeProcessProbe::new(4242))
+        })
+        .unwrap();
         let mut batch = WorkerBatch::default();
         batch.push(WorkerMsg::Progress(ProgressEvent {
             event: ProgressEventKind::JobDone,
@@ -523,6 +536,7 @@ mod tests {
             kind: Some(ENRICH_KIND.into()),
             meeting_id: None,
             fraction: None,
+            failure_attempt: None,
             message: None,
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
@@ -546,6 +560,7 @@ mod tests {
             kind: Some(ENRICH_KIND.into()),
             meeting_id: None,
             fraction: None,
+            failure_attempt: None,
             message: message.map(str::to_owned),
         }));
         app.update(cx, |st, cx| st.apply_worker_batch(batch, cx));
@@ -592,7 +607,7 @@ mod tests {
             st.set_generation_sink(Rc::new(move |request, _| posted.borrow_mut().push(request)))
         });
         let id = s.meeting.clone();
-        app.update(cx, |st, cx| st.navigate(Route::meeting(id.clone()), cx));
+        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
         let window = cx.add_window({
             let app = app.clone();
             let id = id.clone();
@@ -620,12 +635,12 @@ mod tests {
 
         // Focused again but the user navigated away: notified.
         activate(window, cx);
-        app.update(cx, |st, cx| st.navigate(Route::library(), cx));
+        app.update(cx, |st, cx| st.navigate(Route::Meetings, cx));
         assert_eq!(run_summary(3, false, &app, &lib, &s, &posted, cx).len(), 1);
 
         // Back on the meeting, then its window is closed (the view is
         // dropped): notified.
-        app.update(cx, |st, cx| st.navigate(Route::meeting(id.clone()), cx));
+        app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
         assert!(run_summary(4, false, &app, &lib, &s, &posted, cx).is_empty());
         window
             .update(cx, |_, window, _| window.remove_window())
@@ -694,6 +709,15 @@ mod tests {
         assert_eq!(
             failed.body,
             "BroScribe couldn't run “Synthetic BANT” for “Untitled meeting”. Boom."
+        );
+        let transcript_changed = notification(
+            &watched,
+            None,
+            &Outcome::Failed(broscribe_core::publication::TRANSCRIPT_CHANGED.into()),
+        );
+        assert_eq!(
+            transcript_changed.body,
+            "BroScribe couldn't run “Synthetic BANT” for “Untitled meeting”. The transcript changed. Run the template again."
         );
         assert_eq!(ready.id, failed.id);
         assert_eq!(ready.id, format!("generation-{m}-template-synthetic-bant"));
@@ -779,6 +803,17 @@ mod stored_error_tests {
             (
                 format!("{PRIVATE}/meeting.json: {denied}"),
                 "BroScribe isn't allowed to open it.",
+            ),
+            (
+                broscribe_core::publication::stale_transcript().to_string(),
+                "The transcript changed. Summarise again.",
+            ),
+            (
+                Error::ConsentRequired(
+                    broscribe_core::publication::PROVIDER_APPROVAL_CHANGED.into(),
+                )
+                .to_string(),
+                "Provider approval changed. Review the provider before running again.",
             ),
             (format!("not found: {PRIVATE}"), "It no longer exists."),
             (

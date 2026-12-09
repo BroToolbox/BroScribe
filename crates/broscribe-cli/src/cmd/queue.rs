@@ -18,6 +18,17 @@ use serde_json::{Value, json};
 use crate::cli::PruneArgs;
 use crate::{Ctx, to_value};
 
+pub(super) fn retry_playback(ctx: &mut Ctx<'_>, job: &broscribe_core::queue::JobId) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let queue =
+        Queue::open_existing(lib.root())?.ok_or_else(|| Error::NotFound("playback job".into()))?;
+    lib.write(|tx| queue.retry_playback(tx, job, ctx.deps.process.as_ref()))?;
+    super::kick_agent(ctx)?;
+    ctx.emit(json!({"job_id": job}), |out| {
+        writeln!(out, "Playback cache queued ({job}).")
+    })
+}
+
 fn human_line(e: &WorkerEvent) -> String {
     let job = match (&e.job_id, &e.kind) {
         (Some(id), Some(kind)) => format!("{id} {kind}"),
@@ -92,27 +103,14 @@ pub(super) fn work(ctx: &mut Ctx<'_>, json_progress: bool, once: bool) -> Result
         };
         work_queue(&env, deps.models.as_ref(), &opts, &mut emit)?
     };
-    // Search vectors and retention for what the jobs imported or resolved
-    // (notes on stderr only: stdout stays the progress stream), under the
-    // consent and retention policy configured now: the work may have taken
-    // long, and the settings may have changed meanwhile.
-    let config = match ctx.config() {
-        Ok(current) => current,
-        Err(e) => {
-            ctx.note(format!("note: search vectors and retention skipped: {e}"));
-            return finish(ctx, &summary, json_progress, pipe_broken);
-        }
-    };
-    if summary.batches_resolved {
-        super::after_identity(ctx, &lib, &config, None);
-    } else if !summary.imported.is_empty() {
-        super::after_identity(ctx, &lib, &config, Some(&summary.imported));
-    }
-    if !summary.named.is_empty() {
-        super::after_naming(ctx, &lib, &config, Some(&summary.named));
-    }
-    if !summary.reidentified.is_empty() {
-        super::after_naming(ctx, &lib, &config, Some(&summary.reidentified));
+    if let Err(e) = broscribe_pipeline::vectors::refresh_completed(
+        &lib,
+        &summary,
+        ctx.data_dir(),
+        deps.secrets.as_ref(),
+        &deps.execution,
+    ) {
+        ctx.note(format!("note: search vectors not updated: {e}"));
     }
     finish(ctx, &summary, json_progress, pipe_broken)
 }
@@ -336,26 +334,46 @@ fn write_learning(out: &mut dyn Write, s: &LearningStatus) -> std::io::Result<()
 
 /// `queue discard-setup`: removes setup Try-it imports (job and staged
 /// audio) of `session`, or every one whose session ended. The app runs it
-/// after killing a setup child and at launch.
+/// after killing a setup child and at launch. `unchecked` lists the jobs
+/// kept because whether they were abandoned could not be checked
+/// (`{"job_id", "code"}`); they stay with their staged copies.
 pub(super) fn discard_setup(ctx: &mut Ctx<'_>, session: Option<&str>) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let discarded = if Queue::open_existing(lib.root())?.is_some() {
+    let (discarded, unchecked) = if Queue::open_existing(lib.root())?.is_some() {
         let probe = ctx.deps.process.as_ref();
         match session {
-            Some(session) => discard_session_imports(&lib, probe, session)?,
-            None => discard_abandoned_setup_imports(&lib, probe)?,
+            Some(session) => (discard_session_imports(&lib, probe, session)?, Vec::new()),
+            None => {
+                let out = discard_abandoned_setup_imports(&lib, probe)?;
+                (out.discarded, out.unchecked)
+            }
         }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    ctx.emit(json!({ "discarded": discarded }), |out| {
-        writeln!(
-            out,
-            "Discarded {} setup recording import(s).",
-            discarded.len()
-        )
-    })
+    let kept: Vec<Value> = unchecked
+        .iter()
+        .map(|(id, code)| json!({ "job_id": id, "code": code }))
+        .collect();
+    ctx.emit(
+        json!({ "discarded": discarded, "unchecked": kept }),
+        |out| {
+            writeln!(
+                out,
+                "Discarded {} setup recording import(s).",
+                discarded.len()
+            )?;
+            for (id, code) in &unchecked {
+                writeln!(
+                    out,
+                    "Kept job {id}: whether its setup session ended could not be checked \
+                     ({code})."
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// `queue prune --dry-run|--yes [--state …] [--older-than …] [--kind …]
@@ -442,13 +460,23 @@ fn write_prune(out: &mut dyn Write, r: &PruneReport) -> std::io::Result<()> {
         writeln!(out, "{quarantined} {id} (unreadable record)")?;
     }
     for k in &r.kept {
-        let reason = keep_reason(k.reason).map_err(std::io::Error::other)?;
+        let reason = match k.reason {
+            PruneKeep::LegacyAudio => "created by an older version of BroScribe".to_owned(),
+            PruneKeep::RestoreMeeting => {
+                broscribe_core::ledger::ReferenceProtection::RestoreMeeting
+                    .message()
+                    .to_owned()
+            }
+            _ => keep_reason(k.reason)
+                .map_err(std::io::Error::other)?
+                .replace('_', " "),
+        };
         writeln!(
             out,
             "Kept {}  {:<28} {}",
             k.id,
             k.kind.as_deref().unwrap_or("-"),
-            reason.replace('_', " ")
+            reason
         )?;
     }
     writeln!(

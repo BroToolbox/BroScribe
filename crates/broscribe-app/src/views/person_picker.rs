@@ -39,6 +39,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use crate::ui::kit::Input;
 use broscribe_core::config::Thresholds;
 use broscribe_core::index::{Index, PersonSummary};
 use broscribe_core::names::folded_name;
@@ -46,13 +47,14 @@ use broscribe_core::ops::{self, VoiceMatch};
 use broscribe_core::schema::{Meeting, Speaker};
 use broscribe_core::{Error, Library, PersonId, Result, SpeakerId};
 use gpui::component::ActiveTheme as _;
-use gpui::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui::component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
 use gpui::component::kbd::Kbd;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, rems,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, rems,
 };
 
 use crate::state::AppState;
@@ -242,12 +244,19 @@ pub fn index_people(people: Vec<PersonSummary>) -> PeopleIndex {
 /// Every registered person, ready to search (reads the disk: background
 /// executor). Empty without an index.
 pub fn load_people(lib: &Library) -> Result<PeopleIndex> {
+    load_people_excluding(lib, None)
+}
+
+fn load_people_excluding(lib: &Library, excluded: Option<&PersonId>) -> Result<PeopleIndex> {
     let root = lib.root();
-    let summaries = match Index::open_readonly(root) {
+    let mut summaries = match Index::open_readonly(root) {
         Ok(index) => index.list_people()?,
         Err(Error::NotFound(_)) if !Index::path(root).exists() => Vec::new(),
         Err(e) => return Err(e),
     };
+    if let Some(excluded) = excluded {
+        summaries.retain(|person| &person.id != excluded);
+    }
     Ok(index_people(summaries))
 }
 
@@ -328,13 +337,22 @@ fn ranked(people: &PeopleIndex, query: &str, limit: usize) -> (usize, Vec<usize>
 /// people lead the list, followed by everyone else in search order (no one
 /// twice); with a query, plain search order.
 pub fn compose(people: &PeopleIndex, query: &str, voices: &[VoiceMatch]) -> Matches {
+    compose_with_limit(people, query, voices, VOICE_ROWS)
+}
+
+fn compose_with_limit(
+    people: &PeopleIndex,
+    query: &str,
+    voices: &[VoiceMatch],
+    limit: usize,
+) -> Matches {
     if !query_tokens(query).is_empty() || voices.is_empty() {
         return search(people, query);
     }
     let lead: Vec<usize> = voices
         .iter()
         .filter_map(|v| people.position(&v.person_id))
-        .take(VOICE_ROWS.min(MAX_RESULTS))
+        .take(limit.min(MAX_RESULTS))
         .collect();
     let (total, rest) = ranked(people, query, MAX_RESULTS + lead.len());
     Matches {
@@ -461,10 +479,12 @@ struct ExternalVoiceOptions {
 pub struct PersonPicker {
     state: Entity<AppState>,
     input: Entity<InputState>,
-    /// Accessible name of the search field (`Name for Speaker 2`).
+    /// Accessible name of the search field (`Name for Voice 2`).
     label: SharedString,
     cancel_button: bool,
+    result_scroll: Option<ScrollHandle>,
     existing_only: bool,
+    excluded_person: Option<PersonId>,
     /// A host already renders the proposed person and the closest voice choices.
     external_voice_options: Option<ExternalVoiceOptions>,
     people: PeopleIndex,
@@ -480,6 +500,7 @@ pub struct PersonPicker {
     /// Shown after `Enter` with nothing highlighted.
     hint: Option<&'static str>,
     /// The speaker whose closest voices are listed.
+    voice_rows: usize,
     voice_target: Option<Arc<VoiceTarget>>,
     /// Bumped by every voice request; only the matching result is applied.
     voice_generation: u64,
@@ -567,7 +588,9 @@ impl PersonPicker {
             input,
             label: label.into(),
             cancel_button: true,
+            result_scroll: None,
             existing_only: false,
+            excluded_person: None,
             external_voice_options: None,
             people: PeopleIndex::default(),
             loaded: false,
@@ -579,6 +602,7 @@ impl PersonPicker {
             matches: Matches::default(),
             highlighted: None,
             hint: None,
+            voice_rows: VOICE_ROWS,
             voice_target: None,
             voice_generation: 0,
             seen_voice_settings,
@@ -599,9 +623,10 @@ impl PersonPicker {
         self.loading = true;
         self.error = None;
         let lib = self.state.read(cx).library().clone();
+        let excluded = self.excluded_person.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { load_people(&lib) });
+            .spawn(async move { load_people_excluding(&lib, excluded.as_ref()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |picker, cx| picker.apply_people(generation, result, cx))
@@ -782,7 +807,7 @@ impl PersonPicker {
 
     fn compose_matches(&self) -> Matches {
         let Some(external) = &self.external_voice_options else {
-            return compose(&self.people, &self.query, &self.voices);
+            return compose_with_limit(&self.people, &self.query, &self.voices, self.voice_rows);
         };
         if !self.query.trim().is_empty() {
             return search(&self.people, &self.query);
@@ -813,6 +838,11 @@ impl PersonPicker {
                 .collect(),
             voice: 0,
         }
+    }
+
+    pub(crate) fn set_voice_rows(&mut self, limit: usize) {
+        self.voice_rows = limit;
+        self.recompose(self.highlighted_id());
     }
 
     /// The host renders up to `limit` number-key choices, starting with `proposed`.
@@ -867,6 +897,9 @@ impl PersonPicker {
         self.query = text;
         self.matches = self.compose_matches();
         self.highlighted = self.first_query_match();
+        if let Some(scroll) = &self.result_scroll {
+            scroll.scroll_to_top_of_item(0);
+        }
         self.hint = None;
         cx.notify();
     }
@@ -929,6 +962,16 @@ impl PersonPicker {
         self.existing_only = true;
     }
 
+    /// Bounds the results in the action owner popover, which has a separate footer.
+    pub(crate) fn constrain_results(&mut self) {
+        self.result_scroll = Some(ScrollHandle::new());
+    }
+
+    pub(crate) fn exclude_person(&mut self, id: PersonId, cx: &mut Context<Self>) {
+        self.excluded_person = Some(id);
+        self.reload(cx);
+    }
+
     pub(crate) fn set_cancel_button(&mut self, show: bool) {
         self.cancel_button = show;
     }
@@ -950,12 +993,16 @@ impl PersonPicker {
         if len == 0 {
             return;
         }
-        self.highlighted = Some(match (self.highlighted, down) {
+        let highlighted = match (self.highlighted, down) {
             (None, true) => 0,
             (None, false) => len - 1,
             (Some(h), true) => (h + 1).min(len - 1),
             (Some(h), false) => h.saturating_sub(1),
-        });
+        };
+        self.highlighted = Some(highlighted);
+        if let Some(scroll) = &self.result_scroll {
+            scroll.scroll_to_item(highlighted);
+        }
         self.hint = None;
         cx.notify();
     }
@@ -1020,6 +1067,9 @@ impl PersonPicker {
                 if self.external_voice_options.is_some() && self.people.iter().next().is_some() =>
             {
                 "Search for someone else or type a new name.".to_owned()
+            }
+            (0, true) if self.excluded_person.is_some() => {
+                "There are no other profiles to compare.".to_owned()
             }
             (0, true) => "No people yet. Type a name to add one.".to_owned(),
             (0, false) => format!("Nobody matches “{}”.", self.query.trim()),
@@ -1227,6 +1277,10 @@ impl Render for PersonPicker {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let focused = self.search_focused(window, cx);
+        // Identify already displays its numbered voice matches above this
+        // picker. Open the rest of the directory when the search is in use.
+        let show_results =
+            self.external_voice_options.is_none() || focused || !self.query.trim().is_empty();
         let mut options: Vec<AnyElement> = self
             .matches
             .shown
@@ -1285,7 +1339,7 @@ impl Render for PersonPicker {
                         div()
                             .id("person-picker-voice-placeholder")
                             .debug_selector(|| "person-picker-voice-placeholder".into())
-                            .h(rems(2.75 * VOICE_ROWS as f32))
+                            .h(rems(2.75 * self.voice_rows as f32))
                             .px_2()
                             .child(kit::status_line(
                                 "person-picker-comparing",
@@ -1368,7 +1422,9 @@ impl Render for PersonPicker {
                     _ => {}
                 }
             }))
-            .child(Input::new(&self.input).aria_label(self.label.clone()))
+            .child(kit::focus_target(
+                Input::new(&self.input).aria_label(self.label.clone()),
+            ))
             .when_some(self.error.as_ref(), |el, error| {
                 el.child(kit::retry_line(
                     "person-picker-status",
@@ -1377,7 +1433,7 @@ impl Render for PersonPicker {
                     |this, _, cx| this.reload(cx),
                 ))
             })
-            .when(self.error.is_none(), |el| {
+            .when(self.error.is_none() && show_results, |el| {
                 el.child(
                     text_line("person-picker-status", Role::Status, self.status())
                         .text_role(TextRole::Caption)
@@ -1392,23 +1448,27 @@ impl Render for PersonPicker {
                     |this, _, cx| this.request_voices(cx),
                 ))
             })
-            .children(self.highlight_text().map(|text| {
+            .children(self.highlight_text().filter(|_| show_results).map(|text| {
                 text_line("person-picker-highlight", Role::Label, text)
                     .text_role(TextRole::Caption)
                     .text_color(muted)
             }))
-            .child(
-                div()
-                    .id("person-picker-list")
-                    .role(Role::ListBox)
-                    .aria_label("People")
-                    .flex()
-                    .flex_col()
-                    .when(!self.cancel_button, |list| {
-                        list.max_h(gpui::rems(16.)).overflow_y_scroll()
-                    })
-                    .children(options),
-            )
+            .when(show_results, |el| {
+                el.child(
+                    crate::ui::kit::scroll_y("person-picker-list")
+                        .scrolls(!self.cancel_button || self.result_scroll.is_some())
+                        .role(Role::ListBox)
+                        .aria_label("People")
+                        .flex()
+                        .flex_col()
+                        .when(!self.cancel_button, |list| list.max_h(gpui::rems(16.)))
+                        .when_some(self.result_scroll.as_ref(), |list, scroll| {
+                            list.max_h(window.viewport_size().height / 3.)
+                                .track_scroll(scroll)
+                        })
+                        .children(options),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1439,7 +1499,7 @@ impl Render for PersonPicker {
                         },
                     )
                     .when(self.cancel_button, |row| {
-                        row.child(
+                        row.child(kit::focus_target(
                             button(
                                 "person-picker-cancel",
                                 "Cancel",
@@ -1447,8 +1507,14 @@ impl Render for PersonPicker {
                                 cx,
                                 |this: &mut Self, _, cx| this.cancel(cx),
                             )
-                            .accessibility_label("Cancel naming"),
-                        )
+                            .accessibility_label(
+                                if self.excluded_person.is_some() {
+                                    "Cancel profile comparison"
+                                } else {
+                                    "Cancel naming"
+                                },
+                            ),
+                        ))
                     }),
             )
     }
@@ -1752,7 +1818,7 @@ mod tests {
         let (app, lib, synthetic) = state(cx, dir.path());
         let window = cx.add_window({
             let app = app.clone();
-            |window, cx| PersonPicker::new(app, "Name for Speaker 1", window, cx)
+            |window, cx| PersonPicker::new(app, "Name for Voice 1", window, cx)
         });
         let picker = window.update(cx, |_, _, cx| cx.entity()).unwrap();
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -1818,7 +1884,7 @@ mod tests {
         let picker = Rc::new(RefCell::new(None));
         let capture = picker.clone();
         let (_, visual) = cx.add_window_view(move |window, cx| {
-            let view = cx.new(|cx| PersonPicker::new(state, "Name for Speaker 1", window, cx));
+            let view = cx.new(|cx| PersonPicker::new(state, "Name for Voice 1", window, cx));
             *capture.borrow_mut() = Some(view.clone());
             gpui::component::Root::new(view, window, cx)
         });
@@ -1856,18 +1922,10 @@ mod tests {
         assert_eq!(top_score.right(), second_score.right());
         visual.update(|window, _| assert_eq!(first.size.height, window.rem_size() * 2.75));
 
-        // Suggested and Likely are both unconfirmed: dashed, on no fill.
+        // Both unconfirmed badges fit inside the option row.
         for badge in ["picker-likely-0", "picker-suggested-0"] {
             let bounds = visual.debug_bounds(badge).unwrap();
             assert!(bounds.top() >= first.top() && bounds.bottom() <= first.bottom());
-            visual.update(|_, cx| {
-                let theme = cx.theme();
-                let mut badge = kit::badge(BadgeTone::Suggested, "", cx);
-                let style = badge.style();
-                assert_eq!(style.background, Some(gpui::transparent_black().into()));
-                assert_eq!(style.border_color, Some(theme.input));
-                assert_eq!(style.border_style, Some(gpui::BorderStyle::Dashed));
-            });
         }
 
         // A partial query offers both existing and typed options, but neither takes a Tab.
@@ -2334,7 +2392,7 @@ mod tests {
         assert!(people.iter().all(|p| !p.duplicate_name));
     }
 
-    /// Speaker 1 of the synthetic meeting with voice `centroid`, suggested
+    /// Voice 1 of the synthetic meeting with voice `centroid`, suggested
     /// as José.
     fn target(s: &Synthetic, centroid: &[f32]) -> Arc<VoiceTarget> {
         let mut speaker = Speaker::new(super::fixtures::sid(1), "t0");

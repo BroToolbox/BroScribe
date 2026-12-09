@@ -6,23 +6,208 @@
 //! deleted; a referenced file is never touched. A meeting is considered only
 //! once `processing.status = done` and while no queue job works on it.
 
-use chrono::{DateTime, FixedOffset, TimeDelta};
-use serde::Serialize;
+use std::path::Path;
 
-use crate::SpeakerId;
+use chrono::{DateTime, FixedOffset, TimeDelta};
+use serde::{Deserialize, Serialize};
+
 use crate::config::{Config, Retention};
+use crate::confirmation::{self, Preview};
+use crate::ledger::{self, RecordingOrigin};
 use crate::schema::{Handling, Meeting, ProcessingStatus, RecordingState, RetentionOverride};
+use crate::{Library, Result, SpeakerId};
 
 /// How long a "Can't tell" dismissal waits before `wait_until_named`
-/// counts it as settled: longer than the app's Undo window, so the
-/// daemon's retention pass never deletes a recording while the dismissal
-/// can still be undone.
+/// counts it as settled. This covers the single-row Undo window. The
+/// session-only bulk Undo can outlast the grace, so its preview discloses
+/// which recordings may be deleted before a later Restore.
 pub const DISMISS_GRACE: TimeDelta = TimeDelta::minutes(10);
 
-/// Folder under the application cache directory holding playback caches.
-/// Each cache file's name starts with the recording's SHA-256, so retention
-/// can delete a meeting's caches along with its recording.
+/// Normal interval between the agent's scheduled retention sweeps.
+pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// What confirming Delete recording saves when the main recording stays.
+pub const RETAINED_RECORDING_PREVIEW: &str = "BroScribe will clear the scheduled deletion date and save a Keep override for the recording that stays. Choose Stop keeping to use the Storage rule again.";
+
+/// What Delete recording saved after retaining the main recording.
+pub const RETAINED_RECORDING_SAVED: &str = "BroScribe cleared the scheduled deletion date and saved a Keep override for the recording that stayed. Choose Stop keeping to use the Storage rule again.";
+
+/// Why a retention pass stopped before processing the rest of its targets.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    TargetChanged,
+    PolicyChanged,
+    PendingWriteFailed,
+    ProgressWriteFailed,
+    Failed { code: String, message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Interruption {
+    pub reason: StopReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_target: Option<String>,
+    pub untouched_targets: Vec<String>,
+}
+
+impl Interruption {
+    pub fn details(&self) -> impl Iterator<Item = String> + '_ {
+        let cause = match &self.reason {
+            StopReason::Failed { message, .. } => Some(message.clone()),
+            _ => None,
+        };
+        cause
+            .into_iter()
+            .chain(
+                self.changed_target
+                    .iter()
+                    .map(|id| format!("Changed since preview: {id}.")),
+            )
+            .chain(
+                self.untouched_targets
+                    .iter()
+                    .map(|id| format!("{id} was left untouched.")),
+            )
+    }
+}
+
+impl StopReason {
+    pub fn failed(error: &crate::Error) -> Self {
+        Self::Failed {
+            code: error.code().into(),
+            message: error.to_string(),
+        }
+    }
+
+    pub fn words(&self) -> &'static str {
+        match self {
+            Self::TargetChanged => "a recording changed since the preview",
+            Self::PolicyChanged => "the retention rule changed",
+            Self::PendingWriteFailed => "BroScribe couldn’t save a removal request",
+            Self::ProgressWriteFailed => "BroScribe couldn’t save removal progress",
+            Self::Failed { code, .. } if code == "library_busy" => {
+                "another process is writing to the library"
+            }
+            Self::Failed { .. } => "BroScribe couldn’t finish the pass",
+        }
+    }
+
+    /// The interruption summary shared by the terminal and Settings.
+    pub fn message<'a>(
+        &self,
+        changed_target: Option<&str>,
+        untouched_targets: impl IntoIterator<Item = &'a str>,
+    ) -> String {
+        format!(
+            "{} Preview again to continue.",
+            self.summary(changed_target, untouched_targets)
+        )
+    }
+
+    pub fn summary<'a>(
+        &self,
+        changed_target: Option<&str>,
+        untouched_targets: impl IntoIterator<Item = &'a str>,
+    ) -> String {
+        let is_readings = |key: &str| key.starts_with("readings:");
+        let reason = if *self == Self::TargetChanged && changed_target.is_some_and(is_readings) {
+            "saved voice readings changed since the preview"
+        } else {
+            self.words()
+        };
+        let (count, includes_readings) = untouched_targets
+            .into_iter()
+            .fold((0usize, false), |(count, readings), key| {
+                (count + 1, readings || is_readings(key))
+            });
+        let mut words = format!("Retention stopped because {reason}.");
+        if count > 0 {
+            // A single readings removal can include multiple audio files.
+            let (singular, plural) = if includes_readings {
+                ("planned removal", "planned removals")
+            } else {
+                ("recording", "recordings")
+            };
+            let other = if *self == Self::TargetChanged {
+                "other "
+            } else {
+                ""
+            };
+            let label = if count == 1 { singular } else { plural };
+            let verb = if count == 1 { "was" } else { "were" };
+            words.push_str(&format!(" {count} {other}{label} {verb} left untouched."));
+        }
+        words
+    }
+}
+
+/// Folder under the application cache directory holding playback caches,
+/// named by the recording's SHA-256. Each is listed in its meeting's ledger
+/// of the profile's cache ([`crate::ledger`]), which is how removals find it.
 pub const PLAYBACK_CACHE_DIR: &str = "playback";
+
+pub const PLAYBACK_WAV_SUFFIX: &str = ".wav";
+
+/// Retention consequence of marking this meeting transcribed under its
+/// current recording choice and policy.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub enum ReprocessRetention {
+    Unavailable,
+    Reference,
+    Legacy,
+    DeleteOnCompletion,
+    DeleteAfterReview,
+    DeleteFrom(DateTime<FixedOffset>),
+    Keep,
+}
+
+pub fn reprocess_preview(
+    lib: &Library,
+    meeting: &Meeting,
+    config: &Config,
+    now: DateTime<FixedOffset>,
+) -> Result<Preview<ReprocessRetention>> {
+    let legacy = legacy_storage_status(lib, &lib.meeting_dir(&meeting.id)?, meeting).is_some();
+    reprocess_preview_with_origin(meeting, config, now, legacy)
+}
+
+/// Render from the origin already read with the meeting. Admission resolves
+/// the origin again under the library writer via [`reprocess_preview`].
+pub fn reprocess_preview_with_origin(
+    meeting: &Meeting,
+    config: &Config,
+    now: DateTime<FixedOffset>,
+    legacy: bool,
+) -> Result<Preview<ReprocessRetention>> {
+    let consequence = match meeting
+        .recording
+        .as_ref()
+        .filter(|recording| recording.state == RecordingState::Available)
+    {
+        None => ReprocessRetention::Unavailable,
+        Some(recording) if recording.handling == Handling::Reference => {
+            ReprocessRetention::Reference
+        }
+        Some(_) if legacy => ReprocessRetention::Legacy,
+        Some(_) => {
+            let mut processed = meeting.clone();
+            processed.processing.status = ProcessingStatus::Done;
+            let effective = explain(&processed, config, now, false);
+            match effective.verdict {
+                Verdict::Delete(_) => ReprocessRetention::DeleteOnCompletion,
+                Verdict::Keep(KeepReason::WaitingForNames) => ReprocessRetention::DeleteAfterReview,
+                Verdict::Keep(KeepReason::NotYetDue) if let Some(due) = effective.due_at => {
+                    ReprocessRetention::DeleteFrom(due)
+                }
+                _ => ReprocessRetention::Keep,
+            }
+        }
+    };
+    Preview::from_resolved(&consequence, Clone::clone, |consequence| {
+        confirmation::digest(&(&meeting.id, meeting.has_mic_system_pair(), consequence))
+    })
+}
 
 /// What retention decides for one meeting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -57,6 +242,8 @@ pub enum KeepReason {
     NoRecording,
     /// Left in place: never deleted by BroScribe.
     Reference,
+    /// Created by an older version of BroScribe and outside the approved Storage rule scope.
+    Legacy,
     /// Already deleted, or missing.
     NotAvailable,
     /// Transcript and identity pass not finished.
@@ -104,6 +291,24 @@ pub struct RetentionStatus {
     pub blocking_speakers: Vec<BlockingSpeaker>,
 }
 
+/// The Storage rule for frozen audio: recordings created by older versions stay
+/// in place during normal Storage runs until explicitly reviewed and deleted.
+pub fn legacy_storage_status(
+    lib: &Library,
+    dir: &Path,
+    meeting: &Meeting,
+) -> Option<RetentionStatus> {
+    matches!(
+        ledger::recording_origin(lib, dir, meeting),
+        Ok(RecordingOrigin::Legacy)
+    )
+    .then_some(RetentionStatus {
+        verdict: Verdict::Keep(KeepReason::Legacy),
+        due_at: None,
+        blocking_speakers: Vec::new(),
+    })
+}
+
 /// The retention verdict for `meeting` at `now`. `has_live_jobs`: whether
 /// a queue job (queued, running, or holding a live lease) refers to it.
 pub fn eligible(
@@ -123,7 +328,36 @@ pub fn explain(
     now: DateTime<FixedOffset>,
     has_live_jobs: bool,
 ) -> RetentionStatus {
-    let due_at = delete_after(meeting, config);
+    explain_with_override(
+        meeting,
+        config,
+        now,
+        has_live_jobs,
+        meeting
+            .recording
+            .as_ref()
+            .and_then(|rec| rec.retention_override),
+    )
+}
+
+/// What the current policy would do if the per-meeting Keep choice were cleared.
+pub fn explain_after_stop_keeping(
+    meeting: &Meeting,
+    config: &Config,
+    now: DateTime<FixedOffset>,
+    has_live_jobs: bool,
+) -> RetentionStatus {
+    explain_with_override(meeting, config, now, has_live_jobs, None)
+}
+
+fn explain_with_override(
+    meeting: &Meeting,
+    config: &Config,
+    now: DateTime<FixedOffset>,
+    has_live_jobs: bool,
+    choice: Option<RetentionOverride>,
+) -> RetentionStatus {
+    let due_at = delete_after_with_override(meeting, config, choice);
     let status = |verdict: Verdict, blocking_speakers: Vec<BlockingSpeaker>| RetentionStatus {
         verdict,
         due_at,
@@ -145,7 +379,7 @@ pub fn explain(
     if has_live_jobs {
         return keep(KeepReason::LiveJobs);
     }
-    match rec.retention_override {
+    match choice {
         Some(RetentionOverride::Keep) => return keep(KeepReason::Override),
         Some(RetentionOverride::DeleteNow) => {
             return status(Verdict::Delete(DeleteReason::Override), Vec::new());
@@ -199,10 +433,22 @@ fn unsettled_speakers(meeting: &Meeting, now: DateTime<FixedOffset>) -> Vec<Bloc
 /// with a `keep` override, when nothing is deletable, or when the date lies
 /// past the calendar's range (never due).
 pub fn delete_after(meeting: &Meeting, config: &Config) -> Option<DateTime<FixedOffset>> {
+    delete_after_with_override(
+        meeting,
+        config,
+        meeting.recording.as_ref()?.retention_override,
+    )
+}
+
+fn delete_after_with_override(
+    meeting: &Meeting,
+    config: &Config,
+    choice: Option<RetentionOverride>,
+) -> Option<DateTime<FixedOffset>> {
     let rec = meeting.recording.as_ref()?;
     if rec.handling == Handling::Reference
         || rec.state != RecordingState::Available
-        || rec.retention_override == Some(RetentionOverride::Keep)
+        || choice == Some(RetentionOverride::Keep)
     {
         return None;
     }
@@ -212,12 +458,6 @@ pub fn delete_after(meeting: &Meeting, config: &Config) -> Option<DateTime<Fixed
             .checked_add_signed(TimeDelta::try_days(i64::from(days))?),
         Retention::KeepForever | Retention::DeleteImmediately { .. } => None,
     }
-}
-
-/// Whether a playback cache file named `file_name` belongs to the recording
-/// with this SHA-256 (see [`PLAYBACK_CACHE_DIR`]).
-pub fn is_playback_cache_of(file_name: &str, sha256: &str) -> bool {
-    !sha256.is_empty() && file_name.starts_with(sha256)
 }
 
 /// Why a check of a proposed policy (`retention apply --dry-run --policy`)
@@ -586,15 +826,6 @@ mod tests {
             eligible(&m, &c, now, false),
             Verdict::Keep(KeepReason::NoRecording)
         );
-    }
-
-    #[test]
-    fn playback_cache_names() {
-        let sha = "ab".repeat(32);
-        assert!(is_playback_cache_of(&format!("{sha}.wav"), &sha));
-        assert!(is_playback_cache_of(&format!("{sha}-t0.caf"), &sha));
-        assert!(!is_playback_cache_of("other.wav", &sha));
-        assert!(!is_playback_cache_of("x.wav", ""));
     }
 
     #[test]

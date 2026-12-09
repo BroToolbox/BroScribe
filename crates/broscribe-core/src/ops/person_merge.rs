@@ -1,29 +1,40 @@
 //! Review and consolidate person records across the library.
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _, Seek as _},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     identity_review::{review_min, review_revision},
-    person_names, save_and_index,
+    person_names,
 };
 use crate::{
     Error, Library, MeetingId, PersonId, Result, WriteTx,
+    cleanup::StoreRoot,
     config::Thresholds,
     fsutil, identity,
     index::Index,
     learning, live_identity,
-    schema::{Meeting, Person, Strength, VoiceprintOrigin, VoiceprintSource, Voiceprints},
+    schema::{
+        self, Meeting, Person, Strength, VoiceprintKind, VoiceprintOrigin, VoiceprintSource,
+        Voiceprints,
+    },
 };
 
 const PENDING: &str = ".merge-pending.json";
 const REDIRECTS: &str = ".merge-redirects";
 pub(super) const SEPARATE: &str = ".merge-exclusions.json";
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::ops) static BEFORE_ENROLLMENT_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PersonPair(pub PersonId, pub PersonId);
@@ -46,6 +57,95 @@ pub struct PersonDuplicate {
     pub revision: String,
 }
 
+/// A comparison opened for two explicitly selected profiles.
+#[derive(Clone, Debug, Serialize)]
+pub struct PersonMergePreview {
+    pub pair: PersonPair,
+    pub names: [String; 2],
+    pub samples: [Option<VoiceprintSource>; 2],
+    pub keep: PersonId,
+    pub keep_locked: bool,
+    pub revision: String,
+}
+
+impl From<&PersonDuplicate> for PersonMergePreview {
+    fn from(suggestion: &PersonDuplicate) -> Self {
+        Self {
+            pair: suggestion.pair.clone(),
+            names: suggestion.names.clone(),
+            samples: suggestion.samples.clone(),
+            keep: suggestion.keep.clone(),
+            keep_locked: suggestion.keep_locked,
+            revision: suggestion.revision.clone(),
+        }
+    }
+}
+
+const MANUAL_REVISION: &str = "manual:";
+
+pub fn preview_person_merge(
+    lib: &Library,
+    pair: &PersonPair,
+    model: &str,
+) -> Result<PersonMergePreview> {
+    if pending_person_merge(lib)?.is_some() {
+        return Err(Error::InvalidInput(
+            "Finish the pending profile merge first.".into(),
+        ));
+    }
+    let pair = PersonPair::new(pair.0.clone(), pair.1.clone());
+    if pair.0 == pair.1 {
+        return Err(Error::InvalidInput("Select two different people.".into()));
+    }
+    let index = Index::open_readonly(lib.root())?;
+    let read_profile = |id: &PersonId| -> Result<_> {
+        let (person, notes) = lib.load_person_with_notes(id)?;
+        let prints = lib.load_voiceprints(id)?;
+        let sample = prints
+            .embeddings
+            .iter()
+            .filter(|print| {
+                print.model == model
+                    && print.source.end > print.source.start
+                    && super::clip_of(id, &print.source).is_some()
+            })
+            .max_by_key(|print| print.strength == Strength::Confirmed)
+            .map(|print| print.source.clone());
+        let meetings: BTreeSet<_> = index
+            .person_meeting_candidates(id)?
+            .into_iter()
+            .map(|candidate| candidate.meeting_id)
+            .collect();
+        let revision = review_revision(&(&person, notes, prints, &meetings))?;
+        Ok((person, sample, meetings.len(), revision))
+    };
+    let (a, a_sample, a_meetings, a_revision) = read_profile(&pair.0)?;
+    let (b, b_sample, b_meetings, b_revision) = read_profile(&pair.1)?;
+    if a.is_self && b.is_self {
+        return Err(Error::InvalidInput(
+            "Two profiles marked as you cannot be merged.".into(),
+        ));
+    }
+    let keep = if b.is_self
+        || (!a.is_self
+            && ((a.needs_review && !b.needs_review)
+                || (a.needs_review == b.needs_review && b_meetings > a_meetings)))
+    {
+        &b
+    } else {
+        &a
+    };
+    let revision = review_revision(&(model, a_revision, b_revision))?;
+    Ok(PersonMergePreview {
+        pair,
+        names: [super::review_person_name(&a), super::review_person_name(&b)],
+        samples: [a_sample, b_sample],
+        keep: keep.id.clone(),
+        keep_locked: a.is_self || b.is_self,
+        revision: format!("{MANUAL_REVISION}{revision}"),
+    })
+}
+
 pub(super) fn file(lib: &Library, name: &str) -> PathBuf {
     lib.root().join(crate::paths::PEOPLE_DIR).join(name)
 }
@@ -61,67 +161,20 @@ pub(super) fn read_optional<T: serde::de::DeserializeOwned>(
     }
 }
 
-struct Profile {
-    person: Person,
-    meetings: BTreeSet<MeetingId>,
+struct DuplicateVoice {
+    id: PersonId,
     voice: Vec<f32>,
+    prints: Arc<Voiceprints>,
     sample: Option<VoiceprintSource>,
+}
+
+struct Profile {
+    meetings: BTreeSet<MeetingId>,
     revision: String,
 }
 
-pub fn person_duplicates(
-    lib: &Library,
-    model: &str,
-    thresholds: Option<&Thresholds>,
-) -> Result<Vec<PersonDuplicate>> {
-    let index = match Index::open_readonly(lib.root()) {
-        Ok(index) => index,
-        Err(Error::NotFound(_)) => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let excluded: BTreeSet<PersonPair> = read_optional(lib, SEPARATE)?.unwrap_or_default();
-    let pending = pending_person_merge(lib)?;
-    let mut profiles = Vec::new();
-    for entry in index.list_people()? {
-        if pending
-            .as_ref()
-            .is_some_and(|p| p.keep == entry.id || p.source == entry.id)
-        {
-            continue;
-        }
-        let (person, notes) = match lib.load_person_with_notes(&entry.id) {
-            Ok(profile) => profile,
-            Err(Error::NotFound(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        let prints = lib.load_voiceprints(&person.id)?;
-        let mut voices = Vec::new();
-        let mut sample = None;
-        for print in prints
-            .embeddings
-            .iter()
-            .filter(|p| p.model == model && p.strength == Strength::Confirmed)
-        {
-            if let Some(vector) = identity::usable_vector(&print.vector_b64, print.dim)?
-                && vector.iter().any(|x| *x != 0.0)
-            {
-                voices.push(vector);
-                if sample.is_none()
-                    && print.source.end > print.source.start
-                    && (print.source.meeting_id.is_some()
-                        || (print.source.kind == crate::schema::VoiceprintKind::Enrollment
-                            && print.source.sha256.is_some()))
-                {
-                    sample = Some(print.source.clone());
-                }
-            }
-        }
-        let Some(voice) = identity::mean_normalized(&voices) else {
-            continue;
-        };
-        if !voice.iter().any(|x| *x != 0.0) {
-            continue;
-        }
+impl Profile {
+    fn read(index: &Index, voice: &DuplicateVoice, person: &Person, notes: &str) -> Result<Self> {
         let meetings = index
             .person_meeting_candidates(&person.id)?
             .into_iter()
@@ -135,49 +188,94 @@ pub fn person_duplicates(
             })
             .map(|candidate| candidate.meeting_id)
             .collect();
-        let revision = review_revision(&(&person, notes, prints))?;
-        profiles.push(Profile {
-            person,
+        Ok(Self {
             meetings,
-            voice,
-            sample,
-            revision,
-        });
+            revision: review_revision(&(person, notes, voice.prints.as_ref()))?,
+        })
     }
-    profiles.sort_by(|a, b| a.person.id.cmp(&b.person.id));
+}
+
+pub fn person_duplicates(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<Vec<PersonDuplicate>> {
+    duplicates_using(lib, model, thresholds, |lib, id| {
+        lib.load_voiceprints(id).map(Arc::new)
+    })
+}
+
+pub(super) fn review_person_duplicates(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<Vec<PersonDuplicate>> {
+    duplicates_using(lib, model, thresholds, super::review_voice_files::read)
+}
+
+pub(super) fn review_person_duplicate_count(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<usize> {
+    let mut count = 0;
+    visit_duplicates(
+        lib,
+        model,
+        thresholds,
+        super::review_voice_files::read,
+        |_, _, _, _, _| {
+            count += 1;
+            Ok(())
+        },
+    )?;
+    Ok(count)
+}
+
+fn duplicates_using(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    read_prints: impl Fn(&Library, &PersonId) -> Result<Arc<Voiceprints>>,
+) -> Result<Vec<PersonDuplicate>> {
     let mut pairs = Vec::new();
-    let min = review_min(thresholds);
-    for (i, a) in profiles.iter().enumerate() {
-        for b in &profiles[i + 1..] {
-            if a.voice.len() != b.voice.len() || (a.person.is_self && b.person.is_self) {
-                continue;
+    let mut profiles = BTreeMap::new();
+    visit_duplicates(
+        lib,
+        model,
+        thresholds,
+        read_prints,
+        |index, pair, a, b, score| {
+            let (a_voice, a_person, _) = a;
+            let (b_voice, b_person, _) = b;
+            for (voice, person, notes) in [a, b] {
+                if let Entry::Vacant(entry) = profiles.entry(person.id.clone()) {
+                    entry.insert(Profile::read(index, voice, person, notes)?);
+                }
             }
-            let score = identity::cosine(&a.voice, &b.voice);
-            let pair = PersonPair::new(a.person.id.clone(), b.person.id.clone());
-            if score < min || excluded.contains(&pair) {
-                continue;
-            }
-            let keep = if b.person.is_self
-                || (!a.person.is_self
-                    && ((a.person.needs_review && !b.person.needs_review)
-                        || (a.person.needs_review == b.person.needs_review
+            let a = &profiles[&a_person.id];
+            let b = &profiles[&b_person.id];
+            let keep = if b_person.is_self
+                || (!a_person.is_self
+                    && ((a_person.needs_review && !b_person.needs_review)
+                        || (a_person.needs_review == b_person.needs_review
                             && b.meetings.len() > a.meetings.len())))
             {
-                &b.person.id
+                &b_person.id
             } else {
-                &a.person.id
+                &a_person.id
             };
             pairs.push(PersonDuplicate {
                 pair,
                 names: [
-                    super::review_person_name(&a.person),
-                    super::review_person_name(&b.person),
+                    super::review_person_name(a_person),
+                    super::review_person_name(b_person),
                 ],
-                samples: [a.sample.clone(), b.sample.clone()],
+                samples: [a_voice.sample.clone(), b_voice.sample.clone()],
                 score,
                 meeting_count: a.meetings.union(&b.meetings).count(),
                 keep: keep.clone(),
-                keep_locked: a.person.is_self || b.person.is_self,
+                keep_locked: a_person.is_self || b_person.is_self,
                 revision: review_revision(&(
                     model,
                     &a.revision,
@@ -186,8 +284,9 @@ pub fn person_duplicates(
                     &b.meetings,
                 ))?,
             });
-        }
-    }
+            Ok(())
+        },
+    )?;
     pairs.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -195,6 +294,114 @@ pub fn person_duplicates(
             .then_with(|| a.pair.cmp(&b.pair))
     });
     Ok(pairs)
+}
+
+type DuplicateSide<'a> = (&'a DuplicateVoice, &'a Person, &'a str);
+
+fn visit_duplicates(
+    lib: &Library,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    read_prints: impl Fn(&Library, &PersonId) -> Result<Arc<Voiceprints>>,
+    mut visit: impl FnMut(&Index, PersonPair, DuplicateSide<'_>, DuplicateSide<'_>, f32) -> Result<()>,
+) -> Result<()> {
+    let index = match Index::open_unmigrated(lib.root()) {
+        Ok(index) => index,
+        Err(Error::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let excluded: BTreeSet<PersonPair> = read_optional(lib, SEPARATE)?.unwrap_or_default();
+    let pending = pending_person_merge(lib)?;
+    let mut voices = Vec::new();
+    for id in index.duplicate_person_ids()? {
+        if pending
+            .as_ref()
+            .is_some_and(|p| p.keep == id || p.source == id)
+        {
+            continue;
+        }
+        if let Some(voice) = duplicate_voice(id.clone(), read_prints(lib, &id)?, model)? {
+            voices.push(voice);
+        }
+    }
+
+    // Only a possible duplicate needs its current person record. Count and
+    // detail consult the same records, including self flags and removals.
+    let mut people = BTreeMap::new();
+    let min = review_min(thresholds);
+    for (i, a) in voices.iter().enumerate() {
+        for b in &voices[i + 1..] {
+            if a.voice.len() != b.voice.len() {
+                continue;
+            }
+            let score = identity::cosine(&a.voice, &b.voice);
+            if score < min {
+                continue;
+            }
+            let pair = PersonPair::new(a.id.clone(), b.id.clone());
+            if excluded.contains(&pair) {
+                continue;
+            }
+            for voice in [a, b] {
+                if let Entry::Vacant(entry) = people.entry(&voice.id) {
+                    entry.insert(match lib.load_person_with_notes(&voice.id) {
+                        Ok(profile) => Some(profile),
+                        Err(Error::NotFound(_)) => None,
+                        Err(error) => return Err(error),
+                    });
+                }
+            }
+            if let (Some((a_person, a_notes)), Some((b_person, b_notes))) =
+                (&people[&a.id], &people[&b.id])
+                && !(a_person.is_self && b_person.is_self)
+            {
+                visit(
+                    &index,
+                    pair,
+                    (a, a_person, a_notes),
+                    (b, b_person, b_notes),
+                    score,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_voice(
+    id: PersonId,
+    prints: Arc<Voiceprints>,
+    model: &str,
+) -> Result<Option<DuplicateVoice>> {
+    let mut voices = Vec::new();
+    let mut sample = None;
+    for print in prints
+        .embeddings
+        .iter()
+        .filter(|p| p.model == model && p.strength == Strength::Confirmed)
+    {
+        if let Some(vector) = identity::usable_vector(&print.vector_b64, print.dim)?
+            && vector.iter().any(|x| *x != 0.0)
+        {
+            voices.push(vector);
+            if sample.is_none()
+                && print.source.end > print.source.start
+                && (print.source.meeting_id.is_some()
+                    || (print.source.kind == crate::schema::VoiceprintKind::Enrollment
+                        && print.source.sha256.is_some()))
+            {
+                sample = Some(print.source.clone());
+            }
+        }
+    }
+    Ok(identity::mean_normalized(&voices)
+        .filter(|voice| voice.iter().any(|x| *x != 0.0))
+        .map(|voice| DuplicateVoice {
+            id,
+            voice,
+            prints,
+            sample,
+        }))
 }
 
 pub fn dismiss_person_duplicate(tx: &mut WriteTx<'_>, pair: &PersonPair) -> Result<()> {
@@ -227,6 +434,10 @@ struct PendingMerge {
     /// rendered Markdown or index did not finish.
     affected: BTreeSet<MeetingId>,
     cleanup: bool,
+    /// Marks observed on enrollment samples in `keep` before source retirement.
+    /// Earlier pending merges listed every file in the folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    verified_enrollment: Vec<(String, crate::ledger::Mark)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -234,6 +445,8 @@ pub struct MergePeopleOutcome {
     pub keep: PersonId,
     pub source: PersonId,
     pub meetings_changed: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_in_place: Vec<PathBuf>,
 }
 
 pub fn pending_person_merge(lib: &Library) -> Result<Option<MergePeople>> {
@@ -317,21 +530,33 @@ pub fn merge_people(
         pending
     } else {
         let pair = PersonPair::new(request.keep.clone(), request.source.clone());
-        if !person_duplicates(&lib, model, thresholds)?
-            .iter()
-            .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
-        {
+        let matches = if request.revision.starts_with(MANUAL_REVISION) {
+            preview_person_merge(&lib, &pair, model)?.revision == request.revision
+        } else {
+            person_duplicates(&lib, model, thresholds)?
+                .iter()
+                .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
+        };
+        if !matches {
             return Err(Error::InvalidInput(
-                "This duplicate suggestion changed. Review it again.".into(),
+                if request.revision.starts_with(MANUAL_REVISION) {
+                    "These profiles changed. Open the merge preview again."
+                } else {
+                    "This duplicate suggestion changed. Review it again."
+                }
+                .into(),
             ));
         }
         PendingMerge {
             request: request.clone(),
             affected: BTreeSet::new(),
             cleanup: false,
+            verified_enrollment: Vec::new(),
         }
     };
 
+    let store = enrollment_store(&lib)?;
+    let to = lib.person_dir(&request.keep).join(super::ENROLLMENT_DIR);
     if !pending.cleanup {
         let (mut keep, keep_notes) = lib.load_person_with_notes(&request.keep)?;
         let (source, source_notes) = lib.load_person_with_notes(&request.source)?;
@@ -347,7 +572,18 @@ pub fn merge_people(
                 "Voice samples belong to a different profile.".into(),
             ));
         }
-        let enrollment_copies = plan_enrollment_copies(&lib, request)?;
+        let enrollment = verified_enrollment_files(&lib, &source_prints)?;
+        let mut enrollment_copies = Vec::new();
+        pending.verified_enrollment.clear();
+        for sample in enrollment {
+            let dest = to.join(&sample.name);
+            let present = match store.read_marked_bytes(&dest)? {
+                Some((bytes, _)) if bytes == sample.bytes => true,
+                Some(_) => return Err(enrollment_conflict(&dest)),
+                None => false,
+            };
+            enrollment_copies.push((sample, present));
+        }
         let source_fence = live_identity::forget_fence(&lib, source.id.as_str())?;
         let keep_fence = live_identity::forget_fence(&lib, keep.id.as_str())?;
 
@@ -396,23 +632,37 @@ pub fn merge_people(
         for model in &models {
             super::cap_confirmed_voiceprints(&mut prints, model)?;
         }
-        learning::request_all(tx, models)?;
-        for (source, dest) in enrollment_copies {
-            let bytes = fs::read(&source).map_err(|e| Error::io_at(&source, e))?;
-            fsutil::create_dir_durable(dest.parent().expect("enrollment file has a parent"))?;
-            fsutil::write_atomic_with_mode(&dest, &bytes, Some(0o600))?;
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_ENROLLMENT_COPY.with(|slot| slot.borrow_mut().take()) {
+            hook();
         }
+        for (sample, present) in enrollment_copies {
+            let dest = to.join(&sample.name);
+            let mark = copy_enrollment(&store, &dest, &sample.bytes, present)?;
+            if mark != sample.mark {
+                return Err(enrollment_conflict(&dest));
+            }
+            if let Some(edit) = &mut tx.review_edit {
+                edit.enrollment_preflight(&sample.name, present);
+            }
+            pending.verified_enrollment.push((sample.name, mark));
+        }
+        learning::request_all(tx, models)?;
         tx.save_person_with_notes(&keep, &notes)?;
         tx.save_voiceprints(&prints)?;
         index.upsert_person(tx, &keep)?;
 
         let names = person_names(&lib)?;
+        let mut kept_templates = Vec::new();
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);
             super::guard_automatic_names(&mut meeting);
             super::refresh_identity_conflict_notes(&lib, &mut meeting)?;
-            save_and_index(tx, index, &mut meeting)?;
+            meeting.updated_at = schema::now();
+            tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
+            index.upsert_meeting(tx, &meeting)?;
         }
+        crate::library::publish_kept_templates(&lib, &kept_templates);
         live_identity::replace_person_in_sidecars(
             tx,
             &request.source,
@@ -425,10 +675,42 @@ pub fn merge_people(
         fsutil::write_json_atomic(&path, &pending)?;
     }
 
+    for (name, mark) in &pending.verified_enrollment {
+        let dest = to.join(name);
+        let Some(sha) = name.strip_suffix(".wav").filter(|sha| enrollment_hash(sha)) else {
+            return Err(enrollment_conflict(&dest));
+        };
+        if !store
+            .read_marked_bytes(&dest)?
+            .is_some_and(|(bytes, current)| mark == &current && schema::sha256_hex(&bytes) == sha)
+        {
+            return Err(enrollment_conflict(&dest));
+        }
+    }
     save_merge_redirect(tx, &request.source, &request.keep)?;
-    match tx.delete_person_dir(&request.source) {
-        Ok(()) | Err(Error::NotFound(_)) => {}
+    let listed: Vec<_> = pending
+        .verified_enrollment
+        .iter()
+        .map(|(name, mark)| (std::ffi::OsString::from(name), mark.clone()))
+        .collect();
+    let left_in_place = match tx.delete_person_dir_listed(&request.source, &listed) {
+        Ok(left) => left,
+        Err(Error::NotFound(_)) => Vec::new(),
         Err(e) => return Err(e),
+    };
+    if !left_in_place.is_empty() {
+        let retained: Vec<_> = left_in_place
+            .iter()
+            .map(|path| crate::cleanup::LeftItem {
+                path: path.clone(),
+                reason: crate::cleanup::Left::Unlisted,
+            })
+            .collect();
+        crate::activity::CleanupReceipt::ProfileMerge.publish(
+            &lib,
+            "Profiles merged.".into(),
+            &retained,
+        )?;
     }
     let people = lib.root().join(crate::paths::PEOPLE_DIR);
     fsutil::sync_dir(&people)?;
@@ -439,7 +721,39 @@ pub fn merge_people(
         keep: request.keep.clone(),
         source: request.source.clone(),
         meetings_changed: pending.affected.len(),
+        left_in_place,
     })
+}
+
+fn enrollment_conflict(path: &Path) -> Error {
+    Error::InvalidInput(format!(
+        "Conflicting enrollment file at {}. Move it aside and try again.",
+        path.display()
+    ))
+}
+
+pub(super) fn enrollment_store(lib: &Library) -> Result<StoreRoot> {
+    StoreRoot::open(lib.root())?
+        .ok_or_else(|| Error::NotFound(format!("library {}", lib.root().display())))
+}
+
+pub(super) fn copy_enrollment(
+    store: &StoreRoot,
+    path: &Path,
+    bytes: &[u8],
+    present: bool,
+) -> Result<crate::ledger::Mark> {
+    if present {
+        return match store.read_marked_bytes(path)? {
+            Some((current, mark)) if current == bytes => Ok(mark),
+            _ => Err(enrollment_conflict(path)),
+        };
+    }
+    store.create_marked_file(path, bytes)
+}
+
+fn enrollment_hash(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn append_unique(target: &mut Vec<String>, incoming: impl IntoIterator<Item = String>, own: &str) {
@@ -467,39 +781,55 @@ fn merge_voiceprints(keep: &mut Voiceprints, source: Voiceprints) {
     }
 }
 
-fn plan_enrollment_copies(lib: &Library, request: &MergePeople) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let from = lib.person_dir(&request.source).join("enrollment");
-    let to = lib.person_dir(&request.keep).join("enrollment");
-    let entries = match fs::read_dir(&from) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(Error::io_at(&from, e)),
+pub(super) struct VerifiedEnrollment {
+    pub name: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub mark: crate::ledger::Mark,
+}
+
+/// Only standalone readings listed by the person's voiceprints can move.
+/// The enrollment writer records the full SHA-256 used in the WAV's name.
+pub(super) fn verified_enrollment_files(
+    lib: &Library,
+    prints: &Voiceprints,
+) -> Result<Vec<VerifiedEnrollment>> {
+    let from = lib
+        .person_dir(&prints.person_id)
+        .join(super::ENROLLMENT_DIR);
+    let Some(store) = crate::cleanup::StoreRoot::open(lib.root())? else {
+        return Ok(Vec::new());
     };
-    let mut copies = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io_at(&from, e))?;
-        let path = entry.path();
-        if !entry
-            .file_type()
-            .map_err(|e| Error::io_at(&path, e))?
-            .is_file()
-        {
+    let hashes: BTreeSet<_> = prints
+        .embeddings
+        .iter()
+        .map(|print| &print.source)
+        .filter(|source| source.kind == VoiceprintKind::Enrollment && source.meeting_id.is_none())
+        .filter_map(|source| source.sha256.as_ref())
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect();
+    let mut listed = Vec::new();
+    for sha256 in hashes {
+        let name = format!("{sha256}.wav");
+        let Ok(Some(path)) = store.check(&from.join(&name), fs::Metadata::is_file) else {
             continue;
-        }
-        let bytes = fs::read(&path).map_err(|e| Error::io_at(&path, e))?;
-        let dest = to.join(entry.file_name());
-        match fs::read(&dest) {
-            Ok(existing) if existing == bytes => {}
-            Ok(_) => {
-                return Err(Error::InvalidInput(
-                    "The profiles have conflicting enrollment files.".into(),
-                ));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => copies.push((path, dest)),
-            Err(e) => return Err(Error::io_at(&dest, e)),
+        };
+        let mut file = fs::File::open(&path).map_err(|e| Error::io_at(&path, e))?;
+        let mark = crate::ledger::opened_file_mark(&path, &mut file)?;
+        let mut bytes = Vec::new();
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(|e| Error::io_at(&path, e))?;
+        if schema::sha256_hex(&bytes) == *sha256 {
+            listed.push(VerifiedEnrollment {
+                name,
+                sha256: sha256.clone(),
+                bytes,
+                mark,
+            });
         }
     }
-    Ok(copies)
+    Ok(listed)
 }
 
 /// The source may already have been copied and be awaiting deletion.

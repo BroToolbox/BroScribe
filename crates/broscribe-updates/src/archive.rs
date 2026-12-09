@@ -332,7 +332,7 @@ fn write_file(
         .open(path)
         .map_err(|e| Error::io_at(path, e))?;
     copy_exact(data, &mut out, size, cancel)?;
-    out.sync_all().map_err(|e| Error::io_at(path, e))?;
+    broscribe_core::fsutil::sync_file(&out).map_err(|e| Error::io_at(path, e))?;
     drop(out);
     platform.set_executable(path, executable)
 }

@@ -249,7 +249,7 @@ pub trait UpdatePlatform: Send + Sync {
     /// makes it durable.
     fn rename_new(&self, from: &Path, to: &Path) -> Result<()>;
 
-    /// Makes completed changes to the entries of directory `dir` durable.
+    /// Syncs entries of directory `dir` where the platform supports directory sync.
     fn sync_dir(&self, dir: &Path) -> Result<()>;
 
     /// Gives an extracted regular file the archive's execute permission

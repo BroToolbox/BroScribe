@@ -223,7 +223,7 @@ impl MeetingSearch {
 
     /// Whether the listed meetings were read for the current query (an
     /// earlier query's stay listed while a new one is first read).
-    fn lists_current_query(&self) -> bool {
+    pub(super) fn lists_current_query(&self) -> bool {
         self.shown_query == Some(self.query_id)
     }
 
@@ -529,9 +529,14 @@ impl PageJob {
 
     /// Reads the pages of the library at `root`; transcript pages through
     /// `cli`.
-    pub fn run(self, root: &Path, cli: &CliRunner) -> PageOutcome {
+    pub fn run(
+        self,
+        root: &Path,
+        cli: &CliRunner,
+        config: &broscribe_core::config::Config,
+    ) -> PageOutcome {
         let index = match Index::open_readonly(root) {
-            Ok(index) => index,
+            Ok(index) => index.with_review_config(config),
             Err(Error::NotFound(_)) if !Index::path(root).exists() => {
                 let health =
                     Index::health(root).map_err(|e| ReadError::Failed(SearchError::index(&e)))?;
@@ -627,26 +632,30 @@ impl PageJob {
 
 fn recording_sessions(root: &Path, hits: &[MeetingHit]) -> BTreeMap<MeetingId, String> {
     use broscribe_core::schema::{ProcessingStatus, Source};
-    let drafts = hits.iter().filter(|hit| {
-        hit.source == Source::Recording && hit.processing_status == ProcessingStatus::Provisional
-    });
-    let mut drafts = drafts.peekable();
-    if drafts.peek().is_none() {
-        return BTreeMap::new();
-    }
-    let Ok(library) = broscribe_core::Library::open_existing(root) else {
-        return BTreeMap::new();
-    };
-    let Ok(lookup) = library.meeting_lookup() else {
-        return BTreeMap::new();
-    };
-    drafts
-        .filter_map(|hit| {
+    let mut sessions: BTreeMap<_, _> = hits
+        .iter()
+        .filter_map(|hit| Some((hit.meeting_id.clone(), hit.provisional_session_id.clone()?)))
+        .collect();
+    // Rows awaiting a v10 backfill can still open their active recording.
+    let mut legacy = hits
+        .iter()
+        .filter(|hit| {
+            hit.row.unnamed_voice_count.is_none()
+                && hit.source == Source::Recording
+                && hit.processing_status == ProcessingStatus::Provisional
+        })
+        .peekable();
+    if legacy.peek().is_some()
+        && let Ok(library) = broscribe_core::Library::open_existing(root)
+        && let Ok(lookup) = library.meeting_lookup()
+    {
+        sessions.extend(legacy.filter_map(|hit| {
             let meeting = lookup.load(&hit.meeting_id).ok()?;
             let session = meeting.source_id.as_deref()?.strip_prefix("recording:")?;
             Some((hit.meeting_id.clone(), session.to_owned()))
-        })
-        .collect()
+        }));
+    }
+    sessions
 }
 
 /// Why reading pages stopped early.
@@ -884,8 +893,9 @@ impl Reader<'_> {
             }
             let snippet = utterance["snippet"].as_str().map(|text| TranscriptMatch {
                 snippet: text.to_owned(),
-                speaker: utterance["speaker_name"]
+                speaker: utterance["speaker_display_name"]
                     .as_str()
+                    .or_else(|| utterance["speaker_name"].as_str())
                     .unwrap_or("Unknown")
                     .to_owned(),
                 start: utterance["start"].as_f64().unwrap_or_default(),
@@ -940,7 +950,7 @@ fn has_text(query: &SearchQuery) -> bool {
 /// `broscribe search --query-stdin --page-size N [--cursor C]` for `query`:
 /// dates, app, source and the opaque cursor in argv. The query's textual
 /// filters, which can contain transcript words or names, go on stdin.
-fn transcript_command(
+pub(crate) fn transcript_command(
     query: &SearchQuery,
     page_size: usize,
     after: Option<&str>,
@@ -972,6 +982,14 @@ fn transcript_command(
             args.extend([flag.into(), value.into()]);
         }
     }
+    for (flag, value) in [
+        ("--needs-names", query.needs_names),
+        ("--has-summary", query.has_summary),
+    ] {
+        if let Some(value) = value {
+            args.push(format!("{flag}={value}").into());
+        }
+    }
     let mut stdin = serde_json::json!({
         "query": query.text.as_deref().unwrap_or(""),
         "person": query.person,
@@ -992,6 +1010,21 @@ mod tests {
     use chrono::TimeDelta;
 
     use super::*;
+
+    #[test]
+    fn transcript_query_carries_index_boolean_filters() {
+        let (args, _) = transcript_command(
+            &SearchQuery {
+                needs_names: Some(true),
+                has_summary: Some(false),
+                ..Default::default()
+            },
+            20,
+            None,
+        );
+        assert!(args.iter().any(|arg| arg == "--needs-names=true"));
+        assert!(args.iter().any(|arg| arg == "--has-summary=false"));
+    }
 
     /// Indexes a meeting with only a title, `minutes_ago` minutes old.
     fn index_meeting(lib: &Library, title: &str, minutes_ago: i64, source: Source) -> MeetingId {
@@ -1050,7 +1083,7 @@ mod tests {
     /// Runs the next read to completion and applies it.
     fn run(search: &mut MeetingSearch, job: PageJob, lib: &Library, cli: &CliRunner) {
         let generation = job.generation();
-        let outcome = job.run(lib.root(), cli);
+        let outcome = job.run(lib.root(), cli, &Default::default());
         assert!(search.apply(generation, outcome));
     }
 
@@ -1109,7 +1142,7 @@ mod tests {
         let newest = index_meeting(&lib, "Newer", 0, Source::Import);
         let job = search.more().unwrap();
         let generation = job.generation();
-        let batch = job.run(lib.root(), &cli).unwrap();
+        let batch = job.run(lib.root(), &cli, &Default::default()).unwrap();
         assert!(batch.replaces(), "a restart replaces the list");
         assert!(search.apply(generation, Ok(batch)));
         let listed = ids(&search);
@@ -1166,7 +1199,9 @@ mod tests {
         // The superseded read stops before reading anything.
         let first_generation = first.generation();
         assert_eq!(
-            first.run(lib.root(), &cli).unwrap_err(),
+            first
+                .run(lib.root(), &cli, &Default::default())
+                .unwrap_err(),
             ReadError::Cancelled
         );
         let stale = search.apply(
@@ -1185,7 +1220,7 @@ mod tests {
         assert!(second.is_cancelled());
         assert_eq!(search.loading(), None);
         let generation = second.generation();
-        let outcome = second.run(lib.root(), &cli);
+        let outcome = second.run(lib.root(), &cli, &Default::default());
         assert!(!search.apply(generation, outcome));
     }
 
@@ -1600,7 +1635,7 @@ mod tests {
         assert!(search.revision() > revision);
         // B's own answer comes too late to apply.
         let generation = b.generation();
-        assert!(!search.apply(generation, b.run(lib.root(), &cli)));
+        assert!(!search.apply(generation, b.run(lib.root(), &cli, &Default::default())));
         assert!(search.results().is_empty());
 
         // Nothing listed for B, so a later refresh is still a first read.

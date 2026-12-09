@@ -14,7 +14,7 @@
 //! Re-acquiring the mic before an end is confirmed keeps the meeting going.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,7 @@ struct Pending {
     policy: Policy,
     /// Titles were unreadable at detection, so the rule's cap applies.
     titles_unknown: bool,
+    sample: Option<PolicySample>,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +157,16 @@ pub struct OpenDetection {
     pub app_id: String,
     pub state: DetectState,
     pub title: Option<String>,
+    pub policy: Policy,
+    pub sample: Option<PolicySample>,
+}
+
+/// The occurrence association and its policy cap when the mic was detected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySample {
+    pub maximum: Policy,
+    pub occurrence_id: Option<String>,
+    pub detected_at: SystemTime,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +210,8 @@ impl DetectionMachine {
                         app_id: app_id.clone(),
                         state: state.public(),
                         title: pending.title.clone(),
+                        policy: pending.policy,
+                        sample: pending.sample.clone(),
                     })
                 }
                 _ => None,
@@ -217,6 +230,17 @@ impl DetectionMachine {
         overrides: &PolicyOverrides,
         sightings: &BTreeMap<String, Sighting>,
     ) -> Vec<DetectEvent> {
+        self.step_with_policy_cap(now, rules, overrides, sightings, |_| None)
+    }
+
+    pub(crate) fn step_with_policy_cap(
+        &mut self,
+        now: Instant,
+        rules: &DetectRules,
+        overrides: &PolicyOverrides,
+        sightings: &BTreeMap<String, Sighting>,
+        mut policy_cap: impl FnMut(&str) -> Option<PolicySample>,
+    ) -> Vec<DetectEvent> {
         let timing = rules.timing();
         let mut events = Vec::new();
         for rule in rules.apps() {
@@ -229,7 +253,15 @@ impl DetectionMachine {
                 }
             };
             let state = self.states.entry(rule.id.clone()).or_insert(AppState::Idle);
-            if let Some(event) = advance(state, now, timing, rule, overrides, sighting) {
+            if let Some(event) = advance(
+                state,
+                now,
+                timing,
+                rule,
+                overrides,
+                sighting,
+                &mut policy_cap,
+            ) {
                 events.push(event);
             }
         }
@@ -281,7 +313,8 @@ impl DetectionMachine {
             };
             let released_at = *released_at;
             let mut pending = pending.clone();
-            let policy = policy_for(rule, overrides, pending.titles_unknown);
+            let policy = policy_for(rule, overrides, pending.titles_unknown)
+                .min(pending.sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
             *state = match (policy, asking, pending.policy) {
                 (Policy::Off, ..) => {
                     if asking {
@@ -380,6 +413,7 @@ fn advance(
     rule: &AppRule,
     overrides: &PolicyOverrides,
     sighting: &Sighting,
+    policy_cap: &mut impl FnMut(&str) -> Option<PolicySample>,
 ) -> Option<DetectEvent> {
     if let AppState::Cooldown { until } = state {
         if now < *until {
@@ -387,8 +421,11 @@ fn advance(
         }
         *state = AppState::Idle;
     }
-    let cooldown = AppState::Cooldown {
-        until: now + timing.cooldown,
+    let cooldown = || AppState::Cooldown {
+        until: now
+            .checked_add(timing.cooldown)
+            .or_else(|| now.checked_add(Timing::default().cooldown))
+            .unwrap_or(now),
     };
     match state {
         AppState::Cooldown { .. } => None,
@@ -398,15 +435,24 @@ fn advance(
             }
             let titles_unknown = sighting.title == TitleState::Unknown;
             let policy = policy_for(rule, overrides, titles_unknown);
+            if policy == Policy::Off {
+                return None;
+            }
+            let sample = policy_cap(&rule.id);
+            let policy = policy.min(sample.as_ref().map_or(Policy::Auto, |s| s.maximum));
             let pending = Pending {
                 app_name: rule.name.clone(),
                 bundle_id: sighting.bundle_id.clone(),
                 title: sighting.matched_title().map(str::to_owned),
                 policy,
                 titles_unknown,
+                sample,
             };
             match policy {
-                Policy::Off => None,
+                Policy::Off => {
+                    *state = AppState::Ignored { released_at: None };
+                    None
+                }
                 Policy::Auto => {
                     let event = DetectEvent::MeetingDetected {
                         app_id: rule.id.clone(),
@@ -448,7 +494,7 @@ fn advance(
             } else {
                 return None;
             };
-            *state = cooldown;
+            *state = cooldown();
             Some(DetectEvent::MeetingEnded {
                 app_id: rule.id.clone(),
                 reason,
@@ -459,7 +505,7 @@ fn advance(
             if released < timing.mic_release_debounce {
                 return None;
             }
-            *state = cooldown;
+            *state = cooldown();
             Some(DetectEvent::AskExpired {
                 app_id: rule.id.clone(),
             })
@@ -467,7 +513,7 @@ fn advance(
         AppState::Ignored { released_at } => {
             let released = released_for(released_at, sighting.mic_held, now)?;
             if released >= timing.mic_release_debounce {
-                *state = cooldown;
+                *state = cooldown();
             }
             None
         }
@@ -664,11 +710,15 @@ mod tests {
                     app_id: "discord".into(),
                     state: DetectState::Asking,
                     title: None,
+                    policy: Policy::Ask,
+                    sample: None,
                 },
                 OpenDetection {
                     app_id: "teams".into(),
                     state: DetectState::Active,
                     title: None,
+                    policy: Policy::Auto,
+                    sample: None,
                 },
             ]
         );

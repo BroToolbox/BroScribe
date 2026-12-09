@@ -26,9 +26,9 @@ use std::sync::atomic::AtomicBool;
 
 use broscribe_core::config::{Config, validate_model_name};
 use broscribe_core::templates::Template;
-use broscribe_core::{Error, Result, templates};
+use broscribe_core::{Error, Result, confirmation, templates};
 use broscribe_models::llm::ProviderRegistry;
-use broscribe_pipeline::enrich::llm_provider_ids;
+use broscribe_pipeline::enrich::llm_confirmation;
 use broscribe_pipeline::template::{
     InteractiveTemplate, TemplateOutcome, enqueue_template_request, run_template_interactive,
 };
@@ -111,8 +111,8 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, action: TemplatesCmd) -> Result<()> {
         TemplatesCmd::Show { id } => show(ctx, &id),
         TemplatesCmd::New { id, .. } => new(ctx, &id),
         TemplatesCmd::Edit { id, .. } => edit(ctx, &id),
-        TemplatesCmd::Delete { id } => delete(ctx, &id),
-        TemplatesCmd::Reset { id } => reset(ctx, &id),
+        TemplatesCmd::Delete { id, expect } => delete(ctx, &id, expect.as_deref()),
+        TemplatesCmd::Reset { id, expect } => reset(ctx, &id, expect.as_deref()),
         TemplatesCmd::Auto { action } => auto(ctx, action),
         TemplatesCmd::Run {
             meeting,
@@ -121,6 +121,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, action: TemplatesCmd) -> Result<()> {
             model,
             queue,
             instructions_stdin,
+            expect_providers,
         } => run_template(
             ctx,
             &meeting,
@@ -129,6 +130,7 @@ pub(crate) fn run(ctx: &mut Ctx<'_>, action: TemplatesCmd) -> Result<()> {
             model.as_deref(),
             queue,
             instructions_stdin,
+            expect_providers.as_deref(),
         ),
         TemplatesCmd::Result { meeting, id } => result(ctx, &meeting, &id),
     }
@@ -300,12 +302,22 @@ fn edit_locked(
     })
 }
 
+fn check_removal(data_dir: &Path, id: &str, expect: Option<&str>) -> Result<()> {
+    let Some(expect) = expect else { return Ok(()) };
+    match templates::get(data_dir, id) {
+        Ok(current) if confirmation::digest(&current)? == expect => Ok(()),
+        Ok(_) | Err(Error::NotFound(_)) => Err(confirmation::changed()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Deletes a user template (built-ins are reset instead); results already
 /// generated stay in their meetings. The template also leaves
 /// `[templates] auto`, under the same config lock.
-fn delete(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+fn delete(ctx: &mut Ctx<'_>, id: &str, expect: Option<&str>) -> Result<()> {
     let data_dir = ctx.data_dir();
     Config::update(data_dir, |c| {
+        check_removal(data_dir, id, expect)?;
         templates::delete_user(data_dir, id)?;
         c.templates.auto.retain(|a| a != id);
         Ok(())
@@ -315,9 +327,10 @@ fn delete(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
     })
 }
 
-fn reset(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+fn reset(ctx: &mut Ctx<'_>, id: &str, expect: Option<&str>) -> Result<()> {
     let data_dir = ctx.data_dir();
     let (config, t) = Config::update(data_dir, |_| {
+        check_removal(data_dir, id, expect)?;
         templates::reset(data_dir, id)?;
         templates::get(data_dir, id)
     })?;
@@ -373,6 +386,7 @@ fn outcome_line(o: &TemplateOutcome) -> String {
     line
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_template(
     ctx: &mut Ctx<'_>,
     meeting: &str,
@@ -381,6 +395,7 @@ fn run_template(
     model: Option<&str>,
     queue: bool,
     instructions_stdin: bool,
+    expect_providers: Option<&str>,
 ) -> Result<()> {
     if let Some(m) = model {
         validate_model_name(m)?;
@@ -395,7 +410,17 @@ fn run_template(
     let lib = ctx.library_existing(&config)?;
     // Nothing goes anywhere without consent; the run checks it again.
     let registry = ProviderRegistry::load(ctx.data_dir())?;
-    llm_provider_ids(&config, &registry, provider)?;
+    let selection = llm_confirmation(&config, &registry, provider);
+    if let Some(expected) = expect_providers
+        && !selection
+            .as_ref()
+            .is_ok_and(|(_, actual)| actual == expected)
+    {
+        return Err(Error::ConsentRequired(
+            "template provider consent or destination changed; start a new request".into(),
+        ));
+    }
+    let (_, confirmation) = selection?;
     if queue {
         let data_dir = ctx.data_dir().to_path_buf();
         let (job, baseline, run) = lib.write(|tx| {
@@ -412,6 +437,7 @@ fn run_template(
                 provider,
                 model,
                 instructions.as_deref(),
+                Some(&confirmation),
             )?;
             let run = broscribe_core::queue::Queue::open(tx.root())?
                 .get(&job)?
@@ -445,6 +471,7 @@ fn run_template(
         model,
         instructions.as_deref(),
         &cancelled,
+        Some(&confirmation),
     )?;
     match ran {
         InteractiveTemplate::Ran(o) => {

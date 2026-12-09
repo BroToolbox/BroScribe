@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use broscribe_core::{Error, Result, paths};
+use broscribe_core::{Error, Result, activity::CleanupReceipt, paths};
 use serde::Deserialize;
 
 use crate::release_layout::is_reparse;
@@ -31,6 +31,8 @@ struct Shape {
     meeting_media: Option<String>,
     #[serde(default)]
     library_root: bool,
+    #[serde(default)]
+    profile_storage: Option<String>,
 }
 
 static SHAPES: std::sync::LazyLock<BTreeMap<String, Shape>> = std::sync::LazyLock::new(|| {
@@ -39,7 +41,24 @@ static SHAPES: std::sync::LazyLock<BTreeMap<String, Shape>> = std::sync::LazyLoc
 
 // Each component may have one token. Match the literal prefix and suffix
 // separately so case-insensitive paths do not broaden a writer's ID grammar.
-const TOKENS: &str = "*#~%@+&!?^=:$;{[]}>";
+const TOKENS: &str = "*#~%@+&!?^=:$;{[]}><()|";
+
+impl Shape {
+    /// Apply the existing journal or cache inventory inside a profile's namespace.
+    fn profile_relative(&self, key: &str, ignore_case: bool) -> Option<String> {
+        let prefix = self.profile_storage.as_deref()?;
+        let (head, rest) = key.split_at_checked(prefix.len())?;
+        if !matches_literal(head, prefix, ignore_case) {
+            return None;
+        }
+        let (id, rest) = rest.strip_prefix('/')?.split_once('/')?;
+        if matches_literal(rest.split('/').next()?, ".profiles", ignore_case) {
+            return None;
+        }
+        matches_path("<", id, ignore_case)
+            .then(|| format!("{}{rest}", prefix.strip_suffix(".profiles").unwrap_or("")))
+    }
+}
 
 fn matches_path(pattern: &str, path: &str, ignore_case: bool) -> bool {
     let equal = |a: &str, b: &str| a == b || (ignore_case && a.eq_ignore_ascii_case(b));
@@ -96,6 +115,8 @@ fn matches_path(pattern: &str, path: &str, ignore_case: bool) -> bool {
                         .all(|b| b.is_ascii_hexdigit())
             }),
             '!' => bench_result(id, ignore_case),
+            '(' => readable_playback_stem(id),
+            ')' => CleanupReceipt::profile_from_stem(id).is_some(),
             '#' => canonical_generation(id),
             '>' => canonical_pid(id),
             '~' => id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -106,9 +127,11 @@ fn matches_path(pattern: &str, path: &str, ignore_case: bool) -> bool {
             '=' => digits() && id.parse::<u64>().is_ok_and(|seq| format!("{seq:06}") == id),
             ':' => id.len() <= 8 && alnum(),
             '$' => id.len() == 6 && alnum(),
+            '|' => id.len() == 16 && alnum(),
             ';' => id.len() == 4 && digits(),
             '{' => id.len() == 2 && digits(),
             '[' => lower_hex(id, 16),
+            '<' => lower_hex(id, 32),
             ']' => id
                 .strip_prefix("j-")
                 .and_then(|id| id.split_once('-'))
@@ -127,9 +150,13 @@ fn matches_path(pattern: &str, path: &str, ignore_case: bool) -> bool {
     }) && path.next().is_none()
 }
 
-/// Match the same sequence grammar used by profile cleanup.
+/// Recognize a possible recording during uninstall admission, without proving ownership.
 pub fn is_journal_chunk(name: &str, ignore_case: bool) -> bool {
     matches_path("=.f32", name, ignore_case)
+}
+
+pub fn is_profile_storage_id(name: &str) -> bool {
+    matches_path("<", name, false)
 }
 
 /// Match the updater's process-specific staging filename.
@@ -139,6 +166,29 @@ pub fn is_update_runner_staging(name: &str, ignore_case: bool) -> bool {
 
 fn canonical_pid(name: &str) -> bool {
     name.parse::<u32>().is_ok_and(|pid| pid.to_string() == name)
+}
+
+/// A playback timestamp and hash prefix, with an optional collision slot.
+fn readable_playback_stem(stem: &str) -> bool {
+    let Some((stamp, rest)) = stem.split_at_checked(16) else {
+        return false;
+    };
+    if !stamp.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 4 | 7 | 10 | 15) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_digit()
+        }
+    }) {
+        return false;
+    }
+    let (hash, slot) = rest.split_once('-').unwrap_or((rest, ""));
+    hash.len() == 8
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (rest.len() == 8
+            || slot
+                .parse::<u64>()
+                .is_ok_and(|n| n >= 2 && n.to_string() == slot))
 }
 
 /// The photo cache writer names generation folders with `u64::to_string`.
@@ -407,7 +457,11 @@ fn staging_record(model: &Path) -> Option<ModelPartialEntries> {
     if !std::fs::symlink_metadata(&partial).is_ok_and(|meta| meta.is_dir() && !is_reparse(&meta)) {
         return None;
     }
-    read_marker::<ModelPartialEntries>(&partial.join(MODEL_PARTIAL_RECORD)).filter(|record| {
+    model_entries(&partial.join(MODEL_PARTIAL_RECORD), id)
+}
+
+fn model_entries(path: &Path, id: &str) -> Option<ModelPartialEntries> {
+    read_marker::<ModelPartialEntries>(path).filter(|record| {
         record.id == id
             && record
                 .files
@@ -462,6 +516,7 @@ fn model_shape(root: &Path) -> Option<Shape> {
         literal: true,
         meeting_media: None,
         library_root: false,
+        profile_storage: None,
     };
     if let Some(marker) = read_marker::<Marker>(&root.join(".verified")).filter(|record| {
         record.id == id
@@ -471,6 +526,11 @@ fn model_shape(root: &Path) -> Option<Shape> {
         // The marker lists installed files only. Staging belongs to the
         // download's own record.
         shape.files.push(".verified".into());
+        if model_entries(&root.join(MODEL_PARTIAL_RECORD), id)
+            .is_some_and(|record| record.files.iter().any(|file| file == ".verified"))
+        {
+            shape.files.push(MODEL_PARTIAL_RECORD.into());
+        }
         for ModelFile { path } in marker.files {
             add(&mut shape, path, false);
         }
@@ -536,13 +596,47 @@ pub fn clean(
     finish_cleanup(root, plan, apply)
 }
 
+/// Removes a profile's own Activity receipts from a library being kept.
+pub fn clean_profile_receipts(root: &Path, profile: &str, apply: bool) -> Result<Cleanup> {
+    let dir = root.join(paths::INDEX_DIR);
+    let mut cleanup = Cleanup::default();
+    for folder in [root, &dir] {
+        match std::fs::symlink_metadata(folder) {
+            Ok(meta) if meta.is_dir() && !is_reparse(&meta) => {}
+            Ok(_) => {
+                cleanup.kept.push(folder.to_owned());
+                return Ok(cleanup);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(cleanup),
+            Err(error) => return Err(Error::io_at(folder, error)),
+        }
+    }
+    let mut tasks = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|error| Error::io_at(&dir, error))? {
+        let path = entry.map_err(|error| Error::io_at(&dir, error))?.path();
+        let owned = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let target = broscribe_core::fsutil::atomic_temp_target(name)
+                    .map_or(name, |(target, _)| target);
+                CleanupReceipt::file_profile(target) == Some(profile)
+            });
+        if owned {
+            tasks.push((path, Task::File { socket: false }));
+        }
+    }
+    cleanup.changed = !apply && !tasks.is_empty();
+    finish_cleanup(root, (cleanup, tasks), apply)
+}
+
 /// The model operations that share the cache ownership inventory.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ModelCleanup {
     Inspect,
     Remove,
     RestartDownload,
-    InstallDownload,
+    CheckInstall,
 }
 
 /// Plans model cache changes using the install and staging inventories.
@@ -576,7 +670,7 @@ pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
         }
         !metadata
     });
-    if mode == ModelCleanup::Inspect || (mode == ModelCleanup::Remove && !has_files) {
+    if mode == ModelCleanup::Inspect {
         return Ok((has_files, plan.0));
     }
     if mode != ModelCleanup::Remove
@@ -595,16 +689,15 @@ pub fn clean_model(root: &Path, mode: ModelCleanup) -> Result<(bool, Cleanup)> {
             ),
         });
     }
+    if mode == ModelCleanup::CheckInstall {
+        return Ok((has_files, plan.0));
+    }
 
-    let staging = root.join(".partial");
-    match mode {
-        // Without a marker the folder holds no usable install, only what an
-        // interrupted install had moved out of staging.
-        ModelCleanup::RestartDownload if verified => {
-            plan.1.retain(|(path, _)| path.starts_with(&staging))
-        }
-        ModelCleanup::InstallDownload => plan.1.retain(|(path, _)| !path.starts_with(&staging)),
-        _ => {}
+    // Without a marker the folder holds no usable install, only what an
+    // interrupted install had moved out of staging.
+    if mode == ModelCleanup::RestartDownload && verified {
+        let staging = root.join(".partial");
+        plan.1.retain(|(path, _)| path.starts_with(&staging));
     }
     // Keep ownership records until their payloads are gone, including when
     // a locked file causes removal to be retried.
@@ -816,6 +909,8 @@ fn plan(
             } else {
                 format!("{relative}/{name}")
             };
+            let profile_relative = shape.profile_relative(&key, ignore_case);
+            let rule = profile_relative.as_deref().unwrap_or(&key);
             let has = |rules: &[String], key: &str| {
                 rules.iter().any(|pat| {
                     if shape.literal {
@@ -833,8 +928,8 @@ fn plan(
                 if regular_file
                     && (shape.meeting_media.as_deref().is_some_and(|name| {
                         name == key || (ignore_case && name.eq_ignore_ascii_case(&key))
-                    }) || has(&shape.files, &key)
-                        || atomic_target(&key).is_some_and(|target| has(&shape.atomic, &target)))
+                    }) || has(&shape.files, rule)
+                        || atomic_target(rule).is_some_and(|target| has(&shape.atomic, &target)))
                 {
                     tasks.push((path, Task::File { socket }));
                     continue;
@@ -872,7 +967,7 @@ fn plan(
                     tasks.push((path, Task::Tree));
                     continue;
                 }
-                if meta.is_dir() && has(&shape.dirs, &key) {
+                if meta.is_dir() && has(&shape.dirs, rule) {
                     pending.push((path, key));
                     continue;
                 }
@@ -1066,6 +1161,115 @@ mod tests {
     }
 
     #[test]
+    fn r43_uninstall_inventory_covers_profile_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::fakes::FakePaths::new(tmp.path());
+        use crate::AppPaths as _;
+        let claims = paths.profile_claims();
+        let data = tmp.path().join("profile");
+        drop(
+            broscribe_core::maintenance::ModeLease::acquire_with_claims(
+                &data,
+                std::time::Duration::ZERO,
+                Some(&claims),
+            )
+            .unwrap(),
+        );
+        let personal = claims.join("personal.txt");
+        std::fs::write(&personal, b"keep").unwrap();
+        assert_eq!(
+            clean(&claims, "profile-claims", false, &[], false)
+                .unwrap()
+                .kept,
+            [personal],
+        );
+    }
+
+    #[test]
+    fn r43_uninstall_inventory_removes_alternate_playback() {
+        let cache = tempfile::tempdir().unwrap();
+        let wav = cache.path().join(format!(
+            "playback/{}.{}.wav",
+            "a".repeat(64),
+            "b".repeat(32)
+        ));
+        std::fs::create_dir_all(wav.parent().unwrap()).unwrap();
+        std::fs::write(&wav, b"synthetic audio").unwrap();
+        let unknown = wav.with_file_name("personal.wav");
+        std::fs::write(&unknown, b"keep").unwrap();
+        let result = clean(cache.path(), "cache", true, &[], false).unwrap();
+        assert_eq!(result.kept, [unknown]);
+        assert!(!wav.exists());
+    }
+
+    #[test]
+    fn r55_uninstall_removes_cleanup_receipts_and_atomic_temps() {
+        use broscribe_core::activity::CleanupReceipt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(tmp.path()).unwrap();
+        CleanupReceipt::ScheduledStorage
+            .publish(&lib, "Synthetic result".into(), &[])
+            .unwrap();
+        CleanupReceipt::ManualFolder
+            .publish(&lib, "Synthetic result".into(), &[])
+            .unwrap();
+        let next = format!("cleanup-receipt-future-kind-{}.json", "a".repeat(64));
+        for path in [
+            format!(".index/{next}"),
+            format!(".index/.{next}.tmp-42-12abcdef"),
+        ] {
+            std::fs::write(tmp.path().join(path), b"synthetic receipt").unwrap();
+        }
+        let unrelated = tmp.path().join(".index/cleanup-receipt-notes.json");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let result = clean(tmp.path(), "library", true, &[], false).unwrap();
+        assert_eq!(result.kept, std::slice::from_ref(&unrelated));
+        assert_eq!(
+            std::fs::read_dir(unrelated.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn r47_uninstall_inventory_removes_legacy_and_readable_playback() {
+        use broscribe_core::ops::{playback_cache_candidate, playback_cache_path};
+
+        let cache = tempfile::tempdir().unwrap();
+        let profile_cache = cache
+            .path()
+            .join(".profiles/0123456789abcdef0123456789abcdef");
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-12-05T09:25:00Z").unwrap();
+        let hash = format!("12abef09{}", "a".repeat(56));
+        let owned = [
+            playback_cache_path(cache.path(), &hash),
+            playback_cache_candidate(cache.path(), started_at, &hash, 1).unwrap(),
+            playback_cache_candidate(&profile_cache, started_at, &hash, 2).unwrap(),
+            profile_cache.join("playback/.broscribe-copy-Z0abcDEF12345678"),
+        ];
+        for path in &owned {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"synthetic audio").unwrap();
+        }
+        let personal = owned[1].with_file_name(format!(
+            "{}-notes.wav",
+            owned[1].file_stem().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&personal, b"keep").unwrap();
+        let personal_copy = owned[3].with_file_name(".broscribe-copy-notes");
+        std::fs::write(&personal_copy, b"keep").unwrap();
+
+        let result = clean(cache.path(), "cache", true, &[], false).unwrap();
+
+        assert_eq!(result.kept.len(), 2);
+        assert!(result.kept.contains(&personal));
+        assert!(result.kept.contains(&personal_copy));
+        assert!(owned.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
     fn cleanup_names_follow_profile_writers() {
         let data = &SHAPES["data"];
         assert!(data.files.iter().any(|file| file == CONFIG_FILE));
@@ -1131,14 +1335,18 @@ mod parity {
                 '@' => "synthetic.model-1".into(),
                 '+' | '&' => "synthetic".into(),
                 '!' => "20261126T010000-synthetic".into(),
+                '(' => "2026-12-05-0925-12abef09".into(),
+                ')' => format!("scheduled-storage-{}", "a".repeat(64)),
                 '?' => format!("{}.{}", "a".repeat(64), "b".repeat(32)),
                 '^' => "12abef".into(),
                 '=' => "000042".into(),
                 ':' => "aiff".into(),
                 '$' => "A0b1C2".into(),
+                '|' => "Z0abcDEF12345678".into(),
                 ';' => "2026".into(),
                 '{' => "11".into(),
                 '[' => "1234abcdef123456".into(),
+                '<' => "0123456789abcdef0123456789abcdef".into(),
                 ']' => "j-1234abcdef123456-1795700000000".into(),
                 '}' => format!("{}.wav", "b".repeat(32)),
                 c => c.to_string(),
@@ -1156,6 +1364,8 @@ mod parity {
 
     fn row(shape: &str, path: &str, kind: &str, pattern: Option<&str>, expected: bool) -> Value {
         let rules = &SHAPES[shape];
+        let profile_relative = rules.profile_relative(path, true);
+        let relative = profile_relative.as_deref().unwrap_or(path);
         let has = |patterns: &[String], path: &str| {
             patterns
                 .iter()
@@ -1163,10 +1373,10 @@ mod parity {
         };
         let actual = match kind {
             "file" => {
-                has(&rules.files, path)
-                    || atomic_target(path).is_some_and(|target| has(&rules.atomic, &target))
+                has(&rules.files, relative)
+                    || atomic_target(relative).is_some_and(|target| has(&rules.atomic, &target))
             }
-            "dir" => has(&rules.dirs, path),
+            "dir" => has(&rules.dirs, relative),
             "trees" => has(&rules.trees, path),
             "models" => has(&rules.models, path),
             "meetings" => has(&rules.meetings, path),
@@ -1176,6 +1386,52 @@ mod parity {
         };
         assert_eq!(actual, expected, "{shape}/{path} ({kind}, {pattern:?})");
         json!({"shape": shape, "path": path, "type": kind, "pattern": pattern, "matches": actual})
+    }
+
+    /// B42-1: the name-only pass never deletes journal evidence; only the
+    /// offline journal check may, after proving each file this capture's.
+    #[test]
+    fn r67_journal_evidence_is_kept_and_reported_by_the_name_only_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("journal/synthetic-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "roster.json",
+            "calendar.json",
+            "captions.jsonl",
+            "title.json",
+        ];
+        let paths = names.map(|name| dir.join(name));
+        for path in &paths {
+            std::fs::write(path, b"personal restored file").unwrap();
+        }
+        for apply in [false, true] {
+            let cleaned = clean(tmp.path(), "data", apply, &[], false).unwrap();
+            for path in &paths {
+                assert!(cleaned.kept.contains(path), "{path:?}: {:?}", cleaned.kept);
+                assert_eq!(std::fs::read(path).unwrap(), b"personal restored file");
+            }
+        }
+    }
+
+    #[test]
+    fn r66_unverified_saved_marker_is_kept_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("journal/synthetic-1/.broscribe-saved.json");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, b"unrelated personal file").unwrap();
+
+        let cleaned = clean(dir.path(), "data", true, &[], false).unwrap();
+        assert!(
+            marker.is_file(),
+            "name-only cleaner must not delete unverified .broscribe-saved.json"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated personal file");
+        assert!(
+            cleaned.kept.contains(&marker),
+            "unverified .broscribe-saved.json must be reported in kept: {:?}",
+            cleaned.kept
+        );
     }
 
     #[test]
@@ -1211,6 +1467,164 @@ mod parity {
             }
         }
         for (shape, name, kind, expected) in [
+            ("data", ".broscribe-profile-location", "file", true),
+            ("data", &orphan(".broscribe-profile-location"), "file", true),
+            ("data", "journal/.profiles", "dir", true),
+            (
+                "data",
+                "journal/.profiles/0123456789abcdef0123456789abcdef/session/system/.open-checkpoint",
+                "file",
+                false,
+            ),
+            ("data", "journal/session/.notes.json.mark", "file", false),
+            (
+                "data",
+                "journal/synthetic-1/.broscribe-saved.json",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/synthetic-1/..broscribe-saved.json.mark",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/synthetic-1/..broscribe-saved.json.tmp-42-12abcdef",
+                "file",
+                false,
+            ),
+            ("data", "journal/synthetic-1/roster.json", "file", false),
+            ("data", "journal/synthetic-1/captions.jsonl", "file", false),
+            ("data", "journal/synthetic-1/calendar.json", "file", false),
+            ("data", "journal/synthetic-1/title.json", "file", false),
+            (
+                "data",
+                "journal/synthetic-1/.roster.json.tmp-42-12abcdef",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/session/other/.open-checkpoint",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/.profiles/0123456789abcdef0123456789abcdef/session/.session.json.tmp-42-12abcdef",
+                "file",
+                true,
+            ),
+            (
+                "data",
+                "journal/synthetic/.session.json.tmp-4294967296-12abcdef",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/synthetic/.session.json.tmp-42-12ABCDEF",
+                "file",
+                false,
+            ),
+            (
+                "data",
+                "journal/.profiles/0123456789abcdef0123456789abcdef/session/mic/000000.f32",
+                "file",
+                false,
+            ),
+            ("cache", ".profiles", "dir", true),
+            (
+                "cache",
+                &format!(
+                    ".profiles/0123456789abcdef0123456789abcdef/playback/{}.wav",
+                    "a".repeat(64)
+                ),
+                "file",
+                true,
+            ),
+            ("cache", ".profiles/family/playback", "dir", false),
+            (
+                "cache",
+                ".profiles/0123456789abcdef0123456789abcdef/playback/.broscribe-copy-Z0abcDEF12345678",
+                "file",
+                true,
+            ),
+            ("cache", "playback/.broscribe-copy-notes", "file", false),
+            (
+                "cache",
+                "playback/.broscribe-copy-Z0abcDEF1234567!",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/.broscribe-copy-Z0abcDEF12345678",
+                "dir",
+                false,
+            ),
+            (
+                "cache",
+                "other/.broscribe-copy-Z0abcDEF12345678",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                ".profiles/0123456789abcdef0123456789abcdef/playback/2026-12-05-0925-12ABEF09-2.wav",
+                "file",
+                true,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef09-1.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef09-02.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef09-.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef09-notes.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef0.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-09x5-12abef09.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                "playback/2026-12-05-0925-12abef09-18446744073709551616.wav",
+                "file",
+                false,
+            ),
+            (
+                "cache",
+                ".profiles/0123456789abcdef0123456789abcdef/.profiles",
+                "dir",
+                false,
+            ),
             (
                 "data",
                 "integrations/google/photos/p-family.img",
@@ -1242,7 +1656,7 @@ mod parity {
                 "data",
                 "journal/synthetic/system/18446744073709551615.f32",
                 "file",
-                true,
+                false,
             ),
             (
                 "data",
@@ -1270,6 +1684,18 @@ mod parity {
             ("meeting", "templates/notes.txt", "file", false),
             ("library", "2026/11/planning/meeting.md", "file", false),
             ("library", "people/p-family/person.md", "file", false),
+            (
+                "library",
+                ".queue/j-1234abcdef123456/.broscribe-out-audio.0123456789abcdef0123456789abcdef.m4a/audio.0123456789abcdef0123456789abcdef.m4a",
+                "file",
+                false,
+            ),
+            (
+                "library",
+                ".queue/j-1234abcdef123456/.broscribe-out-audio.personal.m4a",
+                "dir",
+                false,
+            ),
         ] {
             cases.push(row(shape, name, kind, None, expected));
         }

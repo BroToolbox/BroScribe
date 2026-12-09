@@ -9,7 +9,7 @@ use broscribe_core::render::format_hms;
 use broscribe_core::schema::{Recording, RecordingState, Voiceprint};
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, ops};
 use broscribe_pipeline::audio::TARGET_RATE;
-use broscribe_pipeline::worker::{playback_cache_path, wav_16k_bytes};
+use broscribe_pipeline::worker::wav_16k_bytes;
 use serde::Serialize;
 use serde_json::json;
 
@@ -48,8 +48,12 @@ pub(super) fn prepare_audio(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
     let id = super::meeting_id(meeting)?;
     let m = ops::reconcile_recording(&lib, &id)?;
     let rec = available(m.recording.as_ref())?;
-    let cache = playback_cache_path(&ctx.paths.cache_dir, &rec.sha256);
-    let ready = cache.is_file();
+    let verified = ops::ready_playback_cache(&lib, &ctx.paths.cache_dir, &id, &rec.sha256)?;
+    let ready = verified.is_some();
+    let cache = match verified {
+        Some(path) => path,
+        None => ops::playback_cache_candidate(&ctx.paths.cache_dir, m.started_at, &rec.sha256, 1)?,
+    };
     let job = if ready {
         None
     } else {
@@ -61,7 +65,7 @@ pub(super) fn prepare_audio(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         json!({"meeting_id": id, "ready": ready, "job_id": job, "cache": cache}),
         |out| match job {
             Some(job) => writeln!(out, "Playback cache queued ({job})."),
-            None => writeln!(out, "Playback cache ready: {}", cache.display()),
+            None => writeln!(out, "The playback copy is ready."),
         },
     )
 }
@@ -103,6 +107,7 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
             .ok_or_else(|| Error::InvalidInput("give a WAV file path".into()))?;
         parent.join(name)
     };
+    let path_text = super::export::export_path_text(&destination)?;
     let parent = destination
         .parent()
         .ok_or_else(|| Error::InvalidInput("choose an existing destination folder".into()))?;
@@ -138,8 +143,8 @@ fn write_clip(ctx: &mut Ctx<'_>, lib: &Library, clip: &Clip, path: &Path) -> Res
     ctx.check_request_cancelled()?;
     super::write_new_private_file(parent, &destination, &bytes)?;
     ctx.emit(
-        json!({"path": destination, "from_s": from, "to_s": to}),
-        |out| writeln!(out, "Saved {}", destination.display()),
+        json!({"path": path_text, "from_s": from, "to_s": to}),
+        |out| writeln!(out, "Saved {path_text}"),
     )
 }
 

@@ -1300,8 +1300,13 @@ fn partial_cleanup_prunes_deleted_job_ids_from_batch_membership() {
     let result = resume_batches(&fx.env(), &models()).unwrap();
     assert_eq!(result.resolved, 1);
     let queue = Queue::open(fx.lib.root()).unwrap();
+    assert!(result.rerun_requested, "{result:?}");
+    assert_eq!(result.busy, 0);
+    assert!(result.notes.iter().any(|note| note.contains("re-embed")));
     let batch = load_batch(&queue, &man.id).unwrap().unwrap();
     assert_eq!(batch.jobs.len(), 1);
+    assert_eq!(result.retry_reason, Some(BatchRetryReason::ReembedMeetings));
+    crate::testutil::assert_job_artifacts_listed(&queue.job_dir(batch.jobs.first().unwrap()));
     assert!(batch.jobs.iter().all(|id| queue.get(id).is_ok()));
 }
 
@@ -1347,6 +1352,28 @@ fn phase_three_failure_is_reported_and_other_meetings_finish() {
 }
 
 #[test]
+fn r43_resuming_manifest_keeps_staged_audio_referenced_by_another_meeting() {
+    let fx = Fixture::new();
+    let man = two_meetings(&fx);
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap_err();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let batch = load_batch(&queue, &man.id).unwrap().unwrap();
+    let job = batch.entries[&0].as_ref().unwrap();
+    let track = queue.job_dir(job).join("audio.wav");
+    std::fs::write(&track, b"synthetic staged track").unwrap();
+    let mut peer = meeting_by_source(&fx.lib, "other-tool-1");
+    peer.recording.as_mut().unwrap().path = track.clone();
+    fx.lib.write(|tx| tx.save_meeting(&peer)).unwrap();
+
+    let result = resume_batches(&fx.env(), &models()).unwrap();
+    assert_eq!(result.jobs_removed, 1, "{result:?}");
+    assert!(result.failed.is_empty(), "{result:?}");
+    assert!(result.notes.iter().any(|note| note.contains(job.as_str())));
+    assert!(track.is_file());
+}
+
+#[test]
 fn resuming_batch_never_enrolls_another_manifest_entries_hints() {
     let fx = Fixture::new();
     let first = two_meetings(&fx);
@@ -1371,6 +1398,7 @@ fn resuming_batch_never_enrolls_another_manifest_entries_hints() {
             .unwrap()
             .is_none()
     );
+    assert!(result.rerun_requested);
     assert!(
         result
             .notes
@@ -1424,13 +1452,14 @@ fn hints_replaced_after_the_readiness_check_are_not_enrolled() {
     fsutil::write_json_atomic(&batch_path(&queue, &second.id), &batch).unwrap();
     // The first batch's checkpoints pass its readiness check; the second
     // batch then replaces them before the first one enrolls.
-    for (path, bytes) in paths.iter().zip(&mine) {
-        std::fs::write(path, bytes).unwrap();
+    for (id, bytes) in jobs.iter().zip(&mine) {
+        queue.write_metadata(id, HINTS_JSON, bytes).unwrap();
     }
-    let replace = paths.clone();
+    let replace_jobs = jobs.clone();
+    let replace_queue = Queue::open(fx.lib.root()).unwrap();
     BEFORE_PHASE2.set(Some(Box::new(move || {
-        for (path, bytes) in replace.iter().zip(&theirs) {
-            std::fs::write(path, bytes).unwrap();
+        for (id, bytes) in replace_jobs.iter().zip(&theirs) {
+            replace_queue.write_metadata(id, HINTS_JSON, bytes).unwrap();
         }
     })));
     let result = resume_batches(&fx.env(), &models()).unwrap();
@@ -1443,6 +1472,7 @@ fn hints_replaced_after_the_readiness_check_are_not_enrolled() {
             .unwrap()
             .is_none()
     );
+    assert!(result.rerun_requested);
     assert!(
         result
             .notes
@@ -1662,10 +1692,9 @@ fn evidence_changed_during_enrollment_is_compared_again_before_commit() {
     let mut fx = Fixture::new();
     calibrated(&mut fx, None);
     let man = two_meetings(&fx);
-    let later = Queue::open(fx.lib.root())
-        .unwrap()
-        .job_dir(&JobId::for_key(MANIFEST_KIND, "other-tool-1"))
-        .join(HINTS_JSON);
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let id = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    let later = queue.job_dir(&id).join(HINTS_JSON);
     // Between the agreement computation and its commit, another process
     // rewrites the later meeting's checkpoint without Bea's evidence.
     BEFORE_ENROLL_COMMIT.set(Some(Box::new(move || {
@@ -1673,7 +1702,13 @@ fn evidence_changed_during_enrollment_is_compared_again_before_commit() {
         assert!(hints.people.iter().any(|p| p.person_key == "bea example"));
         hints.people.retain(|p| p.person_key != "bea example");
         hints.speakers.retain(|s| s.person_key != "bea example");
-        hints.write(&later).unwrap();
+        queue
+            .write_metadata(
+                &id,
+                HINTS_JSON,
+                &fsutil::json_bytes(&later, &hints).unwrap(),
+            )
+            .unwrap();
     })));
     let s = import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap();
     assert!(BEFORE_ENROLL_COMMIT.take().is_none(), "the hook ran");
@@ -1856,7 +1891,8 @@ fn unreadable_meetings_refuse_only_the_entries_they_may_be() {
         Some(&c)
     );
     assert_eq!(fx.lib.list_meeting_dirs().unwrap().len(), 3);
-    assert_eq!(queue_jobs(&fx.lib), 0);
+    assert_eq!(queue_jobs(&fx.lib), 1);
+    assert!(s.notes.iter().any(|note| note.contains("Restore access")));
 }
 
 /// Replaces the whole `meeting.json` of `dir` with bytes that name nothing.
@@ -2048,7 +2084,10 @@ fn a_source_id_is_refused_for_other_audio_after_its_json_is_destroyed() {
         std::fs::read(dir.join(broscribe_core::paths::MEETING_MD)).unwrap(),
         md
     );
-    assert_eq!(queue_jobs(&fx.lib), 0);
+    assert_eq!(queue_jobs(&fx.lib), 1);
+    assert!(s.notes.iter().any(|note| {
+        note.contains("Restore access") && note.contains("recover them from a backup")
+    }));
 }
 
 #[test]
@@ -2141,4 +2180,138 @@ fn an_unreadable_meeting_without_provenance_refuses_entries_until_repaired() {
     let s = import_manifest(&fx.env(), &mut models(), &unrelated, &reference).unwrap();
     assert!(s.failed.is_empty(), "{:?}", s.failed);
     assert_eq!(s.analyzed, 1);
+}
+
+/// Cleanup class (batch): a finished job's lease that went stale by time
+/// only — its holder suspended or stalled, still alive — does not prove the
+/// folder free. The batch's cleanup leaves it until the holder is gone (the
+/// rule `queue prune` already used); before, time alone let it go.
+#[test]
+fn batch_cleanup_never_removes_a_folder_a_stalled_live_holder_may_still_write() {
+    let fx = Fixture::new();
+    let man = two_meetings(&fx);
+    let lib = fx.lib.clone();
+    let stalled = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = stalled.clone();
+    BEFORE_CLEANUP.set(Some(Box::new(move || {
+        let queue = Queue::open(lib.root()).unwrap();
+        let job = queue.list(MANIFEST_KIND).unwrap().remove(0);
+        let path = queue.job_dir(&job.id).join(broscribe_core::queue::JOB_JSON);
+        let mut record: serde_json::Value = broscribe_core::fsutil::read_json(&path).unwrap();
+        let stale = chrono::TimeDelta::from_std(queue.stale_after()).unwrap()
+            + chrono::TimeDelta::seconds(5);
+        record["lease"] = serde_json::json!({
+            "pid": 4242,
+            "token": "stalled-holder",
+            "renewed_at": schema::now() - stale,
+        });
+        broscribe_core::fsutil::write_json_atomic(&path, &record).unwrap();
+        *seen.borrow_mut() = Some(queue.job_dir(&job.id));
+    })));
+    fx.probe.set_alive(4242, true);
+    let s = import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap();
+    assert!(BEFORE_CLEANUP.take().is_none(), "the hook ran");
+    assert_eq!(s.resolved, 2, "{:?}", s.failed);
+    let kept = stalled.borrow().clone().unwrap();
+    assert!(kept.is_dir(), "a live holder may still write into it");
+    assert_eq!(s.jobs_removed, 1, "only the other job's folder went");
+}
+
+#[test]
+fn r59_manifest_batch_cleanup_leaves_unlisted_audio_and_reports_it() {
+    let fx = Fixture::new();
+    let man = two_meetings(&fx);
+    let lib = fx.lib.clone();
+    let restored = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = restored.clone();
+    BEFORE_CLEANUP.set(Some(Box::new(move || {
+        let queue = Queue::open(lib.root()).unwrap();
+        let job = queue.list(MANIFEST_KIND).unwrap().remove(0);
+        let file = queue.job_dir(&job.id).join("restored-audio.wav");
+        std::fs::write(&file, b"restored batch audio").unwrap();
+        *seen.borrow_mut() = Some(file);
+    })));
+    let s = import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap();
+    assert!(BEFORE_CLEANUP.take().is_none(), "the hook ran");
+    assert_eq!(s.resolved, 2, "{:?}", s.failed);
+    let file = restored.borrow().clone().unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"restored batch audio");
+    assert_eq!(s.jobs_removed, 1, "only the clean job folder went");
+    assert!(
+        s.notes.iter().any(|n| n.contains("stays in place")),
+        "expected kept note: {:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn r39_manifest_copies_a_track_from_managed_library_storage() {
+    use broscribe_platform::encoder::{FakeEncodedDecoder, FakeEncoder};
+
+    for (same_library, index_aside) in [(false, false), (true, false), (false, true)] {
+        let mut fx = Fixture::new();
+        fx.chain.0.push(Box::new(FakeEncodedDecoder));
+        let other = Library::open(fx.input.join("closed-library")).unwrap();
+        let source_library = if same_library { &fx.lib } else { &other };
+        if index_aside {
+            std::fs::rename(other.root().join(".index"), fx.input.join("parked-index")).unwrap();
+        }
+        let managed = source_library.root().join(".queue/track.wav");
+        let mut entry = sources_entry(&fx, None);
+        std::fs::rename(&entry.sources[1].path, &managed).unwrap();
+        entry.sources[1].path = managed.clone();
+        let options = BatchOptions {
+            handling: Some(Handling::Reference),
+            encoder: std::sync::Arc::new(FakeEncoder::default()),
+        };
+        let batch = manifest(Vec::new(), vec![entry]);
+        let result = import_manifest(&fx.env(), &mut models(), &batch, &options).unwrap();
+        assert_eq!(result.analyzed, 1, "{:?}", result.failed);
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.contains("copied into the library"))
+        );
+        std::fs::remove_file(managed).unwrap();
+        let dir = fx.lib.list_meeting_dirs().unwrap().remove(0);
+        let rec = fx.lib.load_meeting_at(&dir).unwrap().recording.unwrap();
+        assert_eq!(rec.handling, Handling::Copy);
+        assert!(rec.sources.is_empty() && dir.join(rec.path).is_file());
+    }
+}
+
+#[test]
+fn r66_manifest_resume_refuses_changed_hints_before_creating_people() {
+    let mut fx = Fixture::new();
+    calibrated(&mut fx, None);
+    let man = two_meetings(&fx);
+    FAIL_AT.set(Some(FailPoint::AfterPhase1));
+    import_manifest(&fx.env(), &mut models(), &man, &BatchOptions::default()).unwrap_err();
+    let queue = Queue::open(fx.lib.root()).unwrap();
+    let id = JobId::for_key(MANIFEST_KIND, "other-tool-1");
+    let path = queue.job_dir(&id).join(HINTS_JSON);
+    let mut hints = HintsFile::read(&path).unwrap();
+    let mut person = hints.people[0].clone();
+    person.person_id = None;
+    person.person_key = "restored test name".into();
+    person.name = Some("Restored Test Name".into());
+    person.email = None;
+    person.is_self = false;
+    hints.people.push(person);
+    fsutil::write_json_atomic(&path, &hints).unwrap();
+    assert!(
+        fx.lib
+            .find_person_by_name("Restored Test Name")
+            .unwrap()
+            .is_none()
+    );
+    let result = resume_batches(&fx.env(), &models());
+    assert!(
+        fx.lib
+            .find_person_by_name("Restored Test Name")
+            .unwrap()
+            .is_none(),
+        "resume must not create people from a changed checkpoint: {result:?}"
+    );
 }

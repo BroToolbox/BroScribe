@@ -1427,7 +1427,7 @@ fn write_json<T: Serialize>(
             .map_err(|error| Error::io_at(&temp, error))?;
     }
     file.write_all(&bytes).map_err(|e| Error::io_at(&temp, e))?;
-    file.sync_all().map_err(|e| Error::io_at(&temp, e))?;
+    broscribe_core::fsutil::sync_file(&file).map_err(|e| Error::io_at(&temp, e))?;
     drop(file);
     std::fs::rename(&temp, &path).map_err(|e| Error::io_at(&path, e))?;
     platform.sync_dir(dir)

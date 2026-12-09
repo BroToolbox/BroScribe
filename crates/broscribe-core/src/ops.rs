@@ -14,7 +14,7 @@
 //! honours `rejected_person_ids`; only the user naming a speaker again or
 //! forgetting the person changes a confirmation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -23,10 +23,11 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::Thresholds;
+use crate::config::{Config, Thresholds};
 use crate::identity::{self, MAX_CONFIRMED, MAX_WEAK, PersonSamples, Resolution};
 use crate::index::{Index, ReviewItem};
 use crate::learning::{self, LearningRequest};
+use crate::publication::{RetentionTarget, TranscriptRevision};
 use crate::schema::{
     self, Assignment, Meeting, Person, ProcessingStatus, RecordingState, Segment, Speaker,
     Strength, Suggestion, Voiceprint, VoiceprintKind, VoiceprintSource, Voiceprints,
@@ -48,9 +49,17 @@ mod person_view;
 mod recording;
 mod review;
 mod review_history;
+mod review_voice_files;
+mod short_review;
+
+pub(crate) use identity_checks::{CheckEvidence, KEPT_FILE as IDENTITY_CHECKS_FILE};
+#[cfg(test)]
+pub(crate) use identity_review::CLUSTER_RUNS;
+pub(crate) use identity_review::GroupEvidence;
 
 pub use identity_checks::{
-    IdentityAlert, IdentityCheckDecision, IdentityChecks, identity_checks, keep_identification,
+    IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks, identity_checks,
+    keep_identification,
 };
 
 pub use attribution::{
@@ -71,6 +80,7 @@ pub use grouping::{
 };
 pub use identity_conflict::{
     IdentityConflict, UserSpeakerEvidence, refresh_identity_conflict_notes,
+    refresh_identity_conflict_notes_with_people,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
@@ -80,32 +90,44 @@ pub use live_speaker::{
     carry_live_speaker_overrides, reconcile_live_speakers, retract_live_samples,
     sync_live_promotions, undo_live_promotion,
 };
-pub use meeting_edits::{ActionEdit, dismiss_review_note, edit_action, review_note_revision};
+pub use meeting_edits::{
+    ActionEdit, ActionOwnerExpectation, dismiss_review_note, edit_action, review_note_revision,
+};
 pub use person_edit::{
     NewPersonSpec, PERSON_NOTES_MAX_BYTES, PERSON_UNDO_FILE, PERSON_UNDO_MAX, PERSON_UNDO_WINDOW_S,
     PersonEditOutcome, PersonEditSpec, PersonField, PersonRevision, PersonState, add_person,
     edit_person, person_state, rerender_meetings_of, undo_person_edit,
 };
 pub use person_merge::{
-    MergePeople, MergePeopleOutcome, PersonDuplicate, PersonPair, dismiss_person_duplicate,
-    merge_people, pending_person_merge, person_duplicates, resolve_merged_person,
+    MergePeople, MergePeopleOutcome, PersonDuplicate, PersonMergePreview, PersonPair,
+    dismiss_person_duplicate, merge_people, pending_person_merge, person_duplicates,
+    preview_person_merge, resolve_merged_person,
 };
 pub(crate) use person_merge::{check_meeting_write, check_profile_write, merge_redirect_path};
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
 pub use recording::{
-    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, clip_of, enqueue_playback_cache,
-    locate_clip, playback_cache_key, playback_cache_path,
+    Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
+    RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, enqueue_playback_cache,
+    is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
+    open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
+    playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
+    recording_job_in_use, recording_retention, set_recording_keep, set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,
-    dismissed_speakers, first_speaker_segment, restore_review, review_dismissed,
-    review_dismissed_at, review_dismissed_count, sample_clips,
+    dismissed_speakers, dismissed_speakers_using, first_speaker_segment, restore_review,
+    review_dismissed, review_dismissed_at, review_dismissed_count, sample_clips,
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};
+pub use short_review::{
+    BulkDismiss, ShortReviewOutcome, ShortReviewPreview, ShortReviewTarget, dismiss_short_reviews,
+    preview_short_reviews,
+};
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
-pub const HINTS_JSON: &str = "hints.json";
+pub const HINTS_JSON: &str = crate::cleanup::JobArtifact::HINTS_FILE;
+pub const HINTS_SCHEMA_VERSION: u32 = 1;
 
 /// Segments of sample text shown per review item.
 const REVIEW_SAMPLE_SEGMENTS: usize = 2;
@@ -146,6 +168,8 @@ pub struct ConfirmationSample {
 /// Result of [`name_speaker`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NameOutcome {
+    #[serde(skip)]
+    pub retention: Option<RetentionTarget>,
     pub person_id: PersonId,
     /// The speaker named: the group's kept speaker when the request named a
     /// grouped member.
@@ -252,6 +276,8 @@ pub struct SpeakerChange {
 /// Result of [`reject_suggestion`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RejectOutcome {
+    #[serde(skip)]
+    pub retention: Option<RetentionTarget>,
     pub rejected: PersonId,
     /// The speaker the rejection applied to: the group's kept speaker when
     /// the request named a grouped member.
@@ -282,15 +308,33 @@ pub struct ReviewEntry {
     /// Requires a completed canonical meeting and a still-pending speaker
     /// with neither a transcript segment nor a playable diarized sample.
     pub without_transcript: bool,
+    pub too_short: bool,
+    /// Canonical speaker namespace and grouping as classified for bulk dismissal.
+    #[serde(skip)]
+    short_target: Option<ShortReviewTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_suggestion_lines: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_conflict: Option<String>,
 }
 
+impl ReviewEntry {
+    /// This occurrence has an identity decision available in Review.
+    pub fn is_actionable(&self) -> bool {
+        !self.without_transcript && !self.too_short
+    }
+
+    /// The decision would name a voice that is still unnamed.
+    pub fn needs_name(&self) -> bool {
+        self.is_actionable()
+            && (matches!(
+                self.item.assignment,
+                Assignment::None | Assignment::Suggested
+            ) || self.item.person_id.is_none())
+    }
+}
+
 /// Result of [`forget_voice`] and [`forget_person`].
-/// Callers must purge integration photo caches with
-/// `Integrations::forget_person_photos(&outcome.person_id)` after forgetting a person.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ForgetOutcome {
     pub person_id: PersonId,
@@ -300,10 +344,21 @@ pub struct ForgetOutcome {
     pub speakers_changed: usize,
     /// Entries removed from `.queue/*/hints.json`.
     pub hints_removed: usize,
+    /// Hint files that could not be read or rewritten, so they may still
+    /// name the person. The forget stays pending while its tombstones
+    /// prevent future batches from using those hints.
+    pub hints_unscrubbed: Vec<String>,
     /// The reevaluations this forget requested (one per affected model):
     /// automatic names and suggestions that relied on the forgotten voice
     /// are reassessed without it.
     pub learning: Vec<LearningRequest>,
+}
+
+impl ForgetOutcome {
+    /// The removal still has queued hints to scrub.
+    pub fn is_pending(&self) -> bool {
+        !self.hints_unscrubbed.is_empty()
+    }
 }
 
 // ---- lookups ----
@@ -1115,8 +1170,9 @@ fn drop_conflicting_automatic_samples(
         !conflicts
     });
     if !models.is_empty() {
+        let revision = TranscriptRevision::capture(meeting)?;
         for model in models {
-            learning::request(tx, &model, Some(&meeting.id))?;
+            learning::request_for_publication(tx, &model, &revision)?;
         }
         tx.save_voiceprints(&prints)?;
     }
@@ -1251,9 +1307,6 @@ pub fn name_speaker(
     if let Some(edit) = &mut tx.review_edit {
         edit.person(&lib, &person.id)?;
     }
-    // Recorded before any evidence changes: a crash after it costs a
-    // harmless extra pass, never a lost update.
-    let learning = learning::request(tx, embedder_model, Some(meeting_id))?;
     let pid = person.id.clone();
     let evidence = UserSpeakerEvidence::of(&meeting);
     let conflicting_lines = evidence
@@ -1273,13 +1326,9 @@ pub fn name_speaker(
         .collect();
     let review_cleared = person.needs_review;
     person.needs_review = false;
-    if created || review_cleared {
-        tx.save_person(&person)?;
-        index.upsert_person(tx, &person)?;
-    }
-
     let previous = speaker.named_person().filter(|q| **q != pid).cloned();
     let regroup = name_group(&lib, &meeting, speaker_id, &pid)?;
+    let before_speakers = meeting.speakers.clone();
 
     // Voiceprints from the samples, else from the centroid.
     let mut prints = Vec::new();
@@ -1346,6 +1395,15 @@ pub fn name_speaker(
     // Naming is the decision "Can't tell" postponed.
     review::clear_dismissal(&mut meeting, speaker_id);
 
+    // Record the recheck from the completed overlay before writing any
+    // evidence, so an interrupted edit cannot lose the request.
+    let revision = TranscriptRevision::capture(&meeting)?;
+    let learning = learning::request_for_publication(tx, embedder_model, &revision)?;
+    if created || review_cleared {
+        tx.save_person(&person)?;
+        index.upsert_person(tx, &person)?;
+    }
+
     // Promote only samples attributable to the speaker being confirmed.
     let mut vps = lib.load_voiceprints(&pid)?;
     let before = vps.clone();
@@ -1377,11 +1435,17 @@ pub fn name_speaker(
         .chain(&prints)
         .map(|v| v.model.clone())
         .collect();
+    for print in &mut prints {
+        if let Some(existing) = before.embeddings.iter().find(|e| e.id == print.id) {
+            print.created_at = existing.created_at;
+        }
+    }
     vps.upsert(prints);
     for m in &models {
         cap_voiceprints(&mut vps, m)?;
     }
-    if vps != before {
+    let voiceprints_changed = vps != before;
+    if voiceprints_changed {
         tx.save_voiceprints(&vps)?;
     }
 
@@ -1398,8 +1462,14 @@ pub fn name_speaker(
     refresh_identity_conflict_notes(&lib, &mut meeting)?;
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
+    let changed = created
+        || review_cleared
+        || voiceprints_changed
+        || meeting.speakers != before_speakers
+        || !regroup.separated.is_empty();
 
     Ok(NameOutcome {
+        retention: changed.then(|| revision.retention_target()).flatten(),
         person_id: pid,
         speaker_id,
         redirected_from,
@@ -1607,14 +1677,19 @@ pub fn reject_suggestion(
         });
     }
     let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
-    if changed {
-        crate::learning::request(tx, model, Some(meeting_id))?;
+    let retention = if changed {
         refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        let revision = TranscriptRevision::capture(&meeting)?;
+        learning::request_for_publication(tx, model, &revision)?;
         save_and_index(tx, index, &mut meeting)?;
         drop_meeting_samples(tx, &rejected, &meeting, speaker_id, true)?;
         sync_weak_samples(tx, &meeting, &changes)?;
-    }
+        revision.retention_target()
+    } else {
+        None
+    };
     Ok(RejectOutcome {
+        retention,
         rejected,
         speaker_id,
         redirected_from,
@@ -1623,46 +1698,146 @@ pub fn reject_suggestion(
     })
 }
 
-/// Unresolved speakers with canonical evidence, minus those dismissed from
-/// review ([`review_dismissed`]). `limit` bounds primary naming rows only;
-/// quality rows stay enumerated separately by callers.
+/// Pending occurrences, with the same classification used by Review.
 pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEntry>> {
-    let items = Index::open_readonly(lib.root())?.review_queue(None)?;
+    let mut queue = configured_review_queue(lib, &Config::default())?;
+    if let Some(limit) = limit {
+        let mut primary = 0;
+        queue.entries.retain(|entry| {
+            if entry.without_transcript || entry.too_short {
+                return true;
+            }
+            primary += 1;
+            primary <= limit
+        });
+    }
+    Ok(queue.entries)
+}
+
+/// Canonical meeting reads shared by one detailed Review snapshot. Reads and
+/// failures are scoped to the snapshot so a later reload sees current files.
+pub struct ReviewFiles<'a> {
+    lib: &'a Library,
+    lookup: Option<Result<crate::library::MeetingLookup<'a>>>,
+    meetings: HashMap<MeetingId, Result<(PathBuf, Meeting)>>,
+}
+
+impl<'a> ReviewFiles<'a> {
+    pub fn new(lib: &'a Library) -> Self {
+        Self {
+            lib,
+            lookup: None,
+            meetings: HashMap::new(),
+        }
+    }
+
+    pub fn find(&mut self, id: &MeetingId) -> Result<&(PathBuf, Meeting), &Error> {
+        let lookup = self
+            .lookup
+            .get_or_insert_with(|| self.lib.meeting_lookup())
+            .as_ref()?;
+        self.meetings
+            .entry(id.clone())
+            .or_insert_with(|| lookup.find(id))
+            .as_ref()
+    }
+}
+
+pub struct ReviewQueue {
+    pub entries: Vec<ReviewEntry>,
+    pub groups: Result<Vec<IdentityGroup>>,
+}
+
+pub fn configured_review_queue(lib: &Library, config: &Config) -> Result<ReviewQueue> {
+    configured_review_queue_using(lib, config, &mut ReviewFiles::new(lib))
+}
+
+fn configured_review_queue_using(
+    lib: &Library,
+    config: &Config,
+    files: &mut ReviewFiles<'_>,
+) -> Result<ReviewQueue> {
+    let min = config.review_min_speech_s();
+    let entries = read_review_entries(lib, min, files)?;
+    let model = &config.profile.speaker_embedding;
+    let groups = identity_review::identity_groups_using(
+        lib,
+        &entries,
+        model,
+        config.thresholds(model).as_ref(),
+        files,
+    );
+    Ok(finish_review_queue(entries, groups, min))
+}
+
+fn finish_review_queue(
+    mut entries: Vec<ReviewEntry>,
+    groups: Result<Vec<IdentityGroup>>,
+    min: f64,
+) -> ReviewQueue {
+    if let Ok(groups) = &groups {
+        let candidates: HashSet<_> = entries
+            .iter()
+            .filter(|entry| entry.too_short)
+            .map(|entry| (&entry.item.meeting_id, entry.item.speaker_id))
+            .collect();
+        // One protected occurrence keeps the whole voice actionable. Even
+        // if each occurrence is short, their combined speech may suffice.
+        let promoted: HashSet<_> = groups
+            .iter()
+            .filter(|group| {
+                group.talk_s >= min
+                    || group
+                        .occurrences
+                        .iter()
+                        .any(|occ| !candidates.contains(&occ.key()))
+            })
+            .flat_map(|group| group.occurrences.iter().map(IdentityOccurrence::key))
+            .collect();
+        for entry in &mut entries {
+            if promoted.contains(&(&entry.item.meeting_id, entry.item.speaker_id)) {
+                entry.too_short = false;
+                entry.short_target = None;
+            }
+        }
+    } else {
+        // If the evidence could not be compared, keep those rows actionable.
+        for entry in &mut entries {
+            entry.too_short = false;
+            entry.short_target = None;
+        }
+    }
+    entries.sort_by_key(|entry| entry.too_short);
+    ReviewQueue { entries, groups }
+}
+
+fn read_review_entries(
+    lib: &Library,
+    min_speech_s: f64,
+    files: &mut ReviewFiles<'_>,
+) -> Result<Vec<ReviewEntry>> {
+    let items = Index::open_unmigrated(lib.root())?.review_queue(None)?;
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    // A folder listing that fails stays each row's sample error, as each
-    // row's own load failing would.
-    let lookup = lib.meeting_lookup().map_err(|e| e.to_string());
-    let mut meetings: HashMap<MeetingId, std::result::Result<(PathBuf, Meeting), String>> =
-        HashMap::new();
     let mut out = Vec::with_capacity(items.len());
-    let mut primary = 0;
     let mut names = None;
     for mut item in items {
-        let meeting = meetings.entry(item.meeting_id.clone()).or_insert_with(|| {
-            lookup
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|l| l.find(&item.meeting_id).map_err(|e| e.to_string()))
-        });
-        if meeting.as_ref().is_ok_and(|(_, m)| {
-            is_grouped_member(m, item.speaker_id) || review_dismissed(m, item.speaker_id)
-        }) {
+        let meeting = files.find(&item.meeting_id);
+        let placement = review_placement(
+            meeting.as_ref().ok().map(|(dir, m)| (dir.as_path(), m)),
+            item.speaker_id,
+            min_speech_s,
+        );
+        if placement == ReviewPlacement::Hidden {
             continue;
         }
-        let without_transcript = meeting
-            .as_ref()
-            .is_ok_and(|(dir, m)| review_without_transcript(dir, m, item.speaker_id));
-        if !without_transcript {
-            if limit.is_some_and(|limit| primary >= limit) {
-                continue;
-            }
-            primary += 1;
-        }
-        if without_transcript {
-            // Quality references describe this canonical cluster, not old
-            // indexed identity evidence after a reanalysis.
+        let without_transcript = placement == ReviewPlacement::WithoutTranscript;
+        let too_short = placement == ReviewPlacement::TooShort;
+        let mut short_target = None;
+        if without_transcript || too_short {
+            // These groups describe current canonical clusters, including
+            // when the index still holds older identity or duration evidence.
             let (_, m) = meeting.as_ref().expect("classification requires a meeting");
             let speaker = m
                 .speaker(item.speaker_id)
@@ -1677,6 +1852,13 @@ pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEnt
             item.suggested_person_id = speaker.suggestion.as_ref().map(|s| s.person_id.clone());
             item.suggested_name = None;
             item.suggested_score = speaker.suggestion.as_ref().map(|s| s.score);
+            if too_short {
+                short_target = Some(ShortReviewTarget {
+                    meeting_id: m.id.clone(),
+                    speaker_id: speaker.id,
+                    revision: short_review::revision(m, speaker.id)?,
+                });
+            }
         }
         let (sample_text, sample_text_error) = match meeting {
             Ok((_, m)) => (
@@ -1690,7 +1872,7 @@ pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEnt
                     .collect(),
                 None,
             ),
-            Err(e) => (Vec::new(), Some(e.clone())),
+            Err(e) => (Vec::new(), Some(e.to_string())),
         };
         let speaker = meeting
             .as_ref()
@@ -1712,6 +1894,8 @@ pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEnt
             sample_text,
             sample_text_error,
             without_transcript,
+            too_short,
+            short_target,
             live_suggestion_lines,
             identity_conflict,
         });
@@ -1719,68 +1903,502 @@ pub fn review_queue(lib: &Library, limit: Option<usize>) -> Result<Vec<ReviewEnt
     Ok(out)
 }
 
-fn review_without_transcript(dir: &Path, meeting: &Meeting, id: SpeakerId) -> bool {
-    meeting.processing.status == ProcessingStatus::Done
-        && meeting.speaker(id).is_some_and(|speaker| {
-            matches!(speaker.assignment, Assignment::None | Assignment::Suggested)
-        })
-        && first_speaker_segment(meeting, id).is_none()
-        && (review::diarized_sample_ranges(meeting, id).next().is_none()
-            || !review_recording_available(dir, meeting))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewPlacement {
+    Hidden,
+    Primary,
+    WithoutTranscript,
+    TooShort,
 }
 
-fn review_recording_available(dir: &Path, meeting: &Meeting) -> bool {
-    let Some(recording) = &meeting.recording else {
-        return false;
+fn review_placement(
+    meeting: Option<(&Path, &Meeting)>,
+    id: SpeakerId,
+    min_speech_s: f64,
+) -> ReviewPlacement {
+    let Some((dir, meeting)) = meeting else {
+        return ReviewPlacement::Primary;
     };
-    if recording.state != RecordingState::Available {
-        return false;
+    let evidence = ReviewEvidence::of(meeting, id);
+    evidence.placement(effective_talk_s(meeting, id), min_speech_s, || {
+        ReviewAudio::of(meeting).map_or(Some(false), |audio| audio.presence(dir))
+    })
+}
+
+/// Meeting-side inputs to the same placement rule used by the full queue
+/// and the index-only count. The threshold and audio presence are live.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReviewEvidence {
+    pub dismissed: bool,
+    has_segment: bool,
+    clean_sample: bool,
+    without_transcript: bool,
+    short_eligible: bool,
+}
+
+impl ReviewEvidence {
+    pub(crate) fn of(meeting: &Meeting, id: SpeakerId) -> Self {
+        let has_segment = first_speaker_segment(meeting, id).is_some();
+        Self {
+            dismissed: is_grouped_member(meeting, id) || review_dismissed(meeting, id),
+            has_segment,
+            clean_sample: !has_segment
+                && review::diarized_sample_ranges(meeting, id).next().is_some(),
+            without_transcript: meeting.processing.status == ProcessingStatus::Done
+                && meeting.speaker(id).is_some_and(|speaker| {
+                    matches!(speaker.assignment, Assignment::None | Assignment::Suggested)
+                })
+                && !has_segment,
+            short_eligible: review_short_eligible(meeting, id),
+        }
     }
-    // Match the meeting view: an uncertain metadata read is not proof the
-    // file is missing. Multi-source recordings use the external sources.
-    if recording.sources.is_empty() {
-        dir.join(&recording.path).try_exists().unwrap_or(true)
-    } else {
-        recording
-            .sources
-            .iter()
-            .all(|source| source.path.try_exists().unwrap_or(true))
+
+    pub(crate) fn needs_audio_presence(&self) -> bool {
+        self.without_transcript && self.clean_sample
+    }
+
+    fn placement(
+        &self,
+        talk_s: f64,
+        min: f64,
+        audio_presence: impl FnOnce() -> Option<bool>,
+    ) -> ReviewPlacement {
+        if self.dismissed {
+            return ReviewPlacement::Hidden;
+        }
+        let audio = if self.needs_audio_presence() {
+            audio_presence()
+        } else {
+            Some(false)
+        };
+        if self.without_transcript && (!self.clean_sample || audio == Some(false)) {
+            ReviewPlacement::WithoutTranscript
+        } else if self.short_eligible
+            && (0.0..min).contains(&talk_s)
+            && (self.has_segment || audio == Some(true))
+        {
+            ReviewPlacement::TooShort
+        } else {
+            ReviewPlacement::Primary
+        }
     }
 }
 
-/// Primary naming count (dismissed speakers excluded) without allocating or
-/// copying sample text. Call on a background executor: canonical evidence
-/// is read once per candidate meeting.
-pub fn review_naming_count(lib: &Library) -> Result<usize> {
-    Ok(review_naming_counts(lib)?.values().sum())
+/// Only completed, unnamed canonical voices with no suggestion or conflict
+/// qualify. The shown speaker's effective talk time is evaluated separately.
+fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
+    let unnamed = |speaker: &Speaker| {
+        speaker.assignment == Assignment::None
+            && speaker.person_id.is_none()
+            && speaker.suggestion.is_none()
+            && speaker.live_suggestion_lines.is_none()
+            && speaker.identity_conflict.is_none()
+    };
+    meeting.processing.status == ProcessingStatus::Done
+        && meeting.speaker(id).is_some_and(unnamed)
+        && group_of(meeting, id).is_none_or(|group| {
+            group
+                .members
+                .iter()
+                .all(|member| meeting.speaker(*member).is_some_and(unnamed))
+        })
+        && (meeting.utterance_people.is_empty()
+            || UserSpeakerEvidence::of(meeting)
+                .conflict(meeting, id, None)
+                .is_none())
 }
 
-/// The same primary naming count, grouped by meeting for Library rows.
-pub fn review_naming_counts(lib: &Library) -> Result<BTreeMap<MeetingId, usize>> {
-    let items = Index::open_readonly(lib.root())?.review_queue(None)?;
-    if items.is_empty() {
-        return Ok(BTreeMap::new());
+#[derive(Serialize, Deserialize)]
+pub(crate) enum ReviewAudio {
+    Recording(PathBuf),
+    Sources(Vec<PathBuf>),
+}
+
+impl ReviewAudio {
+    pub(crate) fn of(meeting: &Meeting) -> Option<Self> {
+        let recording = meeting.recording.as_ref()?;
+        if recording.state != RecordingState::Available {
+            return None;
+        }
+        Some(if recording.sources.is_empty() {
+            Self::Recording(recording.path.clone())
+        } else {
+            Self::Sources(recording.sources.iter().map(|s| s.path.clone()).collect())
+        })
     }
-    // A failed folder listing counts every row, as failed loads do.
-    let lookup = lib.meeting_lookup().map_err(|e| e.to_string());
-    let mut meetings = HashMap::new();
-    let mut counts = BTreeMap::new();
-    for item in items {
-        let meeting = meetings.entry(item.meeting_id.clone()).or_insert_with(|| {
-            lookup
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|l| l.find(&item.meeting_id).map_err(|e| e.to_string()))
+
+    fn presence(&self, dir: &Path) -> Option<bool> {
+        match self {
+            Self::Recording(path) => dir.join(path).try_exists().ok(),
+            Self::Sources(paths) => {
+                let mut unknown = false;
+                for path in paths {
+                    match path.try_exists() {
+                        Ok(false) => return Some(false),
+                        Err(_) => unknown = true,
+                        Ok(true) => {}
+                    }
+                }
+                (!unknown).then_some(true)
+            }
+        }
+    }
+}
+
+fn indexed_review_queue(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+    naming_only: bool,
+    pending: &BTreeSet<MeetingId>,
+    files: &mut ReviewFiles<'_>,
+) -> Result<ReviewQueue> {
+    let min = config.review_min_speech_s();
+    let mut entries = Vec::new();
+    let mut grouping = Vec::new();
+    let mut audio_presence = HashMap::new();
+    for row in index.indexed_review_candidates()? {
+        let item = row.item;
+        let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) {
+            // The repair journal identifies the few candidates whose file
+            // can be newer than this snapshot. Use the detailed queue's
+            // placement rule for those files, including a failed load.
+            let current = files.find(&item.meeting_id).ok();
+            let placement = review_placement(
+                current.map(|(dir, meeting)| (dir.as_path(), meeting)),
+                item.speaker_id,
+                min,
+            );
+            let mut evidence = None;
+            let mut talk_s = item.talk_s;
+            if let Some((_, meeting)) = current
+                && matches!(
+                    placement,
+                    ReviewPlacement::Primary | ReviewPlacement::TooShort
+                )
+                && !identity_review::settled_auto_name(lib, meeting, item.speaker_id)
+            {
+                evidence = GroupEvidence::for_index(meeting, item.speaker_id)?;
+                talk_s = effective_talk_s(meeting, item.speaker_id);
+            }
+            (placement, evidence, talk_s)
+        } else {
+            let placement = row.evidence.placement(item.talk_s, min, || {
+                *audio_presence
+                    .entry(item.meeting_id.clone())
+                    .or_insert_with(|| {
+                        row.audio.map_or(Some(false), |audio| {
+                            audio.presence(&lib.root().join(row.dir))
+                        })
+                    })
+            });
+            (placement, row.group, item.talk_s)
+        };
+        if placement == ReviewPlacement::Hidden {
+            continue;
+        }
+        let without_transcript = placement == ReviewPlacement::WithoutTranscript;
+        if !without_transcript && let Some(evidence) = evidence {
+            grouping.push((evidence, talk_s));
+        }
+        entries.push(ReviewEntry {
+            item,
+            sample_text: Vec::new(),
+            sample_text_error: None,
+            without_transcript,
+            too_short: placement == ReviewPlacement::TooShort,
+            short_target: None,
+            live_suggestion_lines: None,
+            identity_conflict: None,
         });
-        if !meeting.as_ref().is_ok_and(|(dir, m)| {
-            is_grouped_member(m, item.speaker_id)
-                || review_dismissed(m, item.speaker_id)
-                || review_without_transcript(dir, m, item.speaker_id)
-        }) {
-            *counts.entry(item.meeting_id).or_default() += 1;
+    }
+    let model = &config.profile.speaker_embedding;
+    let groups = if naming_only && !entries.iter().any(|entry| entry.too_short) {
+        Ok(Vec::new())
+    } else {
+        identity_review::indexed_groups(grouping, model, config.thresholds(model).as_ref())
+    };
+    Ok(finish_review_queue(entries, groups, min))
+}
+
+/// Counts the cards that have a decision waiting. A recurring voice counts
+/// once, and a pending merge replaces the disabled duplicate decisions.
+fn review_decision_count(
+    queue: &ReviewQueue,
+    identity_check_groups: usize,
+    duplicates: usize,
+    merge_pending: bool,
+    live_review_meetings: usize,
+) -> usize {
+    let folded: HashSet<_> = queue
+        .groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|group| {
+            group
+                .occurrences
+                .iter()
+                .skip(1)
+                .map(IdentityOccurrence::key)
+        })
+        .collect();
+    let naming = queue
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.is_actionable()
+                && !folded.contains(&(&entry.item.meeting_id, entry.item.speaker_id))
+        })
+        .count();
+    naming
+        + identity_check_groups
+        + if merge_pending { 1 } else { duplicates }
+        + live_review_meetings
+}
+
+/// The Review surfaces and their shared count use the same snapshot. A
+/// failed auxiliary comparison stays visible as a section-specific error.
+pub struct ReviewWork {
+    pub queue: ReviewQueue,
+    pub identity_checks: Result<IdentityChecks>,
+    pub duplicates: Result<Vec<PersonDuplicate>>,
+    pub pending_merge: Option<MergePeople>,
+    pub live: Vec<crate::live_identity::LiveReviewMeeting>,
+    pub latest_live_naming: Option<crate::live_identity::RecordedSpeakerNaming>,
+}
+
+impl ReviewWork {
+    pub fn decision_count(&self) -> usize {
+        review_decision_count(
+            &self.queue,
+            self.identity_checks
+                .as_ref()
+                .map_or(0, |checks| checks.groups.len()),
+            self.duplicates.as_ref().map_or(0, Vec::len),
+            self.pending_merge.is_some(),
+            self.live.len(),
+        )
+    }
+}
+
+pub fn review_work(lib: &Library, config: &Config) -> Result<ReviewWork> {
+    review_work_using(lib, config, &mut ReviewFiles::new(lib))
+}
+
+pub fn review_work_using(
+    lib: &Library,
+    config: &Config,
+    files: &mut ReviewFiles<'_>,
+) -> Result<ReviewWork> {
+    let queue = match configured_review_queue_using(lib, config, files) {
+        Ok(queue) => queue,
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => ReviewQueue {
+            entries: Vec::new(),
+            groups: Ok(Vec::new()),
+        },
+        Err(error) => return Err(error),
+    };
+    let model = &config.profile.speaker_embedding;
+    let thresholds = config.thresholds(model);
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) if index.review_evidence_ready()? => Some(index),
+        _ => None,
+    };
+    let pending = if index.is_some() {
+        Index::pending_review_meetings(lib.root())?
+    } else {
+        BTreeSet::new()
+    };
+    let identity_checks = match &index {
+        Some(index) => identity_checks::indexed_checks(lib, index, config, &pending, files, true),
+        None => identity_checks(lib, None, config),
+    };
+    let (pending_merge, duplicates) = match pending_person_merge(lib) {
+        Ok(pending) => (
+            pending,
+            person_merge::review_person_duplicates(lib, model, thresholds.as_ref()),
+        ),
+        Err(error) => (None, Err(error)),
+    };
+    let (live, namings) = if let Some(index) = index {
+        let mut snapshot = crate::live_identity::LiveReviewSnapshot::default();
+        let mut candidates = pending;
+        candidates.extend(index.live_review_or_naming_ids()?);
+        for id in candidates {
+            if let Ok((_, meeting)) = files.find(&id) {
+                snapshot.add(meeting);
+            }
+        }
+        snapshot.finish()
+    } else {
+        crate::live_identity::live_reviews_and_namings(lib)?
+    };
+    Ok(ReviewWork {
+        queue,
+        identity_checks,
+        duplicates,
+        pending_merge,
+        live,
+        latest_live_naming: namings.into_iter().next(),
+    })
+}
+
+pub fn review_count(lib: &Library, config: &Config) -> Result<usize> {
+    let index = match Index::open_readonly(lib.root()) {
+        Ok(index) => index,
+        Err(Error::NotFound(_)) if !Index::path(lib.root()).exists() => {
+            return Ok(review_work(lib, config)?.decision_count());
+        }
+        Err(error) => return Err(error),
+    };
+    index.read_snapshot(|| {
+        if !index.review_evidence_ready()? {
+            return Ok(review_work(lib, config)?.decision_count());
+        }
+        let pending = Index::pending_review_meetings(lib.root())?;
+        let mut files = ReviewFiles::new(lib);
+        let queue = indexed_review_queue(lib, &index, config, false, &pending, &mut files)?;
+        let checks =
+            identity_checks::indexed_checks(lib, &index, config, &pending, &mut files, false)
+                .map_or(0, |checks| checks.groups.len());
+        let model = &config.profile.speaker_embedding;
+        let (merge_pending, duplicates) = match pending_person_merge(lib) {
+            Ok(Some(_)) => (true, 0),
+            Ok(None) => (
+                false,
+                person_merge::review_person_duplicate_count(
+                    lib,
+                    model,
+                    config.thresholds(model).as_ref(),
+                )
+                .unwrap_or(0),
+            ),
+            Err(_) => (false, 0),
+        };
+        Ok(review_decision_count(
+            &queue,
+            checks,
+            duplicates,
+            merge_pending,
+            index.live_review_meeting_count(&pending)?
+                + pending
+                    .iter()
+                    .filter(|id| {
+                        files.find(id).is_ok_and(|(_, meeting)| {
+                            crate::live_identity::has_live_review(meeting)
+                        })
+                    })
+                    .count(),
+        ))
+    })
+}
+
+/// Placement for meeting surfaces, using the same evidence and recurring
+/// voice promotion as the Review queue.
+pub(crate) fn indexed_meeting_naming_queue(
+    lib: &Library,
+    index: &Index,
+    config: &Config,
+) -> Result<ReviewQueue> {
+    let pending = Index::pending_review_meetings(lib.root())?;
+    indexed_review_queue(
+        lib,
+        index,
+        config,
+        true,
+        &pending,
+        &mut ReviewFiles::new(lib),
+    )
+}
+
+/// Placement of a meeting's unnamed voices in Review.
+#[derive(Clone, Debug, Default)]
+pub struct MeetingVoiceReview {
+    pub needs_names: Vec<SpeakerId>,
+    pub too_short: Vec<SpeakerId>,
+}
+
+/// Actionable unnamed voices and voices set aside as too short, read together.
+/// Indexed results include promotion of recurring voices across meetings.
+pub fn meeting_voice_review(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<MeetingVoiceReview> {
+    let index = match Index::open_unmigrated(lib.root()) {
+        Ok(index) => index,
+        Err(Error::NotFound(_)) => {
+            let dir = lib.meeting_dir(&meeting.id)?;
+            let mut review = MeetingVoiceReview::default();
+            for speaker in
+                effective_speakers(meeting).filter(|speaker| speaker.named_person().is_none())
+            {
+                match review_placement(
+                    Some((&dir, meeting)),
+                    speaker.id,
+                    config.review_min_speech_s(),
+                ) {
+                    ReviewPlacement::Primary => review.needs_names.push(speaker.id),
+                    ReviewPlacement::TooShort => review.too_short.push(speaker.id),
+                    ReviewPlacement::Hidden | ReviewPlacement::WithoutTranscript => {}
+                }
+            }
+            return Ok(review);
+        }
+        Err(error) => return Err(error),
+    };
+    let queue = index.read_snapshot(|| {
+        if index.review_evidence_ready()? {
+            indexed_meeting_naming_queue(lib, &index, config)
+        } else {
+            configured_review_queue(lib, config)
+        }
+    })?;
+    let mut review = MeetingVoiceReview::default();
+    for entry in queue
+        .entries
+        .iter()
+        .filter(|entry| entry.item.meeting_id == meeting.id)
+    {
+        if entry.too_short {
+            review.too_short.push(entry.item.speaker_id);
+        } else if entry.needs_name() {
+            review.needs_names.push(entry.item.speaker_id);
+        }
+    }
+    Ok(review)
+}
+
+/// Actionable unnamed speakers for the meeting's voice notice.
+pub fn meeting_naming_voices(
+    lib: &Library,
+    config: &Config,
+    meeting: &Meeting,
+) -> Result<Vec<SpeakerId>> {
+    Ok(meeting_voice_review(lib, config, meeting)?.needs_names)
+}
+
+#[cfg(test)]
+pub(crate) fn review_naming_counts(
+    lib: &Library,
+    config: &Config,
+) -> Result<BTreeMap<MeetingId, usize>> {
+    let index = Index::open_unmigrated(lib.root())?.with_review_config(config);
+    let mut counts = BTreeMap::new();
+    for hit in index.search_meetings(&crate::index::SearchQuery::default())? {
+        if let Some(count) = hit.row.unnamed_voice_count.filter(|count| *count > 0) {
+            counts.insert(hit.meeting_id, count as usize);
         }
     }
     Ok(counts)
+}
+
+#[cfg(test)]
+fn review_naming_count(lib: &Library) -> Result<usize> {
+    Ok(review_naming_counts(lib, &Config::default())?
+        .values()
+        .sum())
 }
 
 /// Forgets a person's voice: deletes `voiceprints.json` and `enrollment/`,
@@ -1792,7 +2410,7 @@ pub fn forget_voice(
     person_ref: &str,
 ) -> Result<ForgetOutcome> {
     let (id, person) = forget_subject(tx.library(), person_ref, false)?;
-    forget(tx, index, &id, person.as_ref(), false)
+    forget(tx, index, &id, person.as_ref(), false, |_, _| {})
 }
 
 /// Forgets a person: [`forget_voice`], then their speakers become anonymous
@@ -1808,8 +2426,31 @@ pub fn forget_person(
     index: &mut Index,
     person_ref: &str,
 ) -> Result<ForgetOutcome> {
+    forget_person_with(tx, index, person_ref, |_, _| {})
+}
+
+/// Includes the caller's directory photo inventory in the same removal.
+pub fn forget_person_with(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    person_ref: &str,
+    photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
+) -> Result<ForgetOutcome> {
     let (id, person) = forget_subject(tx.library(), person_ref, true)?;
-    forget(tx, index, &id, person.as_ref(), true)
+    forget(tx, index, &id, person.as_ref(), true, photos)
+}
+
+/// Retry an admitted forget by its pending ID, even after its profile moved.
+pub fn retry_forget(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &PersonId,
+    anonymise: bool,
+    photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
+) -> Result<ForgetOutcome> {
+    // The plan inspects a profile that could not be loaded.
+    let person = tx.library().load_person(id).ok();
+    forget(tx, index, id, person.as_ref(), anonymise, photos)
 }
 
 fn forget_subject(
@@ -1817,10 +2458,14 @@ fn forget_subject(
     person_ref: &str,
     anonymise: bool,
 ) -> Result<(PersonId, Option<Person>)> {
-    // Full forget can finish cleanup after the profile is gone or unreadable.
+    // Full forget can finish cleanup after the profile is gone. A profile
+    // that is there but cannot be read holds the names a hint may know the
+    // person by only: its plan doubts it ([`plan_forget`]), so the forget is
+    // pending until it reads again or is moved out.
+    // inspected: a parse result (a reference that is no person ID is a name)
     if anonymise && let Ok(id) = PersonId::parse(person_ref.trim()) {
-        let person = lib.load_person(&id).ok();
-        return Ok((id, person));
+        // inspected: an unreadable profile is a doubt of the plan
+        return Ok((id.clone(), lib.load_person(&id).ok()));
     }
     let person = find_person(lib, person_ref)?
         .ok_or_else(|| Error::NotFound(format!("person {}", person_ref.trim())))?;
@@ -1837,10 +2482,64 @@ fn forget_subject(
 pub const FORGOTTEN_DIR: &str = "people/.forgotten";
 
 pub(crate) fn tombstone_path(root: &Path, key: &str) -> std::path::PathBuf {
+    root.join(FORGOTTEN_DIR).join(key_digest(key))
+}
+
+/// The hex digest of a folded person key: its tombstone's file name, and
+/// how a forget whose hint scrub is unfinished remembers the key without
+/// its text ([`SCRUB_PENDING`]).
+fn key_digest(key: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(fold(key).as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    root.join(FORGOTTEN_DIR).join(hex)
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Marks the list a forget leaves in the person ID's tombstone while hint
+/// files it could not scrub may still name the person:
+/// `<time> <nonce> scrub:<digest>,…[,self]`, the [`key_digest`]s of their
+/// e-mails, names and aliases (the file names of their own tombstones, so
+/// no text). A later forget by person ID, once the profile is gone, matches
+/// hints by those digests and so removes them; a forget that leaves nothing
+/// unscrubbed writes the tombstone without the list.
+const SCRUB_PENDING: &str = "scrub:";
+
+/// The digests and `self` flag an earlier forget of `id` left for its
+/// unfinished hint scrub ([`SCRUB_PENDING`]); none when its tombstone has
+/// no list. A tombstone that cannot be read is an error: the retry would
+/// otherwise scrub less than it promised.
+fn pending_scrub(root: &Path, id: &PersonId) -> Result<(BTreeSet<String>, bool)> {
+    let path = tombstone_path(root, id.as_str());
+    let bytes = crate::cleanup::read_if_present(&path).map_err(|error| match error {
+        Error::Io { source, .. } if source.kind() == ErrorKind::NotADirectory => {
+            Error::io_at(&root.join(FORGOTTEN_DIR), source)
+        }
+        error => error,
+    })?;
+    let Some(bytes) = bytes else {
+        return Ok((BTreeSet::new(), false));
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut digests = BTreeSet::new();
+    let mut is_self = false;
+    for list in text
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix(SCRUB_PENDING))
+    {
+        for item in list.split(',').filter(|item| !item.is_empty()) {
+            if item == "self" {
+                is_self = true;
+            } else if item.len() == 16
+                && item
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                digests.insert(item.to_owned());
+            } else {
+                return Err(Error::Schema("invalid forget tombstone digest".into()));
+            }
+        }
+    }
+    Ok((digests, is_self))
 }
 
 /// When a person known by `key` (ID, e-mail, name, alias or `self`; folded)
@@ -1871,23 +2570,55 @@ pub fn name_forgotten_since(lib: &Library, name: &str) -> Result<Option<DateTime
     Ok(latest)
 }
 
-fn write_tombstones(root: &Path, keys: &HintKeys) -> Result<()> {
+/// Writes the person ID's tombstone before removing the profile and
+/// returns the time and nonce for every tombstone of this forget. The ID carries the
+/// [`SCRUB_PENDING`] list until [`settle_scrub`] finds every record and
+/// hint scrubbed, so a crash in between keeps what a retry needs.
+fn prepare_tombstone(root: &Path, keys: &HintKeys) -> Result<String> {
     let dir = root.join(FORGOTTEN_DIR);
     fsutil::create_dir_durable(&dir)?;
     // One nonce per forget, the same for all its keys.
     let at = format!(
-        "{} {:032x}\n",
+        "{} {:032x}",
         schema::now().to_rfc3339(),
         rand::random::<u128>()
     );
-    let folded: BTreeSet<_> = keys.names.iter().map(|n| names::folded_name(n)).collect();
-    let all = std::iter::once(keys.id.as_str())
-        .chain(keys.is_self.then_some("self"))
-        .chain(keys.emails.iter().map(String::as_str))
-        .chain(keys.names.iter().map(String::as_str))
-        .chain(folded.iter().map(String::as_str).filter(|n| !n.is_empty()));
-    for key in all {
-        fsutil::write_atomic(&tombstone_path(root, key), at.as_bytes())?;
+    let pending = keys.scrub_list();
+    let id_line = if pending.is_empty() {
+        format!("{at}\n")
+    } else {
+        format!("{at} {SCRUB_PENDING}{pending}\n")
+    };
+    fsutil::write_atomic(&tombstone_path(root, &keys.id), id_line.as_bytes())?;
+    Ok(at)
+}
+
+/// Finish the other tombstones using the saved digests even when the profile
+/// was removed by an earlier attempt.
+fn write_tombstones(root: &Path, keys: &HintKeys, at: &str) -> Result<()> {
+    let dir = root.join(FORGOTTEN_DIR);
+    let id_digest = key_digest(&keys.id);
+    let line = format!("{at}\n");
+    for digest in keys.tombstone_digests() {
+        if digest != id_digest {
+            fsutil::write_atomic(&dir.join(digest), line.as_bytes())?;
+        }
+    }
+    if keys.is_self {
+        fsutil::write_atomic(&tombstone_path(root, "self"), line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Ends the forget's hint scrub: with nothing left unscrubbed the person
+/// ID's tombstone loses its [`SCRUB_PENDING`] list (same time and nonce);
+/// otherwise it keeps it for the retry.
+fn settle_scrub(root: &Path, keys: &HintKeys, at: &str, unscrubbed: &[String]) -> Result<()> {
+    if unscrubbed.is_empty() && !keys.scrub_list().is_empty() {
+        fsutil::write_atomic(
+            &tombstone_path(root, &keys.id),
+            format!("{at}\n").as_bytes(),
+        )?;
     }
     Ok(())
 }
@@ -1902,27 +2633,28 @@ pub struct ForgetPreview {
     pub named_meetings: usize,
 }
 
-/// Uses the same subject resolution and meeting preflight as the write.
-pub fn preview_forget(lib: &Library, reference: &str, anonymise: bool) -> Result<ForgetPreview> {
+/// Uses the same subject resolution and plan as the write: a forget whose
+/// removal would be pending is refused with its reasons and the one
+/// instruction.
+pub fn preview_forget(
+    lib: &Library,
+    reference: &str,
+    anonymise: bool,
+    photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
+) -> Result<ForgetPreview> {
     let (id, person) = forget_subject(lib, reference, anonymise)?;
-    let meetings = forget_meetings(lib, &id)?;
+    let plan = plan_forget(lib, &id, person.as_ref(), anonymise, photos)?;
+    if let Some(entry) = plan.removal.pending() {
+        return Err(entry.error());
+    }
     let voice_samples = lib.load_voiceprints(&id)?.embeddings.len();
     let enrollment = lib.person_dir(&id).join("enrollment");
-    let kept_readings = match fs::read_dir(&enrollment) {
-        Ok(entries) => {
-            let mut readings = 0;
-            for entry in entries {
-                let entry = entry.map_err(|e| Error::io_at(&enrollment, e))?;
-                if entry.path().extension().is_some_and(|ext| ext == "wav") {
-                    readings += 1;
-                }
-            }
-            readings
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => 0,
-        Err(e) => return Err(Error::io_at(&enrollment, e)),
-    };
-    let named_meetings = meetings
+    let kept_readings = crate::cleanup::entries(&enrollment)?
+        .iter()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "wav"))
+        .count();
+    let named_meetings = plan
+        .meetings
         .iter()
         .filter(|meeting| {
             effective_speakers(meeting).any(|speaker| speaker.named_person() == Some(&id))
@@ -1937,27 +2669,109 @@ pub fn preview_forget(lib: &Library, reference: &str, anonymise: bool) -> Result
     })
 }
 
-fn forget_meetings(lib: &Library, id: &PersonId) -> Result<Vec<Meeting>> {
-    person_merge::check_forget(lib, id)?;
+/// What forgetting person `id` removes and rewrites, decided before
+/// anything changes: their voice files (and, `anonymise`, their folder)
+/// as one removal, every meeting it rewrites, and the models whose
+/// automatic names it invalidates. A meeting that cannot be read is a doubt
+/// (it may name the person).
+struct ForgetPlan {
+    removal: crate::cleanup::Removal,
+    meetings: Vec<Meeting>,
+    models: BTreeSet<String>,
+    voiceprints: bool,
+    folder: bool,
+}
 
-    // Load and validate every meeting first: nothing changes unless all of
-    // them can be read and rewritten.
+fn plan_forget(
+    lib: &Library,
+    id: &PersonId,
+    person: Option<&Person>,
+    anonymise: bool,
+    photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
+) -> Result<ForgetPlan> {
+    use crate::cleanup::{Doubt, Removal, Target};
+    person_merge::check_forget(lib, id)?;
+    let dir = lib.person_dir(id);
+    let target = if anonymise {
+        Target::Person(id.clone())
+    } else {
+        Target::Voice(id.clone())
+    };
+    let previous = crate::cleanup::pending_entry(lib.root(), &target)?;
+    if let Some(entry) = &previous {
+        entry.check_profile(lib)?;
+    }
+    let mut removal = Removal::new(target, person.map(|p| p.name.clone()), &dir);
+    let profile = dir.join(paths::PERSON_MD);
+    if person.is_none()
+        && (crate::cleanup::present_or_unknown(&profile)
+            || previous
+                .as_ref()
+                .is_some_and(|entry| entry.items.iter().any(|item| item.path == profile)))
+    {
+        removal.doubt(&profile, Doubt::RestoreProfile);
+    }
     let mut meetings = Vec::new();
-    let mut unreadable = Vec::new();
-    for dir in lib.list_meeting_dirs()? {
-        match lib.load_meeting_at(&dir) {
-            Ok(m) => meetings.push(m),
-            Err(e) => unreadable.push(format!("{}: {e}", dir.display())),
+    for meeting_dir in lib.list_meeting_dirs()? {
+        match lib.load_meeting_at(&meeting_dir) {
+            Ok(m) => {
+                if meeting_references_person(&m, id) {
+                    lib.preflight_meeting_record_update(&meeting_dir, &m, &mut removal);
+                }
+                meetings.push(m);
+            }
+            Err(e) => removal.failed(&e, &meeting_dir.join(paths::MEETING_JSON)),
         }
     }
-    if !unreadable.is_empty() {
-        return Err(Error::InvalidInput(format!(
-            "cannot forget {id}: unreadable meetings (nothing was changed): {}",
-            unreadable.join("; ")
-        )));
+    // Every model the forgotten evidence could have taught: automatic
+    // names and suggestions that relied on it are reassessed without it,
+    // and a pass already running starts over ([`learning`]).
+    let voiceprints = dir.join(paths::VOICEPRINTS_JSON);
+    let had_voiceprints = crate::cleanup::present_or_unknown(&voiceprints);
+    let needs_voiceprints = previous.as_ref().is_some_and(|entry| {
+        entry
+            .items
+            .iter()
+            .any(|item| item.path == voiceprints && item.reason == Doubt::RestoreVoiceprints)
+    });
+    let mut models = BTreeSet::new();
+    match lib.load_voiceprints(id) {
+        Ok(vps) if !needs_voiceprints || had_voiceprints => {
+            models.extend(vps.embeddings.into_iter().map(|v| v.model));
+        }
+        _ => removal.doubt(&voiceprints, Doubt::RestoreVoiceprints),
     }
-
-    Ok(meetings)
+    for s in meetings.iter().flat_map(|m| &m.speakers) {
+        let names_them = s.person_id.as_ref() == Some(id)
+            || s.suggestion.as_ref().is_some_and(|x| x.person_id == *id);
+        if let Some(c) = s.centroid.as_ref().filter(|_| names_them) {
+            models.insert(c.model.clone());
+        }
+    }
+    let had_folder = crate::cleanup::present_or_unknown(&dir);
+    removal.file(&voiceprints);
+    removal.folder(&dir.join(crate::ops::recording::ENROLLMENT_DIR));
+    if anonymise {
+        photos(id, &mut removal);
+        removal.folder(&dir);
+    }
+    removal.keep_record_inputs(
+        |path| {
+            if path == dir {
+                2
+            } else {
+                u8::from(path == voiceprints)
+            }
+        },
+        |_, name| name == paths::PERSON_MD || name == paths::VOICEPRINTS_JSON,
+    );
+    Ok(ForgetPlan {
+        removal,
+        meetings,
+        models,
+        voiceprints: had_voiceprints,
+        folder: had_folder,
+    })
 }
 
 fn forget(
@@ -1966,28 +2780,102 @@ fn forget(
     id: &PersonId,
     person: Option<&Person>,
     anonymise: bool,
+    photos: impl FnOnce(&PersonId, &mut crate::cleanup::Removal),
 ) -> Result<ForgetOutcome> {
     let lib = tx.library().clone();
-    let meetings = forget_meetings(&lib, id)?;
-
-    // Every model the forgotten evidence could have taught, requested
-    // before anything is removed: automatic names and suggestions that
-    // relied on it are reassessed without it, and a pass already running
-    // starts over ([`learning`]).
-    let mut models: BTreeSet<String> = match lib.load_voiceprints(id) {
-        Ok(vps) => vps.embeddings.into_iter().map(|v| v.model).collect(),
-        Err(_) => BTreeSet::new(),
-    };
-    for s in meetings.iter().flat_map(|m| &m.speakers) {
-        let names_them = s.person_id.as_ref() == Some(id)
-            || s.suggestion.as_ref().is_some_and(|x| x.person_id == *id);
-        if let Some(c) = s.centroid.as_ref().filter(|_| names_them) {
-            models.insert(c.model.clone());
+    let root = tx.root().to_owned();
+    crate::cleanup::fenced(&root, || {
+        let planned = crate::cleanup::decide(|| plan_forget(&lib, id, person, anonymise, photos))?;
+        let (removal, rest) = planned.unzip(|plan| {
+            let ForgetPlan {
+                removal,
+                meetings,
+                models,
+                voiceprints,
+                folder,
+            } = plan;
+            (removal, (meetings, models, voiceprints, folder))
+        });
+        let (meetings, models, voiceprints, folder) = rest.into_plan();
+        // Fence the identity while its profile can still supply names and
+        // aliases. Keep the same keys until every record rewrite finishes.
+        let mut keys = HintKeys::new(id, person);
+        let removal = removal.map(|mut removal| {
+            if removal.is_proven() {
+                match pending_scrub(&root, id) {
+                    Ok((digests, was_self)) => {
+                        keys.digests = digests;
+                        keys.is_self |= was_self;
+                    }
+                    Err(error) => removal.failed(&error, &root.join(FORGOTTEN_DIR)),
+                }
+            }
+            removal
+        });
+        let mut out = None;
+        let prepare = |tx: &mut WriteTx<'_>| {
+            if anonymise {
+                tx.person_dir_leaving(id)?;
+            }
+            prepare_tombstone(&root, &keys)
+        };
+        let record = |tx: &mut WriteTx<'_>, at: String| {
+            write_tombstones(&root, &keys, &at)?;
+            let mut outcome = forget_records(tx, index, id, &keys, anonymise, meetings, models)?;
+            settle_scrub(&root, &keys, &at, &outcome.hints_unscrubbed)?;
+            outcome.voiceprints_deleted = voiceprints;
+            outcome.person_deleted = anonymise && folder;
+            let partial = outcome.is_pending();
+            if anonymise {
+                match (partial, person) {
+                    (true, Some(person)) => index.upsert_person(tx, person)?,
+                    (true, None) => {}
+                    (false, _) => {
+                        tx.person_dir_gone();
+                        index.remove_person(tx, id)?;
+                    }
+                }
+            }
+            if partial {
+                outcome.voiceprints_deleted = false;
+                outcome.person_deleted = false;
+            }
+            out = Some(outcome);
+            if partial {
+                return Err(Error::io_at(
+                    &root.join(paths::QUEUE_DIR),
+                    std::io::Error::other("hints still need scrubbing"),
+                ));
+            }
+            Ok(())
+        };
+        let removed = crate::cleanup::remove_prepared(tx, removal, prepare, record)?;
+        match (removed, out) {
+            (crate::cleanup::Removed::Deleted { .. }, Some(out)) => Ok(out),
+            (crate::cleanup::Removed::Pending { .. }, Some(out)) if out.is_pending() => Ok(out),
+            (crate::cleanup::Removed::Pending { entry, .. }, _) => Err(entry.error()),
+            (crate::cleanup::Removed::Deleted { .. }, None) => Err(Error::Internal(
+                "a forget finished without its record".into(),
+            )),
         }
-    }
+    })
+}
+
+/// The record change of a forget, after its files are gone: the identity
+/// recheck and hint scrub, every meeting rewritten without the
+/// person, and (`anonymise`) the person's sidecars and exclusions.
+fn forget_records(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    id: &PersonId,
+    keys: &HintKeys,
+    anonymise: bool,
+    meetings: Vec<Meeting>,
+    models: BTreeSet<String>,
+) -> Result<ForgetOutcome> {
+    let lib = tx.library().clone();
     let learning = learning::request_all(tx, models)?;
 
-    let keys = HintKeys::new(id, person);
     // Who derived notes may still name: everyone but the forgotten person.
     let remaining_names = if anonymise {
         let mut names = person_names(&lib)?;
@@ -1996,31 +2884,20 @@ fn forget(
     } else {
         BTreeMap::new()
     };
-    write_tombstones(tx.root(), &keys)?;
     identity_checks::forget_identity_checks(tx, id)?;
+    let mut hints_unscrubbed = Vec::new();
+    let hints_removed = scrub_hints(tx.root(), keys, &mut hints_unscrubbed);
     let mut out = ForgetOutcome {
         person_id: id.clone(),
         voiceprints_deleted: false,
         person_deleted: false,
         meetings_changed: Vec::new(),
         speakers_changed: 0,
-        hints_removed: scrub_hints(tx.root(), &keys)?,
+        hints_removed,
+        hints_unscrubbed,
         learning,
     };
-
-    let vp_path = lib.person_dir(id).join(paths::VOICEPRINTS_JSON);
-    out.voiceprints_deleted = match fs::remove_file(&vp_path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(Error::io_at(&vp_path, e)),
-    };
-    let enrollment = lib.person_dir(id).join("enrollment");
-    match fs::remove_dir_all(&enrollment) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io_at(&enrollment, e)),
-    }
-
+    let mut kept_templates = Vec::new();
     for mut meeting in meetings {
         let before = meeting.clone();
         live_speaker::forget_live_promotion(&mut meeting, id);
@@ -2087,20 +2964,17 @@ fn forget(
             .filter(|(before, after)| before != after)
             .count();
         if meeting != before {
-            save_and_index(tx, index, &mut meeting)?;
+            meeting.updated_at = schema::now();
+            tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
+            index.upsert_meeting(tx, &meeting)?;
             out.meetings_changed.push(meeting.id);
         }
     }
+    crate::library::publish_kept_templates(&lib, &kept_templates);
 
     if anonymise {
         crate::live_identity::forget_person_in_sidecars(tx, id)?;
         person_merge::forget_exclusions(&lib, id)?;
-        out.person_deleted = match tx.delete_person_dir(id) {
-            Ok(()) => true,
-            Err(Error::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        };
-        index.remove_person(tx, id)?;
     }
     Ok(out)
 }
@@ -2116,6 +2990,13 @@ pub struct UnusableSamples {
     pub undecodable: usize,
     /// Vectors that decode but are empty or hold a NaN or infinity.
     pub non_finite: usize,
+}
+
+/// One affected profile and the voiceprint contents whose removals were shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IdentityRepairTarget {
+    person: PersonId,
+    revision: String,
 }
 
 /// What [`identity_check`] found. Privacy-safe: person and session IDs and
@@ -2138,6 +3019,9 @@ pub struct IdentityCheck {
     /// alone by the repair).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable_live_sidecars: Vec<String>,
+    /// Opaque repair scope. The diagnostic output shows only IDs and counts.
+    #[serde(skip)]
+    pub repair_targets: Vec<IdentityRepairTarget>,
 }
 
 impl IdentityCheck {
@@ -2166,8 +3050,8 @@ pub fn identity_check(lib: &Library) -> Result<IdentityCheck> {
     let mut out = IdentityCheck::default();
     for person in lib.list_people()? {
         let vps = match lib.load_voiceprints(&person.id) {
-            Ok(vps) => vps,
-            Err(_) => {
+            Ok(vps) if vps.person_id == person.id => vps,
+            _ => {
                 out.unreadable_voiceprints.push(person.id);
                 continue;
             }
@@ -2187,6 +3071,10 @@ pub fn identity_check(lib: &Library) -> Result<IdentityCheck> {
             }
         }
         if bad.undecodable + bad.non_finite > 0 {
+            out.repair_targets.push(IdentityRepairTarget {
+                person: bad.person_id.clone(),
+                revision: crate::confirmation::digest(&vps)?,
+            });
             out.unusable.push(bad);
         }
     }
@@ -2215,14 +3103,55 @@ pub struct IdentityRepair {
 /// reevaluation of their models as every sample-changing write does.
 /// Unreadable files and sidecars are never touched. Idempotent.
 pub fn repair_identity(tx: &mut WriteTx<'_>) -> Result<IdentityRepair> {
+    repair_identity_with_search(tx, None, None)
+}
+
+pub fn repair_identity_with_search(
+    tx: &mut WriteTx<'_>,
+    search_confirmation: Option<&str>,
+    approved: Option<&[IdentityRepairTarget]>,
+) -> Result<IdentityRepair> {
     let lib = tx.library().clone();
     let mut edits: Vec<Voiceprints> = Vec::new();
     let mut models = BTreeSet::new();
     let mut out = IdentityRepair::default();
-    for person in lib.list_people()? {
-        let Ok(mut vps) = lib.load_voiceprints(&person.id) else {
-            continue;
+    let candidates: Vec<_> = if let Some(targets) = approved {
+        targets
+            .iter()
+            .map(|target| (target.person.clone(), Some(target.revision.as_str())))
+            .collect()
+    } else {
+        lib.list_people()?
+            .into_iter()
+            .map(|person| (person.id, None))
+            .collect()
+    };
+    for (person, expected) in candidates {
+        let profile = expected.and_then(|_| lib.load_person(&person).ok());
+        let changed = || Error::IdentityRepairPreviewChanged {
+            person_id: person.clone(),
+            person_name: profile.as_ref().and_then(|profile| {
+                let name = profile.name.trim();
+                if name.is_empty() {
+                    profile.is_self.then(|| "Me".to_owned())
+                } else {
+                    Some(name.to_owned())
+                }
+            }),
         };
+        if expected.is_some() && profile.is_none() {
+            return Err(changed());
+        }
+        let mut vps = match lib.load_voiceprints(&person) {
+            Ok(vps) if vps.person_id == person => vps,
+            _ if expected.is_some() => return Err(changed()),
+            _ => continue,
+        };
+        if let Some(expected) = expected
+            && crate::confirmation::digest(&vps)? != expected
+        {
+            return Err(changed());
+        }
         let before = vps.embeddings.len();
         vps.embeddings.retain(|vp| {
             let bad = unusable_sample(vp).is_some();
@@ -2233,14 +3162,14 @@ pub fn repair_identity(tx: &mut WriteTx<'_>) -> Result<IdentityRepair> {
         });
         if vps.embeddings.len() != before {
             out.samples_removed += before - vps.embeddings.len();
-            out.people.push(person.id);
+            out.people.push(person);
             edits.push(vps);
         }
     }
     if edits.is_empty() {
         return Ok(out);
     }
-    out.learning = learning::request_all(tx, models)?;
+    out.learning = learning::request_all_with_search(tx, models, search_confirmation)?;
     for vps in &edits {
         tx.save_voiceprints(vps)?;
     }
@@ -2283,15 +3212,53 @@ pub fn set_action_status(
     action_id: &str,
     status: schema::ActionStatus,
 ) -> Result<schema::Action> {
+    write_action_status(tx, index, meeting_id, action_id, status, None)
+}
+
+/// Restores a previously saved status and its provenance. The caller is
+/// responsible for checking that the action still matches the edit to undo
+/// under the same writer lock.
+pub fn restore_action_status(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    action_id: &str,
+    status: schema::ActionStatus,
+    source: schema::StatusSource,
+    updated_at: Option<DateTime<FixedOffset>>,
+) -> Result<schema::Action> {
+    write_action_status(
+        tx,
+        index,
+        meeting_id,
+        action_id,
+        status,
+        Some((source, updated_at)),
+    )
+}
+
+fn write_action_status(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    action_id: &str,
+    status: schema::ActionStatus,
+    restore: Option<(schema::StatusSource, Option<DateTime<FixedOffset>>)>,
+) -> Result<schema::Action> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
     let (enrichment, i) = find_action(&mut meeting, action_id)?;
     let action = &mut enrichment.actions[i];
-    if action.status == status && action.status_source == schema::StatusSource::User {
+    if restore.is_none()
+        && action.status == status
+        && action.status_source == schema::StatusSource::User
+    {
         return Ok(action.clone());
     }
+    let (source, updated_at) =
+        restore.unwrap_or_else(|| (schema::StatusSource::User, Some(schema::now())));
     action.status = status;
-    action.status_source = schema::StatusSource::User;
-    action.status_updated_at = Some(schema::now());
+    action.status_source = source;
+    action.status_updated_at = updated_at;
     let updated = action.clone();
     save_and_index(tx, index, &mut meeting)?;
     Ok(updated)
@@ -2316,9 +3283,8 @@ fn find_action<'a>(
     )))
 }
 
-/// Restores a missing reference after the caller verifies its source hashes
-/// outside the library lock. The complete recording snapshot must still match,
-/// so a concurrent reprocess or recording edit cannot be overwritten.
+/// Restores a missing recording after the caller verifies its audio. The full
+/// snapshot must still match, including when a caller verifies outside the lock.
 pub fn restore_recording_available(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -2403,6 +3369,22 @@ pub fn expected_recording_path(lib: &Library, meeting: &Meeting) -> Result<Optio
     } else {
         Ok(Some(lib.meeting_dir(&meeting.id)?.join(&recording.path)))
     }
+}
+
+/// Checks that all files needed to retry transcription are still available.
+/// This probe leaves the saved meeting unchanged.
+pub fn recording_available(lib: &Library, meeting: &Meeting) -> bool {
+    meeting.recording.as_ref().is_some_and(|recording| {
+        recording.state == RecordingState::Available
+            && if recording.sources.is_empty() {
+                lib.meeting_audio_path(meeting)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file())
+            } else {
+                recording.sources.iter().all(|source| source.path.is_file())
+            }
+    })
 }
 
 pub fn recording_path(lib: &Library, meeting: &Meeting) -> Result<Option<PathBuf>> {
@@ -2745,7 +3727,9 @@ pub fn migrate_sample_speakers(
         });
         if dirty {
             for model in relearn {
-                learning::request(tx, &model, Some(&meeting.id))?;
+                // Resolution and grouping can still change this analysis.
+                // Sweep after the sample change without prioritizing it.
+                learning::request(tx, &model, None)?;
             }
             tx.save_voiceprints(&vps)?;
         }
@@ -2867,6 +3851,10 @@ struct HintKeys {
     is_self: bool,
     emails: BTreeSet<String>,
     names: BTreeSet<String>,
+    /// [`key_digest`]s of e-mails and names an earlier forget kept for its
+    /// unfinished scrub ([`SCRUB_PENDING`]): matched like `emails` and
+    /// `names` once the profile that held their text is gone.
+    digests: BTreeSet<String>,
 }
 
 impl HintKeys {
@@ -2876,6 +3864,7 @@ impl HintKeys {
             is_self: false,
             emails: BTreeSet::new(),
             names: BTreeSet::new(),
+            digests: BTreeSet::new(),
         };
         if let Some(p) = person {
             keys.is_self = p.is_self;
@@ -2889,6 +3878,39 @@ impl HintKeys {
         keys
     }
 
+    fn tombstone_digests(&self) -> BTreeSet<String> {
+        self.emails
+            .iter()
+            .chain(&self.names)
+            .map(|k| key_digest(k))
+            .chain(
+                self.names
+                    .iter()
+                    .map(|name| names::folded_name(name))
+                    .filter(|name| !name.is_empty())
+                    .map(|name| key_digest(&name)),
+            )
+            .chain(self.digests.iter().cloned())
+            .collect()
+    }
+
+    /// The [`SCRUB_PENDING`] list of these keys, with no identity text.
+    fn scrub_list(&self) -> String {
+        let mut items: Vec<String> = self.tombstone_digests().into_iter().collect();
+        if self.is_self {
+            items.push("self".to_owned());
+        }
+        items.join(",")
+    }
+
+    /// Whether `text` (an e-mail or name, folded) is one of the person's,
+    /// by its text or by the digest an earlier forget kept.
+    fn known(&self, text: &str, set: &BTreeSet<String>) -> bool {
+        let text = fold(text);
+        set.contains(&text)
+            || (!self.digests.is_empty() && self.digests.contains(&key_digest(&text)))
+    }
+
     /// A person key (`person_key` / `key`): plain or prefixed `email:` /
     /// `name:`, or `self`.
     fn key_matches(&self, key: &str) -> bool {
@@ -2897,12 +3919,12 @@ impl HintKeys {
             return true;
         }
         if let Some(e) = key.strip_prefix("email:") {
-            return self.emails.contains(e.trim());
+            return self.known(e, &self.emails);
         }
         if let Some(n) = key.strip_prefix("name:") {
-            return self.names.contains(n.trim());
+            return self.known(n, &self.names);
         }
-        self.emails.contains(&key) || self.names.contains(&key)
+        self.known(&key, &self.emails) || self.known(&key, &self.names)
     }
 
     fn entry_matches(&self, entry: &serde_json::Map<String, Value>) -> bool {
@@ -2920,8 +3942,8 @@ impl HintKeys {
             return true;
         }
         match str_field(entry, "email") {
-            Some(e) => self.emails.contains(&fold(e)),
-            None => str_field(entry, "name").is_some_and(|n| self.names.contains(&fold(n))),
+            Some(e) => self.known(e, &self.emails),
+            None => str_field(entry, "name").is_some_and(|n| self.known(n, &self.names)),
         }
     }
 }
@@ -2930,38 +3952,94 @@ fn str_field<'a>(entry: &'a serde_json::Map<String, Value>, key: &str) -> Option
     entry.get(key).and_then(Value::as_str)
 }
 
-/// Removes the person's entries from every `.queue/*/hints.json`: array
-/// elements that are objects identifying them (person ID, person key, e-mail,
-/// name or `is_self`), then elements whose `majority_key` names a removed
-/// key. Unknown fields are kept. Returns the number of elements removed.
-fn scrub_hints(root: &Path, keys: &HintKeys) -> Result<usize> {
-    let queue = root.join(paths::QUEUE_DIR);
-    let entries = match fs::read_dir(&queue) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Error::io_at(&queue, e)),
+/// Removes the person's entries from every `.queue/<job>/hints.json`:
+/// array elements that are objects identifying them (person ID, person
+/// key, e-mail, name or `is_self`), then elements whose `majority_key`
+/// names a removed key. Unknown fields are kept. Returns the number of
+/// elements removed. A hint file (or the queue folder) that cannot be read
+/// or rewritten is never skipped as if it held nothing: it is added to
+/// `unscrubbed` (identifiers and error codes only) and the others are still
+/// scrubbed.
+fn scrub_hints(root: &Path, keys: &HintKeys, unscrubbed: &mut Vec<String>) -> usize {
+    let (queue, entries) = match crate::queue::Queue::open_existing(root).and_then(|queue| {
+        queue
+            .map(|queue| {
+                Ok((
+                    queue,
+                    crate::cleanup::entries(&root.join(paths::QUEUE_DIR))?,
+                ))
+            })
+            .transpose()
+    }) {
+        Ok(Some(queue_and_entries)) => queue_and_entries,
+        Ok(None) => return 0,
+        Err(e) => {
+            unscrubbed.push(format!("job queue: {}", e.code()));
+            return 0;
+        }
     };
     let mut total = 0;
     for entry in entries {
-        let path = entry
-            .map_err(|e| Error::io_at(&queue, e))?
-            .path()
-            .join(HINTS_JSON);
-        if !path.is_file() {
+        let name = entry.file_name();
+        // Only job folders hold hints.
+        let Some(Ok(id)) = name.to_str().map(crate::queue::JobId::parse) else {
             continue;
-        }
-        let mut value: Value = fsutil::read_json(&path)?;
-        let mut dropped_keys = BTreeSet::new();
-        let mut n = scrub_value(&mut value, keys, &mut dropped_keys);
-        if !dropped_keys.is_empty() {
-            n += drop_majority(&mut value, &dropped_keys);
-        }
-        if n > 0 {
-            fsutil::write_json_atomic(&path, &value)?;
-            total += n;
+        };
+        let path = entry.path().join(HINTS_JSON);
+        let scrubbed = (|| -> Result<usize> {
+            let file_type = entry
+                .file_type()
+                .map_err(|e| Error::io_at(&entry.path(), e))?;
+            // inspected: the entry's own type
+            if !file_type.is_dir() {
+                return Ok(0);
+            }
+            let Some((bytes, before)) = queue.read_metadata(&id, HINTS_JSON)? else {
+                return Ok(0);
+            };
+            if queue.get(&id)?.kind != crate::queue::MANIFEST_KIND {
+                return Err(crate::ledger::write_conflict(&path));
+            }
+            let mut value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Schema(format!("{}: {e}", path.display())))?;
+            if value["schema_version"].as_u64() != Some(u64::from(HINTS_SCHEMA_VERSION))
+                || !value["meeting_id"]
+                    .as_str()
+                    .is_some_and(|id| MeetingId::parse(id).is_ok())
+                || ["people", "speakers"]
+                    .iter()
+                    .any(|field| value.get(field).is_some_and(|rows| !rows.is_array()))
+            {
+                return Err(Error::Schema(format!(
+                    "{} is not a hints checkpoint",
+                    path.display()
+                )));
+            }
+            let mut dropped_keys = BTreeSet::new();
+            let mut n = 0;
+            for field in ["people", "speakers"] {
+                if let Some(rows) = value.get_mut(field) {
+                    n += scrub_value(rows, keys, &mut dropped_keys);
+                }
+            }
+            if let Some(rows) = value.get_mut("speakers") {
+                n += drop_majority(rows, &dropped_keys);
+            }
+            if n > 0 {
+                let rewritten = fsutil::json_bytes(&path, &value)?;
+                queue.rewrite_metadata(&id, HINTS_JSON, &before, &rewritten)?;
+            }
+            Ok(n)
+        })();
+        match scrubbed {
+            Ok(n) => total += n,
+            Err(e) => {
+                tracing::warn!(job = %id, code = e.code(), "hints not scrubbed of a forgotten person");
+                unscrubbed.push(format!("hints of job {id}: {}", e.code()));
+            }
         }
     }
-    Ok(total)
+    total
 }
 
 fn scrub_value(v: &mut Value, keys: &HintKeys, dropped: &mut BTreeSet<String>) -> usize {

@@ -1,7 +1,7 @@
 //! The app's assets: the BroScribe brand files (`assets/brand/`, generated
 //! by `examples/render_brand.rs` from the design system's sources) compiled
-//! in, then gpui-kit's default assets (gpui-component's Lucide icons) for
-//! everything else. GPUI loads them by path through `svg()` and `img()`.
+//! in alongside the app's selected Lucide icons. GPUI loads them by path,
+//! falling back to gpui-kit's default assets.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -90,9 +90,40 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
-gpui::assets::icon_assets!(ShellIcons, [Users, Menu, Bookmark, StickyNote, TagPlus]);
+gpui::assets::icon_assets!(
+    AppIcons,
+    [
+        Users,
+        Menu,
+        Bookmark,
+        StickyNote,
+        TagPlus,
+        Tag,
+        Merge,
+        Keyboard,
+        AudioLines,
+        SlidersHorizontal,
+        Activity,
+        Calendar,
+        Pencil,
+        Import,
+        ListFilter,
+        UserPlus,
+        VolumeX,
+        ListChecks,
+        Terminal,
+        Shield,
+        Download,
+        CircleQuestionMark,
+        Clock,
+        Lock,
+        Undo,
+        Redo,
+        RotateCcw,
+        Trash
+    ]
+);
 
-/// The brand files first, then gpui-kit's assets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Assets;
 
@@ -101,7 +132,7 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = BRAND.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
-        if let Some(icon) = ShellIcons.load(path)? {
+        if let Some(icon) = AppIcons.load(path)? {
             return Ok(Some(icon));
         }
         gpui::assets::Assets.load(path)
@@ -113,7 +144,7 @@ impl AssetSource for Assets {
             .filter(|(name, _)| name.starts_with(path))
             .map(|(name, _)| SharedString::from(*name))
             .collect();
-        names.extend(ShellIcons.list(path)?);
+        names.extend(AppIcons.list(path)?);
         names.extend(gpui::assets::Assets.list(path)?);
         Ok(names)
     }
@@ -149,5 +180,71 @@ mod tests {
         // The tile's rounded corner is transparent, its middle opaque.
         assert_eq!(icon.get_pixel(0, 0)[3], 0);
         assert_eq!(icon.get_pixel(64, 64)[3], 255);
+    }
+
+    #[test]
+    fn settings_and_setup_icons_are_bundled() {
+        for path in [
+            "icons/audio-lines.svg",
+            "icons/list-checks.svg",
+            "icons/terminal.svg",
+            "icons/shield.svg",
+            "icons/download.svg",
+            "icons/circle-question-mark.svg",
+            "icons/clock.svg",
+            "icons/lock.svg",
+        ] {
+            assert!(Assets.load(path).unwrap().is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn all_app_icon_references_resolve() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::Path;
+
+        fn references(dir: &Path, names: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    references(&path, names);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(path).unwrap();
+                    // The app qualifies both the component and the full catalog
+                    // variants with the same type name. Both use the same paths.
+                    for rest in source.split("IconName::").skip(1) {
+                        let variant = rest
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or_default();
+                        if variant.starts_with(|c: char| c.is_ascii_uppercase()) && variant != "ALL"
+                        {
+                            names.insert(variant.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut names = BTreeSet::new();
+        references(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
+            &mut names,
+        );
+        assert!(names.len() > 5, "no app icons found");
+        let catalog: BTreeMap<_, _> = gpui::assets::IconName::ALL
+            .iter()
+            .map(|icon| (format!("{icon:?}"), icon.path()))
+            .collect();
+        let missing: Vec<_> = names
+            .into_iter()
+            .filter(|name| {
+                catalog
+                    .get(name)
+                    .and_then(|path| Assets.load(path).ok().flatten())
+                    .is_none()
+            })
+            .collect();
+        assert!(missing.is_empty(), "missing app icons: {missing:?}");
     }
 }

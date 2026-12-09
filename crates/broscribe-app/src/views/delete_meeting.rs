@@ -7,10 +7,9 @@
 //!   jobs) and what stays (people, original files outside the library,
 //!   exports). A recording moved into the library is the user's only copy:
 //!   that gets an explicit warning.
-//! - Only "Delete permanently" runs `delete <id> --yes --json`. Both run as a
-//!   CLI child on the background executor: no deletion code runs in the GUI
-//!   process, and the meeting ID is the only argument.
-//! - Cancel, or closing the host, changes nothing.
+//! - Confirmation runs `delete <id> --yes` or the displayed request's
+//!   fenced `cleanup dismiss --from-other-profile` as a CLI child.
+//! - Cancel, or closing the host, leaves the meeting intact.
 
 use std::ffi::OsString;
 
@@ -20,17 +19,38 @@ use gpui::{AnyWindowHandle, App, Context, Entity, EventEmitter, FocusHandle, Win
 use serde_json::Value;
 
 use crate::jobs::{ChildKind, CliError, failure_text};
-use crate::state::AppState;
+use crate::state::{AppEvent, AppState};
 use crate::ui::kit::{self, StatusKind};
 
 /// `delete <id> --dry-run` or `delete <id> --yes` (the runner adds
 /// `--library <lib> --json`).
 pub fn delete_args(meeting_id: &MeetingId, confirmed: bool) -> Vec<OsString> {
-    vec![
+    let mut args = vec![
         "delete".into(),
         meeting_id.as_str().into(),
         if confirmed { "--yes" } else { "--dry-run" }.into(),
-    ]
+    ];
+    if !confirmed {
+        args.push("--record-refusal".into());
+    }
+    args
+}
+
+pub(super) fn show_meeting_folder(state: &Entity<AppState>, id: &MeetingId, cx: &mut App) {
+    let lib = state.read(cx).library().clone();
+    let id = id.clone();
+    let folder = cx.background_executor().spawn(async move {
+        broscribe_core::lifecycle::meeting_folder(&lib, &id)
+            .ok()
+            .flatten()
+            .map(|(dir, _)| dir)
+    });
+    cx.spawn(async move |cx| {
+        if let Some(dir) = folder.await {
+            cx.update(|cx| super::export::reveal_file(&dir, cx));
+        }
+    })
+    .detach();
 }
 
 fn count(report: &Value, key: &str) -> u64 {
@@ -48,11 +68,14 @@ pub struct DeletePlan {
     pub changes: Vec<String>,
     pub stays: Vec<String>,
     pub warning: Option<String>,
+    details: Option<String>,
+    token: Option<String>,
+    changed: bool,
 }
 
 fn delete_plan(report: &Value) -> DeletePlan {
     let mut goes = vec![
-        "Removes the transcript, summary, decisions, action items, template results and search entries of this meeting."
+        "Removes this meeting’s transcript, summary, decisions, action items, template results, bookmarks, notes and search entries."
             .to_owned(),
     ];
     let audio = listed(report, "owned_audio") as u64;
@@ -75,14 +98,15 @@ fn delete_plan(report: &Value) -> DeletePlan {
         }
     }
 
-    let mut changes = Vec::new();
     let jobs = count(report, "jobs_cancelled");
     if jobs > 0 {
-        changes.push(format!(
-            "Cancels {} for this meeting.",
-            crate::ui::format::count(jobs, "waiting job", "waiting jobs")
+        goes.push(format!(
+            "Removes {} and {} files.",
+            crate::ui::format::count(jobs, "background job record", "background job records"),
+            if jobs == 1 { "its" } else { "their" },
         ));
     }
+    let mut changes = Vec::new();
     let people = count(report, "people_affected");
     if people > 0 {
         changes.push(format!(
@@ -96,9 +120,14 @@ fn delete_plan(report: &Value) -> DeletePlan {
         "Files you exported stay where you saved them.".to_owned(),
     ];
     let kept = listed(report, "referenced_originals_kept") as u64;
-    if kept > 0 {
+    let left = super::removal_result::LeftInPlace::preview(report);
+    if let Some(left) = &left
+        && !left.words.is_empty()
+    {
+        stays.push(left.words.clone());
+    } else if kept > 0 {
         stays.push(format!(
-            "Keeps {} outside the library: BroScribe only referenced them.",
+            "Keeps {} that BroScribe only referenced.",
             crate::ui::format::count(kept, "original file", "original files")
         ));
     }
@@ -110,22 +139,77 @@ fn delete_plan(report: &Value) -> DeletePlan {
         warning: (report["moved_original"] == true).then(|| {
             "This recording is your only copy. It was moved into the library at import, so deleting the meeting deletes it for good.".to_owned()
         }),
+        details: left.map(|left| left.details),
+        token: report["preview_confirmation"].as_str().map(str::to_owned),
+        changed: report["preview_changed"] == true,
     }
 }
 
 /// What a finished `--yes` report tells the user.
 pub fn deleted_text(report: &Value) -> String {
-    match report["state"].as_str() {
-        Some("cleanup_pending") => format!(
-            "Meeting deleted. {} couldn't be removed yet; BroScribe retries the cleanup.",
-            crate::ui::format::count(
-                listed(report, "cleanup_failures") as u64,
-                "leftover file",
-                "leftover files"
-            )
+    let lead = if report["files_removed"] == 0 && report["pending"]["untouched"] == true {
+        "Nothing was deleted."
+    } else {
+        "The meeting isn’t fully deleted."
+    };
+    match pending_words(report) {
+        Some(words) => format!("{lead} {words}"),
+        None => super::removal_result::LeftInPlace::read(report).map_or_else(
+            || "Meeting deleted.".into(),
+            |result| {
+                format!("Meeting deleted. {}", result.words)
+                    .trim_end()
+                    .to_owned()
+            },
         ),
-        _ => "Meeting deleted.".to_owned(),
     }
+}
+
+/// What keeps a plan or deletion pending, in plain words with the one
+/// instruction (never a path: those are behind Copy details).
+fn pending_words(report: &Value) -> Option<String> {
+    if let Some(wait) = report["pending_wait"].as_str() {
+        return Some(format!("{wait} Try again when it finishes."));
+    }
+    let summary = report["pending_summary"].as_str()?;
+    let advice = report["pending"]["advice"].as_str().unwrap_or_default();
+    Some(format!("{summary} {advice}"))
+}
+
+fn deletion_started(report: &Value) -> bool {
+    report["deletion_started"] == true
+        || (report["pending"].is_object()
+            && (report["pending"]["untouched"] != true || count(report, "files_removed") > 0))
+}
+
+fn pending_phase(report: &Value) -> Option<DeletePhase> {
+    let started = deletion_started(report);
+    if let Some(args) = report["dismiss_foreign"].as_array() {
+        return Some(DeletePhase::DismissForeign {
+            legacy: report["dismiss_legacy"] == true,
+            args: args
+                .iter()
+                .map(|arg| arg.as_str().map(OsString::from))
+                .collect::<Option<_>>()?,
+            details: report["pending_details"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+        });
+    }
+    let words = pending_words(report)?;
+    let waiting = report["pending_wait"].is_string();
+    Some(DeletePhase::Pending {
+        words,
+        show_folder: report["show_folder"] == true,
+        // raw-text-allowed: copied only on explicit request.
+        details: report["pending_details"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        started,
+        waiting,
+    })
 }
 
 /// Which request of the dialog failed: the dry run that opens it, or the
@@ -145,16 +229,6 @@ pub enum DeleteStep {
 /// promises nothing.
 pub fn delete_refusal(step: DeleteStep, error: &CliError) -> String {
     match error.code.as_str() {
-        "recording_active" => "This meeting is still being recorded or saved. Use Discard in \
-                               the recording controls instead. Nothing was deleted."
-            .to_owned(),
-        "job_running" => "A job is working on this meeting (import, reprocessing, summary…). \
-                          Try again when it finishes; nothing was deleted."
-            .to_owned(),
-        "only_copy_in_flight" => "The recording is still being moved into the library, and it \
-                                  is your only copy. Try again when the import finishes; \
-                                  nothing was deleted."
-            .to_owned(),
         "library_busy" => {
             "The library is busy; try again in a moment. Nothing was deleted.".to_owned()
         }
@@ -172,12 +246,16 @@ pub fn delete_refusal(step: DeleteStep, error: &CliError) -> String {
     }
 }
 
+const NOTHING_DELETED: &str = "Nothing was deleted";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeleteEvent {
     /// The meeting is gone (`text` says whether cleanup is still pending).
     Deleted {
         meeting_id: MeetingId,
         text: String,
+        details: Option<String>,
+        folder: Option<std::path::PathBuf>,
     },
     Cancelled,
 }
@@ -187,23 +265,40 @@ pub enum DeletePhase {
     Planning,
     Planned(DeletePlan),
     Deleting,
+    Dismissing,
+    Dismissed {
+        words: String,
+        details: String,
+    },
     Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeleteRecovery {
-    CheckAgain,
-    RecordingControls,
+    DismissForeign {
+        legacy: bool,
+        args: Vec<OsString>,
+        details: String,
+    },
+    /// Its removal is (or would be) pending: what needs attention, in plain
+    /// words with the one instruction, and the items for Copy details.
+    Pending {
+        words: String,
+        details: String,
+        /// A previous commit may already have removed items.
+        started: bool,
+        waiting: bool,
+        show_folder: bool,
+    },
 }
 
 pub struct DeleteMeetingPrompt {
     state: gpui::Entity<AppState>,
     meeting_id: MeetingId,
-    title: String,
+    title: Option<String>,
     phase: DeletePhase,
     /// Bumped by every request; only the current one's answer applies.
     generation: u64,
-    recovery: Option<DeleteRecovery>,
+    can_recheck: bool,
+    interrupted: bool,
+    waiting_session: Option<String>,
+    duplicate_folder: Option<std::path::PathBuf>,
     dialog: Option<(AnyWindowHandle, FocusHandle)>,
 }
 
@@ -217,13 +312,26 @@ impl DeleteMeetingPrompt {
         title: String,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_title(state, meeting_id, Some(title), cx)
+    }
+
+    /// Without a supplied title, read the meeting record during the dry run.
+    pub(super) fn with_title(
+        state: gpui::Entity<AppState>,
+        meeting_id: MeetingId,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             state,
             meeting_id,
             title,
             phase: DeletePhase::Planning,
             generation: 0,
-            recovery: None,
+            can_recheck: false,
+            interrupted: false,
+            waiting_session: None,
+            duplicate_folder: None,
             dialog: None,
         };
         this.run(false, cx);
@@ -239,28 +347,96 @@ impl DeleteMeetingPrompt {
     }
 
     fn run(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        self.recovery = None;
+        let dismissing = confirmed && matches!(self.phase, DeletePhase::DismissForeign { .. });
+        let args = match &self.phase {
+            DeletePhase::DismissForeign { args, .. } if confirmed => args.clone(),
+            DeletePhase::Planned(plan) if confirmed => {
+                let Some(token) = &plan.token else { return };
+                let mut args = delete_args(&self.meeting_id, true);
+                args.extend(["--expect-preview".into(), token.into()]);
+                args
+            }
+            _ => delete_args(&self.meeting_id, confirmed),
+        };
+        self.can_recheck = false;
+        self.waiting_session = None;
+        self.duplicate_folder = None;
         self.generation += 1;
         let generation = self.generation;
-        self.phase = if confirmed {
+        self.phase = if dismissing {
+            DeletePhase::Dismissing
+        } else if confirmed {
             DeletePhase::Deleting
         } else {
             DeletePhase::Planning
         };
         cx.notify();
-        let cli = self.state.read(cx).cli().clone();
-        let args = delete_args(&self.meeting_id, confirmed);
-        let task = cx
-            .background_executor()
-            .spawn(async move { cli.run_blocking(&args, ChildKind::Command) });
+        let state = self.state.read(cx);
+        let cli = state.cli().clone();
+        let title_source = self
+            .title
+            .is_none()
+            .then(|| (state.library().clone(), self.meeting_id.clone()));
+        let task = cx.background_executor().spawn(async move {
+            let title = title_source
+                .and_then(|(library, id)| library.load_meeting(&id).ok())
+                .as_ref()
+                .map(super::meeting::shown_title);
+            (title, cli.run_blocking(&args, ChildKind::Command))
+        });
         cx.spawn(async move |this, cx| {
-            let result: Result<Value, CliError> = task.await;
+            let (title, result) = task.await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
+                if !confirmed && result.is_ok() {
+                    this.state
+                        .update(cx, |state, cx| state.refresh_activity(cx));
+                }
+                if let Some(title) = title {
+                    this.title = Some(title);
+                }
+                this.interrupted |= result.as_ref().is_ok_and(deletion_started);
                 match result {
-                    Ok(report) if confirmed => {
+                    Ok(report) if dismissing && report["state"] != "dismissed" => {
+                        this.phase = DeletePhase::Failed(
+                            "Couldn't confirm the request was dismissed. Check Activity.".into(),
+                        );
+                    }
+                    Err(e) if dismissing => {
+                        this.phase = DeletePhase::Failed(failure_text(
+                            "Couldn't dismiss the request.",
+                            &e.user_text(),
+                            "",
+                        ));
+                    }
+                    Ok(report)
+                        if dismissing
+                            && let Some(details) = super::activity::dismissal_details(&report) =>
+                    {
+                        this.phase = DeletePhase::Dismissed {
+                            words: super::activity::cleanup_feedback(&report).1,
+                            details,
+                        };
+                        this.state.update(cx, |state, cx| state.refresh_all(cx));
+                    }
+                    Ok(report) if let Some(phase) = pending_phase(&report) => {
+                        this.can_recheck = matches!(phase, DeletePhase::Pending { .. });
+                        this.duplicate_folder = report["duplicate_folder"].as_str().map(Into::into);
+                        this.waiting_session = report["pending_recording_session"]
+                            .as_str()
+                            .map(str::to_owned);
+                        this.phase = phase;
+                        if confirmed {
+                            this.state.update(cx, |state, cx| state.refresh_all(cx));
+                        }
+                    }
+                    Ok(report)
+                        if confirmed
+                            && (dismissing || report["state"] == "deleted")
+                            && report["preview_changed"] != true =>
+                    {
                         let text = deleted_text(&report);
                         if let Some((window, opener)) = this.dialog.take() {
                             let _ = window.update(cx, |_, window, cx| {
@@ -268,12 +444,21 @@ impl DeleteMeetingPrompt {
                                 opener.focus(window, cx);
                             });
                         }
+                        if dismissing {
+                            this.state.update(cx, |state, cx| state.refresh_all(cx));
+                            cx.emit(DeleteEvent::Cancelled);
+                            return;
+                        }
                         let cleanup = listed(&report, "cleanup_failures") as u64;
+                        let left = super::removal_result::LeftInPlace::read(&report);
+                        let details = left.as_ref().map(|result| result.details.clone());
+                        let folder = left.as_ref().and_then(|result| result.folder.clone());
                         this.state.update(cx, |state, cx| {
                             state.meeting_deleted(
                                 this.meeting_id.clone(),
-                                &this.title,
+                                this.title.as_deref().unwrap_or("Untitled meeting"),
                                 cleanup,
+                                left,
                                 cx,
                             );
                             state.refresh_all(cx);
@@ -281,6 +466,8 @@ impl DeleteMeetingPrompt {
                         cx.emit(DeleteEvent::Deleted {
                             meeting_id: this.meeting_id.clone(),
                             text,
+                            details,
+                            folder,
                         });
                     }
                     Ok(report) => {
@@ -292,14 +479,13 @@ impl DeleteMeetingPrompt {
                         } else {
                             DeleteStep::Preview
                         };
-                        this.recovery = match e.code.as_str() {
-                            "recording_active" => Some(DeleteRecovery::RecordingControls),
-                            "library_busy" | "job_running" | "only_copy_in_flight" => {
-                                Some(DeleteRecovery::CheckAgain)
-                            }
-                            _ => None,
+                        this.can_recheck = e.code == "library_busy";
+                        let words = if this.interrupted {
+                            e.user_text()
+                        } else {
+                            delete_refusal(step, &e)
                         };
-                        this.phase = DeletePhase::Failed(delete_refusal(step, &e));
+                        this.phase = DeletePhase::Failed(words);
                     }
                 }
                 cx.notify();
@@ -309,15 +495,18 @@ impl DeleteMeetingPrompt {
         .detach();
     }
 
-    /// "Delete permanently": only after a plan was shown.
+    /// Deletion and dismissal require confirmation.
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.phase, DeletePhase::Planned(_)) {
+        if matches!(
+            self.phase,
+            DeletePhase::Planned(_) | DeletePhase::DismissForeign { .. }
+        ) {
             self.run(true, cx);
         }
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.phase != DeletePhase::Deleting {
+        if !matches!(self.phase, DeletePhase::Deleting | DeletePhase::Dismissing) {
             self.generation += 1;
             cx.emit(DeleteEvent::Cancelled);
         }
@@ -340,29 +529,61 @@ impl DeleteMeetingPrompt {
                 model.upgrade().map(|prompt| {
                     let value = prompt.read(cx);
                     let mut spec = value.spec();
-                    if let Some(recovery) = value.recovery {
+                    if value.can_recheck {
                         let prompt = model.clone();
-                        spec.recovery = Some((
-                            kit::confirm_line(
-                                "delete-recovery",
-                                match recovery {
-                                    DeleteRecovery::CheckAgain => "Check again",
-                                    DeleteRecovery::RecordingControls => "Show recording controls",
-                                },
-                            ),
-                            std::rc::Rc::new(move |window, cx| match recovery {
-                                DeleteRecovery::CheckAgain => {
-                                    let _ = prompt.update(cx, |prompt, cx| prompt.run(false, cx));
+                        spec.recovery.push((
+                            kit::confirm_line("delete-recovery", "Try again"),
+                            std::rc::Rc::new(move |_, cx| {
+                                let _ = prompt.update(cx, |prompt, cx| prompt.run(false, cx));
+                            }),
+                        ));
+                    }
+                    if matches!(
+                        value.phase,
+                        DeletePhase::Pending {
+                            show_folder: true,
+                            ..
+                        }
+                    ) {
+                        let state = value.state.clone();
+                        let id = value.meeting_id.clone();
+                        let duplicate = value.duplicate_folder.clone();
+                        spec.recovery.push((
+                            kit::confirm_line("delete-show-folder", "Show folder"),
+                            std::rc::Rc::new(move |_, cx| {
+                                if let Some(folder) = &duplicate {
+                                    super::export::reveal_file(folder, cx);
+                                } else {
+                                    show_meeting_folder(&state, &id, cx);
                                 }
-                                DeleteRecovery::RecordingControls => {
-                                    if Self::try_cancel(&prompt, cx) {
-                                        window.close_dialog(cx);
-                                        window.dispatch_action(
-                                            Box::new(crate::menu::ShowRecordingControls),
-                                            cx,
-                                        );
+                            }),
+                        ));
+                    }
+                    if let Some(session) = value.waiting_session.as_deref()
+                        && value.can_open_session(session, cx)
+                    {
+                        let prompt = model.clone();
+                        let session = session.to_owned();
+                        spec.recovery.push((
+                            kit::confirm_line("delete-session-controls", "Open recording controls"),
+                            std::rc::Rc::new(move |window, cx| {
+                                let _ = prompt.update(cx, |prompt, cx| {
+                                    if prompt.waiting_session.as_deref() != Some(&session) {
+                                        return;
                                     }
-                                }
+                                    if !prompt.can_open_session(&session, cx) {
+                                        prompt.run(false, cx);
+                                        return;
+                                    }
+                                    window.close_dialog(cx);
+                                    if let Some((_, opener)) = prompt.dialog.take() {
+                                        opener.focus(window, cx);
+                                    }
+                                    prompt.cancel(cx);
+                                    prompt.state.update(cx, |_, cx| {
+                                        cx.emit(AppEvent::OpenRecordingSession(session.clone()));
+                                    });
+                                });
                             }),
                         ));
                     }
@@ -377,10 +598,17 @@ impl DeleteMeetingPrompt {
         );
     }
 
+    fn can_open_session(&self, session: &str, cx: &App) -> bool {
+        self.state
+            .read(cx)
+            .daemon()
+            .is_some_and(|daemon| daemon.read(cx).can_show_recording_session(session))
+    }
+
     fn try_cancel(prompt: &gpui::WeakEntity<Self>, cx: &mut App) -> bool {
         prompt
             .update(cx, |this, cx| {
-                if this.phase == DeletePhase::Deleting {
+                if matches!(this.phase, DeletePhase::Deleting | DeletePhase::Dismissing) {
                     return false;
                 }
                 this.cancel(cx);
@@ -392,17 +620,23 @@ impl DeleteMeetingPrompt {
     fn spec(&self) -> kit::ConfirmSpec {
         use kit::confirm_line as line;
 
+        let title = self.title.as_deref();
+        let heading = title.map_or_else(
+            || "Delete meeting permanently?".to_owned(),
+            |title| format!("Delete “{title}” permanently?"),
+        );
         let mut spec = kit::ConfirmSpec::new(
-            line(
-                "delete-meeting-title",
-                format!("Delete “{}” permanently?", self.title),
-            ),
+            line("delete-meeting-title", heading),
             "delete-meeting",
             "delete-meeting-footer",
             "delete-meeting-cancel",
             line("delete-meeting-confirm", "Delete meeting"),
         );
+        if self.interrupted {
+            spec.title.1 = "The meeting isn’t fully deleted".into();
+        }
         spec.action_enabled = false;
+        spec.irreversible = matches!(&self.phase, DeletePhase::Planned(_) | DeletePhase::Deleting);
         match &self.phase {
             DeletePhase::Planning => {
                 spec.status = Some((
@@ -418,7 +652,16 @@ impl DeleteMeetingPrompt {
                 ));
             }
             DeletePhase::Planned(plan) => {
-                spec.action_enabled = true;
+                spec.action_enabled = plan.token.is_some();
+                if plan.changed {
+                    spec.status = Some((
+                        line(
+                            "delete-status",
+                            "The deletion plan changed. Review it before confirming again.",
+                        ),
+                        StatusKind::Pending,
+                    ));
+                }
                 spec.warning = plan
                     .warning
                     .clone()
@@ -437,9 +680,85 @@ impl DeleteMeetingPrompt {
                 spec.goes = lines(&plan.goes);
                 spec.changes = lines(&plan.changes);
                 spec.stays = lines(&plan.stays);
+                spec.copy_details = plan.details.clone().map(Into::into);
             }
-            DeletePhase::Failed(text) => {
-                spec.status = Some((line("delete-error", text.clone()), StatusKind::Failed));
+            DeletePhase::DismissForeign {
+                details, legacy, ..
+            } => {
+                let target = broscribe_core::cleanup::Target::Meeting(self.meeting_id.clone());
+                spec.title.1 = super::activity::dismissal_title(&target, title).into();
+                let (action, explanation) = if *legacy {
+                    (
+                        super::activity::DISMISS_LEGACY,
+                        "Dismissing this request deletes nothing.".into(),
+                    )
+                } else {
+                    use broscribe_core::cleanup::{DISMISS_ONLY, OTHER_PROFILE};
+                    (
+                        super::activity::DISMISS_FOREIGN,
+                        format!("{OTHER_PROFILE} {DISMISS_ONLY}"),
+                    )
+                };
+                spec.action = line("delete-meeting-confirm", action);
+                spec.action_enabled = true;
+                spec.primary_action = true;
+                if self.interrupted {
+                    spec.warning = Some(line(
+                        "delete-dismiss-interrupted",
+                        "The meeting isn’t fully deleted.",
+                    ));
+                    spec.changes.extend(
+                        target
+                            .dismissal_consequence(true)
+                            .map(|words| line("delete-dismiss-leftovers", words)),
+                    );
+                }
+                spec.caveat = Some(line("delete-dismiss-explanation", explanation));
+                spec.copy_details = Some(details.clone().into());
+            }
+            DeletePhase::Dismissing => {
+                spec.title.1 = "Dismissing request…".into();
+                spec.action_visible = false;
+                spec.cancel_enabled = false;
+            }
+            DeletePhase::Dismissed { words, details } => {
+                spec.title.1 = "Removal request dismissed".into();
+                spec.status = Some((line("delete-dismissed", words.clone()), StatusKind::Done));
+                spec.copy_details = Some(details.clone().into());
+                spec.action_visible = false;
+            }
+            DeletePhase::Failed(message) => {
+                spec.status = Some((line("delete-error", message.clone()), StatusKind::Failed));
+            }
+            DeletePhase::Pending {
+                words,
+                details,
+                started,
+                waiting,
+                ..
+            } => {
+                spec.status_wait_clock = false;
+                spec.title.1 = if *started || self.interrupted {
+                    "The meeting isn’t fully deleted".into()
+                } else {
+                    NOTHING_DELETED.into()
+                };
+                let lead = if *started || self.interrupted {
+                    "BroScribe couldn’t finish deleting"
+                } else {
+                    "BroScribe can’t delete"
+                };
+                let subject =
+                    title.map_or_else(|| "the meeting".to_owned(), |title| format!("“{title}”"));
+                spec.status = Some((
+                    line("delete-error", format!("{lead} {subject} yet. {words}")),
+                    if *waiting {
+                        StatusKind::Pending
+                    } else {
+                        StatusKind::Failed
+                    },
+                ));
+                spec.copy_details = Some(details.clone().into());
             }
         }
         spec
@@ -452,23 +771,177 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn plan_lists_scope_and_warns_about_a_moved_only_copy() {
+    fn r58_delete_words_match_primary_and_staged_audio_dispositions() {
+        let mut report = json!({
+            "owned_audio": ["synthetic/audio.m4a"],
+            "legacy_recording_kept": null,
+            "left_in_place": [
+                {"path": "/synthetic/job", "reason": "legacy_job"},
+                {"path": "/synthetic/job/audio.wav", "reason": "legacy_staged_audio"}
+            ],
+        });
+        let preview = delete_plan(&report);
+        assert!(
+            preview
+                .goes
+                .join(" ")
+                .contains("Removes 1 stored recording file.")
+        );
+        assert!(
+            preview
+                .stays
+                .join(" ")
+                .contains("Staged audio file “audio.wav”")
+        );
+        let result = super::super::removal_result::LeftInPlace::read(&report).unwrap();
+        assert!(
+            result.words.contains("were left in place") && result.words.contains("Staged audio")
+        );
+        assert_eq!(result.folder, Some("/synthetic/job".into()));
+
+        report["owned_audio"] = json!([]);
+        report["left_in_place"].as_array_mut().unwrap().pop();
+        let preview = delete_plan(&report);
+        assert_eq!(preview.stays.len(), 2);
+        assert!(preview.details.unwrap().contains("/synthetic/job"));
+        assert_eq!(deleted_text(&report), "Meeting deleted.");
+        assert!(
+            super::super::removal_result::LeftInPlace::read(&report)
+                .unwrap()
+                .folder
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r43_meeting_preview_and_result_name_retained_items_in_the_correct_tense() {
+        let report = json!({
+            "left_in_place": [
+                {"path": "/private/meeting/notes.txt", "reason": "unlisted"},
+                {"path": "/private/meeting", "reason": "not_empty"}
+            ],
+            "left_in_place_details": "/private/meeting/notes.txt — BroScribe has no record of creating it here\n/private/meeting — the folder isn’t empty"
+        });
+        let words = deleted_text(&report);
+        assert!(
+            words.contains("notes.txt") && words.contains("left in place"),
+            "{words}"
+        );
+        assert!(
+            words.contains("meeting folder") && words.contains("isn’t empty"),
+            "{words}"
+        );
+        assert!(!words.contains("/private"), "{words}");
+        let preview = delete_plan(&report).stays.join(" ");
+        assert!(preview.contains("will be left in place"), "{preview}");
+        assert!(!preview.contains("were left in place"), "{preview}");
+        let details = crate::views::removal_result::LeftInPlace::read(&report)
+            .unwrap()
+            .details;
+        assert_eq!(details, report["left_in_place_details"]);
+    }
+
+    #[test]
+    fn r49_playback_copy_starts_its_sentence_in_uppercase() {
+        let report = json!({
+            "left_in_place": [
+                {"path": "/private/cache/playback/2026-12-05-1255-abcdef01.wav", "reason": "changed"}
+            ]
+        });
+        let words = super::super::removal_result::LeftInPlace::read(&report)
+            .unwrap()
+            .words;
+        assert_eq!(
+            words,
+            "These items were left in place. The playback copy (changed since BroScribe created it)."
+        );
+    }
+
+    #[test]
+    fn r47_readable_playback_receipts_keep_filenames_in_copy_details() {
+        let hash = "ab".repeat(32);
+        let old = format!("/private/cache/playback/{hash}.wav");
+        let alternate = format!("/private/cache/playback/{hash}.{}.wav", "cd".repeat(16));
+        let new = "/private/cache/playback/2026-12-05-1255-abcdef01-2.wav";
+        let report = json!({
+            "left_in_place": [
+                {"path": old, "reason": "unlisted"},
+                {"path": alternate, "reason": "changed"},
+                {"path": new, "reason": "shared"}
+            ]
+        });
+        let result = super::super::removal_result::LeftInPlace::read(&report).unwrap();
+        for words in [deleted_text(&report), delete_plan(&report).stays.join(" ")] {
+            assert!(
+                words.contains("An older playback copy of this meeting"),
+                "{words}"
+            );
+            assert!(words.contains("the playback copy"), "{words}");
+            assert!(
+                !words.contains(&hash) && !words.contains("abcdef01"),
+                "{words}"
+            );
+        }
+        for path in [old.as_str(), alternate.as_str(), new] {
+            assert!(result.details.contains(path));
+        }
+    }
+
+    #[test]
+    fn r27_order_legacy_preview_reports_interrupted_deletion() {
+        let report = json!({
+            "dry_run": true, "files_removed": 0, "pending_summary": "1 item was listed by an earlier removal.",
+            "pending": {"untouched": false}
+        });
+        assert!(matches!(
+            pending_phase(&report),
+            Some(DeletePhase::Pending {
+                started: true,
+                waiting: false,
+                show_folder: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn r27_order_wait_does_not_hide_interrupted_deletion() {
+        let report = json!({
+            "files_removed": 0, "pending_wait": "Waiting for the job to finish.",
+            "pending": {"untouched": false}
+        });
+        assert!(matches!(
+            pending_phase(&report),
+            Some(DeletePhase::Pending {
+                started: true,
+                waiting: true,
+                show_folder: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn r31_plan_lists_scope_and_warns_about_a_moved_only_copy() {
         let report = json!({
             "meeting_id": "m-synthetic", "dry_run": true,
             "owned_audio": ["m-synthetic/audio.m4a"],
             "referenced_originals_kept": ["/synthetic/original.wav", "/synthetic/second.wav"],
             "moved_original": true, "voice_samples": 3, "people_affected": 2,
-            "playback_caches": 1, "jobs_cancelled": 0, "state": "planned",
+            "playback_caches": 1, "jobs_cancelled": 2, "state": "planned",
             "cleanup_failures": []
         });
         let plan = delete_plan(&report);
         let goes = plan.goes.join("\n");
+        assert!(goes.contains("bookmarks, notes"), "{goes}");
         assert!(goes.contains("Removes 1 stored recording file."));
         assert!(goes.contains("Removes 3 voice samples learned from this meeting."));
         assert!(goes.contains("Removes 1 playback cache file."));
+        // The dry-run count includes both the queued and failed job folders.
+        assert!(goes.contains("Removes 2 background job records and their files."));
         assert_eq!(plan.changes, ["Rechecks the voices of 2 people."]);
         let stays = plan.stays.join("\n");
-        assert!(stays.contains("Keeps 2 original files outside the library"));
+        assert!(stays.contains("Keeps 2 original files that BroScribe only referenced"));
         assert!(stays.contains("Files you exported stay"));
         assert!(plan.warning.unwrap().contains("your only copy"));
 
@@ -479,7 +952,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delete_meeting_dialog_keeps_its_consequences_and_opener(cx: &mut gpui::TestAppContext) {
+    fn r26_delete_meeting_warns_only_when_ready_or_deleting(cx: &mut gpui::TestAppContext) {
         use crate::ui::kit::dialog_gate::{Expected, cancel_both_ways, click};
         use gpui::component::{
             Root,
@@ -509,31 +982,50 @@ mod tests {
         }
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = crate::views::person_picker::fixtures::state_with_cli(
-            cx,
-            dir.path(),
-            dir.path().join("unused-cli"),
+        let report = json!({
+            "state": "cleanup_pending",
+            "pending": {"untouched": true},
+            "pending_wait": "Waiting for the recording to finish.",
+            "pending_recording": true,
+            "pending_recording_session": "synthetic-stopped",
+            "pending_details": "Synthetic journal",
+        });
+        let cli = crate::test_support::write_cli(
+            &dir.path().join("delete-cli"),
+            &format!("echo '{report}'"),
+            &format!(
+                "fx_echo {}",
+                crate::test_support::ps_str(&report.to_string())
+            ),
         );
+        let (state, _, _) =
+            crate::views::person_picker::fixtures::state_with_cli(cx, dir.path(), cli);
         let prompt = cx.new(|_| DeleteMeetingPrompt {
             state,
             meeting_id: MeetingId::random(),
-            title: "Synthetic sync".into(),
+            title: Some("Synthetic sync".into()),
             phase: DeletePhase::Planned(delete_plan(&json!({
-                "owned_audio": ["synthetic.wav"], "jobs_cancelled": 1, "moved_original": true
+                "owned_audio": ["synthetic.wav"], "jobs_cancelled": 2, "people_affected": 1,
+                "moved_original": true, "preview_confirmation": "synthetic"
             }))),
             generation: 0,
-            recovery: None,
+            can_recheck: false,
+            interrupted: false,
+            waiting_session: None,
+            duplicate_folder: None,
             dialog: None,
         });
+        let clock = cx.executor().clone();
         let opener = cx.update(|cx| cx.focus_handle());
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|_| Probe {
-                prompt,
+                prompt: prompt.clone(),
                 opener: opener.clone(),
             });
             Root::new(view, window, cx)
         });
         let vcx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, _| window.activate_window());
         cancel_both_ways(
             vcx,
             "delete-open",
@@ -546,10 +1038,11 @@ mod tests {
                     ("delete-plan-line-1", "Removes 1 stored recording file."),
                     (
                         "delete-plan-line-2",
-                        "Cancels 1 waiting job for this meeting.",
+                        "Removes 2 background job records and their files.",
                     ),
+                    ("delete-plan-line-3", "Rechecks the voices of 1 person."),
                     (
-                        "delete-plan-line-3",
+                        "delete-plan-line-4",
                         "The people and their other voice samples stay.",
                     ),
                     ("confirmation-irreversible", "This can't be undone."),
@@ -557,6 +1050,186 @@ mod tests {
                 headings: &["What goes", "What changes", "What stays"],
             },
             |vcx| click(vcx, "delete-open", Role::Button),
+        );
+        click(vcx, "delete-open", Role::Button);
+        kit::resize(vcx, 1440., 900.);
+        kit::use_text_size(vcx, broscribe_core::config::ReadingSize::Largest);
+        let ledger_advice = broscribe_core::cleanup::MEETING_LEDGER_ADVICE;
+        vcx.update(|_, cx| {
+            prompt.update(cx, |this, cx| {
+                this.phase = pending_phase(&json!({
+                    "pending_summary": "1 item needs readable records of the files BroScribe created.",
+                    "pending": {"advice": ledger_advice, "untouched": true},
+                    "show_folder": true,
+                }))
+                .unwrap();
+                cx.notify();
+            });
+        });
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("delete-show-folder")),
+                ("Button", "Show folder")
+            );
+            assert!(
+                tree.read(tree.find("delete-error"))
+                    .1
+                    .ends_with(ledger_advice)
+            );
+        });
+        let waiting = |words: &str| DeletePhase::Pending {
+            words: words.into(),
+            details: String::new(),
+            started: false,
+            waiting: true,
+            show_folder: false,
+        };
+        for phase in [
+            DeletePhase::DismissForeign {
+                args: Vec::new(),
+                details: "Synthetic journal".into(),
+                legacy: false,
+            },
+            waiting(
+                &pending_words(&json!({"pending_wait": "Waiting for the job to finish."})).unwrap(),
+            ),
+            waiting("Waiting for the recording to finish."),
+            DeletePhase::Planning,
+            DeletePhase::Deleting,
+            DeletePhase::Failed("Couldn't check what goes. Nothing was deleted.".into()),
+        ] {
+            vcx.update(|window, cx| {
+                prompt.update(cx, |this, cx| {
+                    this.phase = phase.clone();
+                    this.can_recheck = matches!(phase, DeletePhase::Pending { .. });
+                    cx.notify();
+                });
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let alert = tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.role == "AlertDialog")
+                    .unwrap();
+                if matches!(phase, DeletePhase::DismissForeign { .. }) {
+                    assert_eq!(
+                        alert.name,
+                        "Dismiss the meeting deletion request for “Synthetic sync”?"
+                    );
+                }
+                if let DeletePhase::Pending { words, .. } = &phase {
+                    assert_eq!(alert.name, NOTHING_DELETED);
+                    let (_, status) = tree.read(tree.find("delete-error"));
+                    assert_eq!(status.matches(words).count(), 1, "{status}");
+                }
+                let deleting = phase == DeletePhase::Deleting;
+                assert_eq!(
+                    !tree.all("confirmation-irreversible").is_empty(),
+                    deleting,
+                    "{phase:?}"
+                );
+                assert_eq!(
+                    alert.description.contains("This can't be undone."),
+                    deleting,
+                    "{phase:?}"
+                );
+            });
+            if matches!(&phase, DeletePhase::Pending { words, .. } if words.contains("Try again")) {
+                clock.advance_clock(std::time::Duration::from_secs(3));
+                vcx.update(|window, cx| {
+                    let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                    assert_eq!(
+                        (
+                            tree.read(tree.find("delete-recovery")).1,
+                            tree.all("pending-elapsed").len()
+                        ),
+                        ("Try again", 0)
+                    );
+                });
+            }
+        }
+        prompt.update(vcx, |this, cx| this.run(false, cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let (_, words) = tree.read(tree.find("delete-error"));
+            assert!(
+                words.ends_with("Waiting for the recording to finish. Try again when it finishes."),
+                "{words}"
+            );
+            assert_eq!(
+                tree.read(tree.find("delete-recovery")),
+                ("Button", "Try again")
+            );
+            assert!(tree.all("delete-session-controls").is_empty());
+        });
+        vcx.simulate_keystrokes("escape");
+        let summary = "1 item may be the only copy of an original file.";
+        let words = format!("{summary} {}", broscribe_core::cleanup::ADVICE);
+        let details = format!(
+            "/synthetic/library/.queue/j-synthetic/move.json — may be the only copy of an \
+             original file\n{}",
+            broscribe_core::cleanup::ADVICE
+        );
+        let message = format!("BroScribe can’t delete “Synthetic sync” yet. {words}");
+        vcx.update(|_, cx| {
+            prompt.update(cx, |this, cx| {
+                this.phase = DeletePhase::Pending {
+                    words: words.clone(),
+                    details: details.clone(),
+                    started: false,
+                    waiting: false,
+                    show_folder: false,
+                };
+                this.can_recheck = true;
+                cx.notify();
+            });
+        });
+        click(vcx, "delete-open", Role::Button);
+        kit::resize(vcx, 520., 420.);
+        kit::use_text_size(vcx, broscribe_core::config::ReadingSize::Largest);
+        vcx.update(|window, cx| {
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let alert = tree
+                .nodes
+                .iter()
+                .find(|node| node.role == "AlertDialog")
+                .unwrap();
+            assert_eq!(alert.name, NOTHING_DELETED);
+            assert!(alert.description.contains(&message));
+            assert!(
+                !alert.description.contains("j-synthetic"),
+                "no paths in words"
+            );
+            let button = &tree.nodes[tree.find("delete-meeting-confirm")];
+            assert_eq!(button.description, message);
+            assert_eq!(
+                tree.read(tree.find("delete-recovery")),
+                ("Button", "Try again")
+            );
+            assert_eq!(
+                tree.read(tree.find("confirm-copy-details")),
+                ("Button", "Copy details")
+            );
+            let outcome = gpui::base::test_support::texts(window)
+                .into_iter()
+                .find(|text| text.text() == NOTHING_DELETED)
+                .expect("the outcome is drawn");
+            let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+            assert!(
+                outcome.visible() && viewport.intersect(&outcome.bounds()) == outcome.bounds(),
+                "{outcome:?} in {viewport:?}"
+            );
+        });
+        kit::assert_tab_stops(
+            vcx,
+            "Deletion refused in a short window",
+            &["Try again", "Copy details", "Cancel"],
+        );
+        click(vcx, "confirm-copy-details", Role::Button);
+        assert_eq!(
+            vcx.read_from_clipboard().and_then(|item| item.text()),
+            Some(details)
         );
     }
 
@@ -597,22 +1270,31 @@ mod tests {
         });
     }
 
+    /// A plan or deletion that is pending says why in plain words with the
+    /// one instruction; the items (paths) are only behind Copy details.
+    #[test]
+    fn r23_a_pending_plan_or_deletion_says_why_in_plain_words() {
+        let report = json!({
+            "state": "cleanup_pending",
+            "files_removed": 0,
+            "pending_summary": "1 item may still be in use.",
+            "pending_details": "/x/.queue/j-1 — may still be in use\nMove…",
+            "pending": { "advice": broscribe_core::cleanup::ADVICE, "untouched": true },
+        });
+        let text = deleted_text(&report);
+        assert!(text.starts_with("Nothing was deleted."), "{text}");
+        assert!(text.contains("may still be in use"), "{text}");
+        assert!(text.contains(broscribe_core::cleanup::ADVICE), "{text}");
+        assert!(!text.contains(".queue"), "{text}");
+    }
+
     #[test]
     fn refusals_and_results_explain_what_happened() {
         let refusal = |code: &str, message: &str| {
             delete_refusal(DeleteStep::Delete, &CliError::new(code, message))
         };
-        assert!(refusal("recording_active", "").contains("Discard"));
-        assert!(refusal("only_copy_in_flight", "").contains("only copy"));
-        // Refusals keep saying that nothing was deleted (§4.2).
-        for code in [
-            "recording_active",
-            "job_running",
-            "only_copy_in_flight",
-            "library_busy",
-        ] {
-            assert!(refusal(code, "x").contains("othing was deleted"), "{code}");
-        }
+        // A refusal before anything changed says nothing was deleted (§4.2).
+        assert!(refusal("library_busy", "x").contains("othing was deleted"));
         assert_eq!(
             refusal("invalid_input", "invalid input: bad id."),
             "Couldn't delete the meeting. Bad id."
@@ -634,7 +1316,6 @@ mod tests {
             "Couldn't check what would be deleted. Nothing was deleted."
         );
         assert!(!preview("invalid_input", "x").contains("Couldn't delete"));
-        assert!(preview("job_running", "x").contains("nothing was deleted"));
         // WRT-04: no code reaches the line.
         assert_eq!(
             refusal("exit", "the CLI exited with exit status: 1"),
@@ -645,8 +1326,13 @@ mod tests {
             "Meeting deleted."
         );
         assert!(
-            deleted_text(&json!({ "state": "cleanup_pending", "cleanup_failures": ["a"] }))
-                .contains("1 leftover file")
+            deleted_text(&json!({
+                "state": "cleanup_pending",
+                "files_removed": 1,
+                "pending_summary": "1 item couldn't be removed.",
+                "pending": { "advice": "Move…" },
+            }))
+            .contains("isn’t fully deleted")
         );
         let id = MeetingId::random();
         assert_eq!(
@@ -654,7 +1340,8 @@ mod tests {
             vec![
                 OsString::from("delete"),
                 id.as_str().into(),
-                "--dry-run".into()
+                "--dry-run".into(),
+                "--record-refusal".into()
             ]
         );
         assert_eq!(delete_args(&id, true)[2], OsString::from("--yes"));

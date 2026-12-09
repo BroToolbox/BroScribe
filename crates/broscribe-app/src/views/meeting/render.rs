@@ -1,0 +1,659 @@
+//! Meeting page composition and review notices.
+
+use gpui::assets::IconName;
+
+use super::*;
+
+impl MeetingView {
+    // ---- rendering ----
+
+    pub(super) fn chip(&self, text: impl Into<SharedString>, cx: &Context<Self>) -> Div {
+        crate::ui::kit::badge(crate::ui::kit::BadgeTone::Neutral, text, cx)
+    }
+
+    /// The names given during the recording that were not applied: each
+    /// with who and where, why, Play (that stretch of the recording), Show
+    /// in the transcript, and the user's explicit decision: name the lines
+    /// it touches as said (a line correction, `set_utterance_people`), or
+    /// leave them as transcribed (`dismiss_live_review`, fenced by the item
+    /// as shown, no line changed). Either settles it; nothing is applied
+    /// without one.
+    fn live_review_panel(&self, data: &MeetingData, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if data.live_review.is_empty() {
+            return None;
+        }
+        let playable = matches!(data.audio, AudioSource::Available { .. });
+        let mut panel = div()
+            .id("live-review")
+            .role(Role::List)
+            .aria_label("Line names to check")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(crate::ui::heading(
+                "live-review-title",
+                "Line names to check",
+            ))
+            .child(
+                text_line(
+                    "live-review-caption",
+                    Role::Label,
+                    "Check these names from the recording and choose how to label each line.",
+                )
+                .text_role(TextRole::Caption),
+            );
+        for (ix, item) in data.live_review.iter().enumerate() {
+            let name = item
+                .person_id
+                .as_ref()
+                .and_then(|p| data.people.display_name(p));
+            let (text, aria) = live_review_text(item, name);
+            let decision = item.decision;
+            let key = live_review_key(decision);
+            let mut actions = div().flex().flex_wrap().gap_2();
+            if playable {
+                let playing = self.samples.is_playing(&key);
+                actions = actions.child(
+                    button(
+                        ("live-review-play", ix),
+                        if playing { "Stop" } else { "Play" },
+                        true,
+                        cx,
+                        move |this, _, cx| this.toggle_live_review_audio(decision, cx),
+                    )
+                    .track_focus(&self.live_first_focus[&decision])
+                    .accessibility_label(if playing {
+                        "Stop this stretch of the recording".to_owned()
+                    } else {
+                        format!(
+                            "Play from {} to {} of the recording",
+                            spoken_position(item.from_s),
+                            spoken_position(item.to_s)
+                        )
+                    }),
+                );
+            }
+            if !item.lines.is_empty() {
+                actions = actions.child(
+                    button(
+                        ("live-review-show", ix),
+                        "Show lines",
+                        true,
+                        cx,
+                        move |this, window, cx| this.show_live_review(decision, window, cx),
+                    )
+                    .when(!playable, |button| {
+                        button.track_focus(&self.live_first_focus[&decision])
+                    }),
+                );
+            }
+            if let (false, Some(name)) = (item.lines.is_empty(), name) {
+                actions = actions.child(
+                    button(
+                        ("live-review-apply", ix),
+                        format!("Name as {name}"),
+                        true,
+                        cx,
+                        move |this, window, cx| this.apply_live_review(decision, window, cx),
+                    )
+                    .tooltip(format!(
+                        "Attribute the {} it touches to {name}",
+                        crate::ui::format::plural(item.lines.len() as u64, "line", "lines")
+                    )),
+                );
+            }
+            // Settles the decision without touching any line (also one with
+            // no final line to correct).
+            actions = actions.child(
+                button(
+                    ("live-review-keep", ix),
+                    "Leave as transcribed",
+                    true,
+                    cx,
+                    move |this, window, cx| this.leave_live_review(decision, window, cx),
+                )
+                .when(!playable && item.lines.is_empty(), |button| {
+                    button.track_focus(&self.live_first_focus[&decision])
+                }),
+            );
+            panel = panel.child(
+                div()
+                    .id(("live-review-item", ix))
+                    .role(Role::ListItem)
+                    .track_focus(&self.live_row_focus[&decision].clone().tab_index(-1))
+                    .aria_label(text)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        text_line(("live-review-reason", ix), Role::Note, aria)
+                            .text_role(TextRole::Caption),
+                    )
+                    .child(actions)
+                    .children(self.edit_line(
+                        &EditTarget::LiveReview(decision),
+                        ("live-review-status", ix),
+                        cx,
+                    )),
+            );
+        }
+        Some(panel)
+    }
+
+    pub(super) fn overview_review(
+        &self,
+        data: &MeetingData,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let notes = banner_notes(&data.meeting, &data.live_review);
+        let settled = self
+            .edit_status
+            .keys()
+            .filter_map(|target| match target {
+                EditTarget::LiveReview(decision)
+                    if !data
+                        .live_review
+                        .iter()
+                        .any(|item| &item.decision == decision) =>
+                {
+                    Some((*decision, target))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        if notes.is_empty() && data.live_review.is_empty() && settled.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("overview-review")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    crate::ui::heading("meeting-needs-review", "Needs review")
+                        .track_focus(&self.review_focus.clone().tab_index(-1)),
+                )
+                .when(self.new_review_notes > 0, |section| {
+                    section.child(kit::status_line(
+                        ("overview-new-review-notes", self.review_announcement),
+                        StatusKind::Info,
+                        crate::ui::format::count(
+                            self.new_review_notes as u64,
+                            "new review note",
+                            "new review notes",
+                        ),
+                        cx,
+                    ))
+                })
+                .children(notes.into_iter().filter_map(|note| {
+                    let index = data
+                        .meeting
+                        .review_notes
+                        .iter()
+                        .position(|n| std::ptr::eq(n, note))?;
+                    let revision = ops::review_note_revision(note);
+                    let target = EditTarget::ReviewNote(revision.clone());
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .flex_basis(gpui::rems(12.))
+                                            .min_w_0()
+                                            .items_start()
+                                            .gap(kit::SPACE_2)
+                                            .child(kit::glyph(
+                                                kit::StatusKind::Attention.glyph_path(),
+                                                cx.theme().warning,
+                                            ))
+                                            .child(
+                                                text_line(
+                                                    ("overview-review-note", index),
+                                                    Role::Note,
+                                                    note.text.clone(),
+                                                )
+                                                .min_w_0()
+                                                .whitespace_normal(),
+                                            ),
+                                    )
+                                    .child(
+                                        button(
+                                            ("check-review-note", index),
+                                            "Mark as checked",
+                                            self.busy.is_none(),
+                                            cx,
+                                            move |this, window, cx| {
+                                                this.check_review_note(
+                                                    index + 1,
+                                                    revision.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )
+                                        .ghost()
+                                        .small(),
+                                    ),
+                            )
+                            .children(self.edit_line(
+                                &target,
+                                ("check-review-note-status", index),
+                                cx,
+                            )),
+                    )
+                }))
+                .children(self.live_review_panel(data, cx))
+                .children(settled.into_iter().filter_map(|(id, target)| {
+                    self.edit_line(target, ("settled-live-review", id), cx)
+                })),
+        )
+    }
+
+    fn voice_notice(&self, data: &MeetingData, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        let voices = match &data.voice_review {
+            Ok(review) => &review.needs_names,
+            Err(cause) => {
+                return Some(
+                    kit::banner(
+                        "meeting-voices-read-failed",
+                        StatusKind::Failed,
+                        Role::Alert,
+                        failure_text("Couldn't check which voices need names.", cause, ""),
+                        cx,
+                    )
+                    .child(
+                        button(
+                            "meeting-voices-retry",
+                            "Try again",
+                            true,
+                            cx,
+                            |this, window, cx| {
+                                this.reload(window, cx);
+                            },
+                        )
+                        .small()
+                        .track_focus(&self.voices_notice_focus),
+                    ),
+                );
+            }
+        };
+        let first = *voices.first()?;
+        let count = voices.len();
+        let anchor = ElementId::from("meeting-name-voices");
+        let trigger = button(
+            "meeting-name-voices",
+            crate::menu::NAME_VOICES_LABEL,
+            true,
+            cx,
+            move |this, window, cx| {
+                if count > 1 {
+                    let meeting = this.meeting_id.clone();
+                    this.state
+                        .update(cx, |state, cx| state.open_identify(Some(meeting), cx));
+                } else {
+                    this.start_naming_at(
+                        first,
+                        Some((
+                            "meeting-name-voices".into(),
+                            this.voices_notice_focus.clone(),
+                        )),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .small()
+        .track_focus(&self.voices_notice_focus);
+        let action = self.speaker_naming_trigger(first, Some(anchor), trigger, window, cx);
+        Some(
+            kit::banner(
+                "meeting-voices-to-name",
+                StatusKind::Attention,
+                Role::Note,
+                if count == 1 {
+                    "1 voice needs a name.".to_owned()
+                } else {
+                    format!("{count} voices need names.")
+                },
+                cx,
+            )
+            .child(action),
+        )
+    }
+
+    fn page_start(&self, data: &MeetingData, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id("meeting-page-start")
+            .track_focus(&self.page_start_focus)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .when(self.setup_tips[0] == Some(true), |root| {
+                root.child(self.setup_tip(0, cx))
+            })
+            .when(self.setup_tips[1] == Some(true), |root| {
+                root.child(self.setup_tip(1, cx))
+            })
+            .child(self.header(data, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(kit::SPACE_2)
+                    .mx(if self.stacked {
+                        kit::SPACE_4
+                    } else {
+                        kit::DESK_PADDING
+                    })
+                    .children(self.recording_notice(data, cx))
+                    .children(self.processing_notice(data, cx))
+                    .children(self.voice_notice(data, window, cx))
+                    .when(
+                        data.speakers
+                            .iter()
+                            .any(|row| row.identity_conflict.is_some()),
+                        |notices| {
+                            notices.child(kit::notice_line(
+                                "meeting-identity-conflicts",
+                                StatusKind::Attention,
+                                "Some speaker names conflict.",
+                                "Check the affected voices under Who spoke.",
+                                Some(
+                                    button(
+                                        "meeting-show-who-spoke",
+                                        "Check voices",
+                                        true,
+                                        cx,
+                                        |this, window, cx| {
+                                            this.set_tab(MeetingTab::Speakers, cx);
+                                            this.focus_about(
+                                                super::about::Section::Speakers,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .small()
+                                    .into_any_element(),
+                                ),
+                                cx,
+                            ))
+                        },
+                    )
+                    .when(data.enrichment_stale, |notices| {
+                        notices.child(kit::notice_line(
+                            "meeting-ai-stale",
+                            StatusKind::Attention,
+                            "AI results are out of date.",
+                            "",
+                            None,
+                            cx,
+                        ))
+                    }),
+            )
+    }
+
+    fn transcript_start(&self, data: &MeetingData, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_w_0()
+            .key_context("MeetingControls")
+            .children(self.playback_bar(data, cx))
+            .when(
+                !matches!(data.audio, AudioSource::Available { .. }),
+                |body| {
+                    let text = match data.audio {
+                        AudioSource::NoRecording => "No recording to play.",
+                        AudioSource::Deleted => "The recording was deleted.",
+                        AudioSource::Missing { .. } => "The recording is missing.",
+                        AudioSource::Available { .. } => unreachable!(),
+                    };
+                    body.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(kit::SPACE_2)
+                            .px(kit::SPACE_3)
+                            .py(kit::SPACE_2)
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                crate::ui::icons::icon(IconName::VolumeX)
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                text_line("transcript-no-audio", Role::Note, text)
+                                    .min_w_0()
+                                    .text_role(TextRole::Body)
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+                },
+            )
+            .child(self.transcript_tools(cx))
+            .when(
+                self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
+                |tools| {
+                    tools.child(kit::status_line(
+                        "transcript-copy-status",
+                        StatusKind::Done,
+                        "Line copied.",
+                        cx,
+                    ))
+                },
+            )
+            .children(self.empty_transcript(data))
+    }
+
+    pub(super) fn stacked_page_start(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(data) = &self.data else {
+            return div().into_any_element();
+        };
+        self.page_start(data, window, cx)
+            .child(
+                kit::desk_card("stacked-transcript-start", cx)
+                    .mx(kit::SPACE_4)
+                    .mt(kit::SPACE_3)
+                    .child(self.transcript_start(data, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn setup_tip(&self, index: usize, cx: &Context<Self>) -> Div {
+        use crate::state::{AppEvent, SettingsPage};
+        let (id, text, label, page) = if index == 0 {
+            (
+                "setup-words-tip",
+                "Names or terms transcribed wrong? Add them so the speech model listens for them.",
+                "Add words…",
+                SettingsPage::Transcription,
+            )
+        } else {
+            (
+                "setup-calendars-tip",
+                "Fill participants from your calendar",
+                "Connect calendars…",
+                SettingsPage::Calendars,
+            )
+        };
+        kit::banner(id, kit::StatusKind::Pending, Role::Note, text, cx).child(
+            crate::views::settings::row()
+                .child(
+                    Button::new((id, 0usize))
+                        .label(label)
+                        .outline()
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |_, cx| {
+                                cx.emit(if index == 0 {
+                                    AppEvent::OpenWordList
+                                } else {
+                                    AppEvent::OpenSettings(Some(page))
+                                })
+                            })
+                        })),
+                )
+                .child(
+                    Button::new((id, 1usize))
+                        .label("Dismiss")
+                        .accessibility_label(if index == 0 {
+                            "Dismiss word list tip"
+                        } else {
+                            "Dismiss calendar tip"
+                        })
+                        .ghost()
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.setup_tips[index] = Some(false);
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+}
+
+impl Render for MeetingView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        // The landmark says which meeting it is (MTG-53).
+        let landmark = match &self.data {
+            Some(data) if self.embedded => shown_title(&data.meeting),
+            Some(data) => format!("Meeting: {}", shown_title(&data.meeting)),
+            None => "Untitled meeting".to_owned(),
+        };
+        let root =
+            div()
+                .id("meeting-view")
+                .role(if self.embedded {
+                    Role::Region
+                } else {
+                    Role::Main
+                })
+                .track_focus(&self.detail_focus)
+                .aria_label(landmark)
+                .key_context("MeetingView")
+                .on_action(cx.listener(|this, _: &NextMeetingTab, window, cx| {
+                    this.cycle_tab(true, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &PreviousMeetingTab, window, cx| {
+                    this.cycle_tab(false, window, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &gpui::component::input::Undo, window, cx| {
+                        this.replay_edit(false, window, cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this, _: &gpui::component::input::Redo, window, cx| {
+                        this.replay_edit(true, window, cx);
+                    }),
+                )
+                .on_action(cx.listener(
+                    |this, _: &crate::menu::ToggleMeetingPlaybackShortcut, window, cx| {
+                        this.toggle_playback(window, cx);
+                    },
+                ))
+                .on_action(cx.listener(
+                    |this, _: &crate::menu::BackFifteenSecondsShortcut, window, cx| {
+                        this.seek_relative(-15., window, cx);
+                    },
+                ))
+                .on_action(cx.listener(
+                    |this, _: &crate::menu::ForwardFifteenSecondsShortcut, window, cx| {
+                        this.seek_relative(15., window, cx);
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |this, _: &crate::ui::keymap::CancelTransient, window, cx| {
+                        this.cancel_transient(window, cx);
+                    },
+                ))
+                .capture_action(cx.listener(
+                    |this, _: &gpui::component::input::Escape, window, cx| {
+                        this.cancel_transient(window, cx);
+                    },
+                ))
+                .on_action(
+                    cx.listener(|this, _: &gpui::base::actions::Cancel, window, cx| {
+                        this.cancel_transient(window, cx);
+                    }),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        this.cancel_transient(window, cx);
+                    }
+                }))
+                .flex()
+                .flex_col()
+                .flex_1()
+                .size_full()
+                .bg(theme.background)
+                .text_color(theme.foreground);
+        self.prepare_render(window, cx);
+        let theme = cx.theme();
+        let Some(data) = self.data.as_ref() else {
+            return root.child(self.load_status(cx));
+        };
+        if self.stacked {
+            return root.child(self.transcript(cx));
+        }
+        root.child(self.page_start(data, window, cx)).child(
+            div()
+                .id("meeting-card")
+                .debug_selector(|| "meeting-card".into())
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .gap(kit::SPACE_3)
+                .px(kit::DESK_PADDING)
+                .py(kit::SPACE_3)
+                .child(self.about_card(window, cx))
+                .child(
+                    kit::desk_card("meeting-transcript-card", cx)
+                        .role(Role::Region)
+                        .aria_label("Transcript")
+                        .debug_selector(|| "meeting-transcript-card".into())
+                        .min_w_0()
+                        .min_h_0()
+                        .flex_1()
+                        .child(self.transcript_start(data, cx))
+                        .child(self.transcript(cx))
+                        .when(!data.lines.is_empty(), |card| {
+                            let menu = if NativePlatform::host_platform() == broscribe_platform::HostPlatform::MacOs {
+                                "Control-click"
+                            } else {
+                                "Shift+F10"
+                            };
+                            let hint = if matches!(self.playable(), Playable::Nothing) {
+                                format!("↑↓ move · N names · {menu} opens the line menu")
+                            } else {
+                                format!("Click a line to play it · ↑↓ move · Enter plays · N names · {menu} opens the line menu")
+                            };
+                            card.child(
+                                text_line("transcript-navigation-hint", Role::Note, hint)
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .px(kit::SPACE_3)
+                                    .py(kit::SPACE_1)
+                                    .text_role(TextRole::Caption)
+                                    .text_color(theme.muted_foreground),
+                            )
+                        }),
+                ),
+        )
+    }
+}

@@ -1,6 +1,8 @@
 use super::*;
 use crate::ui::a11y_tree::draw_and_read;
 use crate::ui::kit::dialog_gate::{click, draw};
+use broscribe_core::config::ReadingSize;
+use broscribe_core::ops::playback_cache_path;
 use broscribe_core::schema::{Meeting, RecordingState, Source, VoiceprintSource};
 use broscribe_platform::fakes::{FakeAudioPlayer, FakeMicCapture, FakePaths, FakeSystemInfo};
 use gpui::component::Root;
@@ -64,6 +66,230 @@ fn select(view: &Entity<PeopleView>, person: &Person, cx: &mut VisualTestContext
     draw(cx);
 }
 
+fn people_window<'a>(
+    state: &Entity<AppState>,
+    reading_size: ReadingSize,
+    cx: &'a mut TestAppContext,
+) -> &'a mut VisualTestContext {
+    let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (config, ()) = broscribe_core::config::Config::update(&data_dir, |config| {
+        config.appearance.reading_size = reading_size;
+        Ok(())
+    })
+    .unwrap();
+    state.update(cx, |state, cx| {
+        state.set_config(config, cx);
+        state.navigate(crate::state::Route::People { person: None }, cx);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let main = cx.new(|cx| crate::ui::MainWindow::new(state.clone(), setup_deps(), window, cx));
+        Root::new(main, window, cx)
+    });
+    visual.simulate_resize(gpui::size(1440., 900.).map(gpui::px));
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    assert_eq!(
+        visual.update(|window, _| window.rem_size()),
+        gpui::Pixels::from(16.) * reading_size.scale(),
+    );
+    visual
+}
+
+#[gpui::test]
+fn r38_forget_reports_retained_items_in_split_panes(cx: &mut TestAppContext) {
+    forget_reports_retained_items(cx, ReadingSize::Standard);
+}
+
+#[gpui::test]
+fn r38_forget_reports_retained_items_in_a_single_pane(cx: &mut TestAppContext) {
+    forget_reports_retained_items(cx, ReadingSize::Largest);
+}
+
+#[cfg(test)]
+fn forget_reports_retained_items(cx: &mut TestAppContext, size: ReadingSize) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic person");
+    let next = Person::new(PersonId::random(), "Workshop guest");
+    save_people(&lib, &[&person, &next]);
+    let mut meeting = meeting_for(&lib, &person, 1);
+    let retained = lib.meeting_dir(&meeting.id).unwrap();
+    use broscribe_core::schema::{Handling, Recording, RecordingSource};
+    let primary = dir.path().join("primary.wav");
+    let secondary = dir.path().join("secondary.wav");
+    let missing = dir.path().join("missing.wav");
+    for path in [&primary, &secondary] {
+        std::fs::write(path, b"synthetic audio").unwrap();
+    }
+    meeting.recording = Some(Recording {
+        state: RecordingState::Available,
+        handling: Handling::Reference,
+        path: primary.clone(),
+        original_path: None,
+        sha256: "ab".repeat(32),
+        source_sha256: None,
+        sources: [&primary, &secondary, &secondary, &missing]
+            .into_iter()
+            .map(|path| RecordingSource {
+                path: path.clone(),
+                track_index: 0,
+                offset_s: 0.,
+                sha256: "ab".repeat(32),
+            })
+            .collect(),
+        bytes: 15,
+        retention_override: None,
+        delete_after: None,
+    });
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let state = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    crate::ui::kit::resize(&mut visual, 1440., 900.);
+    crate::ui::kit::use_text_size(&mut visual, size);
+    people.update(&mut visual, |view, cx| {
+        view.embedded = true;
+        cx.notify();
+    });
+    select(&people, &person, &mut visual);
+    people.update_in(&mut visual, |view, window, cx| {
+        if size == ReadingSize::Largest {
+            assert!(view.show_single_detail(true, window, cx));
+        }
+        view.ask_forget(ForgetKind::Person, window, cx);
+    });
+    draw(&mut visual);
+    click(&mut visual, "forget-confirm-yes", Role::Button);
+    visual.run_until_parked();
+    assert!(lib.load_person(&person.id).is_err());
+    assert!(retained.join("meeting.json").is_file());
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        let words = tree.read(tree.find("people-message")).1;
+        for expected in [
+            "Forgot Synthetic person",
+            "left in place",
+            "Synthetic working session 1",
+        ] {
+            assert!(words.contains(expected), "{size:?}: {words}");
+        }
+    });
+    click(&mut visual, "people-forget-copy", Role::Button);
+    let copied = visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(copied.contains(&retained.display().to_string()), "{copied}");
+    for path in [&primary, &secondary] {
+        assert_eq!(
+            copied
+                .lines()
+                .filter(|line| *line == path.to_str().unwrap())
+                .count(),
+            1,
+            "{copied}"
+        );
+    }
+    assert!(!copied.contains(missing.to_str().unwrap()), "{copied}");
+}
+
+#[gpui::test]
+fn standard_people_count_shares_the_heading_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let people: Vec<_> = (1..=10)
+        .map(|ix| Person::new(PersonId::random(), format!("Synthetic Person {ix:02}")))
+        .collect();
+    save_people(&lib, &people.iter().collect::<Vec<_>>());
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&state, ReadingSize::Standard, cx);
+    let pane = visual.debug_bounds("people-list-pane").unwrap();
+    let heading = visual.debug_bounds("people-list-heading").unwrap();
+    let count = visual.debug_bounds("people-count").unwrap();
+    let row = visual.debug_bounds("people-row-0").unwrap();
+    assert_eq!(pane.size.width, gpui::Pixels::from(300.));
+    assert!(heading.right() < count.left() && count.right() < pane.right());
+    assert!(heading.top() <= count.center().y && count.center().y < heading.bottom());
+    assert!(row.size.height >= gpui::Pixels::from(68.));
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.assert_heading("people-list-heading", 2);
+        assert_eq!(
+            tree.read(tree.find("people-count")),
+            ("Status", "10 people")
+        );
+    });
+}
+
+#[gpui::test]
+fn largest_people_list_shows_two_complete_profiles(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let people: Vec<_> = (1..=10)
+        .map(|ix| Person::new(PersonId::random(), format!("Synthetic Person {ix:02}")))
+        .collect();
+    save_people(&lib, &people.iter().collect::<Vec<_>>());
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&state, ReadingSize::Largest, cx);
+    let viewport = visual.debug_bounds("people-list-viewport").unwrap();
+    let first = visual.debug_bounds("people-row-0").unwrap();
+    let second = visual.debug_bounds("people-row-1").unwrap();
+    assert!(viewport.top() <= first.top());
+    assert!(first.bottom() <= second.top());
+    assert!(second.bottom() <= viewport.bottom());
+    let track = gpui::component::scroll::Scrollbar::width();
+    assert!(first.right() <= viewport.right() - track);
+    assert!(second.right() <= viewport.right() - track);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn selected_people_row_clears_the_scrollbar_at_capture_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let people: Vec<_> = (1..=30)
+        .map(|ix| Person::new(PersonId::random(), format!("Synthetic Person {ix:02}")))
+        .collect();
+    save_people(&lib, &people.iter().collect::<Vec<_>>());
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&state, ReadingSize::Standard, cx);
+    let first = visual.debug_bounds("people-row-0").unwrap();
+    visual.simulate_click(first.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    draw(visual);
+    let row = visual.debug_bounds("people-row-0").unwrap();
+    let viewport = visual.debug_bounds("people-list-viewport").unwrap();
+    let track = gpui::component::scroll::Scrollbar::width();
+    assert!(
+        row.right() <= viewport.right() - track,
+        "Selected row {row:?} encroaches on the scrollbar in {viewport:?}"
+    );
+}
+
+#[gpui::test]
+fn largest_person_shows_voice_status_below_the_facts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let mut person = Person::new(PersonId::random(), "Synthetic Volunteer");
+    person.is_self = true;
+    save_people(&lib, &[&person]);
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&state, ReadingSize::Largest, cx);
+    let first = visual.debug_bounds("people-row-0").unwrap();
+    visual.simulate_click(first.center(), gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    let viewport = visual.debug_bounds("person-detail-viewport").unwrap();
+    let header = visual.debug_bounds("person-profile-header").unwrap();
+    let notes = visual.debug_bounds("person-notes-value").unwrap();
+    let voice = visual.debug_bounds("person-voice-status").unwrap();
+    assert!(viewport.top() <= header.top());
+    assert!(header.bottom() <= notes.top());
+    assert!(notes.bottom() < voice.top());
+    assert!(voice.bottom() <= viewport.bottom());
+    visual.update(|window, cx| {
+        draw_and_read(window, cx).assert_heading("person-samples-heading", 2);
+    });
+}
+
 #[gpui::test]
 fn people_rows_keep_the_height_of_all_metadata_when_the_list_scrolls(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -85,10 +311,28 @@ fn people_rows_keep_the_height_of_all_metadata_when_the_list_scrolls(cx: &mut Te
         let list = &people.read(cx).list_scroll;
         let first = list.bounds_for_item(0).unwrap();
         let second = list.bounds_for_item(1).unwrap();
-        let last = list.bounds_for_item(39).unwrap();
         assert!(first.size.height > window.rem_size() * 2.);
         assert!(first.bottom() <= second.top());
-        assert!(last.bottom() > list.bounds().bottom());
+        assert!(
+            list.bounds_for_item(39).is_none(),
+            "Off-screen rows stay unmeasured"
+        );
+        people.read(cx).focus_handle.clone().focus(window, cx);
+    });
+    draw(&mut visual);
+    visual.simulate_keystrokes("end");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("person-row-39"))
+                .1
+                .starts_with("Moonberry Person 40")
+        );
+        assert!(tree.all("person-row-0").is_empty());
+        let list = &people.read(cx).list_scroll;
+        let last = list.bounds_for_item(39).unwrap();
+        assert!(last.bottom() <= list.viewport_bounds().bottom());
     });
 }
 
@@ -130,7 +374,7 @@ fn people_list_search_keyboard_and_self_metadata_are_mounted(cx: &mut TestAppCon
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         assert_eq!(tree.read(tree.find("people-list")), ("ListBox", "People"));
-        assert_eq!(tree.read(tree.find("people-count")), ("Label", "3 people"));
+        assert_eq!(tree.read(tree.find("people-count")), ("Status", "3 people"));
         assert_eq!(
             tree.read(tree.find("person-row-0")),
             (
@@ -231,8 +475,15 @@ fn empty_and_loading_people_and_detail_show_the_correct_header(cx: &mut TestAppC
         let detail = tree.nodes[tree.find("person-detail")].children.clone();
         let meetings = tree.find("person-meetings-heading");
         let forget = tree.find("person-forget-heading");
-        assert!(detail.iter().position(|id| *id == meetings).unwrap()
-            < detail.iter().position(|id| *id == forget || tree.subtree(*id).contains(&forget)).unwrap());
+        let position = |target| detail.iter()
+            .position(|id| *id == target || tree.subtree(*id).contains(&target)).unwrap();
+        let voice = tree.find("person-samples-heading");
+        let checks = tree.find("person-identification-heading");
+        let directory = tree.find("person-directory-section");
+        assert!(position(voice) < position(meetings));
+        assert!(position(meetings) < position(checks));
+        assert!(position(checks) < position(directory));
+        assert!(position(directory) < position(forget));
     });
 }
 
@@ -344,7 +595,10 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     people.read_with(&visual, |view, _| {
-        assert_eq!(view.message.as_deref(), Some("Saved Bela Revised."));
+        assert_eq!(
+            view.message.as_ref().map(PeopleMessage::words),
+            Some("Saved Bela Revised.")
+        );
         assert!(view.editor.is_none());
         assert!(view.undo.is_some());
     });
@@ -354,7 +608,7 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
     visual.run_until_parked();
     people.read_with(&visual, |view, _| {
         assert_eq!(
-            view.message.as_deref(),
+            view.message.as_ref().map(PeopleMessage::words),
             Some("Undone: the previous details are back.")
         )
     });
@@ -383,7 +637,7 @@ fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
             view.message = Some(if newer_error {
                 "The latest operation failed.".into()
             } else {
-                saved.clone()
+                saved.clone().into()
             });
         });
         cx.run_until_parked();
@@ -392,7 +646,7 @@ fn people_undo_expiry_clears_only_its_saved_message(cx: &mut TestAppContext) {
         people.read_with(cx, |view, _| {
             assert!(view.undo.is_none());
             assert_eq!(
-                view.message.as_deref(),
+                view.message.as_ref().map(PeopleMessage::words),
                 newer_error.then_some("The latest operation failed.")
             );
         });
@@ -442,14 +696,10 @@ fn person_meetings_open_with_keyboard_and_full_library_filter(cx: &mut TestAppCo
     save_people(&lib, &[&person]);
     let meetings: Vec<_> = (0..12).map(|i| meeting_for(&lib, &person, i)).collect();
     let state = state(dir.path(), lib, dir.path().join("unused"), cx);
-    state.update(cx, |state, cx| {
-        state.navigate(
-            Route::People {
-                person: Some(person.id.clone()),
-            },
-            cx,
-        )
-    });
+    let people_route = Route::People {
+        person: Some(person.id.clone()),
+    };
+    state.update(cx, |state, cx| state.navigate(people_route.clone(), cx));
     let mut window = None;
     cx.update(|cx| crate::ui::show_main_window(&mut window, &state, &setup_deps(), cx));
     cx.run_until_parked();
@@ -457,58 +707,79 @@ fn person_meetings_open_with_keyboard_and_full_library_filter(cx: &mut TestAppCo
     visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1360.)));
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
-        assert_eq!(tree.read(tree.find("person-meeting-0")).0, "ListItem");
+        let item = tree.find("person-meeting-0");
+        let action = tree.find("person-meeting-open-0");
+        assert_eq!(tree.read(item), ("ListItem", ""));
+        assert_eq!(tree.nodes[item].children, [action]);
+        assert_eq!(tree.nodes[action].role, "Button");
+        assert_eq!(
+            tree.nodes[action].name,
+            format!(
+                "Open Synthetic working session 11, {}, {}",
+                crate::ui::format::spoken_date_time(&meetings[11].started_at),
+                spoken_length(meetings[11].duration_s),
+            )
+        );
+        assert!(tree.nodes[action].description.is_empty());
         assert!(
-            tree.read(tree.find("person-meeting-0"))
-                .1
-                .starts_with("Open Synthetic working session 11")
+            tree.nodes[action]
+                .actions
+                .iter()
+                .any(|action| action == "Click")
         );
         assert!(tree.all("person-meeting-10").is_empty());
         assert_eq!(
             tree.read(tree.find("person-meetings-all")),
-            ("Link", "Show all 12 meetings in Library")
+            ("Link", "Show all 12 meetings")
         );
     });
-    let mut traversed = Vec::new();
-    for _ in 0..40 {
-        let current = visual.update(|window, cx| {
-            draw_and_read(window, cx);
-            let raw: serde_json::Value =
-                serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
-            raw["gpui_focus"]
-                .as_str()
-                .and_then(|id| raw["nodes"][id]["element_id"].as_str())
-                .unwrap_or("")
-                .to_owned()
+    let press = |visual: &mut VisualTestContext, key| {
+        let keystroke = visual
+            .update(|_, cx| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
         });
-        traversed.push(current);
-        if traversed.last().unwrap().contains("person-meeting") {
-            break;
+        visual.simulate_event(gpui::KeyUpEvent { keystroke });
+        visual.run_until_parked();
+    };
+    let back = if broscribe_platform_native::NativePlatform::host_platform()
+        == broscribe_platform::HostPlatform::MacOs
+    {
+        "secondary-["
+    } else {
+        "alt-left"
+    };
+    for key in ["enter", "space"] {
+        let mut reached = false;
+        for _ in 0..40 {
+            reached = visual.update(|window, cx| {
+                draw_and_read(window, cx);
+                let raw: serde_json::Value =
+                    serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
+                raw["gpui_focus"]
+                    .as_str()
+                    .and_then(|id| raw["nodes"][id]["element_id"].as_str())
+                    .is_some_and(|id| id.contains("person-meeting-open"))
+            });
+            if reached {
+                break;
+            }
+            visual.update(|window, cx| window.focus_next(cx));
         }
-        visual.update(|window, cx| window.focus_next(cx));
+        assert!(reached, "Tab did not reach a meeting button");
+        for modified in ["ctrl-enter", "shift-space"] {
+            press(&mut visual, modified);
+            state.read_with(&visual, |state, _| assert_eq!(state.route(), &people_route));
+        }
+        press(&mut visual, key);
+        state.read_with(&visual, |state, _| {
+            assert_eq!(state.route(), &Route::meeting(meetings[11].id.clone()))
+        });
+        visual.simulate_keystrokes(back);
+        visual.run_until_parked();
     }
-    assert!(
-        traversed
-            .last()
-            .is_some_and(|id| id.contains("person-meeting")),
-        "Tab did not reach a meeting. Stops were {}",
-        traversed.join(", ")
-    );
-    visual.simulate_keystrokes("enter");
-    visual.run_until_parked();
-    state.read_with(&visual, |state, _| {
-        assert_eq!(state.route(), &Route::meeting(meetings[11].id.clone()))
-    });
-    visual.simulate_keystrokes(
-        if broscribe_platform_native::NativePlatform::host_platform()
-            == broscribe_platform::HostPlatform::MacOs
-        {
-            "secondary-["
-        } else {
-            "alt-left"
-        },
-    );
-    visual.run_until_parked();
     click(&mut visual, "person-meetings-all", Role::Link);
     state.read_with(&visual, |state, _| {
         assert_eq!(
@@ -523,6 +794,142 @@ fn person_meetings_open_with_keyboard_and_full_library_filter(cx: &mut TestAppCo
         );
         assert_eq!(state.search().results().len(), 12);
     });
+}
+
+#[gpui::test]
+fn r12_person_trailing_links_reveal_their_own_bounds(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Amira Fiction");
+    save_people(&lib, &[&person]);
+    for i in 0..12 {
+        meeting_for(&lib, &person, i);
+    }
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    select(&people, &person, &mut visual);
+    crate::ui::kit::use_text_size(&mut visual, ReadingSize::Standard);
+    crate::ui::kit::assert_tab_region(
+        &mut visual,
+        "Person detail at Standard",
+        "person-detail",
+        &["Show all 12 meetings"],
+    );
+
+    people.update(&mut visual, |people, cx| {
+        people.detail.as_mut().unwrap().samples = (0..6)
+            .map(|ix| VoiceSample {
+                id: format!("synthetic-{ix}"),
+                kind: VoiceprintKind::Confirmation,
+                strength: Strength::Weak,
+                device: None,
+                meeting_id: None,
+                meeting_title: None,
+                meeting_date: None,
+                clip: None,
+            })
+            .collect();
+        cx.notify();
+    });
+    visual.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(900.)));
+    crate::ui::kit::use_text_size(&mut visual, ReadingSize::Largest);
+    crate::ui::kit::assert_tab_region(
+        &mut visual,
+        "Person detail at Largest",
+        "person-detail",
+        &["Show all 12 meetings", "Show all 6 samples"],
+    );
+}
+
+#[gpui::test]
+fn person_editor_reveals_its_save_and_cancel_in_a_short_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic person");
+    save_people(&lib, &[&person]);
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let [width, height] = [960., 640.].map(gpui::Pixels::from);
+    visual.simulate_resize(gpui::size(width, height));
+    people.update(&mut visual, |people, cx| {
+        people.embedded = true;
+        cx.notify();
+    });
+    select(&people, &person, &mut visual);
+    people.update_in(&mut visual, |view, window, cx| {
+        crate::ui::apply_reading_size(ReadingSize::Largest, cx);
+        window.set_rem_size(gpui::Pixels::from(32.));
+        assert!(view.show_single_detail(true, window, cx));
+        view.start_edit(window, cx);
+    });
+    visual.run_until_parked();
+    draw(&mut visual);
+    crate::ui::kit::assert_tab_region(
+        &mut visual,
+        "Person editor at Largest",
+        "person-detail",
+        &["Name", "Other names", "Emails", "Notes", "Cancel", "Save"],
+    );
+}
+
+#[gpui::test]
+fn people_and_person_tab_reveal_their_controls(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Amira Fiction");
+    save_people(&lib, &[&person]);
+    for i in 0..12 {
+        meeting_for(&lib, &person, i);
+    }
+    let state = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&state, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let [width, height] = [1440., 900.].map(gpui::Pixels::from);
+    visual.simulate_resize(gpui::size(width, height));
+    people.update(&mut visual, |people, cx| {
+        people.embedded = true;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    draw(&mut visual);
+    // The People list has one Tab stop. Its rows use arrow navigation.
+    visual.update(|window, cx| window.focus_next(cx));
+    let list_focus = people.read_with(&visual, |view, _| view.focus_handle.clone());
+    list_focus_in_tab_cycle(&mut visual, &list_focus);
+    select(&people, &person, &mut visual);
+    crate::ui::kit::assert_tab_region(
+        &mut visual,
+        "Person detail",
+        "person-detail",
+        &["Show all 12 meetings"],
+    );
+    people.update_in(&mut visual, |view, window, cx| {
+        crate::ui::apply_reading_size(ReadingSize::Largest, cx);
+        window.set_rem_size(gpui::Pixels::from(32.));
+        assert!(view.show_single_detail(true, window, cx));
+    });
+    visual.run_until_parked();
+    draw(&mut visual);
+    crate::ui::kit::assert_tab_region(&mut visual, "Person page", "person-detail", &[]);
+}
+
+fn list_focus_in_tab_cycle(visual: &mut VisualTestContext, focus: &gpui::FocusHandle) {
+    for reverse in [false, true] {
+        assert!(
+            (0..32).any(|_| visual.update(|window, cx| {
+                if reverse {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                focus.is_focused(window)
+            })),
+            "People list is a Tab stop, reverse={reverse}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -544,7 +951,7 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
         let tree = draw_and_read(window, cx);
         assert_eq!(
             tree.read(tree.find("person-record-voice")).1,
-            "Record your voice"
+            "Record your voice…"
         );
     });
     click(&mut visual, "person-forget-voice", Role::Button);
@@ -568,7 +975,7 @@ fn forgetting_keeps_voice_focus_and_selects_the_next_or_previous_person(cx: &mut
         let tree = draw_and_read(window, cx);
         assert_eq!(
             tree.read(tree.find("person-record-after-forget")).1,
-            "Record your voice"
+            "Record your voice…"
         );
         assert!(tree.all("person-undo-edit").is_empty());
     });
@@ -630,8 +1037,12 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
     save_people(&lib, &[&person]);
     let meeting = meeting_for(&lib, &person, 1);
     let state = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
-    let model = state.read_with(cx, |state, _| {
-        state.config().profile.speaker_embedding.clone()
+    let (lib, data_dir, model) = state.read_with(cx, |state, _| {
+        (
+            state.library().clone(),
+            state.paths().data_dir.clone(),
+            state.config().profile.speaker_embedding.clone(),
+        )
     });
     let (people, window) = mounted(&state, cx);
     cx.run_until_parked();
@@ -646,12 +1057,12 @@ fn durable_forget_recheck_shows_links_and_dismisses(cx: &mut TestAppContext) {
         select(&people, &person, &mut visual);
         lib.write(|tx| broscribe_core::learning::request(tx, model, None))
             .unwrap();
-        let forgotten = forget(&lib, dir.path(), &person.id, kind).unwrap();
+        let forgotten = forget(&lib, &data_dir, &person.id, kind).unwrap();
         let request = forgotten
             .outcome
             .learning
             .iter()
-            .find(|r| r.job_id == broscribe_core::learning::job_id(model))
+            .find(|r| r.job_id == broscribe_core::learning::profile_job_id(&lib, model))
             .unwrap()
             .clone();
         people.update(&mut visual, |view, cx| {
@@ -773,7 +1184,7 @@ fn sample_control_plays_the_pending_cache_once_and_stop_cancels(cx: &mut TestApp
         let tree = draw_and_read(window, cx);
         assert_eq!(
             tree.read(tree.find("person-samples-heading")).1,
-            "Voice samples (1)"
+            "Voice (1)"
         );
         assert!(
             tree.read(tree.find("sample-row-0"))
@@ -829,6 +1240,11 @@ fn sample_control_plays_the_pending_cache_once_and_stop_cancels(cx: &mut TestApp
     });
     click(&mut visual, "sample-retry-0", Role::Button);
     std::fs::write(&cache, b"synthetic wav").unwrap();
+    use broscribe_core::ledger::{Kind, Owner, Store};
+    let cache_dir = state.read_with(&visual, |s, _| s.paths().cache_dir.clone());
+    Store::cache(&cache_dir, lib.root())
+        .record(&Owner::Meeting(meeting.id), &cache, Kind::PlaybackCache)
+        .unwrap();
     visual.executor().advance_clock(PLAYBACK_TICK);
     visual.run_until_parked();
     people.read_with(&visual, |view, _| {
@@ -859,7 +1275,7 @@ fn people_rows_keep_one_height_and_use_a_cached_photo_or_their_hue_disc(cx: &mut
             let first = view.list_scroll.bounds_for_item(0).unwrap().size.height;
             let second = view.list_scroll.bounds_for_item(1).unwrap().size.height;
             assert_eq!(first, second, "An elongated name must not wrap");
-            let size = gpui::px(32.).scale(window.scale_factor());
+            let size = (window.rem_size() * 1.75).scale(window.scale_factor());
             // Each person's disc is drawn in their stored hue: the first two
             // people in a library take hues 1 and 2.
             let brand = crate::ui::brand::brand(cx);
@@ -1019,7 +1435,12 @@ fn people_row_menu_uses_the_selected_person_and_opens_the_shared_alert(cx: &mut 
     draw(&mut visual);
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
-        for label in ["Edit", "Forget voice", "Forget person"] {
+        for label in [
+            "Edit",
+            "Merge with another person…",
+            "Forget voice",
+            "Forget person",
+        ] {
             assert!(
                 tree.nodes
                     .iter()
@@ -1080,4 +1501,697 @@ fn add_person_uses_the_shared_editor_even_with_an_empty_library(cx: &mut TestApp
         assert!(tree.all("person-editor").is_empty());
         tree.find("people-add");
     });
+}
+
+#[gpui::test]
+fn self_profile_voice_dialog_cancels_and_returns_keyboard_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let mut me = Person::new(PersonId::random(), "Erin Fiction");
+    me.is_self = true;
+    let other = Person::new(PersonId::random(), "Robin Fiction");
+    save_people(&lib, &[&me, &other]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(860.)));
+    select(&people, &other, &mut visual);
+    visual.update(|window, cx| {
+        assert!(
+            draw_and_read(window, cx)
+                .all("person-use-own-voice")
+                .is_empty()
+        );
+    });
+    select(&people, &me, &mut visual);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("person-use-own-voice")),
+            ("Button", "Use my voice from a meeting…")
+        );
+        people.read(cx).own_voice_focus.clone().focus(window, cx);
+    });
+    draw(&mut visual);
+    let keystroke = gpui::Keystroke::parse("space").unwrap();
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("own-voice-title")).1,
+            "Use my voice from a meeting"
+        );
+        assert_eq!(
+            tree.read(tree.find("own-voice-no-meetings")).1,
+            "No saved meetings are available."
+        );
+    });
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(draw_and_read(window, cx).all("own-voice-title").is_empty());
+        assert!(people.read(cx).own_voice_focus.is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAppContext) {
+    use crate::views::retention_fixtures::{due_recording, retention_args, retention_cli};
+    use broscribe_core::lock::LibraryLock;
+    use broscribe_core::queue::{CONFIRM_KIND, Queue};
+    use broscribe_core::schema::{Centroid, Speaker};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library"))
+        .unwrap()
+        .with_lock_wait(Duration::ZERO);
+    let mut me = Person::new(PersonId::random(), "Erin Fiction");
+    me.is_self = true;
+    save_people(&lib, &[&me]);
+    let mut meeting = meeting_for(&lib, &me, 1);
+    let id = broscribe_core::SpeakerId::new(1).unwrap();
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    let mut speaker = Speaker::new(id, "mixed");
+    speaker.centroid = Some(Centroid::new(&model, &[1., 0.], 2));
+    let revision = ops::speaker_revision(&meeting, &speaker);
+    meeting.speakers.push(speaker);
+    lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+    let other = MeetingId::random();
+    let audio = [&meeting.id, &other].map(|id| due_recording(&lib, id));
+    let app = state(dir.path(), lib, retention_cli(dir.path()), cx);
+    let lib = app.read_with(cx, |state, _| state.library().clone());
+    let (_, edit) = crate::views::meeting::name_own_voice(
+        &lib,
+        &meeting.id,
+        id,
+        &me.id,
+        &model,
+        &ops::SpeakerFence::of(&meeting),
+        &revision,
+    )
+    .unwrap();
+    let named = || {
+        lib.load_meeting(&meeting.id).unwrap().speakers[0]
+            .named_person()
+            .cloned()
+    };
+    assert_eq!(named(), Some(me.id.clone()));
+    let jobs = Queue::open(lib.root()).unwrap().list(CONFIRM_KIND).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].input["meeting_id"], meeting.id.as_str());
+
+    let (people, window) = mounted(&app, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(860.)));
+    select(&people, &me, &mut visual);
+    people.update(&mut visual, |view, cx| {
+        view.own_voice_undo = Some(own_voice::VoiceUndo::Ready(Box::new(edit.unwrap())));
+        view.message = Some("Voice 1 is now Me.".into());
+        view.message_kind = StatusKind::Done;
+        cx.notify();
+    });
+
+    let lock = LibraryLock::acquire(lib.root(), Duration::ZERO).unwrap();
+    click(&mut visual, "person-undo-own-voice", Role::Button);
+    assert_eq!(named(), Some(me.id.clone()));
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("people-message"))
+                .1
+                .contains("still working")
+        );
+        tree.find("person-undo-own-voice");
+    });
+    drop(lock);
+
+    // Put a file where the templates directory should be. The save checks
+    // every output before its first write, so the undo fails with the
+    // assignment unchanged on disk and stays retryable.
+    let obstruction = lib
+        .meeting_dir(&meeting.id)
+        .unwrap()
+        .join(broscribe_core::paths::MEETING_TEMPLATES_DIR);
+    std::fs::write(&obstruction, b"synthetic").unwrap();
+    click(&mut visual, "person-undo-own-voice", Role::Button);
+    assert_eq!(named(), Some(me.id.clone()));
+    assert!(retention_args(dir.path()).is_empty());
+    assert!(audio.iter().all(|path| path.is_file()));
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.read(tree.find("people-message"))
+                .1
+                .starts_with("Couldn't undo")
+        );
+        tree.find("person-undo-own-voice");
+    });
+    std::fs::remove_file(obstruction).unwrap();
+
+    click(&mut visual, "person-undo-own-voice", Role::Button);
+    assert_eq!(named(), None);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert_eq!(
+            tree.read(tree.find("people-message")).1,
+            "Voice identification undone."
+        );
+        assert!(tree.all("person-undo-own-voice").is_empty());
+    });
+}
+
+#[gpui::test]
+fn person_more_compares_an_existing_profile_and_escape_returns_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let a = Person::new(PersonId::random(), "Adria Fiction");
+    let b = Person::new(PersonId::random(), "Bera Fiction");
+    save_people(&lib, &[&a, &b]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1120.), gpui::px(860.)));
+    select(&people, &a, &mut visual);
+    click(&mut visual, "person-more", Role::Button);
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.role == "Dialog" && node.name == "Person actions")
+        );
+    });
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(people.read(cx).more_focus.is_focused(window));
+        assert!(!people.read(cx).more.is_open(cx));
+    });
+    click(&mut visual, "person-more", Role::Button);
+    click(&mut visual, "person-merge", Role::Button);
+    visual.update(|window, cx| {
+        let picker = people.read(cx).merge_picker.as_ref().unwrap().0.read(cx);
+        assert!(picker.search_focus(cx).is_focused(window));
+        assert_eq!(
+            picker.candidates().map(|p| &p.id).collect::<Vec<_>>(),
+            [&b.id]
+        );
+    });
+    visual.simulate_keystrokes("b e r a enter");
+    visual.run_until_parked();
+    assert_eq!(
+        app.read_with(&visual, |app, _| app.route().clone()),
+        Route::Review
+    );
+}
+
+#[gpui::test]
+fn r18_own_voice_confirmation_paints_one_primary_action(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let mut me = Person::new(PersonId::random(), "Synthetic person");
+    me.is_self = true;
+    save_people(&lib, &[&me]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    select(&people, &me, &mut visual);
+    people.update_in(&mut visual, |view, window, cx| {
+        view.open_own_voice(window, cx)
+    });
+    visual.run_until_parked();
+    people.update(&mut visual, |view, cx| {
+        view.fill_own_voice_for_test(1);
+        cx.notify();
+    });
+    crate::ui::kit::dialog_gate::click(&mut visual, "own-voice-choose-0", Role::RadioButton);
+    let primary = visual.update(crate::ui::kit::painted_primary_actions);
+    assert!(primary.iter().any(|id| id == "own-voice-use"));
+    assert!(!primary.iter().any(|id| id == "own-voice-cancel"));
+}
+
+/// Fable r13 #1: the "Use my voice from a meeting" dialog scrolled its voices
+/// in a bare scroll box, so Tab focused Play buttons below its visible part
+/// (at Largest with 3 and 5 voices; at Standard with 8). Each count at both
+/// sizes, through the dialog's own scrolling body.
+#[gpui::test]
+fn r13_own_voice_dialog_tab_reveals_every_voice(cx: &mut TestAppContext) {
+    for voices in [3_u32, 5, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let mut me = Person::new(PersonId::random(), "Erin Fiction");
+        me.is_self = true;
+        save_people(&lib, &[&me]);
+        let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+        let (people, window) = mounted(&app, cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        crate::ui::kit::resize(&mut visual, 1440., 900.);
+        select(&people, &me, &mut visual);
+        people.update_in(&mut visual, |view, window, cx| {
+            view.open_own_voice(window, cx)
+        });
+        visual.run_until_parked();
+        people.update(&mut visual, |view, cx| {
+            view.fill_own_voice_for_test(voices);
+            cx.notify();
+        });
+        visual.update(|window, cx| {
+            let dialog_tree = draw_and_read(window, cx);
+            assert!(
+                dialog_tree
+                    .nodes
+                    .iter()
+                    .any(|node| node.name == "Use my voice from a meeting")
+            );
+            let popover = gpui::component::ActiveTheme::theme(cx).popover;
+            let scale = window.scale_factor();
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.background.as_solid() == Some(popover)
+                        && (quad.bounds.size.width.0 - f32::from(window.rem_size() * 32.) * scale)
+                            .abs()
+                            < 1.
+                }),
+                "the dialog paints on the popover surface"
+            );
+        });
+        let plays = (1..=voices)
+            .map(|n| format!("Play Voice {n}"))
+            .collect::<Vec<_>>();
+        let mut required = plays.iter().map(String::as_str).collect::<Vec<_>>();
+        required.push("Cancel");
+        for size in [ReadingSize::Standard, ReadingSize::Largest] {
+            crate::ui::kit::use_text_size(&mut visual, size);
+            for scope in ["own-voice-dialog-scroll", "own-voice-dialog-body"] {
+                crate::ui::kit::assert_tab_region(
+                    &mut visual,
+                    &format!("Own voice, {voices} voices"),
+                    scope,
+                    &required,
+                );
+            }
+        }
+    }
+}
+
+/// Round 13: People's other scroll areas at both sizes in a short window:
+/// the Add person pane, the person's More popover and the work directory
+/// popover reveal every control; the list's rows (arrow keys) never take
+/// Tab focus.
+#[gpui::test]
+fn r13_people_panes_and_popovers_tab_reveal_their_controls(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let people = (0..30)
+        .map(|i| Person::new(PersonId::random(), format!("Synthetic Person {i:02}")))
+        .collect::<Vec<_>>();
+    save_people(&lib, &people.iter().collect::<Vec<_>>());
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let (view, window) = mounted(&app, cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    crate::ui::kit::resize(&mut visual, 1280., 560.);
+    for size in [ReadingSize::Standard, ReadingSize::Largest] {
+        crate::ui::kit::use_text_size(&mut visual, size);
+        // The rows move with the arrow keys from the list box.
+        crate::ui::kit::assert_owned_region(
+            &mut visual,
+            "People rows",
+            "people-rows",
+            "People",
+            &["end"],
+            &["home"],
+        );
+    }
+    select(&view, &people[0], &mut visual);
+    view.update_in(&mut visual, |view, window, cx| {
+        view.toggle_person_more(window, cx)
+    });
+    crate::ui::kit::assert_tab_region_at_both_sizes(
+        &mut visual,
+        "Person actions",
+        "person-more-popover",
+        &["Merge with another person…"],
+    );
+    view.update_in(&mut visual, |view, window, cx| {
+        view.toggle_person_more(window, cx)
+    });
+    view.update(&mut visual, |view, cx| {
+        view.directory.open = true;
+        cx.notify();
+    });
+    crate::ui::kit::assert_tab_region_at_both_sizes(
+        &mut visual,
+        "Work directory",
+        "person-directory-content",
+        &[],
+    );
+    view.update(&mut visual, |view, cx| {
+        view.directory.open = false;
+        cx.notify();
+    });
+    view.update_in(&mut visual, |view, window, cx| view.start_add(window, cx));
+    crate::ui::kit::assert_tab_region_at_both_sizes(
+        &mut visual,
+        "Add person",
+        "person-detail",
+        &["Name"],
+    );
+}
+
+/// Round 16, self-attack (context menus on rows): a person's menu is the
+/// same named menu from Shift+F10 (the Menu key) and from a right click on
+/// the row, counted from 0, its line a separator, and Escape returns to
+/// the list.
+#[gpui::test]
+fn r16_people_row_menu_is_one_named_menu_by_keyboard_and_right_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let first = Person::new(PersonId::random(), "Ada Fiction");
+    let second = Person::new(PersonId::random(), "Uma Fiction");
+    save_people(&lib, &[&first, &second]);
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    cx.update(|cx| {
+        let keys =
+            crate::ui::keymap::key_bindings_for(broscribe_platform::HostPlatform::Windows, cx);
+        cx.bind_keys(keys);
+    });
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.update(|window, cx| people.read(cx).focus_handle.clone().focus(window, cx));
+    draw(&mut visual);
+    let assert_open = |visual: &mut VisualTestContext, name: &str, how: &str| {
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.assert_menu(name),
+                [
+                    "Edit",
+                    "Merge with another person…",
+                    "Forget voice",
+                    "Forget person"
+                ],
+                "{how}"
+            );
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|node| node.role == "Splitter")
+                    .count(),
+                1,
+                "{how}"
+            );
+        });
+    };
+    visual.simulate_keystrokes("end menu");
+    draw(&mut visual);
+    assert_open(&mut visual, "Actions for Uma Fiction", "the Menu key");
+    visual.simulate_keystrokes("escape");
+    visual.update(|window, cx| {
+        assert!(people.read(cx).focus_handle.is_focused(window));
+    });
+    draw(&mut visual);
+    let row = visual.debug_bounds("people-row-0").expect("the first row");
+    visual.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Right,
+        gpui::Modifiers::none(),
+    );
+    visual.run_until_parked();
+    assert_open(&mut visual, "Actions for Ada Fiction", "a right click");
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn r76_people_draft_blocks_main_window_close_paths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Aster Example");
+    save_people(&lib, &[&person]);
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let main = cx.update(|cx| {
+        crate::ui::theme::init(cx);
+        crate::menu::install_app_menu(Some(&app), |_, _| {}, cx);
+        app.update(cx, |state, cx| {
+            state.navigate(
+                crate::state::Route::People {
+                    person: Some(person.id.clone()),
+                },
+                cx,
+            );
+        });
+        crate::ui::open_main_window(&app, &setup_deps(), cx).unwrap()
+    });
+    let mut visual = VisualTestContext::from_window(main.into(), cx);
+    visual.simulate_resize(crate::ui::windows::px_size((1250., 900.)));
+    visual.run_until_parked();
+    draw(&mut visual);
+
+    click(&mut visual, "person-edit", Role::Button);
+    visual.simulate_input(" Draft");
+    draw(&mut visual);
+
+    let has_prompt = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            !tree.all("person-discard").is_empty()
+                && !tree.all("person-keep-editing").is_empty()
+                && !tree.all("person-discard-changes").is_empty()
+        })
+    };
+    let window_open =
+        |cx: &mut TestAppContext| cx.update(|cx| main.update(cx, |_, _, _| ()).is_ok());
+
+    // 1. Native window close button (`on_window_should_close`).
+    assert!(
+        !visual.simulate_close(),
+        "window close button must block on an unsaved People draft"
+    );
+    visual.run_until_parked();
+    assert!(window_open(cx));
+    assert!(has_prompt(&mut visual));
+    click(&mut visual, "person-keep-editing", Role::Button);
+    assert!(!has_prompt(&mut visual));
+
+    // 2. File › Close (`select_file_close` -> `close_window_checked`).
+    visual.update(|window, _| window.activate_window());
+    cx.update(crate::menu::select_file_close);
+    visual.run_until_parked();
+    assert!(window_open(cx));
+    assert!(has_prompt(&mut visual));
+    click(&mut visual, "person-keep-editing", Role::Button);
+
+    // 3. Close shortcut even after navigating away to Today.
+    cx.update(|cx| {
+        app.update(cx, |state, cx| {
+            state.navigate(crate::state::Route::Today, cx)
+        });
+    });
+    visual.run_until_parked();
+    visual.update(|window, _| window.activate_window());
+    visual.simulate_keystrokes("secondary-w");
+    visual.run_until_parked();
+    assert!(window_open(cx));
+    assert_eq!(
+        cx.update(|cx| app.read(cx).route().clone()),
+        crate::state::Route::People {
+            person: Some(person.id.clone()),
+        }
+    );
+    assert!(has_prompt(&mut visual));
+
+    let discard = visual.update(|window, _| {
+        gpui::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|node| node.label() == Some("Discard changes"))
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(discard, gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert!(
+        !window_open(cx),
+        "Discard changes must close the main window"
+    );
+    assert_eq!(lib.load_person(&person.id).unwrap().name, "Aster Example");
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn r76_people_quit_explains_save_and_open_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Beryl Example");
+    save_people(&lib, &[&person]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&app, ReadingSize::Standard, cx);
+    app.update(visual, |state, cx| {
+        state.navigate(
+            crate::state::Route::People {
+                person: Some(person.id.clone()),
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    draw(visual);
+    click(visual, "person-edit", Role::Button);
+    visual.simulate_input(" Draft");
+    draw(visual);
+
+    let assert_blocked = |visual: &mut VisualTestContext, words| {
+        assert!(!visual.update(|_, cx| prepare_to_quit(|_| panic!("Quit resumed"), cx)));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("people-exit-blocked")),
+                ("Alert", words)
+            );
+        });
+    };
+    visual.update(|window, cx| {
+        window.open_dialog(cx, |dialog, _, _| dialog.title("Synthetic import dialog"));
+    });
+    visual.run_until_parked();
+    assert_blocked(
+        visual,
+        "Finish or dismiss the open dialog, then try quitting again.",
+    );
+    visual.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+        let people = cx.global::<OpenPeople>().1.upgrade().unwrap();
+        people.update(cx, |view, cx| {
+            view.editor.as_mut().unwrap().saving = true;
+            cx.notify();
+        });
+    });
+    assert_blocked(
+        visual,
+        "Wait for the People save to finish, then try quitting again.",
+    );
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn r77_people_editor_keeps_its_width_while_saving_and_confirming(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let person = Person::new(PersonId::random(), "Synthetic person");
+    save_people(&lib, &[&person]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&app, ReadingSize::Standard, cx);
+    app.update(visual, |state, cx| {
+        state.navigate(
+            crate::state::Route::People {
+                person: Some(person.id.clone()),
+            },
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    draw(visual);
+    click(visual, "person-edit", Role::Button);
+    visual.simulate_input(" Draft");
+    draw(visual);
+    let preferred = visual.update(|window, _| window.rem_size() * 25.);
+    let width = visual.debug_bounds("person-editor").unwrap().size.width;
+    assert_eq!(width, preferred);
+
+    let set_saving = |visual: &mut VisualTestContext, saving| {
+        visual.update(|_, cx| {
+            let people = cx.global::<OpenPeople>().1.upgrade().unwrap();
+            people.update(cx, |view, cx| {
+                view.editor.as_mut().unwrap().saving = saving;
+                cx.notify();
+            });
+        });
+        draw(visual);
+    };
+    set_saving(visual, true);
+    assert_eq!(
+        visual.debug_bounds("person-editor").unwrap().size.width,
+        width
+    );
+    set_saving(visual, false);
+    assert!(!visual.update(|_, cx| prepare_to_quit(|_| {}, cx)));
+    draw(visual);
+    assert_eq!(
+        visual.debug_bounds("person-editor").unwrap().size.width,
+        width
+    );
+
+    app.update(visual, |state, cx| {
+        let (config, ()) = broscribe_core::config::Config::update(&state.paths().data_dir, |cfg| {
+            cfg.appearance.reading_size = ReadingSize::Largest;
+            Ok(())
+        })
+        .unwrap();
+        state.set_config(config, cx);
+    });
+    crate::ui::kit::resize(visual, 600., 800.);
+    draw(visual);
+    let largest = visual.update(|window, _| window.rem_size() * 25.);
+    assert_eq!(largest, preferred * 2.);
+    let pane = visual.debug_bounds("person-detail-viewport").unwrap();
+    let form = visual.debug_bounds("person-editor").unwrap();
+    assert!(form.left() >= pane.left() && form.right() <= pane.right());
+    assert!(form.size.width < largest);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn r76_people_discard_question_is_not_clipped_at_largest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let mut person = Person::new(PersonId::random(), "Cleo Ferreira");
+    person.emails = vec!["cleo@example.invalid".into()];
+    save_people(&lib, &[&person]);
+    let app = state(dir.path(), lib, dir.path().join("unused"), cx);
+    let visual = people_window(&app, ReadingSize::Largest, cx);
+    visual.update(|_, cx| {
+        app.update(cx, |state, cx| {
+            state.navigate(
+                crate::state::Route::People {
+                    person: Some(person.id.clone()),
+                },
+                cx,
+            );
+        });
+    });
+    visual.simulate_resize(crate::ui::windows::px_size((1280., 800.)));
+    visual.run_until_parked();
+    draw(visual);
+
+    click(visual, "person-edit", Role::Button);
+    visual.simulate_input(" Draft");
+    draw(visual);
+
+    assert!(!visual.update(|_, cx| prepare_to_quit(|_| {}, cx)));
+    visual.run_until_parked();
+    draw(visual);
+    draw(visual);
+
+    let viewport = visual
+        .debug_bounds("person-detail-viewport")
+        .expect("person-detail-viewport bounds");
+    let discard = visual
+        .debug_bounds("person-discard")
+        .expect("person-discard bounds");
+    assert!(
+        discard.top() >= viewport.top() && discard.bottom() <= viewport.bottom(),
+        "person-discard ({discard:?}) must fit completely inside person-detail-viewport ({viewport:?}) at Largest"
+    );
 }

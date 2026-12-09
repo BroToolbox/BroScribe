@@ -19,14 +19,15 @@ use crate::ui::kit::{self, StatusKind, button};
 use std::time::Duration;
 
 use crate::ui::format::{format_clock, spoken_position};
+use crate::ui::kit::Button;
 use broscribe_core::ops::{self, DismissOutcome, SampleClip, SpeakerFence};
 use broscribe_core::{Library, MeetingId, Result, SpeakerId};
-use gpui::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui::component::kbd::Kbd;
+use gpui::base::TestTextExt as _;
+use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Action, AnyElement, Context, Div, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
+    Action, AnyElement, Context, Div, ElementId, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Window, div,
 };
@@ -161,7 +162,7 @@ pub fn sample_label(ix: usize, len: usize) -> String {
 }
 
 /// The line shown under the row while `clip` is current:
-/// `Sample 2 of 5 · 1:05 Speaker 3: text`.
+/// `Sample 2 of 5 · 1:05 Voice 3: text`.
 pub fn sample_line_text(ix: usize, len: usize, speaker: &str, clip: &SampleClip) -> String {
     let position = sample_label(ix, len);
     let time = format_clock(clip.start);
@@ -171,7 +172,7 @@ pub fn sample_line_text(ix: usize, len: usize, speaker: &str, clip: &SampleClip)
     }
 }
 
-/// "Sample 2 of 5 of Speaker 3: text", for assistive technology.
+/// "Sample 2 of 5 of Voice 3: text", for assistive technology.
 pub fn sample_aria(ix: usize, len: usize, speaker: &str, clip: &SampleClip) -> String {
     let position = sample_position(ix, len);
     let time = spoken_position(clip.start);
@@ -196,7 +197,7 @@ pub fn clip_of(source: &ClipSource, clip: &SampleClip) -> Clip {
 pub struct SampleControls<'a> {
     /// The row's sample key in the view's [`SamplePlayback`].
     pub key: &'a SharedString,
-    /// The speaker as the row names it ("Speaker 3", "Ana").
+    /// The speaker as the row names it ("Voice 3", "Ana").
     pub speaker: &'a str,
     pub clips: &'a [SampleClip],
     /// The recording can be played (else "Play sample" is disabled).
@@ -206,10 +207,19 @@ pub struct SampleControls<'a> {
 }
 
 pub struct SampleKeyboard<'a> {
-    pub focus: &'a FocusHandle,
-    pub window: &'a Window,
     pub actions: [&'a dyn Action; 3],
     pub context: &'static str,
+}
+
+pub(crate) struct SampleButtons {
+    pub play: Button,
+    pub navigation: Vec<Button>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SamplePresentation {
+    Compact,
+    Player(gpui::Rems),
 }
 
 impl SampleControls<'_> {
@@ -224,109 +234,22 @@ impl SampleControls<'_> {
         on_step: impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + Clone + 'static,
     ) -> Stateful<Div> {
         let speaker = self.speaker;
-        let play_id = format!("sample-play-{}", self.key);
         let len = self.clips.len();
-        let playing = playback.is_playing(self.key);
-        let reason = if self.playable {
-            format!("No clear stretch of speech to play for {speaker}")
-        } else {
-            "No recording to play".to_owned()
-        };
-        let enabled = playing || (self.playable && len > 0);
         let ix = cursor.index(self.key, len);
-        let decorate = |button: Button, action: usize, tooltip: &str| {
-            let button = button.small().ghost().tab_stop(self.tab_stop);
-            let Some(keyboard) = self.keyboard.as_ref() else {
-                return button;
-            };
-            let action = keyboard.actions[action];
-            button
-                .tooltip_with_action(tooltip.to_owned(), action, Some(keyboard.context))
-                .children(
-                    self.tab_stop
-                        .then(|| {
-                            Kbd::binding_for_action_in(action, keyboard.focus, keyboard.window)
-                        })
-                        .flatten(),
-                )
-        };
-        let play = if enabled {
-            let (text, aria, icon) = if playing {
-                (
-                    "Stop",
-                    format!("Stop the voice sample of {speaker}"),
-                    crate::ui::icons::STOP,
-                )
-            } else {
-                let aria = match self.clips.get(ix) {
-                    Some(clip) if len > 1 => {
-                        format!("Play {}", sample_aria(ix, len, speaker, clip))
-                    }
-                    _ => format!("Play a voice sample of {speaker}"),
-                };
-                ("Play sample", aria, crate::ui::icons::PLAY)
-            };
-            decorate(
-                button(play_id, text, true, cx, on_play)
-                    .icon(icon)
-                    .accessibility_label(aria),
-                0,
-                text,
-            )
-        } else {
-            Button::new(play_id)
-                .label("Play sample")
-                .icon(crate::ui::icons::PLAY)
-                .accessibility_label(reason.clone())
-                .tooltip(reason.clone())
-                .small()
-                .ghost()
-                .disabled(true)
-                .tab_stop(self.tab_stop)
-        };
-        let mut buttons = vec![play];
-        if len > 1 {
-            let aria =
-                |to: usize| format!("Play {}", sample_aria(to, len, speaker, &self.clips[to]));
-            let back = on_step.clone();
-            buttons.extend([
-                decorate(
-                    button(
-                        format!("sample-previous-{}", self.key),
-                        "Previous",
-                        enabled,
-                        cx,
-                        move |this: &mut V, window, cx| back(this, false, window, cx),
-                    )
-                    .icon(gpui::assets::IconName::ChevronLeft)
-                    .accessibility_label(aria((ix + len - 1) % len)),
-                    1,
-                    "Previous sample",
-                ),
-                decorate(
-                    button(
-                        format!("sample-next-{}", self.key),
-                        "Next",
-                        enabled,
-                        cx,
-                        move |this: &mut V, window, cx| on_step(this, true, window, cx),
-                    )
-                    .icon(gpui::assets::IconName::ChevronRight)
-                    .accessibility_label(aria((ix + 1) % len)),
-                    2,
-                    "Next sample",
-                ),
-            ]);
-        }
+        let SampleButtons { play, navigation } =
+            self.sample_buttons(cursor, playback, None, cx, (on_play, on_step));
         div()
             .id(id)
             .role(Role::Group)
             .aria_label(format!("Voice samples of {speaker}"))
             .flex()
             .flex_wrap()
-            .gap_2()
+            .min_w_0()
+            .max_w_full()
+            .gap(kit::SPACE_1)
             .items_center()
-            .child(ButtonGroup::new(format!("sample-buttons-{}", self.key)).children(buttons))
+            .child(play)
+            .children(navigation)
             .when(len > 1, |group| {
                 group.child(
                     crate::ui::text_line(
@@ -343,12 +266,154 @@ impl SampleControls<'_> {
                     crate::ui::text_line(
                         format!("sample-unavailable-{}", self.key),
                         Role::Label,
-                        reason,
+                        "No recording to play",
                     )
                     .text_role(TextRole::Caption)
                     .text_color(cx.theme().muted_foreground),
                 )
             })
+    }
+
+    pub(crate) fn sample_buttons<V: 'static>(
+        &self,
+        cursor: &SampleCursor,
+        playback: &SamplePlayback,
+        presentation: Option<SamplePresentation>,
+        cx: &Context<V>,
+        (on_play, on_step): (
+            impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+            impl Fn(&mut V, bool, &mut Window, &mut Context<V>) + Clone + 'static,
+        ),
+    ) -> SampleButtons {
+        let speaker = self.speaker;
+        let play_id = format!("sample-play-{}", self.key);
+        let len = self.clips.len();
+        let playing = playback.is_playing(self.key);
+        let reason = if self.playable {
+            format!("No clear stretch of speech to play for {speaker}")
+        } else {
+            "No recording to play".to_owned()
+        };
+        let enabled = playing || (self.playable && len > 0);
+        let ix = cursor.index(self.key, len);
+        let decorate = |button: Button, action: usize, description: String| {
+            let button = button.small().ghost().tab_stop(self.tab_stop);
+            let Some(keyboard) = self.keyboard.as_ref() else {
+                return button.tooltip(description);
+            };
+            let action = keyboard.actions[action];
+            button.tooltip_with_action(description, action, Some(keyboard.context))
+        };
+        let play_text = |button: Button, text| match presentation {
+            Some(SamplePresentation::Player(_)) => button,
+            Some(SamplePresentation::Compact) => button.child(
+                div()
+                    .text_role(TextRole::Caption)
+                    .child(text)
+                    .test_text(text),
+            ),
+            None => button.label(text),
+        };
+        let play = if enabled {
+            let (text, description, icon) = if playing {
+                (
+                    "Stop",
+                    format!("Stop the voice sample of {speaker}"),
+                    crate::ui::icons::STOP,
+                )
+            } else {
+                let description = match self.clips.get(ix) {
+                    Some(clip) if len > 1 => {
+                        format!("Play {}", sample_aria(ix, len, speaker, clip))
+                    }
+                    _ => format!("Play a voice sample of {speaker}"),
+                };
+                ("Play sample", description, crate::ui::icons::PLAY)
+            };
+            decorate(
+                play_text(button(play_id, "", true, cx, on_play), text)
+                    .icon(icon)
+                    .accessibility_label(format!("{text} · {speaker}")),
+                0,
+                description,
+            )
+        } else {
+            play_text(Button::new(play_id), "Play sample")
+                .icon(crate::ui::icons::PLAY)
+                .accessibility_label(format!("Play sample · {speaker}"))
+                .tooltip(reason.clone())
+                .small()
+                .ghost()
+                .disabled(true)
+                .tab_stop(self.tab_stop)
+        };
+        let play = play.when_some(presentation, |play, presentation| match presentation {
+            SamplePresentation::Compact => play,
+            SamplePresentation::Player(size) => gpui::Styled::rounded_full(play.outline())
+                .flex_none()
+                .size(size)
+                .border_color(cx.theme().input)
+                .when(playing, |play| {
+                    play.bg(cx.theme().list_active)
+                        .border_color(cx.theme().primary)
+                }),
+        });
+        let mut navigation = Vec::new();
+        if len > 1 {
+            let step_description = |to: usize| {
+                if enabled {
+                    format!("Play {}", sample_aria(to, len, speaker, &self.clips[to]))
+                } else {
+                    reason.clone()
+                }
+            };
+            let back = on_step.clone();
+            let nav_text = |label| if presentation.is_some() { "" } else { label };
+            navigation.extend([
+                decorate(
+                    button(
+                        format!("sample-previous-{}", self.key),
+                        nav_text("Previous"),
+                        enabled,
+                        cx,
+                        move |this: &mut V, window, cx| back(this, false, window, cx),
+                    )
+                    .icon(gpui::assets::IconName::ChevronLeft)
+                    .accessibility_label(format!("Previous sample · {speaker}")),
+                    1,
+                    step_description((ix + len - 1) % len),
+                ),
+                decorate(
+                    button(
+                        format!("sample-next-{}", self.key),
+                        nav_text("Next"),
+                        enabled,
+                        cx,
+                        move |this: &mut V, window, cx| on_step(this, true, window, cx),
+                    )
+                    .icon(gpui::assets::IconName::ChevronRight)
+                    .accessibility_label(format!("Next sample · {speaker}")),
+                    2,
+                    step_description((ix + 1) % len),
+                ),
+            ]);
+        }
+        SampleButtons { play, navigation }
+    }
+
+    /// Compact caption for the visible clip, including before the first play.
+    /// The longer transcript excerpt from `line` can stay with the sample
+    /// after playback begins.
+    pub(crate) fn clip_caption(&self, cursor: &SampleCursor) -> Option<String> {
+        let len = self.clips.len();
+        let ix = cursor.index(self.key, len);
+        let clip = self.clips.get(ix)?;
+        Some(format!(
+            "Sample {} of {len} · {} · at {}",
+            ix + 1,
+            format_clock(clip.end - clip.start),
+            format_clock(clip.start),
+        ))
     }
 
     /// The current start or playback result belongs to this sample's row.
@@ -436,6 +501,60 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn sample_controls_keep_visible_names_and_describe_the_clip_or_disabled_reason(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Samples;
+
+        impl gpui::Render for Samples {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let clips = [clip(0., "Beginning"), clip(4., "Continuation")];
+                div()
+                    .flex()
+                    .flex_col()
+                    .children([("available", true), ("unavailable", false)].map(
+                        |(key, playable)| {
+                            SampleControls {
+                                key: &key.into(),
+                                speaker: "Synthetic voice",
+                                clips: &clips,
+                                playable,
+                                tab_stop: true,
+                                keyboard: None,
+                            }
+                            .buttons(
+                                key,
+                                &SampleCursor::default(),
+                                &SamplePlayback::default(),
+                                cx,
+                                |_, _, _| {},
+                                |_, _, _, _| {},
+                            )
+                        },
+                    ))
+            }
+        }
+
+        cx.update(crate::ui::theme::init);
+        let (_, visual) = cx.add_window_view(|_, _| Samples);
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        for (id, label, description) in [
+            ("sample-play-available", "Play sample", "Beginning"),
+            ("sample-previous-available", "Previous", "Continuation"),
+            ("sample-next-available", "Next", "Continuation"),
+            (
+                "sample-play-unavailable",
+                "Play sample",
+                "No recording to play",
+            ),
+        ] {
+            let button = tree.assert_button_label(id, label);
+            assert!(button.name.ends_with("Synthetic voice"), "{button:?}");
+            assert!(button.description.contains(description), "{button:?}");
+        }
+    }
+
     #[test]
     fn the_cursor_steps_through_one_speakers_clips() {
         let (a, b): (SharedString, SharedString) = ("a".into(), "b".into());
@@ -490,12 +609,12 @@ mod tests {
         assert_eq!(sample_label(0, 1), "Sample");
         let c = clip(65.0, " Shall we start? ");
         assert_eq!(
-            sample_line_text(1, 5, "Speaker 3", &c),
-            "Sample 2 of 5 · 1:05 Speaker 3: Shall we start?"
+            sample_line_text(1, 5, "Voice 3", &c),
+            "Sample 2 of 5 · 1:05 Voice 3: Shall we start?"
         );
         assert_eq!(
-            sample_aria(1, 5, "Speaker 3", &c),
-            "Sample 2 of 5 of Speaker 3 at 1 minute 5 seconds: Shall we start?"
+            sample_aria(1, 5, "Voice 3", &c),
+            "Sample 2 of 5 of Voice 3 at 1 minute 5 seconds: Shall we start?"
         );
     }
 }

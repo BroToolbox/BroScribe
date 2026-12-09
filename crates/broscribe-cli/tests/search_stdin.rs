@@ -28,8 +28,9 @@ fn seed(lib_dir: &Path) {
         role: TrackRole::Mixed,
     }];
     for n in 1..=2 {
-        m.speakers
-            .push(Speaker::new(SpeakerId::new(n).unwrap(), "mixed"));
+        let mut speaker = Speaker::new(SpeakerId::new(n).unwrap(), "mixed");
+        speaker.talk_s = 4.0;
+        m.speakers.push(speaker);
     }
     for (i, (spk, start, text)) in [
         (1, 0.0, "We should ship the pricing memo"),
@@ -411,4 +412,53 @@ fn transcript_attribute_refuses_a_regrouped_view() {
     let (ok, v) = command(tmp, "transcript", &args, &input.to_string());
     assert!(ok, "{v}");
     assert_eq!(v["segments"], serde_json::json!([1]));
+}
+
+#[test]
+fn meetings_and_search_expose_summary_and_naming_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed(&tmp.path().join("lib"));
+    let lib = Library::open_existing(tmp.path().join("lib")).unwrap();
+    let meeting = lib.list_meeting_ids().unwrap().remove(0);
+    broscribe_core::ops::with_index(&lib, |tx, index| {
+        let meeting = tx.update_meeting(&meeting, |meeting| {
+            meeting.speakers[1].talk_s = 1.0;
+            meeting.segments[1].end = meeting.segments[1].start + 1.0;
+            Ok(())
+        })?;
+        index.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+    let (ok, rows) = command(
+        tmp.path(),
+        "meetings",
+        &["--needs-names", "--has-summary"],
+        "",
+    );
+    assert!(ok, "{rows}");
+    let row = &rows["meetings"][0];
+    assert_eq!(row["unnamed_voice_count"], 1);
+    assert_eq!(row["short_voice_count"], 1);
+    assert_eq!(row["has_summary"], true);
+    assert_eq!(row["participants"], serde_json::json!([]));
+    assert_eq!(row["speakers_need_name"], 1);
+    let (ok, hits) = search(
+        tmp.path(),
+        &["--needs-names", "--has-summary", "--page-size", "1"],
+        "",
+    );
+    assert!(ok, "{hits}");
+    assert_eq!(
+        hits["results"][0]["meeting_details"]["unnamed_voice_count"],
+        1
+    );
+    assert_eq!(
+        hits["results"][0]["meeting_details"]["short_voice_count"],
+        1
+    );
+    assert_eq!(hits["results"][0]["meeting_details"]["has_summary"], true);
+    assert_eq!(hits["results"][0]["meeting_processing_status"], "done");
+    let (ok, hits) = search(tmp.path(), &["--has-summary=false"], "");
+    assert!(ok, "{hits}");
+    assert_eq!(hits["results"], serde_json::json!([]));
 }

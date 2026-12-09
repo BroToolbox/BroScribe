@@ -7,7 +7,7 @@
 //! skipped) and every answer goes through the queue's own decisions, so the
 //! fences, the speaker recheck, Undo and Redo work as in the list.
 //!
-//! One voice: "Who is Speaker 2?" (or "Is this Ana Example?" when there is
+//! One voice: "Who is Voice 2?" (or "Is this Ana Example?" when there is
 //! a suggestion), its samples and two quotes, up to three people to choose
 //! with `1`–`3` (the suggestion first, then the closest voices), the person
 //! picker to search or add someone, and Can't tell (`D`), Not this person
@@ -22,6 +22,12 @@
 //! Merge profiles) or Different people, and Skip. The finish state lists
 //! what was answered and offers the skipped voices again.
 
+mod decisions;
+mod render;
+mod waveform;
+pub(super) use decisions::{RestoreOccurrence, reject_occurrence};
+pub(super) use waveform::Waveform;
+
 use std::collections::{HashMap, HashSet};
 
 use broscribe_core::ops::PersonDuplicate;
@@ -29,7 +35,6 @@ use gpui::Div;
 use gpui::component::kbd::Kbd;
 
 use super::*;
-use crate::ui::kit::Disc;
 
 /// Most people offered as one-key choices.
 pub const OPTION_KEYS: usize = 3;
@@ -38,9 +43,9 @@ pub const OPTION_KEYS: usize = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub key: RowKey,
-    /// "Speaker 2 · Weekly sync".
+    /// "Voice 2 · Weekly sync".
     pub voice: String,
-    /// "Named Ana Example", "Can't tell", "Named by the recheck".
+    /// "Named Ana Example", "Can't tell", "No longer in Review".
     pub outcome: String,
 }
 
@@ -68,6 +73,8 @@ pub struct FocusMode {
     /// What the last decision asked for each voice ("Named Ana Example").
     intents: HashMap<RowKey, String>,
     answers: Vec<Answer>,
+    selection: Option<(RowKey, Arc<identity::Group>, HashSet<MeetingId>)>,
+    changed_meetings: HashMap<RowKey, HashSet<MeetingId>>,
     /// Possible duplicates skipped (by their pair's IDs).
     skipped_pairs: HashSet<(String, String)>,
 }
@@ -108,7 +115,7 @@ impl FocusMode {
             let outcome = self
                 .intents
                 .remove(key)
-                .unwrap_or_else(|| "Named by the recheck".to_owned());
+                .unwrap_or_else(|| "No longer in Review".to_owned());
             self.answers.push(Answer {
                 key: key.clone(),
                 voice: self.labels.get(key).cloned().unwrap_or_default(),
@@ -234,7 +241,7 @@ pub fn options(
     out
 }
 
-/// "Who is Speaker 2?", or "Is this Ana Example?" with a suggestion.
+/// "Who is Voice 2?", or "Is this Ana Example?" with a suggestion.
 pub fn question(item: &ReviewItem) -> String {
     match proposal(item) {
         Some((_, name, _)) if accept_target(item).is_some() => format!("Is this {name}?"),
@@ -281,33 +288,78 @@ pub fn focus_key(keystroke: &Keystroke) -> Option<FocusKey> {
     })
 }
 
-fn key_hint(key: &'static str) -> Option<Kbd> {
-    Keystroke::parse(key).ok().map(Kbd::new)
+pub(super) struct StagedName {
+    key: RowKey,
+    action: Action,
+    name: String,
+    fence: Arc<SpeakerFence>,
+    revision: String,
+}
+
+pub(super) struct IdentifyList {
+    state: gpui::ListState,
+    focus: FocusHandle,
+    row_focus: FocusHandle,
+    target: Option<usize>,
+}
+
+impl IdentifyList {
+    pub(super) fn new(cx: &mut App) -> Self {
+        Self {
+            state: kit::list_state(gpui::ListAlignment::Top, kit::LIST_OVERDRAW),
+            focus: cx.focus_handle(),
+            row_focus: cx.focus_handle(),
+            target: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.state.reset(0);
+        self.target = None;
+    }
 }
 
 impl ReviewView {
     /// Opens the focused mode on every waiting voice, or (`Some`) on the
     /// voices heard in one meeting.
     pub(crate) fn enter_focus(&mut self, scope: Option<MeetingId>, cx: &mut Context<Self>) {
+        self.snapshot_generation += 1;
         self.end_naming(cx);
-        self.identity.clear_preview();
-        self.identity.show_duplicates = false;
+        self.staged_name = None;
+        self.clear_identity_preview();
         self.show_dismissed = false;
         self.row_popup = None;
         self.message = None;
         self.focus = Some(FocusMode::new(scope));
+        self.heard_list.reset();
+        self.finish_list.reset();
+        self.heard_list_key = None;
+        self.identify_scroll.set_offset(gpui::Point::default());
         self.focus_sync(cx);
         cx.notify();
     }
 
     /// Leaves the focused mode for the list, on the voice it showed.
     pub(crate) fn leave_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_focus(cx);
+        if matches!(
+            self.state.read(cx).route(),
+            crate::state::Route::Identify { .. }
+        ) {
+            self.state.update(cx, |state, cx| state.open_review(cx));
+        }
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub(super) fn clear_focus(&mut self, cx: &mut Context<Self>) {
         if self.focus.take().is_some() {
+            self.snapshot_generation += 1;
+            self.waveform = Waveform::default();
+            self.staged_name = None;
             self.end_naming(cx);
-            self.identity.clear_preview();
+            self.clear_identity_preview();
             self.playback.stop(&self.state, cx);
             self.reveal_selection = true;
-            self.focus_handle.focus(window, cx);
             cx.notify();
         }
     }
@@ -323,7 +375,7 @@ impl ReviewView {
         let Some(focus) = &self.focus else {
             return Vec::new();
         };
-        self.rows
+        self.rows[..self.primary_len]
             .iter()
             .enumerate()
             .filter(|(_, row)| {
@@ -376,12 +428,32 @@ impl ReviewView {
         if let Some(focus) = self.focus.as_mut() {
             focus.observe(&rows);
         }
+        let current = self.focus_row().map(ReviewRow::key);
+        let stale = (self.identity.identify.is_some()
+            && !current
+                .as_ref()
+                .is_some_and(|key| self.identification_for(key).is_some()))
+            || self
+                .staged_name
+                .as_ref()
+                .is_some_and(|staged| Some(&staged.key) != current.as_ref())
+            || self
+                .focus
+                .as_ref()
+                .and_then(|focus| focus.selection.as_ref())
+                .is_some_and(|(key, _, _)| Some(key) != current.as_ref());
+        if stale {
+            self.staged_name = None;
+            self.clear_identity_preview();
+            self.clear_focus_selection();
+            self.report_stale_selection(cx);
+        }
         if let Phase::Voice(ix) = self.focus_phase()
             && ix != self.selected
         {
             self.selected = ix;
+            self.identify_scroll.set_offset(gpui::Point::default());
             self.end_naming(cx);
-            self.identity.clear_preview();
             self.playback.stop(&self.state, cx);
         }
     }
@@ -393,7 +465,7 @@ impl ReviewView {
         }
     }
 
-    fn focus_row(&self) -> Option<&ReviewRow> {
+    pub(super) fn focus_row(&self) -> Option<&ReviewRow> {
         match self.focus_phase() {
             Phase::Voice(ix) => self.rows.get(ix),
             _ => None,
@@ -418,16 +490,176 @@ impl ReviewView {
         options(&row.entry.item, row.entry.live_suggestion_lines, &closest)
     }
 
+    pub(super) fn focus_includes(&self, key: &RowKey, meeting: &MeetingId) -> bool {
+        self.focus
+            .as_ref()
+            .and_then(|focus| focus.selection.as_ref())
+            .filter(|(selected, _, _)| selected == key)
+            .is_none_or(|(_, _, excluded)| !excluded.contains(meeting))
+    }
+
+    pub(super) fn displayed_group(&self, key: &RowKey) -> Option<&Arc<identity::Group>> {
+        self.identification_for(key)
+            .map(|preview| &preview.group)
+            .or_else(|| {
+                self.focus
+                    .as_ref()?
+                    .selection
+                    .as_ref()
+                    .filter(|(selected, _, _)| selected == key)
+                    .map(|(_, group, _)| group)
+            })
+            .or_else(|| self.identity.snapshot.groups.get(key))
+    }
+
+    pub(super) fn focus_include(
+        &mut self,
+        key: RowKey,
+        meeting: MeetingId,
+        include: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.displayed_group(&key).cloned() else {
+            return;
+        };
+        let Some(focus) = &mut self.focus else {
+            return;
+        };
+        if focus
+            .selection
+            .as_ref()
+            .is_none_or(|(selected, _, _)| selected != &key)
+        {
+            focus.selection = Some((key.clone(), group, HashSet::new()));
+        }
+        if let Some((_, _, excluded)) = &mut focus.selection {
+            if include {
+                excluded.remove(&meeting);
+            } else {
+                excluded.insert(meeting.clone());
+            }
+        }
+        self.set_preview_meeting(&key, &meeting, include);
+        self.snapshot_generation += 1;
+        cx.notify();
+    }
+
+    pub(super) fn clear_focus_selection(&mut self) {
+        if let Some(focus) = &mut self.focus
+            && focus.selection.take().is_some()
+        {
+            self.snapshot_generation += 1;
+        }
+    }
+
+    fn focus_link_label(&self, name: &str, row: &ReviewRow) -> String {
+        format!(
+            "Link {name} in {}",
+            meeting_title(row.entry.item.meeting_title.as_deref())
+        )
+    }
+
+    pub(super) fn focus_named(
+        &mut self,
+        key: &RowKey,
+        meetings: impl IntoIterator<Item = MeetingId>,
+    ) {
+        if let Some(focus) = &mut self.focus {
+            focus
+                .changed_meetings
+                .entry(key.clone())
+                .or_default()
+                .extend(meetings);
+        }
+    }
+
+    pub(super) fn stage_focus_name(
+        &mut self,
+        key: RowKey,
+        action: Action,
+        name: String,
+        revision: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.staged_name = None;
+        let Some(row) = self.focus_row().filter(|row| {
+            row.key() == key && row.speaker_revision().as_deref() == Some(revision.as_str())
+        }) else {
+            self.report_stale_name(cx);
+            return;
+        };
+        if self.displayed_group(&key).is_some() {
+            self.run(key, action, cx);
+            return;
+        }
+        let Some(fence) = row.fence.clone() else {
+            return;
+        };
+        self.snapshot_generation += 1;
+        self.staged_name = Some(StagedName {
+            key,
+            action,
+            name,
+            fence,
+            revision,
+        });
+        cx.notify();
+    }
+
+    fn report_stale_name(&mut self, cx: &mut Context<Self>) {
+        self.message_kind = StatusKind::Attention;
+        self.message =
+            Some("This speaker changed. Review the latest voice before naming it.".into());
+        cx.notify();
+    }
+
+    fn take_staged_name(&mut self) -> Option<StagedName> {
+        let staged = self.staged_name.take()?;
+        self.snapshot_generation += 1;
+        Some(staged)
+    }
+
+    fn confirm_focus_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving.is_some() || self.identity.saving {
+            self.wait_for_write(cx);
+        } else if self.identity.identify.is_some() {
+            self.save_identification(cx);
+        } else if let Some(staged) = self.take_staged_name() {
+            if let Some(row) = self.focus_row().filter(|row| {
+                row.key() == staged.key
+                    && self.displayed_group(&row.key()).is_none()
+                    && row.fence.as_ref() == Some(&staged.fence)
+                    && row.speaker_revision().as_deref() == Some(staged.revision.as_str())
+            }) {
+                let label = speaker_label(&row.entry.item);
+                self.run_with(
+                    staged.key,
+                    label,
+                    Some(staged.fence),
+                    staged.action,
+                    Some(staged.revision),
+                    cx,
+                );
+            } else {
+                self.report_stale_name(cx);
+            }
+        } else if self
+            .focus_row()
+            .is_some_and(|row| accept_target(&row.entry.item).is_some())
+        {
+            self.accept_selected(window, cx);
+        } else {
+            self.focus_search(window, cx);
+        }
+    }
+
     /// Chooses the `ix`-th one-key option for the current voice.
-    fn focus_choose(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn focus_choose(&mut self, option: FocusOption, cx: &mut Context<Self>) {
         let Some(row) = self.focus_row() else {
             return;
         };
-        let Some(option) = self.focus_options(row, cx).into_iter().nth(ix) else {
-            return;
-        };
         let key = row.key();
-        let Some(fence) = row.fence.clone() else {
+        let (Some(fence), Some(revision)) = (row.fence.clone(), row.speaker_revision()) else {
             return;
         };
         let action = if option.suggested {
@@ -435,15 +667,21 @@ impl ReviewView {
         } else {
             Action::Name {
                 choice: PersonChoice::Existing(option.person),
-                label: Some(option.name),
+                label: Some(option.name.clone()),
                 fence,
+                revision: Some(revision.clone()),
             }
         };
         self.end_naming(cx);
-        self.run(key, action, cx);
+        self.stage_focus_name(key, action, option.name, revision, cx);
     }
 
     fn focus_skip(&mut self, cx: &mut Context<Self>) {
+        self.snapshot_generation += 1;
+        self.staged_name = None;
+        self.clear_focus_selection();
+        self.clear_identity_preview();
+        self.identify_scroll.set_offset(gpui::Point::default());
         match self.focus_phase() {
             Phase::Voice(ix) => {
                 if let (Some(key), Some(focus)) =
@@ -496,6 +734,8 @@ impl ReviewView {
 
     pub(super) fn handle_focus_key(
         &mut self,
+        snapshot: (u64, u64),
+        options: &[FocusOption],
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -504,17 +744,28 @@ impl ReviewView {
             .naming
             .as_ref()
             .is_some_and(|n| n.picker.read(cx).search_focused(window, cx));
-        if in_search {
-            // Keys go to the search field; Escape returns to the voice.
-            if ev.keystroke.key == "escape" {
-                self.focus_handle.focus(window, cx);
-                cx.stop_propagation();
-            }
-            return;
-        }
         let Some(key) = focus_key(&ev.keystroke) else {
             return;
         };
+        if key == FocusKey::Leave {
+            cx.stop_propagation();
+            if self.identity.identify.is_some() {
+                if self.saving.is_none() && !self.identity.saving {
+                    self.cancel_identification(window, cx);
+                }
+            } else if self.take_staged_name().is_some() {
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            } else if in_search {
+                self.focus_handle.focus(window, cx);
+            } else {
+                self.leave_focus(window, cx);
+            }
+            return;
+        }
+        if in_search {
+            return;
+        }
         // Buttons take Enter and Space themselves.
         if matches!(key, FocusKey::Confirm | FocusKey::Play)
             && !self.focus_handle.is_focused(window)
@@ -522,8 +773,11 @@ impl ReviewView {
             return;
         }
         cx.stop_propagation();
-        if key == FocusKey::Leave {
-            self.leave_focus(window, cx);
+        if matches!(
+            key,
+            FocusKey::Confirm | FocusKey::Option(_) | FocusKey::CantTell | FocusKey::NotThisPerson
+        ) && !self.require_displayed_snapshot(snapshot, cx)
+        {
             return;
         }
         let writing = self.saving.is_some() || self.identity.saving;
@@ -535,574 +789,16 @@ impl ReviewView {
             (Phase::Voice(_), FocusKey::Search) => self.focus_search(window, cx),
             (_, FocusKey::Skip) if !writing => self.focus_skip(cx),
             (Phase::Voice(_) | Phase::Duplicate(_), _) if writing => self.wait_for_write(cx),
-            (Phase::Voice(_), FocusKey::Option(ix)) => self.focus_choose(ix, cx),
-            (Phase::Voice(_), FocusKey::Confirm) => {
-                if self.identity.identify.is_some() {
-                    self.save_identification(cx);
-                } else if self
-                    .focus_row()
-                    .is_some_and(|row| accept_target(&row.entry.item).is_some())
-                {
-                    self.accept_selected(window, cx);
-                } else {
-                    self.focus_search(window, cx);
+            (Phase::Voice(_), FocusKey::Option(ix)) => {
+                if let Some(option) = options.get(ix) {
+                    self.focus_choose(option.clone(), cx);
                 }
             }
-            (Phase::Voice(_), FocusKey::CantTell) => self.dismiss_selected(cx),
-            (Phase::Voice(_), FocusKey::NotThisPerson) => self.reject_selected(cx),
+            (Phase::Voice(_), FocusKey::Confirm) => self.confirm_focus_name(window, cx),
+            (Phase::Voice(_), FocusKey::CantTell) => self.focus_group_decision(false, cx),
+            (Phase::Voice(_), FocusKey::NotThisPerson) => self.focus_group_decision(true, cx),
             _ => {}
         }
-    }
-
-    pub(super) fn render_focus(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let phase = self.focus_phase();
-        if let Phase::Voice(_) = phase {
-            let view = cx.weak_entity();
-            window.defer(cx, move |window, cx| {
-                let _ = view.update(cx, |view, cx| view.ensure_focus_picker(window, cx));
-            });
-        }
-        let theme = cx.theme();
-        let scope_title = self.focus.as_ref().and_then(|f| f.scope.clone()).map(|m| {
-            self.rows
-                .iter()
-                .find(|r| r.entry.item.meeting_id == m)
-                .and_then(|r| r.entry.item.meeting_title.clone())
-                .unwrap_or_else(|| "this meeting".to_owned())
-        });
-        let rows: Vec<_> = self
-            .scoped_rows()
-            .into_iter()
-            .map(|(_, key, label)| (key, label))
-            .collect();
-        let heading = match phase {
-            Phase::Voice(_) => {
-                let (at, total) = self
-                    .focus
-                    .as_ref()
-                    .map_or((1, 1), |focus| focus.progress(&rows));
-                format!("Identify voices · {at} of {total}")
-            }
-            Phase::Duplicate(ix) => {
-                let total = self.identity.snapshot.duplicates.len();
-                format!("Possible duplicates · {} of {total}", ix + 1)
-            }
-            Phase::Loading => "Identify voices".to_owned(),
-            Phase::Finished => "Identify voices · finished".to_owned(),
-        };
-        let leave = button(
-            "identify-leave",
-            "Done for now",
-            true,
-            cx,
-            |this: &mut Self, window, cx| this.leave_focus(window, cx),
-        )
-        .ghost()
-        .small()
-        .tooltip("Back to the review queue (Esc)")
-        .children(key_hint("escape"));
-        let legend = match phase {
-            Phase::Voice(_) => Some(
-                "1–3 choose · Enter confirm · N search · D can’t tell · R not this person · S skip · Space play",
-            ),
-            Phase::Duplicate(_) => Some("S skip"),
-            _ => None,
-        };
-        let header = div()
-            .id("identify-header")
-            .role(Role::Group)
-            .aria_label("Identify voices")
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_3()
-            .child(leave)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(title("identify-title", heading))
-                    .children(scope_title.map(|t| {
-                        crate::ui::text_line("identify-scope", Role::Label, t)
-                            .text_role(TextRole::Caption)
-                            .text_color(theme.muted_foreground)
-                    })),
-            )
-            .children(legend.map(|text| {
-                div()
-                    .text_role(TextRole::Caption)
-                    .text_color(theme.muted_foreground)
-                    .child(text)
-            }));
-        let body = match phase {
-            Phase::Loading => kit::status_line(
-                "identify-loading",
-                StatusKind::Pending,
-                "Reading the review queue…",
-                cx,
-            )
-            .into_any_element(),
-            Phase::Voice(ix) => self.render_focus_voice(ix, window, cx).into_any_element(),
-            Phase::Duplicate(ix) => self.render_focus_duplicate(ix, cx).into_any_element(),
-            Phase::Finished => self.render_focus_finish(&rows, cx).into_any_element(),
-        };
-        div()
-            .id("identify")
-            .role(Role::Main)
-            .aria_label("Identify voices")
-            .key_context("IdentifyVoices")
-            .track_focus(&self.focus_handle.clone().tab_index(0).tab_stop(true))
-            .capture_key_down(cx.listener(Self::handle_focus_key))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| {
-                if this.identity.can_replay(false) {
-                    this.replay_identity(false, cx);
-                } else if this.undo.is_some() {
-                    this.undo_dismiss(cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Redo, _, cx| {
-                if this.identity.can_replay(true) {
-                    this.replay_identity(true, cx);
-                } else {
-                    cx.propagate();
-                }
-            }))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p(kit::DESK_PADDING)
-            .text_color(theme.foreground)
-            .child(header)
-            .child(self.render_identity_history(cx))
-            .children(self.render_activity(window, cx))
-            .child(
-                kit::desk_card("identify-card", cx)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(div().p_4().flex().flex_col().gap_4().child(body)),
-            )
-    }
-
-    fn render_focus_voice(
-        &self,
-        ix: usize,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let theme = cx.theme();
-        let Some(row) = self.rows.get(ix) else {
-            return div().id("identify-empty");
-        };
-        let item = &row.entry.item;
-        let key = row.key();
-        let readable = row.fence.is_some();
-        let writing = self.saving.is_some() || self.identity.saving;
-        let enabled = readable && !writing;
-        let group = self.identity.snapshot.groups.get(&key);
-        let context = match group {
-            Some(group) if group.meeting_count() > 1 => format!(
-                "{} · heard in {} meetings · {} of speech",
-                speaker_name(item.speaker_id),
-                group.meeting_count(),
-                speech_length(item.talk_s, false)
-            ),
-            _ => format!(
-                "{} · {} · {} · {} of speech",
-                speaker_name(item.speaker_id),
-                meeting_title(item.meeting_title.as_deref()),
-                local_date(&item.started_at),
-                speech_length(item.talk_s, false)
-            ),
-        };
-        let label = label_of(key.1, item.meeting_title.as_deref());
-        let pkey = playback_key(&key);
-        let samples = SampleControls {
-            key: &pkey,
-            speaker: &label,
-            clips: &row.samples,
-            playable: row.source.is_some(),
-            tab_stop: true,
-            keyboard: Some(SampleKeyboard {
-                focus: &self.focus_handle,
-                window,
-                actions: [&PlaySample, &PreviousSample, &NextSample],
-                context: "IdentifyVoices",
-            }),
-        };
-        let sample_buttons = samples.buttons(
-            "identify-samples",
-            &self.cursor,
-            &self.playback,
-            cx,
-            |this: &mut Self, _, cx| this.play_selected(cx),
-            |this: &mut Self, forward, _, cx| this.step_selected(forward, cx),
-        );
-        let quotes: Vec<_> = row
-            .entry
-            .sample_text
-            .iter()
-            .take(2)
-            .enumerate()
-            .map(|(qi, text)| {
-                crate::ui::kit::as_inset(div(), cx)
-                    .id(("identify-quote", qi))
-                    .px_3()
-                    .py_2()
-                    .text_role(TextRole::Body)
-                    .line_clamp(3)
-                    .child(format!("“{}”", text.trim()))
-            })
-            .collect();
-        let options = self.focus_options(row, cx);
-        let option_rows = options.iter().enumerate().map(|(oi, option)| {
-            let score = option
-                .score
-                .map(crate::views::person_picker::voice_score)
-                .map_or_else(String::new, |s| format!(" · {s}"));
-            let why = format!("{}{score}", option.why);
-            let aria = format!("{}, {why}", option.name);
-            let choose = button(
-                ("identify-option", oi),
-                option.name.clone(),
-                enabled,
-                cx,
-                move |this: &mut Self, _, cx| this.focus_choose(oi, cx),
-            )
-            .when_else(
-                option.suggested,
-                |b| kit::primary(b, !enabled, cx),
-                |b| b.outline(),
-            )
-            .accessibility_label(aria)
-            .children(key_hint(["1", "2", "3"][oi]));
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(kit::avatar(&option.name, Disc::Suggested, None, 32., cx))
-                .child(choose)
-                .child(
-                    div()
-                        .text_role(TextRole::Caption)
-                        .text_color(theme.muted_foreground)
-                        .child(why),
-                )
-        });
-        let choose_heading = if options.is_empty() {
-            "Search or add a person"
-        } else if accept_target(item).is_some() {
-            "Is it…"
-        } else {
-            "No suggestion. Closest voices:"
-        };
-        let has_suggestion = accept_target(item).is_some();
-        let foot = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                button(
-                    "identify-cant-tell",
-                    "Can’t tell",
-                    enabled,
-                    cx,
-                    |this: &mut Self, _, cx| this.dismiss_selected(cx),
-                )
-                .outline()
-                .tooltip("Set this voice aside without naming it. Restore it from Dismissed.")
-                .children(key_hint("d")),
-            )
-            .when(has_suggestion, |el| {
-                el.child(
-                    button(
-                        "identify-reject",
-                        "Not this person",
-                        enabled,
-                        cx,
-                        |this: &mut Self, _, cx| this.reject_selected(cx),
-                    )
-                    .outline()
-                    .tooltip("BroScribe won’t suggest this person for this voice again")
-                    .children(key_hint("r")),
-                )
-            })
-            .child(
-                button(
-                    "identify-skip",
-                    "Skip",
-                    !writing,
-                    cx,
-                    |this: &mut Self, _, cx| this.focus_skip(cx),
-                )
-                .ghost()
-                .tooltip("Leave it for later; it stays in the review queue")
-                .children(key_hint("s")),
-            );
-        div()
-            .id("identify-voice")
-            .flex()
-            .flex_col()
-            .gap_4()
-            .max_w(gpui::rems(44.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        crate::ui::text_line("identify-context", Role::Label, context)
-                            .text_role(TextRole::Caption)
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(crate::ui::heading("identify-question", question(item))),
-            )
-            .when(!readable, |el| {
-                el.child(kit::retry_line_with_id(
-                    "identify-unreadable",
-                    "identify-retry",
-                    "Can’t read this meeting",
-                    cx,
-                    |this, _, cx| this.reload(cx),
-                ))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(sample_buttons),
-                    )
-                    .children(samples.line("identify-sample-line", &self.cursor, cx))
-                    .children(self.playback.status_of(&pkey).map(|words| {
-                        kit::status_line(
-                            "identify-sample-status",
-                            StatusKind::Info,
-                            words.to_owned(),
-                            cx,
-                        )
-                    }))
-                    .when(row.source.is_none() || row.samples.is_empty(), |el| {
-                        el.child(
-                            crate::ui::text_line(
-                                "identify-no-sample",
-                                Role::Label,
-                                if row.source.is_some() {
-                                    "No voice sample for this speaker."
-                                } else {
-                                    "Recording unavailable."
-                                },
-                            )
-                            .text_role(TextRole::Caption),
-                        )
-                    }),
-            )
-            .child(div().flex().flex_col().gap_2().children(quotes))
-            .children(row.entry.identity_conflict.clone().map(|text| {
-                crate::ui::text_line("identify-conflict", Role::Label, text)
-                    .text_role(TextRole::Caption)
-            }))
-            .child(
-                div()
-                    .id("identify-choose")
-                    .role(Role::Group)
-                    .aria_label("Who is it")
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(crate::ui::subheading(
-                        "identify-choose-heading",
-                        choose_heading,
-                    ))
-                    .children(option_rows)
-                    .children(self.render_identity_preview(&key, cx))
-                    .children(
-                        self.naming
-                            .as_ref()
-                            .filter(|n| n.key == key && self.identity.identify.is_none())
-                            .map(|n| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        crate::ui::text_line(
-                                            "identify-search-label",
-                                            Role::Label,
-                                            "Someone else, or someone new (N)",
-                                        )
-                                        .text_role(TextRole::Caption)
-                                        .text_color(theme.muted_foreground),
-                                    )
-                                    .child(n.picker.clone())
-                            }),
-                    ),
-            )
-            .when(self.saving.as_ref().is_some_and(|(k, _)| *k == key), |el| {
-                el.child(kit::status_line(
-                    "identify-saving",
-                    StatusKind::Pending,
-                    "Saving…",
-                    cx,
-                ))
-            })
-            .child(foot)
-    }
-
-    fn render_focus_duplicate(&self, ix: usize, cx: &Context<Self>) -> gpui::Stateful<Div> {
-        let Some(duplicate) = self.identity.snapshot.duplicates.get(ix) else {
-            return div().id("identify-empty");
-        };
-        let enabled = !self.identity.saving
-            && self.saving.is_none()
-            && self.identity.snapshot.pending.is_none();
-        div()
-            .id("identify-duplicate")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .max_w(gpui::rems(44.))
-            .child(crate::ui::heading(
-                "identify-duplicate-question",
-                format!(
-                    "Is {} the same person as {}?",
-                    duplicate.names[0], duplicate.names[1]
-                ),
-            ))
-            .child(
-                crate::ui::text_line(
-                    "identify-duplicate-hint",
-                    Role::Label,
-                    "Merging keeps one profile and moves the other’s meetings, notes and voice samples to it.",
-                )
-                .text_role(TextRole::Caption)
-                .text_color(cx.theme().muted_foreground),
-            )
-            .child(self.render_duplicate(ix, duplicate, enabled, cx))
-            .child(
-                button(
-                    "identify-duplicate-skip",
-                    "Skip",
-                    enabled,
-                    cx,
-                    |this: &mut Self, _, cx| this.focus_skip(cx),
-                )
-                .ghost()
-                .tooltip("Leave it for later; it stays under Possible duplicates")
-                .children(key_hint("s")),
-            )
-    }
-
-    fn render_focus_finish(
-        &self,
-        rows: &[(RowKey, String)],
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let Some(focus) = &self.focus else {
-            return div().id("identify-empty");
-        };
-        let answers = focus.answers();
-        let skipped = focus.skipped_count(rows);
-        let heading = if answers.is_empty() && skipped == 0 {
-            if focus.scope.is_some() {
-                "No voices to identify in this meeting"
-            } else {
-                "No voices to identify"
-            }
-        } else if skipped == 0 {
-            "All voices answered"
-        } else {
-            "Done for now"
-        };
-        let mut words = vec![crate::ui::format::count(
-            answers.len() as u64,
-            "voice answered",
-            "voices answered",
-        )];
-        if skipped > 0 {
-            words.push(format!("{skipped} skipped, still in the review queue"));
-        }
-        let back = button(
-            "identify-finish-back",
-            "Back to the review queue",
-            true,
-            cx,
-            |this: &mut Self, window, cx| this.leave_focus(window, cx),
-        );
-        let again = (skipped > 0).then(|| {
-            button(
-                "identify-finish-skipped",
-                format!("Go over skipped voices ({skipped})"),
-                true,
-                cx,
-                |this: &mut Self, _, cx| {
-                    if let Some(focus) = this.focus.as_mut() {
-                        focus.revisit_skipped();
-                    }
-                    this.focus_sync(cx);
-                    cx.notify();
-                },
-            )
-        });
-        div()
-            .id("identify-finish")
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(kit::empty_state(
-                "identify-finish-title",
-                heading,
-                crate::ui::text_line("identify-finish-summary", Role::Status, words.join(" · ")),
-                true,
-                Some(back),
-                again,
-                cx,
-            ))
-            .when(!answers.is_empty(), |el| {
-                el.child(
-                    div()
-                        .id("identify-results")
-                        .role(Role::List)
-                        .aria_label("Answered voices")
-                        .flex()
-                        .flex_col()
-                        .children(answers.iter().enumerate().map(|(ai, answer)| {
-                            div()
-                                .id(("identify-result", ai))
-                                .role(Role::ListItem)
-                                .aria_label(format!("{}: {}", answer.voice, answer.outcome))
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child(div().text_role(TextRole::Label).child(answer.voice.clone()))
-                                .child(
-                                    div()
-                                        .text_role(TextRole::Caption)
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(answer.outcome.clone()),
-                                )
-                        })),
-                )
-            })
     }
 }
 
@@ -1118,9 +814,7 @@ mod tests {
     }
 
     fn rows(ns: &[u32]) -> Vec<(RowKey, String)> {
-        ns.iter()
-            .map(|&n| (key(n), format!("Speaker {n}")))
-            .collect()
+        ns.iter().map(|&n| (key(n), format!("Voice {n}"))).collect()
     }
 
     fn indexed(ns: &[u32]) -> Vec<(usize, RowKey)> {
@@ -1139,7 +833,7 @@ mod tests {
         assert_eq!(focus.progress(&rows(&[2, 3])), (2, 3));
         // A recheck named speaker 3 on its own.
         focus.observe(&rows(&[2]));
-        assert_eq!(focus.answers()[1].outcome, "Named by the recheck");
+        assert_eq!(focus.answers()[1].outcome, "No longer in Review");
         // Undo: speaker 1 waits again.
         focus.observe(&rows(&[1, 2]));
         assert_eq!(focus.answers().len(), 1);
@@ -1197,7 +891,7 @@ mod tests {
         assert_eq!(options[0].why, "Suggested");
 
         let unnamed = item(Assignment::None, None);
-        assert_eq!(question(&unnamed), "Who is Speaker 2?");
+        assert_eq!(question(&unnamed), "Who is Voice 2?");
         assert!(super::options(&unnamed, None, &[]).is_empty());
     }
 
@@ -1258,6 +952,43 @@ mod tests {
             let visual = &mut VisualTestContext::from_window((*window).into(), cx);
             visual.simulate_keystrokes(keys);
             visual.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn opening_identify_directly_offers_retry_after_the_first_read_fails(
+            cx: &mut TestAppContext,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, _) = fixtures::state(cx, dir.path());
+            let index = broscribe_core::index::Index::path(lib.root());
+            let original = dir.path().join("saved-index");
+            std::fs::rename(&index, &original).unwrap();
+            std::fs::write(&index, "Not a database").unwrap();
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            let window = cx.add_window(|window, cx| ReviewView::new(app, window, cx));
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert!(tree.all("identify-loading").is_empty());
+                assert!(
+                    tree.nodes[tree.find("identify-load-error")]
+                        .name
+                        .contains("Couldn't read the review queue.")
+                );
+                assert_eq!(
+                    tree.nodes[tree.find("identify-load-error-retry")].role,
+                    "Button"
+                );
+            });
+
+            std::fs::rename(original, index).unwrap();
+            crate::ui::kit::dialog_gate::click(
+                &mut visual,
+                "identify-load-error-retry",
+                Role::Button,
+            );
+            assert!(matches!(phase(&window, cx), Phase::Voice(_)));
         }
 
         #[gpui::test]
@@ -1374,7 +1105,663 @@ mod tests {
                 .expect("the closest voices are offered");
             assert_eq!(first, s.jose);
             press(&window, cx, "1");
+            assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
+            press(&window, cx, "enter");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(first)));
+        }
+
+        #[gpui::test]
+        fn r21_neon_escape_cancels_the_choice_before_leaving_identify(cx: &mut TestAppContext) {
+            let (window, app, lib, fixture, _dir) = open_review(cx);
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            press(&window, cx, "");
+            window
+                .update(cx, |view, window, cx| {
+                    let picker = view.picker().unwrap().clone();
+                    picker.update(cx, |picker, cx| {
+                        picker.set_query("silva", window, cx);
+                        let index = picker
+                            .candidates()
+                            .position(|person| person.id == fixture.ana)
+                            .unwrap();
+                        picker.pick(index, cx);
+                    });
+                })
+                .unwrap();
+            window
+                .update(cx, |view, _, _| assert!(view.staged_name.is_some()))
+                .unwrap();
+
+            press(&window, cx, "escape");
+            assert_eq!(current(&window, cx), sid(1));
+            window
+                .update(cx, |view, _, _| assert!(view.staged_name.is_none()))
+                .unwrap();
+            assert_eq!(named(&lib, &fixture, 1), (Assignment::None, None));
+
+            press(&window, cx, "escape");
+            assert!(
+                window
+                    .update(cx, |view, _, _| view.focused_mode().is_none())
+                    .unwrap()
+            );
+        }
+
+        #[gpui::test]
+        fn r21_neon_escape_cancels_a_batch_confirmation_before_leaving_identify(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::super::tests::open_review_with;
+            use broscribe_core::schema::Source;
+
+            let other = MeetingId::random();
+            let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                let mut first = lib.load_meeting(&fixture.meeting).unwrap();
+                fixtures::set_voice(&mut first, 1, &[1., 0.]);
+                first.speakers[0].talk_s = 45.;
+                first.speakers[0].assignment = first.speakers[1].assignment;
+                first.speakers[0].suggestion = first.speakers[1].suggestion.clone();
+                let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
+                second.processing = first.processing.clone();
+                second.speakers = vec![first.speakers[0].clone()];
+                second.speakers[0].talk_s = 5.;
+                second.segments = vec![first.segments[0].clone()];
+                ops::with_index(lib, |tx, index| {
+                    tx.save_meeting(&first)?;
+                    index.upsert_meeting(tx, &first)?;
+                    tx.create_meeting_dir(&second)?;
+                    tx.save_meeting(&second)?;
+                    index.upsert_meeting(tx, &second)
+                })
+                .unwrap();
+            });
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            let initial = named(&lib, &fixture, 1);
+            press(&window, cx, "1");
+            let key = (fixture.meeting.clone(), sid(1));
+            window
+                .update(cx, |view, _, _| {
+                    assert!(view.identification_for(&key).is_some())
+                })
+                .unwrap();
+
+            press(&window, cx, "escape");
+            assert_eq!(current(&window, cx), sid(1));
+            window
+                .update(cx, |view, _, _| {
+                    assert!(view.identification_for(&key).is_none())
+                })
+                .unwrap();
+            assert_eq!(named(&lib, &fixture, 1), initial);
+        }
+
+        #[gpui::test]
+        fn a_staged_picker_choice_cannot_overwrite_an_intervening_name(cx: &mut TestAppContext) {
+            use broscribe_core::queue::{CONFIRM_KIND, Queue};
+
+            let (window, app, lib, s, _dir) = open_review(cx);
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            assert_eq!(current(&window, cx), sid(1));
+            press(&window, cx, "");
+            window
+                .update(cx, |view, window, cx| {
+                    let picker = view.picker().unwrap().clone();
+                    picker.update(cx, |picker, cx| {
+                        picker.set_query("silva", window, cx);
+                        let ix = picker
+                            .candidates()
+                            .position(|person| person.id == s.ana)
+                            .unwrap();
+                        picker.pick(ix, cx);
+                    });
+                })
+                .unwrap();
+            let before = lib.load_meeting(&s.meeting).unwrap();
+            window
+                .update(cx, |view, _, _| assert!(view.staged_name.is_some()))
+                .unwrap();
+
+            ops::with_index(&lib, |tx, index| {
+                ops::name_speaker(
+                    tx,
+                    index,
+                    &s.meeting,
+                    sid(1),
+                    s.jose.as_str(),
+                    Vec::new(),
+                    &Config::default().profile.speaker_embedding,
+                )
+            })
+            .unwrap();
+            let after = lib.load_meeting(&s.meeting).unwrap();
+            assert_eq!(SpeakerFence::of(&before), SpeakerFence::of(&after));
+            // Leave the view on the old snapshot so only the writer can see
+            // the intervening name at the time the user presses Enter.
+            press(&window, cx, "enter");
+            assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(s.jose)));
+            assert!(
+                Queue::open(lib.root())
+                    .unwrap()
+                    .list(CONFIRM_KIND)
+                    .unwrap()
+                    .is_empty()
+            );
+            window
+                .update(cx, |view, _, _| {
+                    assert!(
+                        view.message
+                            .as_deref()
+                            .unwrap()
+                            .contains("speaker or suggestion changed")
+                    );
+                })
+                .unwrap();
+        }
+
+        #[gpui::test]
+        fn a_refreshed_voice_selection_never_acts_on_the_unchecked_meeting(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::super::tests::open_review_with;
+            use broscribe_core::schema::Source;
+
+            for (identify, stage_name, action) in [
+                (true, true, "d"),
+                (true, true, "r"),
+                (true, true, "enter"),
+                (true, false, "d"),
+                (false, true, "d"),
+                (false, true, "r"),
+            ] {
+                let other = MeetingId::random();
+                let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                    let mut first = lib.load_meeting(&fixture.meeting).unwrap();
+                    fixtures::set_voice(&mut first, 1, &[1., 0.]);
+                    first.speakers[0].talk_s = 45.;
+                    first.speakers[0].assignment = first.speakers[1].assignment;
+                    first.speakers[0].suggestion = first.speakers[1].suggestion.clone();
+                    let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
+                    second.title = Some("Another meeting".into());
+                    second.processing = first.processing.clone();
+                    second.speakers = vec![first.speakers[0].clone()];
+                    second.speakers[0].talk_s = 5.;
+                    second.segments = vec![first.segments[0].clone()];
+                    ops::with_index(lib, |tx, index| {
+                        tx.save_meeting(&first)?;
+                        index.upsert_meeting(tx, &first)?;
+                        tx.create_meeting_dir(&second)?;
+                        tx.save_meeting(&second)?;
+                        index.upsert_meeting(tx, &second)
+                    })
+                    .unwrap();
+                });
+                let primary = (fixture.meeting.clone(), sid(1));
+                if identify {
+                    app.update(cx, |state, cx| state.open_identify(None, cx));
+                    cx.run_until_parked();
+                    if stage_name {
+                        press(&window, cx, "1");
+                    }
+                } else {
+                    window
+                        .update(cx, |view, window, cx| view.accept_selected(window, cx))
+                        .unwrap();
+                }
+                let before = lib.load_meeting(&fixture.meeting).unwrap();
+                window
+                    .update(cx, |view, _, cx| {
+                        assert_eq!(view.rows[view.selected].key(), primary);
+                        assert_eq!(view.displayed_group(&primary).unwrap().meeting_count(), 2);
+                        assert_eq!(view.identification_for(&primary).is_some(), stage_name);
+                        if identify {
+                            view.focus_include(primary.clone(), fixture.meeting.clone(), false, cx);
+                        } else {
+                            view.set_preview_meeting(&primary, &fixture.meeting, false);
+                        }
+                        if let Some(preview) = view.identification_for(&primary) {
+                            assert_eq!(
+                                preview
+                                    .selected()
+                                    .map(|o| &o.meeting_id)
+                                    .collect::<Vec<_>>(),
+                                [&other]
+                            );
+                        }
+                    })
+                    .unwrap();
+                // Another client resolves the checked occurrence and the screen
+                // refreshes with the unchecked representative in the same slot.
+                ops::with_index(&lib, |tx, index| {
+                    let meeting = tx.load_meeting(&other)?;
+                    ops::dismiss_review(tx, index, &other, sid(1), &SpeakerFence::of(&meeting))
+                })
+                .unwrap();
+                let fresh = load_review(&lib).unwrap();
+                window
+                    .update(cx, |view, _, cx| {
+                        view.apply_rows(view.generation, Ok(fresh), cx);
+                        assert_eq!(view.rows[view.selected].key(), primary);
+                        assert!(!view.identity.snapshot.groups.contains_key(&primary));
+                        assert_eq!(view.displayed_group(&primary).unwrap().meeting_count(), 2);
+                    })
+                    .unwrap();
+                press(&window, cx, action);
+                let after = lib.load_meeting(&fixture.meeting).unwrap();
+                assert_eq!(
+                    ops::speaker_revision(&before, before.speaker(sid(1)).unwrap()),
+                    ops::speaker_revision(&after, after.speaker(sid(1)).unwrap()),
+                    "action {action} changed the unchecked meeting"
+                );
+                window
+                    .update(cx, |view, _, _| {
+                        let message = view.message.as_deref().unwrap();
+                        assert!(
+                            message.contains("Review the selection again"),
+                            "{action}: {message}"
+                        );
+                        assert!(view.identification_for(&primary).is_none());
+                    })
+                    .unwrap();
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            }
+        }
+
+        #[gpui::test]
+        fn identify_undo_restores_checked_meetings_after_a_writer_lock_failure(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::super::tests::open_review_with;
+            use broscribe_core::queue::{ENRICH_KIND, Queue};
+            use broscribe_core::schema::Source;
+            let extra: [MeetingId; 3] = std::array::from_fn(|_| MeetingId::random());
+            let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                let mut first = lib.load_meeting(&fixture.meeting).unwrap();
+                fixtures::set_voice(&mut first, 1, &[1., 0.]);
+                first.speakers[0].talk_s = 45.;
+                ops::with_index(lib, |tx, index| {
+                    tx.save_meeting(&first)?;
+                    index.upsert_meeting(tx, &first)?;
+                    for (ix, id) in extra.iter().enumerate() {
+                        let mut meeting =
+                            Meeting::new(id.clone(), Source::Import, first.started_at);
+                        meeting.title = Some(format!("Another meeting {}", ix + 1));
+                        meeting.processing = first.processing.clone();
+                        meeting.speakers = vec![first.speakers[0].clone()];
+                        meeting.segments = vec![first.segments[0].clone()];
+                        tx.create_meeting_dir(&meeting)?;
+                        tx.save_meeting(&meeting)?;
+                        index.upsert_meeting(tx, &meeting)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            });
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, cx| {
+                    let key = view.focus_row().unwrap().key();
+                    assert_eq!(view.identity.snapshot.groups[&key].meeting_count(), 4);
+                    view.focus_include(key, extra[2].clone(), false, cx);
+                })
+                .unwrap();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("identify-heard-heading")),
+                    ("Heading", "Where it was heard")
+                );
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|node| node.role == "CheckBox" && node.name == "Another meeting 3")
+                );
+                assert_eq!(
+                    tree.read(tree.find("identify-cant-tell")).1,
+                    "Can't tell · 3 meetings selected"
+                );
+            });
+            press(&window, cx, "d");
+            for id in [&fixture.meeting, &extra[0], &extra[1]] {
+                assert!(ops::review_dismissed(
+                    &lib.load_meeting(id).unwrap(),
+                    sid(1)
+                ));
+            }
+            assert!(!ops::review_dismissed(
+                &lib.load_meeting(&extra[2]).unwrap(),
+                sid(1)
+            ));
+            // A competing client holds the writer lock through the first Undo.
+            lib.write(|_| {
+                window
+                    .update(cx, |view, _, cx| view.undo_dismiss(cx))
+                    .unwrap();
+                cx.run_until_parked();
+                Ok(())
+            })
+            .unwrap();
+            window
+                .update(cx, |view, _, _| {
+                    assert_eq!(view.undo.as_ref().unwrap().group.as_ref().unwrap().len(), 3);
+                    assert!(
+                        view.message
+                            .as_deref()
+                            .unwrap()
+                            .contains("Couldn't restore")
+                    );
+                })
+                .unwrap();
+            for id in [&fixture.meeting, &extra[0], &extra[1]] {
+                assert!(ops::review_dismissed(
+                    &lib.load_meeting(id).unwrap(),
+                    sid(1)
+                ));
+            }
+            let queue = Queue::open(lib.root()).unwrap();
+            let job = lib
+                .write(|tx| {
+                    let mut conflict = tx.load_meeting(&extra[0])?;
+                    conflict
+                        .speaker_mut(sid(1))
+                        .unwrap()
+                        .rejected_person_ids
+                        .push(fixture.ana.clone());
+                    tx.save_meeting(&conflict)?;
+                    queue.enqueue(tx, ENRICH_KIND, extra[1].as_str(), serde_json::Value::Null)
+                })
+                .unwrap();
+            window
+                .update(cx, |view, _, cx| view.undo_dismiss(cx))
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |view, _, _| {
+                    assert_eq!(view.undo.as_ref().unwrap().group.as_ref().unwrap().len(), 1);
+                    let message = view.message.as_deref().unwrap();
+                    assert!(message.contains("Restored 1 voice."));
+                    assert!(
+                        message.contains("Skipped 1 voice because the meeting or speaker changed.")
+                    );
+                    assert!(message.contains("Couldn’t restore 1 voice."));
+                })
+                .unwrap();
+            assert!(!ops::review_dismissed(
+                &lib.load_meeting(&fixture.meeting).unwrap(),
+                sid(1)
+            ));
+            assert!(ops::review_dismissed(
+                &lib.load_meeting(&extra[1]).unwrap(),
+                sid(1)
+            ));
+            let run = queue.get(&job).unwrap().generation_run.unwrap();
+            lib.write(|tx| queue.cancel_generation(tx, &job, &run))
+                .unwrap();
+            window
+                .update(cx, |view, _, cx| view.undo_dismiss(cx))
+                .unwrap();
+            cx.run_until_parked();
+            for id in [&fixture.meeting, &extra[1], &extra[2]] {
+                assert!(!ops::review_dismissed(
+                    &lib.load_meeting(id).unwrap(),
+                    sid(1)
+                ));
+            }
+            assert!(ops::review_dismissed(
+                &lib.load_meeting(&extra[0]).unwrap(),
+                sid(1)
+            ));
+            window
+                .update(cx, |view, _, _| assert!(view.undo.is_none()))
+                .unwrap();
+        }
+
+        #[gpui::test]
+        fn identify_checks_and_counts_only_eligible_voices(cx: &mut TestAppContext) {
+            use super::super::super::tests::open_review_with;
+            use broscribe_core::schema::Source;
+            use gpui::base::test_support::snapshots;
+
+            let excluded = MeetingId::random();
+            let (window, app, lib, s, _dir) = open_review_with(cx, |lib, s| {
+                let mut first = lib.load_meeting(&s.meeting).unwrap();
+                fixtures::set_voice(&mut first, 1, &[1., 0.]);
+                fixtures::set_voice(&mut first, 2, &[1., 0.]);
+                let speaker = first.speaker_mut(sid(2)).unwrap();
+                speaker.assignment = Assignment::None;
+                speaker.suggestion = None;
+                speaker.rejected_person_ids.push(s.ana.clone());
+                let mut second = Meeting::new(excluded.clone(), Source::Import, first.started_at);
+                second.title = Some("Excluded meeting".into());
+                second.processing = first.processing.clone();
+                second.speakers = vec![first.speakers[0].clone()];
+                second.speakers[0].rejected_person_ids.push(s.ana.clone());
+                second.segments = vec![first.segments[0].clone()];
+                ops::with_index(lib, |tx, index| {
+                    tx.save_meeting(&first)?;
+                    index.upsert_meeting(tx, &first)?;
+                    tx.create_meeting_dir(&second)?;
+                    tx.save_meeting(&second)?;
+                    index.upsert_meeting(tx, &second)
+                })
+                .unwrap();
+            });
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            let (mixed, ineligible) = window
+                .update(cx, |view, _, cx| {
+                    let key = view.focus_row().unwrap().key();
+                    assert_eq!(view.identity.snapshot.groups[&key].meeting_count(), 2);
+                    view.preview_identification(
+                        key.clone(),
+                        view.identity.snapshot.groups[&key].clone(),
+                        PersonChoice::Existing(s.ana.clone()),
+                        Some("Ana".into()),
+                        cx,
+                    );
+                    let group = &view.identification_for(&key).unwrap().group;
+                    let excluded_ix = group
+                        .meeting_members
+                        .iter()
+                        .position(|indices| group.members[indices[0]].0.meeting_id == excluded)
+                        .unwrap();
+                    (1 - excluded_ix, excluded_ix)
+                })
+                .unwrap();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(900.), px(1100.)));
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                let controls = snapshots(window);
+                let checkbox = |ix| {
+                    controls
+                        .iter()
+                        .find(|node| {
+                            node.role() == Some(Role::CheckBox)
+                                && node.path().last().is_some_and(|id| {
+                                    id.to_string() == format!("identify-heard-include-{ix}")
+                                })
+                        })
+                        .unwrap()
+                };
+                assert_eq!(checkbox(mixed).indeterminate(), Some(true));
+                assert_eq!(checkbox(ineligible).checked(), Some(false));
+                assert_eq!(checkbox(ineligible).indeterminate(), Some(false));
+                assert!(
+                    tree.nodes[tree.find(&format!("identify-heard-excluded-{ineligible}"))]
+                        .name
+                        .contains("Earlier speaker decisions")
+                );
+                assert_eq!(
+                    tree.read(tree.find("identify-confirm")).1,
+                    "Link Ana in 1 meeting"
+                );
+            });
+            let mixed_control = format!("identify-heard-include-{mixed}");
+            crate::ui::kit::dialog_gate::click(&mut visual, &mixed_control, Role::CheckBox);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(
+                    tree.read(tree.find("identify-confirm")).1,
+                    "Link Ana in 0 meetings"
+                );
+            });
+            crate::ui::kit::dialog_gate::click(&mut visual, &mixed_control, Role::CheckBox);
+            press(&window, cx, "enter");
+            assert_eq!(
+                named(&lib, &s, 1),
+                (Assignment::Confirmed, Some(s.ana.clone()))
+            );
+            assert_eq!(named(&lib, &s, 2), (Assignment::None, None));
+            assert_eq!(
+                lib.load_meeting(&excluded)
+                    .unwrap()
+                    .speaker(sid(1))
+                    .unwrap()
+                    .assignment,
+                Assignment::None
+            );
+        }
+
+        #[gpui::test]
+        fn identify_virtual_lists_reach_the_last_of_hundreds_of_rows_by_keyboard(
+            cx: &mut TestAppContext,
+        ) {
+            use broscribe_core::ops::IdentityOccurrence;
+            use gpui::base::test_support::snapshots;
+
+            const COUNT: usize = 320;
+            let (window, app, _, _, _dir) = open_review(cx);
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_resize(gpui::size(px(840.), px(640.)));
+            let last_meeting = window
+                .update(&mut visual, |view, _, cx| {
+                    let key = view.focus_row().unwrap().key();
+                    let members: Vec<_> = (0..COUNT)
+                        .map(|ix| {
+                            let meeting_id = if ix == 0 {
+                                key.0.clone()
+                            } else {
+                                MeetingId::random()
+                            };
+                            (
+                                IdentityOccurrence {
+                                    meeting_id,
+                                    speaker_id: key.1,
+                                    meeting_title: Some(format!("Example meeting {}", ix + 1)),
+                                    revision: String::new(),
+                                    rejected: Vec::new(),
+                                    named_on_lines: Vec::new(),
+                                },
+                                None,
+                            )
+                        })
+                        .collect();
+                    let last = members.last().unwrap().0.meeting_id.clone();
+                    view.identity.snapshot.groups.insert(
+                        key,
+                        Arc::new(identity::Group {
+                            members,
+                            meeting_members: (0..COUNT).map(|ix| vec![ix]).collect(),
+                        }),
+                    );
+                    cx.notify();
+                    last
+                })
+                .unwrap();
+            let last_link = format!("identify-heard-open-{}", COUNT - 1);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.find("identify-heard-open-0");
+                assert!(tree.all(&last_link).is_empty());
+            });
+            window
+                .update(&mut visual, |view, window, cx| {
+                    view.heard_list.focus.focus(window, cx)
+                })
+                .unwrap();
+            visual.simulate_keystrokes("end");
+            crate::ui::kit::dialog_gate::draw(&mut visual);
+            window
+                .update(&mut visual, |view, window, _| {
+                    let link = snapshots(window)
+                        .into_iter()
+                        .find(|node| {
+                            node.path()
+                                .last()
+                                .is_some_and(|id| id.to_string() == last_link)
+                        })
+                        .unwrap();
+                    assert_eq!(link.focused(), Some(true));
+                    assert!(
+                        link.bounds()
+                            .intersects(&view.heard_list.state.viewport_bounds())
+                    );
+                    assert!(link.bounds().intersects(&view.identify_scroll.bounds()));
+                })
+                .unwrap();
+            visual.simulate_keystrokes("enter");
+            visual.simulate_event(gpui::KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            visual.run_until_parked();
+            visual.update(|_, cx| {
+                assert_eq!(app.read(cx).route().selected_meeting(), Some(&last_meeting))
+            });
+
+            app.update(&mut visual, |state, cx| state.open_identify(None, cx));
+            visual.run_until_parked();
+            window
+                .update(&mut visual, |view, _, cx| {
+                    view.rows.clear();
+                    view.primary_len = 0;
+                    let focus = view.focus.as_mut().unwrap();
+                    focus.answers = (0..COUNT)
+                        .map(|ix| Answer {
+                            key: (MeetingId::random(), sid(1)),
+                            voice: format!("Voice from meeting {}", ix + 1),
+                            outcome: "Can’t tell".into(),
+                        })
+                        .collect();
+                    cx.notify();
+                })
+                .unwrap();
+            let last_answer = format!("identify-result-{}", COUNT - 1);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                tree.find("identify-result-0");
+                assert!(tree.all(&last_answer).is_empty());
+            });
+            window
+                .update(&mut visual, |view, window, cx| {
+                    view.finish_list.focus.focus(window, cx)
+                })
+                .unwrap();
+            visual.simulate_keystrokes("end");
+            crate::ui::kit::dialog_gate::draw(&mut visual);
+            visual.update(|window, cx| {
+                let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+                assert_eq!(tree.nodes[tree.find(&last_answer)].role, "ListItem");
+            });
+            window
+                .update(&mut visual, |view, window, cx| {
+                    let list = &view.finish_list;
+                    assert_eq!(list.target, Some(COUNT - 1));
+                    assert!(list.focus.contains_focused(window, cx));
+                    assert!(list.row_focus.is_focused(window));
+                    let bounds = list.state.bounds_for_item(COUNT - 1).unwrap();
+                    assert!(bounds.intersects(&list.state.viewport_bounds()));
+                    assert!(bounds.intersects(&view.identify_scroll.bounds()));
+                })
+                .unwrap();
         }
 
         #[gpui::test]
