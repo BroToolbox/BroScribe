@@ -412,7 +412,7 @@ class Workflow(unittest.TestCase):
 
     def test_actions_are_the_release_pins_and_nothing_else(self):
         release = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        pins = dict(re.findall(r"uses: (actions/[a-z-]+)@([0-9a-f]{40})\n", release))
+        pins = dict(re.findall(r"uses: (actions/[a-z-]+)@([0-9a-f]{40})(?: # v[^\n]+)?\n", release))
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
         upload = f"actions/upload-artifact@{pins['actions/upload-artifact']}"
         download = f"actions/download-artifact@{pins['actions/download-artifact']}"
@@ -474,10 +474,12 @@ class Workflow(unittest.TestCase):
                           validate.split("      - name:", 1)[0])
 
     def test_diagnostics_are_uploaded_only_on_failure_and_never_published(self):
+        release = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        upload_line = re.search(r"(?m)^        uses: actions/upload-artifact@[0-9a-f]{40}(?: # v[^\n]+)?$", release).group(0)
         step = self.jobs["capture"].split("      - name: Upload the failure diagnostics\n", 1)[1]
         self.assertEqual(
             "        if: failure()\n"
-            "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
+            f"{upload_line}\n"
             "        with:\n"
             "          name: screenshots-diagnostics\n"
             "          path: ${{ runner.temp }}/screenshots-diagnostics\n"

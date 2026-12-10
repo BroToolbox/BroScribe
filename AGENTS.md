@@ -25,6 +25,7 @@ Read [docs/design.md](docs/design.md) first. It is the source of truth for what 
 - Before the first build, run `third_party/sherpa-onnx/fetch.sh`: it fetches the native libraries and checks them against `SHA256SUMS` (design §13).
 - Keep spikes and experiments inside this repo (`spikes/`, excluded from the workspace) so they inherit its Cargo configuration.
 - No git dependencies, and `cargo install` only at pinned versions older than 3 days with `--locked`; the age setting does not cover either. Native archives downloaded by build scripts are pinned by SHA-256 (design §13).
+- **GitHub Actions (`uses:`).** Only official GitHub-authored actions (`actions/*`) are allowed in `.github/workflows/`, referenced by a version tag (`@vX` / `@vX.Y.Z`) or a full 40-character commit SHA; third-party actions remain forbidden. Enforced in CI by `scripts/check-workflow-actions.py` and kept updated by `.github/dependabot.yml` (with a 3-day cooldown).
 - Commit `Cargo.lock`. Don't loosen or remove the age setting or skip the check to make a resolve succeed; pin the previous release.
 - Prefer few, well-maintained crates. State why each new dependency is needed in the commit message.
 

@@ -177,20 +177,70 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_ci_workflow_invariants_and_merge_gate(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual([], re.findall(r"(?m)^\s+uses:\s*\S+", ci))
+        actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", ci)
+        # 4 build jobs (macos, linux, windows, windows-release) each restore once and save on main push.
+        self.assertEqual(8, len(actions))
+        restore_refs = set()
+        save_refs = set()
+        for action in actions:
+            match = re.fullmatch(r"actions/cache/(restore|save)@(v[0-9]+(?:\.[0-9]+\.[0-9]+)?|[0-9a-f]{40})", action)
+            self.assertIsNotNone(match, f"unexpected CI action: {action}")
+            if match.group(1) == "restore":
+                restore_refs.add(match.group(2))
+            else:
+                save_refs.add(match.group(2))
+        self.assertEqual(1, len(restore_refs))
+        self.assertEqual(restore_refs, save_refs)
+        self.assertEqual(4, sum(1 for a in actions if a.startswith("actions/cache/restore@")))
+        self.assertEqual(4, sum(1 for a in actions if a.startswith("actions/cache/save@")))
+        self.assertEqual(
+            4,
+            ci.count(
+                "      - name: Save Cargo cache (main push only)\n"
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'\n"
+            ),
+        )
+        self.assertIn("third_party/sherpa-onnx/SHA256SUMS", ci)
+        self.assertIn("**/Cargo.toml", ci)
+        self.assertIn("scripts/docker-linux-test.sh", ci)
         self.assertNotIn("paths-ignore:", ci)
         self.assertIn("permissions: {}", ci)
         self.assertIn("PYTHONUTF8: \"1\"", ci)
         self.assertIn("python3 scripts/check-repo-hygiene.py", ci)
+        self.assertIn("python3 scripts/check-workflow-actions.py", ci)
         self.assertIn("shellcheck -x -P SCRIPTDIR", ci)
         self.assertIn("name: BroScribe CI", ci)
-        self.assertIn("needs: [supply-chain, macos, linux, windows]", ci)
-        self.assertEqual(3, ci.count("    needs: supply-chain\n"))
+        self.assertIn("needs: [supply-chain, macos, linux, windows, windows-release]", ci)
+        self.assertEqual(4, ci.count("    needs: supply-chain\n"))
+        self.assertIn("    if: success() && github.event_name != 'pull_request'\n", ci)
         self.assertIn('feature "(test-no-fsync|test-support)"', ci)
         self.assertIn("build --locked -p broscribe-app --bin broscribe-app", ci)
         docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
         self.assertIn("cargo build --locked -p broscribe-app --bin broscribe-app", docker_script)
         self.assertIn("APT::Update::Error-Mode=any", docker_script)
+
+        # Exercise the merge-gate Python snippet directly across PR, push, and failure states.
+        gate_section = ci.split("\n  merge-gate:\n", 1)[1]
+        gate_py = textwrap.dedent(gate_section.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        def run_gate(event: str, results: dict[str, str]) -> int:
+            needs_json = json.dumps({k: {"result": v} for k, v in results.items()})
+            return subprocess.run(
+                [sys.executable, "-c", gate_py],
+                env={**os.environ, "EVENT_NAME": event, "NEEDS_JSON": needs_json},
+                capture_output=True,
+                check=False,
+            ).returncode
+
+        base_ok = {"supply-chain": "success", "macos": "success", "linux": "success", "windows": "success"}
+        self.assertEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "skipped"}))
+        self.assertEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "success"}))
+        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "windows-release": "failure"}))
+        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "windows": "failure", "windows-release": "skipped"}))
+        self.assertNotEqual(0, run_gate("pull_request", {**base_ok, "macos": "skipped", "windows-release": "skipped"}))
+        self.assertEqual(0, run_gate("push", {**base_ok, "windows-release": "success"}))
+        self.assertNotEqual(0, run_gate("push", {**base_ok, "windows-release": "skipped"}))
+        self.assertEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "success"}))
+        self.assertNotEqual(0, run_gate("workflow_dispatch", {**base_ok, "windows-release": "skipped"}))
 
     def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
         refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
@@ -213,19 +263,28 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_ci_windows_uses_the_release_msvc_setup_and_prioritizes_the_linker(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8").split("\n  windows:\n", 1)[1]
+        win_dev, win_rel = ci.split("\n  windows-release:\n", 1)
         marker = "      - name: Native Windows prerequisites\n"
-        ci_setup = ci.split(marker, 1)[1].split("      - name:", 1)[0]
         release_setup = self.jobs["build"].split(marker, 1)[1].split("      - name:", 1)[0]
-        self.assertEqual(ci_setup, release_setup.replace("        if: runner.os == 'Windows'\n", "", 1))
-        builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
-                            r' +export PATH="\$msvc_bin:\$PATH"\n'
-                            r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', ci)
-        # Debug lane: Clippy, then tests (which also build the examples).
+        expected_setup = release_setup.replace("        if: runner.os == 'Windows'\n", "", 1)
+        for section in (win_dev, win_rel):
+            ci_setup = section.split(marker, 1)[1].split("      - name:", 1)[0]
+            self.assertEqual(ci_setup, expected_setup)
+            self.assertIn("CMAKE_GENERATOR=Ninja", ci_setup)
+        dev_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
+                                r' +export PATH="\$msvc_bin:\$PATH"\n'
+                                r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_dev)
+        rel_builds = re.findall(r'msvc_bin="\$\(cygpath -u "\$BROSCRIBE_MSVC_BIN"\)"\n'
+                                r' +export PATH="\$msvc_bin:\$PATH"\n'
+                                r' +scripts/build-target.sh x86_64-pc-windows-msvc (\w+)', win_rel)
+        # Dev lane: Clippy, tests (with examples), and broscribe-app binary link check.
         # Release lane: the shipped libraries and executables only.
-        self.assertEqual(builds, ["clippy", "test", "build"])
-        self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", ci)
-        self.assertIn("CMAKE_GENERATOR=Ninja", ci_setup)
-        self.assertIn("bin/rust-lld.exe", ci)
+        self.assertEqual(dev_builds, ["clippy", "test", "build"])
+        self.assertEqual(rel_builds, ["build"])
+        self.assertIn("x86_64-pc-windows-msvc build --locked -p broscribe-app --bin broscribe-app\n", win_dev)
+        self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", win_rel)
+        self.assertIn("bin/rust-lld.exe", win_dev)
+        self.assertIn("bin/rust-lld.exe", win_rel)
         self.assertIn("bin/rust-lld.exe", self.jobs["build"])
         self.assertIn("bin/rust-lld.exe", self.jobs["verify"])
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])

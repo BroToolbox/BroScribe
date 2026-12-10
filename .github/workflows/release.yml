@@ -423,7 +423,7 @@ jobs:
 
       - name: Upload sanitized macOS notarization logs on failure
         if: failure() && runner.os == 'macOS'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notary-logs-macos-arm64
           path: ${{ env.CARGO_TARGET_DIR }}/dist/notarization*.log
@@ -536,7 +536,7 @@ jobs:
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
       - name: Upload verified artifact, checksum and provenance
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}${{ steps.macos.outputs.status && format('-{0}', steps.macos.outputs.status) || '' }}${{ steps.windows_sign.outputs.status && format('-{0}', steps.windows_sign.outputs.status) || '' }}
           path: ${{ env.CARGO_TARGET_DIR }}/dist/${{ steps.macos.outputs.stem || steps.linux.outputs.stem || steps.windows.outputs.stem }}.*
@@ -544,7 +544,7 @@ jobs:
           compression-level: 0
 
       - name: Upload workflow debug symbols
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-symbols-${{ matrix.platform }}
           path: ${{ env.CARGO_TARGET_DIR }}/dist/symbols/*.zip
@@ -553,7 +553,7 @@ jobs:
           compression-level: 0
 
       - name: Upload workflow SPDX SBOM
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-sbom-${{ matrix.platform }}
           path: ${{ env.CARGO_TARGET_DIR }}/dist/sbom/*.spdx.json
@@ -801,19 +801,19 @@ jobs:
           git diff --exit-code -- Cargo.lock
 
       - name: Download verified macOS package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: macos-arm64-*
           path: downloads
 
       - name: Download verified Linux packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: linux-*
           path: downloads
 
       - name: Download verified Windows package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-x64-*
           path: downloads
@@ -898,7 +898,7 @@ jobs:
           echo 'signed=true' >> "$GITHUB_OUTPUT"
 
       - name: Attest verified release packages
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             artifacts/*/*.zip
