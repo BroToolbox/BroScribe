@@ -2046,6 +2046,37 @@ impl Server {
         )
         .await
     }
+
+    #[tool(
+        description = "Durably dismiss a permanently failed background job from Activity without deleting its files or recordings.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn dismiss_failed_job(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<DismissFailedJobInput>,
+    ) -> CallToolResult {
+        let job = match broscribe_core::queue::JobId::parse(&p.job_id) {
+            Ok(id) => id,
+            Err(error) => return reply::<Value>(Err(error)),
+        };
+        self.command_write(
+            &ctx,
+            Command::Queue {
+                action: QueueCmd::Dismiss {
+                    job,
+                    attempt: p.attempt,
+                },
+            },
+            None,
+        )
+        .await
+    }
 }
 
 fn inline_line(value: &str) -> bool {

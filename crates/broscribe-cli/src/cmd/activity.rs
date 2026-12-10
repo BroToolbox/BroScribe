@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 
-use broscribe_core::activity::{self, ActivityItem, ActivitySnapshot};
+use broscribe_core::activity::{self, ActivityItem, ActivitySnapshot, RecordingSessionLookup};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::{Error, Library, Result, schema::now};
-use broscribe_ipc::{Call, DaemonState, StoppedRecordingState};
+use broscribe_ipc::{Call, DaemonState};
 use broscribe_platform::LibraryWatcher;
 use broscribe_platform_native::NativePlatform;
 use serde_json::json;
@@ -24,14 +24,20 @@ pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
         let ActivitySnapshot {
             items,
             cleanup_details,
+            job_details,
             ..
         } = read()?;
-        // The paths Copy details gives in the app; `--watch` stays without them.
-        let details: BTreeMap<_, _> = cleanup_details
+        // The details Copy details gives in the app; `--watch` stays without them.
+        let mut details: BTreeMap<_, _> = cleanup_details
             .into_iter()
             .filter(|(_, details)| !details.text.is_empty())
             .map(|(id, details)| (id, details.text))
             .collect();
+        for (id, job) in job_details {
+            if !job.text.is_empty() {
+                details.entry(id).or_insert(job.text);
+            }
+        }
         let library_fp = super::library_fingerprint(lib.root());
         return ctx.emit(json!({ "items": items, "details": details }), |out| {
             write_items(out, &items, &details, &cli, &library_fp)
@@ -48,37 +54,24 @@ pub(super) fn run(ctx: &mut Ctx<'_>, watch: bool) -> Result<()> {
 }
 
 fn snapshot(lib: &Library, probe: &dyn ProcessProbe, data_dir: &Path) -> Result<ActivitySnapshot> {
-    let mut retryable = None;
-    activity::snapshot_with_recording_retries(lib, probe, now(), |session| {
-        retryable
-            .get_or_insert_with(|| {
-                let state = super::daemon::optional_call(data_dir, Call::Status)
-                    .ok()
-                    .flatten()
-                    .and_then(|value| serde_json::from_value(value).ok());
-                retryable_recordings(lib.root(), state)
-            })
-            .contains(session)
+    let mut sessions: Option<Option<HashMap<String, RecordingSessionLookup>>> = None;
+    activity::snapshot_with_recording_sessions(lib, probe, now(), |session| {
+        let fetched = sessions.get_or_insert_with(|| {
+            let state = super::daemon::optional_call(data_dir, Call::Status)
+                .ok()
+                .flatten()
+                .and_then(|value| serde_json::from_value::<DaemonState>(value).ok())
+                .filter(|state| crate::mcp::check_agent_library(lib.root(), state).is_ok());
+            state.and_then(|state| state.recording_session_lookups())
+        });
+        match fetched {
+            None => RecordingSessionLookup::Unavailable,
+            Some(map) => map
+                .get(session)
+                .cloned()
+                .unwrap_or(RecordingSessionLookup::Gone),
+        }
     })
-}
-
-fn retryable_recordings(library: &Path, state: Option<DaemonState>) -> HashSet<String> {
-    let Some(state) = state.filter(|state| crate::mcp::check_agent_library(library, state).is_ok())
-    else {
-        return HashSet::new();
-    };
-    state
-        .stopped
-        .into_iter()
-        .filter(|recording| {
-            matches!(recording.state, StoppedRecordingState::Failed { .. })
-                && !state
-                    .journal_issues
-                    .iter()
-                    .any(|issue| issue.session_id == recording.session_id)
-        })
-        .map(|recording| recording.session_id)
-        .collect()
 }
 
 fn watch_items(
@@ -154,6 +147,8 @@ fn write_items(
         write!(out, "{}  {}", item.id, item.label)?;
         if let Some(meeting) = &item.meeting {
             write!(out, " · {}", meeting.title)?;
+        } else if let Some(target) = &item.target {
+            write!(out, " · {target}")?;
         }
         writeln!(out, " · {}", item.progress.words)?;
         for line in details
@@ -395,7 +390,14 @@ mod tests {
                 .map(|action| action.verb)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(verbs(), [ActivityVerb::Retry, ActivityVerb::Open]);
+        assert_eq!(
+            verbs(),
+            [
+                ActivityVerb::Retry,
+                ActivityVerb::Open,
+                ActivityVerb::Dismiss
+            ]
+        );
         let report = retention::apply(
             &lib,
             &Config::default(),
@@ -405,6 +407,6 @@ mod tests {
         .unwrap();
         assert_eq!(report.deleted.len(), 1);
         assert!(!path.exists());
-        assert_eq!(verbs(), [ActivityVerb::Open]);
+        assert_eq!(verbs(), [ActivityVerb::Open, ActivityVerb::Dismiss]);
     }
 }

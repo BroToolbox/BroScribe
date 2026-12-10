@@ -2341,6 +2341,13 @@ pub(crate) enum QueueCmd {
         #[arg(long)]
         run: Option<String>,
     },
+    /// Dismiss a failed job from Activity without removing its files or recording.
+    Dismiss {
+        job: broscribe_core::queue::JobId,
+        /// Only dismiss this exact failure attempt (from `activity --json`).
+        #[arg(long)]
+        attempt: Option<String>,
+    },
     /// Run queued jobs of every kind until none is left, then exit.
     Work {
         /// One JSON object per line on stdout:

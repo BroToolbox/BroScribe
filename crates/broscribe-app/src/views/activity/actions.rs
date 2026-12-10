@@ -12,9 +12,10 @@ use gpui::component::WindowExt as _;
 use gpui::{App, Context, Window};
 
 use broscribe_core::queue::{JobId, JobState, Queue};
+use broscribe_platform_native::NativePlatform;
 use chrono::{DateTime, FixedOffset};
 
-use crate::jobs::{ChildKind, CliError};
+use crate::jobs::{ChildKind, CliError, core_user_text, failure_text};
 use crate::state::{AppEvent, Route, SettingsPage};
 use crate::ui::kit;
 use crate::views::setup::ModelDownloads;
@@ -95,13 +96,15 @@ pub(super) fn activate(
             }
         }
         Operation::CopyDetails => {
-            let details = view
-                .state
-                .read(cx)
-                .activity()
-                .read(cx)
-                .cleanup_details(job_id)
-                .map(str::to_owned);
+            let details = {
+                let feed = view.state.read(cx).activity().read(cx);
+                feed.cleanup_details(job_id)
+                    .or_else(|| {
+                        feed.job_failure_details(job_id)
+                            .map(|details| details.text.as_str())
+                    })
+                    .map(str::to_owned)
+            };
             if let Some(details) = details {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(details));
             }
@@ -110,6 +113,34 @@ pub(super) fn activate(
             view.state.update(cx, |state, cx| {
                 state.dismiss_job_failure(job_id.to_owned(), attempt.clone(), cx)
             });
+            // If a live transient failure event arrived before the queue
+            // snapshot loaded, best-effort persist its dismissal on disk too
+            // without blocking or erroring on non-dismissible/other-profile rows.
+            if !row.from_queue
+                && attempt.starts_with("queue:")
+                && let Ok(parsed_id) = JobId::parse(job_id)
+            {
+                let state = view.state.clone();
+                let library = state.read(cx).library().clone();
+                let expected = attempt.clone();
+                let write = cx.background_executor().spawn(async move {
+                    if let Ok(Some(queue)) = Queue::open_existing(library.root()) {
+                        let _ = library.write(|tx| {
+                            queue.dismiss_failed(
+                                tx,
+                                &parsed_id,
+                                Some(&expected),
+                                &*NativePlatform::process_probe(),
+                            )
+                        });
+                    }
+                });
+                cx.spawn(async move |_, cx| {
+                    write.await;
+                    state.update(cx, |state, cx| state.refresh_activity(cx));
+                })
+                .detach();
+            }
             // If other rows survive, return to a stable point in the dialog.
             // If this was the last one, the toolbar restores shell focus.
             view.close_focus.focus(window, cx);
@@ -130,6 +161,91 @@ fn activate_item(
         if let Some(meeting) = &item.meeting {
             open_meeting(view, &meeting.id, window, cx);
         }
+    } else if action.verb == ActivityVerb::Dismiss {
+        if let Ok(parsed_id) = JobId::parse(&item.id) {
+            let attempt = action
+                .command
+                .as_deref()
+                .and_then(|args| {
+                    args.windows(2)
+                        .find_map(|pair| (pair[0] == "--attempt").then(|| pair[1].clone()))
+                })
+                .or_else(|| item.failure_attempt.clone());
+            dismiss_queue_job(view, item, action, parsed_id, attempt, window, cx);
+        } else {
+            let attempt = model::failure_attempt(item);
+            view.state.update(cx, |state, cx| {
+                state.dismiss_job_failure(item.id.clone(), attempt, cx)
+            });
+            view.close_focus.focus(window, cx);
+        }
+    } else if action.verb == ActivityVerb::Discard {
+        let (name, frozen) = {
+            let feed = view.state.read(cx).activity().read(cx);
+            let details = feed.job_failure_details(&item.id);
+            let name = details
+                .and_then(|d| d.discard_name.clone())
+                .or_else(|| item.meeting.as_ref().map(|m| m.title.clone()))
+                .or_else(|| item.target.clone());
+            let frozen = details.and_then(|d| d.frozen_journal_folder.clone());
+            (name, frozen)
+        };
+        let entity = cx.weak_entity();
+        let cancel_entity = entity.clone();
+        let cancel_request = (item.id.clone(), action.clone());
+        let (item, action) = (item.clone(), action.clone());
+        view.popover.dismiss(window, cx);
+        confirm_recording_discard(
+            name.as_deref(),
+            frozen.as_deref(),
+            window,
+            cx,
+            restore_cleanup_action(cancel_entity, cancel_request.0, cancel_request.1),
+            move |window: &mut Window, cx: &mut App| {
+                let (entity, item, action) = (entity.clone(), item.clone(), action.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = entity.update(cx, |view, cx| {
+                        let still_available = {
+                            let rows = model::rows(view, cx);
+                            let feed = view.state.read(cx).activity().read(cx);
+                            rows.iter().any(|row| {
+                                row.item.id == item.id
+                                    && row.item.failure_attempt == item.failure_attempt
+                                    && row.item.actions.contains(&action)
+                                    && feed.command_status(&row.item).is_none()
+                            })
+                        };
+                        if !still_available {
+                            view.feedback = Some((
+                                kit::StatusKind::Failed,
+                                "This recording changed while the confirmation was open.".into(),
+                            ));
+                            view.keep_open_for_removal = true;
+                            view.state
+                                .update(cx, |state, cx| state.refresh_activity(cx));
+                            if !view.popover.is_open(cx) {
+                                view.popover.toggle(window, cx);
+                            }
+                            view.close_focus.focus(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(command) = &action.command {
+                            let mut confirmed_command = command.clone();
+                            if !confirmed_command.iter().any(|arg| arg == "--yes") {
+                                confirmed_command.push("--yes".into());
+                            }
+                            if run_cli(view, &item, &action, &confirmed_command, window, cx) {
+                                if !view.popover.is_open(cx) {
+                                    view.popover.toggle(window, cx);
+                                }
+                                view.close_focus.focus(window, cx);
+                            }
+                        }
+                    });
+                });
+            },
+        );
     } else if action.dismisses_foreign_cleanup() || action.keeps_discard() {
         let feed = view.state.read(cx).activity().read(cx);
         let Some(target) = feed.cleanup_target(&item.id) else {
@@ -191,11 +307,20 @@ fn activate_item(
             .update(cx, |state, cx| state.refresh_activity(cx));
         view.close_focus.focus(window, cx);
     } else if item.kind == ActivityKind::Import {
-        if let Some(id) = item
+        let import_run_id = item
             .id
             .strip_prefix("import-sheet:")
             .and_then(|id| id.parse().ok())
-        {
+            .or_else(|| {
+                let path = item.import_path.as_ref()?;
+                view.imports
+                    .read(cx)
+                    .summary_runs()
+                    .filter(|run| &run.path == path)
+                    .map(|run| run.id)
+                    .max()
+            });
+        if let Some(id) = import_run_id {
             if action.verb == ActivityVerb::Cancel {
                 view.imports
                     .update(cx, |imports, cx| imports.cancel_waiting(Some(id), cx));
@@ -304,11 +429,12 @@ fn run_cli(
     let verb = action.verb;
     let removal_request = item.id.starts_with(model::CLEANUP_ROW);
     let older_notice = item.id == broscribe_core::ledger::older::ROW;
+    let discarding_recording = verb == ActivityVerb::Discard;
     let dismissing_removal = removal_request && verb == ActivityVerb::Cancel;
     let dismissing_receipt =
         (item.id == SCHEDULED_STORAGE_ROW || older_notice) && verb == ActivityVerb::Cancel;
     // Keep feedback visible when the last row disappears.
-    view.keep_open_for_removal = removal_request || dismissing_receipt;
+    view.keep_open_for_removal = removal_request || dismissing_receipt || discarding_recording;
     let args: Vec<OsString> = command.iter().map(OsString::from).collect();
     let instructions = command.iter().any(|arg| arg == "--instructions-stdin");
     let job_id = item.id.clone();
@@ -381,6 +507,7 @@ fn run_cli(
                 // A pending removal's Try again ran the operation itself:
                 // say how it ended, from its result.
                 Ok(value) if removal_request || dismissing_receipt => cleanup_feedback(&value),
+                Ok(value) if discarding_recording => discard_recording_feedback(&value),
                 Ok(_) if verb == ActivityVerb::Retry => {
                     (kit::StatusKind::Done, "Retry requested.".into())
                 }
@@ -392,6 +519,8 @@ fn run_cli(
                         "Couldn't dismiss the Storage rule receipt."
                     } else if dismissing_removal {
                         "Couldn't dismiss the removal request."
+                    } else if discarding_recording {
+                        "Couldn't discard the recording."
                     } else if verb == ActivityVerb::Retry {
                         "Couldn't try the background job again."
                     } else {
@@ -408,6 +537,170 @@ fn run_cli(
     })
     .detach();
     true
+}
+
+fn dismiss_queue_job(
+    view: &mut ActivityToolbar,
+    item: &ActivityItem,
+    action: &ActivityAction,
+    parsed_id: JobId,
+    expected_attempt: Option<String>,
+    window: &Window,
+    cx: &mut Context<ActivityToolbar>,
+) {
+    let state = view.state.clone();
+    let app = state.read(cx);
+    let library = app.library().clone();
+    let feed = app.activity().clone();
+    if !feed.update(cx, |feed, cx| feed.begin_command(item, action, cx)) {
+        return;
+    }
+    let job_id = item.id.clone();
+    let fallback_attempt = expected_attempt
+        .clone()
+        .unwrap_or_else(|| model::failure_attempt(item));
+    let keeps_unsaved_recording = item.actions.iter().any(|a| {
+        matches!(a.verb, ActivityVerb::Discard) || a.command.as_deref().is_some_and(|args| {
+            matches!(args, [record, retry, ..] if record == "record" && retry == "retry")
+        })
+    });
+    if keeps_unsaved_recording {
+        view.keep_open_for_removal = true;
+    }
+    let write = cx.background_executor().spawn(async move {
+        let Some(queue) = Queue::open_existing(library.root())? else {
+            return Err(broscribe_core::Error::NotFound("job".into()));
+        };
+        library.write(|tx| {
+            queue.dismiss_failed(
+                tx,
+                &parsed_id,
+                expected_attempt.as_deref(),
+                &*NativePlatform::process_probe(),
+            )
+        })
+    });
+    cx.spawn_in(window, async move |view, cx| {
+        let result = write.await;
+        let dismissed = matches!(&result, Ok(_) | Err(broscribe_core::Error::NotFound(_)));
+        let kept_recording_notice = result.is_ok() && keeps_unsaved_recording;
+        feed.update(cx, |feed, cx| feed.finish_command(&job_id, dismissed, cx));
+        let _ = view.update_in(cx, |view, window, cx| {
+            match &result {
+                Ok(_) => {
+                    if kept_recording_notice {
+                        view.keep_open_for_removal = true;
+                        view.feedback = Some((
+                            kit::StatusKind::Done,
+                            "Dismissed from Activity. The recording is still kept.".into(),
+                        ));
+                    }
+                    view.close_focus.focus(window, cx);
+                }
+                Err(broscribe_core::Error::NotFound(_)) => {
+                    view.keep_open_for_removal = false;
+                    view.close_focus.focus(window, cx);
+                }
+                Err(error) => {
+                    view.keep_open_for_removal = true;
+                    view.feedback = Some((
+                        kit::StatusKind::Failed,
+                        failure_text(
+                            "Couldn't dismiss the failed job.",
+                            &core_user_text(error),
+                            "",
+                        ),
+                    ));
+                }
+            }
+            cx.notify();
+        });
+        if dismissed {
+            state.update(cx, |state, cx| {
+                state.dismiss_job_failure(job_id.clone(), fallback_attempt.clone(), cx);
+                state.refresh_activity(cx);
+            });
+        } else {
+            state.update(cx, |state, cx| state.refresh_activity(cx));
+        }
+    })
+    .detach();
+}
+
+fn discard_recording_feedback(value: &serde_json::Value) -> (kit::StatusKind, String) {
+    match value["status"].as_str() {
+        Some("already_saved") => (
+            kit::StatusKind::Done,
+            "This recording was already saved as a meeting.".into(),
+        ),
+        Some("left_in_place") => (
+            kit::StatusKind::Done,
+            value["message"]
+                .as_str()
+                .unwrap_or(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE)
+                .into(),
+        ),
+        _ if value["cleanup"] == "pending" => (
+            kit::StatusKind::Done,
+            "Recording discarded. Its files are being removed in the background.".into(),
+        ),
+        _ => (kit::StatusKind::Done, "Recording discarded.".into()),
+    }
+}
+
+fn confirm_recording_discard(
+    name: Option<&str>,
+    frozen: Option<&std::path::Path>,
+    window: &mut Window,
+    cx: &mut App,
+    cancelled: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    confirmed: impl Fn(&mut Window, &mut App) + Clone + 'static,
+) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let title = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || "Discard this recording?".into(),
+            |name| format!("Discard “{name}”?"),
+        );
+    let opener = window.focused(cx).unwrap_or_else(|| cx.focus_handle());
+    let mut spec = kit::ConfirmSpec::new(
+        kit::confirm_line("activity-discard-title", title),
+        "activity-discard-body",
+        "activity-discard-footer",
+        "activity-discard-cancel",
+        kit::confirm_line("activity-discard-confirm", DISCARD_RECORDING),
+    );
+    spec.warning = Some(kit::confirm_line(
+        "activity-discard-warning",
+        "This cannot be undone.",
+    ));
+    crate::views::panel::populate_discard_items(
+        &mut spec,
+        frozen,
+        "activity-discard-audio",
+        "activity-discard-transcript",
+        "activity-discard-samples",
+        "activity-discard-people",
+        "activity-discard-frozen-audio",
+    );
+    kit::confirm_dialog(
+        opener,
+        window,
+        cx,
+        move |_| Some(spec.clone()),
+        move |window, cx| {
+            cancelled(window, cx);
+            true
+        },
+        move |window, cx| {
+            confirmed(window, cx);
+            true
+        },
+    );
 }
 
 const DISCARD_RECORDING: &str = "Discard recording";

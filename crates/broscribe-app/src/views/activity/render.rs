@@ -172,10 +172,25 @@ fn failure_words(item: &ActivityItem) -> String {
     if item.id.starts_with(model::CLEANUP_ROW) {
         return pending_removal_words(item);
     }
+    let subject = item
+        .meeting
+        .as_ref()
+        .map(|meeting| meeting.title.as_str())
+        .or(item.target.as_deref());
     if item.progress.words == "Failed" {
-        format!("{}.", item.label)
-    } else {
+        match subject {
+            Some(subject) => format!("{}: {subject}.", item.label),
+            None => format!("{}.", item.label),
+        }
+    } else if item.progress.words.starts_with(&item.label)
+        || item.progress.words.starts_with("Couldn't")
+    {
         item.progress.words.clone()
+    } else {
+        match subject {
+            Some(subject) => format!("{}: {subject}. {}", item.label, item.progress.words),
+            None => format!("{}. {}", item.label, item.progress.words),
+        }
     }
 }
 
@@ -321,6 +336,11 @@ fn job_row(
         .when_some(item.meeting.as_ref(), |row, meeting| {
             row.child(meta("job-meeting", meeting.title.clone(), cx))
         })
+        .when(item.meeting.is_none(), |row| {
+            row.when_some(item.target.as_ref(), |row, target| {
+                row.child(meta("job-target", target.clone(), cx))
+            })
+        })
         .when_some(row.detail.as_ref(), |row, detail| {
             row.child(meta("job-detail", detail.clone(), cx))
         })
@@ -421,7 +441,12 @@ fn buttons(
             cx,
         ));
     }
+    let mut durable_dismiss = None;
     for action in &item.actions {
+        if action.verb == ActivityVerb::Dismiss {
+            durable_dismiss = Some(action);
+            continue;
+        }
         let label = match action.verb {
             ActivityVerb::Cancel if older_notice => "OK",
             ActivityVerb::Cancel
@@ -449,6 +474,8 @@ fn buttons(
             }
             ActivityVerb::Retry => "Try again",
             ActivityVerb::Open => "Open meeting",
+            ActivityVerb::Discard => "Discard recording",
+            ActivityVerb::Dismiss => unreachable!(),
         };
         let button = row_button(
             format!("job-{}", label.to_lowercase().replace(' ', "-")).into(),
@@ -463,7 +490,10 @@ fn buttons(
         .when_some(
             match label {
                 "Review discard" => view.discard_review_focus.get(&item.id),
-                _ if action.dismisses_foreign_cleanup() || action.keeps_discard() => {
+                _ if action.verb == ActivityVerb::Discard
+                    || action.dismisses_foreign_cleanup()
+                    || action.keeps_discard() =>
+                {
                     view.dismissal_focus.get(&item.id)
                 }
                 _ => None,
@@ -512,14 +542,11 @@ fn buttons(
             cx,
         ));
     }
-    if view
-        .state
-        .read(cx)
-        .activity()
-        .read(cx)
-        .cleanup_details(&item.id)
-        .is_some()
-    {
+    let has_details = {
+        let feed = view.state.read(cx).activity().read(cx);
+        feed.cleanup_details(&item.id).is_some() || feed.job_failure_details(&item.id).is_some()
+    };
+    if has_details {
         actions.push(row_button(
             "job-copy-details".into(),
             "Copy details",
@@ -529,7 +556,16 @@ fn buttons(
             cx,
         ));
     }
-    if row.dismissible() {
+    if let Some(action) = durable_dismiss {
+        actions.push(row_button(
+            "job-dismiss".into(),
+            "Dismiss",
+            row,
+            Operation::Item(action.clone()),
+            command.is_none(),
+            cx,
+        ));
+    } else if row.dismissible() {
         actions.push(row_button(
             "job-dismiss".into(),
             "Dismiss",
@@ -582,9 +618,14 @@ fn row_button(
     .accessibility_label(named_action.unwrap_or_else(|| match &item.meeting {
         Some(meeting) if label == "Open meeting" => format!("{label} {}", meeting.title),
         Some(meeting) => format!("{label}, {} · {}", item.label, meeting.title),
-        None => item.import_path.as_deref().map_or_else(
-            || format!("{label}, {}", item.label),
-            |path| format!("{label} {}", crate::views::import_sheet::file_label(path)),
+        None => item.target.as_deref().map_or_else(
+            || {
+                item.import_path.as_deref().map_or_else(
+                    || format!("{label}, {}", item.label),
+                    |path| format!("{label} {}", crate::views::import_sheet::file_label(path)),
+                )
+            },
+            |target| format!("{label}, {} · {target}", item.label),
         ),
     }))
 }
@@ -606,6 +647,7 @@ mod tests {
                 id: broscribe_core::MeetingId::parse(id).unwrap(),
                 title: title.into(),
             }),
+            target: None,
             state: ActivityState::Failed,
             progress: ActivityProgress {
                 fraction: None,
@@ -613,6 +655,8 @@ mod tests {
             },
             started_at: broscribe_core::schema::now(),
             failure_attempt: Some("digest".into()),
+            needs_model: false,
+            holds_only_copy: false,
             actions: Vec::new(),
             expires_at: None,
             related_meetings: Vec::new(),
