@@ -746,25 +746,15 @@ mod tests {
 
     #[gpui::test]
     fn form_offers_present_sections_and_exports_through_the_cli(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().display();
-        let reply = r#"{"path":"x","sections":[],"omitted":[]}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 cat > '{d}/stdin.json'\n\
-                 printf '{reply}'\n"
-            ),
-            &format!(
-                "fx_log_args {};fx_save_stdin {};fx_print {}",
-                ps_path(&dir.path().join("args.log")),
-                ps_path(&dir.path().join("stdin.json")),
-                ps_str(reply),
-            ),
-        );
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let args_log = dir.path().join("args.log");
+        let stdin_path = dir.path().join("stdin.json");
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            crate::test_support::append_log_line(&args_log, &req.full_joined());
+            std::fs::write(&stdin_path, req.stdin.unwrap_or_default())
+                .map_err(|e| CliError::new("io", e.to_string()))?;
+            Ok(json!({"path": "x", "sections": [], "omitted": []}))
+        });
 
         // Without generated content only the transcript can be exported.
         let bare = lib.load_meeting(&s.meeting).unwrap();

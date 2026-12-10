@@ -710,19 +710,13 @@ mod tests {
     #[gpui::test]
     fn toolbar_recording_is_single_flight_session_bound_and_event_driven(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let status = r#"{"installed":false}"#;
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!("echo '{status}'"),
-            &format!("fx_echo {}", crate::test_support::ps_str(status)),
-        );
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     broscribe_platform::resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Config::default(),
                     Library::open(dir.path().join("library")).unwrap(),
-                    cli,
+                    |_, _| Ok(json!({"installed": false})),
                 ),
                 cx,
             )

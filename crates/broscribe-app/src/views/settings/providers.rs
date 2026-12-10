@@ -1606,7 +1606,7 @@ impl ProvidersView {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     use broscribe_core::Library;
@@ -1616,8 +1616,6 @@ pub(crate) mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-
-    use crate::test_support::{ps_path, write_cli};
 
     /// The synthetic agent CLI the fake registry lists with consent text.
     pub(crate) const AGENT: &str = "synthetic-agent";
@@ -1631,7 +1629,10 @@ pub(crate) mod tests {
     /// `staged-selection`, respectively.
     /// `test` answers `test-reply.json`, or fails with `test-error.json`,
     /// when present. Nothing reaches a vendor.
-    pub(crate) fn synthetic_providers_cli(dir: &Path, data_dir: &Path) -> PathBuf {
+    pub(in crate::views::settings) fn synthetic_providers_cli(
+        dir: &Path,
+        data_dir: &Path,
+    ) -> super::super::tests::TestCli {
         let list = dir.join("providers.json");
         std::fs::write(
             &list,
@@ -1650,45 +1651,49 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::create_dir_all(data_dir).unwrap();
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{log}'\n\
-                 if [ \"$5\" = set-key ]; then cat > '{stdin}'; fi\n\
-                 if [ \"$5\" = enable ] && [ -f '{staged}' ]; then cp '{staged}' '{config}'; fi\n\
-                 if [ \"$5\" = configure ] && [ -f '{setup}' ]; then cp '{setup}' '{config}'; fi\n\
-                 if [ \"$4\" = models ] && [ \"$5\" = use ] && [ -f '{selection}' ]; then cp '{selection}' '{config}'; fi\n\
-                 if [ \"$5\" = test ] && [ -f '{reply}' ]; then cat '{reply}'; exit 0; fi\n\
-                 if [ \"$5\" = test ] && [ -f '{error}' ]; then cat '{error}'; exit 1; fi\n\
-                 cat '{list}'\n",
-                log = dir.join("args.log").display(),
-                stdin = dir.join("stdin.bin").display(),
-                staged = Config::path(&dir.join("staged")).display(),
-                setup = Config::path(&dir.join("staged-setup")).display(),
-                selection = Config::path(&dir.join("staged-selection")).display(),
-                config = Config::path(data_dir).display(),
-                reply = dir.join("test-reply.json").display(),
-                error = dir.join("test-error.json").display(),
-                list = list.display(),
-            ),
-            &format!(
-                "fx_log_args {log};if((fx_arg 5) -ceq 'set-key'){{fx_save_stdin {stdin}}};\
-                 if((fx_arg 5) -ceq 'enable' -and (fx_exists {staged})){{[IO.File]::Copy({staged},{config},$true)}};\
-                 if((fx_arg 5) -ceq 'configure' -and (fx_exists {setup})){{[IO.File]::Copy({setup},{config},$true)}};\
-                 if((fx_arg 4) -ceq 'models' -and (fx_arg 5) -ceq 'use' -and (fx_exists {selection})){{[IO.File]::Copy({selection},{config},$true)}};\
-                 if((fx_arg 5) -ceq 'test' -and (fx_exists {reply})){{fx_cat {reply};exit 0}};\
-                 if((fx_arg 5) -ceq 'test' -and (fx_exists {error})){{fx_cat {error};exit 1}};fx_cat {list}",
-                log = ps_path(&dir.join("args.log")),
-                stdin = ps_path(&dir.join("stdin.bin")),
-                staged = ps_path(&Config::path(&dir.join("staged"))),
-                setup = ps_path(&Config::path(&dir.join("staged-setup"))),
-                selection = ps_path(&Config::path(&dir.join("staged-selection"))),
-                config = ps_path(&Config::path(data_dir)),
-                reply = ps_path(&dir.join("test-reply.json")),
-                error = ps_path(&dir.join("test-error.json")),
-                list = ps_path(&list),
-            ),
-        )
+        let log = dir.join("args.log");
+        let stdin_path = dir.join("stdin.bin");
+        let staged = Config::path(&dir.join("staged"));
+        let setup = Config::path(&dir.join("staged-setup"));
+        let selection = Config::path(&dir.join("staged-selection"));
+        let config = Config::path(data_dir);
+        let reply = dir.join("test-reply.json");
+        let error = dir.join("test-error.json");
+        super::super::tests::TestCli::fake(move |req, _| {
+            crate::test_support::append_log_line(&log, &req.full_joined());
+            let words = req.words();
+            let first = words.first().map(|w| w.as_ref()).unwrap_or("");
+            let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+            if second == "set-key" {
+                std::fs::write(&stdin_path, req.stdin.unwrap_or_default())
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            if second == "enable" && staged.is_file() {
+                std::fs::copy(&staged, &config)
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            if second == "configure" && setup.is_file() {
+                std::fs::copy(&setup, &config)
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            if first == "models" && second == "use" && selection.is_file() {
+                std::fs::copy(&selection, &config)
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            if second == "test" && reply.is_file() {
+                let bytes = std::fs::read(&reply)
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                return crate::test_support::cli_result_raw(0, &bytes);
+            }
+            if second == "test" && error.is_file() {
+                let bytes = std::fs::read(&error)
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                return crate::test_support::cli_result_raw(1, &bytes);
+            }
+            let bytes = std::fs::read(&list)
+                .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            crate::test_support::cli_result_raw(0, &bytes)
+        })
     }
 
     /// The config the synthetic CLI saves when [`AGENT`] is enabled.
@@ -1728,12 +1733,7 @@ pub(crate) mod tests {
         }
         let config = config.unwrap_or_default();
         let library = Library::open(dir.join("lib")).unwrap();
-        cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(paths, config, library, cli),
-                cx,
-            )
-        })
+        cx.new(|cx| AppState::new(cli.into_init(paths, config, library), cx))
     }
 
     pub(crate) fn agent_consented(state: &Entity<AppState>, cx: &TestAppContext) -> bool {

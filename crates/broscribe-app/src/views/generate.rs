@@ -3138,8 +3138,6 @@ impl ModelLists {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use broscribe_core::config::ProviderConfig;
     use broscribe_core::queue::ENRICH_KIND;
     use broscribe_core::schema::Meeting;
@@ -3367,15 +3365,16 @@ mod tests {
         assert!(listed.is_empty());
     }
 
-    /// A synthetic `broscribe`: argv to `args.log`; `providers list` prints
-    /// `providers.json`; `providers models <id>` logs the ID to `models.log`
-    /// and prints `models.json` (or fails while `models-fail` exists);
-    /// `enrich` answers queued with `job` (or `library_busy` while `busy`
-    /// exists). Nothing reaches a vendor.
-    fn synthetic_cli(dir: &Path, job: &JobId, meeting_file: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
-        let d = dir.display();
-        let meeting = meeting_file.display();
+    /// In-process fake `broscribe` for generate tests: logs argv to `args.log`;
+    /// `providers list` reads `providers.json`; `providers models <id>` logs
+    /// the ID to `models.log` and reads `models.json` (or fails while
+    /// `models-fail` exists); `enrich` answers queued with `job` (or
+    /// `library_busy` while `busy` exists). Nothing reaches a vendor.
+    fn fake_cli_handler(
+        dir: &Path,
+        job: &JobId,
+        meeting_file: &Path,
+    ) -> impl crate::test_support::FakeCliFn {
         std::fs::write(
             dir.join("providers.json"),
             json!({"providers": [
@@ -3400,58 +3399,93 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let file = |name: &str| ps_path(&dir.join(name));
-        let ps = format!(
-            "fx_log_args {args_log};$c=fx_arg 4;$s=fx_arg 5;\
-             if($c -ceq 'providers'){{\
-               if($s -ceq 'list'){{fx_cat {providers}}}\
-               elseif($s -ceq 'models'){{fx_append {models_log} ((fx_arg 6)+[char]10);\
-                 if(fx_exists {models_fail}){{fx_print {listing_failed};exit 1}};fx_cat {models}}}}}\
-             elseif($c -ceq 'enrich'){{\
-               if($s -ceq 'instructions'){{fx_save_stdin {saved_stdin};fx_print {no_instructions};exit 0}};\
-               if(fx_exists {busy}){{fx_print {busy_error};exit 1}};\
-               if($all -clike '*--instructions-stdin*'){{fx_save_stdin {enrich_stdin}}};\
-               $e=([IO.File]::ReadAllText({meeting}) | ConvertFrom-Json).enrichment;\
-               $b=$null;if($e){{$b=$e.created_at}};\
-               fx_echo ([ordered]@{{queued=$true;job_id={job};baseline=$b}} | ConvertTo-Json -Compress)}}",
-            args_log = file("args.log"),
-            providers = file("providers.json"),
-            models_log = file("models.log"),
-            models_fail = file("models-fail"),
-            listing_failed = ps_str(
-                r#"{"error":{"code":"provider_failed","message":"synthetic listing failed"}}"#
-            ),
-            models = file("models.json"),
-            saved_stdin = file("saved-stdin"),
-            no_instructions = ps_str(r#"{"instructions":null}"#),
-            busy = file("busy"),
-            busy_error = ps_str(r#"{"error":{"code":"library_busy","message":"busy"}}"#),
-            enrich_stdin = file("enrich-stdin"),
-            meeting = ps_path(meeting_file),
-            job = ps_str(&job.to_string()),
-        );
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 case \"$4\" in\n\
-                 providers)\n\
-                   case \"$5\" in\n\
-                   list) cat '{d}/providers.json' ;;\n\
-                   models)\n\
-                     printf '%s\\n' \"$6\" >> '{d}/models.log'\n\
-                     if [ -f '{d}/models-fail' ]; then printf '{{\"error\":{{\"code\":\"provider_failed\",\"message\":\"synthetic listing failed\"}}}}'; exit 1; fi\n\
-                     cat '{d}/models.json' ;;\n\
-                   esac ;;\n\
-                 enrich)\n\
-                   if [ \"$5\" = instructions ]; then cat > '{d}/saved-stdin'; printf '{{\"instructions\":null}}'; exit 0; fi\n\
-                   if [ -f '{d}/busy' ]; then printf '{{\"error\":{{\"code\":\"library_busy\",\"message\":\"busy\"}}}}'; exit 1; fi\n\
-                   case \"$*\" in *--instructions-stdin*) cat > '{d}/enrich-stdin' ;; esac\n\
-                   python3 -c 'import json,sys; result=json.load(open(sys.argv[1])).get(\"enrichment\") or {{}}; print(json.dumps({{\"queued\":True,\"job_id\":sys.argv[2],\"baseline\":result.get(\"created_at\")}}))' '{meeting}' '{job}' ;;\n\
-                 esac\n"
-            ),
-            &ps,
-        )
+        let dir = dir.to_path_buf();
+        let job = job.to_string();
+        let meeting_file = meeting_file.to_path_buf();
+        move |req, _| {
+            crate::test_support::append_log_line(&dir.join("args.log"), &req.full_joined());
+            let words = req.words();
+            match words.first().map(|w| w.as_ref()) {
+                Some("providers") => match words.get(1).map(|w| w.as_ref()) {
+                    Some("list") => {
+                        let bytes = std::fs::read(dir.join("providers.json")).unwrap_or_default();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    }
+                    Some("models") => {
+                        crate::test_support::append_log_line(
+                            &dir.join("models.log"),
+                            words.get(2).map(|w| w.as_ref()).unwrap_or(""),
+                        );
+                        if dir.join("models-fail").exists() {
+                            return Err(crate::jobs::CliError::answered(
+                                "provider_failed",
+                                "synthetic listing failed",
+                            ));
+                        }
+                        let bytes = std::fs::read(dir.join("models.json")).unwrap_or_default();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    }
+                    _ => crate::test_support::cli_result_raw(0, b""),
+                },
+                Some("enrich") => {
+                    if words.get(1).map(|w| w.as_ref()) == Some("instructions") {
+                        std::fs::write(dir.join("saved-stdin"), req.stdin.unwrap_or_default())
+                            .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                        return Ok(json!({"instructions": null}));
+                    }
+                    if dir.join("busy").exists() {
+                        return Err(crate::jobs::CliError::answered("library_busy", "busy"));
+                    }
+                    if words.iter().any(|w| w.as_ref() == "--instructions-stdin") {
+                        std::fs::write(dir.join("enrich-stdin"), req.stdin.unwrap_or_default())
+                            .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    }
+                    let meeting_bytes = std::fs::read(&meeting_file)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    let meeting_json: serde_json::Value = serde_json::from_slice(&meeting_bytes)
+                        .map_err(|e| crate::jobs::CliError::new("bad_output", e.to_string()))?;
+                    let baseline = meeting_json
+                        .get("enrichment")
+                        .and_then(|e| e.get("created_at"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(json!({"queued": true, "job_id": job, "baseline": baseline}))
+                }
+                _ => crate::test_support::cli_result_raw(0, b""),
+            }
+        }
+    }
+
+    fn state_with_generate_cli(
+        cx: &mut TestAppContext,
+        dir: &Path,
+    ) -> (Entity<AppState>, Library, fixtures::Synthetic, JobId) {
+        let library = Library::open(dir.join("lib")).unwrap();
+        let s = fixtures::seed(&library);
+        let job = enrich_job_id(&s.meeting);
+        let meeting_file = library
+            .meeting_dir(&s.meeting)
+            .unwrap()
+            .join(broscribe_core::paths::MEETING_JSON);
+        let handler = fake_cli_handler(dir, &job, &meeting_file);
+        let lib = library.clone();
+        let app = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
+                        dir,
+                    ))
+                    .unwrap(),
+                    Default::default(),
+                    library,
+                    handler,
+                ),
+                cx,
+            )
+        });
+        app.update(cx, |st, cx| st.set_local_jobs_allowed(false, cx));
+        cx.update(gpui::init);
+        (app, lib, s, job)
     }
 
     fn log(dir: &Path, name: &str) -> String {
@@ -3476,21 +3510,10 @@ mod tests {
         dir: tempfile::TempDir,
     }
 
-    /// The seeded meeting open on its Summary tab with [`synthetic_cli`].
+    /// The seeded meeting open on its Summary tab with [`fake_cli_handler`].
     fn open(cx: &mut TestAppContext) -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        // The job ID follows the seeded meeting's random ID: the script is
-        // written once the library is seeded, before anything runs it.
-        let cli = crate::test_support::native_cli_path(&dir.path().join("synthetic-cli"));
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), cli);
-        let job = enrich_job_id(&s.meeting);
-        synthetic_cli(
-            dir.path(),
-            &job,
-            &lib.meeting_dir(&s.meeting)
-                .unwrap()
-                .join(broscribe_core::paths::MEETING_JSON),
-        );
+        let (app, lib, s, job) = state_with_generate_cli(cx, dir.path());
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.navigate(Route::meeting(id.clone()), cx));
         let window = cx.add_window({
@@ -4764,16 +4787,7 @@ mod tests {
     #[gpui::test]
     fn a_job_started_elsewhere_is_followed_when_the_view_opens(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = crate::test_support::native_cli_path(&dir.path().join("synthetic-cli"));
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), cli);
-        let job = enrich_job_id(&s.meeting);
-        synthetic_cli(
-            dir.path(),
-            &job,
-            &lib.meeting_dir(&s.meeting)
-                .unwrap()
-                .join(broscribe_core::paths::MEETING_JSON),
-        );
+        let (app, lib, s, job) = state_with_generate_cli(cx, dir.path());
         enqueue_job(&lib, &s.meeting);
         let id = s.meeting.clone();
         let window = cx.add_window({

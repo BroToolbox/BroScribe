@@ -1576,6 +1576,118 @@ fn configure_windows_maintenance_command(
     }
 }
 
+/// Request passed to an in-process [`CliRunner`] test fake.
+#[cfg(test)]
+pub(crate) struct FakeCliRequest<'a> {
+    pub(crate) args: &'a [OsString],
+    pub(crate) stdin: Option<&'a [u8]>,
+    full_args: Vec<OsString>,
+}
+
+#[cfg(test)]
+impl FakeCliRequest<'_> {
+    /// Lossy UTF-8 view of the command arguments (after `--library <lib> --json`).
+    pub(crate) fn words(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        self.args.iter().map(|arg| arg.to_string_lossy()).collect()
+    }
+
+    /// Space-joined command arguments (after `--library <lib> --json`).
+    pub(crate) fn joined(&self) -> String {
+        self.words().join(" ")
+    }
+
+    /// Full synthetic argv string assembled through [`CliRunner::command`] as a
+    /// shell fixture saw `"$*"`: `--library <lib> --json <args…>`.
+    pub(crate) fn full_joined(&self) -> String {
+        self.full_args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct FakeMaxOutputState {
+    limit: Option<usize>,
+    checked_raw: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Active [`CliRunner::max_output`] while an in-process fake handler runs,
+    /// so [`cli_result_raw`] and [`cli_result_json`] enforce the raw byte cap
+    /// before parsing JSON or interpreting CLI errors. `checked_raw` records
+    /// whether [`cli_result_raw`] already checked raw stdout bytes so
+    /// [`CliRunner::run_fake`] skips the fallback re-serialization check.
+    static FAKE_MAX_OUTPUT: std::cell::Cell<FakeMaxOutputState> = const {
+        std::cell::Cell::new(FakeMaxOutputState {
+            limit: None,
+            checked_raw: false,
+        })
+    };
+}
+
+#[cfg(test)]
+struct FakeMaxOutputGuard(FakeMaxOutputState);
+
+#[cfg(test)]
+impl FakeMaxOutputGuard {
+    fn enter(limit: usize) -> Self {
+        let previous = FAKE_MAX_OUTPUT.with(|cell| {
+            cell.replace(FakeMaxOutputState {
+                limit: Some(limit),
+                checked_raw: false,
+            })
+        });
+        Self(previous)
+    }
+
+    fn was_raw_checked(&self) -> bool {
+        FAKE_MAX_OUTPUT.with(|cell| cell.get().checked_raw)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeMaxOutputGuard {
+    fn drop(&mut self) {
+        FAKE_MAX_OUTPUT.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) trait FakeCliFn:
+    Fn(
+        &FakeCliRequest<'_>,
+        &mut dyn FnMut(&[u8]),
+    ) -> std::result::Result<serde_json::Value, CliError>
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+#[cfg(test)]
+impl<F> FakeCliFn for F where
+    F: Fn(
+            &FakeCliRequest<'_>,
+            &mut dyn FnMut(&[u8]),
+        ) -> std::result::Result<serde_json::Value, CliError>
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+#[cfg(test)]
+pub(crate) type FakeCliHandler = dyn Fn(
+        &FakeCliRequest<'_>,
+        &mut dyn FnMut(&[u8]),
+    ) -> std::result::Result<serde_json::Value, CliError>
+    + Send
+    + Sync;
+
 /// Runs one-shot `broscribe --library <lib> --json …` commands.
 #[derive(Clone)]
 pub struct CliRunner {
@@ -1586,6 +1698,8 @@ pub struct CliRunner {
     children: CliChildren,
     tree: Arc<dyn ProcessTreeControl>,
     max_output: usize,
+    #[cfg(test)]
+    fake: Option<Arc<FakeCliHandler>>,
 }
 
 impl CliRunner {
@@ -1613,7 +1727,16 @@ impl CliRunner {
             children: CliChildren::default(),
             tree: NativePlatform::process_tree_control(),
             max_output: MAX_CLI_OUTPUT,
+            #[cfg(test)]
+            fake: None,
         })
+    }
+
+    /// Run an in-process handler instead of spawning an OS child process.
+    #[cfg(test)]
+    pub(crate) fn with_fake(mut self, handler: impl FakeCliFn) -> Self {
+        self.fake = Some(Arc::new(handler));
+        self
     }
 
     fn profile_command(&self) -> Command {
@@ -1823,6 +1946,10 @@ impl CliRunner {
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled_error());
         }
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return self.run_fake(fake.as_ref(), args, input.as_deref(), on_stderr);
+        }
         let mut command = self.command(args, true);
         command
             .stdin(if input.is_some() {
@@ -1925,11 +2052,53 @@ impl CliRunner {
         result
     }
 
+    #[cfg(test)]
+    fn run_fake(
+        &self,
+        fake: &FakeCliHandler,
+        args: &[OsString],
+        input: Option<&[u8]>,
+        mut on_stderr: Option<impl FnMut(&[u8])>,
+    ) -> std::result::Result<serde_json::Value, CliError> {
+        let mut emit_stderr = |chunk: &[u8]| {
+            let Some(cb) = on_stderr.as_mut() else {
+                return;
+            };
+            let _ = for_each_line(
+                std::io::Cursor::new(chunk),
+                MAX_PROGRESS_LINE,
+                |line| match line {
+                    Line::Text(bytes) => cb(bytes),
+                    Line::TooLong(bytes) => tracing::debug!(
+                        bytes,
+                        limit = MAX_PROGRESS_LINE,
+                        "skipped an over-long CLI stderr line"
+                    ),
+                },
+            );
+        };
+        let full_args = self
+            .command(args, true)
+            .get_args()
+            .map(std::ffi::OsStr::to_os_string)
+            .collect();
+        let request = FakeCliRequest {
+            args,
+            stdin: input,
+            full_args,
+        };
+        let limit = FakeMaxOutputGuard::enter(self.max_output);
+        let result = fake(&request, &mut emit_stderr)?;
+        if !limit.was_raw_checked()
+            && serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > self.max_output)
+        {
+            return Err(self.output_too_large());
+        }
+        Ok(result)
+    }
+
     fn output_too_large(&self) -> CliError {
-        CliError::new(
-            "output_too_large",
-            format!("the CLI printed more than {} bytes", self.max_output),
-        )
+        output_too_large_for(self.max_output)
     }
 
     /// Runs `broscribe --library <lib> --json <args…>`, a command its
@@ -1961,6 +2130,10 @@ impl CliRunner {
         stdin: impl FnOnce(ChildStdin),
         on_stderr: impl FnMut(&[u8]) + Send + 'static,
     ) -> std::result::Result<serde_json::Value, CliError> {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return self.run_fake(fake.as_ref(), args, None, Some(on_stderr));
+        }
         let mut child = self
             .command(args, true)
             .stdin(Stdio::piped())
@@ -2257,23 +2430,97 @@ fn operation_name(args: &[OsString]) -> String {
 
 /// Interprets a `--json` command's exit status and stdout.
 fn cli_result(status: ExitStatus, out: &[u8]) -> std::result::Result<serde_json::Value, CliError> {
+    cli_result_inner(status.success(), || format!("{status}"), out)
+}
+
+fn cli_result_inner(
+    success: bool,
+    status_display: impl FnOnce() -> String,
+    out: &[u8],
+) -> std::result::Result<serde_json::Value, CliError> {
     let value: Option<serde_json::Value> = serde_json::from_slice(out).ok();
     if let Some(error) = value.as_ref().and_then(|v| v.get("error")) {
         let code = error["code"].as_str().unwrap_or("internal");
         let message = error["message"].as_str().unwrap_or("the command failed");
         return Err(CliError::answered(code, message));
     }
-    if !status.success()
+    if !success
         && !value.as_ref().is_some_and(|report| {
             report["uninstall_report"] == true || report["repair_report"] == true
         })
     {
         return Err(CliError::new(
             "exit",
-            format!("the CLI exited with {status}"),
+            format!("the CLI exited with {}", status_display()),
         ));
     }
     value.ok_or_else(|| CliError::new("bad_output", "the CLI printed no JSON"))
+}
+
+fn output_too_large_for(max: usize) -> CliError {
+    CliError::new(
+        "output_too_large",
+        format!("the CLI printed more than {max} bytes"),
+    )
+}
+
+/// Interprets a synthetic exit code and stdout bytes the same way [`cli_result`] does,
+/// enforcing any active fake [`CliRunner::max_output`] on the raw stdout bytes before
+/// parsing JSON or interpreting CLI errors.
+#[cfg(test)]
+pub(crate) fn cli_result_raw(
+    exit_code: i32,
+    out: &[u8],
+) -> std::result::Result<serde_json::Value, CliError> {
+    let limit = FAKE_MAX_OUTPUT.with(|cell| {
+        let mut state = cell.get();
+        if state.limit.is_some() {
+            state.checked_raw = true;
+            cell.set(state);
+        }
+        state.limit
+    });
+    if let Some(max) = limit
+        && out.len() > max
+    {
+        return Err(output_too_large_for(max));
+    }
+    cli_result_inner(
+        exit_code == 0,
+        || {
+            if cfg!(windows) {
+                let code = exit_code as u32;
+                if code >= 0x8000_0000 {
+                    format!("exit code: {code:#x}")
+                } else {
+                    format!("exit code: {exit_code}")
+                }
+            } else {
+                format!("exit status: {exit_code}")
+            }
+        },
+        out,
+    )
+}
+
+/// Interprets a JSON value the same way [`cli_result`] does on exit 0 (converting
+/// `{"error": ...}` into [`CliError::answered`]), enforcing any active fake
+/// [`CliRunner::max_output`] before inspecting the JSON payload.
+#[cfg(test)]
+pub(crate) fn cli_result_json(
+    value: serde_json::Value,
+) -> std::result::Result<serde_json::Value, CliError> {
+    if let Some(max) = FAKE_MAX_OUTPUT.with(|cell| cell.get().limit)
+        && serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() > max)
+    {
+        return Err(output_too_large_for(max));
+    }
+    if let Some(error) = value.get("error") {
+        let code = error["code"].as_str().unwrap_or("internal");
+        let message = error["message"].as_str().unwrap_or("the command failed");
+        return Err(CliError::answered(code, message));
+    }
+    Ok(value)
 }
 
 /// Why `path` cannot go to a child in a `--spec-stdin` JSON spec (its name
@@ -3440,6 +3687,9 @@ exit 3
     fn setup_cancel_spares_ordinary_commands() {
         let dir = tempfile::tempdir().unwrap();
         let cli = sleeping_cli(dir.path());
+        let gate = dir.path().join("release-command");
+        let dir_sh = dir.path().to_str().unwrap().replace('\'', "'\\''");
+        let gate_sh = gate.to_str().unwrap().replace('\'', "'\\''");
         let setup = {
             let cli = cli.clone();
             std::thread::spawn(move || cli.run_blocking(&["setup".into()], ChildKind::Setup))
@@ -3447,7 +3697,9 @@ exit 3
         let mut quick = crate::test_support::runner(
             synthetic_cli(
                 &dir.path().join("quick"),
-                "sleep 3; printf '{\"saved\":true}'",
+                &format!(
+                    "n=0; while [ -d '{dir_sh}' ] && [ ! -f '{gate_sh}' ] && [ \"$n\" -lt 3000 ]; do sleep 0.01; n=$((n+1)); done; printf '{{\"saved\":true}}'"
+                ),
             ),
             dir.path().into(),
         );
@@ -3461,8 +3713,96 @@ exit 3
         assert_eq!(stopping.count(), 1);
         block_on_ready(stopping.finished());
         assert_eq!(setup.join().unwrap().unwrap_err().code, "cancelled");
+        assert_eq!(cli.children().len(), 1);
+        std::fs::write(&gate, b"go").unwrap();
         assert_eq!(command.join().unwrap().unwrap()["saved"], true);
         assert!(cli.children().is_empty());
+    }
+
+    #[test]
+    fn fake_runner_enforces_raw_output_limit_and_bounded_stderr_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        // Whitespace-padded JSON whose compact representation fits within `max_output`,
+        // oversized CLI error JSON, and oversized non-JSON output must all fail with
+        // `output_too_large` before JSON parsing or error extraction.
+        let mut padded = crate::test_support::fake_runner(dir.path().into(), |req, _| {
+            match req.words().first().map(AsRef::as_ref) {
+                Some("padded") => {
+                    let raw = format!("{}{}", " ".repeat(128), r#"{"ok":true}"#);
+                    cli_result_raw(0, raw.as_bytes())
+                }
+                Some("error") => {
+                    let raw = format!(
+                        r#"{{"error":{{"code":"refused","message":"{}"}}}}"#,
+                        "x".repeat(128)
+                    );
+                    cli_result_raw(1, raw.as_bytes())
+                }
+                Some("raw") => cli_result_raw(2, &"z".repeat(128).into_bytes()),
+                _ => Ok(serde_json::json!({"ok": true})),
+            }
+        });
+        padded.set_output_limit(64);
+        assert_eq!(
+            padded
+                .run_blocking(&["padded".into()], ChildKind::Command)
+                .unwrap_err()
+                .code,
+            "output_too_large"
+        );
+        assert_eq!(
+            padded
+                .run_blocking(&["error".into()], ChildKind::Command)
+                .unwrap_err()
+                .code,
+            "output_too_large"
+        );
+        assert_eq!(
+            padded
+                .run_blocking(&["raw".into()], ChildKind::Command)
+                .unwrap_err()
+                .code,
+            "output_too_large"
+        );
+
+        // Exact-boundary raw output (`b"1e2"` = 3 bytes) succeeds even though
+        // re-serializing the parsed JSON value (`100.0` = 5 bytes) would exceed
+        // the limit, matching the real runner's raw byte check.
+        let mut exact =
+            crate::test_support::fake_runner(dir.path().into(), |_, _| cli_result_raw(0, b"1e2"));
+        exact.set_output_limit(3);
+        assert_eq!(
+            exact.run_blocking(&[], ChildKind::Command).unwrap(),
+            serde_json::json!(100.0)
+        );
+
+        // Overlong stderr lines (> MAX_PROGRESS_LINE) are skipped whole and never
+        // delivered to `on_stderr`, matching `spawn_stderr_reader`.
+        let stderr_runner = crate::test_support::fake_runner(dir.path().into(), |_, on_stderr| {
+            on_stderr(b"first\nsecond");
+            let overlong = vec![b'a'; MAX_PROGRESS_LINE + 1];
+            on_stderr(&overlong);
+            on_stderr(b"after");
+            Ok(serde_json::json!({"ok": true}))
+        });
+        let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_for_cb = Arc::clone(&seen);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let answer = stderr_runner
+            .run_blocking_cancellable_progress(
+                &["update".into(), "download".into()],
+                ChildKind::Command,
+                cancel,
+                move |line| {
+                    seen_for_cb.lock().unwrap().push(line.to_vec());
+                },
+            )
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![b"first".to_vec(), b"second".to_vec(), b"after".to_vec()]
+        );
     }
 
     #[cfg(unix)]

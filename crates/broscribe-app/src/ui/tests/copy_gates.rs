@@ -1,18 +1,15 @@
-use super::{copy_sources, interface_sources, shipping_literals, shipping_text};
+use super::{copy_shipping_literals, interface_sources, shipping_text};
 use syn::visit::{self, Visit};
 use syn::{Expr, Lit, Stmt};
 
 fn check_literals(rule: &str, check: impl Fn(&str, &str) -> bool) {
-    let findings: Vec<_> = copy_sources()
-        .into_iter()
-        .flat_map(|(path, source)| {
+    let findings: Vec<_> = copy_shipping_literals()
+        .iter()
+        .flat_map(|(path, literals)| {
             let check = &check;
-            shipping_literals(&source)
-                .into_iter()
-                .filter({
-                    let path = path.clone();
-                    move |(_, words)| check(&path, words)
-                })
+            literals
+                .iter()
+                .filter(move |(_, words)| check(path, words))
                 .map(move |(line, words)| format!("{path}:{line}: {words}"))
         })
         .collect();
@@ -331,12 +328,12 @@ fn in_window_controls_use_sentence_case_plain_glyph_free_labels_and_second_perso
     let mut findings = Vec::new();
     for (path, source) in interface_sources() {
         let mut labels = ControlLabels::default();
-        let shipping = shipping_text(&source);
+        let shipping = shipping_text(source);
         let live_lines: Vec<_> = shipping
             .lines()
             .map(|line| !line.trim().is_empty())
             .collect();
-        let parsed = syn::parse_file(&source).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let parsed = syn::parse_file(source).unwrap_or_else(|e| panic!("{path}: {e}"));
         labels.visit_file(&parsed);
         for (line, label) in labels.0 {
             if !live_lines

@@ -739,23 +739,18 @@ mod tests {
 
     #[gpui::test]
     fn unreachable_agent_offers_start_and_refresh(cx: &mut gpui::TestAppContext) {
-        use super::super::tests::settings_root_window_with;
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use super::super::tests::{TestCli, settings_root_window_with};
 
         let dir = tempfile::tempdir().unwrap();
         let start = dir.path().join("start.log");
-        let cli = write_cli(
-            &dir.path().join("synthetic-agent-cli"),
-            &format!(
-                "case \"$*\" in *'daemon start'*) touch '{}' ;; esac\necho '{{\"observation\":\"unreachable\"}}'\n",
-                start.display()
-            ),
-            &format!(
-                "if($all -clike '*daemon start*'){{[IO.File]::WriteAllText({}, '')}};fx_echo {}",
-                ps_path(&start),
-                ps_str(r#"{"observation":"unreachable"}"#)
-            ),
-        );
+        let start_log = start.clone();
+        let cli = TestCli::fake(move |req, _| {
+            if req.full_joined().contains("daemon start") {
+                std::fs::write(&start_log, b"")
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            Ok(serde_json::json!({"observation": "unreachable"}))
+        });
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         visual.simulate_resize(gpui::size(px(960.), px(1300.)));
         visual.update(|window, cx| {

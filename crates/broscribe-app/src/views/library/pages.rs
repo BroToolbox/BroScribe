@@ -1073,7 +1073,6 @@ mod tests {
     }
 
     /// The transcript failure as `(code, message, retry_more)`.
-    #[cfg(unix)]
     fn transcript(search: &MeetingSearch) -> Option<(&str, &str, bool)> {
         search
             .transcript_error()
@@ -1245,10 +1244,7 @@ mod tests {
         assert!(!search.has_more());
     }
 
-    #[cfg(unix)]
     mod transcript {
-        use std::os::unix::fs::PermissionsExt as _;
-
         use super::*;
 
         /// A fake CLI whose `search` prints `first` without `--cursor` and
@@ -1260,20 +1256,21 @@ mod tests {
             first: &serde_json::Value,
             second: &serde_json::Value,
         ) -> CliRunner {
-            let executable = dir.join("search-cli");
-            std::fs::write(
-                &executable,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncat > '{}'\ncase \"$*\" in\n  *'--cursor c2'*) printf '%s' '{}' ;;\n  *) printf '%s' '{}' ;;\nesac\n",
-                    dir.join("search-args").display(),
-                    dir.join("search-stdin").display(),
-                    second,
-                    first,
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-            crate::test_support::runner(executable, lib.root().into())
+            let args_path = dir.join("search-args");
+            let stdin_path = dir.join("search-stdin");
+            let first = first.clone();
+            let second = second.clone();
+            crate::test_support::fake_runner(lib.root().into(), move |req, _| {
+                let joined = req.full_joined();
+                crate::test_support::append_log_line(&args_path, &joined);
+                std::fs::write(&stdin_path, req.stdin.unwrap_or_default())
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                if joined.contains("--cursor c2") {
+                    crate::test_support::cli_result_json(second.clone())
+                } else {
+                    crate::test_support::cli_result_json(first.clone())
+                }
+            })
         }
 
         fn argv(dir: &Path) -> Vec<String> {

@@ -3530,7 +3530,7 @@ mod tests {
     fn quarantined_slot_confirmation_cancels_without_child_and_keeps_its_original_fence(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
@@ -3549,36 +3549,29 @@ mod tests {
             "integration":"microsoft-graph","configured":true,"state":{"status":"signed_out","generation":9},
             "legacy_microsoft":"quarantined","microsoft_accounts":[account]
         }]});
-        let status_path = dir.path().join("status.json");
-        std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
         let marker = dir.path().join("mutations");
         let superseded = r#"{"error":{"code":"superseded","message":"Old sign-in generation changed. Refresh status before deciding again."}}"#;
         let unexpected = r#"{"error":{"code":"unexpected_action","message":"Wrong command, generation or provider"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "case \"$*\" in\n*\"discard-legacy microsoft-graph --generation 9 --yes\"*) printf '%s\\n' discard >> '{}'; printf '%s\\n' '{superseded}'; exit 1;;\n*\"integrations status\"*) cat '{}';;\n*) printf '%s\\n' unexpected >> '{}'; printf '%s\\n' '{unexpected}'; exit 1;;\nesac\n",
-                marker.display(),
-                status_path.display(),
-                marker.display()
-            ),
-            &format!(
-                "if($all -clike '*discard-legacy microsoft-graph --generation 9 --yes*'){{fx_append {marker} ('discard'+[char]10);fx_echo {superseded};exit 1}}\
-                 elseif($all -clike '*integrations status*'){{fx_cat {status}}}\
-                 else{{fx_append {marker} ('unexpected'+[char]10);fx_echo {unexpected};exit 1}}",
-                marker = ps_path(&marker),
-                status = ps_path(&status_path),
-                superseded = ps_str(superseded),
-                unexpected = ps_str(unexpected),
-            ),
-        );
         let state = cx.new(|cx| {
+            let marker = marker.clone();
+            let status = status.clone();
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        let full = req.full_joined();
+                        if full.contains("discard-legacy microsoft-graph --generation 9 --yes") {
+                            crate::test_support::append_log_line(&marker, "discard");
+                            cli_result_raw(1, superseded.as_bytes())
+                        } else if full.contains("integrations status") {
+                            Ok(status.clone())
+                        } else {
+                            crate::test_support::append_log_line(&marker, "unexpected");
+                            cli_result_raw(1, unexpected.as_bytes())
+                        }
+                    },
                 ),
                 cx,
             )
@@ -3693,7 +3686,7 @@ mod tests {
     fn corporate_route_action_refuses_stale_account_without_touching_other_account(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
@@ -3717,36 +3710,38 @@ mod tests {
             "integration":"microsoft-graph","configured":true,"state":{"status":"signed_out"},
             "microsoft_accounts":[make_account(first),make_account(second)]
         }]});
-        let status_path = dir.path().join("status.json");
-        std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
         let spec = dir.path().join("spec.json");
         let superseded = r#"{"error":{"code":"superseded","message":"Account changed; discover its calendars again."}}"#;
         let unexpected =
             r#"{"error":{"code":"unexpected_route","message":"Wrong account or generation"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "case \"$*\" in\n*remove-calendar*--account\\ {first}*--generation\\ 4*--selection-generation\\ 7*--spec-stdin*) cat > '{}'; printf '%s\\n' '{superseded}'; exit 1;;\n*status*) cat '{}';;\n*) printf '%s\\n' '{unexpected}'; exit 1;;\nesac\n",
-                spec.display(),
-                status_path.display()
-            ),
-            &format!(
-                "if($all -clike '*remove-calendar*--account {first}*--generation 4*--selection-generation 7*--spec-stdin*'){{fx_save_stdin {spec};fx_echo {superseded};exit 1}}\
-                 elseif($all -clike '*status*'){{fx_cat {status}}}\
-                 else{{fx_echo {unexpected};exit 1}}",
-                spec = ps_path(&spec),
-                status = ps_path(&status_path),
-                superseded = ps_str(superseded),
-                unexpected = ps_str(unexpected),
-            ),
-        );
         let state = cx.new(|cx| {
+            let spec = spec.clone();
+            let status = status.clone();
+            let account_flag = format!("--account {first}");
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        let full = req.full_joined();
+                        let matches_remove = full
+                            .find("remove-calendar")
+                            .and_then(|a| full[a..].find(&account_flag).map(|o| a + o))
+                            .and_then(|b| full[b..].find("--generation 4").map(|o| b + o))
+                            .and_then(|c| full[c..].find("--selection-generation 7").map(|o| c + o))
+                            .and_then(|d| full[d..].find("--spec-stdin"))
+                            .is_some();
+                        if matches_remove {
+                            std::fs::write(&spec, req.stdin.unwrap_or_default())
+                                .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                            cli_result_raw(1, superseded.as_bytes())
+                        } else if full.contains("status") {
+                            Ok(status.clone())
+                        } else {
+                            cli_result_raw(1, unexpected.as_bytes())
+                        }
+                    },
                 ),
                 cx,
             )
@@ -3824,7 +3819,7 @@ mod tests {
     /// short window, Tab and Shift+Tab reveal every calendar and the actions.
     #[gpui::test]
     fn r13_calendar_dialogs_tab_reveal_every_control(cx: &mut gpui::TestAppContext) {
-        use crate::test_support::write_cli;
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
@@ -3843,26 +3838,20 @@ mod tests {
             "integration":"microsoft-graph","configured":true,"state":{"status":"signed_out"},
             "microsoft_accounts":[account]
         }]});
-        let status_path = dir.path().join("status.json");
-        std::fs::write(&status_path, serde_json::to_vec(&status).unwrap()).unwrap();
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "case \"$*\" in\n*status*) cat '{}';;\n*) exit 1;;\nesac\n",
-                status_path.display()
-            ),
-            &format!(
-                "if($all -clike '*status*'){{fx_cat {}}}else{{exit 1}}",
-                crate::test_support::ps_path(&status_path)
-            ),
-        );
         let state = cx.new(|cx| {
+            let status = status.clone();
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        if req.full_joined().contains("status") {
+                            Ok(status.clone())
+                        } else {
+                            cli_result_raw(1, b"")
+                        }
+                    },
                 ),
                 cx,
             )
@@ -4359,47 +4348,38 @@ mod tests {
     /// checked IDs, address-like ones included, reach it only as its stdin spec.
     #[gpui::test]
     fn native_selection_child_carries_calendar_ids_only_on_stdin(cx: &mut gpui::TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
         let address = "synthetic.owner@example.invalid";
         let dir = tempfile::tempdir().unwrap();
-        let status_path = dir.path().join("status.json");
-        std::fs::write(
-            &status_path,
-            serde_json::to_vec(&native("active", 4, &[], granted(&[address, "cal-b"]))).unwrap(),
-        )
-        .unwrap();
+        let status = native("active", 4, &[], granted(&[address, "cal-b"]));
         let log = dir.path().join("argv");
         let spec = dir.path().join("spec.json");
         let unexpected = r#"{"error":{"code":"unexpected","message":"unexpected command"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n*\"integrations setup system-calendar --spec-stdin\") cat > '{spec}'; cat '{status}';;\n*\"integrations status\") cat '{status}';;\n*) printf '%s\\n' '{unexpected}'; exit 1;;\nesac\n",
-                log = log.display(),
-                spec = spec.display(),
-                status = status_path.display()
-            ),
-            &format!(
-                "fx_log_args {log};\
-                 if($all -clike '*integrations setup system-calendar --spec-stdin'){{fx_save_stdin {spec};fx_cat {status}}}\
-                 elseif($all -clike '*integrations status'){{fx_cat {status}}}\
-                 else{{fx_echo {unexpected};exit 1}}",
-                log = ps_path(&log),
-                spec = ps_path(&spec),
-                status = ps_path(&status_path),
-                unexpected = ps_str(unexpected),
-            ),
-        );
         let state = cx.new(|cx| {
+            let log = log.clone();
+            let spec = spec.clone();
+            let status = status.clone();
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        let full = req.full_joined();
+                        crate::test_support::append_log_line(&log, &full);
+                        if full.ends_with("integrations setup system-calendar --spec-stdin") {
+                            std::fs::write(&spec, req.stdin.unwrap_or_default())
+                                .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                            Ok(status.clone())
+                        } else if full.ends_with("integrations status") {
+                            Ok(status.clone())
+                        } else {
+                            cli_result_raw(1, unexpected.as_bytes())
+                        }
+                    },
                 ),
                 cx,
             )
@@ -5027,7 +5007,7 @@ mod tests {
     fn deactivating_the_page_cancels_its_sign_in_once_through_the_attempt_journal(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
@@ -5036,31 +5016,26 @@ mod tests {
         let cancelled = r#"{"state":"cancelled"}"#;
         let refused = r#"{"error":{"code":"login_cancelled","message":"sign-in was cancelled"}}"#;
         let status = r#"{"integrations":[{"integration":"google","configured":true,"state":{"status":"signed_out"}}]}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n*\"cancel-login google --attempt\"*) printf '%s\\n' '{cancelled}';;\n*\"login google --attempt\"*) printf '%s\\n' '{refused}'; exit 1;;\n*\"integrations status\"*) printf '%s\\n' '{status}';;\n*) exit 1;;\nesac\n",
-                log.display()
-            ),
-            &format!(
-                "fx_log_args {log};\
-                 if($all -clike '*cancel-login google --attempt*'){{fx_echo {cancelled}}}\
-                 elseif($all -clike '*login google --attempt*'){{fx_echo {refused};exit 1}}\
-                 elseif($all -clike '*integrations status*'){{fx_echo {status}}}\
-                 else{{exit 1}}",
-                log = ps_path(&log),
-                cancelled = ps_str(cancelled),
-                refused = ps_str(refused),
-                status = ps_str(status),
-            ),
-        );
         let state = cx.new(|cx| {
+            let log = log.clone();
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        let full = req.full_joined();
+                        crate::test_support::append_log_line(&log, &full);
+                        if full.contains("cancel-login google --attempt") {
+                            cli_result_raw(0, cancelled.as_bytes())
+                        } else if full.contains("login google --attempt") {
+                            cli_result_raw(1, refused.as_bytes())
+                        } else if full.contains("integrations status") {
+                            cli_result_raw(0, status.as_bytes())
+                        } else {
+                            cli_result_raw(1, b"")
+                        }
+                    },
                 ),
                 cx,
             )
@@ -5234,7 +5209,7 @@ mod tests {
     fn google_secret_and_revocation_controls_run_only_their_confirmed_commands(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+        use crate::test_support::{app_init_fake, cli_result_raw};
         use broscribe_core::Library;
         use broscribe_platform::{fakes::FakePaths, resolve_paths};
 
@@ -5252,32 +5227,34 @@ mod tests {
         let revoked = r#"{"integration":"google","signed_out":true,"remote_revocation":{"outcome":"failed","code":"transient"}}"#;
         let cleared = r#"{"integration":"google","client_secret_removed":true}"#;
         let unexpected = r#"{"error":{"code":"unexpected_action","message":"Wrong command"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "case \"$*\" in\n*\"logout google --revoke-at-google\"*) printf '%s\\n' revoke >> '{marker}'; printf '%s\\n' '{revoked}';;\n*\"setup google --clear-client-secret\"*) printf '%s\\n' clear >> '{marker}'; printf '%s\\n' '{cleared}';;\n*\"integrations status\"*) cat '{status}';;\n*) printf '%s\\n' unexpected >> '{marker}'; printf '%s\\n' '{unexpected}'; exit 1;;\nesac\n",
-                marker = marker.display(),
-                status = status_path.display(),
-            ),
-            &format!(
-                "if($all -clike '*logout google --revoke-at-google*'){{fx_append {marker} ('revoke'+[char]10);fx_echo {revoked}}}\
-                 elseif($all -clike '*setup google --clear-client-secret*'){{fx_append {marker} ('clear'+[char]10);fx_echo {cleared}}}\
-                 elseif($all -clike '*integrations status*'){{fx_cat {status}}}\
-                 else{{fx_append {marker} ('unexpected'+[char]10);fx_echo {unexpected};exit 1}}",
-                marker = ps_path(&marker),
-                status = ps_path(&status_path),
-                revoked = ps_str(revoked),
-                cleared = ps_str(cleared),
-                unexpected = ps_str(unexpected),
-            ),
-        );
         let state = cx.new(|cx| {
+            let marker = marker.clone();
+            let status_path = status_path.clone();
             AppState::new(
-                crate::test_support::app_init(
+                app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Default::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        let full = req.full_joined();
+                        let append = |line: &str| {
+                            crate::test_support::append_log_line(&marker, line);
+                        };
+                        if full.contains("logout google --revoke-at-google") {
+                            append("revoke");
+                            cli_result_raw(0, revoked.as_bytes())
+                        } else if full.contains("setup google --clear-client-secret") {
+                            append("clear");
+                            cli_result_raw(0, cleared.as_bytes())
+                        } else if full.contains("integrations status") {
+                            let bytes = std::fs::read(&status_path)
+                                .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                            cli_result_raw(0, &bytes)
+                        } else {
+                            append("unexpected");
+                            cli_result_raw(1, unexpected.as_bytes())
+                        }
+                    },
                 ),
                 cx,
             )
