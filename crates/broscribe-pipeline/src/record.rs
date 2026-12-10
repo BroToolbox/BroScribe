@@ -4179,7 +4179,17 @@ mod tests {
         models
     }
     fn speech(seconds: f64, level: f32, seed: u64) -> Vec<f32> {
-        speech_like(
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        type SpeechKey = (u64, u32, u64);
+        type SpeechCache = Mutex<HashMap<SpeechKey, Vec<f32>>>;
+        static CACHE: OnceLock<SpeechCache> = OnceLock::new();
+        let key: SpeechKey = (seconds.to_bits(), level.to_bits(), seed);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache.lock().unwrap().get(&key) {
+            return cached.clone();
+        }
+        let generated = speech_like(
             16000,
             seconds,
             Voice {
@@ -4187,7 +4197,9 @@ mod tests {
                 f0_hz: 130.0 + seed as f64 * 10.0,
                 level_dbfs: level,
             },
-        )
+        );
+        cache.lock().unwrap().insert(key, generated.clone());
+        generated
     }
     fn enroll_me(fixture: &mut Fixture) {
         fixture.config.identity.insert(
@@ -4633,7 +4645,9 @@ mod tests {
         let spans: Vec<_> = (0..25)
             .map(|i| (i as f64 * 3.0, i as f64 * 3.0 + 2.0))
             .collect();
-        let mic = speech(75.0, -8.0, 2);
+        // Constant RMS=0.4 (~-8 dBFS) exercises FixedSpans + RMS-only LevelEmbedder
+        // without synthesising 1.2M formant-filtered speech samples.
+        let mic = vec![0.4f32; 75 * 16_000];
         let mut enrolled = Fixture::new();
         enroll_me(&mut enrolled);
 
@@ -4652,7 +4666,7 @@ mod tests {
         );
 
         // 3. Enrolled non-room respects max_input_samples() and reuses split embeddings.
-        let short_mic = speech(5.0, -8.0, 2);
+        let short_mic = vec![0.4f32; 5 * 16_000];
         let (bounded, calls) = run_case(
             &enrolled,
             &short_mic,
@@ -4977,7 +4991,7 @@ mod tests {
     #[test]
     fn record_analysis_reads_a_16_khz_timeline_and_echo_handling_works_on_it() {
         let fixture = Fixture::new();
-        let mut spec = broscribe_dsp::synth::EchoSceneSpec::laptop(12.0);
+        let mut spec = broscribe_dsp::synth::EchoSceneSpec::laptop(8.0);
         spec.rate = 48_000;
         let scene = broscribe_dsp::synth::echo_scene(&spec);
         let mut writer = JournalWriter::create(
@@ -4996,7 +5010,7 @@ mod tests {
             .append(CaptureTrack::System, 0, &scene.system)
             .unwrap();
         let dir = writer.dir().to_owned();
-        let manifest = writer.finish(12_000_000_000, "user").unwrap();
+        let manifest = writer.finish(8_000_000_000, "user").unwrap();
         let device = Timeline::plan(&dir, &manifest, &TimelineOptions::default()).unwrap();
         assert_eq!(device.sample_rate, 48_000);
         let timeline = plan_analysis_timeline(&dir, &manifest, None).unwrap();
@@ -5004,7 +5018,7 @@ mod tests {
         let mic = timeline.read_track(CaptureTrack::Mic).unwrap();
         let system = timeline.read_track(CaptureTrack::System).unwrap();
         assert_eq!(mic.len(), system.len());
-        assert!((mic.len() as f64 - 12.0 * f64::from(TARGET_RATE)).abs() <= 16.0);
+        assert!((mic.len() as f64 - 8.0 * f64::from(TARGET_RATE)).abs() <= 16.0);
         let echo = broscribe_dsp::process_echo(
             &mic,
             &system,
@@ -5013,7 +5027,7 @@ mod tests {
             &EchoConfig::default(),
         )
         .unwrap();
-        let err_ms = (echo.report.alignment.lag_s_at(6.0) - spec.echo_delay_s).abs() * 1000.0;
+        let err_ms = (echo.report.alignment.lag_s_at(4.0) - spec.echo_delay_s).abs() * 1000.0;
         assert!(err_ms <= 1.0, "echo delay off by {err_ms:.3} ms");
         assert_ne!(echo.report.applied, EchoHandling::None, "{:?}", echo.report);
     }

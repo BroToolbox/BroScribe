@@ -1376,6 +1376,7 @@ pub(super) mod tests {
                 Arc::new(FakeProcessTreeControl::default()),
                 Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         }
     }
 
@@ -1386,7 +1387,7 @@ pub(super) mod tests {
         argv.push(root.join("library").into());
         argv.extend(args.iter().map(OsString::from));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(argv, &deps(root), &mut out, &mut err);
+        let code = crate::run_isolated(argv, &deps(root), &mut out, &mut err);
         let value = serde_json::from_slice(&out)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
         (code, value)
@@ -1399,7 +1400,7 @@ pub(super) mod tests {
         argv.push(root.join("library").into());
         argv.extend(args.iter().map(OsString::from));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(argv, &deps(root), &mut out, &mut err);
+        let code = crate::run_isolated(argv, &deps(root), &mut out, &mut err);
         (
             code,
             String::from_utf8_lossy(&out).into_owned(),

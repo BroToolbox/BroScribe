@@ -8,7 +8,6 @@
 //! tracked constructor fails the test until the registry accounts for it.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 use syn::visit::{self, Visit};
 
@@ -243,45 +242,17 @@ impl<'ast> Visit<'ast> for Openers {
     }
 }
 
-/// The app's shipping sources, relative to `src/`, without test files.
-fn sources() -> Vec<(String, String)> {
-    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect(&src, &mut files);
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix(&src)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            (name, std::fs::read_to_string(&path).unwrap())
-        })
-        .filter(|(name, _)| {
-            !name.ends_with("_tests.rs")
-                && name != "test_support.rs"
-                && name != "ui/transient_editors.rs"
-        })
-        .collect()
-}
-
 /// Every opener in the shipping sources.
 fn found_openers() -> Vec<Found> {
     let mut all = Vec::new();
-    for (name, source) in sources() {
-        let file = syn::parse_file(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+    for (name, source) in super::scroll_regions::all_sources() {
+        if name.ends_with("_tests.rs")
+            || name == "test_support.rs"
+            || name == "ui/transient_editors.rs"
+        {
+            continue;
+        }
+        let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut openers = Openers::default();
         openers.visit_file(&file);
         all.extend(

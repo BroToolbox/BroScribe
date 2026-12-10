@@ -87,17 +87,55 @@ fn evidence(people: &[PersonId], thresholds: Option<Thresholds>) -> FixedEvidenc
     }))
 }
 
+/// One cached second of a tone (`0` Hz: silence) at `DEVICE_RATE`.
+/// Integer frequencies complete an exact integer number of cycles per second,
+/// so tiling the 1 s block is phase-continuous.
+fn cached_tone_1s(freq: f64) -> Arc<[f32]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<[f32]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = freq.to_bits();
+    if let Some(block) = cache.lock().unwrap().get(&key) {
+        return Arc::clone(block);
+    }
+    let n = DEVICE_RATE as usize;
+    let block: Arc<[f32]> = if freq == 0.0 {
+        vec![0.0; n].into()
+    } else {
+        (0..n)
+            .map(|i| {
+                (0.3 * (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(DEVICE_RATE))
+                    .sin()) as f32
+            })
+            .collect::<Vec<_>>()
+            .into()
+    };
+    cache.lock().unwrap().insert(key, Arc::clone(&block));
+    block
+}
+
 /// `seconds` of a tone (`0` Hz: silence) at the device rate.
 fn tone(freq: f64, seconds: f64) -> Vec<f32> {
     let n = (seconds * f64::from(DEVICE_RATE)) as usize;
+    if freq == 0.0 {
+        return vec![0.0; n];
+    }
+    if freq.fract() == 0.0 {
+        let block = cached_tone_1s(freq);
+        let mut out = Vec::with_capacity(n);
+        let full = n / block.len();
+        let rem = n % block.len();
+        for _ in 0..full {
+            out.extend_from_slice(&block);
+        }
+        out.extend_from_slice(&block[..rem]);
+        return out;
+    }
     (0..n)
         .map(|i| {
-            if freq == 0.0 {
-                0.0
-            } else {
-                (0.3 * (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(DEVICE_RATE))
-                    .sin()) as f32
-            }
+            (0.3 * (2.0 * std::f64::consts::PI * freq * i as f64 / f64::from(DEVICE_RATE)).sin())
+                as f32
         })
         .collect()
 }
@@ -107,10 +145,18 @@ fn tone(freq: f64, seconds: f64) -> Vec<f32> {
 fn append(journal: &mut JournalWriter, at_s: f64, parts: &[(f64, f64)]) -> f64 {
     let mut t = at_s;
     for &(freq, seconds) in parts {
-        let audio = tone(freq, seconds);
-        for (i, block) in audio.chunks(DEVICE_RATE as usize).enumerate() {
-            let host = ((t + i as f64) * 1e9) as u64;
-            journal.append(CaptureTrack::System, host, block).unwrap();
+        if freq.fract() == 0.0 && seconds.fract() == 0.0 && seconds >= 0.0 {
+            let block = cached_tone_1s(freq);
+            for i in 0..seconds as usize {
+                let host = ((t + i as f64) * 1e9) as u64;
+                journal.append(CaptureTrack::System, host, &block).unwrap();
+            }
+        } else {
+            let audio = tone(freq, seconds);
+            for (i, block) in audio.chunks(DEVICE_RATE as usize).enumerate() {
+                let host = ((t + i as f64) * 1e9) as u64;
+                journal.append(CaptureTrack::System, host, block).unwrap();
+            }
         }
         t += seconds;
     }
@@ -1100,10 +1146,22 @@ impl Diarizer for ScriptedDiarizer {
 
 /// `seconds` of a 200 Hz tone at the live rate.
 fn live_tone(seconds: f64) -> Vec<f32> {
+    use std::sync::OnceLock;
+    static BLOCK: OnceLock<Vec<f32>> = OnceLock::new();
+    let block = BLOCK.get_or_init(|| {
+        (0..16_000)
+            .map(|i| {
+                (0.3 * (2.0 * std::f64::consts::PI * 200.0 * i as f64 / 16_000.0).sin()) as f32
+            })
+            .collect()
+    });
     let n = sample(seconds) as usize;
-    (0..n)
-        .map(|i| (0.3 * (2.0 * std::f64::consts::PI * 200.0 * i as f64 / 16_000.0).sin()) as f32)
-        .collect()
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..(n / block.len()) {
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&block[..(n % block.len())]);
+    out
 }
 
 /// More clusters than `max_voices`: the excluded cluster gets no voice,

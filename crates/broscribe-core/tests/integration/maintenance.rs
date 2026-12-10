@@ -8,7 +8,7 @@ use broscribe_core::maintenance::{Mode, ModeChange, ModeLease};
 const CHILD_ROOT: &str = "BROSCRIBE_TEST_MAINTENANCE_ROOT";
 const CHILD_ROLE: &str = "BROSCRIBE_TEST_MAINTENANCE_ROLE";
 const TEST: &str =
-    "maintenance_excludes_live_processes_persists_after_crash_and_resumes_explicitly";
+    "maintenance::maintenance_excludes_live_processes_persists_after_crash_and_resumes_explicitly";
 
 struct ChildOwner(Child);
 

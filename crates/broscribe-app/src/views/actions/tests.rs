@@ -552,6 +552,32 @@ fn state(cx: &mut TestAppContext, dir: &std::path::Path, lib: Library) -> Entity
     state_with_cli(cx, dir, lib, dir.join("no-such-cli"))
 }
 
+fn state_with_fake_cli(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    lib: Library,
+    handler: impl crate::test_support::FakeCliFn,
+) -> Entity<AppState> {
+    let mut config = Config::default();
+    config
+        .setup
+        .completed_steps
+        .push(crate::views::setup::ASSISTANT_DONE.into());
+    let state = cx.new(|cx| {
+        AppState::new(
+            crate::test_support::app_init_fake(
+                resolve_paths(&FakePaths::new(dir)).unwrap(),
+                config,
+                lib,
+                handler,
+            ),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    state
+}
+
 fn state_with_cli(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
@@ -805,7 +831,7 @@ fn actions_structure_keyboard_status_and_undo(cx: &mut TestAppContext) {
     let lib = Library::open(dir.path().join("lib")).unwrap();
     let (first, second, _) = seed(&lib, 75);
     let audio = [&first, &second].map(|id| due_recording(&lib, id));
-    let app = state_with_cli(cx, dir.path(), lib.clone(), retention_cli(dir.path()));
+    let app = state_with_fake_cli(cx, dir.path(), lib.clone(), retention_cli(dir.path()));
     app.update(cx, |state, cx| state.navigate(Route::Actions, cx));
     let (view, visual) = mount(app, cx);
     visual.update(|window, cx| {

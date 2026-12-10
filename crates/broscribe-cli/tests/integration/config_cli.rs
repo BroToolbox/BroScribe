@@ -3,12 +3,11 @@
 //! result when the running agent refuses to reload, and `queue status`
 //! ranks every job from one snapshot. In process, with a temporary data
 //! folder, a fake agent socket and synthetic jobs.
-#![cfg(unix)]
 
 use std::ffi::OsString;
 use std::path::Path;
 
-use broscribe_cli::{Deps, run};
+use broscribe_cli::{Deps, run_isolated};
 use broscribe_core::Library;
 use broscribe_core::config::Config;
 use broscribe_core::queue::{JobId, Queue};
@@ -44,6 +43,7 @@ fn fixture(root: &Path) -> Deps {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
+        daemon_stop_wait: None,
     }
 }
 
@@ -56,7 +56,7 @@ fn command(deps: &Deps, args: &[&str]) -> (i32, Value, String) {
         .map(OsString::from)
         .collect();
     let (mut out, mut err) = (vec![], vec![]);
-    let code = run(argv, deps, &mut out, &mut err);
+    let code = run_isolated(argv, deps, &mut out, &mut err);
     let value = serde_json::from_slice(&out)
         .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out)));
     (code, value, String::from_utf8(err).unwrap())
@@ -282,7 +282,7 @@ fn settings_preferences_and_window_state_have_json_parity() {
     assert_eq!(consent["consent_reminder"], true);
     let (_, defaults, _) = command(&deps, &["settings", "window"]);
     assert_eq!(defaults, json!({"pane": "general", "window": null}));
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let position =
@@ -321,7 +321,7 @@ fn macos_status_item_and_compact_panel_preferences_round_trip_with_json() {
     assert_eq!(item["show_status_item"], false);
     assert_eq!(panel["compact"], true);
     assert!(panel["revision"].as_u64() > item["revision"].as_u64());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let saved = Config::load(&data).unwrap();
@@ -343,13 +343,14 @@ fn macos_status_item_and_compact_panel_preferences_round_trip_with_json() {
 
 /// A fake agent answering one `expected` call with `reply`, one request
 /// per connection (connections that send nothing are skipped).
+#[cfg(unix)]
 fn fake_agent(
     deps: &Deps,
     expected: broscribe_ipc::Call,
     reply: Result<Value, broscribe_ipc::IpcError>,
 ) -> std::thread::JoinHandle<()> {
     use std::io::{BufRead, Write};
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let endpoint = broscribe_platform_native::ipc::Endpoint::new(&data);
@@ -383,7 +384,7 @@ fn fake_agent(
 fn missing_option_values_keep_json_errors_without_reinterpreting_literals() {
     let tmp = tempfile::tempdir().unwrap();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     for args in [
@@ -398,7 +399,7 @@ fn missing_option_values_keep_json_errors_without_reinterpreting_literals() {
         ],
     ] {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(
+        let code = run_isolated(
             args.into_iter().map(OsString::from).collect(),
             &deps,
             &mut out,
@@ -411,7 +412,7 @@ fn missing_option_values_keep_json_errors_without_reinterpreting_literals() {
         assert!(!data.join("config.toml").exists());
     }
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(
+    let code = run_isolated(
         ["broscribe", "--library", "--", "--json"]
             .into_iter()
             .map(OsString::from)
@@ -430,9 +431,12 @@ fn missing_option_values_keep_json_errors_without_reinterpreting_literals() {
 
 #[test]
 fn config_only_commands_never_create_a_mistyped_library() {
+    #[cfg(unix)]
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
+    let tmp = tempfile::tempdir().unwrap();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let typo = tmp.path().join("typo-library");
@@ -468,11 +472,12 @@ fn config_only_commands_never_create_a_mistyped_library() {
 
 /// The policy is saved before the reload; a refusing agent leaves it saved
 /// and reported, never a failed command.
+#[cfg(unix)]
 #[test]
 fn a_refused_detection_reload_keeps_the_saved_policy() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let server = fake_agent(
@@ -662,7 +667,7 @@ fn provider_configuration_does_not_enable_and_preference_requires_terms() {
     let (code, config, _) = configure("openai-http", "http://localhost:11434/v1/");
     assert_eq!(code, 0, "{config}");
     assert_eq!(config["base_url"], "http://localhost:11434/v1");
-    let data_dir = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data_dir = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let cfg = || Config::load(&data_dir).unwrap();
@@ -732,7 +737,7 @@ fn parity_library_switch_saves_the_new_root_when_offline() {
     assert_eq!(value["agent_switched"], false);
     let target = target.canonicalize().unwrap();
     assert_eq!(value["library_folder"], target.to_str().unwrap());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     assert_eq!(Config::load(&data).unwrap().library, Some(target));
@@ -764,7 +769,7 @@ fn offline_library_switch_fences_startup_and_refuses_a_held_instance() {
         "--timeout",
         "1",
     ];
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     std::fs::create_dir_all(&data).unwrap();

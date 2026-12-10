@@ -22,8 +22,9 @@ use broscribe_core::config::ThemeChoice;
 use broscribe_platform::{DisplayAccessibility, DisplayPreferences};
 use gpui::base::input::CursorBlink;
 use gpui::base::{LayoutDirection, ReduceMotionPreference, set_reduce_motion_preference};
+use gpui::component::ThemeRegistry;
 use gpui::component::scroll::ScrollbarMode;
-use gpui::component::{Theme, ThemeConfig, ThemeMode, ThemeRegistry};
+use gpui::component::{Theme, ThemeConfig, ThemeMode};
 use gpui::{App, Global, Window, WindowAppearance};
 
 /// The four variants, as gpui-component's theme-set JSON.

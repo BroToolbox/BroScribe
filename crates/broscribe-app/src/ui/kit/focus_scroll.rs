@@ -178,10 +178,12 @@ pub(crate) fn focus_context(child: impl IntoElement) -> FocusScroll {
 
 /// A list box that holds focus reveals the start of its active row.
 pub(crate) fn reveal_active_row_start(heading: Div) -> Div {
-    heading.on_prepaint(|bounds, _, _| {
+    heading.on_prepaint(|bounds, window, _| {
         let target = bounds.dilate(RING_OUTSET);
         #[cfg(test)]
-        trace::target(target);
+        trace::target(window.window_handle().window_id(), target);
+        #[cfg(not(test))]
+        let _ = window;
         offer_target(target, None);
     })
 }
@@ -772,6 +774,8 @@ impl Element for ScrollArea {
         if let Some(child) = child {
             child.paint(window, cx);
         }
+        #[cfg(test)]
+        trace::painted(window.window_handle().window_id());
     }
 }
 
@@ -822,7 +826,7 @@ impl Element for FocusScroll {
                 if self.child.prepaint(window, cx).is_some() {
                     let control = bounds.dilate(RING_OUTSET);
                     #[cfg(test)]
-                    trace::target(control);
+                    trace::target(window.window_handle().window_id(), control);
                     offer_target(control, include_context.then_some(control));
                 }
             }
@@ -851,6 +855,8 @@ impl Element for FocusScroll {
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
+        #[cfg(test)]
+        trace::painted(window.window_handle().window_id());
     }
 }
 
@@ -904,14 +910,20 @@ fn prepaint_scope(
         .map(|(_, bounds)| bounds.dilate(RING_OUTSET));
     #[cfg(test)]
     if let Some(itself) = itself {
-        trace::target(itself);
+        trace::target(window.window_handle().window_id(), itself);
     }
     let control = measured
         .control
         .or(itself)
         .or_else(|| native.map(|bounds| bounds.dilate(RING_OUTSET)));
     #[cfg(test)]
-    trace::scope(_name, scroll, clips, focus.is_some());
+    trace::scope(
+        window.window_handle().window_id(),
+        _name,
+        scroll,
+        clips,
+        focus.is_some(),
+    );
 
     // Where the target sits in the scrolled content tells a layout change
     // (content inserted above it, a new text size) from the person scrolling.
@@ -1133,6 +1145,14 @@ pub(crate) mod trace {
         }
     }
 
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum DrawPhase {
+        #[default]
+        Idle,
+        Prepaint,
+        Painted,
+    }
+
     /// Visits and the target in the order their prepaint finished: an
     /// element inside an area finishes before the area.
     #[derive(Default)]
@@ -1141,16 +1161,51 @@ pub(crate) mod trace {
         target: Option<(usize, Bounds<Pixels>)>,
         next: usize,
         rendered: std::collections::BTreeMap<String, Scroll>,
+        window: Option<gpui::WindowId>,
+        phase: DrawPhase,
+        frames: usize,
         multi_frame: bool,
         pending: bool,
+    }
+
+    impl Trace {
+        fn note_prepaint(&mut self, window: gpui::WindowId) {
+            match self.phase {
+                DrawPhase::Idle => {
+                    self.phase = DrawPhase::Prepaint;
+                    self.window = Some(window);
+                    self.frames += 1;
+                }
+                DrawPhase::Prepaint => {
+                    if self.window != Some(window) {
+                        self.window = Some(window);
+                        self.frames += 1;
+                        self.multi_frame = true;
+                    }
+                }
+                DrawPhase::Painted => {
+                    self.phase = DrawPhase::Prepaint;
+                    self.window = Some(window);
+                    self.frames += 1;
+                    self.multi_frame = true;
+                }
+            }
+        }
     }
 
     thread_local! {
         static TRACE: RefCell<Trace> = RefCell::default();
     }
 
-    pub(super) fn scope(name: &ElementId, scroll: &Scroll, clips: bool, focused: bool) {
+    pub(super) fn scope(
+        window: gpui::WindowId,
+        name: &ElementId,
+        scroll: &Scroll,
+        clips: bool,
+        focused: bool,
+    ) {
         TRACE.with_borrow_mut(|trace| {
+            trace.note_prepaint(window);
             if trace
                 .rendered
                 .insert(name.to_string(), scroll.clone())
@@ -1174,11 +1229,20 @@ pub(crate) mod trace {
         });
     }
 
-    pub(super) fn target(bounds: Bounds<Pixels>) {
+    pub(super) fn target(window: gpui::WindowId, bounds: Bounds<Pixels>) {
         TRACE.with_borrow_mut(|trace| {
+            trace.note_prepaint(window);
             if trace.target.is_none() {
                 trace.target = Some((trace.next, bounds));
                 trace.next += 1;
+            }
+        });
+    }
+
+    pub(super) fn painted(window: gpui::WindowId) {
+        TRACE.with_borrow_mut(|trace| {
+            if trace.phase == DrawPhase::Prepaint && trace.window == Some(window) {
+                trace.phase = DrawPhase::Painted;
             }
         });
     }
@@ -1278,7 +1342,12 @@ pub(crate) mod trace {
     /// Whether the trace has accumulated more than one frame (so one clean
     /// draw is needed for `trace::read` to reflect only the final frame).
     pub(crate) fn needs_redraw() -> bool {
-        TRACE.with_borrow(|trace| trace.multi_frame)
+        TRACE.with_borrow(|trace| trace.multi_frame || trace.frames > 1)
+    }
+
+    /// How many distinct draw frames have been traced since the last [`clear`].
+    pub(crate) fn frame_count() -> usize {
+        TRACE.with_borrow(|trace| trace.frames)
     }
 
     /// Record that a deferred scroll/reveal requested another frame.
@@ -1296,6 +1365,10 @@ pub(crate) mod trace {
 
     pub(crate) fn has_pending() -> bool {
         TRACE.with_borrow(|trace| trace.pending)
+    }
+
+    pub(crate) fn has_frame() -> bool {
+        TRACE.with_borrow(|trace| trace.frames > 0 && !trace.rendered.is_empty())
     }
 
     /// The scroll areas around the focus, innermost first; the bounds of
@@ -1355,5 +1428,68 @@ mod tests {
         assert_eq!(reveal_delta(viewport, rect(120., 50.)), px(0.));
         assert_eq!(reveal_delta(viewport, rect(80., 50.)), px(20.));
         assert_eq!(reveal_delta(viewport, rect(280., 50.)), px(-30.));
+    }
+
+    #[gpui::test]
+    fn trace_flags_two_draws_with_disjoint_scroll_areas_as_multi_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{ElementId, VisualContext as _, WindowId};
+
+        let first_window: WindowId = cx.add_empty_window().window_handle().window_id();
+        let second_window: WindowId = cx.add_empty_window().window_handle().window_id();
+
+        // Single draw with two disjoint scroll areas: one clean frame.
+        super::trace::clear();
+        super::trace::scope(
+            first_window,
+            &ElementId::from("region-a"),
+            &super::Scroll::Suspended,
+            true,
+            true,
+        );
+        super::trace::scope(
+            first_window,
+            &ElementId::from("region-b"),
+            &super::Scroll::Suspended,
+            true,
+            false,
+        );
+        super::trace::painted(first_window);
+        assert!(super::trace::has_frame());
+        assert_eq!(super::trace::frame_count(), 1);
+        assert!(!super::trace::needs_redraw());
+
+        // Second draw on the same window with a completely disjoint scroll area:
+        // must NOT look like a single clean frame.
+        super::trace::scope(
+            first_window,
+            &ElementId::from("region-c"),
+            &super::Scroll::Suspended,
+            true,
+            true,
+        );
+        super::trace::painted(first_window);
+        assert_eq!(super::trace::frame_count(), 2);
+        assert!(super::trace::needs_redraw());
+
+        // Two different windows prepainting without clearing also count as multi-frame.
+        super::trace::clear();
+        super::trace::scope(
+            first_window,
+            &ElementId::from("region-a"),
+            &super::Scroll::Suspended,
+            true,
+            true,
+        );
+        super::trace::scope(
+            second_window,
+            &ElementId::from("region-b"),
+            &super::Scroll::Suspended,
+            true,
+            true,
+        );
+        assert_eq!(super::trace::frame_count(), 2);
+        assert!(super::trace::needs_redraw());
     }
 }

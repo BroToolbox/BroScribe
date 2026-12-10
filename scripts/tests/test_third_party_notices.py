@@ -15,7 +15,7 @@ from support import REPO, load_script
 notices = load_script("third-party-notices.py")
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-APACHE = (REPO / "LICENSE").read_text()
+APACHE = (REPO / "LICENSE").read_text(encoding="utf-8")
 MIT_TEXT = ("MIT License\n\nCopyright (c) 2026 Synthetic Author\n\nPermission is hereby granted, free of charge, "
             "to any person obtaining a copy of this software.\n")
 
@@ -31,19 +31,19 @@ class Workspace:
         for name in notices.SHIPPED_PACKAGES:
             self.member(name)
         self.policy = self.root / "policy.toml"
-        self.policy.write_text((REPO / "scripts" / "third-party-licenses.toml").read_text())
+        self.policy.write_text((REPO / "scripts" / "third-party-licenses.toml").read_text(encoding="utf-8"), encoding="utf-8")
         self.native = self.root / "NATIVE_LICENSES.toml"
-        self.native.write_text("")
+        self.native.write_text("", encoding="utf-8")
 
     def _add(self, name: str, version: str, source, license_expr, files: dict, proc_macro=False) -> str:
         pid = f"{name} {version} ({source or 'path'})"
         directory = self.root / "src" / f"{name}-{version}"
         directory.mkdir(parents=True)
-        (directory / "Cargo.toml").write_text("")
+        (directory / "Cargo.toml").write_text("", encoding="utf-8")
         for relative, text in files.items():
             path = directory / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+            path.write_bytes(text.encode("utf-8"))
         self.packages.append({
             "id": pid, "name": name, "version": version, "source": source, "license": license_expr,
             "manifest_path": str(directory / "Cargo.toml"),
@@ -101,11 +101,11 @@ class GenerateTests(unittest.TestCase):
         ws.depend(ws.app, patched)
         code, messages, out = ws.generate()
         self.assertEqual((code, messages), (0, []))
-        inventory = json.loads((out / "third-party-inventory.json").read_text())
+        inventory = json.loads((out / "third-party-inventory.json").read_text(encoding="utf-8"))
         entry = next(p for p in inventory["packages"] if p["name"] == "patched-ui")
         self.assertEqual(entry["license"], "MIT")
         self.assertTrue(entry["source"], "a local dependency still needs source attribution")
-        text = (out / "THIRD_PARTY_NOTICES.txt").read_text()
+        text = (out / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
         self.assertIn("patched-ui", text)
         self.assertIn("Copyright (c) 2026 Synthetic Author", text)
         self.assertNotIn(str(ws.root), text + json.dumps(inventory))
@@ -124,7 +124,7 @@ class GenerateTests(unittest.TestCase):
         ws.depend(ws.app, dev, kind="dev")
         code, messages, out = ws.generate()
         self.assertEqual((code, messages), (0, []))
-        inventory = json.loads((out / "third-party-inventory.json").read_text())
+        inventory = json.loads((out / "third-party-inventory.json").read_text(encoding="utf-8"))
         self.assertTrue(inventory["complete"])
         names = [p["name"] for p in inventory["packages"]]
         self.assertEqual(names, ["dual", "mitcrate"])
@@ -132,7 +132,7 @@ class GenerateTests(unittest.TestCase):
         dual_entry = inventory["packages"][0]
         self.assertEqual(dual_entry["license"], "Apache-2.0")
         self.assertTrue(dual_entry["standard_apache_text"])
-        text = (out / "THIRD_PARTY_NOTICES.txt").read_text()
+        text = (out / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
         self.assertIn("Synthetic notice", text)
         self.assertIn("Copyright (c) 2026 Synthetic Author", text)
         self.assertNotIn(str(ws.root), text + json.dumps(inventory))
@@ -161,9 +161,9 @@ class GenerateTests(unittest.TestCase):
         self.assertIn("ships no licence text for MIT", messages[0])
         code, _, out = ws.generate(allow_incomplete=True)
         self.assertEqual(code, 0)
-        inventory = json.loads((out / "third-party-inventory.json").read_text())
+        inventory = json.loads((out / "third-party-inventory.json").read_text(encoding="utf-8"))
         self.assertFalse(inventory["complete"])
-        self.assertIn("INCOMPLETE", (out / "THIRD_PARTY_NOTICES.txt").read_text())
+        self.assertIn("INCOMPLETE", (out / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8"))
 
     def test_vendored_licence_deep_in_a_crate_does_not_cover_the_crate(self):
         ws = Workspace(self)
@@ -176,12 +176,18 @@ class GenerateTests(unittest.TestCase):
         ws = Workspace(self)
         ws.depend(ws.app, ws.crate("fileonly", None, {"LICENSE": MIT_TEXT}))
         digest = hashlib.sha256(MIT_TEXT.encode()).hexdigest()
-        base = ws.policy.read_text()
-        ws.policy.write_text(base + f'\n[[override]]\nname = "fileonly"\nversion = "1.0.0"\nlicense = "MIT"\n'
-                             f'file = "LICENSE"\nsha256 = "{digest}"\nevidence = "synthetic"\n')
+        base = ws.policy.read_text(encoding="utf-8")
+        ws.policy.write_text(
+            base + f'\n[[override]]\nname = "fileonly"\nversion = "1.0.0"\nlicense = "MIT"\n'
+            f'file = "LICENSE"\nsha256 = "{digest}"\nevidence = "synthetic"\n',
+            encoding="utf-8",
+        )
         self.assertEqual(ws.generate()[0], 0)
-        ws.policy.write_text(base + '\n[[override]]\nname = "fileonly"\nversion = "1.0.0"\nlicense = "MIT"\n'
-                             f'file = "LICENSE"\nsha256 = "{"0" * 64}"\nevidence = "synthetic"\n')
+        ws.policy.write_text(
+            base + '\n[[override]]\nname = "fileonly"\nversion = "1.0.0"\nlicense = "MIT"\n'
+            f'file = "LICENSE"\nsha256 = "{"0" * 64}"\nevidence = "synthetic"\n',
+            encoding="utf-8",
+        )
         code, messages, _ = ws.generate()
         self.assertEqual(code, 1)
         self.assertIn("review it again", messages[0])
@@ -190,10 +196,13 @@ class GenerateTests(unittest.TestCase):
         ws = Workspace(self)
         ws.depend(ws.app, ws.crate("bare", "MIT"))
         (ws.root / "licenses").mkdir()
-        (ws.root / "licenses" / "bare.txt").write_text(MIT_TEXT)
+        (ws.root / "licenses" / "bare.txt").write_bytes(MIT_TEXT.encode("utf-8"))
         digest = hashlib.sha256(MIT_TEXT.encode()).hexdigest()
-        ws.policy.write_text(ws.policy.read_text() + f'\n[[text]]\nname = "bare"\nversion = "1.0.0"\n'
-                             f'license = "MIT"\nfile = "licenses/bare.txt"\nsha256 = "{digest}"\n')
+        ws.policy.write_text(
+            ws.policy.read_text(encoding="utf-8") + f'\n[[text]]\nname = "bare"\nversion = "1.0.0"\n'
+            f'license = "MIT"\nfile = "licenses/bare.txt"\nsha256 = "{digest}"\n',
+            encoding="utf-8",
+        )
         code, messages, _ = ws.generate()
         self.assertEqual((code, messages), (0, []))
 
@@ -206,34 +215,40 @@ class GenerateTests(unittest.TestCase):
         ws.depend(ws.app, sys_crate)
         text = "Synthetic native licence\n"
         (ws.root / "licenses").mkdir()
-        (ws.root / "licenses" / "alpha.txt").write_text(text)
+        (ws.root / "licenses" / "alpha.txt").write_bytes(text.encode("utf-8"))
         digest = hashlib.sha256(text.encode()).hexdigest()
-        ws.native.write_text('[[component]]\nlibrary = "alpha"\nlicense = "MIT"\nevidence = "synthetic"\n'
-                             'verified_archives = ["synthetic-osx.tar.bz2"]\n'
-                             f'texts = [{{ file = "licenses/alpha.txt", sha256 = "{digest}" }}]\n')
+        ws.native.write_text(
+            '[[component]]\nlibrary = "alpha"\nlicense = "MIT"\nevidence = "synthetic"\n'
+            'verified_archives = ["synthetic-osx.tar.bz2"]\n'
+            f'texts = [{{ file = "licenses/alpha.txt", sha256 = "{digest}" }}]\n',
+            encoding="utf-8",
+        )
         code, messages, _ = ws.generate(allow_incomplete=True)
         self.assertEqual(code, 1)
         self.assertIn("native beta: linked native library has no entry", messages[0])
 
-        ws.native.write_text(ws.native.read_text() + '\n[[component]]\nlibrary = "beta"\nlicense = ""\ntexts = []\n')
+        ws.native.write_text(
+            ws.native.read_text(encoding="utf-8") + '\n[[component]]\nlibrary = "beta"\nlicense = ""\ntexts = []\n',
+            encoding="utf-8",
+        )
         lib_dir = ws.root / "native"
         lib_dir.mkdir()
         for name in ("alpha", "beta"):
             (lib_dir / f"lib{name}.a").write_bytes(b"synthetic archive")
         with self.assertRaises(notices.InputError):
             ws.generate(allow_incomplete=True, lib_dir=lib_dir)  # no .verified marker
-        (lib_dir / ".verified").write_text("version=0\narchive=synthetic-osx.tar.bz2\nsha256=00\n")
+        (lib_dir / ".verified").write_text("version=0\narchive=synthetic-osx.tar.bz2\nsha256=00\n", encoding="utf-8")
         code, messages, out = ws.generate(allow_incomplete=True, lib_dir=lib_dir)
         self.assertEqual(code, 0)
         self.assertIn("native beta: native licence not reviewed", messages[0])
-        inventory = json.loads((out / "third-party-inventory.json").read_text())
+        inventory = json.loads((out / "third-party-inventory.json").read_text(encoding="utf-8"))
         self.assertEqual([n["status"] for n in inventory["native"]], ["ok", "missing-text"])
         self.assertEqual(inventory["native"][0]["archive"], "synthetic-osx.tar.bz2")
         self.assertEqual(inventory["native"][0]["sha256"], hashlib.sha256(b"synthetic archive").hexdigest())
-        self.assertIn("Synthetic native licence", (out / "THIRD_PARTY_NOTICES.txt").read_text())
+        self.assertIn("Synthetic native licence", (out / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8"))
 
         # A review of another target's archive does not cover this one.
-        (lib_dir / ".verified").write_text("version=0\narchive=synthetic-linux.tar.bz2\nsha256=00\n")
+        (lib_dir / ".verified").write_text("version=0\narchive=synthetic-linux.tar.bz2\nsha256=00\n", encoding="utf-8")
         code, messages, out = ws.generate(allow_incomplete=True, lib_dir=lib_dir)
         self.assertEqual(code, 0)
         self.assertIn("native alpha: native licence reviewed only for ['synthetic-osx.tar.bz2']", messages[0])
@@ -242,13 +257,15 @@ class GenerateTests(unittest.TestCase):
         import tomllib
         manifest = REPO / "third_party" / "sherpa-onnx" / "NATIVE_LICENSES.toml"
         policy = notices.Policy.load(REPO / "scripts" / "third-party-licenses.toml")
-        libraries = [c["library"] for c in tomllib.loads(manifest.read_text())["component"]]
+        libraries = [c["library"] for c in tomllib.loads(manifest.read_text(encoding="utf-8"))["component"]]
         with tempfile.TemporaryDirectory() as tmp:
             lib_dir = Path(tmp)
             for library in libraries:
                 (lib_dir / f"lib{library}.a").write_bytes(b"synthetic")
             (lib_dir / ".verified").write_text(
-                "version=2.0.1\narchive=sherpa-onnx-v2.0.1-osx-arm64-static-lib.tar.bz2\nsha256=00\n")
+                "version=2.0.1\narchive=sherpa-onnx-v2.0.1-osx-arm64-static-lib.tar.bz2\nsha256=00\n",
+                encoding="utf-8",
+            )
             records = notices.native_components(libraries, manifest, lib_dir, "aarch64-apple-darwin", policy)
         self.assertEqual({r["library"]: r["status"] for r in records}, dict.fromkeys(libraries, "ok"))
 
@@ -259,7 +276,7 @@ class GenerateTests(unittest.TestCase):
         font = b"synthetic font bytes"
         licence = "Copyright 2026 Synthetic Foundry\n\nSIL Open Font License, Version 1.1 (synthetic)\n"
         (assets / "fonts" / "Synthetic-Regular.ttf").write_bytes(font)
-        (assets / "fonts" / "OFL.txt").write_text(licence)
+        (assets / "fonts" / "OFL.txt").write_bytes(licence.encode("utf-8"))
         manifest = assets / "ASSET_LICENSES.toml"
 
         def write(licence_id="OFL-1.1", font_sha=hashlib.sha256(font).hexdigest()):
@@ -267,7 +284,9 @@ class GenerateTests(unittest.TestCase):
                 '[[asset]]\nfile = "fonts/Synthetic-Regular.ttf"\n'
                 f'sha256 = "{font_sha}"\nproject = "Synthetic Sans 1.0"\nlicense = "{licence_id}"\n'
                 'source = "https://example.invalid/synthetic-sans"\n'
-                f'texts = [{{ file = "fonts/OFL.txt", sha256 = "{hashlib.sha256(licence.encode()).hexdigest()}" }}]\n')
+                f'texts = [{{ file = "fonts/OFL.txt", sha256 = "{hashlib.sha256(licence.encode()).hexdigest()}" }}]\n',
+                encoding="utf-8",
+            )
 
         write()
         out = ws.root / "out"
@@ -275,10 +294,10 @@ class GenerateTests(unittest.TestCase):
                                           notices.Policy.load(ws.policy), ws.native, None, False, APACHE,
                                           manifest)
         self.assertEqual((code, messages), (0, []))
-        text = (out / "THIRD_PARTY_NOTICES.txt").read_text()
+        text = (out / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
         self.assertIn("Synthetic-Regular.ttf (embedded file): OFL-1.1", text)
         self.assertIn("SIL Open Font License, Version 1.1 (synthetic)", text)
-        inventory = json.loads((out / "third-party-inventory.json").read_text())
+        inventory = json.loads((out / "third-party-inventory.json").read_text(encoding="utf-8"))
         self.assertEqual([(a["file"], a["status"]) for a in inventory["embedded"]],
                          [("fonts/Synthetic-Regular.ttf", "ok")])
 
@@ -311,7 +330,7 @@ class GenerateTests(unittest.TestCase):
     def test_repository_native_manifest_covers_every_pinned_linked_library(self):
         manifest = REPO / "third_party" / "sherpa-onnx" / "NATIVE_LICENSES.toml"
         import tomllib
-        libraries = {c["library"] for c in tomllib.loads(manifest.read_text())["component"]}
+        libraries = {c["library"] for c in tomllib.loads(manifest.read_text(encoding="utf-8"))["component"]}
         self.assertEqual(libraries, {
             "sherpa-onnx-c-api", "sherpa-onnx-core", "kaldi-decoder-core", "sherpa-onnx-kaldifst-core",
             "sherpa-onnx-fstfar", "sherpa-onnx-fst", "kaldi-native-fbank-core", "kissfft-float",
@@ -320,7 +339,7 @@ class GenerateTests(unittest.TestCase):
     def test_cli_reports_bad_metadata_as_input_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             metadata = Path(tmp) / "metadata.json"
-            metadata.write_text("{not json")
+            metadata.write_text("{not json", encoding="utf-8")
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 code = notices.main(["--target", "aarch64-apple-darwin", "--out-dir", tmp,
@@ -350,7 +369,7 @@ class GenerateTests(unittest.TestCase):
             self.assertEqual(alpha_pkg["licenseDeclared"], "MIT OR Apache-2.0")
             # Add a stale [[text]] entry for alpha 0.9.0 when only alpha 1.0.0 is present.
             review = ws.root / "alpha.txt"
-            review.write_text(MIT_TEXT, encoding="utf-8")
+            review.write_bytes(MIT_TEXT.encode("utf-8"))
             sha = hashlib.sha256(MIT_TEXT.encode("utf-8")).hexdigest()
             ws.policy.write_text(
                 ws.policy.read_text(encoding="utf-8")

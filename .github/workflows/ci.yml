@@ -191,6 +191,11 @@ jobs:
           fi
 
       - name: Tests
+        env:
+          # Run full proptest and 500-meeting scale coverage on main pushes and
+          # manual dispatches; pull requests use the fast default budgets.
+          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
       # broscribe-app sets test = false on its bin and has no integration tests,
@@ -265,6 +270,10 @@ jobs:
           CARGO_BUILD_JOBS: "4"
           # Dev/test builds keep line tables only, as on Windows.
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          # Run full proptest and 500-meeting scale coverage on main pushes and
+          # manual dispatches; pull requests use the fast default budgets.
+          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
           LINUX_BASELINE: ${{ matrix.args }}
         run: |
           set -euo pipefail
@@ -418,6 +427,11 @@ jobs:
       # permissions, UI Automation, credentials, tray and GUI acceptance.
       - name: Workspace tests (fakes and synthetic fixtures)
         if: matrix.lane == 'clippy and tests'
+        env:
+          # Run full proptest and 500-meeting scale coverage on main pushes and
+          # manual dispatches; pull requests use the fast default budgets.
+          BROSCRIBE_PROPTEST_LONG: ${{ github.event_name != 'pull_request' && '1' || '0' }}
+          BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
         run: |
           set -euo pipefail
           msvc_bin="$(cygpath -u "$BROSCRIBE_MSVC_BIN")"

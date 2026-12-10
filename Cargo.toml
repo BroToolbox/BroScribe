@@ -134,11 +134,10 @@ gpui-pre-windows = { path = "third_party/gpui-pre-windows-0.3.12" }
 debug = 0
 
 # Optimize only the measured hot third-party runtime dependencies in dev/test
-# builds (GPUI layout/rendering, DSP/AEC/FFT, SQLite, JSON/hashing/proptest).
-# Workspace crates remain at opt-level = 0 for fast incremental builds and
-# debugging, while cold third-party crates stay at opt-level = 0 for fast clean
-# CI builds. Cuts broscribe-app (1,500+ tests) by ~3x and broscribe-pipeline by
-# >2x across macOS, Linux, and Windows.
+# builds (GPUI layout/rendering, DSP/AEC/FFT, SQLite, JSON/hashing/proptest,
+# audio decoding, AST scans, and archive compression). Workspace crates remain
+# at opt-level = 0 for fast incremental builds and debugging, while cold
+# third-party crates stay at opt-level = 0 for fast clean CI builds.
 [profile.dev.package.gpui-pre]
 opt-level = 2
 [profile.dev.package.gpui-pre-macos]
@@ -188,9 +187,9 @@ opt-level = 2
 [profile.dev.package.slotmap]
 opt-level = 2
 [profile.dev.package.rustfft]
-opt-level = 2
+opt-level = 3
 [profile.dev.package.sonora]
-opt-level = 2
+opt-level = 3
 [profile.dev.package.sonora-aec3]
 opt-level = 2
 [profile.dev.package.sonora-agc2]
@@ -222,6 +221,22 @@ opt-level = 2
 [profile.dev.package.resvg]
 opt-level = 2
 [profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.symphonia-core]
+opt-level = 2
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 2
+[profile.dev.package.symphonia-format-riff]
+opt-level = 2
+[profile.dev.package.syn]
+opt-level = 2
+[profile.dev.package.proc-macro2]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 2
+[profile.dev.package.bzip2-sys]
 opt-level = 2
 
 # Release executables keep line tables in a separate symbol file (a packed

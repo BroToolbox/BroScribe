@@ -96,22 +96,18 @@ mod retention_fixtures {
     }
 
     /// Capture the desktop's actual child argv and stdin.
-    pub(super) fn retention_cli(dir: &Path) -> PathBuf {
+    pub(super) fn retention_cli(dir: &Path) -> impl crate::test_support::FakeCliFn {
         let log = dir.join("retention-args");
         let input = dir.join("retention-input");
-        crate::test_support::write_cli(
-            &dir.join("retention-cli"),
-            &format!(
-                "[ \"$4\" = retention ] || exit 9\nshift 3\nprintf '%s\\n' \"$*\" >> '{}'\ncat > '{}'\nprintf '{{}}'\n",
-                log.display(),
-                input.display()
-            ),
-            &format!(
-                "if((fx_arg 4) -cne 'retention'){{exit 9}};fx_append {} ((fx_words (4..$n))+[char]10);fx_save_stdin {};fx_print '{{}}'",
-                crate::test_support::ps_path(&log),
-                crate::test_support::ps_path(&input)
-            ),
-        )
+        move |req, _| {
+            if req.words().first().is_none_or(|w| w != "retention") {
+                return crate::test_support::cli_result_raw(9, b"");
+            }
+            crate::test_support::append_log_line(&log, &req.joined());
+            std::fs::write(&input, req.stdin.unwrap_or_default())
+                .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            Ok(serde_json::json!({}))
+        }
     }
 
     pub(super) fn retention_args(dir: &Path) -> String {

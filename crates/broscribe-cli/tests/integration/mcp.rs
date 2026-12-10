@@ -52,6 +52,7 @@ fn deps(data_dir: &Path) -> Deps {
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
         clock: broscribe_cli::system_clock(),
+        daemon_stop_wait: None,
     }
 }
 
@@ -803,7 +804,7 @@ fn cli_on(deps: &Deps, lib: Option<&Path>, args: &[&str]) -> (i32, Value) {
     argv.extend(args.iter().map(std::ffi::OsString::from));
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = broscribe_cli::run(argv, deps, &mut out, &mut err);
+    let code = broscribe_cli::run_isolated(argv, deps, &mut out, &mut err);
     (code, serde_json::from_slice(&out).unwrap_or(Value::Null))
 }
 
@@ -858,7 +859,7 @@ fn corrected_line_reaches_cli_mcp_and_resource() {
     argv.extend(["transcript".into(), id.as_str().into()]);
     let mut out = Vec::new();
     assert_eq!(
-        broscribe_cli::run(argv, &deps, &mut out, &mut Vec::new()),
+        broscribe_cli::run_isolated(argv, &deps, &mut out, &mut Vec::new()),
         0
     );
     let text = String::from_utf8(out).unwrap();
@@ -2653,28 +2654,22 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
 }
 
 fn cli_with_input(root: &Path, command: &[&str], input: &str) -> Value {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-        .env("BROSCRIBE_DATA_DIR", root.join("data"))
-        .arg("--library")
-        .arg(root.join("library"))
-        .arg("--json")
-        .args(command)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    serde_json::from_slice(&result.stdout).unwrap_or_else(|e| panic!("{command:?}: {e}"))
+    let mut argv: Vec<std::ffi::OsString> = vec![
+        "broscribe".into(),
+        "--library".into(),
+        root.join("library").into_os_string(),
+        "--json".into(),
+    ];
+    argv.extend(command.iter().map(std::ffi::OsString::from));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    broscribe_cli::run_with_input(
+        argv,
+        &deps(root),
+        Some(input.to_owned()),
+        &mut out,
+        &mut err,
+    );
+    serde_json::from_slice(&out).unwrap_or_else(|e| panic!("{command:?}: {e}"))
 }
 
 #[test]

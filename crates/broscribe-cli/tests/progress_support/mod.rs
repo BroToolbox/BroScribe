@@ -93,6 +93,7 @@ pub fn deps(root: &Path, models: Box<dyn ModelProvider>) -> Deps {
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
         clock: broscribe_cli::system_clock(),
+        daemon_stop_wait: None,
     }
 }
 

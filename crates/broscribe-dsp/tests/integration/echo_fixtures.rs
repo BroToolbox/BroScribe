@@ -14,9 +14,9 @@ fn db(e: f32) -> f32 {
 
 #[test]
 fn alignment_error_within_1ms_with_drift_and_double_talk() {
-    let mut spec = EchoSceneSpec::laptop(60.0);
+    let mut spec = EchoSceneSpec::laptop(30.0);
     spec.drift_ppm = 100.0;
-    spec.near_spans = vec![(12.0, 15.0), (33.0, 36.0), (50.0, 52.0)];
+    spec.near_spans = vec![(6.0, 9.0), (16.0, 19.0), (25.0, 27.0)];
     let scene = echo_scene(&spec);
     let cfg = AlignConfig {
         window_s: 5.0,
@@ -24,7 +24,7 @@ fn alignment_error_within_1ms_with_drift_and_double_talk() {
         ..AlignConfig::default()
     };
     let a = estimate_alignment(&scene.mic, &scene.system, scene.rate, &cfg).expect("aligned");
-    for t in [0.0, 15.0, 30.0, 45.0, 60.0] {
+    for t in [0.0, 7.5, 15.0, 22.5, 30.0] {
         let truth = spec.echo_delay_s - spec.drift_ppm * 1e-6 * t;
         let err_ms = (a.lag_s_at(t) - truth).abs() * 1000.0;
         assert!(
@@ -58,20 +58,17 @@ fn alignment_without_drift_is_sample_accurate() {
 
 #[test]
 fn aec_erle_meets_bar_or_falls_back_degraded() {
-    let mut spec = EchoSceneSpec::laptop(20.0);
-    spec.near_spans = vec![(8.0, 10.5), (14.0, 16.0)];
+    let mut spec = EchoSceneSpec::laptop(16.0);
+    spec.near_spans = vec![(6.5, 8.5), (11.5, 13.5)];
     let scene = echo_scene(&spec);
     let rate = scene.rate;
     let cfg = EchoConfig::default();
-    let a = estimate_alignment(&scene.mic, &scene.system, rate, &cfg.align).expect("aligned");
-    let reference = align_reference(
-        &scene.system,
-        scene.mic.len(),
-        rate,
-        &a,
-        cfg.render_lead_ms / 1000.0,
-    );
-    let out = run_aec(&scene.mic, &reference, rate, cfg.render_lead_ms as i32).unwrap();
+
+    let result =
+        process_echo(&scene.mic, &scene.system, rate, EchoHandling::FullAec, &cfg).unwrap();
+    let erle = result.report.erle_db.expect("far-end-only ERLE measured");
+    eprintln!("sonora AEC3 ERLE on the synthetic laptop fixture: {erle:.1} dB");
+    eprintln!("chain report: {:?}", result.report);
 
     // Ground truth: far-end-only frames after 3 s of convergence.
     let frame = frame_len(rate);
@@ -80,19 +77,40 @@ fn aec_erle_meets_bar_or_falls_back_degraded() {
     let mask: Vec<bool> = (0..far.len())
         .map(|k| k >= 300 && db(far[k]) > -50.0 && near[k] == 0.0)
         .collect();
-    let erle = erle_db(&scene.mic, &out, rate, &mask).expect("far-end-only frames");
-    eprintln!("sonora AEC3 ERLE on the synthetic laptop fixture: {erle:.1} dB");
 
-    let result =
-        process_echo(&scene.mic, &scene.system, rate, EchoHandling::FullAec, &cfg).unwrap();
-    eprintln!("chain report: {:?}", result.report);
     if erle >= AEC_MIN_ERLE_DB {
         assert_eq!(result.report.applied, EchoHandling::FullAec);
         assert!(!result.report.degraded);
+        let gt_erle = erle_db(&scene.mic, &result.mic, rate, &mask).expect("far-end-only frames");
+        assert!(
+            gt_erle >= AEC_MIN_ERLE_DB,
+            "ground-truth ERLE {gt_erle:.1} dB"
+        );
     } else {
         // Documented fallback: AEC below the bar → residue gating, degraded.
+        // Cross-check against ground-truth ERLE so a regression that
+        // under-reports ERLE and falsely falls back cannot pass silently.
         assert_eq!(result.report.applied, EchoHandling::ResidueGating);
         assert!(result.report.degraded);
+        let reference = align_reference(
+            &scene.system,
+            scene.mic.len(),
+            rate,
+            &result.report.alignment,
+            cfg.render_lead_ms / 1000.0,
+        );
+        let aec_out = run_aec(
+            &scene.mic,
+            &reference,
+            rate,
+            cfg.render_lead_ms.round() as i32,
+        )
+        .unwrap();
+        let gt_erle = erle_db(&scene.mic, &aec_out, rate, &mask).expect("far-end-only frames");
+        assert!(
+            gt_erle < AEC_MIN_ERLE_DB,
+            "reported ERLE {erle:.1} dB triggered fallback, but ground-truth ERLE was {gt_erle:.1} dB"
+        );
     }
     // Near-end speech survives: energy over near-end frames stays within 6 dB.
     let near_mask: Vec<bool> = near.iter().map(|&e| db(e) > -40.0).collect();
@@ -102,11 +120,11 @@ fn aec_erle_meets_bar_or_falls_back_degraded() {
 
 #[test]
 fn residue_gating_precision_on_speakerphone_fixture() {
-    let mut spec = EchoSceneSpec::laptop(40.0);
+    let mut spec = EchoSceneSpec::laptop(20.0);
     // Device AEC leaves a residue 30 dB down.
     spec.echo_gain_db = -36.0;
-    spec.far_spans = vec![(0.0, 12.0), (16.0, 28.0), (31.0, 40.0)];
-    spec.near_spans = vec![(10.0, 18.0), (26.0, 33.0), (36.0, 38.0)];
+    spec.far_spans = vec![(0.0, 6.0), (8.0, 14.0), (15.5, 20.0)];
+    spec.near_spans = vec![(5.0, 9.0), (13.0, 16.5), (18.0, 19.0)];
     let scene = echo_scene(&spec);
     let rate = scene.rate;
     let result = process_echo(

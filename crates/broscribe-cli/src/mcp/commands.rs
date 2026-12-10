@@ -36,7 +36,7 @@ pub(super) struct CommandJob {
 }
 
 impl CommandJob {
-    pub(super) fn run(self, deps: &Deps) {
+    pub(super) fn run(self, deps: &Deps, runtime_mode: ServerRuntime) {
         let Self {
             data_dir,
             library,
@@ -52,11 +52,12 @@ impl CommandJob {
         let result = (|| {
             cancel.check()?;
             enabled_config(&data_dir)?;
-            let mut paths = resolve_paths(deps.paths.as_ref())?;
+            let mut paths = runtime_mode.resolve_paths(deps)?;
             paths.data_dir = data_dir;
             let mut out = Vec::new();
             let mut err = std::io::sink();
             crate::Ctx::scoped(deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+                ctx.env_selectors = runtime_mode.env_selectors();
                 ctx.request_input = input;
                 ctx.request_library = Some(library);
                 ctx.request_cancel = Some(cancel_flag);

@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use broscribe_cli::{AgentEnv, Deps, run};
+use broscribe_cli::{AgentEnv, Deps, run_isolated as run};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_models::llm::SearchPaths;
 use broscribe_platform::DecoderChain;
@@ -124,6 +124,7 @@ impl Fixture {
                 std::sync::Arc::new(FakeProcessTreeControl::default()),
                 std::sync::Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         };
         Self {
             _tmp: tmp,
@@ -189,9 +190,7 @@ impl Fixture {
 #[test]
 fn corrupt_registration_warns_through_the_injected_error_stream() {
     let f = Fixture::new(&[]);
-    let data = broscribe_platform::resolve_paths(f.deps.paths.as_ref())
-        .unwrap()
-        .data_dir;
+    let data = f.deps.paths.data_dir();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("mcp-registrations.json"), b"{not json").unwrap();
     let mut out = Vec::new();
@@ -652,9 +651,7 @@ fn an_unsuitable_location_registers_nothing() {
     for (n, reader) in readers.into_iter().enumerate() {
         let mut f = Fixture::new(&[("claude", STATEFUL), ("codex", STATEFUL)]);
         f.deps.agents.about = reader;
-        let data = broscribe_platform::resolve_paths(f.deps.paths.as_ref())
-            .unwrap()
-            .data_dir;
+        let data = f.deps.paths.data_dir();
         for args in [["agents", "install"], ["mcp", "enable"]] {
             let v = f.fails(&args);
             if n < 3 {

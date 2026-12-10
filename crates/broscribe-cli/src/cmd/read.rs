@@ -19,8 +19,8 @@ use super::{meeting_id, speaker_id};
 use crate::args::parse_clock;
 use crate::cli::{MeetingsArgs, SearchArgs, SearchInArg, SearchModeArg, TranscriptArgs};
 use crate::query::{
-    SearchFilters, enrichment_view, page_request, page_value, provenance, read_stdin, resolve_at,
-    search_query, template_hits,
+    SearchFilters, enrichment_view, page_request, page_value, provenance, resolve_at, search_query,
+    template_hits,
 };
 use crate::{Ctx, to_value};
 
@@ -41,7 +41,7 @@ struct SearchStdin {
 
 pub(super) fn search(ctx: &mut Ctx<'_>, mut a: SearchArgs) -> Result<()> {
     if a.query_stdin {
-        let input: SearchStdin = read_stdin("search")?;
+        let input: SearchStdin = ctx.input_json("search")?;
         a.query = input.query;
         a.person = input.person;
         a.tag = input.tag.or(a.tag);
@@ -238,7 +238,7 @@ fn search_templates(ctx: &mut Ctx<'_>, a: &SearchArgs) -> Result<()> {
 /// first; without words or filters, the most recent ones.
 pub(super) fn meetings(ctx: &mut Ctx<'_>, mut a: MeetingsArgs) -> Result<()> {
     if a.query_stdin {
-        let input: SearchStdin = read_stdin("meetings")?;
+        let input: SearchStdin = ctx.input_json("meetings")?;
         a.query = input.query;
         a.person = input.person;
         a.tag = input.tag.or(a.tag);

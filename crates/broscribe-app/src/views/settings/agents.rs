@@ -981,7 +981,7 @@ impl Render for AgentsView {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use broscribe_core::Library;
     use broscribe_core::config::Config;
@@ -991,12 +991,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A synthetic `broscribe` (argv logged to `args.log`) answering
-    /// `agents status|install|uninstall`, `mcp enable|disable`, `app
-    /// open-at-login on|off|status` and `models list` (`models.json` in
-    /// `dir` when present) with invented paths. Nothing reaches an agent CLI.
-    pub(crate) fn synthetic_agents_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+    fn seed_agents_fixtures(dir: &Path) {
         let status = serde_json::json!({
             "cli": {"path": "/synthetic/BroScribe.app/Contents/MacOS/broscribe",
                     "link": {"path": "/synthetic/home/.local/bin/broscribe", "state": "missing"}},
@@ -1034,7 +1029,7 @@ pub(crate) mod tests {
             ]})
         };
         for (name, v) in [
-            ("status.json", status.clone()),
+            ("status.json", status),
             ("install.json", install),
             ("uninstall.json", uninstall),
             ("mcp-enable.json", mcp(true)),
@@ -1042,53 +1037,49 @@ pub(crate) mod tests {
         ] {
             std::fs::write(dir.join(name), v.to_string()).unwrap();
         }
-        let d = dir.display();
-        let file = |name: &str| ps_path(&dir.join(name));
-        let open_at_login = |on: bool| ps_str(&format!("{{\"open_at_login\":{on}}}"));
-        let ps = format!(
-            "fx_log_args {log};$w=fx_words 4,5;\
-             if($w -ceq 'agents status'){{fx_cat {status}}}\
-             elseif($w -ceq 'agents install'){{fx_cat {install}}}\
-             elseif($w -ceq 'agents uninstall'){{fx_cat {uninstall}}}\
-             elseif($w -ceq 'mcp enable'){{fx_cat {enable}}}\
-             elseif($w -ceq 'mcp disable'){{fx_cat {disable}}}\
-             elseif($w -ceq 'app open-at-login'){{$s=fx_arg 6;\
-             if($s -ceq 'on'){{fx_echo {on}}}elseif($s -ceq 'off'){{fx_echo {off}}}else{{fx_echo {on}}}}}\
-             elseif($w -ceq 'models list'){{if(fx_exists {models}){{fx_cat {models}}}\
-             else{{fx_echo {no_models}}}}}\
-             else{{fx_echo '{{}}'}}",
-            log = file("args.log"),
-            status = file("status.json"),
-            install = file("install.json"),
-            uninstall = file("uninstall.json"),
-            enable = file("mcp-enable.json"),
-            disable = file("mcp-disable.json"),
-            on = open_at_login(true),
-            off = open_at_login(false),
-            models = file("models.json"),
-            no_models = ps_str(r#"{"models":[],"profiles":[]}"#),
-        );
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 case \"$4 $5\" in\n\
-                 'agents status') cat '{d}/status.json' ;;\n\
-                 'agents install') cat '{d}/install.json' ;;\n\
-                 'agents uninstall') cat '{d}/uninstall.json' ;;\n\
-                 'mcp enable') cat '{d}/mcp-enable.json' ;;\n\
-                 'mcp disable') cat '{d}/mcp-disable.json' ;;\n\
-                 'app open-at-login')\n\
-                   case \"$6\" in on) echo '{{\"open_at_login\":true}}' ;; \
-                   off) echo '{{\"open_at_login\":false}}' ;; \
-                   *) echo '{{\"open_at_login\":true}}' ;; esac ;;\n\
-                 'models list') if [ -f '{d}/models.json' ]; then cat '{d}/models.json'; \
-                   else echo '{{\"models\":[],\"profiles\":[]}}'; fi ;;\n\
-                 *) echo '{{}}' ;;\n\
-                 esac\n"
-            ),
-            &ps,
-        )
+    }
+
+    /// In-process fake `broscribe` (argv logged to `args.log`) answering
+    /// `agents status|install|uninstall`, `mcp enable|disable`, `app
+    /// open-at-login on|off|status` and `models list` (`models.json` in
+    /// `dir` when present) with invented paths. Create `fail-cli` in `dir` to
+    /// simulate a spawn failure. Nothing reaches an agent CLI.
+    pub(crate) fn synthetic_agents_fake(dir: &Path) -> impl crate::test_support::FakeCliFn {
+        seed_agents_fixtures(dir);
+        let dir = dir.to_path_buf();
+        move |req, _| {
+            if dir.join("fail-cli").is_file() {
+                return Err(crate::jobs::CliError::new("spawn", "synthetic CLI failed"));
+            }
+            crate::test_support::append_log_line(&dir.join("args.log"), &req.full_joined());
+            let words = req.words();
+            let first = words.first().map(|w| w.as_ref()).unwrap_or("");
+            let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+            let third = words.get(2).map(|w| w.as_ref()).unwrap_or("");
+            let read = |name: &str| {
+                let bytes = std::fs::read(dir.join(name))
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                crate::test_support::cli_result_raw(0, &bytes)
+            };
+            match (first, second) {
+                ("agents", "status") => read("status.json"),
+                ("agents", "install") => read("install.json"),
+                ("agents", "uninstall") => read("uninstall.json"),
+                ("mcp", "enable") => read("mcp-enable.json"),
+                ("mcp", "disable") => read("mcp-disable.json"),
+                ("app", "open-at-login") => {
+                    Ok(serde_json::json!({"open_at_login": third != "off"}))
+                }
+                ("models", "list") => {
+                    if dir.join("models.json").is_file() {
+                        read("models.json")
+                    } else {
+                        Ok(serde_json::json!({"models": [], "profiles": []}))
+                    }
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        }
     }
 
     pub(crate) fn args_log(dir: &Path) -> String {
@@ -1105,11 +1096,11 @@ pub(crate) mod tests {
 
     pub(crate) fn agents_state(cx: &mut TestAppContext, dir: &Path) -> Entity<AppState> {
         let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
-        let cli = synthetic_agents_cli(dir);
+        let handler = synthetic_agents_fake(dir);
         let library = Library::open(dir.join("lib")).unwrap();
         cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(paths, Config::default(), library, cli),
+                crate::test_support::app_init_fake(paths, Config::default(), library, handler),
                 cx,
             )
         })

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use broscribe_capture::{
     Recorder,
     journal::{self, Track},
+    session::SessionTimings,
     timeline::{Timeline, TimelineOptions},
 };
 use broscribe_ipc::{
@@ -16,6 +17,16 @@ use broscribe_platform::{
     AudioDevice, CaptureSession, MicCapture, MicChunk, MicSink, Result, SystemAudioCapture,
     fakes::FakeSystemInfo, priority::FakeProcessPriority,
 };
+
+fn fast_timings() -> SessionTimings {
+    SessionTimings {
+        disk_check: Duration::from_millis(15),
+        first_retry: Duration::from_millis(20),
+        health_every: Duration::from_millis(15),
+        manifest_delay: Duration::from_millis(15),
+        poll: Duration::from_millis(5),
+    }
+}
 
 #[derive(Default, Clone)]
 struct Source(Arc<Mutex<Option<MicSink>>>);
@@ -389,7 +400,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -421,6 +432,7 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
         Arc::new(FakeSystemInfo::default()),
         Arc::new(FakeProcessPriority::default()),
     )
+    .with_timings(fast_timings())
     .start(
         config(root.path()),
         CaptureOutputs {
@@ -558,9 +570,12 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
 /// protective stop.
 #[test]
 fn low_disk_warns_once_before_the_protective_stop() {
-    /// Start-up and two checks in the warning band, then below the stop.
+    /// Start-up and two post-admission checks in the warning band, then below the stop.
     #[derive(Default)]
-    struct Filling(AtomicUsize);
+    struct Filling {
+        admitted: AtomicBool,
+        post_admission_checks: AtomicUsize,
+    }
     impl broscribe_platform::SystemInfo for Filling {
         fn chip(&self) -> String {
             String::new()
@@ -569,11 +584,16 @@ fn low_disk_warns_once_before_the_protective_stop() {
             0
         }
         fn free_disk_bytes(&self, _: &std::path::Path) -> Result<u64> {
-            Ok(if self.0.fetch_add(1, Ordering::AcqRel) < 3 {
-                800 << 20
-            } else {
-                1
-            })
+            if !self.admitted.load(Ordering::Acquire) {
+                return Ok(800 << 20);
+            }
+            Ok(
+                if self.post_admission_checks.fetch_add(1, Ordering::AcqRel) < 2 {
+                    800 << 20
+                } else {
+                    1
+                },
+            )
         }
         fn cpu_cores(&self) -> usize {
             1
@@ -581,12 +601,14 @@ fn low_disk_warns_once_before_the_protective_stop() {
     }
     let root = tempfile::tempdir().unwrap();
     let preview = Arc::new(Preview::default());
+    let filling = Arc::new(Filling::default());
     let session = Recorder::new(
         Arc::new(Source::default()),
         Arc::new(Source::default()),
-        Arc::new(Filling::default()),
+        filling.clone(),
         Arc::new(FakeProcessPriority::default()),
     )
+    .with_timings(fast_timings())
     .start(
         config(root.path()),
         CaptureOutputs {
@@ -595,6 +617,7 @@ fn low_disk_warns_once_before_the_protective_stop() {
         },
     )
     .unwrap();
+    filling.admitted.store(true, Ordering::Release);
     wait_until("the protective stop", || {
         preview
             .notices
@@ -777,7 +800,8 @@ fn start_on_thread(
         system.clone(),
         info,
         Arc::new(FakeProcessPriority::default()),
-    );
+    )
+    .with_timings(fast_timings());
     let outputs = CaptureOutputs {
         live: preview.clone(),
         events: preview.clone(),
@@ -966,7 +990,8 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             system.clone(),
             Arc::new(Published(published)),
             priority,
-        );
+        )
+        .with_timings(fast_timings());
         let outputs = CaptureOutputs {
             live: preview.clone(),
             events: preview.clone(),

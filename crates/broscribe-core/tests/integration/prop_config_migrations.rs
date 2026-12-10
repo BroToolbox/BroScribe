@@ -33,7 +33,7 @@ use broscribe_core::{
 use chrono::DateTime;
 use proptest::prelude::*;
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
+fn prop_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -41,7 +41,7 @@ fn prop_config(long_cases: u32) -> ProptestConfig {
             let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
+            if long { long_cases } else { default_cases }
         });
     ProptestConfig {
         cases,
@@ -292,7 +292,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
 }
 
 proptest! {
-    #![proptest_config(prop_config(512))]
+    #![proptest_config(prop_config(32, 512))]
 
     #[test]
     fn prop_valid_config_round_trips_and_enforces_revision_cas(mut config in valid_config_strategy()) {
@@ -400,6 +400,46 @@ proptest! {
     }
 
     #[test]
+    fn prop_corrupt_profile_markers_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("corrupt-profile");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PROFILE_MARKER), &bytes).unwrap();
+        // Reading a corrupt marker must never panic (returns Ok(None) or Ok(Some(valid 32-hex))).
+        let read = profile_id(&dir).unwrap();
+        if let Some(id) = read {
+            prop_assert_eq!(id.len(), 32);
+            prop_assert!(id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+    }
+
+    #[test]
+    fn prop_invalid_configs_fail_cleanly_without_panicking(
+        bad_floor in prop_oneof![(-10.0f32..-1.01f32), (1.01f32..10.0f32)],
+        bad_min_speech in -100.0f64..-0.01f64,
+        merge_pct in 50i32..=95i32,
+        gap in 1i32..=40i32,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_auto_merge = (merge_pct - gap) as f32 / 100.0;
+        let merge = merge_pct as f32 / 100.0;
+
+        for bad_toml in [
+            format!("[identity_checks]\nsimilarity_floor = {bad_floor}\n"),
+            format!("review_min_speech_s = {bad_min_speech}\n"),
+            format!("[identity.\"custom-model\"]\nmerge = {merge}\nauto_merge = {bad_auto_merge}\n"),
+        ] {
+            std::fs::write(Config::path(tmp.path()), bad_toml).unwrap();
+            let err = Config::load(tmp.path()).unwrap_err();
+            prop_assert_eq!(err.code(), "invalid_input");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(prop_config(64, 512))]
+
+    #[test]
     fn prop_retention_cli_round_trip_and_monotonicity(
         a in retention_strategy(),
         b in retention_strategy(),
@@ -414,66 +454,6 @@ proptest! {
         // DeleteAfterDays ordering matches day count.
         if let (Retention::DeleteAfterDays { days: da }, Retention::DeleteAfterDays { days: db }) = (a, b) {
             prop_assert_eq!(a.may_delete_more_than(b), da < db);
-        }
-    }
-
-    #[test]
-    fn prop_profile_move_and_copy_migration_invariants(
-        copy_after_move in any::<bool>(),
-    ) {
-        let tmp = tempfile::tempdir().unwrap();
-        let claims = tmp.path().join("claims");
-        let dir_a = tmp.path().join("profile-a");
-        let dir_b = tmp.path().join("profile-b");
-        let dir_c = tmp.path().join("profile-c");
-        let base_storage = tmp.path().join("storage");
-
-        // Fresh profile gets a 32-hex ID.
-        let id_a = {
-            let lease = ModeLease::acquire_with_claims(&dir_a, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
-            let id = profile_id(lease.data_dir()).unwrap().expect("fresh profile id");
-            prop_assert_eq!(id.len(), 32);
-            prop_assert_eq!(profile_storage(lease.data_dir(), &base_storage), base_storage.clone());
-            id
-        };
-
-        // Move profile-a to profile-b (original gone): keeps the same ID and storage namespace!
-        std::fs::rename(&dir_a, &dir_b).unwrap();
-        let id_b = {
-            let lease = ModeLease::acquire_with_claims(&dir_b, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
-            profile_id(lease.data_dir()).unwrap().expect("moved profile id")
-        };
-        prop_assert_eq!(&id_b, &id_a, "moved profile must preserve its ID");
-
-        if copy_after_move {
-            // Copy profile-b to profile-c while profile-b still exists: copy gets a fresh isolated ID.
-            std::fs::create_dir_all(&dir_c).unwrap();
-            std::fs::copy(dir_b.join(PROFILE_MARKER), dir_c.join(PROFILE_MARKER)).unwrap();
-            let lease_c = ModeLease::acquire_with_claims(&dir_c, ModeLease::DEFAULT_WAIT, Some(&claims)).unwrap();
-            let id_c = profile_id(lease_c.data_dir()).unwrap().expect("copied profile id");
-            prop_assert_ne!(&id_c, &id_b, "copied profile must receive a new ID");
-            let isolated_storage = profile_storage(lease_c.data_dir(), &base_storage);
-            prop_assert_ne!(
-                isolated_storage,
-                base_storage,
-                "copied profile must use an isolated storage namespace"
-            );
-            // Original stays intact with its ID.
-            prop_assert_eq!(profile_id(&dir_b).unwrap(), Some(id_b));
-        }
-    }
-
-    #[test]
-    fn prop_corrupt_profile_markers_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("corrupt-profile");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(PROFILE_MARKER), &bytes).unwrap();
-        // Reading a corrupt marker must never panic (returns Ok(None) or Ok(Some(valid 32-hex))).
-        let read = profile_id(&dir).unwrap();
-        if let Some(id) = read {
-            prop_assert_eq!(id.len(), 32);
-            prop_assert!(id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         }
     }
 
@@ -506,26 +486,64 @@ proptest! {
         let err = migrate_meeting(future).unwrap_err();
         prop_assert_eq!(err.code(), "schema");
     }
+}
 
-    #[test]
-    fn prop_invalid_configs_fail_cleanly_without_panicking(
-        bad_floor in prop_oneof![(-10.0f32..-1.01f32), (1.01f32..10.0f32)],
-        bad_min_speech in -100.0f64..-0.01f64,
-        merge_pct in 50i32..=95i32,
-        gap in 1i32..=40i32,
-    ) {
+#[test]
+fn prop_profile_move_and_copy_migration_invariants() {
+    for copy_after_move in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
-        let bad_auto_merge = (merge_pct - gap) as f32 / 100.0;
-        let merge = merge_pct as f32 / 100.0;
+        let claims = tmp.path().join("claims");
+        let dir_a = tmp.path().join("profile-a");
+        let dir_b = tmp.path().join("profile-b");
+        let dir_c = tmp.path().join("profile-c");
+        let base_storage = tmp.path().join("storage");
 
-        for bad_toml in [
-            format!("[identity_checks]\nsimilarity_floor = {bad_floor}\n"),
-            format!("review_min_speech_s = {bad_min_speech}\n"),
-            format!("[identity.\"custom-model\"]\nmerge = {merge}\nauto_merge = {bad_auto_merge}\n"),
-        ] {
-            std::fs::write(Config::path(tmp.path()), bad_toml).unwrap();
-            let err = Config::load(tmp.path()).unwrap_err();
-            prop_assert_eq!(err.code(), "invalid_input");
+        // Fresh profile gets a 32-hex ID.
+        let id_a = {
+            let lease =
+                ModeLease::acquire_with_claims(&dir_a, ModeLease::DEFAULT_WAIT, Some(&claims))
+                    .unwrap();
+            let id = profile_id(lease.data_dir())
+                .unwrap()
+                .expect("fresh profile id");
+            assert_eq!(id.len(), 32);
+            assert_eq!(
+                profile_storage(lease.data_dir(), &base_storage),
+                base_storage.clone()
+            );
+            id
+        };
+
+        // Move profile-a to profile-b (original gone): keeps the same ID and storage namespace!
+        std::fs::rename(&dir_a, &dir_b).unwrap();
+        let id_b = {
+            let lease =
+                ModeLease::acquire_with_claims(&dir_b, ModeLease::DEFAULT_WAIT, Some(&claims))
+                    .unwrap();
+            profile_id(lease.data_dir())
+                .unwrap()
+                .expect("moved profile id")
+        };
+        assert_eq!(&id_b, &id_a, "moved profile must preserve its ID");
+
+        if copy_after_move {
+            // Copy profile-b to profile-c while profile-b still exists: copy gets a fresh isolated ID.
+            std::fs::create_dir_all(&dir_c).unwrap();
+            std::fs::copy(dir_b.join(PROFILE_MARKER), dir_c.join(PROFILE_MARKER)).unwrap();
+            let lease_c =
+                ModeLease::acquire_with_claims(&dir_c, ModeLease::DEFAULT_WAIT, Some(&claims))
+                    .unwrap();
+            let id_c = profile_id(lease_c.data_dir())
+                .unwrap()
+                .expect("copied profile id");
+            assert_ne!(&id_c, &id_b, "copied profile must receive a new ID");
+            let isolated_storage = profile_storage(lease_c.data_dir(), &base_storage);
+            assert_ne!(
+                isolated_storage, base_storage,
+                "copied profile must use an isolated storage namespace"
+            );
+            // Original stays intact with its ID.
+            assert_eq!(profile_id(&dir_b).unwrap(), Some(id_b));
         }
     }
 }

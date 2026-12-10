@@ -5733,7 +5733,7 @@ fn terms(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{ps_path, ps_str, write_cli};
+    use crate::test_support::{FakeCliFn, cli_result_raw};
 
     use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeSystemInfo};
     use broscribe_platform::resolve_paths;
@@ -6749,12 +6749,7 @@ mod tests {
     #[gpui::test]
     fn selected_profile_download_keeps_running_after_setup_closes(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            "echo '{}'",
-            "fx_echo '{}'",
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let state = state_with_fake_cli(cx, dir.path(), |_, _| Ok(serde_json::json!({})));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         cx.update(gpui::init);
         let main = cx.add_window(|window, cx| {
@@ -7838,8 +7833,11 @@ mod tests {
         cx: &'a mut TestAppContext,
         dir: &Path,
     ) -> (Entity<SetupAssistant>, &'a mut gpui::VisualTestContext) {
-        let cli = crate::views::agents::tests::synthetic_agents_cli(dir);
-        let state = state_with_cli(cx, dir, cli);
+        let state = state_with_fake_cli(
+            cx,
+            dir,
+            crate::views::settings::agents::tests::synthetic_agents_fake(dir),
+        );
         cx.update(gpui::init);
         let (view, cx) =
             cx.add_window_view(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
@@ -7885,10 +7883,7 @@ mod tests {
             "{commands:?}"
         );
         // A failed save keeps what was typed.
-        std::fs::remove_file(crate::test_support::native_cli_path(
-            &dir.path().join("synthetic-cli"),
-        ))
-        .unwrap();
+        std::fs::write(dir.path().join("fail-cli"), b"").unwrap();
         view.update_in(cx, |this, window, cx| {
             this.words
                 .update(cx, |words, cx| words.replace_all("Synthetica", window, cx));
@@ -7909,27 +7904,29 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().display();
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 case \"$*\" in\n\
-                 *' --json setup --non-interactive --spec-stdin') cat > '{d}/people-spec.json'; \
-                   echo '{{\"people\":{{\"contacts\":2,\"created\":1,\"updated\":1}}}}' ;;\n\
-                 *' --json import --spec-stdin') cat > '{d}/import-spec.json'; echo '{{}}' ;;\n\
-                 *) echo '{{}}' ;;\n\
-                 esac\n"
-            ),
-            &format!(
-                "fx_log_args {log};if($all -clike '* --json setup --non-interactive --spec-stdin'){{fx_save_stdin {people};fx_echo {reply}}}elseif($all -clike '* --json import --spec-stdin'){{fx_save_stdin {manifest};fx_echo '{{}}'}}else{{fx_echo '{{}}'}}",
-                log = ps_path(&dir.path().join("args.log")),
-                people = ps_path(&dir.path().join("people-spec.json")),
-                manifest = ps_path(&dir.path().join("import-spec.json")),
-                reply = ps_str(r#"{"people":{"contacts":2,"created":1,"updated":1}}"#),
-            ),
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let dir_buf = dir.path().to_path_buf();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            append_line(&dir_buf.join("args.log"), &req.full_joined());
+            match req.joined().as_str() {
+                "setup --non-interactive --spec-stdin" => {
+                    std::fs::write(
+                        dir_buf.join("people-spec.json"),
+                        req.stdin.unwrap_or_default(),
+                    )
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                    Ok(serde_json::json!({"people": {"contacts": 2, "created": 1, "updated": 1}}))
+                }
+                "import --spec-stdin" => {
+                    std::fs::write(
+                        dir_buf.join("import-spec.json"),
+                        req.stdin.unwrap_or_default(),
+                    )
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                    Ok(serde_json::json!({}))
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        });
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
@@ -8096,12 +8093,19 @@ mod tests {
     #[gpui::test]
     fn voice_language_is_independent_and_rejects_stale_replies(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            "lang=\"${8:-en}\"\nprintf '{\"lang\":\"%s\",\"passage\":\"synthetic reading\",\"confirmation_phrase\":\"synthetic phrase\"}\\n' \"$lang\"\n",
-            "$lang=fx_arg 8;if(-not $lang){$lang='en'};fx_echo ([ordered]@{lang=$lang;passage='synthetic reading';confirmation_phrase='synthetic phrase'}|ConvertTo-Json -Compress)",
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let state = state_with_fake_cli(cx, dir.path(), |req, _| {
+            let words = req.words();
+            let lang = words
+                .get(4)
+                .map(AsRef::<str>::as_ref)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("en");
+            Ok(serde_json::json!({
+                "lang": lang,
+                "passage": "synthetic reading",
+                "confirmation_phrase": "synthetic phrase",
+            }))
+        });
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
@@ -8431,6 +8435,25 @@ mod tests {
         })
     }
 
+    fn state_with_fake_cli(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        handler: impl FakeCliFn,
+    ) -> Entity<AppState> {
+        let library = Library::open(dir.join("lib")).unwrap();
+        let paths = resolve_paths(&FakePaths::new(dir)).unwrap();
+        cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(paths, Config::default(), library, handler),
+                cx,
+            )
+        })
+    }
+
+    fn append_line(path: &Path, line: &str) {
+        crate::test_support::append_log_line(path, line);
+    }
+
     fn installed_voice_models(this: &mut SetupAssistant, cx: &App) {
         let profile = &this.state.read(cx).config().profile;
         let models = [&profile.vad, &profile.speaker_embedding].map(|id| {
@@ -8563,13 +8586,11 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let reply = r#"{"devices":[{"id":"acorn","name":"Acorn microphone","is_default":true}]}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!("echo '{reply}'"),
-            &format!("fx_echo {}", ps_str(reply)),
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let state = state_with_fake_cli(cx, dir.path(), |_, _| {
+            Ok(serde_json::json!({
+                "devices": [{"id": "acorn", "name": "Acorn microphone", "is_default": true}]
+            }))
+        });
         let notifier = Arc::new(broscribe_platform::fakes::FakeNotifier::default());
         *notifier.authorization.lock().unwrap() = NotificationAuthorization::Granted;
         let reader = Arc::new(LateGrantReader::default());
@@ -8628,26 +8649,24 @@ mod tests {
     }
 
     /// A synthetic `broscribe` that logs its argv and fails `daemon <fail>`.
-    fn daemon_cli(dir: &Path, fail: &str) -> PathBuf {
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s %s\\n' \"$4\" \"$5\" >> '{}'\n\
-                 if [ \"$5\" = '{fail}' ]; then echo 'synthetic failure' >&2; exit 3; fi\n\
-                 echo '{{\"installed\":true,\"running\":false}}'\n",
-                dir.join("args.log").display()
-            ),
-            &format!(
-                "fx_append {log} ((fx_words 4,5)+[char]10);if((fx_arg 5) -ceq {fail}){{fx_eecho 'synthetic failure';exit 3}};fx_echo {reply}",
-                log = ps_path(&dir.join("args.log")),
-                fail = ps_str(fail),
-                reply = ps_str(r#"{"installed":true,"running":false}"#),
-            ),
-        )
+    fn daemon_cli(dir: &Path, fail: &str) -> impl FakeCliFn {
+        let log = dir.join("args.log");
+        let fail = fail.to_owned();
+        move |req, emit_stderr| {
+            let words = req.words();
+            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
+            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log, &format!("{w0} {w1}"));
+            if w1 == fail {
+                emit_stderr(b"synthetic failure");
+                return cli_result_raw(3, b"");
+            }
+            Ok(serde_json::json!({"installed": true, "running": false}))
+        }
     }
 
     fn run_install(cx: &mut TestAppContext, dir: &Path, fail: &str) -> HelperInstall {
-        let state = state_with_cli(cx, dir, daemon_cli(dir, fail));
+        let state = state_with_fake_cli(cx, dir, daemon_cli(dir, fail));
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
@@ -8722,21 +8741,22 @@ mod tests {
     fn example_audio_test_completes_without_the_microphone(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s %s %s\\n' \"$4\" \"$5\" \"$6\" >> '{}'\n\
-                 [ -f \"$7\" ] || exit 9\n\
-                 echo '{{\"transcript\":\"synthetic example words\"}}'\n",
-                log.display()
-            ),
-            &format!(
-                "fx_append {log} ((fx_words 4,5,6)+[char]10);if(-not (fx_exists (fx_arg 7))){{exit 9}};fx_echo {reply}",
-                log = ps_path(&log),
-                reply = ps_str(r#"{"transcript":"synthetic example words"}"#),
-            ),
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let log_for_fake = log.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
+            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
+            let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
+            if !words
+                .get(3)
+                .map(AsRef::<str>::as_ref)
+                .is_some_and(|p| Path::new(p).is_file())
+            {
+                return cli_result_raw(9, b"");
+            }
+            Ok(serde_json::json!({"transcript": "synthetic example words"}))
+        });
         let data_dir = state.read_with(cx, |s, _| s.paths().data_dir.clone());
         let asr = state.read_with(cx, |s, _| s.config().profile.asr.clone());
         let wavs = data_dir.join("models").join(asr).join("test_wavs");
@@ -8778,22 +8798,18 @@ mod tests {
     fn choosing_a_profile_runs_setup_profile_then_relists(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s %s %s\\n' \"$4\" \"$5\" \"$6\" >> '{}'\n\
-                 echo '{{\"models\":[],\"profiles\":[{{\"id\":\"multilingual\",\"asr\":\"synthetic-asr\",\"active\":true}}]}}'\n",
-                log.display()
-            ),
-            &format!(
-                "fx_append {log} ((fx_words 4,5,6)+[char]10);fx_echo {reply}",
-                log = ps_path(&log),
-                reply = ps_str(
-                    r#"{"models":[],"profiles":[{"id":"multilingual","asr":"synthetic-asr","active":true}]}"#
-                ),
-            ),
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let log_for_fake = log.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
+            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
+            let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
+            Ok(serde_json::json!({
+                "models": [],
+                "profiles": [{"id": "multilingual", "asr": "synthetic-asr", "active": true}]
+            }))
+        });
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
@@ -8840,20 +8856,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
         let listing = dir.path().join("list.json");
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s %s %s\\n' \"$4\" \"$5\" \"$6\" >> '{}'\n\
-                 if [ \"$5\" = list ]; then cat '{}'; else echo '{{}}'; fi\n",
-                log.display(),
-                listing.display()
-            ),
-            &format!(
-                "fx_append {log} ((fx_words 4,5,6)+[char]10);if((fx_arg 5) -ceq 'list'){{fx_cat {listing}}}else{{fx_echo '{{}}'}}",
-                log = ps_path(&log),
-                listing = ps_path(&listing),
-            ),
-        );
+        let log_for_fake = log.clone();
+        let listing_for_fake = listing.clone();
         let row = |id: &str, state: &str| {
             serde_json::json!({"id": id, "roles": [], "license": "MIT",
                 "license_verified": true, "bytes": 1024, "state": state})
@@ -8876,7 +8880,20 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let state = state_with_cli(cx, dir.path(), cli);
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            let w0 = words.first().map(AsRef::as_ref).unwrap_or("");
+            let w1 = words.get(1).map(AsRef::as_ref).unwrap_or("");
+            let w2 = words.get(2).map(AsRef::as_ref).unwrap_or("");
+            append_line(&log_for_fake, &format!("{w0} {w1} {w2}"));
+            if w1 == "list" {
+                let bytes = std::fs::read(&listing_for_fake)
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                cli_result_raw(0, &bytes)
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
@@ -9362,23 +9379,45 @@ mod tests {
     /// A synthetic `broscribe` for `setup voice --check-recording`: it takes
     /// a private copy under `setup-capture/<session>` (0600 on Unix), logs
     /// the flags and answers with `answer.json`.
-    fn reading_check_cli(dir: &Path) -> PathBuf {
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "case \"$8\" in */setup-capture/\"${{10}}\"/passage.wav) ;; *) exit 9 ;; esac\n\
-                 case \"$(ls -l \"$8\")\" in -rw-------*) ;; *) exit 9 ;; esac\n\
-                 printf '%s %s %s %s %s\\n' \"$4\" \"$5\" \"$6\" \"$7\" \"$9\" >> '{}'\n\
-                 cat '{}'\n",
-                dir.join("args.log").display(),
-                dir.join("answer.json").display(),
-            ),
-            &format!(
-                "$copy=fx_arg 8;$session=fx_arg 10;$parent=[IO.Path]::GetDirectoryName($copy);if([IO.Path]::GetFileName($copy) -cne 'passage.wav' -or [IO.Path]::GetFileName($parent) -cne $session -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($parent)) -cne 'setup-capture'){{exit 9}};fx_append {log} ((fx_words 4,5,6,7,9)+[char]10);fx_cat {answer}",
-                log = ps_path(&dir.join("args.log")),
-                answer = ps_path(&dir.join("answer.json")),
-            ),
-        )
+    fn reading_check_cli(dir: &Path) -> impl FakeCliFn {
+        let log = dir.join("args.log");
+        let answer = dir.join("answer.json");
+        move |req, _| {
+            let words = req.words();
+            let copy = Path::new(words.get(4).map(AsRef::as_ref).unwrap_or(""));
+            let session = words.get(6).map(AsRef::as_ref).unwrap_or("");
+            let ok_path = copy.file_name().and_then(|n| n.to_str()) == Some("passage.wav")
+                && copy
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(session)
+                && copy
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("setup-capture");
+            if !ok_path {
+                return cli_result_raw(9, b"");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let ok_mode = std::fs::metadata(copy)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o600);
+                if !ok_mode {
+                    return cli_result_raw(9, b"");
+                }
+            }
+            let w = |i: usize| words.get(i).map(AsRef::as_ref).unwrap_or("");
+            append_line(
+                &log,
+                &format!("{} {} {} {} {}", w(0), w(1), w(2), w(3), w(5)),
+            );
+            let bytes = std::fs::read(&answer).map_err(|e| CliError::new("io", e.to_string()))?;
+            cli_result_raw(0, &bytes)
+        }
     }
 
     fn synthetic_passage() -> Passage {
@@ -9394,7 +9433,7 @@ mod tests {
     #[gpui::test]
     fn first_reading_check_gates_the_phrase_until_ready(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), reading_check_cli(dir.path()));
+        let state = state_with_fake_cli(cx, dir.path(), reading_check_cli(dir.path()));
         let cache = state.read_with(cx, |s, _| s.paths().cache_dir.join(CAPTURE_DIR));
         let answer = |v: serde_json::Value| {
             std::fs::write(dir.path().join("answer.json"), v.to_string()).unwrap();
@@ -9534,7 +9573,7 @@ mod tests {
     #[gpui::test]
     fn cancelled_or_replaced_reading_checks_never_answer(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), reading_check_cli(dir.path()));
+        let state = state_with_fake_cli(cx, dir.path(), reading_check_cli(dir.path()));
         let cache = state.read_with(cx, |s, _| s.paths().cache_dir.join(CAPTURE_DIR));
         let ready = serde_json::json!({
             "ready": true, "usable_parts": 4, "required_parts": 4, "checks": {"warnings": []}
@@ -9602,11 +9641,17 @@ mod tests {
     #[test]
     fn killed_reading_check_child_is_reaped_before_its_copy_is_removed() {
         let dir = tempfile::tempdir().unwrap();
-        // A check that runs until its contained process tree is killed.
-        let cli_path = write_cli(
+        // A real OS child that writes a readiness marker then sleeps until its
+        // contained process tree is killed and reaped.
+        let ready = dir.path().join("child-ready");
+        let ready_sh = ready.to_str().unwrap().replace('\'', "'\\''");
+        let cli_path = crate::test_support::write_cli(
             &dir.path().join("synthetic-cli"),
-            "exec sleep 60\n",
-            "Start-Sleep 60",
+            &format!(": > '{ready_sh}'\nexec sleep 60\n"),
+            &format!(
+                "fx_touch {};Start-Sleep 60",
+                crate::test_support::ps_path(&ready)
+            ),
         );
         let cli = crate::test_support::runner(cli_path, dir.path().join("lib"));
         let cache = dir.path().join("cache");
@@ -9628,11 +9673,12 @@ mod tests {
             );
             std::thread::spawn(move || run_reading_check(&cli, &cache, &session, clip, cancelled))
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while cli.children().is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() {
             assert!(Instant::now() < deadline, "the check child never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(!cli.children().is_empty());
         // Unix permission bits are platform-specific; cancellation, reaping
         // and removal of the actual copy are checked on every platform.
         #[cfg(unix)]
@@ -9642,15 +9688,20 @@ mod tests {
             assert_eq!(mode(&session_dir), 0o700);
             assert_eq!(mode(&session_dir.join("passage.wav")), 0o600);
         }
+        let cancel_started = Instant::now();
         cancelled.store(true, Ordering::SeqCst);
         // Its own flag stops it: the run kills and reaps only its child,
         // then removes the copy, before returning.
         let (returned, result) = worker.join().unwrap();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(30),
+            "cancelling the check child took too long"
+        );
         assert!(cli.children().is_empty());
         assert!(!session_dir.exists());
-        // The original clip comes back; the stopped child's reply is an error.
+        // The original clip comes back; the stopped child's reply is a cancel error.
         assert_eq!(returned, clip);
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), "It was cancelled.");
     }
 
     fn unconfirmed_reply() -> serde_json::Value {
@@ -9850,45 +9901,72 @@ mod tests {
     /// A synthetic `broscribe` for `setup voice --from-file`: it checks the
     /// private session path, logs flags, captures the submitted WAV bytes
     /// and answers with `answer.json`. Cancel commands answer `{}`.
-    fn voice_cli(dir: &Path) -> PathBuf {
-        let script = r#"cat >/dev/null
-if [ "$4 $5" != "setup voice" ]; then echo '{}'; exit 0; fi
-passage=''
-session=''
-prev=''
-flags=''
-for a in "$@"; do
-  case "$prev" in
-    --from-file) passage="$a" ;;
-    --session) session="$a" ;;
-  esac
-  case "$a" in
-    --library|--json) ;;
-    --*) flags="$flags $a" ;;
-  esac
-  prev="$a"
-done
-case "$passage" in */setup-capture/"$session"/passage.wav) ;; *) exit 9 ;; esac
-case "$(ls -l "$passage")" in -rw-------*) ;; *) exit 9 ;; esac
-echo "$flags" >> 'LOG'
-copy_index=0
-while [ -f "CAPTURE-$copy_index.wav" ]; do copy_index=$((copy_index + 1)); done
-cat "$passage" > "CAPTURE-$copy_index.wav"
-cat 'ANSWER'
-"#
-        .replace("LOG", &dir.join("voice-args.log").display().to_string())
-        .replace("CAPTURE", &dir.join("passage-copy").display().to_string())
-        .replace("ANSWER", &dir.join("answer.json").display().to_string());
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &script,
-            &format!(
-                "fx_drain_stdin;if((fx_words 4,5) -cne 'setup voice'){{fx_echo '{{}}';exit 0}};$passage='';$session='';$prev='';$flags='';foreach($a in $argv){{if($prev -ceq '--from-file'){{$passage=$a}};if($prev -ceq '--session'){{$session=$a}};if($a.StartsWith('--') -and $a -cne '--library' -and $a -cne '--json'){{$flags+=' '+$a}};$prev=$a}};$parent=[IO.Path]::GetDirectoryName($passage);if([IO.Path]::GetFileName($passage) -cne 'passage.wav' -or [IO.Path]::GetFileName($parent) -cne $session -or [IO.Path]::GetFileName([IO.Path]::GetDirectoryName($parent)) -cne 'setup-capture'){{exit 9}};fx_append {log} ($flags+[char]10);$prefix={prefix};$copyIndex=0;$copy=$prefix+'-'+$copyIndex+'.wav';while((fx_exists $copy)){{$copyIndex++;$copy=$prefix+'-'+$copyIndex+'.wav'}};[IO.File]::Copy($passage,$copy);fx_cat {answer}",
-                log = ps_path(&dir.join("voice-args.log")),
-                prefix = ps_path(&dir.join("passage-copy")),
-                answer = ps_path(&dir.join("answer.json")),
-            ),
-        )
+    fn voice_cli(dir: &Path) -> impl FakeCliFn {
+        let log = dir.join("voice-args.log");
+        let capture_dir = dir.to_path_buf();
+        let answer = dir.join("answer.json");
+        move |req, _| {
+            let words = req.words();
+            if words.first().map(AsRef::as_ref) != Some("setup")
+                || words.get(1).map(AsRef::as_ref) != Some("voice")
+            {
+                return Ok(serde_json::json!({}));
+            }
+            let mut passage = "";
+            let mut session = "";
+            let mut prev = "";
+            let mut flags = String::new();
+            for a in &words {
+                let a: &str = a.as_ref();
+                match prev {
+                    "--from-file" => passage = a,
+                    "--session" => session = a,
+                    _ => {}
+                }
+                if a.starts_with("--") {
+                    flags.push(' ');
+                    flags.push_str(a);
+                }
+                prev = a;
+            }
+            let passage_path = Path::new(passage);
+            let ok_path = passage_path.file_name().and_then(|n| n.to_str()) == Some("passage.wav")
+                && passage_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some(session)
+                && passage_path
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("setup-capture");
+            if !ok_path {
+                return cli_result_raw(9, b"");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let ok_mode = std::fs::metadata(passage_path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 == 0o600);
+                if !ok_mode {
+                    return cli_result_raw(9, b"");
+                }
+            }
+            append_line(&log, &flags);
+            let mut idx = 0usize;
+            let dest = loop {
+                let candidate = capture_dir.join(format!("passage-copy-{idx}.wav"));
+                if !candidate.exists() {
+                    break candidate;
+                }
+                idx += 1;
+            };
+            std::fs::copy(passage_path, dest).map_err(|e| CliError::new("io", e.to_string()))?;
+            let bytes = std::fs::read(&answer).map_err(|e| CliError::new("io", e.to_string()))?;
+            cli_result_raw(0, &bytes)
+        }
     }
 
     fn synthetic_reading() -> Clip {
@@ -9948,7 +10026,7 @@ cat 'ANSWER'
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), voice_cli(dir.path()));
+        let state = state_with_fake_cli(cx, dir.path(), voice_cli(dir.path()));
         let cache = state.read_with(cx, |s, _| s.paths().cache_dir.join(CAPTURE_DIR));
         let data = dir.path().join("data");
         let answer = |v: serde_json::Value| {
@@ -10105,7 +10183,7 @@ cat 'ANSWER'
     #[gpui::test]
     fn inconclusive_reading_is_dropped_on_leave_close_cancel_or_supersede(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let state = state_with_cli(cx, dir.path(), voice_cli(dir.path()));
+        let state = state_with_fake_cli(cx, dir.path(), voice_cli(dir.path()));
         let cache = state.read_with(cx, |s, _| s.paths().cache_dir.join(CAPTURE_DIR));
         let answer = |v: serde_json::Value| {
             std::fs::write(dir.path().join("answer.json"), v.to_string()).unwrap();
@@ -10542,29 +10620,29 @@ cat 'ANSWER'
         for hide in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("args.log");
-            let cli = write_cli(
-                &dir.path().join("synthetic-cli"),
-                &format!(
-                    "printf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n\
-                     *'integrations cancel-login google'*) echo '{{\"cancelled\":true}}';;\n\
-                     *'integrations login google'*) echo '{{\"error\":{{\"code\":\"login_cancelled\",\"message\":\"Nothing from it was saved\"}}}}'; exit 1;;\n\
-                     *'integrations status'*) echo '{{\"integrations\":[{{\"integration\":\"google\",\"configured\":true,\"state\":{{\"status\":\"signed_out\"}}}}]}}';;\n\
-                     *) echo '{{}}';;\nesac\n",
-                    log.display()
-                ),
-                &format!(
-                    "fx_log_args {log};if($all -clike '*integrations cancel-login google*'){{fx_echo {cancelled}}}elseif($all -clike '*integrations login google*'){{fx_echo {error};exit 1}}elseif($all -clike '*integrations status*'){{fx_echo {status}}}else{{fx_echo '{{}}'}}",
-                    log = ps_path(&log),
-                    cancelled = ps_str(r#"{"cancelled":true}"#),
-                    error = ps_str(
-                        r#"{"error":{"code":"login_cancelled","message":"Nothing from it was saved"}}"#
-                    ),
-                    status = ps_str(
-                        r#"{"integrations":[{"integration":"google","configured":true,"state":{"status":"signed_out"}}]}"#
-                    ),
-                ),
-            );
-            let state = state_with_cli(cx, dir.path(), cli);
+            let log_for_fake = log.clone();
+            let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+                append_line(&log_for_fake, &req.full_joined());
+                let joined = req.joined();
+                if joined.contains("integrations cancel-login google") {
+                    Ok(serde_json::json!({"cancelled": true}))
+                } else if joined.contains("integrations login google") {
+                    cli_result_raw(
+                        1,
+                        br#"{"error":{"code":"login_cancelled","message":"Nothing from it was saved"}}"#,
+                    )
+                } else if joined.contains("integrations status") {
+                    Ok(serde_json::json!({
+                        "integrations": [{
+                            "integration": "google",
+                            "configured": true,
+                            "state": {"status": "signed_out"}
+                        }]
+                    }))
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            });
             let (view, cx) = cx
                 .add_window_view(|window, cx| SetupAssistant::new(state, fake_deps(), window, cx));
             cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
@@ -10650,21 +10728,18 @@ cat 'ANSWER'
     fn enrollment_records_the_device_recording_one_was_made_on(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("voice-args.log");
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "if [ \"$4 $5\" = \"setup voice\" ]; then printf '%s\\n' \"$*\" >> '{}'; \
-                 echo '{{\"committed\":false,\"reason\":\"session_superseded\"}}'; \
-                 else echo '{{}}'; fi\n",
-                log.display()
-            ),
-            &format!(
-                "if((fx_words 4,5) -ceq 'setup voice'){{fx_log_args {log};fx_echo {reply}}}else{{fx_echo '{{}}'}}",
-                log = ps_path(&log),
-                reply = ps_str(r#"{"committed":false,"reason":"session_superseded"}"#),
-            ),
-        );
-        let state = state_with_cli(cx, dir.path(), cli);
+        let log_for_fake = log.clone();
+        let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            if words.first().map(AsRef::as_ref) == Some("setup")
+                && words.get(1).map(AsRef::as_ref) == Some("voice")
+            {
+                append_line(&log_for_fake, &req.full_joined());
+                Ok(serde_json::json!({"committed": false, "reason": "session_superseded"}))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        });
         cx.update(gpui::init);
         let window =
             cx.add_window(|window, cx| SetupAssistant::new(state.clone(), fake_deps(), window, cx));
@@ -10723,23 +10798,7 @@ cat 'ANSWER'
             "recordings": 0, "recording_files": 1, "recordings_left_in_place": kept,
             "bytes": 0, "kept_for_live_jobs": 0, "kept_for_live_jobs_bytes": 0,
             "enrollment_files_removed": 0, "unreadable": 0, "unreadable_people": 0,
-        })
-        .to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("synthetic-setup-retention-cli"),
-            &format!(
-                "case \"$*\" in\n\
-                 *'retention apply --dry-run'*)\n\
-                 echo '{reply}';;\n\
-                 *) echo '{{}}';;\n\
-                 esac\n"
-            ),
-            &format!(
-                "if($all -clike '*retention apply --dry-run*'){{fx_echo {}}}\
-                 else{{fx_echo '{{}}'}}",
-                crate::test_support::ps_str(&reply)
-            ),
-        );
+        });
         let mut paths = resolve_paths(&FakePaths::new(dir.path())).unwrap();
         paths.library_from_env = None;
         let mut config = Config::default();
@@ -10751,7 +10810,13 @@ cat 'ANSWER'
         let library = Library::open(&paths.default_library_dir).unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(paths, config, library, cli),
+                crate::test_support::app_init_fake(paths, config, library, move |req, _| {
+                    if req.joined().contains("retention apply --dry-run") {
+                        Ok(reply.clone())
+                    } else {
+                        Ok(serde_json::json!({}))
+                    }
+                }),
                 cx,
             )
         });
@@ -10989,24 +11054,21 @@ cat 'ANSWER'
         fn voice_continue_validates_the_email_and_sends_details_only_on_stdin(
             cx: &mut TestAppContext,
         ) {
-            use crate::test_support::ps_path;
             let dir = tempfile::tempdir().unwrap();
             let spec = dir.path().join("stdin.json");
             let args_path = dir.path().join("argv.txt");
-            let cli = write_cli(
-                &dir.path().join("synthetic-cli"),
-                &format!(
-                    "if [ \"$6\" = --spec-stdin ]; then printf '%s\\n' \"$@\" > '{}'; cat > '{}'; fi\necho '{{}}'\n",
-                    args_path.display(),
-                    spec.display()
-                ),
-                &format!(
-                    "if ((fx_arg 6) -eq '--spec-stdin') {{ fx_log_args {}; fx_save_stdin {} }}; fx_echo '{{}}'",
-                    ps_path(&args_path),
-                    ps_path(&spec)
-                ),
-            );
-            let state = state_with_cli(cx, dir.path(), cli);
+            let spec_for_fake = spec.clone();
+            let args_for_fake = args_path.clone();
+            let state = state_with_fake_cli(cx, dir.path(), move |req, _| {
+                let words = req.words();
+                if words.get(2).map(AsRef::as_ref) == Some("--spec-stdin") {
+                    std::fs::write(&args_for_fake, req.full_joined())
+                        .map_err(|e| CliError::new("io", e.to_string()))?;
+                    std::fs::write(&spec_for_fake, req.stdin.unwrap_or_default())
+                        .map_err(|e| CliError::new("io", e.to_string()))?;
+                }
+                Ok(serde_json::json!({}))
+            });
             cx.update(gpui::init);
             let (setup, visual) = cx.add_window_view(|window, cx| {
                 let mut view = SetupAssistant::new(state.clone(), fake_deps(), window, cx);
@@ -11519,13 +11581,9 @@ cat 'ANSWER'
         #[gpui::test]
         fn cancel_actions_stop_each_transcription_without_saving(cx: &mut TestAppContext) {
             let dir = tempfile::tempdir().unwrap();
-            let reply = r#"{"transcript":"late reply"}"#;
-            let cli = write_cli(
-                &dir.path().join("synthetic-cli"),
-                &format!("echo '{reply}'\n"),
-                &format!("fx_echo {}", crate::test_support::ps_str(reply)),
-            );
-            let state = state_with_cli(cx, dir.path(), cli);
+            let state = state_with_fake_cli(cx, dir.path(), |_, _| {
+                Ok(serde_json::json!({"transcript": "late reply"}))
+            });
             let (data, cache, asr) = state.read_with(cx, |state, _| {
                 (
                     state.paths().data_dir.clone(),

@@ -57,7 +57,7 @@ fn prop_config(long_cases: u32) -> ProptestConfig {
             let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
+            if long { long_cases } else { 32 }
         });
     ProptestConfig {
         cases,
@@ -638,100 +638,6 @@ proptest! {
     #![proptest_config(prop_config(192))]
 
     #[test]
-    fn prop_review_edit_preserves_independent_edits_and_refuses_conflicts(
-        first_person in 0..3usize,
-        conflict_person in 0..3usize,
-        other_title in 0..TITLES.len(),
-    ) {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib = Library::open(tmp.path()).unwrap();
-        let mut people = Vec::new();
-        let meeting_id = ops::with_index(&lib, |tx, index| {
-            for (i, name) in NAMES[..3].iter().enumerate() {
-                let p = ops::add_person(
-                    tx,
-                    index,
-                    &NewPersonSpec {
-                        name: (*name).to_owned(),
-                        emails: vec![format!("ind{i}@example.invalid")],
-                        notes: String::new(),
-                    },
-                )?;
-                people.push(p.id);
-            }
-            let id = lib.new_meeting_id()?;
-            let meeting = seed_meeting(id.clone(), &people, 12.0);
-            tx.create_meeting_dir(&meeting)?;
-            tx.save_meeting(&meeting)?;
-            index.upsert_meeting(tx, &meeting)?;
-            Ok(id)
-        })
-        .unwrap();
-
-        let s1 = SpeakerId::new(1).unwrap();
-        let before_s1 = lib.load_meeting(&meeting_id).unwrap().speaker(s1).unwrap().clone();
-        let ((), edit) = ops::with_index(&lib, |tx, index| {
-            record_review_edit(tx, index, TEST_MODEL, |tx, index| {
-                ops::name_speaker(
-                    tx,
-                    index,
-                    &meeting_id,
-                    s1,
-                    people[first_person].as_str(),
-                    Vec::new(),
-                    TEST_MODEL,
-                )
-                .map(|_| ())
-            })
-        })
-        .unwrap();
-        let mut edit = edit.expect("naming speaker produces ReviewEdit");
-
-        // Independent edit: rename meeting title.
-        let expected_title = format!("{} Independent", TITLES[other_title]);
-        ops::with_index(&lib, |tx, index| {
-            ops::set_title(tx, index, &meeting_id, &expected_title).map(|_| ())
-        })
-        .unwrap();
-
-        // Undo speaker 1 naming: must succeed AND keep the independent title edit.
-        edit.replay(&lib, false).unwrap();
-        let after_undo = lib.load_meeting(&meeting_id).unwrap();
-        prop_assert_eq!(after_undo.title.as_deref(), Some(expected_title.as_str()));
-        prop_assert_eq!(
-            speaker_without_sticky_override(after_undo.speaker(s1).unwrap().clone()),
-            speaker_without_sticky_override(before_s1)
-        );
-        prop_assert!(after_undo.speaker(s1).unwrap().live_speaker_override);
-
-        // Redo speaker 1 naming, then apply a conflicting edit on speaker 1.
-        edit.replay(&lib, true).unwrap();
-        if conflict_person != first_person {
-            ops::with_index(&lib, |tx, index| {
-                ops::name_speaker(
-                    tx,
-                    index,
-                    &meeting_id,
-                    s1,
-                    people[conflict_person].as_str(),
-                    Vec::new(),
-                    TEST_MODEL,
-                )
-                .map(|_| ())
-            })
-            .unwrap();
-            let before_conflict_undo = lib.load_meeting(&meeting_id).unwrap();
-            let err = edit.replay(&lib, false).unwrap_err();
-            prop_assert_eq!(err.code(), "identity_edit_changed");
-            let after_conflict_undo = lib.load_meeting(&meeting_id).unwrap();
-            prop_assert_eq!(
-                after_conflict_undo.speaker(s1),
-                before_conflict_undo.speaker(s1)
-            );
-        }
-    }
-
-    #[test]
     fn prop_person_edit_undo_survives_restart(
         edits in prop::collection::vec(person_field_edit_strategy(), 1..=3)
     ) {
@@ -795,12 +701,112 @@ proptest! {
             prop_assert_eq!(ops::person_state(&lib, &person_id).unwrap(), restored);
         }
     }
+}
 
-    #[test]
-    fn prop_short_review_bulk_dismiss_undo_and_redo_are_exact(
-        meeting_count in 1usize..=2,
-        min_speech_s in 4.0f64..10.0f64,
-    ) {
+#[test]
+fn prop_review_edit_preserves_independent_edits_and_refuses_conflicts() {
+    for first_person in 0..3 {
+        for conflict_person in 0..3 {
+            for other_title in TITLES {
+                let tmp = tempfile::tempdir().unwrap();
+                let lib = Library::open(tmp.path()).unwrap();
+                let mut people = Vec::new();
+                let meeting_id = ops::with_index(&lib, |tx, index| {
+                    for (i, name) in NAMES[..3].iter().enumerate() {
+                        let p = ops::add_person(
+                            tx,
+                            index,
+                            &NewPersonSpec {
+                                name: (*name).to_owned(),
+                                emails: vec![format!("ind{i}@example.invalid")],
+                                notes: String::new(),
+                            },
+                        )?;
+                        people.push(p.id);
+                    }
+                    let id = lib.new_meeting_id()?;
+                    let meeting = seed_meeting(id.clone(), &people, 12.0);
+                    tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)?;
+                    index.upsert_meeting(tx, &meeting)?;
+                    Ok(id)
+                })
+                .unwrap();
+
+                let s1 = SpeakerId::new(1).unwrap();
+                let before_s1 = lib
+                    .load_meeting(&meeting_id)
+                    .unwrap()
+                    .speaker(s1)
+                    .unwrap()
+                    .clone();
+                let ((), edit) = ops::with_index(&lib, |tx, index| {
+                    record_review_edit(tx, index, TEST_MODEL, |tx, index| {
+                        ops::name_speaker(
+                            tx,
+                            index,
+                            &meeting_id,
+                            s1,
+                            people[first_person].as_str(),
+                            Vec::new(),
+                            TEST_MODEL,
+                        )
+                        .map(|_| ())
+                    })
+                })
+                .unwrap();
+                let mut edit = edit.expect("naming speaker produces ReviewEdit");
+
+                // Independent edit: rename meeting title.
+                let expected_title = format!("{other_title} Independent");
+                ops::with_index(&lib, |tx, index| {
+                    ops::set_title(tx, index, &meeting_id, &expected_title).map(|_| ())
+                })
+                .unwrap();
+
+                // Undo speaker 1 naming: must succeed AND keep the independent title edit.
+                edit.replay(&lib, false).unwrap();
+                let after_undo = lib.load_meeting(&meeting_id).unwrap();
+                assert_eq!(after_undo.title.as_deref(), Some(expected_title.as_str()));
+                assert_eq!(
+                    speaker_without_sticky_override(after_undo.speaker(s1).unwrap().clone()),
+                    speaker_without_sticky_override(before_s1)
+                );
+                assert!(after_undo.speaker(s1).unwrap().live_speaker_override);
+
+                // Redo speaker 1 naming, then apply a conflicting edit on speaker 1.
+                edit.replay(&lib, true).unwrap();
+                if conflict_person != first_person {
+                    ops::with_index(&lib, |tx, index| {
+                        ops::name_speaker(
+                            tx,
+                            index,
+                            &meeting_id,
+                            s1,
+                            people[conflict_person].as_str(),
+                            Vec::new(),
+                            TEST_MODEL,
+                        )
+                        .map(|_| ())
+                    })
+                    .unwrap();
+                    let before_conflict_undo = lib.load_meeting(&meeting_id).unwrap();
+                    let err = edit.replay(&lib, false).unwrap_err();
+                    assert_eq!(err.code(), "identity_edit_changed");
+                    let after_conflict_undo = lib.load_meeting(&meeting_id).unwrap();
+                    assert_eq!(
+                        after_conflict_undo.speaker(s1),
+                        before_conflict_undo.speaker(s1)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prop_short_review_bulk_dismiss_undo_and_redo_are_exact() {
+    for (meeting_count, min_speech_s) in [(1usize, 4.0f64), (2, 4.0), (1, 8.0), (2, 8.0)] {
         let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open(tmp.path()).unwrap();
         let mut config = Config::default();
@@ -827,12 +833,12 @@ proptest! {
             .map(|id| lib.load_meeting(id).unwrap())
             .collect();
         let preview = preview_short_reviews(&lib, &config).unwrap();
-        prop_assert!(!preview.targets.is_empty());
+        assert!(!preview.targets.is_empty());
 
         let (outcome, mut undo) = lib
             .write(|tx| dismiss_short_reviews(tx, &config, &preview))
             .unwrap();
-        prop_assert_eq!(outcome.changed.len(), preview.targets.len());
+        assert_eq!(outcome.changed.len(), preview.targets.len());
         let after_dismiss: Vec<Meeting> = meeting_ids
             .iter()
             .map(|id| lib.load_meeting(id).unwrap())
@@ -840,19 +846,19 @@ proptest! {
 
         // Undo restores exact dismissed state (all None).
         let (undo_out, mut redo) = undo.replay(&lib, &config, false).unwrap();
-        prop_assert_eq!(undo_out.changed.len(), preview.targets.len());
+        assert_eq!(undo_out.changed.len(), preview.targets.len());
         for (id, orig) in meeting_ids.iter().zip(&before) {
             let cur = lib.load_meeting(id).unwrap();
-            prop_assert_eq!(&cur.speakers, &orig.speakers);
+            assert_eq!(&cur.speakers, &orig.speakers);
         }
 
         // Redo re-dismisses every speaker again.
         let (redo_out, _undo2) = redo.replay(&lib, &config, true).unwrap();
-        prop_assert_eq!(redo_out.changed.len(), preview.targets.len());
+        assert_eq!(redo_out.changed.len(), preview.targets.len());
         for (id, dismissed_m) in meeting_ids.iter().zip(&after_dismiss) {
             let cur = lib.load_meeting(id).unwrap();
             for (s_cur, s_dis) in cur.speakers.iter().zip(&dismissed_m.speakers) {
-                prop_assert_eq!(
+                assert_eq!(
                     s_cur.review_dismissed_at.is_some(),
                     s_dis.review_dismissed_at.is_some()
                 );

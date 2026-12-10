@@ -171,7 +171,36 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let lines =
             Self::connect_by(endpoint, deadline, Some(cancel)).map_err(CallError::NotSent)?;
-        Self { lines, timeout }.mutate_by(endpoint, call, deadline, reconcile_window, cancel)
+        Self { lines, timeout }.mutate_by(
+            endpoint,
+            call,
+            deadline,
+            reconcile_window,
+            RECONCILE_PAUSE,
+            cancel,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn call_mutating_within_pause(
+        endpoint: &Endpoint,
+        call: Call,
+        timeout: Duration,
+        reconcile_window: Duration,
+        reconcile_pause: Duration,
+    ) -> Result<Value, CallError> {
+        let cancel = CancelToken::new();
+        let deadline = Instant::now() + timeout;
+        let lines =
+            Self::connect_by(endpoint, deadline, Some(&cancel)).map_err(CallError::NotSent)?;
+        Self { lines, timeout }.mutate_by(
+            endpoint,
+            call,
+            deadline,
+            reconcile_window,
+            reconcile_pause,
+            &cancel,
+        )
     }
 
     /// Sends a mutation to the peer already verified on this connection.
@@ -183,7 +212,14 @@ impl Client {
         cancel: &CancelToken,
     ) -> Result<Value, CallError> {
         let deadline = Instant::now() + self.timeout;
-        self.mutate_by(endpoint, call, deadline, RECONCILE_WINDOW, cancel)
+        self.mutate_by(
+            endpoint,
+            call,
+            deadline,
+            RECONCILE_WINDOW,
+            RECONCILE_PAUSE,
+            cancel,
+        )
     }
 
     fn mutate_by(
@@ -192,6 +228,7 @@ impl Client {
         call: Call,
         deadline: Instant,
         reconcile_window: Duration,
+        reconcile_pause: Duration,
         cancel: &CancelToken,
     ) -> Result<Value, CallError> {
         let request = Request::new(call);
@@ -208,6 +245,7 @@ impl Client {
                 &request.id,
                 self.timeout,
                 reconcile_window,
+                reconcile_pause,
                 cancel,
                 e.to_string(),
             ),
@@ -282,6 +320,7 @@ fn reconcile(
     id: &RequestId,
     timeout: Duration,
     window: Duration,
+    pause: Duration,
     cancel: &CancelToken,
     detail: String,
 ) -> Result<Value, CallError> {
@@ -310,7 +349,7 @@ fn reconcile(
             }
             Some(RequestState::Running) | None => {}
         }
-        let pause_end = window_end.min(Instant::now() + RECONCILE_PAUSE);
+        let pause_end = window_end.min(Instant::now() + pause);
         while let Some(slice) = next_slice(pause_end, Some(cancel)) {
             let left = slice.saturating_duration_since(Instant::now());
             if left.is_zero() {

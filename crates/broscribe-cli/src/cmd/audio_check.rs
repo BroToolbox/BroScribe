@@ -405,8 +405,10 @@ mod tests {
                 Arc::new(FakeProcessTreeControl::default()),
                 Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         };
-        let mut paths = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+        let mut paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
         paths.data_dir = root.join("data");
         paths.cache_dir = root.join("cache");
         paths.library_from_env = None;

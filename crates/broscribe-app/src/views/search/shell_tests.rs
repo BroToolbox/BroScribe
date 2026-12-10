@@ -196,7 +196,6 @@ mod tests {
     #[gpui::test]
     fn toolbar_debounce_groups_results_and_opens_the_focused_moment(cx: &mut TestAppContext) {
         use crate::state::AppEvent;
-        use crate::test_support::{ps_path, write_cli};
         use broscribe_core::index::{Index, SearchQuery};
         use broscribe_core::schema::{Meeting, Person, ProcessingStatus, Segment, Source, Speaker};
         use broscribe_core::{PersonId, SpeakerId};
@@ -246,29 +245,22 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let reply = dir.path().join("search.json");
-        std::fs::write(
-            &reply,
-            serde_json::json!({"results": hits, "mode": "hybrid"}).to_string(),
-        )
-        .unwrap();
-        let cli = write_cli(
-            &dir.path().join("fixture"),
-            r#"case " $* " in *" search "*) cat > /dev/null; cat "$(dirname "$0")/search.json" ;; *) printf '{}' ;; esac"#,
-            &format!(
-                "if($argv -contains 'search'){{fx_drain_stdin;fx_cat {}}}else{{fx_print '{{}}'}}",
-                ps_path(&reply)
-            ),
-        );
+        let reply = serde_json::json!({"results": hits, "mode": "hybrid"});
         let mut config = Config::default();
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     config,
                     library,
-                    cli,
+                    move |req, _| {
+                        if req.words().iter().any(|w| w == "search") {
+                            Ok(reply.clone())
+                        } else {
+                            Ok(serde_json::json!({}))
+                        }
+                    },
                 ),
                 cx,
             )

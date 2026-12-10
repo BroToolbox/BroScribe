@@ -2135,22 +2135,15 @@ fn a_confirmed_rollback_refuses_an_update_installed_since() {
     assert_eq!(world.installed(), identity("1.1.0", 11));
 }
 
-#[cfg(unix)]
 #[test]
 fn one_file_signed_release_stages_each_artifact_over_the_github_redirect_chain() {
-    use broscribe_updates::sign_manifest_file;
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use broscribe_platform::fakes::FakeSecretStore;
+    use broscribe_updates::{ExistingKey, ReleaseKeyLabel, generate_release_key, sign_manifest};
 
     let temp = tempfile::tempdir().unwrap();
-    let seed = temp.path().join("test.seed");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&seed)
-        .unwrap()
-        .write_all(&[7; 32])
-        .unwrap();
+    let store = FakeSecretStore::default();
+    let label = ReleaseKeyLabel::parse("release-redirect").unwrap();
+    generate_release_key(&store, &label, ExistingKey::Refuse).unwrap();
     let now = Utc::now();
     let mut artifacts = Vec::new();
     let transport = FakeTransport::new();
@@ -2222,7 +2215,8 @@ fn one_file_signed_release_stages_each_artifact_over_the_github_redirect_chain()
     }
     let mut release = manifest(now, "1.1.0", 11, artifacts[0].clone());
     release["artifacts"] = json!(artifacts);
-    let signed = sign_manifest_file(&seed, &release.to_string(), now, &Cancel::new()).unwrap();
+    let signed =
+        sign_manifest(&store, &[label], &release.to_string(), now, &Cancel::new()).unwrap();
     let settings = UpdateSettings {
         trusted_keys: vec![signed.signers[0].public_key_hex()],
         signer: Some(SIGNER.into()),
@@ -2827,4 +2821,17 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
         .to_string();
         assert_rejects_unpinned(forged.as_bytes());
     }
+}
+
+#[test]
+fn offline_inspection_does_not_create_state_or_require_enabled_settings() {
+    use broscribe_updates::pending_replacement;
+
+    let profile = tempfile::tempdir().unwrap();
+    let state = profile.path().join("updates");
+    assert_eq!(pending_replacement(&state).unwrap(), UpdateStatus::Idle);
+    assert!(
+        !state.exists(),
+        "offline inspection bootstrapped updater state"
+    );
 }

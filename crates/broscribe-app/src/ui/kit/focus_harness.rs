@@ -182,14 +182,23 @@ fn settle(visual: &mut VisualTestContext) {
     visual.update(|window, cx| window.draw(cx).clear(cx));
 }
 
-/// Settle after a single Tab/Shift+Tab or wheel step. GPUI's test
-/// `flush_effects` already draws dirty frames from the input itself; one clean
-/// follow-up frame repaints views notified inside `DrawPhase::Focus` and gives
-/// `trace` the final frame, avoiding two extra layout/paint passes when nothing
-/// else moved.
+/// Settle after a single Tab/Shift+Tab or wheel step. Callers clear `trace`
+/// before the input so GPUI's `flush_effects` frame is captured directly.
+/// When no `on_next_frame` callbacks ran and that input produced a single
+/// clean traced frame (`has_frame() && !has_pending() && !needs_redraw()`),
+/// the fast path returns immediately and reuses the `flush_effects` frame as
+/// the final traced frame without an extra `draw()` + `simulate_next_frame()`
+/// pass; otherwise we draw up to 3 clean frames until callbacks, pending
+/// reveals, and multi-frame redraws have all drained.
 fn settle_after_step(visual: &mut VisualTestContext) {
-    let _ = visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
+    let ran = visual.update(|window, cx| window.simulate_next_frame(cx));
+    if ran > 0 {
+        visual.run_until_parked();
+    }
+    if ran == 0 && trace::has_frame() && !trace::has_pending() && !trace::needs_redraw() {
+        return;
+    }
     for _ in 0..3 {
         trace::clear();
         let ran = visual.update(|window, cx| {
@@ -269,6 +278,7 @@ pub(crate) fn wheel_to_edge(
         let position = point(visible.left() + px(4.), visible.center().y);
         let step = viewport.size.height * 0.9;
         visual.simulate_mouse_move(position, None, gpui::Modifiers::none());
+        trace::clear();
         visual.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(point(px(0.), if toward_end { -step } else { step })),
@@ -328,7 +338,9 @@ fn walk_tab_cycle(
         // rows' "Edit"), and a redrawn list item can get a new handle.
         let mut stops = BTreeSet::new();
         let mut in_scope = 0;
-        let step = |visual: &mut VisualTestContext| {
+        let mut last_tree_nodes: Option<serde_json::Value> = None;
+        let mut step = |visual: &mut VisualTestContext| {
+            trace::clear();
             visual.simulate_keystrokes(key);
             settle_after_step(visual);
             let focus = visual
@@ -342,9 +354,17 @@ fn walk_tab_cycle(
                     window.focused(cx)
                 })
                 .unwrap_or_else(|| panic!("{context}: {key} left nothing focused"));
-            let (label, inside, node) = visual
-                .update(|window, cx| check_stop(window, cx.theme().ring, &context, key, scope));
-            (focus, label, inside, node)
+            let (label, inside, node, role) = visual.update(|window, cx| {
+                check_stop(
+                    window,
+                    cx.theme().ring,
+                    &context,
+                    key,
+                    scope,
+                    &mut last_tree_nodes,
+                )
+            });
+            (focus, label, inside, node, role)
         };
         // The first lap: until a stop comes round again. A control that
         // moves among its own parts on Tab ([`SEGMENTED`]: a time field's
@@ -353,12 +373,10 @@ fn walk_tab_cycle(
         let mut presses = 0usize;
         let mut previous: Option<FocusHandle> = None;
         let lap_start = loop {
-            let (focus, label, inside, node) = step(visual);
+            let (focus, label, inside, node, role) = step(visual);
             presses += 1;
             assert!(presses < 400, "{context}: the {key} cycle did not close");
-            if previous.as_ref() == Some(&focus)
-                && visual.update(|window, _| SEGMENTED.contains(&focused_node(window).0.as_str()))
-            {
+            if previous.as_ref() == Some(&focus) && SEGMENTED.contains(&role.as_str()) {
                 continue;
             }
             previous = Some(focus.clone());
@@ -391,7 +409,7 @@ fn walk_tab_cycle(
         // council: Astra B, R15B-3).
         let mut again = BTreeSet::from([lap_start]);
         for _ in 2..presses {
-            let (_, label, _, node) = step(visual);
+            let (_, label, _, node, _) = step(visual);
             again.insert((node, label));
         }
         let missed: Vec<_> = stops
@@ -437,6 +455,7 @@ pub(crate) fn tab_to(visual: &mut VisualTestContext, label: &str) -> bool {
         }
     });
     for _ in 0..400 {
+        trace::clear();
         visual.simulate_keystrokes("tab");
         settle_after_step(visual);
         let focused = visual.update(|window, _| {
@@ -510,6 +529,7 @@ fn stops_inside(
     let mut handles: Vec<FocusHandle> = Vec::new();
     let mut inside = 0;
     loop {
+        trace::clear();
         visual.simulate_keystrokes(key);
         settle_after_step(visual);
         let Some(focus) = visual.update(|window, cx| window.focused(cx)) else {
@@ -817,16 +837,60 @@ pub(crate) fn assert_named_choices(visual: &mut VisualTestContext, context: &str
     });
 }
 
+/// Detects `<binding missed>` in a snapshot's `Debug` output without
+/// allocating a `String`.
+fn has_missed_binding(snapshot: &impl std::fmt::Debug) -> bool {
+    const NEEDLE: &[u8] = b"<binding missed>";
+    struct Detector {
+        matched: bool,
+        tail: [u8; 16],
+        len: usize,
+    }
+    impl std::fmt::Write for Detector {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            if self.matched {
+                return Ok(());
+            }
+            if s.contains("<binding missed>") {
+                self.matched = true;
+                return Ok(());
+            }
+            for &b in s.as_bytes() {
+                if self.len < NEEDLE.len() {
+                    self.tail[self.len] = b;
+                    self.len += 1;
+                } else {
+                    self.tail.copy_within(1.., 0);
+                    self.tail[NEEDLE.len() - 1] = b;
+                }
+                if self.len == NEEDLE.len() && self.tail == *NEEDLE {
+                    self.matched = true;
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut detector = Detector {
+        matched: false,
+        tail: [0; 16],
+        len: 0,
+    };
+    let _ = std::fmt::write(&mut detector, format_args!("{snapshot:?}"));
+    detector.matched
+}
+
 /// Check the focused stop; return its accessible name, whether it is
-/// inside the scroll area `scope`, and its node (which stop it is, when two
-/// share a name).
+/// inside the scroll area `scope`, its node (which stop it is, when two
+/// share a name), and its role.
 fn check_stop(
     window: &mut Window,
     ring_colour: gpui::Hsla,
     context: &str,
     key: &str,
     scope: Option<&str>,
-) -> (String, bool, String) {
+    last_tree_nodes: &mut Option<serde_json::Value>,
+) -> (String, bool, String, String) {
     let tree: serde_json::Value = serde_json::from_str(
         &window
             .debug_a11y_tree_json()
@@ -842,7 +906,10 @@ fn check_stop(
              (give it a role and a name)"
         );
     };
-    assert_named_tree(&tree, &format!("{context}, {key}"));
+    if last_tree_nodes.as_ref() != Some(&tree["nodes"]) {
+        assert_named_tree(&tree, &format!("{context}, {key}"));
+        *last_tree_nodes = Some(tree["nodes"].clone());
+    }
     // The node's AccessKit ID, which its element keeps from frame to frame
     // (the dump's own keys do not).
     let focused = node["accesskit_id"].as_str().unwrap_or_default().to_owned();
@@ -856,7 +923,7 @@ fn check_stop(
     let element = node["element_id"].as_str().unwrap_or_default().to_owned();
     let stop = format!("{role} {label:?} ({element})");
     if SKIPPED.iter().any(|(skipped, _)| *skipped == role) || label == OUTSIDE {
-        return (label, false, focused);
+        return (label, false, focused, role);
     }
     assert!(
         !label.trim().is_empty(),
@@ -874,15 +941,15 @@ fn check_stop(
         .into_iter()
         .filter(|snapshot| {
             snapshot.label().unwrap_or_default() == label
-                && snapshot
-                    .role()
-                    .is_some_and(|known| format!("{known:?}") == role)
                 // A disabled control can advertise its Focus action without
                 // publishing a binding in the snapshot; it is not the stop.
                 && snapshot.disabled() != Some(true)
+                && snapshot
+                    .role()
+                    .is_some_and(|known| format!("{known:?}") == role)
                 // A node whose focus binding was not registered for tests
                 // cannot say; its bounds come from its reveal target.
-                && !format!("{snapshot:?}").contains("<binding missed>")
+                && !has_missed_binding(snapshot)
                 && snapshot.focused() == Some(true)
         })
         .map(|snapshot| snapshot.bounds())
@@ -966,7 +1033,7 @@ fn check_stop(
     }
     let inside =
         scope.is_some_and(|scope| visits.iter().any(|visit| is_region(&visit.name, scope)));
-    (label, inside, focused)
+    (label, inside, focused, role)
 }
 
 /// Nothing in the focus colour fills the focused container, region or

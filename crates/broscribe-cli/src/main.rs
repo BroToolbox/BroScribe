@@ -56,6 +56,7 @@ fn main() -> ExitCode {
         ),
         updates: UpdateDeps::system(NativePlatform::updater(), NativePlatform::trust_store()),
         clock: broscribe_cli::system_clock(),
+        daemon_stop_wait: None,
     };
     // Unlocked handles: `broscribe mcp` writes through tokio's stdout, which
     // takes the std lock per write, so holding it here would deadlock.

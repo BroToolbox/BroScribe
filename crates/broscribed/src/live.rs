@@ -56,6 +56,8 @@ pub struct LiveSettings {
     /// Consecutive load timeouts after which the worker is not restarted
     /// for the rest of the session; a worker that got ready resets them.
     pub load_attempts: u32,
+    /// How often `[live] identity` in `config.toml` is polled.
+    pub config_poll: Duration,
     /// The companion live-speakers worker (plan D): window, hop and bounds.
     pub identity: LiveIdentitySettings,
 }
@@ -71,6 +73,7 @@ impl Default for LiveSettings {
             healthy_after: Duration::from_secs(60),
             load_deadline: Duration::from_secs(180),
             load_attempts: 3,
+            config_poll: Duration::from_secs(1),
             identity: LiveIdentitySettings::default(),
         }
     }
@@ -509,32 +512,56 @@ fn spawn_worker(run: &LiveRun) -> std::io::Result<Worker> {
 
 /// Sender thread: queue → worker stdin, keepalives when idle. Ends on this
 /// worker's stop, queue closure or a broken pipe; restart keeps the queue.
-struct PipeWriter<'a>(NonBlockingStdin, &'a LiveQueue, &'a AtomicBool);
+struct PipeWriter<'a> {
+    stdin: NonBlockingStdin,
+    queue: &'a LiveQueue,
+    stopped: &'a AtomicBool,
+    wait_timeout: Duration,
+}
+impl<'a> PipeWriter<'a> {
+    fn new(stdin: NonBlockingStdin, queue: &'a LiveQueue, stopped: &'a AtomicBool) -> Self {
+        Self::with_wait(stdin, queue, stopped, Duration::from_secs(1))
+    }
+
+    fn with_wait(
+        stdin: NonBlockingStdin,
+        queue: &'a LiveQueue,
+        stopped: &'a AtomicBool,
+        wait_timeout: Duration,
+    ) -> Self {
+        Self {
+            stdin,
+            queue,
+            stopped,
+            wait_timeout,
+        }
+    }
+}
 impl Write for PipeWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         loop {
-            if self.2.load(Ordering::Acquire) {
+            if self.stopped.load(Ordering::Acquire) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "live worker stopped",
                 ));
             }
-            match self.0.write(bytes) {
+            match self.stdin.write(bytes) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if lock(&self.1.inner).closed {
+                    if lock(&self.queue.inner).closed {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
                             "live queue closed",
                         ));
                     }
-                    let _ = self.0.wait_writable(Duration::from_secs(1))?;
+                    let _ = self.stdin.wait_writable(self.wait_timeout)?;
                 }
                 result => return result,
             }
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.stdin.flush()
     }
 }
 fn send_frames(
@@ -545,7 +572,7 @@ fn send_frames(
     keepalive: Duration,
     stopped: &AtomicBool,
 ) {
-    let mut stdin = PipeWriter(stdin, queue, stopped);
+    let mut stdin = PipeWriter::new(stdin, queue, stopped);
     // Spans this worker has; sent before any later audio frame.
     let mut languages_sent = 0;
     loop {
@@ -744,126 +771,52 @@ async fn watch(run: &LiveRun, mut worker: Worker) -> Ended {
 #[path = "../tests/fixtures/compile_live_timing_worker.rs"]
 mod timing_fixture;
 
-/// Synthetic children shared by the live protocol tests. Timing-sensitive
-/// children are native Rust; script fixtures use inline PowerShell on
-/// Windows, never a policy override, with byte-exact raw streams.
+/// Synthetic native-Rust children shared by the live protocol and daemon tests.
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::WorkerCommand;
 
-    /// Compile the std-only timing child and launch it once before starting
-    /// any supervisor clocks. Every test owns its executable; no shared
-    /// cache or shell.
+    /// Handle to the once-compiled, once-warmed std-only timing child.
+    #[derive(Clone, Copy)]
     pub(crate) struct TimingWorker {
-        _dir: tempfile::TempDir,
-        program: std::path::PathBuf,
+        program: &'static std::path::Path,
     }
 
     impl TimingWorker {
         pub(crate) fn new() -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let program = dir.path().join(format!(
-                "live-timing-worker{}",
-                std::env::consts::EXE_SUFFIX
-            ));
-            super::timing_fixture::compile_live_timing_worker(&program);
-            // The first launch of a freshly built executable is far slower
-            // than later ones (one-time OS checks of the new file); under
-            // load it alone outlasted the tests' silence limits.
-            let warm = std::process::Command::new(&program)
-                .arg("warm-up")
-                .status()
-                .expect("launch live timing fixture");
-            assert!(warm.success(), "warm up live timing fixture: {warm}");
-            Self { _dir: dir, program }
+            Self {
+                program: super::timing_fixture::compiled_live_timing_worker(),
+            }
         }
 
         pub(crate) fn command(&self, args: &[&str]) -> WorkerCommand {
             WorkerCommand {
-                program: self.program.clone(),
+                program: self.program.to_path_buf(),
                 prefix: args.iter().map(|arg| (*arg).into()).collect(),
                 data_dir_override: None,
             }
         }
     }
-
-    pub(crate) fn worker(sh: &str, ps: &str) -> WorkerCommand {
-        #[cfg(unix)]
-        {
-            let _ = ps;
-            WorkerCommand {
-                program: "/bin/sh".into(),
-                prefix: vec!["-c".into(), sh.into(), "worker".into()],
-                data_dir_override: None,
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = sh;
-            let prelude = concat!(
-                "$ErrorActionPreference='Stop';",
-                "$fx_utf8=New-Object System.Text.UTF8Encoding $false;",
-                "$fx_in=[Console]::OpenStandardInput();",
-                "$fx_out=[Console]::OpenStandardOutput();",
-                "function fx_echo([string]$t){",
-                "$b=$fx_utf8.GetBytes($t+[char]10);",
-                "$fx_out.Write($b,0,$b.Length);$fx_out.Flush()};",
-                "function fx_drain_stdin{$fx_in.CopyTo([IO.Stream]::Null)};",
-                "function fx_save_stdin([string]$p){",
-                "$f=[IO.File]::Create($p);",
-                "try{$fx_in.CopyTo($f)}finally{$f.Close()}};",
-                "function fx_append([string]$p,[string]$t){",
-                "[IO.File]::AppendAllText($p,$t,$fx_utf8)};",
-            );
-            WorkerCommand {
-                program: "powershell.exe".into(),
-                prefix: vec![
-                    "-NoLogo".into(),
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    // WorkerCommand appends the real worker argv. These
-                    // fixtures do not consume it; a comment keeps arbitrary
-                    // library paths out of PowerShell's command grammar.
-                    format!("& {{ {prelude} {ps} }}; exit 0; #").into(),
-                ],
-                data_dir_override: None,
-            }
-        }
-    }
-
-    /// ASCII PowerShell expression with no raw double quotes, as in the
-    /// app's native process fixtures. Handles Unicode paths and JSON.
-    pub(crate) fn ps_str(text: &str) -> String {
-        let mut parts = Vec::new();
-        let mut run = String::new();
-        for unit in text.encode_utf16() {
-            match char::from_u32(u32::from(unit)) {
-                Some(c) if (' '..='~').contains(&c) && c != '"' => {
-                    if c == '\'' {
-                        run.push('\'');
-                    }
-                    run.push(c);
-                }
-                _ => {
-                    if !run.is_empty() {
-                        parts.push(format!("'{}'", std::mem::take(&mut run)));
-                    }
-                    parts.push(format!("[string][char]{unit}"));
-                }
-            }
-        }
-        if !run.is_empty() || parts.is_empty() {
-            parts.push(format!("'{run}'"));
-        }
-        format!("({})", parts.join("+"))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{TimingWorker, ps_str, worker};
+    use super::test_support::TimingWorker;
     use super::*;
+
+    #[test]
+    fn fixture_finds_msvc_linker_beside_the_compiler() {
+        let git = tempfile::tempdir().unwrap();
+        let msvc = tempfile::tempdir().unwrap();
+        for path in [git.path().join("link.exe"), msvc.path().join("cl.exe")] {
+            std::fs::write(path, b"synthetic").unwrap();
+        }
+        let path = std::env::join_paths([git.path(), msvc.path()]).unwrap();
+        assert_eq!(timing_fixture::msvc_linker_on_path(&path), None);
+        let linker = msvc.path().join("link.exe");
+        std::fs::write(&linker, b"synthetic").unwrap();
+        assert_eq!(timing_fixture::msvc_linker_on_path(&path), Some(linker));
+    }
 
     fn frame(track: Track, start: u64, n: usize) -> LiveFrame {
         LiveFrame {
@@ -938,17 +891,13 @@ mod tests {
         assert_eq!(b(10), Duration::from_secs(30));
     }
 
+    /// Exercises `PipeWriter` waiting across multiple poll intervals (production
+    /// uses 1 s; shortened to 50 ms here against a 120 ms consumer delay).
     #[test]
     fn record_pipe_writer_waits_beyond_one_second_for_consumer() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("received");
-        let worker = worker(
-            &format!("sleep 1.3; cat > '{}'", path.display()),
-            &format!(
-                "Start-Sleep -Milliseconds 1300; fx_save_stdin {}",
-                ps_str(path.to_str().unwrap())
-            ),
-        );
+        let worker = TimingWorker::new().command(&["save-stdin", "120", path.to_str().unwrap()]);
         let mut child = worker
             .std_command(tmp.path(), &[])
             .stdin(Stdio::piped())
@@ -957,7 +906,7 @@ mod tests {
         let stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
         let queue = LiveQueue::new(1);
         let stopped = AtomicBool::new(false);
-        let mut pipe = PipeWriter(stdin, &queue, &stopped);
+        let mut pipe = PipeWriter::with_wait(stdin, &queue, &stopped, Duration::from_millis(50));
         pipe.write_all(&vec![42; 1_000_000]).unwrap();
         drop(pipe);
         assert!(child.wait().unwrap().success());
@@ -975,12 +924,10 @@ mod tests {
         queue.set_language(sample_at(0.02), "pt");
         queue.push(frame(Track::Mic, 320, 160));
         queue.close();
+        let fixture = TimingWorker::new();
         let received = |name: &str| {
             let path = tmp.path().join(name);
-            let worker = worker(
-                &format!("cat > '{}'", path.display()),
-                &format!("fx_save_stdin {}", ps_str(path.to_str().unwrap())),
-            );
+            let worker = fixture.command(&["save-stdin", "0", path.to_str().unwrap()]);
             let mut child = worker
                 .std_command(tmp.path(), &[])
                 .stdin(Stdio::piped())
@@ -1056,7 +1003,7 @@ mod tests {
             ),
             session_id: "synthetic-live".into(),
             settings: LiveSettings {
-                silence_kill: Duration::from_millis(300),
+                silence_kill: Duration::from_millis(150),
                 keepalive: Duration::from_millis(10),
                 restart_backoff: Duration::from_millis(10),
                 ..Default::default()
@@ -1074,7 +1021,7 @@ mod tests {
         };
         let task = tokio::spawn(async move {
             supervise(run).await;
-            drop(fixture);
+            let _ = fixture;
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -1206,7 +1153,7 @@ mod tests {
         let task = tokio::spawn(async move {
             supervise(run).await;
             // Keep the executable until every child has been reaped.
-            drop(fixture);
+            let _ = fixture;
         });
         Supervised {
             _tmp: tmp,
@@ -1227,7 +1174,7 @@ mod tests {
                     if self.states().iter().any(|(_, p)| done(p)) {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await;
@@ -1256,14 +1203,14 @@ mod tests {
         .to_line()
         .unwrap();
         let fixture = TimingWorker::new();
-        let worker = fixture.command(&["loading", &loading]);
-        // Loading lines every 0.1 s, well inside the silence limit, itself
+        let worker = fixture.command(&["--period-ms", "20", "loading", &loading]);
+        // Loading lines every 20 ms, well inside the silence limit, itself
         // well inside the load deadline.
-        let load_deadline = Duration::from_millis(2000);
+        let load_deadline = Duration::from_millis(900);
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(500),
+                silence_kill: Duration::from_millis(400),
                 load_deadline,
                 load_attempts: 2,
                 restart_backoff: Duration::from_millis(10),
@@ -1277,7 +1224,7 @@ mod tests {
         })
         .await;
         // Given up: no worker is started again for this session.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         let states = run.finish().await;
         let shown: Vec<PreviewState> = states.iter().map(|(_, p)| p.clone()).collect();
         assert_eq!(
@@ -1346,36 +1293,26 @@ mod tests {
         }
         .to_line()
         .unwrap();
+        let fixture = TimingWorker::new();
         for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
             let unavailable = LiveEvent::Unavailable { reason }.to_line().unwrap();
-            for linger in [false, true] {
-                let then = if linger {
-                    "exec cat >/dev/null"
-                } else {
-                    "exit 1"
-                };
+            for mode in ["exit1", "exit0", "linger"] {
                 let spawns = tempfile::tempdir().unwrap();
                 let count = spawns.path().join("spawns");
-                let script = format!(
-                    "echo spawn >> '{}'; printf '%s\\n' '{loading}' '{unavailable}'; {then}",
-                    count.display()
-                );
-                let ps = format!(
-                    "fx_append {count} ('spawn'+[char]10); \
-                     fx_echo {loading}; fx_echo {unavailable}; {then}",
-                    count = ps_str(count.to_str().unwrap()),
-                    loading = ps_str(&loading),
-                    unavailable = ps_str(&unavailable),
-                    then = if linger { "fx_drain_stdin" } else { "exit 1" },
-                );
                 let run = supervised(
-                    worker(&script, &ps),
+                    fixture.command(&[
+                        "terminal",
+                        count.to_str().unwrap(),
+                        mode,
+                        &loading,
+                        &unavailable,
+                    ]),
                     LiveSettings {
                         restart_backoff: Duration::from_millis(10),
                         restart_backoff_max: Duration::from_millis(10),
                         ..Default::default()
                     },
-                    None,
+                    Some(fixture),
                 );
                 run.until(Duration::from_secs(10), |p| {
                     matches!(p, PreviewState::Unavailable { .. })
@@ -1395,13 +1332,13 @@ mod tests {
                 assert_eq!(
                     problems,
                     [&PreviewState::Unavailable { reason }],
-                    "{reason:?} {then}: {shown:?}"
+                    "{reason:?} {mode}: {shown:?}"
                 );
-                assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {then}");
+                assert_eq!(shown.last(), Some(&PreviewState::Off), "{reason:?} {mode}");
                 assert_eq!(
                     std::fs::read_to_string(&count).unwrap(),
                     "spawn\n",
-                    "{reason:?} {then}"
+                    "{reason:?} {mode}"
                 );
             }
         }
@@ -1417,11 +1354,11 @@ mod tests {
         .to_line()
         .unwrap();
         let fixture = TimingWorker::new();
-        let worker = fixture.command(&["unready", &warning, "not-json"]);
+        let worker = fixture.command(&["--period-ms", "20", "unready", &warning, "not-json"]);
         let run = supervised(
             worker,
             LiveSettings {
-                silence_kill: Duration::from_millis(300),
+                silence_kill: Duration::from_millis(400),
                 load_deadline: Duration::from_secs(60),
                 restart_backoff: Duration::from_millis(10),
                 restart_backoff_max: Duration::from_millis(10),

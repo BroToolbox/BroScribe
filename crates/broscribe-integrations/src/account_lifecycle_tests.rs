@@ -743,8 +743,8 @@ fn concurrent_accounts() -> Accounts {
         reply(200, json!({"id":"same-calendar","value":[]}))
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
     let stop = Arc::new(AtomicBool::new(false));
     let done = stop.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -754,20 +754,22 @@ fn concurrent_accounts() -> Accounts {
         while !done.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
+                    if done.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let handler = handler.clone();
                     let recorded = recorded.clone();
-                    workers.push(thread::spawn(move||{
-                        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                        let request=read_request(&mut stream);recorded.lock().unwrap().push(request.clone());
-                        let response=handler(&request);
-                        write!(stream,"HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.status,response.body.len()).unwrap();
-                        stream.write_all(&response.body).unwrap();
+                    workers.push(thread::spawn(move || {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(10)))
+                            .unwrap();
+                        let request = read_request(&mut stream);
+                        recorded.lock().unwrap().push(request.clone());
+                        let response = handler(&request);
+                        write_response(&mut stream, &response);
                     }));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(2))
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => panic!("synthetic listener failure: {error}"),
             }
         }
@@ -776,6 +778,7 @@ fn concurrent_accounts() -> Accounts {
         }
     });
     let server = Server {
+        addr,
         base,
         stop,
         thread: Some(server_thread),

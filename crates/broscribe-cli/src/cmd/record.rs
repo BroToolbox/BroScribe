@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::{
     Ctx,
     cli::{ParticipantArg, RecordCmd, RecordingAnswer, SessionArg},
-    query::{checked_title, read_stdin_title, read_stdin_whole},
+    query::checked_title,
 };
 use broscribe_core::{Error, Result};
 use broscribe_ipc::live::{LiveAction, LiveAttributeParams, LiveIdentitySettings, LiveSnapshot};
@@ -68,8 +68,8 @@ fn live_snapshot(data_dir: &Path, session: Option<String>) -> Result<Value> {
 }
 
 /// A person reference read whole from stdin, trimmed and non-empty.
-fn read_stdin_ref(command: &str) -> Result<String> {
-    let text = read_stdin_whole(command)?;
+fn read_stdin_ref(ctx: &Ctx<'_>, command: &str) -> Result<String> {
+    let text = ctx.input_whole(command)?;
     let text = text.trim();
     if text.is_empty() {
         return Err(Error::InvalidInput(format!("{command}: no name on stdin")));
@@ -639,7 +639,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: RecordCmd) -> Result<()> {
             session,
         } => {
             let title = match (title, stdin) {
-                (_, true) => read_stdin_title("record title")?,
+                (_, true) => ctx.input_title("record title")?,
                 (Some(title), false) => checked_title(&title)?,
                 (None, false) => return Err(Error::InvalidInput("give a title or --stdin".into())),
             };
@@ -687,7 +687,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: RecordCmd) -> Result<()> {
                 (Some(name), false, None, false) => (LiveAction::Name, Some(name)),
                 (None, true, None, false) => (
                     LiveAction::Name,
-                    Some(read_stdin_ref("record live-attribute")?),
+                    Some(read_stdin_ref(ctx, "record live-attribute")?),
                 ),
                 (None, false, Some(person), false) => (LiveAction::Confirm, Some(person)),
                 (None, false, None, true) => (LiveAction::Clear, None),

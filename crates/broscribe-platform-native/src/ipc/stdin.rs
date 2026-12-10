@@ -43,25 +43,42 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
+    const STDIN_STALLER_ENV: &str = "BROSCRIBE_TEST_STDIN_STALLER";
+
     #[test]
     #[ignore = "helper process that never reads its stdin"]
     fn stdin_staller_helper() {
+        if std::env::var_os(STDIN_STALLER_ENV).is_none() {
+            return;
+        }
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[test]
     fn a_stalled_reader_never_blocks_the_writer() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "ipc::stdin::tests::stdin_staller_helper",
-                "--ignored",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
+        let mut child = KillOnDrop(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ipc::stdin::tests::stdin_staller_helper",
+                    "--ignored",
+                ])
+                .env(STDIN_STALLER_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = NonBlockingStdin::new(child.0.stdin.take().unwrap()).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
         let started = Instant::now();
         let mut blocked = false;
@@ -81,7 +98,5 @@ mod tests {
         let _ = stdin.wait_writable(Duration::from_millis(100)).unwrap();
         assert!(waited.elapsed() < Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(20));
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }

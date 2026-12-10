@@ -8,6 +8,9 @@ use broscribe_ipc::*;
 use broscribed::{Daemon, DaemonConfig, WorkerCommand};
 use std::{path::Path, sync::Arc, time::Duration};
 
+#[path = "fixtures/compile_live_timing_worker.rs"]
+mod timing_fixture;
+
 struct Engine;
 struct Session {
     id: String,
@@ -185,6 +188,8 @@ fn daemon_with(tmp: &Path, worker: WorkerCommand, accessory: Option<WorkerComman
     cfg.data_dir_overridden = true;
     cfg.retry_backoff = Duration::from_millis(5);
     cfg.poll_every = Duration::from_millis(5);
+    cfg.accessory_cooldown = Duration::from_millis(20);
+    cfg.reader_poll = Duration::from_millis(20);
     cfg.accessory = accessory;
     let admission = Arc::new(
         broscribe_core::maintenance::ModeLease::acquire(
@@ -1348,9 +1353,36 @@ async fn google_calendar_authority_reports_only_the_google_generation() {
     );
 }
 
+/// Starts background tasks and waits for the first retention pass's orphan
+/// sweep to finish and release capture admission, so an immediate
+/// `RecordStart` cannot race `sweep_orphans` and see `busy`.
+async fn start_background_and_wait_initial_sweep(d: &Daemon, data_dir: &Path) {
+    use broscribe_core::lifecycle::{discard_intent_path, journal_root};
+    // The first retention pass reserves capture admission during orphan
+    // recovery. It publishes journal issues after releasing that admission.
+    // Add this fixture after startup so only the background sweep can see it.
+    let session = "s-20260101-000003-abcd";
+    let intent = discard_intent_path(&journal_root(data_dir), session).unwrap();
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, b"invalid discard intent").unwrap();
+    d.start_background();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !d
+            .state()
+            .journal_issues
+            .iter()
+            .any(|issue| issue.session_id == session)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial retention sweep completed");
+    let _ = std::fs::remove_file(&intent);
+}
+
 #[tokio::test]
 async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed_in_caches() {
-    use broscribe_core::lifecycle::{discard_intent_path, journal_root};
     use broscribe_integrations::{
         AccountState, AccountStatus, CalendarCache, CalendarEvent, IntegrationId,
     };
@@ -1412,27 +1444,14 @@ async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed
     }
     let ticks = Arc::new(CalendarTicks::default());
     d.set_integrations(ticks.clone());
-    // The first retention pass reserves capture admission during orphan
-    // recovery. It publishes journal issues after releasing that admission.
-    // Add this fixture after startup so only the background sweep can see it.
-    let session = "s-20260101-000003-abcd";
-    let intent = discard_intent_path(&journal_root(&tmp.path().join("data")), session).unwrap();
-    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
-    std::fs::write(&intent, b"invalid discard intent").unwrap();
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while ticks.0.load(Ordering::SeqCst) == 0
-            || !d
-                .state()
-                .journal_issues
-                .iter()
-                .any(|issue| issue.session_id == session)
-        {
+        while ticks.0.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("initial calendar tick and retention sweep completed");
+    .expect("initial calendar tick completed");
     let initial = ticks.0.load(Ordering::SeqCst);
     let result = d
         .handle(Request::new(Call::RecordStart(RecordStartParams {
@@ -1567,7 +1586,7 @@ async fn recording_snapshot_revokes_only_the_target_account_and_keeps_native_goo
         ));
     }
     d.set_integrations(ticks.clone());
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     let started = d
         .handle(Request::new(Call::RecordStart(Default::default())))
         .await
@@ -1720,7 +1739,7 @@ async fn record_system_calendar_prompt_never_blocks_capture_and_revocation_fence
     );
     broscribed::integrations::IntegrationMaintenance::reload(accounts.as_ref()).unwrap();
     d.set_integrations(accounts);
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     let native = |action| Request::new(Call::SystemCalendar { action });
     let status =
         |value: serde_json::Value| -> IntegrationStatus { serde_json::from_value(value).unwrap() };
@@ -1908,7 +1927,11 @@ async fn app_show_reaches_each_subscriber_once_per_call_and_counts_them() {
 
 /// Starts the agent with `config_toml` and reports how often the synthetic
 /// accessory app was started.
-async fn accessory_starts_at_login(config_toml: Option<&str>, subscribed: bool) -> usize {
+async fn accessory_starts_at_login(
+    config_toml: Option<&str>,
+    subscribed: bool,
+    expect_launch: bool,
+) -> usize {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -1930,32 +1953,38 @@ async fn accessory_starts_at_login(config_toml: Option<&str>, subscribed: bool) 
     let d = daemon_with_accessory(tmp.path(), Some(accessory));
     let _app = subscribed.then(|| d.subscribe());
     d.launch_at_login(&broscribed::daemon::config_or_default(&data));
-    // Wait for a started child's marker, then leave time for a duplicate.
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        while !marker.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let starts = std::fs::metadata(&marker).map_or(0, |m| m.len() as usize);
+    if expect_launch {
+        // Wait for the started child's marker to confirm its argv/env.
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while std::fs::metadata(&marker).map_or(0, |m| m.len()) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+    let attempts = d.accessory_launch_count();
     d.finish().await;
-    starts
+    let marker_starts = std::fs::metadata(&marker).map_or(0, |m| m.len() as usize);
+    assert_eq!(
+        attempts, marker_starts,
+        "accessory launch attempts ({attempts}) should match marker starts ({marker_starts})"
+    );
+    marker_starts
 }
 
 #[tokio::test]
 async fn agent_start_opens_the_menu_bar_app_once_when_open_at_login_is_on() {
-    assert_eq!(accessory_starts_at_login(None, false).await, 1);
+    assert_eq!(accessory_starts_at_login(None, false, true).await, 1);
     assert_eq!(
-        accessory_starts_at_login(Some("[app]\nopen_at_login = true\n"), false).await,
+        accessory_starts_at_login(Some("[app]\nopen_at_login = true\n"), false, true).await,
         1
     );
     assert_eq!(
-        accessory_starts_at_login(Some("[app]\nopen_at_login = false\n"), false).await,
+        accessory_starts_at_login(Some("[app]\nopen_at_login = false\n"), false, false).await,
         0
     );
     // An app already attached: nothing to open.
-    assert_eq!(accessory_starts_at_login(None, true).await, 0);
+    assert_eq!(accessory_starts_at_login(None, true, false).await, 0);
 }
 
 /// Saves and indexes one synthetic meeting in `tmp/library` whose title a
@@ -2179,4 +2208,305 @@ async fn detached_normal_daemon_owner_retains_admission_until_its_index_work_fin
         .unwrap()
         .set(Mode::Maintenance)
         .unwrap();
+}
+
+// ---- cold maintenance and teardown admission ----
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn dir_snapshot(root: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    fn visit(root: &Path, dir: &Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, out);
+            } else {
+                out.push((
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    std::fs::read(path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn cold_maintenance_rejects_fast_paths_without_opening_or_repairing_data() {
+    use broscribe_core::maintenance::{Mode, ModeChange};
+    use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, Client, Endpoint};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let library = tmp.path().join("library");
+    std::fs::create_dir_all(library.join(".queue")).unwrap();
+    std::fs::create_dir_all(data.join("journals/orphan")).unwrap();
+    std::fs::write(data.join("config.toml"), b"invalid = [config").unwrap();
+    std::fs::write(
+        data.join("journals/orphan/journal.jsonl"),
+        b"synthetic unfinished journal\n",
+    )
+    .unwrap();
+    std::fs::write(library.join(".queue/pending.json"), b"synthetic queued job").unwrap();
+    std::fs::write(library.join("media.wav"), b"synthetic media bytes").unwrap();
+    let before = dir_snapshot(&library);
+    ModeChange::acquire(&data)
+        .unwrap()
+        .set(Mode::Maintenance)
+        .unwrap();
+    let journal = std::fs::read(data.join("journals/orphan/journal.jsonl")).unwrap();
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_broscribed"))
+            .arg("--data-dir")
+            .arg("data")
+            .arg("--library")
+            .arg("library")
+            .arg("--worker")
+            .arg(tmp.path().join("must-not-be-launched"))
+            .env(
+                "BROSCRIBE_DATA_DIR",
+                tmp.path().join("wrong-inherited-profile"),
+            )
+            .current_dir(tmp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = Endpoint::new(&data);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut client = loop {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "agent exited before serving control"
+        );
+        // The connect timeout also configures every RPC on this connection:
+        // the same first-answer budget the CLI gives a just-started agent.
+        // On a loaded hosted macOS runner a 2 s client timed out before its
+        // first ping was answered: the agent then validated its own code
+        // signature between binding the endpoint and serving it. Startup now
+        // reads only its build information, before binding. The 30 s
+        // deadline only covers the child process starting.
+        if let Ok(Some(client)) = Client::connect_daemon(&endpoint, ANSWER_TIMEOUT) {
+            break client;
+        }
+        assert!(Instant::now() < deadline, "control agent did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let ping = AgentPing::from_value(client.call(Call::Ping).unwrap()).unwrap();
+    assert_eq!(ping.mode, Mode::Maintenance);
+    assert_eq!(ping.readiness, AgentReadiness::MaintenanceControlReady);
+    assert_eq!(ping.pid, child.0.id());
+    assert!(
+        ModeChange::acquire(&data).is_err(),
+        "serving agent must retain admission"
+    );
+    for call in [
+        Call::Status,
+        Call::Subscribe,
+        Call::RequestStatus {
+            request_id: Request::new(Call::Ping).id,
+        },
+        Call::AppShow,
+        Call::InstallAcquire,
+        Call::InstallConfirm { fence: 1 },
+        Call::InstallRelease { fence: 1 },
+        Call::RecordStart(Default::default()),
+        Call::PermissionsRequest {
+            permission: "microphone".into(),
+        },
+        Call::KickQueue,
+    ] {
+        match client.call(call) {
+            Err(CallError::Remote(error)) => assert_eq!(error.code, "maintenance"),
+            other => panic!("expected typed maintenance, got {other:?}"),
+        }
+        // Subscribe must not turn this connection into an event stream.
+        AgentPing::from_value(client.call(Call::Ping).unwrap()).unwrap();
+    }
+    assert_eq!(client.call(Call::Shutdown).unwrap()["stopping"], true);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "control shutdown did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(dir_snapshot(&library), before);
+    assert_eq!(
+        std::fs::read(data.join("journals/orphan/journal.jsonl")).unwrap(),
+        journal
+    );
+    assert!(!data.join("cache").exists());
+    assert!(!data.join("accounts").exists());
+    assert_eq!(
+        std::fs::read(data.join("config.toml")).unwrap(),
+        b"invalid = [config"
+    );
+    assert!(!tmp.path().join("wrong-inherited-profile").exists());
+    assert!(!library.join(".index").exists());
+    assert!(!library.join("people").exists());
+    assert!(!data.join("run/install-admission.json").exists());
+    ModeChange::acquire(&data)
+        .unwrap()
+        .set(Mode::Normal)
+        .unwrap();
+}
+
+#[test]
+fn runtime_teardown_keeps_admission_until_blocking_writes_finish_on_success_and_error() {
+    use broscribe_core::maintenance::{Mode, ModeChange};
+
+    for fail in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let output = tmp.path().join("finished");
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (returned_tx, returned_rx) = std::sync::mpsc::channel();
+        let running_data = data.clone();
+        let running_output = output.clone();
+        let owner = std::thread::spawn(move || {
+            let result = broscribed::server::run_admitted(&running_data, |_| async move {
+                tokio::task::spawn_blocking(move || {
+                    parked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    std::fs::write(running_output, b"synthetic completed recovery").unwrap();
+                });
+                if fail {
+                    Err(broscribe_core::Error::Internal(
+                        "synthetic startup failure".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            returned_tx.send(result.is_err()).unwrap();
+        });
+        parked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let returned_early = returned_rx.try_recv().is_ok();
+        let refused = ModeChange::acquire(&data).is_err();
+        let output_missing = !output.exists();
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            returned_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            fail
+        );
+        owner.join().unwrap();
+        assert!(!returned_early, "runtime returned with a parked writer");
+        assert!(refused, "teardown released admission before its writer");
+        assert!(output_missing);
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            b"synthetic completed recovery"
+        );
+        ModeChange::acquire(&data)
+            .unwrap()
+            .set(Mode::Maintenance)
+            .unwrap();
+    }
+}
+
+// ---- worker profile inheritance ----
+
+#[test]
+fn both_child_builders_write_only_the_explicit_profile_or_native_default() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let program = timing_fixture::compiled_live_timing_worker();
+    let cwd = tmp.path().join("unrelated-cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    for asynchronous in [false, true] {
+        for overridden in [false, true] {
+            let root = tmp.path().join(format!("case-{asynchronous}-{overridden}"));
+            let native = root.join("native");
+            let explicit = root.join("explicit");
+            let library = root.join("library");
+            let inherited = root.join("wrong-inherited-profile");
+            // A subprocess supplies inherited A without mutating the test runner's environment.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "profile_builder_subprocess",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("BROSCRIBE_DATA_DIR", &inherited)
+                .env("PROFILE_FIXTURE", program)
+                .env("PROFILE_NATIVE", &native)
+                .env("PROFILE_EXPLICIT", &explicit)
+                .env("PROFILE_LIBRARY", &library)
+                .env("PROFILE_CWD", &cwd)
+                .env("PROFILE_OVERRIDE", if overridden { "1" } else { "0" })
+                .env("PROFILE_ASYNC", if asynchronous { "1" } else { "0" })
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let (selected, untouched): (&Path, &Path) = if overridden {
+                (&explicit, &native)
+            } else {
+                (&native, &explicit)
+            };
+            assert_eq!(
+                std::fs::read(selected.join("child-effect")).unwrap(),
+                b"synthetic profile write"
+            );
+            assert_eq!(
+                std::fs::read(library.join("child-effect")).unwrap(),
+                b"synthetic library write"
+            );
+            assert!(!untouched.exists());
+            assert!(!inherited.exists());
+        }
+    }
+    assert_eq!(std::fs::read_dir(cwd).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "subprocess entry point for inherited-profile regression"]
+fn profile_builder_subprocess() {
+    let path =
+        |key| std::path::PathBuf::from(std::env::var_os(key).expect("subprocess fixture setting"));
+    let worker = WorkerCommand {
+        program: path("PROFILE_FIXTURE"),
+        prefix: vec![
+            "profile-effect".into(),
+            path("PROFILE_NATIVE").into_os_string(),
+        ],
+        data_dir_override: (std::env::var("PROFILE_OVERRIDE").unwrap() == "1")
+            .then(|| path("PROFILE_EXPLICIT")),
+    };
+    let library = path("PROFILE_LIBRARY");
+    let cwd = path("PROFILE_CWD");
+    let status = if std::env::var("PROFILE_ASYNC").unwrap() == "1" {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                worker
+                    .tokio_command(&library, &[])
+                    .current_dir(&cwd)
+                    .status()
+                    .await
+                    .unwrap()
+            })
+    } else {
+        worker
+            .std_command(&library, &[])
+            .current_dir(&cwd)
+            .status()
+            .unwrap()
+    };
+    assert!(status.success());
 }

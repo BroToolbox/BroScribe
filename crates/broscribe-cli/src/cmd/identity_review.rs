@@ -3,7 +3,7 @@ use broscribe_core::{
 };
 use serde_json::json;
 
-use crate::{Ctx, query::read_stdin};
+use crate::Ctx;
 
 pub(crate) fn snapshot(lib: &Library, config: &Config) -> Result<serde_json::Value> {
     let model = &config.profile.speaker_embedding;
@@ -84,7 +84,7 @@ pub(super) fn merge(ctx: &mut Ctx<'_>, resume: bool) -> Result<()> {
         ops::pending_person_merge(&lib)?
             .ok_or_else(|| Error::NotFound("pending profile merge".into()))?
     } else {
-        read_stdin::<ops::MergePeople>("people merge")?
+        ctx.input_json::<ops::MergePeople>("people merge")?
     };
     let outcome = ops::with_index(&lib, |tx, index| {
         ops::merge_people(tx, index, &spec, model, config.thresholds(model).as_ref())
@@ -218,10 +218,10 @@ pub(super) fn edit_session(ctx: &mut Ctx<'_>) -> Result<()> {
         return crate::print_json(ctx.out, &value);
     }
     let mut history = EditHistory::default();
-    for line in std::io::stdin().lock().lines() {
-        let line = line.map_err(|e| Error::io("reading the identity edit session", e))?;
+    let input = ctx.request_input.clone();
+    let mut process_line = |line: String| -> Result<()> {
         if line.trim().is_empty() {
-            continue;
+            return Ok(());
         }
         let result = serde_json::from_str(&line)
             .map_err(|e| Error::InvalidInput(format!("identity edit session request: {e}")))
@@ -238,6 +238,17 @@ pub(super) fn edit_session(ctx: &mut Ctx<'_>) -> Result<()> {
             super::write_value(ctx.out, &value, 0)?;
         }
         ctx.out.flush()?;
+        Ok(())
+    };
+    if let Some(input) = input {
+        for line in input.lines() {
+            process_line(line.to_owned())?;
+        }
+    } else {
+        for line in std::io::stdin().lock().lines() {
+            let line = line.map_err(|e| Error::io("reading the identity edit session", e))?;
+            process_line(line)?;
+        }
     }
     Ok(())
 }

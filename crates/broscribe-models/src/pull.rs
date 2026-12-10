@@ -791,36 +791,98 @@ mod tests {
         );
     }
 
+    struct MockServer {
+        url: String,
+        addr: std::net::SocketAddr,
+        shutdown: Arc<AtomicBool>,
+        accepted: Arc<AtomicBool>,
+        wrote_body: Arc<AtomicBool>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(tx) = self.release.take() {
+                let _ = tx.send(());
+            }
+            if !self.accepted.load(Ordering::SeqCst) {
+                let _ = std::net::TcpStream::connect(self.addr);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     /// A loopback server answering one request with `head` then `body`,
-    /// then holding the connection open for `hold`.
-    fn serve(head: String, body: Vec<u8>, hold: Duration) -> String {
+    /// then holding the connection open until dropped or `hold` elapses.
+    fn serve(head: String, body: Vec<u8>, hold: Duration) -> MockServer {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(AtomicBool::new(false));
+        let wrote_body = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let thread_accepted = Arc::clone(&accepted);
+        let thread_wrote_body = Arc::clone(&wrote_body);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            thread_accepted.store(true, Ordering::SeqCst);
+            if thread_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let Ok(cloned) = stream.try_clone() else {
+                return;
+            };
+            let mut reader = BufReader::new(cloned);
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
                 line.clear();
             }
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&body);
-            let _ = stream.flush();
-            std::thread::sleep(hold);
+            if thread_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut response = Vec::with_capacity(head.len() + body.len());
+            response.extend_from_slice(head.as_bytes());
+            response.extend_from_slice(&body);
+            let _ = stream.set_nodelay(true);
+            if stream.write_all(&response).is_ok() && stream.flush().is_ok() {
+                thread_wrote_body.store(true, Ordering::SeqCst);
+            }
+            if !hold.is_zero() && !thread_shutdown.load(Ordering::SeqCst) {
+                let _ = rx.recv_timeout(hold);
+            }
         });
-        format!("http://127.0.0.1:{port}/files/tiny.onnx")
+        MockServer {
+            url: format!("http://127.0.0.1:{port}/files/tiny.onnx"),
+            addr,
+            shutdown,
+            accepted,
+            wrote_body,
+            release: Some(tx),
+            thread: Some(thread),
+        }
     }
 
     #[test]
     fn download_refuses_an_announced_size_above_the_pin() {
         let data = tempfile::tempdir().unwrap();
         let mut f = plain("tiny.onnx", b"tiny model");
-        f.url = serve(
+        let server = serve(
             "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n".into(),
             vec![0; 1 << 20],
             Duration::ZERO,
         );
+        f.url = server.url.clone();
         let e = entry("tiny", vec![f]);
         let mut most = 0;
         let err = pull(
@@ -841,18 +903,49 @@ mod tests {
         let mut f = plain("tiny.onnx", b"tiny model");
         // Headers and part of the body, then silence well inside the
         // per-read timeout.
-        f.url = serve(
+        let server = serve(
             "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n".into(),
             b"tiny".to_vec(),
             Duration::from_secs(20),
         );
+        f.url = server.url.clone();
         let e = entry("tiny", vec![f]);
         let started = Instant::now();
         let opts = PullOptions {
-            deadline: Duration::from_millis(500),
+            deadline: Duration::from_millis(400),
             ..PullOptions::default()
         };
-        let err = pull(&e, data.path(), &opts, &mut |_, _| {}, &x()).unwrap_err();
+        let mut received = 0u64;
+        let err = pull(
+            &e,
+            data.path(),
+            &opts,
+            &mut |done, _| received = received.max(done),
+            &x(),
+        )
+        .unwrap_err();
+        assert!(
+            server.wrote_body.load(Ordering::SeqCst),
+            "server never wrote its partial body before the deadline: {err}"
+        );
+        assert_eq!(
+            received, 4,
+            "client should receive the 4 partial bytes before stalling: {err}"
+        );
+        assert!(
+            matches!(
+                &err,
+                Error::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::TimedOut
+                        || matches!(
+                            source
+                                .get_ref()
+                                .and_then(|e| e.downcast_ref::<ureq::Error>()),
+                            Some(ureq::Error::Timeout(_))
+                        )
+            ),
+            "expected timeout error, got: {err:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(10), "{err}");
         let store = ModelStore::new(data.path());
         assert_eq!(store.doctor(&e, false).unwrap(), Health::Missing);

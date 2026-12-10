@@ -622,7 +622,15 @@ fn wait_for_agent_absence(
 /// instance claim are both gone. The startup reservation fences new agents.
 pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
-    let deadline = Instant::now() + STOP_WAIT;
+    let stop_wait = ctx.deps.daemon_stop_wait.unwrap_or(STOP_WAIT);
+    // Tests that shorten `daemon_stop_wait` use instant fake autostart managers,
+    // so also drop the production login-manager query reservation.
+    let manager_timeout = if ctx.deps.daemon_stop_wait.is_some() {
+        Duration::ZERO
+    } else {
+        LOGIN_MANAGER_TIMEOUT
+    };
+    let deadline = Instant::now() + stop_wait;
     let _startup = loop {
         if let Some(startup) = DaemonStartupLock::try_acquire(&data_dir)? {
             break startup;
@@ -663,7 +671,7 @@ pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
         answer = match agent.mode {
             broscribe_core::maintenance::Mode::Normal => {
                 if agent.readiness == AgentReadiness::NormalStarting {
-                    wait_for_stop_recovery(STOP_WAIT, || {
+                    wait_for_stop_recovery(stop_wait, || {
                         Ok(ping(&mut client)?.readiness == AgentReadiness::NormalOperational)
                     })?;
                 }
@@ -687,7 +695,7 @@ pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
             broscribe_core::maintenance::Mode::Maintenance => client.call(Call::Shutdown),
         }
         .map_err(call_error)?;
-        if !wait_exit(ctx.deps.process.as_ref(), pid, STOP_WAIT) {
+        if !wait_exit(ctx.deps.process.as_ref(), pid, stop_wait) {
             // Unloading now would terminate it before its capture is durable.
             return Err(Error::Internal(format!(
                 "BroScribe Agent (process {pid}) acknowledged the stop but has not exited; its login \
@@ -699,14 +707,14 @@ pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
     let (unloaded, unsupported) = {
         // Reserve the per-user registration after the profile reservation,
         // and keep it through the final observation and unload.
-        let registration = autostart.lock_login_registration(STOP_WAIT)?;
+        let registration = autostart.lock_login_registration(stop_wait)?;
         let job = settle_login_job(
             autostart,
             &data_dir,
             stopped,
             ctx.request_library.as_deref(),
-            STOP_WAIT,
-            LOGIN_MANAGER_TIMEOUT,
+            stop_wait,
+            manager_timeout,
         )?;
         let unloaded = matches!(job, LoginJobStop::Unload { .. });
         if unloaded {
@@ -720,7 +728,7 @@ pub(super) fn stop(ctx: &mut Ctx<'_>) -> Result<()> {
         (unloaded, matches!(job, LoginJobStop::Unsupported))
     };
     // An older agent may hold the profile even if its endpoint moved.
-    wait_for_agent_absence(&data_dir, ctx.deps.agent_instance.as_ref(), STOP_WAIT)?;
+    wait_for_agent_absence(&data_dir, ctx.deps.agent_instance.as_ref(), stop_wait)?;
     let value = json!({
         "stopped": stopped.is_some(),
         "pid": stopped,
@@ -1048,7 +1056,7 @@ mod tests {
             Ok(LoginJobStop::LeaveLoaded)
         ));
         *job.login_job_profile.lock().unwrap() = None;
-        let budget = Duration::from_millis(60);
+        let budget = Duration::from_millis(25);
         let started = Instant::now();
         let Err(error) = settle_login_job(&job, home.path(), Some(1), None, budget, Duration::ZERO)
         else {
@@ -1107,7 +1115,7 @@ mod tests {
                 unreachable!()
             }
             fn login_job(&self, _: &std::path::Path) -> LoginJob {
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(40));
                 LoginJob::Idle {
                     serves_profile: Some(true),
                 }
@@ -1120,7 +1128,7 @@ mod tests {
             home.path(),
             Some(1),
             None,
-            Duration::from_millis(40),
+            Duration::from_millis(20),
             Duration::ZERO,
         );
         let Err(error) = result else {
@@ -1150,6 +1158,11 @@ mod tests {
             }
         }
         assert!(wait_exit(&Gone, 42, Duration::ZERO));
-        assert!(!wait_exit(&Alive, 42, Duration::from_millis(60)));
+        assert!(!wait_exit(&Alive, 42, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn status_probe_budget_covers_just_started_agent() {
+        assert!(ANSWER_TIMEOUT >= Duration::from_secs(3));
     }
 }
