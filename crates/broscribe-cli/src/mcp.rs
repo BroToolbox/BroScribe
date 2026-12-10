@@ -1637,7 +1637,17 @@ impl Server {
                 ops::with_index_checked(
                     &lib,
                     || cancel.check(),
-                    |tx, index| ops::dismiss_review_note(tx, index, &id, p.position, &p.revision),
+                    |tx, index| {
+                        let meeting = tx.load_meeting(&id)?;
+                        let position = ops::visible_review_notes(&meeting)
+                            .enumerate()
+                            .find(|(i, (position, note))| {
+                                (i + 1 == p.position || *position == p.position)
+                                    && ops::review_note_revision(note) == p.revision
+                            })
+                            .map_or(0, |(_, (position, _))| position);
+                        ops::dismiss_review_note(tx, index, &id, position, &p.revision)
+                    },
                 )?;
                 Ok(json!({ "meeting_id": id, "checked": p.position }))
             })
@@ -2888,10 +2898,11 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
                 "suggested_score": suggestion.map(|g| g.score),
                 "live_promotion": s.live_promotion,
                 "live_suggestion_lines": s.live_suggestion_lines,
-                "identity_conflict": s.identity_conflict,
+                "identity_conflict": ops::visible_identity_conflict(m, s),
             })
         })
         .collect();
+    let review_notes: Vec<_> = ops::visible_review_notes(m).map(|(_, note)| note).collect();
     Ok(json!({
         "meeting_id": m.id,
         "title": m.title,
@@ -2909,9 +2920,9 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "recording": m.recording.as_ref().map(|r| json!({ "state": r.state, "handling": r.handling })),
         "status": m.processing.status,
         "models": m.models,
-        "review_notes": m.review_notes,
+        "review_notes": review_notes,
         "live_attributions": m.live_attributions,
-        "review_note_revisions": m.review_notes.iter().map(ops::review_note_revision).collect::<Vec<_>>(),
+        "review_note_revisions": review_notes.into_iter().map(ops::review_note_revision).collect::<Vec<_>>(),
         "enrichment": query::enrichment_view(m),
         "transcript_uri": transcript_uri(&m.id),
     }))

@@ -199,6 +199,76 @@ fn restore(lib: &Library, n: u32) -> Result<DismissOutcome> {
     })
 }
 
+#[test]
+fn identity_conflict_dismissal_stays_hidden_until_restored() {
+    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+    m.speakers[0].rejected_person_ids.push(pid(ANA));
+    m.speakers[0].identity_conflict =
+        UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Rina Example"), vec![])],
+        vec![],
+    );
+    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
+    assert_eq!(m.review_notes.len(), 1);
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+
+    dismiss(&lib, 1).unwrap();
+    let mut dismissed = lib.load_meeting(&mid(MA)).unwrap();
+    let notes_after_dismissal = dismissed.review_notes.clone();
+    assert_eq!(
+        dismissed.speakers[0].identity_conflict,
+        m.speakers[0].identity_conflict
+    );
+    assert!(pending(&lib).is_empty());
+    refresh_identity_conflict_notes(&lib, &mut dismissed).unwrap();
+    assert!(dismissed.review_notes.is_empty());
+    assert_eq!(notes_after_dismissal, dismissed.review_notes);
+
+    restore(&lib, 1).unwrap();
+    let mut restored = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(restored.review_notes, m.review_notes);
+    assert_eq!(pending(&lib), vec![sid(1)]);
+    refresh_identity_conflict_notes(&lib, &mut restored).unwrap();
+    assert_eq!(restored.review_notes, m.review_notes);
+}
+
+#[test]
+fn identity_conflict_hidden_member_does_not_make_a_short_voice_actionable() {
+    let mut m = meeting(MA, 10, vec![brief(1, 0.9, None), brief(2, 0.8, None)]);
+    m.speakers[1].rejected_person_ids.push(pid(ANA));
+    m.speakers[1].identity_conflict =
+        UserSpeakerEvidence::of(&m).conflict(&m, sid(2), Some(&pid(ANA)));
+    m.speaker_groups = vec![SpeakerGroup::new(
+        sid(1),
+        [sid(1), sid(2)],
+        GroupOrigin::User,
+    )];
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let config = Config::default();
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    assert_eq!(queue.entries.len(), 1);
+    assert!(queue.entries[0].too_short);
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
+
+    // Older indexes marked this group ineligible because of the member's conflict.
+    rusqlite::Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute(
+            "UPDATE speakers SET review_evidence =
+                json_set(json_remove(review_evidence, '$[0].short_eligibility_shown'),
+                         '$[0].short_eligible', json('false'))",
+            [],
+        )
+        .unwrap();
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
+}
+
 /// Shown speakers of MA in the review queue (both groups).
 fn pending(lib: &Library) -> Vec<SpeakerId> {
     let mut ids: Vec<SpeakerId> = review_queue(lib, None)

@@ -194,6 +194,89 @@ fn duplicates_rank_by_score_then_distinct_meetings_and_exclusions_survive_rebuil
 }
 
 #[test]
+fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
+    let mut m = meeting(MA, 10, (1..=5).map(|id| spk(id, None)).collect());
+    m.speaker_mut(sid(4))
+        .unwrap()
+        .rejected_person_ids
+        .push(pid(BIA));
+    for segment in &m.segments[1..4] {
+        let line = segment_fingerprint(segment);
+        m.utterance_people.push(schema::UtterancePerson {
+            track: line.track,
+            start: line.start,
+            end: line.end,
+            text_sha256: line.text_sha256,
+            person_id: pid(if segment.speaker == Some(sid(4)) {
+                CAI
+            } else {
+                BIA
+            }),
+            at: schema::now(),
+            live_decision: None,
+        });
+    }
+    let evidence = UserSpeakerEvidence::of(&m);
+    for id in [sid(2), sid(3), sid(4)] {
+        let conflict = evidence.conflict(&m, id, Some(&pid(ANA))).unwrap();
+        assert!(!conflict.rejected);
+        m.speaker_mut(id).unwrap().identity_conflict = Some(conflict);
+    }
+    m.speaker_groups = vec![
+        schema::SpeakerGroup::new(sid(1), [sid(1), sid(2)], schema::GroupOrigin::User),
+        schema::SpeakerGroup::new(sid(5), [sid(4), sid(5)], schema::GroupOrigin::User),
+    ];
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(pid(ANA), "Rina Example"), vec![]),
+            (Person::new(pid(BIA), "Rina Former"), vec![]),
+            (Person::new(pid(CAI), "Cai Example"), vec![]),
+        ],
+        vec![m.clone()],
+    );
+    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
+    assert!(
+        m.review_notes
+            .iter()
+            .any(|note| note.text.contains("Voice 3"))
+    );
+    lib.write(|tx| tx.save_meeting(&m)).unwrap();
+    let request = MergePeople {
+        keep: pid(ANA),
+        source: pid(BIA),
+        revision: preview_person_merge(&lib, &PersonPair::new(pid(ANA), pid(BIA)), MODEL)
+            .unwrap()
+            .revision,
+    };
+    with_index(&lib, |tx, index| {
+        merge_people(tx, index, &request, MODEL, None)
+    })
+    .unwrap();
+    let after = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(after.review_notes.is_empty());
+    for id in [sid(2), sid(3)] {
+        let speaker = after.speaker(id).unwrap();
+        assert_eq!(speaker.assignment, Assignment::None);
+        assert!(speaker.identity_conflict.is_none(), "conflict for {id}");
+    }
+    let conflict = after
+        .speaker(sid(4))
+        .unwrap()
+        .identity_conflict
+        .as_ref()
+        .unwrap();
+    assert!(conflict.rejected);
+    assert_eq!(conflict.candidate, Some(pid(ANA)));
+    with_index(&lib, |tx, index| {
+        ungroup_speakers(tx, index, &mid(MA), "G5", &SpeakerFence::of(&after))
+    })
+    .unwrap();
+    let split = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(split.review_notes.len(), 1);
+    assert!(split.review_notes[0].text.contains("Review Voice 4."));
+}
+
+#[test]
 fn merge_preflights_enrollment_and_preserves_attributions_notes_voice_and_exclusions() {
     let a = meeting(MA, 1, vec![named(1, ANA)]);
     let mut b = meeting(MB, 2, vec![named(1, BIA)]);

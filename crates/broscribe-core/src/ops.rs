@@ -79,8 +79,9 @@ pub use grouping::{
     mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
-    IdentityConflict, UserSpeakerEvidence, refresh_identity_conflict_notes,
-    refresh_identity_conflict_notes_with_people,
+    IdentityConflict, UserSpeakerEvidence, identity_conflict_labels,
+    refresh_identity_conflict_notes, refresh_identity_conflict_notes_with_people,
+    visible_identity_conflict, visible_review_notes,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
@@ -770,9 +771,17 @@ fn apply_guarded_resolution(
 /// Clear an automatic assignment the user's lines contradict, including a
 /// mic assignment made by segment-level verification without a centroid.
 pub fn guard_automatic_names(meeting: &mut Meeting) -> Vec<SpeakerChange> {
+    guard_automatic_names_except(meeting, &[])
+}
+
+fn guard_automatic_names_except(
+    meeting: &mut Meeting,
+    newly_shown: &[SpeakerId],
+) -> Vec<SpeakerChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let decisions: Vec<_> = effective_speakers(meeting)
         .filter(|speaker| speaker.assignment != Assignment::Confirmed)
+        .filter(|speaker| !newly_shown.contains(&speaker.id))
         .map(|speaker| {
             let candidate = auto_person(speaker).or_else(|| {
                 speaker
@@ -1822,7 +1831,7 @@ fn read_review_entries(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(items.len());
-    let mut names = None;
+    let mut people = None;
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
         let placement = review_placement(
@@ -1883,10 +1892,13 @@ fn read_review_entries(
         let identity_conflict = if let Some(conflict) =
             speaker.and_then(|speaker| speaker.identity_conflict.as_ref())
         {
-            if names.is_none() {
-                names = Some(person_names(lib)?);
+            if people.is_none() {
+                people = Some(lib.people_lookup()?);
             }
-            Some(conflict.message(item.speaker_id, names.as_ref().expect("loaded above")))
+            Some(
+                conflict
+                    .message_with_people(item.speaker_id, people.as_ref().expect("loaded above")),
+            )
         } else {
             None
         };
@@ -1935,6 +1947,8 @@ pub(crate) struct ReviewEvidence {
     clean_sample: bool,
     without_transcript: bool,
     short_eligible: bool,
+    #[serde(default)]
+    short_eligibility_shown: bool,
 }
 
 impl ReviewEvidence {
@@ -1951,6 +1965,7 @@ impl ReviewEvidence {
                 })
                 && !has_segment,
             short_eligible: review_short_eligible(meeting, id),
+            short_eligibility_shown: true,
         }
     }
 
@@ -1993,10 +2008,11 @@ fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
             && speaker.person_id.is_none()
             && speaker.suggestion.is_none()
             && speaker.live_suggestion_lines.is_none()
-            && speaker.identity_conflict.is_none()
     };
     meeting.processing.status == ProcessingStatus::Done
-        && meeting.speaker(id).is_some_and(unnamed)
+        && meeting
+            .speaker(id)
+            .is_some_and(|speaker| unnamed(speaker) && speaker.identity_conflict.is_none())
         && group_of(meeting, id).is_none_or(|group| {
             group
                 .members
@@ -2060,10 +2076,18 @@ fn indexed_review_queue(
     let mut audio_presence = HashMap::new();
     for row in index.indexed_review_candidates()? {
         let item = row.item;
-        let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) {
+        let legacy_short = !row.evidence.short_eligibility_shown
+            && !row.evidence.short_eligible
+            && !row.evidence.dismissed
+            && (row.evidence.has_segment || row.evidence.clean_sample)
+            && item.assignment == Assignment::None
+            && item.person_id.is_none()
+            && item.suggested_person_id.is_none()
+            && (0.0..min).contains(&item.talk_s);
+        let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) || legacy_short {
             // The repair journal identifies the few candidates whose file
-            // can be newer than this snapshot. Use the detailed queue's
-            // placement rule for those files, including a failed load.
+            // can be newer than this snapshot. Older evidence may also
+            // disqualify a brief voice based on a hidden member's conflict.
             let current = files.find(&item.meeting_id).ok();
             let placement = review_placement(
                 current.map(|(dir, meeting)| (dir.as_path(), meeting)),

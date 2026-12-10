@@ -9,13 +9,10 @@ use super::meeting_id;
 use crate::Ctx;
 
 fn review_notes_value(meeting: &Meeting) -> Vec<Value> {
-    meeting
-        .review_notes
-        .iter()
-        .enumerate()
-        .map(|(i, note)| {
+    ops::visible_review_notes(meeting)
+        .map(|(position, note)| {
             json!({
-                "position": i + 1,
+                "position": position,
                 "source": note.source,
                 "text": note.text,
                 "revision": ops::review_note_revision(note),
@@ -53,8 +50,8 @@ pub(super) fn review_notes(
     ctx.emit(
         json!({ "meeting_id": id, "review_notes": review_notes_value(&shown) }),
         |out| {
-            for (i, note) in shown.review_notes.iter().enumerate() {
-                writeln!(out, "{}. {}", i + 1, note.text)?;
+            for (position, note) in ops::visible_review_notes(&shown) {
+                writeln!(out, "{position}. {}", note.text)?;
             }
             Ok(())
         },

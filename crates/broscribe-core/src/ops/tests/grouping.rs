@@ -58,6 +58,57 @@ fn unmerge(lib: &Library, group: &str) -> Result<UngroupOutcome> {
     })
 }
 
+#[test]
+fn identity_conflict_group_hides_member_note_and_restores_its_state() {
+    let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
+    m.speakers[0].talk_s = 25.0;
+    m.speakers[1].rejected_person_ids.push(pid(ANA));
+    // A stored candidate can remain even when there is no suggestion.
+    let conflict = UserSpeakerEvidence::of(&m)
+        .conflict(&m, sid(2), Some(&pid(ANA)))
+        .unwrap();
+    m.speakers[1].identity_conflict = Some(conflict);
+    let member = m.speakers[1].clone();
+    let (_tmp, lib) = setup(people(), vec![m]);
+    let group = merge(&lib, 1, &[2]).unwrap().group;
+    let read = || lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(group.kept, sid(1));
+    assert!(read().review_notes.is_empty());
+    assert_eq!(read().speaker(sid(2)).unwrap(), &member);
+    let rows = review_queue(&lib, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item.speaker_id, sid(1));
+    assert!(rows[0].identity_conflict.is_none());
+
+    unmerge(&lib, &group.id).unwrap();
+    assert_eq!(read().speaker(sid(2)).unwrap(), &member);
+    assert_eq!(read().review_notes.len(), 1);
+    assert!(read().review_notes[0].text.contains("Voice 2"));
+}
+
+#[test]
+fn identity_conflict_group_naming_leaves_no_note_for_hidden_members() {
+    let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
+    m.speakers[0].talk_s = 25.0;
+    for speaker in &mut m.speakers {
+        speaker.rejected_person_ids.push(pid(ANA));
+    }
+    let evidence = UserSpeakerEvidence::of(&m);
+    for id in [sid(1), sid(2)] {
+        m.speaker_mut(id).unwrap().identity_conflict = evidence.conflict(&m, id, Some(&pid(ANA)));
+    }
+    let (_tmp, lib) = setup(people(), vec![m]);
+    merge(&lib, 1, &[2]).unwrap();
+    with_index(&lib, |tx, idx| {
+        name_speaker(tx, idx, &mid(MA), sid(1), BIA, Vec::new(), MODEL)
+    })
+    .unwrap();
+    let named = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(is_grouped_member(&named, sid(2)));
+    assert!(named.speaker(sid(2)).unwrap().identity_conflict.is_some());
+    assert!(named.review_notes.is_empty());
+}
+
 fn auto_thresholds() -> Thresholds {
     Thresholds {
         merge: Some(0.5),
