@@ -101,16 +101,7 @@ pub fn preview_person_merge(
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
         let prints = lib.load_voiceprints(id)?;
-        let sample = prints
-            .embeddings
-            .iter()
-            .filter(|print| {
-                print.model == model
-                    && print.source.end > print.source.start
-                    && super::clip_of(id, &print.source).is_some()
-            })
-            .max_by_key(|print| print.strength == Strength::Confirmed)
-            .map(|print| print.source.clone());
+        let sample = super::reference_sample(&prints, id, model);
         let meetings: BTreeSet<_> = index
             .person_meeting_candidates(id)?
             .into_iter()
