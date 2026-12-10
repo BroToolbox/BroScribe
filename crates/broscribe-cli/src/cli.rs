@@ -1856,12 +1856,19 @@ pub(crate) enum PeopleCmd {
         #[arg(long)]
         spec_stdin: bool,
     },
-    /// Remove a single stored voice sample from a person by its ID.
+    /// Remove a single stored voice sample from a person by its ID. Requires --yes to write.
+    #[command(group(ArgGroup::new("mode").required(true).args(["dry_run", "yes"])))]
     RemoveSample {
         /// Person ID, e-mail, name or alias.
         person: String,
         /// Sample ID from `people samples` or `people recheck`.
         sample: String,
+        /// Show which sample would be removed without changing the library.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm removing the stored voice sample.
+        #[arg(long)]
+        yes: bool,
     },
     /// Review recurring voices and possible duplicate profiles.
     Review,

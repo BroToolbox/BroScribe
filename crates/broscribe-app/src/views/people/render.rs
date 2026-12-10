@@ -597,6 +597,7 @@ impl PeopleView {
                 this.undo_edit(cx);
                 cx.stop_propagation();
             } else if this.editor.is_none()
+                && !this.identity_busy()
                 && matches!(
                     &this.identity_undo,
                     Some(IdentityUndo::Ready { person, .. }) if this.selected.as_ref() == Some(person)
@@ -690,12 +691,15 @@ impl PeopleView {
                         _ => None,
                     },
                     |line, label| {
-                        line.child(kit::text_action(
-                            "person-undo-identity-action",
-                            label,
-                            cx,
-                            |this: &mut Self, _, cx| this.undo_identity_action(cx),
-                        ))
+                        line.child(
+                            kit::text_action(
+                                "person-undo-identity-action",
+                                label,
+                                cx,
+                                |this: &mut Self, _, cx| this.undo_identity_action(cx),
+                            )
+                            .disabled(self.identity_busy()),
+                        )
                     },
                 )
                 .when(self.record_after_forget, |line| {
@@ -1202,6 +1206,21 @@ impl PeopleView {
                         )
                     }),
             )
+            .children(
+                ok_checks
+                    .filter(|checks| checks.unreadable_profiles > 0)
+                    .map(|checks| {
+                        muted(
+                            "person-identity-checks-incomplete-profiles",
+                            count(
+                                checks.unreadable_profiles as u64,
+                                "profile could not be checked",
+                                "profiles could not be checked",
+                            ),
+                            cx,
+                        )
+                    }),
+            )
             .when(kept_count > 0, |section| {
                 let open = self.show_kept_checks;
                 let toggle_label = if open {
@@ -1275,6 +1294,62 @@ impl PeopleView {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn kept_clip_button(
+        &self,
+        key: SharedString,
+        btn_id: SharedString,
+        status_id: SharedString,
+        action_label: &'static str,
+        row_label: &str,
+        clip: Clip,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui::assets::IconName;
+        let status = self.playback.status_of(&key);
+        let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
+        let playing = self.playback.is_playing(&key) || pending;
+        let (btn_label, icon) = if playing {
+            ("Stop", IconName::Square)
+        } else {
+            (action_label, IconName::Play)
+        };
+        let aria = format!("{btn_label}: {row_label}");
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                button(
+                    btn_id,
+                    btn_label,
+                    true,
+                    cx,
+                    move |this: &mut Self, _, cx| {
+                        let state = this.state.clone();
+                        this.playback
+                            .toggle(key.clone(), clip.clone(), &state, cx, playback_of);
+                    },
+                )
+                .icon(icon)
+                .ghost()
+                .small()
+                .accessibility_label(aria),
+            )
+            .children(status.map(|words| {
+                kit::status_line(
+                    status_id,
+                    if pending {
+                        StatusKind::Pending
+                    } else {
+                        StatusKind::Failed
+                    },
+                    words.to_owned(),
+                    cx,
+                )
+            }))
+    }
+
     fn kept_identification_row(
         &self,
         ix: usize,
@@ -1282,7 +1357,6 @@ impl PeopleView {
         can_mutate: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        use gpui::assets::IconName;
         let decision = &kept.decision;
         let meeting_title = kept.meeting_title.as_deref().unwrap_or("Untitled meeting");
         let speaker_label = crate::ui::format::voice_label(decision.speaker_id);
@@ -1295,60 +1369,19 @@ impl PeopleView {
             crate::ui::format::closer_person_reason(&closer.person_name, closer.score)
         });
         let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            let key: SharedString = format!(
-                "kept-{}-{}-{}-{}",
-                decision.meeting_id, decision.speaker_id, suffix, ix
-            )
-            .into();
-            let status = self.playback.status_of(&key);
-            let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
-            let playing = self.playback.is_playing(&key) || pending;
-            let (btn_label, icon) = if playing {
-                ("Stop", IconName::Square)
-            } else {
-                (action_label, IconName::Play)
-            };
-            let btn_id: SharedString = format!("person-kept-{suffix}-{ix}").into();
-            let status_id: SharedString = format!("person-kept-{suffix}-status-{ix}").into();
-            let aria = format!("{btn_label}: {label}");
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    button(
-                        btn_id,
-                        btn_label,
-                        true,
-                        cx,
-                        move |this: &mut Self, _, cx| {
-                            let state = this.state.clone();
-                            this.playback.toggle(
-                                key.clone(),
-                                clip.clone(),
-                                &state,
-                                cx,
-                                playback_of,
-                            );
-                        },
-                    )
-                    .icon(icon)
-                    .ghost()
-                    .small()
-                    .accessibility_label(aria),
+            self.kept_clip_button(
+                format!(
+                    "kept-{}-{}-{}-{}",
+                    decision.meeting_id, decision.speaker_id, suffix, ix
                 )
-                .children(status.map(|words| {
-                    kit::status_line(
-                        status_id,
-                        if pending {
-                            StatusKind::Pending
-                        } else {
-                            StatusKind::Failed
-                        },
-                        words.to_owned(),
-                        cx,
-                    )
-                }))
+                .into(),
+                format!("person-kept-{suffix}-{ix}").into(),
+                format!("person-kept-{suffix}-status-{ix}").into(),
+                action_label,
+                &label,
+                clip,
+                cx,
+            )
         };
         let person_id = decision.person_id.clone();
         let meeting_id = decision.meeting_id.clone();
@@ -1433,7 +1466,6 @@ impl PeopleView {
         can_mutate: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        use gpui::assets::IconName;
         let label = crate::views::review::identity_checks::outlier_sample_label(kept);
         let reason = crate::ui::format::identity_similarity_reason(
             kept.recordings_below_floor,
@@ -1443,56 +1475,15 @@ impl PeopleView {
             crate::ui::format::closer_person_reason(&closer.person_name, closer.score)
         });
         let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
-            let key: SharedString = format!("kept-sample-{}-{suffix}-{ix}", kept.sample_id).into();
-            let status = self.playback.status_of(&key);
-            let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
-            let playing = self.playback.is_playing(&key) || pending;
-            let (btn_label, icon) = if playing {
-                ("Stop", IconName::Square)
-            } else {
-                (action_label, IconName::Play)
-            };
-            let btn_id: SharedString = format!("person-kept-sample-{suffix}-{ix}").into();
-            let status_id: SharedString = format!("person-kept-sample-{suffix}-status-{ix}").into();
-            let aria = format!("{btn_label}: {label}");
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    button(
-                        btn_id,
-                        btn_label,
-                        true,
-                        cx,
-                        move |this: &mut Self, _, cx| {
-                            let state = this.state.clone();
-                            this.playback.toggle(
-                                key.clone(),
-                                clip.clone(),
-                                &state,
-                                cx,
-                                playback_of,
-                            );
-                        },
-                    )
-                    .icon(icon)
-                    .ghost()
-                    .small()
-                    .accessibility_label(aria),
-                )
-                .children(status.map(|words| {
-                    kit::status_line(
-                        status_id,
-                        if pending {
-                            StatusKind::Pending
-                        } else {
-                            StatusKind::Failed
-                        },
-                        words.to_owned(),
-                        cx,
-                    )
-                }))
+            self.kept_clip_button(
+                format!("kept-sample-{}-{suffix}-{ix}", kept.sample_id).into(),
+                format!("person-kept-sample-{suffix}-{ix}").into(),
+                format!("person-kept-sample-{suffix}-status-{ix}").into(),
+                action_label,
+                &label,
+                clip,
+                cx,
+            )
         };
         let person_id = kept.person_id.clone();
         let sample_id = kept.sample_id.clone();

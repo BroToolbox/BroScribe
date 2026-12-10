@@ -854,6 +854,7 @@ impl Library {
             dirs.push(dir.join(paths::MEETING_TEMPLATES_DIR));
             dirs.push(dir);
         }
+        dirs.push(self.people_dir());
         dirs.extend(subdirs(&self.people_dir())?);
         dirs.push(self.root.join(crate::ops::FORGOTTEN_DIR));
         dirs.push(self.root.join(crate::live_identity::LIVE_DIR));
@@ -1638,6 +1639,7 @@ impl WriteTx<'_> {
         prints: Vec<Voiceprint>,
     ) -> Result<Voiceprints> {
         let mut vps = self.lib.load_voiceprints(person)?;
+        crate::ops::validate_voiceprints_owner(person, &vps)?;
         vps.upsert(prints);
         self.save_voiceprints(&vps)?;
         Ok(vps)

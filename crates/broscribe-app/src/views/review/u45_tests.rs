@@ -1943,3 +1943,37 @@ fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppConte
         Some(&s.ana)
     );
 }
+
+#[gpui::test]
+async fn review_surfaces_unreadable_profiles_notice_even_without_alerts(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (window, _app, _lib, _s, _dir) = open_review_with(cx, |lib, _| {
+        let corrupt = lib.new_person_id();
+        let corrupt_person =
+            broscribe_core::schema::Person::new(corrupt.clone(), "Synthetic Corrupt");
+        lib.write(|tx| tx.save_person(&corrupt_person)).unwrap();
+        std::fs::write(
+            lib.person_dir(&corrupt)
+                .join(broscribe_core::paths::VOICEPRINTS_JSON),
+            "{corrupt",
+        )
+        .unwrap();
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |v, _| {
+                v.identity_checks
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|c| c.unreadable_profiles == 1)
+                    && v.has_actionable_identity_checks()
+            })
+            .unwrap()
+    );
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    let notice = tree.find("identity-checks-incomplete-profiles");
+    assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
+}

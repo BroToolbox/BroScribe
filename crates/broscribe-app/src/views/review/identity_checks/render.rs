@@ -28,6 +28,7 @@ impl ReviewView {
             Ok(checks)
                 if !checks.groups.is_empty()
                     || checks.unreadable_meetings > 0
+                    || checks.unreadable_profiles > 0
                     || !checks.kept.is_empty()
                     || !checks.kept_sample_outliers.is_empty() =>
             {
@@ -73,6 +74,18 @@ impl ReviewView {
                             checks.unreadable_meetings as u64,
                             "meeting could not be checked",
                             "meetings could not be checked",
+                        ),
+                        cx,
+                    )
+                }))
+                .children((checks.unreadable_profiles > 0).then(|| {
+                    kit::status_line(
+                        "identity-checks-incomplete-profiles",
+                        StatusKind::Info,
+                        count(
+                            checks.unreadable_profiles as u64,
+                            "profile could not be checked",
+                            "profiles could not be checked",
                         ),
                         cx,
                     )
@@ -193,8 +206,7 @@ impl ReviewView {
                             cx,
                             move |this: &mut Self, window, cx| {
                                 this.stop_identity_check_sample(cx);
-                                this.cancel_check_naming(window, cx);
-                                this.end_naming(cx);
+                                this.cancel_naming(window, cx);
                                 this.open_identity_check = (this.open_identity_check.as_ref()
                                     != Some(&person))
                                 .then(|| person.clone());

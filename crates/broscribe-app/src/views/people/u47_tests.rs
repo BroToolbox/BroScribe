@@ -2403,4 +2403,85 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     let after_undo_reopen = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
     assert!(after_undo_reopen.alerts.is_empty());
     assert_eq!(after_undo_reopen.kept.len(), 1);
+
+    // Removing a sample installs identity_undo. While another identity write is
+    // busy (`identity_action_busy == true`), both Undo button and keyboard Undo
+    // must be blocked without consuming or starting replay of `identity_undo`.
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    assert!(people.read_with(&visual, |view, _| matches!(
+        view.identity_undo,
+        Some(IdentityUndo::Ready { .. })
+    )));
+    people.update(&mut visual, |view, cx| {
+        view.identity_action_busy = true;
+        cx.notify();
+    });
+    visual.run_until_parked();
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    people.update_in(&mut visual, |view, window, cx| {
+        view.detail_focus.focus(window, cx);
+    });
+    visual.dispatch_action(gpui::component::input::Undo);
+    people.update(&mut visual, |view, cx| {
+        view.undo_identity_action(cx);
+    });
+    visual.run_until_parked();
+    assert!(
+        people.read_with(&visual, |view, _| matches!(
+            view.identity_undo,
+            Some(IdentityUndo::Ready { .. })
+        )),
+        "Undo must stay untouched and not start replay while identity_action_busy is true"
+    );
+    people.update(&mut visual, |view, cx| {
+        view.identity_action_busy = false;
+        cx.notify();
+    });
+
+    // A no-op reopen (check already open) must display "Check was already open."
+    // while preserving the existing identity_undo receipt.
+    let unrelated_meeting = MeetingId::parse("m-000299").unwrap();
+    people.update(&mut visual, |view, cx| {
+        view.reopen_kept_check(
+            person.id.clone(),
+            Some(unrelated_meeting.clone()),
+            Some(sid1),
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(people.read_with(&visual, |view, _| {
+        view.message
+            .as_ref()
+            .is_some_and(|m| m.words == "Check was already open.")
+            && matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
+    }));
+
+    // Undo still restores the removed sample after the no-op reopen.
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+
+    // Unreadable unrelated profile surfaces in People Identifications.
+    let corrupt_id = lib.new_person_id();
+    let corrupt_person = Person::new(corrupt_id.clone(), "Synthetic Corrupt");
+    lib.write(|tx| tx.save_person(&corrupt_person)).unwrap();
+    std::fs::write(
+        lib.person_dir(&corrupt_id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON),
+        "{corrupt",
+    )
+    .unwrap();
+    people.update(&mut visual, |view, cx| view.load_detail(cx));
+    visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    let notice = tree.find("person-identity-checks-incomplete-profiles");
+    assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
 }

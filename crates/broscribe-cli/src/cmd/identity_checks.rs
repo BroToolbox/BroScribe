@@ -278,9 +278,63 @@ pub(super) fn reopen(
     )
 }
 
-pub(super) fn remove_sample(ctx: &mut Ctx<'_>, person: &str, sample_id: &str) -> Result<()> {
+pub(crate) fn remove_sample_preview(
+    lib: &Library,
+    person: &str,
+    sample_id: &str,
+) -> Result<serde_json::Value> {
+    let person_id = find_person_id(lib, person)?;
+    let vps = lib.load_voiceprints(&person_id)?;
+    if vps.person_id != person_id {
+        return Err(Error::InvalidInput(
+            "Voice samples belong to a different profile.".into(),
+        ));
+    }
+    let sample = vps
+        .embeddings
+        .iter()
+        .find(|e| e.id == sample_id)
+        .ok_or_else(|| Error::NotFound(format!("voice sample {sample_id}")))?;
+    if ops::is_live_auto_sample(lib, &person_id, sample)? {
+        let meeting = sample
+            .source
+            .meeting_id
+            .as_ref()
+            .map(MeetingId::as_str)
+            .unwrap_or("its meeting");
+        return Err(Error::InvalidInput(format!(
+            "This unconfirmed sample comes from an automatic name in {meeting}; reject that speaker in the meeting instead."
+        )));
+    }
+    Ok(json!({
+        "preview": true,
+        "person_id": person_id,
+        "sample_id": sample.id,
+        "model": sample.model,
+        "kind": sample.source.kind,
+        "strength": sample.strength,
+    }))
+}
+
+pub(super) fn remove_sample(
+    ctx: &mut Ctx<'_>,
+    person: &str,
+    sample_id: &str,
+    dry_run: bool,
+) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
+    if dry_run {
+        let preview = remove_sample_preview(&lib, person, sample_id)?;
+        return ctx.emit(preview.clone(), |out| {
+            writeln!(
+                out,
+                "Would remove voice sample {} from {}. Pass --yes to confirm.",
+                preview["sample_id"].as_str().unwrap_or(sample_id),
+                preview["person_id"].as_str().unwrap_or(person),
+            )
+        });
+    }
     let outcome = lib.write(|tx| {
         let person_id = find_person_id(tx.library(), person)?;
         ops::remove_voice_sample(tx, &person_id, sample_id)

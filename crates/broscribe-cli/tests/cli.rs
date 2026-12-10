@@ -1785,11 +1785,37 @@ fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence(
         "vp-outlier-enroll",
     ]);
     assert_eq!(reopened_sample["reopened"], 1);
+    // Missing --dry-run / --yes is refused.
+    let missing_confirm = f.run(&[
+        "people",
+        "remove-sample",
+        person.id.as_str(),
+        "vp-outlier-enroll",
+    ]);
+    assert_ne!(missing_confirm.0, 0);
+
+    let preview_remove = f.json(&[
+        "people",
+        "remove-sample",
+        person.id.as_str(),
+        "vp-outlier-enroll",
+        "--dry-run",
+    ]);
+    assert_eq!(preview_remove["preview"], true);
+    assert_eq!(preview_remove["sample_id"], "vp-outlier-enroll");
+    let still_present = f.json(&["people", "recheck"]);
+    assert!(
+        still_present
+            .get("sample_outliers")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s["sample_id"] == "vp-outlier-enroll"))
+    );
     let removed = f.json(&[
         "people",
         "remove-sample",
         person.id.as_str(),
         "vp-outlier-enroll",
+        "--yes",
     ]);
     assert_eq!(removed["sample_id"], "vp-outlier-enroll");
     let after_remove = f.json(&["people", "recheck"]);

@@ -2164,6 +2164,24 @@ impl Index {
             .map(Option::flatten)
     }
 
+    pub fn has_auto_speaker_for_person(
+        &self,
+        meeting_id: &MeetingId,
+        person_id: &PersonId,
+    ) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM speakers
+                 WHERE meeting_id = ?1 AND person_id = ?2 AND assignment = 'auto'
+                 LIMIT 1",
+                [meeting_id.as_str(), person_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(db)
+            .map(|row| row.is_some())
+    }
+
     pub(crate) fn live_review_or_naming_ids(&self) -> Result<Vec<MeetingId>> {
         self.review_meeting_ids(
             "SELECT id FROM meetings WHERE has_live_review = 1 OR has_live_naming = 1",

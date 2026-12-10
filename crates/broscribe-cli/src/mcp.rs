@@ -2433,39 +2433,11 @@ impl Server {
         if !p.confirm {
             return self
                 .gated(ctx, move |lib, _| {
-                    let person_id = ops::find_person(&lib, &p.person)?
-                        .map(|person| person.id)
-                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
-                    let vps = lib.load_voiceprints(&person_id)?;
-                    if vps.person_id != person_id {
-                        return Err(Error::InvalidInput(
-                            "Voice samples belong to a different profile.".into(),
-                        ));
-                    }
-                    let sample = vps
-                        .embeddings
-                        .iter()
-                        .find(|e| e.id == p.sample_id)
-                        .ok_or_else(|| Error::NotFound(format!("voice sample {}", p.sample_id)))?;
-                    if ops::is_live_auto_sample(&lib, &person_id, sample)? {
-                        let meeting = sample
-                            .source
-                            .meeting_id
-                            .as_ref()
-                            .map(MeetingId::as_str)
-                            .unwrap_or("its meeting");
-                        return Err(Error::InvalidInput(format!(
-                            "This unconfirmed sample comes from an automatic name in {meeting}; reject that speaker in the meeting instead."
-                        )));
-                    }
-                    Ok(json!({
-                        "preview": true,
-                        "person_id": person_id,
-                        "sample_id": sample.id,
-                        "model": sample.model,
-                        "kind": sample.source.kind,
-                        "strength": sample.strength,
-                    }))
+                    crate::cmd::identity_checks::remove_sample_preview(
+                        &lib,
+                        &p.person,
+                        &p.sample_id,
+                    )
                 })
                 .await;
         }

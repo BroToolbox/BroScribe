@@ -162,9 +162,59 @@ pub struct IdentityChecks {
     pub kept_sample_outliers: Vec<SampleOutlier>,
 }
 
-pub(super) type Kept = BTreeMap<String, String>;
+/// Stored kept-check entry in `identity-checks.json`.
+///
+/// Entries without a closer-person hint serialize as plain revision strings
+/// (matching v0.4.0); entries kept while a closer person was shown store the
+/// base revision and closer person ID separately so the check stays kept if the
+/// closer-person signal later weakens or disappears, while reopening if a new
+/// or different closer person appears.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum KeptValue {
+    Legacy(String),
+    Detailed {
+        revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        closer_person_id: Option<PersonId>,
+    },
+}
+
+impl KeptValue {
+    fn from_parts(base_revision: String, closer_person_id: Option<PersonId>) -> Self {
+        match closer_person_id {
+            None => Self::Legacy(base_revision),
+            Some(id) => Self::Detailed {
+                revision: base_revision,
+                closer_person_id: Some(id),
+            },
+        }
+    }
+
+    fn matches(&self, base_revision: &str, current_closer: Option<&PersonId>) -> bool {
+        let (kept_base, kept_closer) = match self {
+            Self::Legacy(rev) => (rev.as_str(), None),
+            Self::Detailed {
+                revision,
+                closer_person_id,
+            } => (revision.as_str(), closer_person_id.as_ref()),
+        };
+        if kept_base != base_revision {
+            return false;
+        }
+        match current_closer {
+            None => true,
+            Some(closer) => kept_closer == Some(closer),
+        }
+    }
+}
+
+pub(super) type Kept = BTreeMap<String, KeptValue>;
+
+type RejectionKey = (PersonId, MeetingId, String, SpeakerId);
 
 struct Profile {
+    name: Option<Arc<str>>,
     data: Arc<CachedIdentityProfile>,
     kept: Arc<Kept>,
 }
@@ -178,6 +228,22 @@ pub(super) fn read_kept(lib: &Library, person: &PersonId) -> Result<Kept> {
         Ok(kept) => Ok(kept),
         Err(Error::NotFound(_)) => Ok(Kept::new()),
         Err(e) => Err(e),
+    }
+}
+
+/// Reads `identity-checks.json`, logging and returning `None` if it is corrupt
+/// so unrelated speaker writes and Undo capture are never blocked.
+pub(super) fn read_kept_or_warn(lib: &Library, person: &PersonId) -> Option<Kept> {
+    match read_kept(lib, person) {
+        Ok(kept) => Some(kept),
+        Err(error) => {
+            tracing::warn!(
+                person = %person,
+                code = error.code(),
+                "identity-checks.json could not be read; skipping kept-check update"
+            );
+            None
+        }
     }
 }
 
@@ -207,7 +273,9 @@ pub(super) fn clear_speaker_kept_checks(
     speaker: SpeakerId,
 ) -> Result<bool> {
     let lib = tx.library().clone();
-    let mut kept = read_kept(&lib, person)?;
+    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
+        return Ok(false);
+    };
     let prefix = format!("{meeting}/{speaker}/");
     let before = kept.len();
     kept.retain(|k, _| !k.starts_with(&prefix));
@@ -232,7 +300,9 @@ pub(super) fn clear_sample_kept_checks(
         return Ok(false);
     }
     let lib = tx.library().clone();
-    let mut kept = read_kept(&lib, person)?;
+    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
+        return Ok(false);
+    };
     let before = kept.len();
     kept.retain(|k, _| !sample_key_matches(k, sample_ids));
     if kept.len() == before {
@@ -245,32 +315,31 @@ pub(super) fn clear_sample_kept_checks(
     Ok(true)
 }
 
-pub(super) fn sample_key_matches(key: &str, sample_ids: &BTreeSet<String>) -> bool {
-    let Some(rest) = key.strip_prefix(SAMPLE_KEY_PREFIX) else {
-        return false;
-    };
-    let Some((sample_id, _model)) = rest.rsplit_once('/') else {
-        return false;
-    };
-    sample_ids.contains(sample_id)
+fn parse_sample_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix(SAMPLE_KEY_PREFIX)?;
+    rest.split_once('/')
 }
 
-fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Result<()> {
-    if prints.person_id != *person {
-        return Err(Error::InvalidInput(
-            "Voice samples belong to a different profile.".into(),
-        ));
+fn parse_alert_key(key: &str) -> Option<(&str, &str, &str)> {
+    if key.starts_with(SAMPLE_KEY_PREFIX) {
+        return None;
     }
-    Ok(())
+    let (meeting, rest) = key.split_once('/')?;
+    let (speaker, model) = rest.split_once('/')?;
+    Some((meeting, speaker, model))
+}
+
+pub(super) fn sample_key_matches(key: &str, sample_ids: &BTreeSet<String>) -> bool {
+    parse_sample_key(key).is_some_and(|(sample_id, _)| sample_ids.contains(sample_id))
 }
 
 fn build_cached_profile(
     person: &PersonId,
     model: &str,
-    below: f32,
+    below: Option<f32>,
     prints: &Voiceprints,
 ) -> Result<CachedIdentityProfile> {
-    validate_voiceprints_owner(person, prints)?;
+    super::validate_voiceprints_owner(person, prints)?;
     let mut samples = Vec::new();
     for print in &prints.embeddings {
         if print.model == model
@@ -285,7 +354,10 @@ fn build_cached_profile(
         }
     }
     samples.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
-    let low_self_samples = compute_low_self_samples(&samples, below);
+    let low_self_samples = match below {
+        Some(below) => compute_low_self_samples(&samples, below),
+        None => Vec::new(),
+    };
     Ok(CachedIdentityProfile {
         samples,
         low_self_samples,
@@ -312,26 +384,79 @@ fn compute_low_self_samples(samples: &[(Voiceprint, Vec<f32>)], below: f32) -> V
     low
 }
 
-fn load_profile(lib: &Library, person: &PersonId, model: &str, below: f32) -> Result<Profile> {
-    let _ = lib.load_person(person)?;
+fn load_profile(
+    lib: &Library,
+    person: &PersonId,
+    model: &str,
+    below: Option<f32>,
+    load_kept: bool,
+) -> Result<Profile> {
+    let loaded = lib.load_person(person)?;
+    let name: Arc<str> = Arc::from(super::review_person_name(&loaded));
     let prints = lib.load_voiceprints(person)?;
     let data = Arc::new(build_cached_profile(person, model, below, &prints)?);
-    let kept = Arc::new(read_kept(lib, person)?);
-    Ok(Profile { data, kept })
+    let kept = if load_kept {
+        Arc::new(read_kept(lib, person)?)
+    } else {
+        Arc::new(Kept::new())
+    };
+    Ok(Profile {
+        name: Some(name),
+        data,
+        kept,
+    })
 }
 
 fn load_profile_cached(
     lib: &Library,
     person: &PersonId,
     model: &str,
-    below: f32,
+    below: Option<f32>,
+    load_kept: bool,
 ) -> Result<Profile> {
     let data =
         super::review_voice_files::read_identity_profile(lib, person, model, below, |prints| {
             build_cached_profile(person, model, below, prints)
         })?;
-    let kept = super::review_voice_files::read_kept(lib, person)?;
-    Ok(Profile { data, kept })
+    let kept = if load_kept {
+        super::review_voice_files::read_kept(lib, person)?
+    } else {
+        Arc::new(Kept::new())
+    };
+    Ok(Profile {
+        name: None,
+        data,
+        kept,
+    })
+}
+
+/// Lazily resolves a profile's display name for alerts or closer-person
+/// candidates without forcing eager `person.md` reads on healthy scans.
+/// A corrupt `person.md` on an unrelated profile is recorded once in
+/// `unreadable_profiles` and skipped instead of aborting the check.
+fn resolve_person_name(
+    lib: &Library,
+    id: &PersonId,
+    profile: &Profile,
+    names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
+) -> Option<String> {
+    if let Some(name) = &profile.name {
+        return Some(name.to_string());
+    }
+    if let Some(cached) = names.get(id) {
+        return cached.clone();
+    }
+    let loaded = match super::review_voice_files::read_person_name(lib, id) {
+        Ok(name) => Some(name.to_string()),
+        Err(Error::NotFound(_)) => None,
+        Err(_) => {
+            unreadable_profiles.insert(id.clone());
+            None
+        }
+    };
+    names.insert(id.clone(), loaded.clone());
+    loaded
 }
 
 fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
@@ -340,23 +465,6 @@ fn active_person_ids(lib: &Library) -> Result<Vec<PersonId>> {
         .into_iter()
         .filter(|id| lib.person_dir(id).join(crate::paths::PERSON_MD).is_file())
         .collect())
-}
-
-fn person_name(
-    lib: &Library,
-    id: &PersonId,
-    names: &mut BTreeMap<PersonId, Option<String>>,
-) -> Result<Option<String>> {
-    if let Some(cached) = names.get(id) {
-        return Ok(cached.clone());
-    }
-    let loaded = match lib.load_person(id) {
-        Ok(person) => Some(super::review_person_name(&person)),
-        Err(Error::NotFound(_)) => None,
-        Err(e) => return Err(e),
-    };
-    names.insert(id.clone(), loaded.clone());
-    Ok(loaded)
 }
 
 fn key(meeting: &MeetingId, speaker: SpeakerId, model: &str) -> String {
@@ -503,13 +611,13 @@ fn closer_thresholds(config: &Config) -> (f32, f32, f32) {
     let thresholds = config.thresholds(&config.profile.speaker_embedding);
     let suggest = thresholds
         .and_then(|t| t.suggest)
-        .filter(|s| (-1.0..=1.0).contains(s));
+        .filter(|s| s.is_finite() && *s >= -1.0);
     let auto_name = thresholds
         .and_then(|t| t.auto_name)
-        .filter(|s| (-1.0..=1.0).contains(s));
+        .filter(|s| s.is_finite() && *s >= -1.0);
     let margin = thresholds
         .and_then(|t| t.margin)
-        .filter(|m| m.is_finite() && *m > 0.0)
+        .filter(|m| m.is_finite() && *m >= 0.0)
         .unwrap_or(DEFAULT_CLOSER_MARGIN)
         .max(MIN_CLOSER_MARGIN);
     let closer_floor = suggest.unwrap_or(UNCALIBRATED_CLOSER_FLOOR).max(below);
@@ -527,15 +635,16 @@ fn find_closer_person(
     rejected: &[PersonId],
     all_profiles: &BTreeMap<PersonId, Profile>,
     names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
     config: &Config,
     min_score: f32,
     min_recordings: usize,
     independent: &impl Fn(&Voiceprint) -> bool,
-) -> Result<Option<CloserPerson>> {
+) -> Option<CloserPerson> {
     let (self_id, self_score) = subject;
     let below = config.identity_checks.similarity_floor;
     let (_, _, margin) = closer_thresholds(config);
-    let mut candidates: Vec<(&PersonId, f32, usize, VoiceprintSource)> = Vec::new();
+    let mut candidates: Vec<(&PersonId, &Profile, f32, usize, VoiceprintSource)> = Vec::new();
     for (other_id, other_profile) in all_profiles {
         if other_id == self_id || rejected.contains(other_id) {
             continue;
@@ -551,24 +660,27 @@ fn find_closer_person(
         }
         candidates.push((
             other_id,
+            other_profile,
             stats.score,
             stats.reference_recordings,
             stats.reference.source.clone(),
         ));
     }
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    for (other_id, score, reference_recordings, reference_sample) in candidates {
-        if let Some(other_name) = person_name(lib, other_id, names)? {
-            return Ok(Some(CloserPerson {
+    candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(b.0)));
+    for (other_id, other_profile, score, reference_recordings, reference_sample) in candidates {
+        if let Some(other_name) =
+            resolve_person_name(lib, other_id, other_profile, names, unreadable_profiles)
+        {
+            return Some(CloserPerson {
                 person_id: other_id.clone(),
                 person_name: other_name,
                 score,
                 reference_recordings,
                 reference_sample,
-            }));
+            });
         }
     }
-    Ok(None)
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,9 +692,10 @@ fn find_qualifying_closer(
     rejected: &[PersonId],
     all_profiles: &BTreeMap<PersonId, Profile>,
     names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
     config: &Config,
     independent: &impl Fn(&Voiceprint) -> bool,
-) -> Result<(bool, Option<CloserPerson>)> {
+) -> (bool, Option<CloserPerson>) {
     let (closer_floor, strong_floor, _) = closer_thresholds(config);
     if self_recordings >= MIN_REFERENCE_RECORDINGS {
         let closer = find_closer_person(
@@ -592,12 +705,13 @@ fn find_qualifying_closer(
             rejected,
             all_profiles,
             names,
+            unreadable_profiles,
             config,
             closer_floor,
             1,
             independent,
-        )?;
-        Ok((true, closer))
+        );
+        (true, closer)
     } else {
         // Require a strong closer candidate with >= MIN_STRONG_CLOSER_RECORDINGS
         // so a single-recording match never hides an independently backed one.
@@ -608,35 +722,38 @@ fn find_qualifying_closer(
             rejected,
             all_profiles,
             names,
+            unreadable_profiles,
             config,
             strong_floor,
             MIN_STRONG_CLOSER_RECORDINGS,
             independent,
-        )?;
-        Ok((closer.is_some(), closer))
+        );
+        (closer.is_some(), closer)
     }
 }
 
-fn alert_revision(
+fn alert_revisions(
     input: &CheckEvidence,
     below: f32,
     evidence: &[(&String, &String, &VoiceprintSource)],
     closer_person: Option<&CloserPerson>,
-) -> Result<String> {
-    // Keep the exact 9-tuple input from v0.4.0 when no closer person is present
-    // so previously kept identifications remain valid across upgrades.
-    match closer_person {
-        None => review_revision(&(
-            &input.meeting,
-            &input.namespace,
-            &input.recording_sha256,
-            input.speaker,
-            &input.person,
-            &input.centroid,
-            &input.group,
-            below,
-            evidence,
-        )),
+) -> Result<(String, String)> {
+    // Keep the exact 9-tuple input from v0.4.0 for the base revision (and for
+    // the wire revision when no closer person is present) so previously kept
+    // identifications remain valid across upgrades.
+    let base = review_revision(&(
+        &input.meeting,
+        &input.namespace,
+        &input.recording_sha256,
+        input.speaker,
+        &input.person,
+        &input.centroid,
+        &input.group,
+        below,
+        evidence,
+    ))?;
+    let wire = match closer_person {
+        None => base.clone(),
         Some(closer) => review_revision(&(
             &input.meeting,
             &input.namespace,
@@ -648,27 +765,29 @@ fn alert_revision(
             below,
             evidence,
             &closer.person_id,
-        )),
-    }
+        ))?,
+    };
+    Ok((base, wire))
 }
 
-fn sample_outlier_revision(
+fn sample_outlier_revisions(
     person_id: &PersonId,
     print: &Voiceprint,
     below: f32,
     evidence: &[(&String, &String, &VoiceprintSource)],
     closer_person: Option<&CloserPerson>,
-) -> Result<String> {
-    match closer_person {
-        None => review_revision(&(
-            person_id,
-            &print.id,
-            &print.model,
-            &print.vector_b64,
-            &print.source,
-            below,
-            evidence,
-        )),
+) -> Result<(String, String)> {
+    let base = review_revision(&(
+        person_id,
+        &print.id,
+        &print.model,
+        &print.vector_b64,
+        &print.source,
+        below,
+        evidence,
+    ))?;
+    let wire = match closer_person {
+        None => base.clone(),
         Some(closer) => review_revision(&(
             person_id,
             &print.id,
@@ -678,33 +797,37 @@ fn sample_outlier_revision(
             below,
             evidence,
             &closer.person_id,
-        )),
-    }
+        ))?,
+    };
+    Ok((base, wire))
 }
 
 type LegacyEvidenceRefresher<'a> =
     &'a mut dyn FnMut(&CheckEvidence) -> Option<Option<CheckEvidence>>;
 
+/// Evaluates one confirmed speaker against `profile` and `all_profiles`.
+/// Returns `Ok(Some((alert, base_revision)))` when an alert triggers.
 #[allow(clippy::too_many_arguments)]
-fn compare(
+fn evaluate_alert(
     lib: &Library,
     input: &CheckEvidence,
     profile: &Profile,
     all_profiles: &BTreeMap<PersonId, Profile>,
     names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
     config: &Config,
     refresh_legacy: Option<LegacyEvidenceRefresher<'_>>,
-    checks: &mut IdentityChecks,
-) -> Result<()> {
+    compared: &mut usize,
+    unreadable_meetings: &mut BTreeSet<MeetingId>,
+) -> Result<Option<(IdentityAlert, String)>> {
     // Only the kept speaker's own speech backs its centroid.
-    let model = &config.profile.speaker_embedding;
     if !input.matches(config) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(vector) = identity::usable_vector(&input.centroid.vector_b64, input.centroid.dim)?
         .filter(|v| v.iter().any(|x| *x != 0.0))
     else {
-        return Ok(());
+        return Ok(None);
     };
     let independent = |print: &Voiceprint| {
         let digest = print.source.sha256.as_deref();
@@ -715,13 +838,13 @@ fn compare(
     };
     let below = config.identity_checks.similarity_floor;
     let Some(self_stats) = score_against_profile(&vector, profile, below, &independent) else {
-        return Ok(());
+        return Ok(None);
     };
     if self_stats.score >= below {
         if self_stats.reference_recordings >= MIN_REFERENCE_RECORDINGS {
-            checks.compared += 1;
+            *compared += 1;
         }
-        return Ok(());
+        return Ok(None);
     }
     // Rows indexed before `rejected` and `grouping_revision` were added lack
     // `grouping_revision`; read the canonical meeting once to get current
@@ -733,15 +856,15 @@ fn compare(
         match refresh(input) {
             Some(Some(fresh)) => {
                 if !fresh.matches(config) || fresh.person != input.person {
-                    return Ok(());
+                    return Ok(None);
                 }
                 refreshed = fresh;
                 &refreshed
             }
-            Some(None) => return Ok(()),
+            Some(None) => return Ok(None),
             None => {
-                checks.unreadable_meetings += 1;
-                return Ok(());
+                unreadable_meetings.insert(input.meeting.clone());
+                return Ok(None);
             }
         }
     } else {
@@ -755,28 +878,32 @@ fn compare(
         &input.rejected,
         all_profiles,
         names,
+        unreadable_profiles,
         config,
         &independent,
-    )?;
+    );
     if !triggered {
-        return Ok(());
+        return Ok(None);
     }
-    checks.compared += 1;
-    let Some(person_name) = person_name(lib, &input.person, names)? else {
-        return Ok(());
+    *compared += 1;
+    let Some(person_name) =
+        resolve_person_name(lib, &input.person, profile, names, unreadable_profiles)
+    else {
+        return Ok(None);
     };
     let evidence: Vec<_> = self_stats
         .comparisons
         .iter()
         .map(|(print, _)| (&print.id, &print.vector_b64, &print.source))
         .collect();
-    let revision = alert_revision(input, below, &evidence, closer_person.as_ref())?;
+    let (base_revision, revision) =
+        alert_revisions(input, below, &evidence, closer_person.as_ref())?;
     let alert = IdentityAlert {
         decision: IdentityCheckDecision {
             meeting_id: input.meeting.clone(),
             speaker_id: input.speaker,
             person_id: input.person.clone(),
-            revision: revision.clone(),
+            revision,
         },
         person_name,
         meeting_title: input.title.clone(),
@@ -795,7 +922,44 @@ fn compare(
         reference_sample: self_stats.reference.source.clone(),
         closer_person,
     };
-    if profile.kept.get(&key(&input.meeting, input.speaker, model)) == Some(&revision) {
+    Ok(Some((alert, base_revision)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare(
+    lib: &Library,
+    input: &CheckEvidence,
+    profile: &Profile,
+    all_profiles: &BTreeMap<PersonId, Profile>,
+    names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
+    config: &Config,
+    refresh_legacy: Option<LegacyEvidenceRefresher<'_>>,
+    unreadable_meetings: &mut BTreeSet<MeetingId>,
+    checks: &mut IdentityChecks,
+) -> Result<()> {
+    let model = &config.profile.speaker_embedding;
+    let Some((alert, base_revision)) = evaluate_alert(
+        lib,
+        input,
+        profile,
+        all_profiles,
+        names,
+        unreadable_profiles,
+        config,
+        refresh_legacy,
+        &mut checks.compared,
+        unreadable_meetings,
+    )?
+    else {
+        return Ok(());
+    };
+    let closer_id = alert.closer_person.as_ref().map(|c| &c.person_id);
+    if profile
+        .kept
+        .get(&key(&input.meeting, input.speaker, model))
+        .is_some_and(|stored| stored.matches(&base_revision, closer_id))
+    {
         checks.kept.push(alert);
     } else {
         checks.alerts.push(alert);
@@ -813,9 +977,10 @@ fn evaluate_sample_outlier(
     all_profiles: &BTreeMap<PersonId, Profile>,
     rejected: &[PersonId],
     names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
     config: &Config,
     meeting_title: &mut impl FnMut(&MeetingId) -> Option<String>,
-) -> Result<Option<(SampleOutlier, bool)>> {
+) -> Result<Option<(SampleOutlier, String, bool)>> {
     let below = config.identity_checks.similarity_floor;
     let model = &config.profile.speaker_embedding;
     let sample_id = print.id.as_str();
@@ -840,13 +1005,16 @@ fn evaluate_sample_outlier(
         rejected,
         all_profiles,
         names,
+        unreadable_profiles,
         config,
         &independent,
-    )?;
+    );
     if !triggered {
         return Ok(None);
     }
-    let Some(person_name) = person_name(lib, person_id, names)? else {
+    let Some(person_name) =
+        resolve_person_name(lib, person_id, profile, names, unreadable_profiles)
+    else {
         return Ok(None);
     };
     let evidence: Vec<_> = self_stats
@@ -854,10 +1022,14 @@ fn evaluate_sample_outlier(
         .iter()
         .map(|(other, _)| (&other.id, &other.vector_b64, &other.source))
         .collect();
-    let revision =
-        sample_outlier_revision(person_id, print, below, &evidence, closer_person.as_ref())?;
+    let (base_revision, revision) =
+        sample_outlier_revisions(person_id, print, below, &evidence, closer_person.as_ref())?;
     let title = print.source.meeting_id.as_ref().and_then(meeting_title);
-    let is_kept = profile.kept.get(&sample_key(&print.id, model)) == Some(&revision);
+    let closer_id = closer_person.as_ref().map(|c| &c.person_id);
+    let is_kept = profile
+        .kept
+        .get(&sample_key(&print.id, model))
+        .is_some_and(|stored| stored.matches(&base_revision, closer_id));
     let outlier = SampleOutlier {
         person_id: person_id.clone(),
         person_name,
@@ -872,7 +1044,33 @@ fn evaluate_sample_outlier(
         reference_sample: self_stats.reference.source.clone(),
         closer_person,
     };
-    Ok(Some((outlier, is_kept)))
+    Ok(Some((outlier, base_revision, is_kept)))
+}
+
+/// Canonical speaker rejections applicable to a voiceprint sample from `meeting`.
+/// Matches on meeting ID, `speaker_namespace`, effective (group-resolved) confirmed
+/// speaker, and `person_id` — regardless of speech duration or centroid model.
+fn sample_rejections_in_meeting(
+    meeting: &Meeting,
+    person_id: &PersonId,
+    source: &VoiceprintSource,
+) -> Vec<PersonId> {
+    let Some(sid) = source.speaker_id else {
+        return Vec::new();
+    };
+    if source.meeting_id.as_ref() != Some(&meeting.id)
+        || meeting.speaker_namespace != source.speaker_namespace
+    {
+        return Vec::new();
+    }
+    let kept = super::effective_speaker(meeting, sid);
+    let Some(speaker) = meeting.speaker(kept) else {
+        return Vec::new();
+    };
+    if !is_confirmed(meeting, speaker) || speaker.person_id.as_ref() != Some(person_id) {
+        return Vec::new();
+    }
+    effective_rejections(meeting, kept)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -880,8 +1078,11 @@ fn collect_sample_outliers(
     lib: &Library,
     target_people: &[PersonId],
     all_profiles: &BTreeMap<PersonId, Profile>,
-    speaker_rejections: &BTreeMap<(MeetingId, SpeakerId), Vec<PersonId>>,
+    speaker_rejections: &BTreeMap<RejectionKey, Vec<PersonId>>,
+    fresh_rejections: Option<&BTreeSet<RejectionKey>>,
+    mut fallback_rejections: impl FnMut(&PersonId, &VoiceprintSource) -> Vec<PersonId>,
     names: &mut BTreeMap<PersonId, Option<String>>,
+    unreadable_profiles: &mut BTreeSet<PersonId>,
     config: &Config,
     mut meeting_title: impl FnMut(&MeetingId) -> Option<String>,
     checks: &mut IdentityChecks,
@@ -892,14 +1093,29 @@ fn collect_sample_outliers(
         };
         for &index in &profile.data.low_self_samples {
             let (print, vector) = &profile.data.samples[index];
-            let rejected: &[PersonId] = print
+            let owned_rejected;
+            let rejected: &[PersonId] = if let Some((mid, sid)) = print
                 .source
                 .meeting_id
                 .as_ref()
                 .zip(print.source.speaker_id)
-                .and_then(|(m, s)| speaker_rejections.get(&(m.clone(), s)))
-                .map_or(&[], Vec::as_slice);
-            if let Some((outlier, is_kept)) = evaluate_sample_outlier(
+            {
+                let rkey = (
+                    person_id.clone(),
+                    mid.clone(),
+                    print.source.speaker_namespace.clone(),
+                    sid,
+                );
+                if fresh_rejections.is_none_or(|fresh| fresh.contains(&rkey)) {
+                    speaker_rejections.get(&rkey).map_or(&[], Vec::as_slice)
+                } else {
+                    owned_rejected = fallback_rejections(person_id, &print.source);
+                    owned_rejected.as_slice()
+                }
+            } else {
+                &[]
+            };
+            if let Some((outlier, _base_revision, is_kept)) = evaluate_sample_outlier(
                 lib,
                 person_id,
                 print,
@@ -908,6 +1124,7 @@ fn collect_sample_outliers(
                 all_profiles,
                 rejected,
                 names,
+                unreadable_profiles,
                 config,
                 &mut meeting_title,
             )? {
@@ -1062,10 +1279,11 @@ fn group_checks(
 fn load_all_profiles(
     lib: &Library,
     model: &str,
-    below: f32,
+    below: Option<f32>,
     cached: bool,
+    load_kept_for_others: bool,
     preloaded: Option<(PersonId, Profile)>,
-) -> Result<(BTreeMap<PersonId, Profile>, usize)> {
+) -> Result<(BTreeMap<PersonId, Profile>, BTreeSet<PersonId>)> {
     let mut all = BTreeMap::new();
     let preloaded_id = preloaded.as_ref().map(|(id, _)| id.clone());
     if let Some((id, profile)) = preloaded
@@ -1073,15 +1291,15 @@ fn load_all_profiles(
     {
         all.insert(id, profile);
     }
-    let mut unreadable_profiles = 0;
+    let mut unreadable_profiles = BTreeSet::new();
     for id in active_person_ids(lib)? {
         if preloaded_id.as_ref() == Some(&id) {
             continue;
         }
         let loaded = if cached {
-            load_profile_cached(lib, &id, model, below)
+            load_profile_cached(lib, &id, model, below, load_kept_for_others)
         } else {
-            load_profile(lib, &id, model, below)
+            load_profile(lib, &id, model, below, load_kept_for_others)
         };
         match loaded {
             Ok(profile) => {
@@ -1091,7 +1309,7 @@ fn load_all_profiles(
             }
             Err(Error::NotFound(_)) => {}
             Err(_) => {
-                unreadable_profiles += 1;
+                unreadable_profiles.insert(id);
             }
         }
     }
@@ -1099,14 +1317,64 @@ fn load_all_profiles(
 }
 
 fn record_speaker_rejections(
-    map: &mut BTreeMap<(MeetingId, SpeakerId), Vec<PersonId>>,
+    map: &mut BTreeMap<RejectionKey, Vec<PersonId>>,
+    fresh: &mut BTreeSet<RejectionKey>,
     evidence: &CheckEvidence,
 ) {
-    if !evidence.rejected.is_empty() {
-        map.insert(
-            (evidence.meeting.clone(), evidence.speaker),
-            evidence.rejected.clone(),
+    if evidence.grouping_revision.is_none() {
+        return;
+    }
+    let members = evidence
+        .group
+        .iter()
+        .flat_map(|group| group.members.iter().copied());
+    for speaker_id in std::iter::once(evidence.speaker).chain(members) {
+        let key = (
+            evidence.person.clone(),
+            evidence.meeting.clone(),
+            evidence.namespace.clone(),
+            speaker_id,
         );
+        fresh.insert(key.clone());
+        if !evidence.rejected.is_empty() {
+            map.insert(key, evidence.rejected.clone());
+        }
+    }
+}
+
+fn record_meeting_speaker_rejections(
+    map: &mut BTreeMap<RejectionKey, Vec<PersonId>>,
+    meeting: &Meeting,
+    target_set: &BTreeSet<&PersonId>,
+) {
+    for speaker in &meeting.speakers {
+        if !is_confirmed(meeting, speaker) {
+            continue;
+        }
+        let Some(person) = speaker.person_id.as_ref() else {
+            continue;
+        };
+        if !target_set.contains(person) {
+            continue;
+        }
+        let rejected = effective_rejections(meeting, speaker.id);
+        if rejected.is_empty() {
+            continue;
+        }
+        let members = super::group_of(meeting, speaker.id)
+            .into_iter()
+            .flat_map(|group| group.members.iter().copied());
+        for speaker_id in std::iter::once(speaker.id).chain(members) {
+            map.insert(
+                (
+                    person.clone(),
+                    meeting.id.clone(),
+                    meeting.speaker_namespace.clone(),
+                    speaker_id,
+                ),
+                rejected.clone(),
+            );
+        }
     }
 }
 
@@ -1123,8 +1391,9 @@ fn run_indexed_checks(
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
     let preloaded = if let Some(id) = only_person {
-        let _ = lib.load_person(id)?;
-        let profile = load_profile_cached(lib, id, model, below)?;
+        let name = super::review_voice_files::read_person_name(lib, id)?;
+        let mut profile = load_profile_cached(lib, id, model, Some(below), true)?;
+        profile.name = Some(name);
         if profile.data.samples.is_empty() {
             return Ok(IdentityChecks::default());
         }
@@ -1132,36 +1401,56 @@ fn run_indexed_checks(
     } else {
         None
     };
-    let (all_profiles, unreadable_profiles) =
-        load_all_profiles(lib, model, below, true, preloaded)?;
+    let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
+        lib,
+        model,
+        only_person.is_none().then_some(below),
+        true,
+        only_person.is_none(),
+        preloaded,
+    )?;
     let mut names = BTreeMap::new();
     let mut checks = IdentityChecks {
-        unreadable_profiles,
+        unreadable_profiles: unreadable_profile_ids.len(),
         ..IdentityChecks::default()
     };
     if all_profiles.is_empty() {
         return Ok(checks);
     }
+    let mut unreadable_meeting_ids = BTreeSet::new();
+    let mut pending_titles: BTreeMap<MeetingId, Option<String>> = BTreeMap::new();
     let mut inputs = match only_person {
         Some(id) => index.identity_check_evidence_for_person(id, pending)?,
         None => index.identity_check_evidence(pending)?,
     };
     for id in pending {
         match files.find(id) {
-            Ok((_, meeting)) => inputs.extend(
-                meeting
-                    .speakers
-                    .iter()
-                    .filter_map(|speaker| CheckEvidence::of(meeting, speaker))
-                    .filter(|ev| only_person.is_none_or(|p| &ev.person == p)),
-            ),
+            Ok((_, meeting)) => {
+                pending_titles.insert(id.clone(), meeting.title.clone());
+                inputs.extend(
+                    meeting
+                        .speakers
+                        .iter()
+                        .filter_map(|speaker| CheckEvidence::of(meeting, speaker))
+                        .filter(|ev| only_person.is_none_or(|p| &ev.person == p)),
+                );
+            }
             Err(Error::NotFound(_)) => {}
-            Err(_) => checks.unreadable_meetings += 1,
+            Err(_) => {
+                unreadable_meeting_ids.insert(id.clone());
+            }
         }
     }
     let mut speaker_rejections = BTreeMap::new();
-    for evidence in inputs.into_iter().filter(|input| input.matches(config)) {
-        record_speaker_rejections(&mut speaker_rejections, &evidence);
+    let mut fresh_rejections = BTreeSet::new();
+    for evidence in inputs {
+        // Record effective speaker+group rejections before filtering by
+        // `matches(config)` so short speakers or other-model centroids still
+        // pass their rejections to sample-outlier comparisons.
+        record_speaker_rejections(&mut speaker_rejections, &mut fresh_rejections, &evidence);
+        if !evidence.matches(config) {
+            continue;
+        }
         if let Some(profile) = all_profiles.get(&evidence.person) {
             let before_alerts = checks.alerts.len();
             let before_kept = checks.kept.len();
@@ -1180,8 +1469,10 @@ fn run_indexed_checks(
                 profile,
                 &all_profiles,
                 &mut names,
+                &mut unreadable_profile_ids,
                 config,
                 Some(&mut legacy_refresh),
+                &mut unreadable_meeting_ids,
                 &mut checks,
             )?;
             if include_clips {
@@ -1200,7 +1491,11 @@ fn run_indexed_checks(
                     && current.namespace == evidence.namespace
                     && current.centroid == evidence.centroid
                 {
-                    record_speaker_rejections(&mut speaker_rejections, &current);
+                    record_speaker_rejections(
+                        &mut speaker_rejections,
+                        &mut fresh_rejections,
+                        &current,
+                    );
                     alert.occurrence_sample = occurrence_sample(meeting, speaker);
                 }
             }
@@ -1210,29 +1505,52 @@ fn run_indexed_checks(
         Some(id) => vec![id.clone()],
         None => all_profiles.keys().cloned().collect(),
     };
+    let mut sample_fallback_rejections = |person_id: &PersonId, source: &VoiceprintSource| {
+        let Some(mid) = source.meeting_id.as_ref() else {
+            return Vec::new();
+        };
+        match files.find(mid) {
+            Ok((_, meeting)) => sample_rejections_in_meeting(meeting, person_id, source),
+            Err(Error::NotFound(_)) => Vec::new(),
+            Err(_) => {
+                unreadable_meeting_ids.insert(mid.clone());
+                Vec::new()
+            }
+        }
+    };
+    let mut cached_titles: BTreeMap<MeetingId, Option<String>> = BTreeMap::new();
+    let mut title_of = |id: &MeetingId| {
+        if !include_clips {
+            return None;
+        }
+        if let Some(cached) = cached_titles.get(id) {
+            return cached.clone();
+        }
+        let title = if pending.contains(id) {
+            pending_titles.get(id).cloned().flatten()
+        } else if let Ok(title) = index.meeting_title(id) {
+            title
+        } else {
+            lib.load_meeting(id).ok().and_then(|meeting| meeting.title)
+        };
+        cached_titles.insert(id.clone(), title.clone());
+        title
+    };
     collect_sample_outliers(
         lib,
         &target_people,
         &all_profiles,
         &speaker_rejections,
+        Some(&fresh_rejections),
+        &mut sample_fallback_rejections,
         &mut names,
+        &mut unreadable_profile_ids,
         config,
-        |id| {
-            if !include_clips {
-                return None;
-            }
-            if !pending.contains(id)
-                && let Ok(title) = index.meeting_title(id)
-            {
-                return title;
-            }
-            files
-                .find(id)
-                .ok()
-                .and_then(|(_, meeting)| meeting.title.clone())
-        },
+        &mut title_of,
         &mut checks,
     )?;
+    checks.unreadable_meetings = unreadable_meeting_ids.len();
+    checks.unreadable_profiles = unreadable_profile_ids.len();
     finish_checks(&mut checks);
     Ok(checks)
 }
@@ -1259,8 +1577,8 @@ pub fn identity_checks_for_person_indexed(
 ) -> Result<IdentityChecks> {
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
-    let _ = lib.load_person(person)?;
-    let profile = load_profile_cached(lib, person, model, below)?;
+    let _ = super::review_voice_files::read_person_name(lib, person)?;
+    let profile = load_profile_cached(lib, person, model, Some(below), true)?;
     if profile.data.samples.is_empty() {
         return Ok(IdentityChecks::default());
     }
@@ -1320,7 +1638,7 @@ pub fn identity_checks(
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
     let preloaded = if let Some(id) = person {
-        let profile = load_profile(lib, id, model, below)?;
+        let profile = load_profile(lib, id, model, Some(below), true)?;
         if profile.data.samples.is_empty() {
             return Ok(IdentityChecks::default());
         }
@@ -1328,8 +1646,14 @@ pub fn identity_checks(
     } else {
         None
     };
-    let (all_profiles, unreadable_profiles) =
-        load_all_profiles(lib, model, below, false, preloaded)?;
+    let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
+        lib,
+        model,
+        person.is_none().then_some(below),
+        false,
+        person.is_none(),
+        preloaded,
+    )?;
     let mut names = BTreeMap::new();
     let target_people: Vec<PersonId> = match person {
         Some(id) => all_profiles
@@ -1341,7 +1665,7 @@ pub fn identity_checks(
     };
     let target_set: BTreeSet<&PersonId> = target_people.iter().collect();
     let mut checks = IdentityChecks {
-        unreadable_profiles,
+        unreadable_profiles: unreadable_profile_ids.len(),
         ..IdentityChecks::default()
     };
     if target_people.is_empty() {
@@ -1349,18 +1673,19 @@ pub fn identity_checks(
     }
     let mut meeting_titles: BTreeMap<MeetingId, Option<String>> = BTreeMap::new();
     let mut speaker_rejections = BTreeMap::new();
+    let mut unreadable_meeting_ids = BTreeSet::new();
     for dir in lib.list_meeting_dirs()? {
         let Ok(meeting) = lib.load_meeting_at(&dir) else {
             checks.unreadable_meetings += 1;
             continue;
         };
         meeting_titles.insert(meeting.id.clone(), meeting.title.clone());
+        record_meeting_speaker_rejections(&mut speaker_rejections, &meeting, &target_set);
         for speaker in &meeting.speakers {
             if let Some(input) = CheckEvidence::of(&meeting, speaker)
                 && target_set.contains(&input.person)
                 && let Some(profile) = all_profiles.get(&input.person)
             {
-                record_speaker_rejections(&mut speaker_rejections, &input);
                 let before_alerts = checks.alerts.len();
                 let before_kept = checks.kept.len();
                 compare(
@@ -1369,8 +1694,10 @@ pub fn identity_checks(
                     profile,
                     &all_profiles,
                     &mut names,
+                    &mut unreadable_profile_ids,
                     config,
                     None,
+                    &mut unreadable_meeting_ids,
                     &mut checks,
                 )?;
                 if let Some(alert) = checks.alerts.get_mut(before_alerts) {
@@ -1381,16 +1708,21 @@ pub fn identity_checks(
             }
         }
     }
+    checks.unreadable_meetings += unreadable_meeting_ids.len();
     collect_sample_outliers(
         lib,
         &target_people,
         &all_profiles,
         &speaker_rejections,
+        None,
+        |_, _| Vec::new(),
         &mut names,
+        &mut unreadable_profile_ids,
         config,
         |id| meeting_titles.get(id).cloned().flatten(),
         &mut checks,
     )?;
+    checks.unreadable_profiles = unreadable_profile_ids.len();
     finish_checks(&mut checks);
     Ok(checks)
 }
@@ -1406,62 +1738,65 @@ pub fn keep_identification(
     super::check_profile_write(&lib, &decision.person_id)?;
     let meeting = lib.load_meeting(&decision.meeting_id)?;
     let model = &config.profile.speaker_embedding;
-    let below = config.identity_checks.similarity_floor;
-    let profile = load_profile(&lib, &decision.person_id, model, below)?;
+    let profile = load_profile(&lib, &decision.person_id, model, None, true)?;
     let mut kept_map = (*profile.kept).clone();
     let key = key(&decision.meeting_id, decision.speaker_id, model);
     let kept = kept_map.remove(&key);
-    let profile_without_key = Profile {
-        data: Arc::clone(&profile.data),
-        kept: Arc::new(kept_map.clone()),
-    };
-    let (all_profiles, _) = load_all_profiles(
+    let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
         &lib,
         model,
-        below,
+        None,
+        true,
         false,
         Some((
             decision.person_id.clone(),
             Profile {
+                name: profile.name.clone(),
                 data: Arc::clone(&profile.data),
                 kept: Arc::clone(&profile.kept),
             },
         )),
     )?;
     let mut names = BTreeMap::new();
-    let mut checks = IdentityChecks::default();
-    if let Some(input) = meeting
+    let mut compared = 0;
+    let mut unreadable_meetings = BTreeSet::new();
+    let evaluated = meeting
         .speaker(decision.speaker_id)
         .and_then(|speaker| CheckEvidence::of(&meeting, speaker))
         .filter(|input| input.person == decision.person_id)
-    {
-        compare(
-            &lib,
-            &input,
-            &profile_without_key,
-            &all_profiles,
-            &mut names,
-            config,
-            None,
-            &mut checks,
-        )?;
-    }
-    if !checks
-        .alerts
-        .iter()
-        .any(|alert| alert.decision == *decision)
-    {
+        .map(|input| {
+            evaluate_alert(
+                &lib,
+                &input,
+                &profile,
+                &all_profiles,
+                &mut names,
+                &mut unreadable_profile_ids,
+                config,
+                None,
+                &mut compared,
+                &mut unreadable_meetings,
+            )
+        })
+        .transpose()?
+        .flatten();
+    let Some((alert, base_revision)) = evaluated.filter(|(alert, _)| alert.decision == *decision)
+    else {
         return Err(Error::InvalidInput(
             "The identification or its voice evidence changed. Check it again.".into(),
         ));
-    }
-    if kept.as_ref() == Some(&decision.revision) {
+    };
+    let next_kept = KeptValue::from_parts(
+        base_revision,
+        alert.closer_person.map(|closer| closer.person_id),
+    );
+    if kept.as_ref() == Some(&next_kept) {
         return Ok(());
     }
     if let Some(edit) = &mut tx.review_edit {
         edit.person(&lib, &decision.person_id)?;
     }
-    kept_map.insert(key, decision.revision.clone());
+    kept_map.insert(key, next_kept);
     write_kept(tx, &decision.person_id, &kept_map)
 }
 
@@ -1476,7 +1811,7 @@ pub fn keep_sample_outlier(
     super::check_profile_write(&lib, &decision.person_id)?;
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
-    let profile = load_profile(&lib, &decision.person_id, model, below)?;
+    let profile = load_profile(&lib, &decision.person_id, model, Some(below), true)?;
     let Some((print, vector)) = profile
         .data
         .samples
@@ -1491,17 +1826,20 @@ pub fn keep_sample_outlier(
     let skey = sample_key(&decision.sample_id, model);
     let previous_kept = kept_map.remove(&skey);
     let profile_without_key = Profile {
+        name: profile.name.clone(),
         data: Arc::clone(&profile.data),
         kept: Arc::new(kept_map.clone()),
     };
-    let (all_profiles, _) = load_all_profiles(
+    let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
         &lib,
         model,
-        below,
+        None,
+        true,
         false,
         Some((
             decision.person_id.clone(),
             Profile {
+                name: profile.name.clone(),
                 data: Arc::clone(&profile.data),
                 kept: Arc::clone(&profile.kept),
             },
@@ -1511,14 +1849,8 @@ pub fn keep_sample_outlier(
         .source
         .meeting_id
         .as_ref()
-        .zip(print.source.speaker_id)
-        .and_then(|(mid, sid)| {
-            let meeting = lib.load_meeting(mid).ok()?;
-            let speaker = meeting.speaker(sid)?;
-            CheckEvidence::of(&meeting, speaker)
-                .filter(|ev| ev.person == decision.person_id)
-                .map(|ev| ev.rejected)
-        })
+        .and_then(|mid| lib.load_meeting(mid).ok())
+        .map(|meeting| sample_rejections_in_meeting(&meeting, &decision.person_id, &print.source))
         .unwrap_or_default();
     let mut names = BTreeMap::new();
     let current = evaluate_sample_outlier(
@@ -1530,21 +1862,28 @@ pub fn keep_sample_outlier(
         &all_profiles,
         &rejected,
         &mut names,
+        &mut unreadable_profile_ids,
         config,
         &mut |_| None,
     )?;
-    if !current.is_some_and(|(outlier, _)| outlier.revision == decision.revision) {
+    let Some((outlier, base_revision, _)) =
+        current.filter(|(outlier, _, _)| outlier.revision == decision.revision)
+    else {
         return Err(Error::InvalidInput(
             "The voice sample or its evidence changed. Check it again.".into(),
         ));
-    }
-    if previous_kept.as_ref() == Some(&decision.revision) {
+    };
+    let next_kept = KeptValue::from_parts(
+        base_revision,
+        outlier.closer_person.map(|closer| closer.person_id),
+    );
+    if previous_kept.as_ref() == Some(&next_kept) {
         return Ok(());
     }
     if let Some(edit) = &mut tx.review_edit {
         edit.person(&lib, &decision.person_id)?;
     }
-    kept_map.insert(skey, decision.revision.clone());
+    kept_map.insert(skey, next_kept);
     write_kept(tx, &decision.person_id, &kept_map)
 }
 
@@ -1569,8 +1908,12 @@ pub fn reopen_identification(
             kept.remove(&key(meeting_id, speaker_id, model));
         }
         (None, None) => {
-            let suffix = format!("/{model}");
-            kept.retain(|k, _| !k.ends_with(&suffix));
+            kept.retain(|k, _| {
+                let key_model = parse_sample_key(k)
+                    .map(|(_, m)| m)
+                    .or_else(|| parse_alert_key(k).map(|(_, _, m)| m));
+                key_model != Some(model)
+            });
         }
         _ => {
             return Err(Error::InvalidInput(
@@ -1676,7 +2019,7 @@ pub fn remove_voice_sample(
     super::check_profile_write(&lib, person_id)?;
     let _ = lib.load_person(person_id)?;
     let mut vps = lib.load_voiceprints(person_id)?;
-    validate_voiceprints_owner(person_id, &vps)?;
+    super::validate_voiceprints_owner(person_id, &vps)?;
     let Some(pos) = vps.embeddings.iter().position(|e| e.id == sample_id) else {
         return Err(Error::NotFound(format!("voice sample {sample_id}")));
     };
@@ -1692,15 +2035,16 @@ pub fn remove_voice_sample(
         )));
     }
     let removed = vps.embeddings.remove(pos);
-    let mut kept = read_kept(&lib, person_id)?;
     let sample_ids = BTreeSet::from([removed.id.clone()]);
-    let kept_before = kept.len();
-    kept.retain(|k, _| !sample_key_matches(k, &sample_ids));
-    let kept_changed = kept.len() != kept_before;
+    let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|mut kept| {
+        let before = kept.len();
+        kept.retain(|k, _| !sample_key_matches(k, &sample_ids));
+        (kept.len() != before).then_some(kept)
+    });
 
     let learning = learning::request(tx, &removed.model, removed.source.meeting_id.as_ref())?;
     tx.save_voiceprints(&vps)?;
-    if kept_changed {
+    if let Some(kept) = updated_kept {
         write_kept(tx, person_id, &kept)?;
     }
     Ok(RemoveSampleOutcome {

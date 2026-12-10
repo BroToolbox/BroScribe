@@ -740,7 +740,7 @@ impl Index {
     }
 
     /// Known meetings whose canonical writes still need index repair.
-    pub(crate) fn pending_review_meetings(lib_root: &Path) -> Result<BTreeSet<MeetingId>> {
+    pub fn pending_review_meetings(lib_root: &Path) -> Result<BTreeSet<MeetingId>> {
         Ok(read_pending(lib_root)?.meetings)
     }
 

@@ -51,7 +51,11 @@ struct IdentityWriteOutcome {
 impl ReviewView {
     pub(super) fn has_actionable_identity_checks(&self) -> bool {
         match self.identity_checks.as_ref() {
-            Some(Ok(checks)) => !checks.groups.is_empty() || checks.unreadable_meetings > 0,
+            Some(Ok(checks)) => {
+                !checks.groups.is_empty()
+                    || checks.unreadable_meetings > 0
+                    || checks.unreadable_profiles > 0
+            }
             Some(Err(_)) => true,
             None => false,
         }

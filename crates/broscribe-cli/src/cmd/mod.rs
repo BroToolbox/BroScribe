@@ -236,9 +236,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 all,
                 spec_stdin,
             ),
-            Some(PeopleCmd::RemoveSample { person, sample }) => {
-                identity_checks::remove_sample(ctx, &person, &sample)
-            }
+            Some(PeopleCmd::RemoveSample {
+                person,
+                sample,
+                dry_run,
+                yes,
+            }) => identity_checks::remove_sample(ctx, &person, &sample, dry_run || !yes),
             Some(PeopleCmd::Review) => identity_review::review(ctx),
             Some(PeopleCmd::Identify { .. }) => {
                 identity_review::identify(ctx, read_stdin("people identify")?)
