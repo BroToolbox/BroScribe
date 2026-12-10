@@ -4,7 +4,7 @@
 #
 #   scripts/docker-linux-test.sh                 build + test the workspace
 #   scripts/docker-linux-test.sh --amd64          Ubuntu 24.04 x64 baseline
-#   scripts/docker-linux-test.sh -p broscribe-platform-linux   only these packages
+#   scripts/docker-linux-test.sh -p broscribe-platform-linux   package selectors only
 #
 # Steps: install the native build dependencies and fetch/verify the
 # selected sherpa-onnx libraries as root, then drop to an unprivileged
@@ -139,8 +139,8 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
 cargo test --locked --no-fail-fast ${packages}
-selected_packages="$(cargo tree --locked --depth 0 ${packages})"
-if grep -E '^broscribe-app v' >/dev/null <<<"$selected_packages"; then
+selected_packages="\$(cargo tree --locked --depth 0 ${packages})"
+if grep -E '^broscribe-app v' >/dev/null <<<"\$selected_packages"; then
   # broscribe-app sets test = false on its bin and has no integration tests, so
   # cargo test alone does not link the shipping GUI executable.
   cargo build --locked -p broscribe-app --bin broscribe-app
