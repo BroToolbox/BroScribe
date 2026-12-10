@@ -570,9 +570,12 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
 /// protective stop.
 #[test]
 fn low_disk_warns_once_before_the_protective_stop() {
-    /// Start-up and two checks in the warning band, then below the stop.
+    /// Start-up and two post-admission checks in the warning band, then below the stop.
     #[derive(Default)]
-    struct Filling(AtomicUsize);
+    struct Filling {
+        admitted: AtomicBool,
+        post_admission_checks: AtomicUsize,
+    }
     impl broscribe_platform::SystemInfo for Filling {
         fn chip(&self) -> String {
             String::new()
@@ -581,11 +584,16 @@ fn low_disk_warns_once_before_the_protective_stop() {
             0
         }
         fn free_disk_bytes(&self, _: &std::path::Path) -> Result<u64> {
-            Ok(if self.0.fetch_add(1, Ordering::AcqRel) < 3 {
-                800 << 20
-            } else {
-                1
-            })
+            if !self.admitted.load(Ordering::Acquire) {
+                return Ok(800 << 20);
+            }
+            Ok(
+                if self.post_admission_checks.fetch_add(1, Ordering::AcqRel) < 2 {
+                    800 << 20
+                } else {
+                    1
+                },
+            )
         }
         fn cpu_cores(&self) -> usize {
             1
@@ -593,10 +601,11 @@ fn low_disk_warns_once_before_the_protective_stop() {
     }
     let root = tempfile::tempdir().unwrap();
     let preview = Arc::new(Preview::default());
+    let filling = Arc::new(Filling::default());
     let session = Recorder::new(
         Arc::new(Source::default()),
         Arc::new(Source::default()),
-        Arc::new(Filling::default()),
+        filling.clone(),
         Arc::new(FakeProcessPriority::default()),
     )
     .with_timings(fast_timings())
@@ -608,6 +617,7 @@ fn low_disk_warns_once_before_the_protective_stop() {
         },
     )
     .unwrap();
+    filling.admitted.store(true, Ordering::Release);
     wait_until("the protective stop", || {
         preview
             .notices

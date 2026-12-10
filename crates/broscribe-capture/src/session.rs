@@ -2250,9 +2250,21 @@ mod tests {
         let (mic, system) = (Arc::new(Flaky::default()), Arc::new(Flaky::default()));
         let disk = Disk::new(100 * GIB);
         let (session, watched) = watch(root.path(), &mic, &system, &disk);
-        wait_until("the first disk measurement", || {
-            watched.last_seen(disk_is(DiskLevel::Ok, 100 * GIB))
+        let expected_headroom = DiskGuard::default()
+            .check(100 * GIB, journal_bytes_per_second(&[16_000, 16_000]))
+            .headroom_s;
+        wait_until("the first post-admission disk measurement", || {
+            watched.last_seen(|health| {
+                health.disk.is_some_and(|disk| {
+                    disk.level == DiskLevel::Ok
+                        && disk.free_bytes == 100 * GIB
+                        && disk.headroom_s == expected_headroom
+                })
+            })
         });
+        // Flush the writer loop iteration that produced the settled measurement
+        // before asserting that subsequent unchanged checks announce nothing.
+        disk.checked();
         let announced = watched.seen().len();
         disk.checked();
         assert_eq!(watched.seen().len(), announced, "nothing changed");
