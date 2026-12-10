@@ -2769,12 +2769,32 @@ impl MeetingView {
         }
         self.load_error = None;
         self.meeting_not_found = false;
-        if self
+        if let Some(session) = self
             .naming
             .as_ref()
-            .is_some_and(|n| !naming_still_valid(n, &data))
+            .filter(|n| !naming_still_valid(n, &data))
         {
+            // A card's picker closed by a change made elsewhere says so and
+            // gives focus back to its opener, or to Needs review without one.
+            let card = session.conflict_revision.as_ref().and(session.speaker());
+            if card.is_some() {
+                session.popover.dismiss(window, cx);
+            }
             self.end_naming(cx);
+            if let Some(speaker) = card {
+                // A refused write already said why; keep its words.
+                let target = EditTarget::Speaker(speaker);
+                if !matches!(self.edit_status.get(&target), Some(Notice::Error(_))) {
+                    self.edit_status.insert(
+                        target,
+                        Notice::Error("The voice changed. Choose again.".into()),
+                    );
+                }
+                self.voice_review_edit = Some(speaker);
+                if !voice_review_rows(&data).any(|(row, _)| row.id == speaker) {
+                    self.review_focus.focus(window, cx);
+                }
+            }
         }
         // Every reload recomputes the closest voices from the speaker as read now.
         if let Some(session) = &self.naming {
@@ -9869,6 +9889,12 @@ mod tests {
             player_state(&app, visual),
             PlayerState::Playing { position_s: 5. }
         );
+        // An unrelated reload keeps the card, its line and its playback.
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.samples.is_playing(&voice_review_line_key(sid(1))))
+        });
         visual.executor().advance_clock(Duration::from_secs(14));
         visual.run_until_parked();
         assert!(app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
@@ -10050,6 +10076,16 @@ mod tests {
         view.read_with(visual, |view, _| {
             assert!(view.voice_review_focus.contains_key(&sid(1)));
             assert!(view.picker().is_none());
+        });
+        // The card says why its picker closed and gives focus back to it.
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.name == "The voice changed. Choose again.")
+        );
+        view.update_in(visual, |view, window, _| {
+            assert!(view.voice_review_focus[&sid(1)].naming.is_focused(window));
         });
     }
 

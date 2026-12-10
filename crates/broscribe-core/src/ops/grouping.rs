@@ -523,9 +523,7 @@ pub fn check_speaker_revision(meeting: &Meeting, speaker: SpeakerId, expected: &
     }
     Err(Error::Service {
         code: "speaker_changed",
-        message:
-            "The speaker or suggestion changed. Read the meeting again before naming the speaker."
-                .into(),
+        message: "The speaker or suggestion changed. Read the meeting again, then decide.".into(),
     })
 }
 
