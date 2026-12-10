@@ -83,16 +83,17 @@ fn rank_samples((a, b): (f64, f64), (c, d): (f64, f64)) -> std::cmp::Ordering {
 /// worth playing to recognise the voice, best first: the shown speaker's
 /// segments (every group member's included) minus lines a line correction
 /// attributes to someone else, each capped to [`MAX_SAMPLE_S`] from its
-/// start; capped lines that other shown speakers overlap (any track: the
-/// tracks play mixed) by more than 30 % are left out unless that leaves
-/// none. Longest first (ties: earlier), at most [`MAX_SAMPLES`]. Length
-/// only ranks: a speaker with only short lines still gets them. Without a
-/// transcript, use saved clean diarization ranges as clips with empty text.
+/// start; capped lines that other speech, including unassigned speech,
+/// overlaps by more than 30 % are left out unless that leaves none. The
+/// tracks play mixed, so overlap on any track counts. Longest first (ties:
+/// earlier), at most [`MAX_SAMPLES`]. Length only ranks: a speaker with
+/// only short lines still gets them. Without a transcript, use saved clean
+/// diarization ranges as clips with empty text.
 pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
     voice_lines(meeting, shown, false)
 }
 
-/// [`sample_clips`] without falling back to overlapped lines.
+/// [`sample_clips`] without falling back to overlapped lines or diarization ranges.
 pub(super) fn clean_sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
     voice_lines(meeting, shown, true)
 }
@@ -103,6 +104,9 @@ fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<Sam
         return Vec::new();
     };
     if first_speaker_segment(meeting, shown).is_none() {
+        if clean_only {
+            return Vec::new();
+        }
         let mut ranges: Vec<_> = diarized_sample_ranges(meeting, shown).collect();
         ranges.sort_by(|&a, &b| rank_samples(a, b));
         ranges.dedup();
@@ -131,7 +135,7 @@ fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<Sam
     let others: Vec<(f64, f64)> = meeting
         .segments
         .iter()
-        .filter(|s| shown_of(s).is_some_and(|id| id != shown))
+        .filter(|s| shown_of(s) != Some(shown))
         .map(|s| (s.start, s.end))
         .collect();
     let clear: Vec<&Segment> = own

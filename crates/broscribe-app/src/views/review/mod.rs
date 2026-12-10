@@ -614,7 +614,7 @@ struct NamingSession {
     generation: u64,
     picker: Entity<PersonPicker>,
     popover: Option<crate::ui::naming_popover::NamingPopover>,
-    reference_request: (u64, Vec<PersonId>, Vec<MeetingId>),
+    reference_request: (u64, u64, Vec<PersonId>, Vec<MeetingId>),
     reference_voices: HashMap<PersonId, ops::Clip>,
     reference_labels: std::collections::BTreeMap<PersonId, String>,
     reference_load: Option<gpui::Task<()>>,

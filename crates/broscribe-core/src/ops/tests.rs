@@ -1824,17 +1824,31 @@ fn known_voice(tmp: &TempDir, lib: &Library, exclude: &[&str]) -> Option<(String
 
 #[test]
 fn reference_clip_plays_a_clean_line_of_another_meeting_newest_first() {
-    let (tmp, lib) = known_voice_library(vec![
-        // Bruno talks over most of Ana's long line from the other track.
-        ana_and_bruno(MB, 10, &[(0.0, 10.0), (20.0, 24.0)], &[(2.0, 8.0)]),
-        ana_and_bruno(MA, 12, &[(30.0, 33.0)], &[]),
-    ]);
+    let mut older = ana_and_bruno(MB, 10, &[(0.0, 10.0), (20.0, 24.0)], &[(2.0, 8.0)]);
+    // Overlapping voices on the system track have no assigned speaker.
+    older.segments[1].speaker = None;
+    older.segments[1].speech_overlap = vec![[2.0, 8.0]];
+    let samples = sample_clips(&older, sid(1));
+    let (tmp, lib) = known_voice_library(vec![older, ana_and_bruno(MA, 12, &[(30.0, 33.0)], &[])]);
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 30.0, 33.0)));
     assert_eq!(
         known_voice(&tmp, &lib, &[MA]),
         Some((MB.into(), 20.0, 24.0))
     );
     assert_eq!(known_voice(&tmp, &lib, &[MA, MB]), None);
+    assert_eq!((samples[0].start, samples[0].end), (20.0, 24.0));
+}
+
+#[test]
+fn reference_clip_skips_saved_ranges_without_a_transcript_line() {
+    let mut newer = ana_and_bruno(MA, 12, &[], &[(2.0, 8.0)]);
+    let mut centroid = Centroid::new(MODEL, &basis(0), 1);
+    centroid.ranges = vec![[0.0, 10.0]];
+    newer.speakers[0].centroid = Some(centroid);
+    let samples = sample_clips(&newer, sid(1));
+    let (tmp, lib) = known_voice_library(vec![newer, ana_and_bruno(MB, 10, &[(20.0, 24.0)], &[])]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
+    assert_eq!((samples[0].start, samples[0].end), (0.0, 10.0));
 }
 
 #[test]

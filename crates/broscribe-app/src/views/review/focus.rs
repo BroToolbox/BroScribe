@@ -524,29 +524,29 @@ impl ReviewView {
             return;
         };
         let state = self.state.read(cx);
-        let revision = state.people_revision();
-        let request = (revision, people, excluded);
+        let people_revision = state.people_revision();
+        let request = (people_revision, state.meetings_revision(), people, excluded);
         if naming.reference_request == request {
             return;
         }
-        let reload_all =
-            naming.reference_request.0 != revision || naming.reference_request.2 != request.2;
+        let reload_all = naming.reference_request.0 != people_revision
+            || naming.reference_request.3 != request.3;
         let stop = self
             .playback
             .active()
             .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
             .is_some_and(|active| {
-                reload_all || !request.1.iter().any(|person| person.as_str() == active)
+                reload_all || !request.2.iter().any(|person| person.as_str() == active)
             });
         if reload_all {
             naming.reference_voices.clear();
         } else {
             naming
                 .reference_voices
-                .retain(|person, _| request.1.contains(person));
+                .retain(|person, _| request.2.contains(person));
         }
-        let people = request.1.clone();
-        let excluded = request.2.clone();
+        let people = request.2.clone();
+        let excluded = request.3.clone();
         naming.reference_request = request;
         naming.reference_labels.clear();
         if people.is_empty() {
@@ -565,7 +565,7 @@ impl ReviewView {
                     .filter_map(|person| lib.load_person(person).ok()),
             );
             let labels = ops::identity_conflict_labels(&people, &profiles);
-            let voices = people
+            let voices: HashMap<_, _> = people
                 .into_iter()
                 .filter_map(|person| {
                     let clip = ops::reference_clip(&lib, &cache_dir, &person, &excluded)?;
@@ -578,8 +578,20 @@ impl ReviewView {
             let (labels, voices) = task.await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(naming) = &mut view.naming {
+                    // A meeting refresh can leave the playing clip unchanged.
+                    let stop = view
+                        .playback
+                        .active()
+                        .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
+                        .and_then(|person| PersonId::parse(person).ok())
+                        .is_some_and(|person| {
+                            naming.reference_voices.get(&person) != voices.get(&person)
+                        });
                     naming.reference_labels = labels;
                     naming.reference_voices = voices;
+                    if stop {
+                        view.stop_focus_reference(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -1316,6 +1328,76 @@ mod tests {
             assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
             press(visual, "enter");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(s.jose)));
+        }
+
+        #[gpui::test]
+        fn identify_refreshes_a_known_voice_when_its_recording_is_removed(cx: &mut TestAppContext) {
+            use crate::ui::kit::dialog_gate::click;
+            use broscribe_core::schema::{Meeting, Source};
+            use broscribe_platform::{PlayerState, fakes::FakeAudioPlayer};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, s) = fixtures::state(cx, dir.path());
+            let mut reviewed = lib.load_meeting(&s.meeting).unwrap();
+            let mut speaker = reviewed.speakers[0].clone();
+            speaker.assignment = Assignment::Confirmed;
+            speaker.person_id = Some(s.jose.clone());
+            fixtures::set_voice(&mut reviewed, 1, &fixtures::voice(1.0));
+            lib.write(|tx| tx.save_meeting(&reviewed)).unwrap();
+            fixtures::enroll(&lib, &s.jose, &fixtures::voice(1.0));
+            let source = |days, start| {
+                let mut meeting = Meeting::new(
+                    MeetingId::random(),
+                    Source::Import,
+                    reviewed.started_at + chrono::TimeDelta::days(days),
+                );
+                meeting.duration_s = 60.0;
+                meeting.speakers = vec![speaker.clone()];
+                let mut line = reviewed.segments[0].clone();
+                line.start = start;
+                line.end = start + 3.0;
+                meeting.segments = vec![line];
+                lib.write(|tx| {
+                    tx.create_meeting_dir(&meeting)?;
+                    tx.save_meeting(&meeting)
+                })
+                .unwrap();
+                crate::views::retention_fixtures::due_recording(&lib, &meeting.id)
+            };
+            let older = source(1, 10.0);
+            let newer = source(2, 20.0);
+            let report_change = |audio, visual: &mut VisualTestContext| {
+                let changes = crate::watch::LibraryPaths::new(lib.root()).classify(&[audio]);
+                assert!(changes.affects_meetings());
+                assert!(!changes.affects_people());
+                app.update(visual, |state, cx| state.library_changed(&changes, cx));
+                visual.run_until_parked();
+            };
+
+            app.update(cx, |state, cx| {
+                state.set_player(Box::new(FakeAudioPlayer::new(60.0)));
+                state.open_identify(None, cx);
+            });
+            let (_, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+                cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+            });
+            visual.run_until_parked();
+            let play = format!("identify-reference/{}", s.jose);
+            let player = |cx: &mut VisualTestContext| {
+                app.update(cx, |state, _| state.player_mut().unwrap().poll())
+            };
+            click(visual, &play, Role::Button);
+            assert_eq!(player(visual), PlayerState::Playing { position_s: 20.0 });
+            report_change(older, visual);
+            assert_eq!(player(visual), PlayerState::Playing { position_s: 20.0 });
+
+            std::fs::remove_file(&newer).unwrap();
+            report_change(newer, visual);
+            app.update(visual, |state, _| {
+                assert!(!state.player_mut().unwrap().is_playing())
+            });
+            click(visual, &play, Role::Button);
+            assert_eq!(player(visual), PlayerState::Playing { position_s: 10.0 });
         }
 
         #[gpui::test]

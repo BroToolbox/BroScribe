@@ -646,8 +646,8 @@ const REFERENCE_MEETINGS: usize = 10;
 ///    meetings the index relates them to as a
 ///    speaker, the first with an available recording where a shown speaker
 ///    is confirmed as them yields the first of that speaker's
-///    [`sample_clips`](super::sample_clips) that other voices overlap by
-///    at most 30 % (any track, as playback mixes them);
+///    [`sample_clips`](super::sample_clips) from a transcript line with at
+///    most 30 % overlap from other speech (any track, as playback mixes them);
 /// 3. else `None`.
 ///
 /// Capped to [`super::MAX_SAMPLE_S`]. Reads the library, the index and
