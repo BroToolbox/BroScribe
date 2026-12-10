@@ -1786,7 +1786,7 @@ fn reference_clip_uses_the_first_available_voice() {
         vec![(Person::new(person.clone(), "Ana Example"), vec![])],
         vec![m.clone()],
     );
-    let confirmed = new_voiceprint(
+    let first = new_voiceprint(
         &person,
         MODEL,
         &m,
@@ -1796,24 +1796,129 @@ fn reference_clip_uses_the_first_available_voice() {
         VoiceprintKind::Hint,
         Strength::Confirmed,
     );
-    lib.write(|tx| tx.upsert_voiceprints(&person, vec![confirmed]))
+    let second = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        6.0,
+        9.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    lib.write(|tx| tx.upsert_voiceprints(&person, vec![first, second]))
         .unwrap();
-    assert_eq!(reference_clip(&lib, tmp.path(), &person), None);
+    assert_eq!(reference_clip(&lib, tmp.path(), &person, &[]), None);
 
     kept_enrollment(&lib, &person, b"synthetic enrollment");
+    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
+    assert!(matches!(clip.source, ClipSource::Enrollment { person_id, .. } if person_id == person));
+}
+
+#[test]
+fn reference_clip_ignores_weak_samples() {
+    let person = pid(ANA);
+    let (tmp, lib) = setup(
+        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
+        Vec::new(),
+    );
+    kept_enrollment(&lib, &person, b"synthetic weak enrollment");
     lib.write(|tx| {
         let mut prints = lib.load_voiceprints(&person)?;
-        prints
-            .embeddings
-            .iter_mut()
-            .find(|print| print.source.kind == VoiceprintKind::Enrollment)
-            .unwrap()
-            .strength = Strength::Weak;
+        prints.embeddings[0].strength = Strength::Weak;
         tx.save_voiceprints(&prints)
     })
     .unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &person).unwrap();
-    assert!(matches!(clip.source, ClipSource::Enrollment { person_id, .. } if person_id == person));
+    assert_eq!(reference_clip(&lib, tmp.path(), &person, &[]), None);
+}
+
+#[test]
+fn reference_clip_plays_longest_contributing_range_capped_to_max_sample() {
+    let person = pid(ANA);
+    let mut m = meeting(MA, 10, Vec::new());
+    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
+    let (tmp, lib) = setup(
+        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
+        vec![m.clone()],
+    );
+    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
+
+    let mut short_turns = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        10.0,
+        103.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    short_turns.source.ranges = vec![[10.0, 12.0], [100.0, 103.0]];
+    lib.write(|tx| tx.upsert_voiceprints(&person, vec![short_turns]))
+        .unwrap();
+    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
+    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
+
+    let mut long_turn = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        10.0,
+        120.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    long_turn.source.ranges = vec![[10.0, 12.0], [100.0, 120.0]];
+    lib.write(|tx| tx.upsert_voiceprints(&person, vec![long_turn]))
+        .unwrap();
+    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
+    assert_eq!((clip.start_s, clip.end_s), (100.0, 100.0 + MAX_SAMPLE_S));
+}
+
+#[test]
+fn reference_clip_excludes_specified_meetings() {
+    let person = pid(ANA);
+    let mut m = meeting(MA, 10, Vec::new());
+    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
+    let (tmp, lib) = setup(
+        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
+        vec![m.clone()],
+    );
+    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
+
+    kept_enrollment(&lib, &person, b"synthetic enrollment");
+    let from_meeting = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        5.0,
+        9.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    lib.write(|tx| tx.upsert_voiceprints(&person, vec![from_meeting.clone()]))
+        .unwrap();
+
+    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
+    assert!(matches!(clip.source, ClipSource::Meeting { meeting_id, .. } if meeting_id == m.id));
+
+    let excluded = reference_clip(&lib, tmp.path(), &person, std::slice::from_ref(&m.id)).unwrap();
+    assert!(
+        matches!(excluded.source, ClipSource::Enrollment { person_id, .. } if person_id == person)
+    );
+
+    lib.write(|tx| {
+        let mut prints = lib.load_voiceprints(&person)?;
+        prints.embeddings.retain(|p| p.id == from_meeting.id);
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    assert_eq!(
+        reference_clip(&lib, tmp.path(), &person, std::slice::from_ref(&m.id)),
+        None
+    );
 }
 
 #[test]

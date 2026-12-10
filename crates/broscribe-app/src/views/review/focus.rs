@@ -28,7 +28,7 @@ mod waveform;
 pub(super) use decisions::{RestoreOccurrence, reject_occurrence};
 pub(super) use waveform::Waveform;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use broscribe_core::ops::PersonDuplicate;
 use broscribe_core::render::PeopleLookup;
@@ -458,6 +458,7 @@ impl ReviewView {
             self.end_naming(cx);
             self.playback.stop(&self.state, cx);
         }
+        self.load_focus_references(cx);
     }
 
     /// Records what a decision on `key` asked for, for the finish list.
@@ -500,11 +501,20 @@ impl ReviewView {
         options
     }
 
+    fn focus_excluded_meetings(&self, row: &ReviewRow) -> Vec<MeetingId> {
+        let mut meetings = BTreeSet::from([row.entry.item.meeting_id.clone()]);
+        if let Some(group) = self.displayed_group(&row.key()) {
+            meetings.extend(group.members.iter().map(|(o, _)| o.meeting_id.clone()));
+        }
+        meetings.into_iter().collect()
+    }
+
     pub(super) fn load_focus_references(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
         let key = row.key();
+        let excluded = self.focus_excluded_meetings(row);
         let people = self
             .focus_options(row, cx)
             .into_iter()
@@ -515,19 +525,20 @@ impl ReviewView {
         };
         let state = self.state.read(cx);
         let revision = state.people_revision();
-        let request = (revision, people);
+        let request = (revision, people, excluded);
         if naming.reference_request == request {
             return;
         }
-        let revision_changed = naming.reference_request.0 != revision;
+        let reload_all =
+            naming.reference_request.0 != revision || naming.reference_request.2 != request.2;
         let stop = self
             .playback
             .active()
             .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
             .is_some_and(|active| {
-                revision_changed || !request.1.iter().any(|person| person.as_str() == active)
+                reload_all || !request.1.iter().any(|person| person.as_str() == active)
             });
-        if revision_changed {
+        if reload_all {
             naming.reference_voices.clear();
         } else {
             naming
@@ -535,6 +546,7 @@ impl ReviewView {
                 .retain(|person, _| request.1.contains(person));
         }
         let people = request.1.clone();
+        let excluded = request.2.clone();
         naming.reference_request = request;
         naming.reference_labels.clear();
         if people.is_empty() {
@@ -556,7 +568,7 @@ impl ReviewView {
             let voices = people
                 .into_iter()
                 .filter_map(|person| {
-                    let clip = ops::reference_clip(&lib, &cache_dir, &person)?;
+                    let clip = ops::reference_clip(&lib, &cache_dir, &person, &excluded)?;
                     Some((person, clip))
                 })
                 .collect();
@@ -1356,6 +1368,85 @@ mod tests {
                     .1
                     .contains("Ana Silva (ana@example.com)")
             );
+        }
+
+        #[gpui::test]
+        fn identify_excludes_reference_voices_from_the_rows_meetings(cx: &mut TestAppContext) {
+            use crate::ui::a11y_tree::draw_and_read;
+            use broscribe_core::schema::{Meeting, Source, VoiceprintKind};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, s) = fixtures::state(cx, dir.path());
+            let other = MeetingId::random();
+            let mut first = lib.load_meeting(&s.meeting).unwrap();
+            fixtures::set_voice(&mut first, 1, &[1., 0.]);
+            first.speakers[0].talk_s = 45.;
+            let mut second = Meeting::new(other.clone(), Source::Import, first.started_at);
+            second.title = Some("Another meeting".into());
+            second.processing = first.processing.clone();
+            second.speakers = vec![first.speakers[0].clone()];
+            second.speakers[0].talk_s = 5.;
+            second.segments = vec![first.segments[0].clone()];
+            ops::with_index(&lib, |tx, index| {
+                tx.save_meeting(&first)?;
+                index.upsert_meeting(tx, &first)?;
+                tx.create_meeting_dir(&second)?;
+                tx.save_meeting(&second)?;
+                index.upsert_meeting(tx, &second)
+            })
+            .unwrap();
+            crate::views::retention_fixtures::due_recording(&lib, &s.meeting);
+            crate::views::retention_fixtures::due_recording(&lib, &other);
+            let from_meeting = |person: &PersonId, meeting_id: &MeetingId, vector: &[f32]| {
+                let sha = lib
+                    .load_meeting(meeting_id)
+                    .unwrap()
+                    .recording
+                    .unwrap()
+                    .sha256;
+                fixtures::enroll(&lib, person, vector);
+                lib.write(|tx| {
+                    let mut prints = tx.library().load_voiceprints(person)?;
+                    let source = &mut prints.embeddings[0].source;
+                    source.kind = VoiceprintKind::Confirmation;
+                    source.meeting_id = Some(meeting_id.clone());
+                    source.sha256 = Some(sha);
+                    source.start = 2.0;
+                    source.end = 6.0;
+                    source.ranges = vec![[2.0, 6.0]];
+                    tx.save_voiceprints(&prints)
+                })
+                .unwrap();
+            };
+            from_meeting(&s.jose, &s.meeting, &[1., 0.]);
+            from_meeting(&s.ana, &other, &[0.9, 0.4]);
+            fixtures::enroll_replayable(&lib, &s.ana_other, &[0.8, 0.6]);
+            assert!(ops::reference_clip(&lib, dir.path(), &s.jose, &[]).is_some());
+            assert!(ops::reference_clip(&lib, dir.path(), &s.ana, &[]).is_some());
+
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            let (view, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+                cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+            });
+            visual.run_until_parked();
+
+            let primary = (s.meeting.clone(), sid(1));
+            view.read_with(visual, |view, _| {
+                assert_eq!(view.displayed_group(&primary).unwrap().meeting_count(), 2);
+            });
+            let tree = visual.update(draw_and_read);
+            for ix in 0..3 {
+                tree.find(&format!("identify-option-{ix}"));
+            }
+            assert!(
+                tree.all(&format!("identify-reference/{}", s.jose))
+                    .is_empty()
+            );
+            assert!(
+                tree.all(&format!("identify-reference/{}", s.ana))
+                    .is_empty()
+            );
+            tree.find(&format!("identify-reference/{}", s.ana_other));
         }
 
         #[gpui::test]

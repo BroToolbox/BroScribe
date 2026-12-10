@@ -985,9 +985,15 @@ fn reference_voices(
             people.extend(conflict.people());
         }
     }
+    let exclude = std::slice::from_ref(&meeting.id);
     people
         .into_iter()
-        .filter_map(|person| Some((person.clone(), ops::reference_clip(lib, cache_dir, person)?)))
+        .filter_map(|person| {
+            Some((
+                person.clone(),
+                ops::reference_clip(lib, cache_dir, person, exclude)?,
+            ))
+        })
         .collect()
 }
 
@@ -9810,6 +9816,74 @@ mod tests {
         visual.executor().advance_clock(Duration::from_secs(1));
         visual.run_until_parked();
         assert!(!app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
+    }
+
+    #[gpui::test]
+    fn voice_review_card_excludes_confirmed_sample_from_the_same_meeting(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            meeting.segments.truncate(1);
+            meeting.segments[0].start = 5.;
+            meeting.segments[0].end = 25.;
+            meeting.speakers.truncate(1);
+            meeting.speakers[0].person_id = Some(fixture.jose.clone());
+            meeting.speakers[0].assignment = Assignment::Auto;
+        });
+        crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+        let line = ops::with_index(&lib, |tx, index| {
+            let meeting = tx.load_meeting(&fixture.meeting)?;
+            let line = ops::segment_fingerprint(&meeting.segments[0]);
+            ops::set_utterance_people(
+                tx,
+                index,
+                &fixture.meeting,
+                std::slice::from_ref(&line),
+                Some(fixture.ana.as_str()),
+                "fake",
+            )?;
+            Ok(line)
+        })
+        .unwrap();
+        let sha = lib
+            .load_meeting(&fixture.meeting)
+            .unwrap()
+            .recording
+            .unwrap()
+            .sha256;
+        fixtures::enroll(&lib, &fixture.ana, &fixtures::voice(0.6));
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&fixture.ana)?;
+            let source = &mut prints.embeddings[0].source;
+            source.kind = broscribe_core::schema::VoiceprintKind::Confirmation;
+            source.meeting_id = Some(fixture.meeting.clone());
+            source.sha256 = Some(sha);
+            source.start = 5.0;
+            source.end = 10.0;
+            source.ranges = vec![[5.0, 10.0]];
+            source.line = Some(line);
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        assert!(ops::reference_clip(&lib, _dir.path(), &fixture.ana, &[]).is_some());
+
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+
+        view.read_with(visual, |view, _| {
+            let voices = &view.data().unwrap().reference_voices;
+            assert!(voices.contains_key(&fixture.jose));
+            assert!(!voices.contains_key(&fixture.ana));
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.nodes.iter().any(|node| {
+            node.name == "Play José Pereira's voice, a saved sample of their known voice"
+        }));
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.contains("Play Ana Silva's voice"))
+        );
     }
 
     #[gpui::test]

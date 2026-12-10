@@ -1,5 +1,6 @@
 //! Shared playback file lookup and cache jobs.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -489,7 +490,7 @@ fn find_playback_cache<T>(
 // ---- progress events ----
 
 /// Where a voice sample's audio lives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClipSource {
     /// A meeting's recording; `sha256` pins the recording the sample came
     /// from, when known.
@@ -633,23 +634,78 @@ pub fn reference_sample(
         .map(|print| print.source.clone())
 }
 
-/// A currently available clip of the person's known voice, confirmed first.
-/// Reads the library and audio paths on disk, so call on a background executor.
-pub fn reference_clip(lib: &Library, cache_dir: &Path, person: &PersonId) -> Option<Clip> {
+/// A currently available confirmed clip of the person's known voice,
+/// skipping samples from `exclude_meetings`. Plays one contributing range,
+/// capped to [`super::MAX_SAMPLE_S`]. Reads the library and audio paths on
+/// disk, so call on a background executor.
+pub fn reference_clip(
+    lib: &Library,
+    cache_dir: &Path,
+    person: &PersonId,
+    exclude_meetings: &[MeetingId],
+) -> Option<Clip> {
     let prints = lib.load_voiceprints(person).ok()?;
-    let prints = prints.embeddings.iter().rev();
-    let confirmed = |print: &&schema::Voiceprint| print.strength == schema::Strength::Confirmed;
+    let mut unavailable = HashSet::new();
     prints
-        .clone()
-        .filter(confirmed)
-        .chain(prints.filter(|print| !confirmed(print)))
-        .filter_map(|print| clip_of(person, &print.source))
+        .embeddings
+        .iter()
+        .rev()
+        .filter(|print| {
+            print.strength == schema::Strength::Confirmed
+                && print
+                    .source
+                    .meeting_id
+                    .as_ref()
+                    .is_none_or(|id| !exclude_meetings.contains(id))
+        })
+        .filter_map(|print| reference_clip_of(person, &print.source))
         .find(|clip| {
-            matches!(
+            if unavailable.contains(&clip.source) {
+                return false;
+            }
+            if matches!(
                 locate_clip(lib, cache_dir, &clip.source),
                 Ok(ClipFiles::Found { .. })
-            )
+            ) {
+                return true;
+            }
+            unavailable.insert(clip.source.clone());
+            false
         })
+}
+
+fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> {
+    match (src.kind, &src.meeting_id, &src.sha256) {
+        (_, Some(meeting_id), sha256) => Some(ClipSource::Meeting {
+            meeting_id: meeting_id.clone(),
+            sha256: sha256.clone(),
+        }),
+        (VoiceprintKind::Enrollment, None, Some(sha256)) => Some(ClipSource::Enrollment {
+            person_id: person.clone(),
+            sha256: sha256.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn reference_clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
+    let source = clip_source(person, src)?;
+    let (start_s, end_s) = src
+        .audio_ranges()
+        .filter_map(|[start, end]| {
+            let (start, end) = (f64::from(start), f64::from(end));
+            if !start.is_finite() || !end.is_finite() || start < 0.0 {
+                return None;
+            }
+            let end = end.min(start + super::MAX_SAMPLE_S);
+            (end > start).then_some((start, end))
+        })
+        .min_by(|&(a, b), &(c, d)| (d - c).total_cmp(&(b - a)).then_with(|| a.total_cmp(&c)))?;
+    Some(Clip {
+        source,
+        start_s,
+        end_s,
+    })
 }
 
 /// Where a voiceprint's audio can be replayed from.
@@ -658,17 +714,7 @@ pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
     if !valid {
         return None;
     }
-    let source = match (src.kind, &src.meeting_id, &src.sha256) {
-        (_, Some(meeting_id), sha256) => ClipSource::Meeting {
-            meeting_id: meeting_id.clone(),
-            sha256: sha256.clone(),
-        },
-        (VoiceprintKind::Enrollment, None, Some(sha256)) => ClipSource::Enrollment {
-            person_id: person.clone(),
-            sha256: sha256.clone(),
-        },
-        _ => return None,
-    };
+    let source = clip_source(person, src)?;
     Some(Clip {
         source,
         start_s: src.start,
