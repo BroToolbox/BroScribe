@@ -976,7 +976,7 @@ fn reference_voices(
     meeting: &Meeting,
     rows: &[SpeakerRow],
 ) -> BTreeMap<PersonId, ops::Clip> {
-    let mut people = std::collections::BTreeSet::new();
+    let mut people = BTreeSet::new();
     for row in rows {
         people.extend(row.proposal.as_ref().map(|p| &p.person_id));
         if let Some(conflict) = visible_conflict(meeting, row.id) {
@@ -1118,6 +1118,7 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
         .partition(|row| {
             finished
                 && !row.review_dismissed
+                && row.identity_conflict.is_none()
                 && matches!(row.assignment, Assignment::None | Assignment::Suggested)
                 && row.transcript_segment.is_none()
                 && (!playable || row.samples.is_empty())
@@ -1636,8 +1637,6 @@ pub fn live_review_text(item: &LiveReviewItem, name: Option<&str>) -> (String, S
     )
 }
 
-/// The review notes the banner lists: a live-preview note is left out while
-/// the structured review below lists the same decisions.
 fn speakers_to_name(data: &MeetingData) -> usize {
     data.speakers
         .iter()
@@ -1651,8 +1650,9 @@ fn speakers_to_name(data: &MeetingData) -> usize {
 fn initial_tab(data: &MeetingData) -> MeetingTab {
     let meeting = &data.meeting;
     if meeting.enrichment.is_some()
-        || !meeting.review_notes.is_empty()
+        || !banner_notes(meeting, &data.live_review).is_empty()
         || !data.live_review.is_empty()
+        || voice_review_rows(data).next().is_some()
         || speakers_to_name(data) > 0
         || !meeting.bookmarks.is_empty()
         || !meeting.notes.is_empty()
@@ -1663,6 +1663,8 @@ fn initial_tab(data: &MeetingData) -> MeetingTab {
     }
 }
 
+/// The review notes the banner lists: a live-preview note is left out while
+/// the structured review below lists the same decisions.
 fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec<&'a ReviewNote> {
     review_notice(meeting)
         .into_iter()
@@ -2819,12 +2821,15 @@ impl MeetingView {
                 self.samples.stop(&self.state, cx);
             }
         }
+        let review_voices: BTreeSet<_> = voice_review_rows(&data).map(|(row, _)| row.id).collect();
         if let Some(old) = &self.data {
             let previous = banner_notes(&old.meeting, &old.live_review);
+            let previous_voices = voice_review_rows(old).map(|(row, _)| row.id).collect();
             self.new_review_notes = banner_notes(&data.meeting, &data.live_review)
                 .into_iter()
                 .filter(|note| !previous.contains(note))
-                .count();
+                .count()
+                + review_voices.difference(&previous_voices).count();
             if self.new_review_notes > 0 {
                 self.review_announcement += 1;
             }
@@ -2938,7 +2943,6 @@ impl MeetingView {
             .retain(|id, _| data.live_review.iter().any(|item| item.decision == *id));
         self.live_first_focus
             .retain(|id, _| data.live_review.iter().any(|item| item.decision == *id));
-        let review_voices: BTreeSet<_> = voice_review_rows(&data).map(|(row, _)| row.id).collect();
         self.voice_review_focus.retain(|speaker, focus| {
             let visible = review_voices.contains(speaker);
             if !visible && focus.row.contains_focused(window, cx) {
@@ -9309,6 +9313,12 @@ mod tests {
         visual.run_until_parked();
         view.update(visual, |view, cx| {
             let data = view.data.as_mut().unwrap();
+            let row = data.speakers.iter().find(|row| row.id == sid(1)).unwrap();
+            assert_eq!(
+                view.sample_cursor
+                    .step(&sample_key(row.id), &row.samples, true),
+                Some(1)
+            );
             for person in [&fixture.ana, &fixture.jose] {
                 data.reference_voices.insert(
                     person.clone(),
@@ -9331,6 +9341,11 @@ mod tests {
         );
         let card = tree.find("voice-review-card-1");
         assert_eq!(tree.read(card), ("ListItem", "Voice 1"));
+        let sample = tree.find("voice-review-sample-line-1");
+        assert!(tree.subtree(card).contains(&sample));
+        let (role, caption) = tree.read(sample);
+        assert_eq!(role, "Status");
+        assert!(caption.starts_with("Sample 2 of "), "{caption}");
         for id in ["voice-review-card-2", "voice-review-card-3"] {
             assert!(tree.all(id).is_empty(), "{id}");
         }
@@ -9343,15 +9358,15 @@ mod tests {
             })
             .collect();
         let expected = [
-            "Play a sample of Voice 1 from this meeting",
+            "Play sample: listen to Voice 1 from this meeting",
             "Previous sample · Voice 1",
             "Next sample · Voice 1",
-            &format!("Show Voice 1 at {} in the transcript", spoken_position(25.)),
+            &format!("Show in transcript: Voice 1 at {}", spoken_position(25.)),
             "Play José Pereira's voice, a saved sample of their known voice",
             "Play Ana Silva's voice, a saved sample of their known voice",
-            "Name Voice 1 as José Pereira",
-            "Name Voice 1 as Ana Silva",
-            "Name Voice 1 as someone else",
+            "Name as José Pereira: name Voice 1 as José Pereira",
+            "Name as Ana Silva: name Voice 1 as Ana Silva",
+            "Someone else…: name Voice 1 as someone else",
             "Can't tell: dismiss Voice 1 from review without naming it",
         ];
         assert_eq!(button_names.len(), expected.len(), "{button_names:?}");
@@ -9504,9 +9519,9 @@ mod tests {
             !tree
                 .nodes
                 .iter()
-                .any(|node| node.name == "Play a sample of Voice 1 from this meeting")
+                .any(|node| node.name.starts_with("Play sample: listen to Voice 1"))
         );
-        assert!(tab_to(visual, "Show Voice 1 at"));
+        assert!(tab_to(visual, "Show in transcript: Voice 1 at"));
         press_key(visual, "enter");
         visual.update(draw);
         view.update_in(visual, |view, window, _| {
@@ -9537,7 +9552,7 @@ mod tests {
             sid(1)
         ));
 
-        assert!(tab_to(visual, "Name Voice 1 as someone else"));
+        assert!(tab_to(visual, "Someone else…: name Voice 1"));
         press_key(visual, "enter");
         view.read_with(visual, |view, _| {
             assert_eq!(
@@ -9547,7 +9562,7 @@ mod tests {
         });
         press_key(visual, "escape");
         visual.run_until_parked();
-        assert!(tab_to(visual, "Name Voice 1 as Ana Silva"));
+        assert!(tab_to(visual, "Name as Ana Silva: name Voice 1"));
         press_key(visual, "enter");
         visual.run_until_parked();
         assert!(visual.update(draw).all("voice-review-card-1").is_empty());
@@ -9656,9 +9671,21 @@ mod tests {
         visual.run_until_parked();
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert_eq!(
-            tree.read(tree.find("voice-review-play-line-1")),
-            ("Button", "Play the line at 00:00:05")
+            tree.read(tree.find("overview-new-review-notes-1")),
+            ("Status", "1 new review note")
         );
+        assert_eq!(
+            tree.read(tree.find("voice-review-play-line-1")),
+            (
+                "Button",
+                "Play the line at 00:00:05: Voice 1 from this meeting"
+            )
+        );
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("overview-new-review-notes-1").is_empty());
+        view.read_with(visual, |view, _| assert_eq!(view.review_announcement, 1));
         assert!(kit::tab_to(visual, "Play the line at 00:00:05"));
         press_key(visual, "enter");
         visual.run_until_parked();
@@ -9717,8 +9744,57 @@ mod tests {
         assert!(tree.all("voice-review-name-0").is_empty());
         assert_eq!(
             tree.read(tree.find("voice-review-show-1")).1,
-            format!("Show Voice 1 at {} in the transcript", spoken_position(5.)),
+            format!("Show in transcript: Voice 1 at {}", spoken_position(5.)),
         );
+    }
+
+    #[gpui::test]
+    fn voice_review_card_keeps_a_rejected_voice_without_evidence(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            meeting.segments.clear();
+            meeting.speakers.truncate(1);
+            meeting.speaker_groups.clear();
+            let speaker = &mut meeting.speakers[0];
+            speaker.person_id = None;
+            speaker.assignment = Assignment::None;
+            let conflict = speaker.identity_conflict.as_mut().unwrap();
+            conflict.lines.clear();
+            conflict.rejected = true;
+        });
+        view.update(visual, |view, cx| {
+            let data = view.data().unwrap();
+            assert!(data.speakers_without_evidence.is_empty());
+            let row = &data.speakers[0];
+            assert!(row.transcript_segment.is_none() && row.samples.is_empty());
+            view.set_tab(MeetingTab::Speakers, cx);
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("voice-review-card-1")),
+            ("ListItem", "Voice 1")
+        );
+        tree.find("speaker-1");
+        assert!(tree.all("voice-review-show-1").is_empty());
+        assert!(tree.all("voice-review-play-line-1").is_empty());
+    }
+
+    #[gpui::test]
+    fn voice_review_stale_identity_note_does_not_choose_overview(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |meeting, _| {
+            meeting.enrichment = None;
+            meeting.bookmarks.clear();
+            meeting.notes.clear();
+            for speaker in &mut meeting.speakers {
+                speaker.identity_conflict = None;
+                speaker.review_dismissed_at = Some(broscribe_core::schema::now());
+            }
+            meeting.review_notes.clear();
+            meeting.set_review_notes(ReviewSource::SpeakerIdentity, ["Review Voice 1.".into()]);
+        });
+        view.read_with(visual, |view, _| {
+            assert_eq!(initial_tab(view.data().unwrap()), MeetingTab::Transcript);
+        });
     }
 
     // ---- named text (U08) ----

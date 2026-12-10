@@ -250,7 +250,7 @@ impl MeetingView {
             tab_stop: true,
             keyboard: None,
         };
-        let mut listen = div().flex().flex_wrap().gap_2().items_center();
+        let mut listen = Vec::new();
         if playable {
             let SampleButtons { play, navigation } = samples.sample_buttons(
                 &self.sample_cursor,
@@ -262,13 +262,12 @@ impl MeetingView {
                     move |this: &mut Self, forward, _, cx| this.step_sample(speaker, forward, cx),
                 ),
             );
-            listen = listen
-                .child(play.accessibility_label(if self.samples.is_playing(&key) {
-                    format!("Stop the sample of {voice} from this meeting")
-                } else {
-                    format!("Play a sample of {voice} from this meeting")
-                }))
-                .children(navigation);
+            listen.push(play.accessibility_label(if self.samples.is_playing(&key) {
+                format!("Stop: {voice} sample from this meeting")
+            } else {
+                format!("Play sample: listen to {voice} from this meeting")
+            }));
+            listen.extend(navigation);
         } else if has_audio && let Some(line) = conflict.lines.first() {
             let action = if self.samples.is_playing(&key) {
                 "Stop"
@@ -279,7 +278,7 @@ impl MeetingView {
                 "{action} the line at {}",
                 broscribe_core::render::format_hms(line.start)
             );
-            listen = listen.child(
+            listen.push(
                 button(
                     ("voice-review-play-line", id),
                     label.clone(),
@@ -289,7 +288,7 @@ impl MeetingView {
                 )
                 .small()
                 .ghost()
-                .accessibility_label(label),
+                .accessibility_label(format!("{label}: {voice} from this meeting")),
             );
         }
         let line = conflict
@@ -306,7 +305,7 @@ impl MeetingView {
                 Some((segment, line.start))
             });
         if let Some((segment, start)) = line {
-            listen = listen.child(
+            listen.push(
                 button(
                     ("voice-review-show", id),
                     "Show in transcript",
@@ -317,26 +316,37 @@ impl MeetingView {
                 .small()
                 .ghost()
                 .accessibility_label(format!(
-                    "Show {voice} at {} in the transcript",
+                    "Show in transcript: {voice} at {}",
                     spoken_position(start)
                 )),
             );
         }
-        let names = identity_conflict_names(conflict, &data.people);
-        let compare =
+        let listen = (!listen.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .children(conflict.people().enumerate().filter_map(|(ix, person)| {
-                    self.reference_voice_button(
-                        ("voice-review-reference", ix),
-                        data,
-                        person,
-                        &names[person],
-                        cx,
-                    )
-                }));
+                .items_center()
+                .children(listen)
+        });
+        let names = identity_conflict_names(conflict, &data.people);
+        let mut compare = conflict
+            .people()
+            .enumerate()
+            .filter_map(|(ix, person)| {
+                self.reference_voice_button(
+                    ("voice-review-reference", ix),
+                    data,
+                    person,
+                    &names[person],
+                    cx,
+                )
+            })
+            .peekable();
+        let compare = compare
+            .peek()
+            .is_some()
+            .then(|| div().flex().flex_wrap().gap_2().children(compare));
         let mut decisions =
             div()
                 .flex()
@@ -370,7 +380,7 @@ impl MeetingView {
                                 }
                             },
                         )
-                        .accessibility_label(format!("Name {voice} as {name}")),
+                        .accessibility_label(format!("Name as {name}: name {voice} as {name}")),
                     )
                 }));
         let anchor = voice_review_naming_id(speaker);
@@ -384,7 +394,7 @@ impl MeetingView {
         .small()
         .ghost()
         .track_focus(&focus.naming)
-        .accessibility_label(format!("Name {voice} as someone else"));
+        .accessibility_label(format!("Someone else…: name {voice} as someone else"));
         decisions = decisions
             .child(self.speaker_naming_trigger(speaker, Some(anchor.into()), trigger, window, cx))
             .child(
@@ -403,6 +413,7 @@ impl MeetingView {
             );
         let message = row.identity_conflict.as_deref().expect("conflict message");
         let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
+        let sample_line = samples.line(("voice-review-sample-line", id), &self.sample_cursor, cx);
         div()
             .id(("voice-review-card", id))
             .role(Role::ListItem)
@@ -412,9 +423,10 @@ impl MeetingView {
             .flex_col()
             .gap_1()
             .child(text_line(("voice-review-message", id), Role::Note, message).whitespace_normal())
-            .child(listen)
+            .children(listen)
             .children(playback_status)
-            .child(compare)
+            .children(sample_line)
+            .children(compare)
             .children(self.reference_voice_status(
                 ("voice-review-reference-status", id),
                 conflict.people(),

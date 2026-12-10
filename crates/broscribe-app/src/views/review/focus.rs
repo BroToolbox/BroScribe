@@ -537,6 +537,13 @@ impl ReviewView {
         let people = request.1.clone();
         naming.reference_request = request;
         naming.reference_labels.clear();
+        if people.is_empty() {
+            naming.reference_load = None;
+            if stop {
+                self.stop_focus_reference(cx);
+            }
+            return;
+        }
         let lib = state.library().clone();
         let cache_dir = state.paths().cache_dir.clone();
         let task = cx.background_executor().spawn(async move {
