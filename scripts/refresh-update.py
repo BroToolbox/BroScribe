@@ -118,7 +118,7 @@ def publish_envelope(tag: str, cli: Path, signed: Path, backup: Path | None, *, 
         run_retry(["gh", "release", "upload", tag, str(path), "--clobber"])
         with tempfile.TemporaryDirectory() as download:
             run_retry(["gh", "release", "download", tag, "--pattern", ENVELOPE,
-                       "--dir", download])
+                       "--dir", download, "--clobber"])
             public = (Path(download) / ENVELOPE).read_bytes()
         verify(cli, public, allow_expired=allow_expired)
         if public != expected:

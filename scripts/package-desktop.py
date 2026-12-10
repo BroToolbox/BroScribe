@@ -68,7 +68,11 @@ def find_bash(windows: bool) -> str:
 def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: str, *,
                  source_date_epoch: str | None = None) -> None:
     windows = "windows" in target
-    env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir), "CARGO_PROFILE_RELEASE_STRIP": "debuginfo"}
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir)}
+    if not windows:
+        # Emit .debug_line directly inside the Linux ELFs so package() can
+        # extract standalone .debug symbols via objcopy before stripping copies.
+        env["CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"] = "off"
     if source_date_epoch and "SOURCE_DATE_EPOCH" not in env:
         env["SOURCE_DATE_EPOCH"] = source_date_epoch
     target_key = target.replace("-", "_")
@@ -87,11 +91,12 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         msvc_linker = shutil.which("link.exe")
         if not msvc_linker or not (Path(msvc_linker).parent / "cl.exe").is_file():
             raise ValueError("put the MSVC tools (link.exe beside cl.exe) first on PATH")
-        override_linker = env.get("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+        override_linker = env.get(f"CARGO_TARGET_{target_key.upper()}_LINKER")
         if override_linker:
-            if not Path(override_linker).is_file():
+            resolved = override_linker if Path(override_linker).is_file() else shutil.which(override_linker)
+            if not resolved:
                 raise ValueError(f"configured Windows linker does not exist: {override_linker}")
-            linker = override_linker
+            linker = resolved
         else:
             linker = msvc_linker
         # rustc and CMake can spell a Windows path with either separator.
@@ -124,6 +129,7 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
         "cflags": env.get(f"CFLAGS_{target_key}", ""),
         "cxxflags": env.get(f"CXXFLAGS_{target_key}", ""),
         "cmake_generator": env.get("CMAKE_GENERATOR", ""),
+        "linker": linker or ("ld.lld" if (not windows and shutil.which("ld.lld")) else ""),
         "source_date_epoch": env.get("SOURCE_DATE_EPOCH", ""),
     }, sort_keys=True).encode("utf-8")
     native_stamp = hashlib.sha256(stamp_payload).hexdigest()
@@ -135,7 +141,7 @@ def build_native(target: str, target_dir: Path, remaps: dict[str, Path], bash: s
             build_dir = release_dir / "build"
             if build_dir.is_dir():
                 for child in build_dir.glob("whisper-rs-sys*"):
-                    shutil.rmtree(child, ignore_errors=True)
+                    shutil.rmtree(child)
     # --config appends these to the repository's MSVC +crt-static rustflags.
     # RUSTFLAGS would discard that required target policy. The flags go in a
     # file: Git Bash's argument parser turns the escaped backslashes of an
@@ -268,19 +274,41 @@ def resolve_build_number() -> str:
     return output("git", "rev-list", "--count", "HEAD", env=env)
 
 
-def archive_debug_symbols(release_dir: Path, dist: Path, build: dict) -> Path | None:
-    """Archive split debug symbols (.pdb on Windows, .dwp on Linux) if present."""
-    suffix = TARGETS[build["target"]][1]
-    ext = ".dwp" if suffix.startswith("linux-") else ".pdb"
-    found = []
+def prepare_linux_binaries(release_dir: Path, stripped_dir: Path, symbols_stage: Path) -> None:
+    """Extract standalone .debug symbols and strip copies for Linux packaging."""
+    objcopy = shutil.which("objcopy") or shutil.which("llvm-objcopy")
+    if not objcopy:
+        raise ValueError("objcopy (or llvm-objcopy) is required to extract Linux debug symbols")
+    stripped_dir.mkdir(parents=True, exist_ok=True)
+    symbols_stage.mkdir(parents=True, exist_ok=True)
     for name in BINARIES:
-        candidates = [release_dir / f"{name}{ext}", release_dir / f"{name.replace('-', '_')}{ext}"]
-        for path in candidates:
-            if path.is_file():
-                found.append(path)
-                break
-    if not found:
-        return None
+        source = release_dir / name
+        if not stat.S_ISREG(source.lstat().st_mode):
+            raise ValueError(f"{name} must be a regular executable")
+        debug_file = symbols_stage / f"{name}.debug"
+        stripped = stripped_dir / name
+        run(objcopy, "--only-keep-debug", str(source), str(debug_file))
+        run(objcopy, "--strip-debug", str(source), str(stripped))
+        stripped.chmod(0o755)
+
+
+def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> Path:
+    """Archive debug symbols (.pdb on Windows, .debug on Linux) for every shipping binary."""
+    suffix = TARGETS[build["target"]][1]
+    ext = ".debug" if suffix.startswith("linux-") else ".pdb"
+    found: list[Path] = []
+    missing: list[str] = []
+    for name in BINARIES:
+        candidates = [symbols_source_dir / f"{name}{ext}", symbols_source_dir / f"{name.replace('-', '_')}{ext}"]
+        match = next((path for path in candidates if path.is_file()), None)
+        if match is None:
+            missing.append(name)
+        else:
+            found.append(match)
+    if missing:
+        raise ValueError(
+            f"missing {ext} debug symbols for shipping binaries: {', '.join(missing)}"
+        )
     symbols_dir = dist / "symbols"
     symbols_dir.mkdir(parents=True, exist_ok=True)
     archive_path = symbols_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}.zip"
@@ -344,14 +372,21 @@ def package(args) -> None:
         if args.sbom_out:
             notices_cmd += ["--sbom-spdx", str(args.sbom_out)]
         run(*notices_cmd, env={**os.environ, "PYTHONUTF8": "1"})
-        files = payload(release_dir, work, build, args.target.endswith("-linux-gnu"))
+        linux = args.target.endswith("-linux-gnu")
+        bin_dir = release_dir
+        symbols_source = release_dir
+        if linux:
+            bin_dir = work / "stripped"
+            symbols_source = work / "symbols"
+            prepare_linux_binaries(release_dir, bin_dir, symbols_source)
+        files = payload(bin_dir, work, build, linux)
         if clean_commit() != commit:
             raise ValueError("checkout changed during licence generation")
         max_glibc = verifier.parse_glibc(args.max_glibc) if args.max_glibc else None
         artifact = write_release(dist, work, build, files,
                                  [*builder_paths(TARGETS[args.target][0], remaps), *args.forbid],
                                  signing=signing, max_glibc=max_glibc)
-        archive_debug_symbols(release_dir, dist, build)
+        archive_debug_symbols(symbols_source, dist, build)
         print(artifact)
 
 

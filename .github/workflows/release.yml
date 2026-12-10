@@ -66,16 +66,14 @@ jobs:
         run: |
           set -euo pipefail
           releases_json="$RUNNER_TEMP/existing-releases.json"
-          printf '[]\n' > "$releases_json"
-          if command -v gh >/dev/null 2>&1; then
-            for attempt in 1 2 3; do
-              if gh api --paginate --slurp "repos/$GH_REPO/releases" > "$releases_json"; then
-                break
-              fi
-              [[ "$attempt" -lt 3 ]] || exit 1
-              sleep $((attempt * 3))
-            done
-          fi
+          command -v gh >/dev/null 2>&1 || { echo "gh CLI is required for release history checks." >&2; exit 1; }
+          for attempt in 1 2 3; do
+            if gh api --paginate --slurp "repos/$GH_REPO/releases" > "$releases_json"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 3))
+          done
           python3 - "$releases_json" <<'PY' >> "$GITHUB_OUTPUT"
           import json
           import os
@@ -97,7 +95,7 @@ jobs:
           # On tag pushes, require a populated CHANGELOG.md section for this version.
           if is_tag:
               changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-              pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)"
               match = re.search(pattern, changelog)
               if not match or not match.group(1).strip():
                   raise SystemExit(f"CHANGELOG.md has no non-empty ## [{version}] section.")
@@ -225,11 +223,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
-            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-            libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
+              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
+                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep $((attempt * 5))
+          done
           echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
       - name: Native Windows prerequisites
@@ -420,7 +425,7 @@ jobs:
         if: failure() && runner.os == 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: private-notary-logs-macos-arm64
+          name: release-notary-logs-macos-arm64
           path: ${{ env.CARGO_TARGET_DIR }}/dist/notarization*.log
           if-no-files-found: ignore
           retention-days: 14
@@ -440,9 +445,6 @@ jobs:
           python3 scripts/package-desktop.py "$RELEASE_TARGET" --max-glibc 2.39 \
             --sbom-out "$CARGO_TARGET_DIR/dist/sbom/$stem.spdx.json"
           python3 scripts/verify-desktop-artifact.py "$CARGO_TARGET_DIR/dist/$stem.tar.gz" --max-glibc 2.39
-          if [[ "$RELEASE_TARGET" == x86_64-unknown-linux-gnu ]]; then
-            cargo build --locked --release --target "$RELEASE_TARGET" -p broscribe-updates --bin broscribe-update-sign
-          fi
           git diff --exit-code -- Cargo.lock
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
@@ -541,31 +543,22 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Upload private debug symbols
+      - name: Upload workflow debug symbols
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: private-symbols-${{ matrix.platform }}
+          name: release-symbols-${{ matrix.platform }}
           path: ${{ env.CARGO_TARGET_DIR }}/dist/symbols/*.zip
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 90
           compression-level: 0
 
-      - name: Upload private SPDX SBOM
+      - name: Upload workflow SPDX SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: private-sbom-${{ matrix.platform }}
+          name: release-sbom-${{ matrix.platform }}
           path: ${{ env.CARGO_TARGET_DIR }}/dist/sbom/*.spdx.json
           if-no-files-found: error
           retention-days: 90
-
-      - name: Upload private update signer (Linux x86-64)
-        if: matrix.platform == 'linux-x86_64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: private-signer-linux-x86_64
-          path: ${{ env.CARGO_TARGET_DIR }}/x86_64-unknown-linux-gnu/release/broscribe-update-sign
-          if-no-files-found: error
-          retention-days: 7
 
   verify:
     name: Verify ${{ matrix.platform }} (clippy, tests)
@@ -632,11 +625,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
-            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
-            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-            libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
+              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
+                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep $((attempt * 5))
+          done
           echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
       - name: Cleanup matcher (Windows PowerShell 5.1)
@@ -782,12 +782,32 @@ jobs:
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
+      - name: Build update signer from the reviewed checkout
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          [[ "$channel" == "$RUST_TOOLCHAIN" ]]
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
+          cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign
+          install -m 700 target/release/broscribe-update-sign "$RUNNER_TEMP/broscribe-update-sign"
+          git diff --exit-code -- Cargo.lock
+
       - name: Download verified packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: downloads
 
       - name: Build the combined update manifest
+        env:
+          BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -795,9 +815,6 @@ jobs:
           for folder in downloads/macos-arm64-* downloads/linux-x86_64 downloads/linux-aarch64 downloads/windows-x64-*; do
             mv "$folder" artifacts/
           done
-          signer="downloads/private-signer-linux-x86_64/broscribe-update-sign"
-          [[ -f "$signer" ]] || { echo 'Missing private Linux x86-64 update signer artifact.' >&2; exit 1; }
-          install -m 700 "$signer" "$RUNNER_TEMP/broscribe-update-sign"
           assets=(artifacts/*/*)
           # Exactly one release's assets by name: four packages with two
           # sidecars each, and the DMG pair only for a notarized macOS build.
@@ -809,13 +826,20 @@ jobs:
 
           version, out_path = sys.argv[1], Path(sys.argv[2])
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          match = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", changelog)
+          match = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)", changelog)
           notes = match.group(1).strip() if match else ""
           out_path.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
           PY
-          manifest_args=(--packages artifacts --tag "$GITHUB_REF_NAME" --out "$RUNNER_TEMP/broscribe-manifest.json")
+          manifest_args=(
+            --packages artifacts
+            --tag "$GITHUB_REF_NAME"
+            --expected-commit "$GITHUB_SHA"
+            --expected-build "$BROSCRIBE_BUILD_NUMBER"
+            --expected-cargo-lock Cargo.lock
+            --out "$RUNNER_TEMP/broscribe-manifest.json"
+          )
           if [[ -s "$RUNNER_TEMP/changelog-notes.md" ]]; then
-            manifest_args+=(--release-notes "$(cat "$RUNNER_TEMP/changelog-notes.md")")
+            manifest_args+=(--release-notes-file "$RUNNER_TEMP/changelog-notes.md")
           fi
           python3 scripts/release-metadata.py manifest "${manifest_args[@]}"
 
@@ -906,24 +930,64 @@ jobs:
           } > "$release_notes"
 
           existing_json="$RUNNER_TEMP/existing-tag-release.json"
-          if gh release view "$GITHUB_REF_NAME" --json isDraft > "$existing_json" 2>/dev/null; then
+          existing_err="$RUNNER_TEMP/existing-tag-release.err"
+          draft_exists=false
+          for attempt in 1 2 3; do
+            if gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$existing_json" 2> "$existing_err"; then
+              draft_exists=true
+              break
+            fi
+            if grep -qiE 'release not found|HTTP 404' "$existing_err"; then
+              draft_exists=false
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || { cat "$existing_err" >&2; exit 1; }
+            sleep $((attempt * 5))
+          done
+
+          if [[ "$draft_exists" == true ]]; then
             if [[ "$(jq -r .isDraft "$existing_json")" != "true" ]]; then
               echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
               exit 1
             fi
             for attempt in 1 2 3; do
               if gh release edit "$GITHUB_REF_NAME" --draft --title "BroScribe $GITHUB_REF_NAME" \
-                --notes-file "$release_notes" \
-                && gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
+                --notes-file "$release_notes"; then
                 break
               fi
               [[ "$attempt" -lt 3 ]] || exit 1
               sleep $((attempt * 5))
             done
+            # Remove stale assets from any prior build number or signing mode on this draft.
+            while IFS= read -r stale; do
+              [[ -n "$stale" ]] || continue
+              for attempt in 1 2 3; do
+                if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
+                  break
+                fi
+                [[ "$attempt" -lt 3 ]] || exit 1
+                sleep $((attempt * 5))
+              done
+            done < <(python3 - "$existing_json" "${assets[@]}" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          existing = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
+          desired = {Path(p).name for p in sys.argv[2:]}
+          for name in sorted(existing - desired):
+              print(name)
+          PY
+            )
           else
+            # Create the empty draft first so an upload retry never creates duplicate drafts.
             for attempt in 1 2 3; do
               if gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "BroScribe $GITHUB_REF_NAME" \
-                --notes-file "$release_notes" "${assets[@]}"; then
+                --notes-file "$release_notes"; then
+                break
+              fi
+              if gh release view "$GITHUB_REF_NAME" --json isDraft > "$existing_json" 2>/dev/null \
+                && [[ "$(jq -r .isDraft "$existing_json")" == "true" ]]; then
                 break
               fi
               [[ "$attempt" -lt 3 ]] || exit 1
@@ -931,26 +995,52 @@ jobs:
             done
           fi
 
+          for attempt in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
           # Verify every uploaded asset matches its local name, size, and SHA-256 digest.
-          gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/staged-assets.json"
-          python3 - "$RUNNER_TEMP/staged-assets.json" "${assets[@]}" <<'PY'
+          for attempt in 1 2 3; do
+            if gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/staged-assets.json"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          python3 - "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME" "${assets[@]}" <<'PY'
           import hashlib
           import json
           from pathlib import Path
+          import subprocess
           import sys
+          import tempfile
 
           staged = {a["name"]: a for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["assets"]}
-          local = {Path(p).name: Path(p) for p in sys.argv[2:]}
+          tag = sys.argv[2]
+          local = {Path(p).name: Path(p) for p in sys.argv[3:]}
           if set(staged) != set(local):
               raise SystemExit(f"Staged asset mismatch: {sorted(staged)} != {sorted(local)}")
           for name, path in sorted(local.items()):
               size = path.stat().st_size
               if staged[name].get("size") != size:
                   raise SystemExit(f"Staged size mismatch for {name}: {staged[name].get('size')} != {size}")
+              expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
               digest = staged[name].get("digest")
               if digest:
-                  expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
                   if digest != expected:
                       raise SystemExit(f"Staged digest mismatch for {name}: {digest} != {expected}")
+              else:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      subprocess.run(
+                          ["gh", "release", "download", tag, "--pattern", name, "--dir", tmp, "--clobber"],
+                          check=True,
+                      )
+                      actual = "sha256:" + hashlib.sha256((Path(tmp) / name).read_bytes()).hexdigest()
+                  if actual != expected:
+                      raise SystemExit(f"Downloaded staged digest mismatch for {name}: {actual} != {expected}")
           print(f"verified {len(local)} staged release assets")
           PY

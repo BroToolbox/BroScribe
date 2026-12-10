@@ -47,7 +47,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 try:
     import tomllib
@@ -58,10 +60,10 @@ INDEX = "https://index.crates.io"
 USER_AGENT = "broscribe-check-publish-age"
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 4
-CRATES_IO_SOURCES = (
+CRATES_IO_SOURCES = frozenset({
     "registry+https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
-)
+})
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies")
 EXCEPTIONS_FILE = Path(__file__).with_name("publish-age-exceptions.toml")
 
@@ -255,7 +257,33 @@ class Index:
                     pass
             self._conns.clear()
 
+    def _download_via_urllib(self, url: str, name: str) -> str:
+        req = Request(url, headers={"User-Agent": USER_AGENT})
+        last_error: str | None = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                with urlopen(req, timeout=30) as response:
+                    return response.read().decode("utf-8")
+            except HTTPError as error:
+                if error.code == 404:
+                    return ""
+                if error.code in RETRYABLE_STATUSES and attempt + 1 < MAX_ATTEMPTS:
+                    retry_after = error.headers.get("Retry-After") if error.headers else None
+                    delay = min(float(retry_after), 30.0) if (retry_after and retry_after.isdigit()) else min(2.0 ** attempt, 8.0)
+                    time.sleep(delay)
+                    continue
+                raise CheckError(f"index.crates.io returned HTTP {error.code} for {name}") from None
+            except (URLError, TimeoutError, OSError) as error:
+                last_error = f"cannot read the crates.io index for {name}: {error}"
+                if attempt + 1 < MAX_ATTEMPTS:
+                    time.sleep(min(2.0 ** attempt, 8.0))
+                    continue
+                raise CheckError(last_error) from None
+        raise CheckError(last_error or f"cannot read the crates.io index for {name}")
+
     def _download(self, name: str) -> str:
+        if any(os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+            return self._download_via_urllib(f"{self.base_url}/{index_path(name)}", name)
         path = f"{self._base_path}/{index_path(name)}"
         headers = {"User-Agent": USER_AGENT, "Connection": "keep-alive"}
         last_error: str | None = None
@@ -278,6 +306,8 @@ class Index:
                 return ""
             if status == 200:
                 return body.decode("utf-8")
+            if status in (301, 302, 303, 307, 308):
+                return self._download_via_urllib(f"{self.base_url}/{index_path(name)}", name)
             if status in RETRYABLE_STATUSES and attempt + 1 < MAX_ATTEMPTS:
                 delay = min(2.0 ** attempt, 8.0)
                 if retry_after and retry_after.isdigit():
@@ -537,7 +567,7 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
             continue
         if source.startswith("git+"):
             problems.append(f"{pkg['name']} {pkg['version']}: git dependency ({source}); not allowed")
-        elif source.startswith(CRATES_IO_SOURCES):
+        elif source in CRATES_IO_SOURCES:
             registry.append(pkg)
         else:
             problems.append(f"{pkg['name']} {pkg['version']}: unknown source {source}")
@@ -563,7 +593,13 @@ def check(lockfile: Path, min_age_days: float, now: datetime, index: Index) -> t
             continue
         locked_checksum = pkg.get("checksum")
         index_checksum = entry.get("cksum")
-        if locked_checksum and index_checksum and locked_checksum != index_checksum:
+        if not locked_checksum:
+            problems.append(f"{name} {version}: missing checksum in Cargo.lock")
+            continue
+        if not index_checksum:
+            problems.append(f"{name} {version}: missing cksum in crates.io index")
+            continue
+        if locked_checksum != index_checksum:
             problems.append(
                 f"{name} {version}: Cargo.lock checksum ({locked_checksum[:12]}…) "
                 f"differs from crates.io index ({index_checksum[:12]}…)")

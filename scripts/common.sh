@@ -79,10 +79,12 @@ retry_cmd() {
   shift 2
   local attempt=1
   while true; do
+    local status=0
     if "$@"; then
       return 0
+    else
+      status=$?
     fi
-    local status=$?
     if (( attempt >= max_attempts )); then
       return "$status"
     fi
@@ -152,9 +154,9 @@ except (OSError, ValueError):
         local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
         if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
         if [[ -n "${RUNNER_TEMP:-}" ]]; then redact+=(--redact "$RUNNER_TEMP"); fi
-        while IFS= read -r extra; do
-          [[ -n "$extra" ]] && redact+=(--redact "$extra")
-        done < <(python3 - "$repo" "$target_dir" <<'PY' 2>/dev/null || true
+        if [[ -n "${BROSCRIBE_SIGN_IDENTITY:-}" ]]; then redact+=(--redact "$BROSCRIBE_SIGN_IDENTITY"); fi
+        local extra_roots
+        extra_roots="$(python3 - "$repo" "$target_dir" <<'PY'
 import sys
 from pathlib import Path
 repo, target = Path(sys.argv[1]), Path(sys.argv[2])
@@ -163,14 +165,16 @@ from desktop_artifacts import build_roots, build_root_spellings
 for _, p in build_root_spellings(build_roots(target_dir=target, repo_dir=repo)):
     print(p)
 PY
-        )
+        )"
+        while IFS= read -r extra; do
+          [[ -n "$extra" ]] && redact+=(--redact "$extra")
+        done <<<"$extra_roots"
         mkdir -p "$dist"
         chmod 700 "$dist"
         local log="$dist/${log_prefix}-${submission}.log"
         python3 "$repo/scripts/release-metadata.py" notary-log \
           --in "$work/notary-log.json" --out "$log" "${redact[@]}"
-        echo "sanitized notarization log: $log" >&2
-        cat "$log" >&2
+        echo "sanitized notarization log saved to: $log" >&2
       else
         echo "could not retrieve the notarization log for submission $submission" >&2
       fi

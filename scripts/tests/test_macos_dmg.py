@@ -949,6 +949,7 @@ def stub_repo(root: Path, *scripts: str, grace: int | None = None) -> Path:
     folder.mkdir(parents=True)
     for name in scripts:
         shutil.copy2(SCRIPTS / name, folder)
+    shutil.copy2(SCRIPTS / "desktop_artifacts.py", folder)
     common = (SCRIPTS / "common.sh").read_text()
     if grace is not None:
         common = common.replace("NOTARY_UPLOAD_GRACE_SECONDS=600", f"NOTARY_UPLOAD_GRACE_SECONDS={grace}")
@@ -1219,15 +1220,17 @@ class NotarizeScriptTests(unittest.TestCase):
                    "sys.exit(1 if (fail == 'verify-dmg' and '--dmg' in sys.argv)"
                    " or (fail == 'verify-zip' and sys.argv[1].endswith('.zip')) else 0)\n", python)
         write_stub(scripts / "release-metadata.py", log +
-                   "log('release-metadata', *sys.argv[1:])\n"
-                   "if sys.argv[1] == 'notary-log':\n"
-                   "    out = arg('--out'); out.write_text('sanitized\\n'); out.chmod(0o600); sys.exit(0)\n"
-                   "if os.environ.get('FAKE_FAIL') == 'provenance':\n"
-                   "    arg('--dist-dir').joinpath(arg('--artifact').stem + '.provenance.json').write_text('{partial')\n"
-                   "    sys.exit(1)\n"
-                   "artifact, dist = arg('--artifact'), arg('--dist-dir')\n"
-                   "(dist / (artifact.stem + '.provenance.json')).write_text('{}')\n"
-                   "(dist / (artifact.name + '.sha256')).write_text('0' * 64 + '  ' + artifact.name + '\\n')\n",
+                   "def sha256_file(*_a, **_k):\n    return '0' * 64\n"
+                   "if __name__ == '__main__':\n"
+                   "    log('release-metadata', *sys.argv[1:])\n"
+                   "    if sys.argv[1] == 'notary-log':\n"
+                   "        out = arg('--out'); out.write_text('sanitized\\n'); out.chmod(0o600); sys.exit(0)\n"
+                   "    if os.environ.get('FAKE_FAIL') == 'provenance':\n"
+                   "        arg('--dist-dir').joinpath(arg('--artifact').stem + '.provenance.json').write_text('{partial')\n"
+                   "        sys.exit(1)\n"
+                   "    artifact, dist = arg('--artifact'), arg('--dist-dir')\n"
+                   "    (dist / (artifact.stem + '.provenance.json')).write_text('{}')\n"
+                   "    (dist / (artifact.name + '.sha256')).write_text('0' * 64 + '  ' + artifact.name + '\\n')\n",
                    python)
         write_stub(scripts / "package-macos-dmg.sh",
                    'log package-macos-dmg.sh "$@" "timeout=$BROSCRIBE_NOTARY_TIMEOUT"\n'

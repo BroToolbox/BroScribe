@@ -527,7 +527,10 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool) -> list[str]
 
 
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
-                      allow_legacy_layout: bool = False, release_notes: str | None = None) -> dict:
+                      allow_legacy_layout: bool = False, release_notes: str | None = None,
+                      expected_commit: str | None = None,
+                      expected_build: int | None = None,
+                      expected_cargo_lock_sha256: str | None = None) -> dict:
     """Build the stable feed from the four separately verified CI packages."""
     if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
         raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
@@ -560,11 +563,22 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
             raise MetadataError(f"expected release asset {expected}")
         url = f"{RELEASE_ASSETS}/{tag}/{artifact.name}"
         if mac:
-            problems = load_sibling("verify-macos-artifact.py").check_checksum(artifact, None)
+            mac_verifier = load_sibling("verify-macos-artifact.py")
+            problems = mac_verifier.check_checksum(artifact, None)
             if problems:
                 raise MetadataError("; ".join(problems))
             if adhoc:
                 continue  # The verified preview is useful as a manual download only.
+            dmg = artifact.with_suffix(".dmg")
+            if dmg.is_file():
+                dmg_problems = mac_verifier.check_checksum(dmg, None)
+                if dmg_problems:
+                    raise MetadataError("; ".join(dmg_problems))
+                disk_image = record.get("disk_image")
+                if isinstance(disk_image, dict) and disk_image.get("sha256"):
+                    actual_dmg_sha = sha256_file(dmg)
+                    if actual_dmg_sha != disk_image["sha256"]:
+                        raise MetadataError(f"{dmg.name} SHA-256 disagrees with provenance disk_image")
             if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
             artifacts.append(macos_update_artifact(artifact, record, url))
@@ -582,16 +596,33 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
     identity = lambda record: (record["build"], record["git"]["commit"], record["cargo_lock_sha256"])
     if any(identity(record) != identity(first) for record in records[1:]):
         raise MetadataError("verified packages are from different builds, commits or lockfiles")
+    if expected_commit is not None and first["git"]["commit"] != expected_commit:
+        raise MetadataError(f"verified packages are for commit {first['git']['commit']}, expected {expected_commit}")
+    if expected_build is not None and first["build"] != expected_build:
+        raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
+    if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
+        raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
     return manifest_document(first, artifacts, "stable", expires_days, now, release_notes=release_notes)
 
 
 def write_manifest(args) -> None:
     now = datetime.now(timezone.utc)
-    notes = getattr(args, "release_notes", None) or None
+    notes_file = getattr(args, "release_notes_file", None)
+    if notes_file is not None:
+        notes = notes_file.read_text(encoding="utf-8").strip() or None
+    else:
+        notes = getattr(args, "release_notes", None) or None
+    expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel != "stable":
             raise MetadataError("--packages requires --tag and the stable channel")
-        manifest = combined_manifest(args.packages, args.tag, now, args.expires_days, release_notes=notes)
+        manifest = combined_manifest(
+            args.packages, args.tag, now, args.expires_days,
+            release_notes=notes,
+            expected_commit=getattr(args, "expected_commit", None),
+            expected_build=getattr(args, "expected_build", None),
+            expected_cargo_lock_sha256=expected_lock,
+        )
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
             raise MetadataError("--artifact requires --provenance and --url")
@@ -700,7 +731,12 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--url")
     manifest.add_argument("--channel", default="stable")
     manifest.add_argument("--expires-days", type=int, default=90)
-    manifest.add_argument("--release-notes")
+    notes_group = manifest.add_mutually_exclusive_group()
+    notes_group.add_argument("--release-notes")
+    notes_group.add_argument("--release-notes-file", type=Path)
+    manifest.add_argument("--expected-commit")
+    manifest.add_argument("--expected-build", type=int)
+    manifest.add_argument("--expected-cargo-lock", type=Path)
     manifest.add_argument("--out", type=Path, required=True)
 
     envelope = sub.add_parser("envelope")

@@ -2674,3 +2674,114 @@ fn verified_builds_cross_profiles_only_under_the_same_feed_policy() {
     assert!(error.to_string().contains("build 12"));
     assert_eq!(world.installed().build, 10);
 }
+
+#[test]
+fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verification() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_broscribe-update-sign");
+
+    // Bad/missing flags and flag-like key paths fail non-zero.
+    for bad_args in [
+        &[][..],
+        &["sign-manifest"],
+        &["update", "sign-manifest", "--key-file", "--manifest-stdin"],
+        &["update", "verify-manifest"],
+        &["update", "verify-manifest", "--envelope-stdin", "--bogus"],
+    ] {
+        let out = Command::new(bin).args(bad_args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+
+    // Create a private mode-0600 32-byte synthetic Ed25519 seed.
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_path = tmp.path().join("synthetic.seed");
+    std::fs::write(&seed_path, [7u8; 32]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let now = Utc::now();
+    let manifest = serde_json::json!({
+        "format": "broscribe-release-manifest",
+        "schema": 1,
+        "product": "BroScribe",
+        "channel": "stable",
+        "version": "1.2.3",
+        "build": 42,
+        "published_at": now.to_rfc3339(),
+        "expires_at": (now + chrono::Duration::days(90)).to_rfc3339(),
+        "release_notes": "Synthetic notes.",
+        "artifacts": [{
+            "target": "aarch64-apple-darwin",
+            "app_id": "org.broscribe.BroScribe",
+            "url": "https://github.com/BroToolbox/BroScribe/releases/download/v1.2.3/BroScribe-1.2.3-42-macos-arm64.zip",
+            "size": 1024,
+            "sha256": "a".repeat(64),
+            "archive": "zip",
+            "root": "BroScribe.app",
+            "entries": 17,
+            "installed_size": 2048
+        }]
+    })
+    .to_string();
+
+    let mut sign_child = Command::new(bin)
+        .args(["update", "sign-manifest", "--key-file"])
+        .arg(&seed_path)
+        .arg("--manifest-stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sign_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(manifest.as_bytes())
+        .unwrap();
+    let signed = sign_child.wait_with_output().unwrap();
+    assert!(
+        signed.status.success(),
+        "sign-manifest failed: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&signed.stderr);
+    assert!(
+        stderr.contains("signed with ") && stderr.contains("key ID "),
+        "{stderr}"
+    );
+    let envelope_json: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
+    assert_eq!(envelope_json["format"], "broscribe-update-envelope");
+    assert_eq!(envelope_json["manifest"], manifest);
+
+    // Verification against compiled release anchors must fail closed for the unpinned synthetic seed.
+    for extra in [&[][..], &["--allow-expired"][..]] {
+        let mut verify_child = Command::new(bin)
+            .args(["update", "verify-manifest", "--envelope-stdin"])
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        verify_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&signed.stdout)
+            .unwrap();
+        let verified = verify_child.wait_with_output().unwrap();
+        assert!(
+            !verified.status.success(),
+            "verify-manifest should reject unpinned key (extra={extra:?})"
+        );
+    }
+}

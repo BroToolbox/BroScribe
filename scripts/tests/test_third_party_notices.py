@@ -329,8 +329,12 @@ class GenerateTests(unittest.TestCase):
 
     def test_spdx_sbom_output_and_stale_reviewed_text_rejection(self):
         ws = Workspace(self)
-        alpha = ws.crate("alpha", "MIT", {"LICENSE": MIT_TEXT}, version="1.0.0")
+        alpha = ws.crate("alpha", "MIT/Apache-2.0", {"LICENSE": MIT_TEXT}, version="1.0.0")
         ws.depend(ws.app, alpha)
+        # Ensure a stray fonts/ folder beside NATIVE_LICENSES.toml does not crash native_components.
+        stray_fonts = ws.root / "fonts"
+        stray_fonts.mkdir()
+        (stray_fonts / "stray.ttf").write_bytes(b"font")
         with tempfile.TemporaryDirectory() as out_dir:
             out = Path(out_dir)
             sbom_path = out / "broscribe.spdx.json"
@@ -342,7 +346,8 @@ class GenerateTests(unittest.TestCase):
             self.assertEqual(code, 0, messages)
             sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
             self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
-            self.assertTrue(any(p["name"] == "alpha" and p["versionInfo"] == "1.0.0" for p in sbom["packages"]))
+            alpha_pkg = next(p for p in sbom["packages"] if p["name"] == "alpha" and p["versionInfo"] == "1.0.0")
+            self.assertEqual(alpha_pkg["licenseDeclared"], "MIT OR Apache-2.0")
             # Add a stale [[text]] entry for alpha 0.9.0 when only alpha 1.0.0 is present.
             review = ws.root / "alpha.txt"
             review.write_text(MIT_TEXT, encoding="utf-8")

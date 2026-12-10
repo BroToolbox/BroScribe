@@ -440,20 +440,6 @@ def native_components(libraries: list[str], manifest: Path, lib_dir: Path | None
                 record.update(status="ok", license=component["license"], evidence=component.get("evidence", ""))
         record["_texts"] = texts
         out.append(record)
-    fonts_dir = manifest.parent / "fonts"
-    if fonts_dir.is_dir():
-        for font in sorted(fonts_dir.rglob("*")):
-            if font.is_file() and font.suffix.lower() in {".ttf", ".otf", ".woff", ".woff2"}:
-                rel = font.relative_to(manifest.parent).as_posix()
-                if rel not in declared_files:
-                    out.append({
-                        "file": rel,
-                        "project": "",
-                        "source": "",
-                        "status": "error",
-                        "detail": f"bundled font {rel} is missing from {manifest.name}",
-                        "_texts": [],
-                    })
     return out
 
 
@@ -501,20 +487,6 @@ def embedded_assets(manifest: Path, policy: Policy) -> list[dict]:
             record.update(status="ok", license=asset["license"], sha256=asset["sha256"])
         record["_texts"] = texts
         out.append(record)
-    fonts_dir = manifest.parent / "fonts"
-    if fonts_dir.is_dir():
-        for font in sorted(fonts_dir.rglob("*")):
-            if font.is_file() and font.suffix.lower() in {".ttf", ".otf", ".woff", ".woff2"}:
-                rel = font.relative_to(manifest.parent).as_posix()
-                if rel not in declared_files:
-                    out.append({
-                        "file": rel,
-                        "project": "",
-                        "source": "",
-                        "status": "error",
-                        "detail": f"bundled font {rel} is missing from {manifest.name}",
-                        "_texts": [],
-                    })
     return out
 
 
@@ -617,6 +589,11 @@ def render_spdx_sbom(inventory: dict, version: str) -> dict:
         slug = re.sub(r"[^A-Za-z0-9.-]+", "-", label).strip("-")
         return f"SPDXRef-{prefix}-{slug}-{idx}"
 
+    def spdx_license(value: str | None) -> str:
+        if not value:
+            return "NOASSERTION"
+        return re.sub(r"\s*/\s*", " OR ", value.strip())
+
     for idx, pkg in enumerate(inventory["packages"]):
         spdx_id = safe_id("Crate", f"{pkg['name']}-{pkg['version']}", idx)
         packages.append({
@@ -624,8 +601,8 @@ def render_spdx_sbom(inventory: dict, version: str) -> dict:
             "name": pkg["name"],
             "versionInfo": pkg["version"],
             "downloadLocation": pkg["source_url"],
-            "licenseConcluded": pkg["license"] or "NOASSERTION",
-            "licenseDeclared": pkg["declared_license"] or "NOASSERTION",
+            "licenseConcluded": spdx_license(pkg["license"]),
+            "licenseDeclared": spdx_license(pkg["declared_license"]),
             "filesAnalyzed": False,
             "externalRefs": [{
                 "referenceCategory": "PACKAGE-MANAGER",

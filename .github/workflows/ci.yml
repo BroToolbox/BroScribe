@@ -193,6 +193,11 @@ jobs:
       - name: Tests
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --no-fail-fast
 
+      # broscribe-app sets test = false on its bin and has no integration tests,
+      # so cargo test alone does not link the shipping GUI executable.
+      - name: Link broscribe-app executable
+        run: scripts/build-target.sh aarch64-apple-darwin build --locked -p broscribe-app --bin broscribe-app
+
       - name: Native menu separator paint
         run: scripts/build-target.sh aarch64-apple-darwin test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
 
@@ -407,8 +412,8 @@ jobs:
           export PATH="$msvc_bin:$PATH"
           scripts/build-target.sh x86_64-pc-windows-msvc clippy --locked --workspace --all-targets -- -D warnings
 
-      # cargo test also compiles every example, so a separate debug
-      # `build --all-targets` would only repeat this work.
+      # cargo test compiles all test harnesses and examples (while the release
+      # lane below links all shipping executables including broscribe-app).
       # Linking and fake/synthetic tests are distinct from Windows hardware,
       # permissions, UI Automation, credentials, tray and GUI acceptance.
       - name: Workspace tests (fakes and synthetic fixtures)

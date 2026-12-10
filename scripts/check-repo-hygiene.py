@@ -21,8 +21,13 @@ FORBIDDEN_SUFFIXES = frozenset({".p12", ".pfx", ".p8", ".key", ".keystore"})
 PRIVATE_KEY_HEADER = re.compile(
     rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
 )
-# Synthetic unit-test fixtures may mention key headers in test strings.
-FIXTURE_PATH_PARTS = ("/tests/", "tests/", "scripts/tests/")
+# Exact allowlist of files that intentionally embed synthetic PEM header text
+# (this scanner itself and its unit test). Never exempt whole directories.
+ALLOWED_PEM_FILES = frozenset({
+    "scripts/check-repo-hygiene.py",
+    "scripts/tests/test_check_publish_age.py",
+})
+MAX_SCAN_BYTES = 16 * 1024 * 1024
 
 
 def check_files(repo: Path, paths: list[str]) -> list[str]:
@@ -41,12 +46,12 @@ def check_files(repo: Path, paths: list[str]) -> list[str]:
             problems.append(f"{rel}: tracked credential/key file ({suffix}) is forbidden")
             continue
         full = repo / rel
-        if not full.is_file() or any(part in rel for part in FIXTURE_PATH_PARTS):
+        if not full.is_file() or rel in ALLOWED_PEM_FILES:
             continue
-        if full.stat().st_size > 2 * 1024 * 1024:
+        if full.stat().st_size > MAX_SCAN_BYTES:
             continue
         data = full.read_bytes()
-        if PRIVATE_KEY_HEADER.search(data) and rel != "scripts/check-repo-hygiene.py":
+        if PRIVATE_KEY_HEADER.search(data):
             problems.append(f"{rel}: contains a PEM private key header")
     return problems
 

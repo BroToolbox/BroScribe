@@ -37,6 +37,11 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["preflight"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["draft"])
+        self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
+        self.assertNotIn("private-signer-linux-x86_64", self.workflow)
+        self.assertIn("name: release-symbols-${{ matrix.platform }}", self.jobs["build"])
+        self.assertIn("if-no-files-found: error", self.jobs["build"].split("Upload workflow debug symbols", 1)[1].split("Upload workflow SPDX SBOM", 1)[0])
         self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["build"])
         self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["verify"])
         self.assertIn('--locked --workspace --all-targets -- -D warnings', self.jobs["verify"])
@@ -71,7 +76,10 @@ class ReleaseWorkflow(unittest.TestCase):
         preparation, signing = draft.split("      - name: Sign and verify the update envelope", 1)
         signing, publication = signing.split("      - name: Stage draft for owner review", 1)
         self.assertIn("actions/download-artifact@", preparation)
-        self.assertIn("--packages artifacts --tag", preparation)
+        self.assertIn("cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign", preparation)
+        self.assertIn("--packages artifacts", preparation)
+        self.assertIn("--expected-commit \"$GITHUB_SHA\"", preparation)
+        self.assertIn("--release-notes-file \"$RUNNER_TEMP/changelog-notes.md\"", preparation)
         self.assertIn("umask 077", signing)
         self.assertIn('UPDATE_SIGNING_KEY is absent', signing)
         self.assertIn('rm -f -- "$work/seed"', signing)
@@ -84,6 +92,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn(gate + ' "${assets[@]}"', preparation)
         self.assertIn(gate + ' ${envelope[@]+"${envelope[@]}"} "${assets[@]}"', publication)
         self.assertIn('envelope=(--envelope)', publication)
+        self.assertIn("gh release delete-asset", publication)
+        self.assertIn("Downloaded staged digest mismatch", publication)
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
         self.assertLess(publication.index("release-metadata.py assets"), publication.index("gh release create"))
@@ -121,7 +131,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('timeout-minutes:', refresh)
         self.assertIn(
             "    if: github.repository == 'BroToolbox/BroScribe' && "
-            "(github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)\n",
+            "(github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))\n",
             refresh,
         )
         self.assertIn("gh api \"repos/$GH_REPO/releases/latest\"", refresh)
@@ -173,6 +183,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs: [supply-chain, macos, linux, windows]", ci)
         self.assertEqual(3, ci.count("    needs: supply-chain\n"))
         self.assertIn('feature "(test-no-fsync|test-support)"', ci)
+        self.assertIn("build --locked -p broscribe-app --bin broscribe-app", ci)
+        docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
+        self.assertIn("cargo build --locked -p broscribe-app --bin broscribe-app", docker_script)
+        self.assertIn("APT::Update::Error-Mode=any", docker_script)
 
     def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
         refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
@@ -289,7 +303,8 @@ class RefreshUpdate(unittest.TestCase):
                         if failure == "upload" and uploaded == [signed]:
                             raise subprocess.CalledProcessError(1, command)
                     else:
-                        public = Path(command[-1]) / refresh.ENVELOPE
+                        self.assertIn("--clobber", command)
+                        public = Path(command[command.index("--dir") + 1]) / refresh.ENVELOPE
                         asset = backup if failure == "download" else uploaded[-1]
                         public.write_bytes(asset.read_bytes())
 

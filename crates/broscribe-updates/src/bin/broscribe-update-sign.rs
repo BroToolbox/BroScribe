@@ -3,7 +3,7 @@
 //! Exposes the same `update sign-manifest --key-file <PATH> --manifest-stdin`
 //! and `update verify-manifest --envelope-stdin [--allow-expired]` contract as
 //! `broscribe`, using only `broscribe-updates` (no ML runtimes, CMake, GPUI,
-//! SQLite, Tokio, or MCP dependencies). Not shipped in desktop packages.
+//! Tokio, or MCP dependencies). Not shipped in desktop packages.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -59,7 +59,9 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
                         let path = args
                             .get(i + 1)
                             .ok_or_else(|| Error::InvalidInput(usage.into()))?;
-                        if key_file.replace(PathBuf::from(path)).is_some() {
+                        if path.to_str().is_some_and(|s| s.starts_with('-'))
+                            || key_file.replace(PathBuf::from(path)).is_some()
+                        {
                             return Err(Error::InvalidInput(usage.into()));
                         }
                         i += 2;

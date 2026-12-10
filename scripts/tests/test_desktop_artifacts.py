@@ -1,6 +1,7 @@
 """Offline archive, privacy, relocation and provenance regressions."""
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path, PureWindowsPath
 import json
 import os
@@ -488,9 +489,20 @@ class DesktopArtifacts(unittest.TestCase):
                 patch.object(package, "run", side_effect=self.read_rustflags):
             package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
         self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(rust_lld))
+        # A PATH-resolved linker name is also accepted; a missing path fails.
+        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "lld-link.exe"}, clear=True), \
+                patch.object(package.shutil, "which", side_effect=lambda name: {
+                    "link.exe": str(self.msvc / "link.exe"),
+                    "lld-link.exe": str(rust_lld),
+                }.get(name)), \
+                patch.object(package, "run", side_effect=self.read_rustflags):
+            package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
+        self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(rust_lld))
         with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(self.root / "missing.exe")},
                         clear=True), \
-                patch.object(package.shutil, "which", return_value=str(self.msvc / "link.exe")), \
+                patch.object(package.shutil, "which", side_effect=lambda name: {
+                    "link.exe": str(self.msvc / "link.exe"),
+                }.get(name)), \
                 patch.object(package, "run") as run:
             with self.assertRaisesRegex(ValueError, "configured Windows linker does not exist"):
                 package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
@@ -720,9 +732,10 @@ class DesktopArtifacts(unittest.TestCase):
         self.assertEqual(2, obsolete.returncode)
         self.assertIn("Usage: install.sh", obsolete.stderr)
 
-    def test_pe_import_directory_rejects_unshipped_runtime_dlls(self):
-        def make_pe_with_dll(dll_name: bytes) -> bytes:
-            buf = bytearray(0x400)
+    def test_pe_import_directory_delay_load_truncation_and_signing_checks(self):
+        def make_pe_with_dll(dll_name: bytes, *, delay_dll: bytes | None = None,
+                             with_security: bool = False, terminate: bool = True) -> bytes:
+            buf = bytearray(0x500)
             buf[0:2] = b"MZ"
             struct.pack_into("<I", buf, 60, 0x80)
             opt_size = 240
@@ -730,24 +743,138 @@ class DesktopArtifacts(unittest.TestCase):
             opt = 0x80 + 24
             struct.pack_into("<H", buf, opt, 0x20B)
             struct.pack_into("<I", buf, opt + 108, 16)
-            # Import directory at RVA 0x2000, size 40
-            struct.pack_into("<II", buf, opt + 112 + 8, 0x2000, 40)
+            # Import directory at RVA 0x2000, size 40 (or 20 when unterminated)
+            struct.pack_into("<II", buf, opt + 112 + 8, 0x2000, 40 if terminate else 20)
+            if delay_dll is not None:
+                struct.pack_into("<II", buf, opt + 112 + 13 * 8, 0x2100, 64)
+            if with_security:
+                struct.pack_into("<II", buf, opt + 112 + 4 * 8, 0x480, 32)
             sect = opt + opt_size
-            # Section: vaddr=0x2000, vsize=0x200, raw_size=0x200, raw_ptr=0x200
             struct.pack_into("<8sIIII", buf, sect, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x200)
-            # Import descriptor at raw 0x200 -> DLL name at RVA 0x2040 (raw 0x240)
             struct.pack_into("<IIIII", buf, 0x200, 0x2080, 0, 0, 0x2040, 0x2090)
             buf[0x240:0x240 + len(dll_name) + 1] = dll_name + b"\0"
+            if delay_dll is not None:
+                struct.pack_into("<IIIIIIII", buf, 0x300, 1, 0x2180, 0x2190, 0x21A0, 0x21B0, 0, 0, 0)
+                buf[0x380:0x380 + len(delay_dll) + 1] = delay_dll + b"\0"
             return bytes(buf)
 
-        verify.check_pe(make_pe_with_dll(b"KERNEL32.dll"))
+        self.assertFalse(verify.check_pe(make_pe_with_dll(b"KERNEL32.dll")))
+        self.assertTrue(verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", with_security=True)))
         for bad in (b"VCRUNTIME140.dll", b"sherpa-onnx-c-api.dll", b"onnxruntime.dll", b"ucrtbase.dll"):
             with self.subTest(dll=bad):
                 with self.assertRaisesRegex(ValueError, "unshipped runtime DLL"):
                     verify.check_pe(make_pe_with_dll(bad))
+        with self.assertRaisesRegex(ValueError, "unshipped runtime DLL"):
+            verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", delay_dll=b"VCRUNTIME140.dll"))
+        with self.assertRaisesRegex(ValueError, "unterminated PE import directory"):
+            verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", terminate=False))
+        # Truncated optional header (declares 240 bytes in a 154-byte file) must fail.
+        trunc = bytearray(154)
+        trunc[0:2] = b"MZ"
+        struct.pack_into("<I", trunc, 60, 0x80)
+        struct.pack_into("<4sHHIIIHH", trunc, 0x80, b"PE\0\0", 0x8664, 1, 0, 0, 0, 240, 2)
+        struct.pack_into("<H", trunc, 0x80 + 24, 0x20B)
+        with self.assertRaisesRegex(ValueError, "truncated PE optional header"):
+            verify.check_pe(bytes(trunc))
+        # Windows signing provenance must match actual PE security directories and keys.
+        verify.validate_windows_signing({"status": "unsigned"}, {"broscribe.exe": False})
+        with self.assertRaisesRegex(ValueError, "only status"):
+            verify.validate_windows_signing({"status": "unsigned", "extra": "x"}, {"broscribe.exe": False})
+        with self.assertRaisesRegex(ValueError, "lack a PE security directory"):
+            verify.validate_windows_signing(
+                {"status": "authenticode-timestamped", "thumbprint": "AA", "subject": "CN=X",
+                 "timestamp_server": "https://ts.invalid"},
+                {"broscribe.exe": False},
+            )
+        verify.validate_windows_signing(
+            {"status": "authenticode-timestamped", "thumbprint": "AA", "subject": "CN=X",
+             "timestamp_server": "https://ts.invalid"},
+            {"broscribe.exe": True},
+        )
 
-    def test_elf_max_glibc_rejects_newer_symbol_versions(self):
-        binary = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39\0GLIBC_2.40")
-        verify.elf_runpath(binary, 62, max_glibc=(2, 40))
+    def test_elf_max_glibc_handles_two_and_three_component_versions(self):
+        binary = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39.0\0GLIBC_2.39")
+        verify.elf_runpath(binary, 62, max_glibc=verify.parse_glibc("2.39"))
+        newer = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39\0GLIBC_2.40")
+        verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.40"))
         with self.assertRaisesRegex(ValueError, "GLIBC_2.40"):
-            verify.elf_runpath(binary, 62, max_glibc=(2, 39))
+            verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.39"))
+
+    def test_archive_debug_symbols_requires_every_shipping_binary(self):
+        for target, ext in ((LINUX[0], ".debug"), (WINDOWS, ".pdb")):
+            with self.subTest(target=target):
+                sym_src = self.root / f"syms-{target}"
+                sym_src.mkdir()
+                build = {"version": "1.2.3", "build": 42, "target": target}
+                for name in BINARIES[:-1]:
+                    (sym_src / f"{name}{ext}").write_bytes(b"sym")
+                with self.assertRaisesRegex(ValueError, f"missing {ext} debug symbols.*{BINARIES[-1]}"):
+                    package.archive_debug_symbols(sym_src, self.dist, build)
+                (sym_src / f"{BINARIES[-1].replace('-', '_')}{ext}").write_bytes(b"sym")
+                archive_path = package.archive_debug_symbols(sym_src, self.dist, build)
+                with zipfile.ZipFile(archive_path) as zf:
+                    self.assertEqual(len(zf.namelist()), len(BINARIES))
+
+    def test_combined_manifest_binds_commit_build_lock_dmg_and_release_notes_file(self):
+        from test_release_metadata import NOW, SIGNING, make_bundle, zip_app
+
+        metadata = load_script("release-metadata.py")
+        packages = self.root / "bound-packages"
+        packages.mkdir()
+        desktop = None
+        for target in (*LINUX, WINDOWS):
+            build, files = self.fixture(target)
+            label = TARGETS[target][1]
+            folder = packages / (label if target != WINDOWS else label + "-unsigned")
+            folder.mkdir()
+            archive = package.write_release(folder, self.work, build, files, [])
+            desktop = json_object(archive.with_name(
+                archive.name.removesuffix(".zip").removesuffix(".tar.gz") + ".provenance.json"
+            ).read_bytes())
+        folder = packages / "macos-arm64-notarized"
+        folder.mkdir()
+        app = make_bundle(self.root, build=42, version="1.2.3")
+        info = app / "Contents/Resources/build-info.json"
+        build = json_object(info.read_bytes())
+        info.write_bytes(json_bytes(build | {name: desktop[name] for name in ("git", "cargo_lock_sha256")}))
+        zip_path = zip_app(app, folder / "BroScribe-1.2.3-42-macos-arm64.zip")
+        dmg = zip_path.with_suffix(".dmg")
+        dmg.write_bytes(b"synthetic disk image")
+        dmg_sha = metadata.sha256_file(dmg)
+        dmg.with_name(dmg.name + ".sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
+        record = metadata.provenance(zip_path, app, SIGNING | {"team_identifier": metadata.MACOS_TEAM},
+                                     "synthetic-id", "Accepted", folder)
+        record["disk_image"] = {"name": dmg.name, "sha256": dmg_sha}
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
+        zip_path.with_name(zip_path.name + ".sha256").write_text(
+            f'{record["artifact"]["sha256"]}  {zip_path.name}\n'
+        )
+        notes_file = self.root / "notes.md"
+        notes_file.write_text("--leading-dash-section\n- Fix A\n", encoding="utf-8")
+        out_manifest = self.root / "manifest.json"
+        lock_file = self.root / "Cargo.lock"
+        lock_file.write_bytes(b"lock")
+        # Matching commit/build + --release-notes-file with leading dashes passes.
+        rc = metadata.main([
+            "manifest", "--packages", str(packages), "--tag", "v1.2.3",
+            "--expected-commit", desktop["git"]["commit"],
+            "--expected-build", "42",
+            "--release-notes-file", str(notes_file),
+            "--out", str(out_manifest),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_manifest.read_text())["release_notes"], "--leading-dash-section\n- Fix A")
+        # Mismatched commit, build, lockfile, or tampered DMG fail closed.
+        with self.assertRaisesRegex(metadata.MetadataError, "expected commit|for commit"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_commit="0" * 40)
+        with self.assertRaisesRegex(metadata.MetadataError, "for build"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_build=99)
+        with self.assertRaisesRegex(metadata.MetadataError, "Cargo.lock SHA-256"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_cargo_lock_sha256="0" * 64)
+        dmg.write_bytes(b"tampered disk image")
+        with self.assertRaisesRegex(metadata.MetadataError, "does not match"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        tampered_sha = hashlib.sha256(b"tampered disk image").hexdigest()
+        dmg.with_name(f"{dmg.name}.sha256").write_text(f"{tampered_sha}  {dmg.name}\n")
+        with self.assertRaisesRegex(metadata.MetadataError, "disagrees with provenance disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)

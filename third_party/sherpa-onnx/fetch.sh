@@ -132,15 +132,24 @@ unpack_bz2_tar() {
   fi
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
-      local seven_zip=""
+      local seven_zip="" win_tar=""
       if command -v 7z >/dev/null 2>&1; then
         seven_zip="7z"
+      elif command -v cygpath >/dev/null 2>&1; then
+        local candidate
+        candidate="$(cygpath -u "${PROGRAMFILES:-C:\\Program Files}/7-Zip/7z.exe")"
+        [[ -x "$candidate" ]] && seven_zip="$candidate"
       elif [[ -x "/c/Program Files/7-Zip/7z.exe" ]]; then
         seven_zip="/c/Program Files/7-Zip/7z.exe"
       fi
       if [[ -n "$seven_zip" ]]; then
-        if [[ -x "/c/Windows/System32/tar.exe" ]] && command -v cygpath >/dev/null 2>&1; then
-          "$seven_zip" x -so -bd -tbzip2 "$archive" | /c/Windows/System32/tar.exe -xf - -C "$(cygpath -w "$dest_dir")"
+        if command -v cygpath >/dev/null 2>&1; then
+          local tar_candidate
+          tar_candidate="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}/System32/tar.exe")"
+          [[ -x "$tar_candidate" ]] && win_tar="$tar_candidate"
+        fi
+        if [[ -n "$win_tar" ]]; then
+          "$seven_zip" x -so -bd -tbzip2 "$archive" | "$win_tar" -xf - -C "$(cygpath -w "$dest_dir")"
         else
           "$seven_zip" x -so -bd -tbzip2 "$archive" | tar -xf - -C "$dest_dir"
         fi

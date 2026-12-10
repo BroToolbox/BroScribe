@@ -11,8 +11,9 @@
 # user (the checkout owner's UID) for the rest so permission-based tests are enforced:
 # reject Metal in the workspace feature tree (except wgpu's own inert
 # "metal" feature, below), then warning-free Clippy, `cargo test` (which builds
-# and links every workspace crate, example and test with lld) and the
-# third-party licence inventory. Linux builds the portable CPU baseline.
+# and links workspace tests and examples with lld), a `broscribe-app` binary
+# link check (full workspace), and the third-party licence inventory. Linux
+# builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
@@ -84,18 +85,19 @@ printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
 printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\n' >/etc/apt/apt.conf.d/80-broscribe-retries
 echo "installing the native build packages"
 for attempt in 1 2 3; do
-  if apt-get update -qq; then
+  if apt-get -o APT::Update::Error-Mode=any update -qq && (
+    apt-get install -y -qq --no-install-recommends \
+      libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
+      libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+      libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
+      build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
+  ); then
     break
   fi
   [[ "\$attempt" -lt 3 ]] || exit 1
   rm -rf /var/lib/apt/lists/*
   sleep \$((attempt * 5))
 done
-apt-get install -y -qq --no-install-recommends \
-  libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
-  libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-  libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
-  build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
 echo "native build packages installed"
 cd /src
 rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN"
@@ -131,6 +133,9 @@ fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
 cargo test --locked --no-fail-fast ${packages}
 if $full_workspace; then
+  # broscribe-app sets test = false on its bin and has no integration tests, so
+  # cargo test alone does not link the shipping GUI executable.
+  cargo build --locked -p broscribe-app --bin broscribe-app
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
 echo "linux build, clippy, tests and feature check passed"
