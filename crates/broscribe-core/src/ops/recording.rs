@@ -658,7 +658,11 @@ pub fn reference_clip(
                     .as_ref()
                     .is_none_or(|id| !exclude_meetings.contains(id))
         })
-        .filter_map(|print| reference_clip_of(person, &print.source))
+        .filter_map(|print| clip_of(person, &print.source))
+        .map(|clip| Clip {
+            end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
+            ..clip
+        })
         .find(|clip| {
             if unavailable.contains(&clip.source) {
                 return false;
@@ -688,36 +692,26 @@ fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> 
     }
 }
 
-fn reference_clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
+/// Where a voiceprint's audio can be replayed from: its longest contributing
+/// range ([`VoiceprintSource::audio_ranges`]), never the span across ranges,
+/// which can hold other speakers.
+pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
     let source = clip_source(person, src)?;
-    let (start_s, end_s) = src
-        .audio_ranges()
-        .filter_map(|[start, end]| {
-            let (start, end) = (f64::from(start), f64::from(end));
-            if !start.is_finite() || !end.is_finite() || start < 0.0 {
-                return None;
-            }
-            let end = end.min(start + super::MAX_SAMPLE_S);
-            (end > start).then_some((start, end))
-        })
+    let ranges: Vec<(f64, f64)> = if src.ranges.is_empty() {
+        vec![(src.start, src.end)]
+    } else {
+        src.ranges
+            .iter()
+            .map(|&[start, end]| (f64::from(start), f64::from(end)))
+            .collect()
+    };
+    let (start_s, end_s) = ranges
+        .into_iter()
+        .filter(|&(start, end)| start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
         .min_by(|&(a, b), &(c, d)| (d - c).total_cmp(&(b - a)).then_with(|| a.total_cmp(&c)))?;
     Some(Clip {
         source,
         start_s,
         end_s,
-    })
-}
-
-/// Where a voiceprint's audio can be replayed from.
-pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
-    let valid = src.start >= 0.0 && src.end > src.start;
-    if !valid {
-        return None;
-    }
-    let source = clip_source(person, src)?;
-    Some(Clip {
-        source,
-        start_s: src.start,
-        end_s: src.end,
     })
 }

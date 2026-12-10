@@ -1877,6 +1877,30 @@ fn reference_clip_plays_longest_contributing_range_capped_to_max_sample() {
 }
 
 #[test]
+fn clip_of_never_spans_across_a_samples_ranges() {
+    let person = pid(ANA);
+    let m = meeting(MA, 10, Vec::new());
+    let mut print = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        10.0,
+        120.0,
+        VoiceprintKind::Confirmation,
+        Strength::Confirmed,
+    );
+    print.source.ranges = vec![[10.0, 12.0], [100.0, 120.0]];
+    let clip = clip_of(&person, &print.source).unwrap();
+    // Every player of stored samples (People, duplicates, checks, export)
+    // plays one turn, uncapped; only the known-voice comparison caps it.
+    assert_eq!((clip.start_s, clip.end_s), (100.0, 120.0));
+    print.source.ranges.clear();
+    let clip = clip_of(&person, &print.source).unwrap();
+    assert_eq!((clip.start_s, clip.end_s), (10.0, 120.0));
+}
+
+#[test]
 fn reference_clip_excludes_specified_meetings() {
     let person = pid(ANA);
     let mut m = meeting(MA, 10, Vec::new());
