@@ -1190,6 +1190,7 @@ mod tests {
                 Kind::Document => "AXWebArea",
                 Kind::Group => "AXGroup",
                 Kind::Outline => "AXOutline",
+                Kind::List => "AXList",
                 Kind::TabGroup => "AXTabGroup",
                 Kind::Row => "AXRow",
                 Kind::Button => "AXButton",

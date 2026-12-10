@@ -2738,7 +2738,14 @@ impl SetupAssistant {
                 .providers
                 .update(cx, |providers, cx| providers.reload(cx)),
             Step::Words => self.load_models(cx),
-            Step::MeetingApps => self.load_meeting_apps(cx),
+            Step::MeetingApps => {
+                self.load_meeting_apps(cx);
+                if self.system_settings.host_platform() == HostPlatform::Linux
+                    && self.models.is_none()
+                {
+                    self.load_models(cx);
+                }
+            }
             Step::Agents => self.agents.update(cx, |agents, cx| agents.reload(cx)),
             _ => {}
         }
@@ -4025,6 +4032,38 @@ impl SetupAssistant {
         self.download(cx)
             .clone()
             .update(cx, |downloads, cx| downloads.start(state, models, cx))
+    }
+
+    pub(in crate::views::setup) fn download_linux_ocr(&mut self, cx: &mut Context<Self>) -> bool {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        let model = self
+            .models
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|list| {
+                list.rows
+                    .iter()
+                    .find(|row| row.id == LINUX_OCR_MODEL_ID)
+                    .map(|row| DownloadModel {
+                        id: row.id.clone(),
+                        name: list.model_name(&row.id),
+                        bytes: row.bytes,
+                        installed: row.installed(),
+                    })
+            })
+            .unwrap_or_else(|| DownloadModel {
+                id: LINUX_OCR_MODEL_ID.into(),
+                name: "Ocrs Tile OCR (Linux)".into(),
+                bytes: LINUX_OCR_MODEL_BYTES,
+                installed: false,
+            });
+        if model.installed || self.low_disk(model.bytes) {
+            return false;
+        }
+        let state = self.state.clone();
+        self.download(cx)
+            .clone()
+            .update(cx, |downloads, cx| downloads.start(state, vec![model], cx))
     }
 
     fn low_disk(&self, needed: u64) -> bool {

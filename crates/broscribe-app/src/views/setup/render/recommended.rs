@@ -293,7 +293,79 @@ impl SetupAssistant {
                 }
             }
         }
+        if self.system_settings.host_platform() == HostPlatform::Linux {
+            el = el.child(self.render_linux_ocr_setup(cx));
+        }
         el.into_any_element()
+    }
+
+    /// Optional local OCR model download on Linux X11 inside Setup → Meeting apps.
+    fn render_linux_ocr_setup(&self, cx: &mut Context<Self>) -> Div {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        let row = self
+            .models
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .and_then(|list| list.rows.iter().find(|r| r.id == LINUX_OCR_MODEL_ID));
+        let installed = row.is_some_and(ModelRow::installed);
+        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
+        let bytes = crate::ui::format::bytes(size);
+        let x11_available = broscribe_platform_native::NativePlatform::window_titles_available();
+        let running = self.download(cx).read(cx).running();
+        let low_disk = self.low_disk(size);
+        let mut section = kit::stack()
+            .items_start()
+            .pt_2()
+            .child(crate::ui::heading(
+                "setup-linux-ocr-heading",
+                "Tile nameplate OCR (optional)",
+            ))
+            .child(muted(
+                "setup-linux-ocr-note",
+                format!(
+                    "On composited Linux X11, BroScribe can read unnamed meeting tiles locally in memory ({bytes}, CC-BY-SA-4.0). Wayland uses Accessibility only."
+                ),
+                cx,
+            ));
+        if installed {
+            section = section.child(kit::status_line(
+                "setup-linux-ocr-state",
+                kit::StatusKind::Done,
+                "Linux tile OCR model installed",
+                cx,
+            ));
+        } else if !x11_available {
+            section = section.child(kit::status_line(
+                "setup-linux-ocr-state",
+                kit::StatusKind::Attention,
+                "Unavailable on Wayland or headless sessions (Accessibility only).",
+                cx,
+            ));
+        } else if low_disk {
+            section = section.child(kit::status_line(
+                "setup-linux-ocr-state",
+                kit::StatusKind::Attention,
+                format!("Not enough free disk space to download the OCR model ({bytes})."),
+                cx,
+            ));
+        } else {
+            section = section
+                .child(
+                    Button::new("setup-download-linux-ocr")
+                        .label(if running {
+                            "Waiting for current download…".into()
+                        } else {
+                            format!("Download OCR model ({bytes})")
+                        })
+                        .outline()
+                        .disabled(self.busy || running)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.download_linux_ocr(cx);
+                        })),
+                )
+                .when(running, |el| el.children(self.render_download(cx)));
+        }
+        section
     }
 
     /// One meeting app's detection policy (auto, ask or off) as one radio

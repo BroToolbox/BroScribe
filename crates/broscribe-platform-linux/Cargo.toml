@@ -28,6 +28,9 @@ notify = "=8.2.2"
 # Decodes the tray's waveform PNGs (the brand files) into the ARGB pixmaps
 # StatusNotifierItem hosts draw; already locked through GPUI's image crate.
 png = "=0.18.1"
+# Pure-Rust local OCR for optional Linux X11 meeting-tile nameplates (MIT OR Apache-2.0).
+ocrs = { version = "=0.14.0", default-features = false, features = ["onnx"] }
+rten = "=0.28.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 broscribe-readers = { workspace = true, features = ["conformance"] }

@@ -279,7 +279,8 @@ pub fn run_probe_cancellable(
         slowest_ms,
         visual_permitted,
         visual_samples,
-        silent_selector_warning: engine.silent_selector_warning(),
+        silent_selector_warning: engine.silent_selector_warning()
+            && (engine.has_ax_speaking_source() || (options.visual && visual_permitted)),
         transitions,
     })
 }

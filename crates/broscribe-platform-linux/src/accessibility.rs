@@ -9,11 +9,12 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
+use atspi::proxy::component::ComponentProxy;
 use atspi::proxy::document::DocumentProxy;
 use atspi::proxy::text::TextProxy;
-use atspi::{Event, EventTypeProperties, ObjectRefOwned, Role, State};
+use atspi::{CoordType, Event, EventTypeProperties, ObjectRefOwned, Role, State};
 use broscribe_platform::{
-    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation,
+    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect,
     AxScope, AxScopePolicy, AxTree, DocumentContext, Error, Result, ax_transient,
 };
 use futures::channel::{mpsc as asynchronous, oneshot};
@@ -275,6 +276,7 @@ fn mapped(
     name: Option<String>,
     text: Option<String>,
     attributes: &HashMap<String, String>,
+    frame: Option<AxRect>,
 ) -> AxNode {
     let role = role_name(role);
     let value = text.or_else(|| (role == "AXStaticText").then(|| name.clone()).flatten());
@@ -293,7 +295,7 @@ fn mapped(
             .get("class")
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
-        frame: None,
+        frame,
         document: None,
         children: Vec::new(),
     }
@@ -324,6 +326,8 @@ struct Native {
     iconified: Option<bool>,
     /// A document's URL.
     url: Option<String>,
+    /// Screen-space bounding rectangle from AT-SPI Component, when available.
+    frame: Option<AxRect>,
 }
 
 /// One object placed in a snapshot.
@@ -345,7 +349,13 @@ fn place(
     hidden: Option<bool>,
     scope: &AxScope,
 ) -> Placed {
-    let mut node = mapped(native.role, native.name, native.text, &native.attributes);
+    let mut node = mapped(
+        native.role,
+        native.name,
+        native.text,
+        &native.attributes,
+        native.frame,
+    );
     let hidden = if node.role == "AXWindow" {
         // Unknown state never makes a window count as visible.
         Some(hidden.unwrap_or(false) || native.iconified.unwrap_or(true))
@@ -409,6 +419,26 @@ async fn read_document_attributes(
     document.get_attributes().await
 }
 
+async fn read_frame(connection: &zbus::Connection, proxy: &AccessibleProxy<'_>) -> Option<AxRect> {
+    let component = ComponentProxy::builder(connection)
+        .destination(proxy.inner().destination().clone())
+        .ok()?
+        .path(proxy.inner().path().clone())
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .ok()?;
+    let (x, y, width, height) = component.get_extents(CoordType::Screen).await.ok()?;
+    let rect = AxRect {
+        x: x as f64,
+        y: y as f64,
+        width: width as f64,
+        height: height as f64,
+    };
+    rect.is_valid().then_some(rect)
+}
+
 /// Reads `object` and, within the budget, its subtree. A failure below the
 /// root never fails the snapshot: it marks it incomplete. `hidden`: the
 /// ancestor window's minimized state, `None` above any window.
@@ -456,6 +486,14 @@ fn walk<'a>(
         } else {
             None
         };
+        let frame = if hidden != Some(true)
+            && !matches!(ax_role, "AXApplication" | "AXStaticText")
+            && has(atspi::Interface::Component)
+        {
+            read_frame(connection, &proxy).await
+        } else {
+            None
+        };
         let Placed {
             mut node,
             hidden,
@@ -468,6 +506,7 @@ fn walk<'a>(
                 attributes,
                 iconified,
                 url,
+                frame,
             },
             || format!("{}{}", proxy.inner().destination(), proxy.inner().path()),
             depth,
@@ -850,6 +889,7 @@ mod tests {
             Kind::Group if web => Role::Section,
             Kind::Group => Role::Panel,
             Kind::Outline => Role::Tree,
+            Kind::List => Role::List,
             Kind::TabGroup => Role::PageTabList,
             Kind::Row => Role::TreeItem,
             Kind::Button => Role::Button,
@@ -898,6 +938,7 @@ mod tests {
                 attributes,
                 iconified,
                 url,
+                frame: None,
             },
             || format!(":1.42/org/a11y/atspi/accessible/{key}"),
             depth,
@@ -932,6 +973,7 @@ mod tests {
                 attributes: HashMap::new(),
                 iconified: None,
                 url: None,
+                frame: None,
             };
             let mut root = place(application, String::new, 0, None, &scope).node;
             root.children = windows
@@ -953,7 +995,13 @@ mod tests {
             ("id".to_owned(), "hangup-button".to_owned()),
             ("class".to_owned(), "control  leave".to_owned()),
         ]);
-        let button = mapped(Role::Button, Some("Leave call".into()), None, &attributes);
+        let button = mapped(
+            Role::Button,
+            Some("Leave call".into()),
+            None,
+            &attributes,
+            None,
+        );
         assert_eq!(button.role, "AXButton");
         assert_eq!(button.title.as_deref(), Some("Leave call"));
         assert_eq!(button.description.as_deref(), Some("Leave call"));
@@ -966,6 +1014,7 @@ mod tests {
             Some("You left the meeting".into()),
             None,
             &HashMap::new(),
+            None,
         );
         assert_eq!(label.value.as_deref(), Some("You left the meeting"));
         let text = mapped(
@@ -973,6 +1022,7 @@ mod tests {
             Some("name".into()),
             Some("content".into()),
             &HashMap::new(),
+            None,
         );
         assert_eq!(text.value.as_deref(), Some("content"));
         let attrs = |pairs: &[(&str, &str)]| -> HashMap<String, String> {

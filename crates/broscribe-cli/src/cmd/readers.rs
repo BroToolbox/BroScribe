@@ -106,7 +106,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: ReadersCmd) -> Result<()> {
         }
         ReadersCmd::Probe(args) => {
             let reader = NativePlatform::app_ui_reader();
-            let visual = NativePlatform::visual_tile_reader();
+            let visual = NativePlatform::visual_tile_reader_for(ctx.data_dir());
             let monitor = NativePlatform::mic_usage_monitor();
             let inspector = NativePlatform::window_inspector();
             let cancelled = Arc::new(AtomicBool::new(false));

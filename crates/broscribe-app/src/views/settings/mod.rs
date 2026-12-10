@@ -2248,6 +2248,12 @@ impl SettingsView {
                 self.load_mics(cx);
                 self.load_meeting_apps(cx);
                 self.load_permissions(cx);
+                if broscribe_platform_native::NativePlatform::host_platform()
+                    == broscribe_platform::HostPlatform::Linux
+                    && self.models.list.rows.is_empty()
+                {
+                    self.load_models(cx);
+                }
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
             SettingsPage::SummariesAndTemplates => {
@@ -4379,6 +4385,7 @@ pub(crate) fn role_label(role: &str) -> String {
         "diarization" => "Speaker separation".into(),
         "speaker_embedding" => "Speaker recognition".into(),
         "text_embedding" => "Search".into(),
+        "ocr" => "Tile OCR".into(),
         "llm" => "Language model".into(),
         _ => "Other models".into(),
     }

@@ -101,7 +101,12 @@ policy_without_titles = "ask"
 [[apps]]
 id = "discord"
 name = "Discord"
-bundle_ids = ["com.hnc.Discord", "discord", "com.discordapp.Discord", "discord.exe"]
+bundle_ids = [
+    "com.hnc.Discord", "com.hnc.DiscordPTB", "com.hnc.DiscordCanary",
+    "discord", "discord-ptb", "discord-canary",
+    "com.discordapp.Discord", "com.discordapp.DiscordCanary",
+    "discord.exe", "discordptb.exe", "discordcanary.exe",
+]
 # Voice channels are often not meetings.
 policy = "ask"
 

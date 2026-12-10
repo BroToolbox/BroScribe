@@ -720,9 +720,10 @@ impl AppReaders {
     /// the platform reader on the background executor.
     pub fn attach(data_dir: PathBuf, admission: Arc<ModeLease>, cx: &mut App) -> Entity<Self> {
         let link = Arc::new(AgentLink(Endpoint::new(&data_dir)));
+        let visual = NativePlatform::visual_tile_reader_for(&data_dir);
         Self::with_factory(
             Box::new(|| -> Arc<dyn AppUiReader> { Arc::from(NativePlatform::app_ui_reader()) }),
-            NativePlatform::visual_tile_reader(),
+            visual,
             link,
             data_dir,
             admission,

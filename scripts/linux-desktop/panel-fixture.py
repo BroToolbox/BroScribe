@@ -64,10 +64,12 @@ if args.showcase:
                         "end_s": float(start) + max(2.5, len(text.split()) * 0.38),
                         "text": text, "speaker": speaker},
         })
+PROTOCOL = 9
+
 state = {
     "pid": os.getpid(),
     "version": "synthetic",
-    "protocol": 8,
+    "protocol": PROTOCOL,
     "library": library,
     "jobs": {"running": None, "waiting": 0, "deferred": 0},
     "preview": preview,
@@ -95,7 +97,7 @@ class Protocol(socketserver.StreamRequestHandler):
                 return
             if method == "ping":
                 send(id=request["id"], ok=True, result={
-                    "pid": os.getpid(), "version": "synthetic", "protocol": 8,
+                    "pid": os.getpid(), "version": "synthetic", "protocol": PROTOCOL,
                     "build": None, "mode": "normal", "readiness": "normal_operational",
                 })
             elif method == "status":

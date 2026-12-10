@@ -379,6 +379,18 @@ impl SettingsView {
             .config()
             .readers
             .visual_fallback_enabled();
+        let host = broscribe_platform_native::NativePlatform::host_platform();
+        let note = match host {
+            broscribe_platform::HostPlatform::MacOs => {
+                "When Screen Recording is already granted and a meeting app does not expose speaking cues over Accessibility, BroScribe inspects tile badges and nameplates in memory only (never prompts or writes images to disk)."
+            }
+            broscribe_platform::HostPlatform::Windows => {
+                "When a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges and runs local Windows OCR in memory only (never prompts or writes images to disk)."
+            }
+            broscribe_platform::HostPlatform::Linux => {
+                "On X11, when a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges in memory and uses the optional local OCR model for unnamed tiles (Wayland uses Accessibility only; never writes images to disk)."
+            }
+        };
         let control = Switch::new("visual-fallback")
             .when(self.use_vertical_fields(cx), |switch| switch.large())
             .checked(on)
@@ -388,12 +400,127 @@ impl SettingsView {
             "settings-visual-fallback-title",
             "settings-visual-fallback-state",
             "Visual speaker fallback",
-            ("settings-visual-fallback-note", "When Screen Recording is already granted and a meeting app does not expose speaking cues over Accessibility, BroScribe inspects tile badges and nameplates in memory only (never prompts or writes images to disk)."),
+            ("settings-visual-fallback-note", note),
             on,
             control,
             cx,
         )
         .children(self.setting_notice("visual-fallback", cx))
+        .when(host == broscribe_platform::HostPlatform::Linux, |el| {
+            el.child(self.render_linux_ocr_install(cx))
+        })
+    }
+
+    /// Optional local OCR model install status & action on Linux.
+    fn render_linux_ocr_install(&self, cx: &mut Context<Self>) -> Div {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        let row = self
+            .models
+            .list
+            .rows
+            .iter()
+            .find(|r| r.id == LINUX_OCR_MODEL_ID);
+        let installed = row.is_some_and(ModelRow::installed);
+        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
+        let pull = self.models.pulls.get(LINUX_OCR_MODEL_ID);
+        let mut box_el = div().flex().flex_col().gap_1().pt_1();
+        match pull {
+            Some(PullState::Running(pct)) => {
+                let label = match pct {
+                    Some(p) => format!(
+                        "Downloading Linux tile OCR model… {}",
+                        crate::ui::format::percent(*p)
+                    ),
+                    None => "Downloading Linux tile OCR model…".into(),
+                };
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Pending,
+                            label,
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-cancel")
+                                .label("Cancel")
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_pull(LINUX_OCR_MODEL_ID, cx);
+                                })),
+                        ),
+                );
+            }
+            Some(PullState::Cancelling) => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Pending,
+                    "Cancelling OCR download…",
+                    cx,
+                ));
+            }
+            _ if installed => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Done,
+                    "Linux tile OCR model installed",
+                    cx,
+                ));
+            }
+            _ if !broscribe_platform_native::NativePlatform::window_titles_available() => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Attention,
+                    "Tile OCR is unavailable on Wayland or headless sessions (Accessibility only).",
+                    cx,
+                ));
+            }
+            _ => {
+                let bytes = crate::ui::format::bytes(size);
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Attention,
+                            format!(
+                                "Optional tile OCR model not installed ({bytes}, CC-BY-SA-4.0)"
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-download")
+                                .label("Download OCR model")
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pull_model(
+                                        LINUX_OCR_MODEL_ID.into(),
+                                        false,
+                                        None,
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+                if let Some(PullState::Failed(err)) = pull {
+                    box_el = box_el.child(kit::status_line(
+                        "settings-linux-ocr-error",
+                        kit::StatusKind::Failed,
+                        err.clone(),
+                        cx,
+                    ));
+                }
+            }
+        }
+        box_el
     }
 
     fn mic_choices(&self, label: SharedString, cx: &Context<Self>) -> crate::ui::select::Picker {

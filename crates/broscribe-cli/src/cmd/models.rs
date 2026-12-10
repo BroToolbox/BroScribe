@@ -189,7 +189,7 @@ pub(crate) fn role_name(role: Role) -> String {
 fn parse_role(s: &str) -> Result<Role> {
     serde_json::from_value(json!(s.trim().replace('-', "_"))).map_err(|_| {
         Error::InvalidInput(format!(
-            "unknown role {s:?} (expected vad, asr, diarization, speaker_embedding or text_embedding)"
+            "unknown role {s:?} (expected vad, asr, diarization, speaker_embedding, text_embedding or ocr)"
         ))
     })
 }

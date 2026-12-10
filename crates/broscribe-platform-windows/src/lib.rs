@@ -54,6 +54,8 @@ pub mod uninstall;
 #[cfg(target_os = "windows")]
 mod update;
 #[cfg(target_os = "windows")]
+mod visual;
+#[cfg(target_os = "windows")]
 mod watcher;
 
 #[cfg(target_os = "windows")]
@@ -84,6 +86,7 @@ mod windows_only {
     };
     pub use crate::ui::{WinAppUiReader, WinStatusItem, WinWindowInspector};
     pub use crate::update::WindowsUpdatePlatform;
+    pub use crate::visual::WinVisualTileReader;
     pub use crate::watcher::WinLibraryWatcher;
     pub use broscribe_platform::ffmpeg_encoder::FfmpegEncoder;
     pub use broscribe_platform::ffmpeg_player::FfplayPlayer;

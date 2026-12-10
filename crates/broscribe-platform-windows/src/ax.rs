@@ -3,7 +3,7 @@
 //! Chromium semantics; traversal, attribute and clipping failures mark the
 //! snapshot incomplete instead of passing for a whole tree.
 use broscribe_platform::{
-    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation,
+    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect,
     AxScope, AxScopePolicy, AxTree, DocumentContext, Error, Result,
 };
 use std::{
@@ -109,6 +109,8 @@ struct Fields {
     value: Option<String>,
     /// A pane supporting the Scroll pattern (read for panes only).
     scrollable: bool,
+    /// Bounding rectangle in screen coordinates, when available.
+    frame: Option<AxRect>,
 }
 
 /// One element onto an [`AxNode`] with macOS Chromium semantics: the
@@ -140,6 +142,7 @@ fn mapped(control_type: UIA_CONTROLTYPE_ID, fields: Fields) -> (AxNode, Option<S
             .class_name
             .map(|c| c.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
+        frame: fields.frame,
         ..AxNode::default()
     };
     (node, url)
@@ -299,6 +302,17 @@ impl Walk<'_> {
                     element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
                 }
                 .is_ok(),
+            frame: unsafe { element.CurrentBoundingRectangle() }
+                .ok()
+                .and_then(|r| {
+                    let rect = AxRect {
+                        x: f64::from(r.left),
+                        y: f64::from(r.top),
+                        width: f64::from(r.right) - f64::from(r.left),
+                        height: f64::from(r.bottom) - f64::from(r.top),
+                    };
+                    rect.is_valid().then_some(rect)
+                }),
         };
         let window = window.map(|token| {
             // Only a known, not-minimized state makes a window visible.
@@ -900,6 +914,7 @@ mod tests {
                 Kind::Document => (UIA_DocumentControlTypeId, None),
                 Kind::Group => (UIA_GroupControlTypeId, None),
                 Kind::Outline => (UIA_TreeControlTypeId, None),
+                Kind::List => (UIA_ListControlTypeId, None),
                 Kind::TabGroup => (UIA_TabControlTypeId, None),
                 Kind::Row => (UIA_TreeItemControlTypeId, None),
                 Kind::Button => (UIA_ButtonControlTypeId, None),
@@ -931,6 +946,7 @@ mod tests {
                     .then(|| text(answer(element.url.as_deref()), incomplete))
                     .flatten(),
                 scrollable: false,
+                frame: None,
             };
             let key = element.key.as_deref();
             let window = top.then(|| {

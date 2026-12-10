@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub mod conformance;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub selector: Option<Selector>,
     #[serde(default = "default_attribute")]
@@ -93,6 +94,7 @@ pub struct CaptionRule {
     pub id: Option<Field>,
 }
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActiveRule {
     pub items: Selector,
     #[serde(default)]
@@ -103,8 +105,13 @@ pub struct ActiveRule {
 /// Data-driven participant tile extraction for speaking/active/muted/self
 /// intervals and optional visual/OCR fallback (design §9).
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TileRule {
     pub items: Selector,
+    /// Optional additional tile container selectors (e.g. supporting both
+    /// Electron DOM trees and native AccessKit/GPUI trees under one app rule).
+    #[serde(default)]
+    pub extra_items: Vec<Selector>,
     pub name: Field,
     #[serde(default)]
     pub fallback_name: Option<Field>,
@@ -348,6 +355,7 @@ impl ReaderRule {
         }
         if let Some(t) = &self.tiles {
             out.push(&t.items);
+            out.extend(&t.extra_items);
             out.extend(field(&t.name));
             out.extend(t.fallback_name.as_ref().and_then(field));
             out.extend(&t.speaking);
@@ -680,7 +688,11 @@ impl RuleEngine {
         let mut anonymous_remote_tiles = 0usize;
 
         for tile in &extracted.tiles {
-            let vis = visual_by_id.get(tile.tile_id.as_str()).copied();
+            let vis = tile
+                .frame
+                .is_some()
+                .then(|| visual_by_id.get(tile.tile_id.as_str()).copied())
+                .flatten();
             let raw_name = tile
                 .name
                 .as_deref()
@@ -863,48 +875,69 @@ fn is_in_hidden_subtree(root: &AxNode, target: *const AxNode, parent_hidden: boo
 
 fn extract_tiles(rule: &TileRule, tree: &AxTree) -> Vec<ExtractedTile> {
     let mut out = Vec::new();
-    for (idx, item) in rule.items.select(&tree.root).into_iter().enumerate() {
-        let hidden = is_in_hidden_subtree(&tree.root, item, false).unwrap_or(false);
-        let mut name = rule
-            .name
-            .read(item)
-            .or_else(|| rule.fallback_name.as_ref().and_then(|f| f.read(item)));
-        let mut active = rule.active.iter().any(|s| s.any(item));
-        if let Some(suffix) = &rule.description_active_suffix
-            && let Some(desc) = item.description.as_deref()
-        {
-            let parts: Vec<&str> = desc.split(", ").map(str::trim).collect();
-            if parts.last().is_some_and(|p| p.eq_ignore_ascii_case(suffix)) {
-                active = true;
+    let mut seen_ptrs = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let selectors = std::iter::once(&rule.items).chain(rule.extra_items.iter());
+    for sel in selectors {
+        for item in sel.select(&tree.root) {
+            if !seen_ptrs.insert(std::ptr::from_ref(item)) {
+                continue;
             }
-            if name.is_none() && !parts.is_empty() && !parts[0].is_empty() {
-                name = Some(parts[0].to_owned());
+            let idx = out.len();
+            let hidden = is_in_hidden_subtree(&tree.root, item, false).unwrap_or(false);
+            let mut name = rule
+                .name
+                .read(item)
+                .or_else(|| rule.fallback_name.as_ref().and_then(|f| f.read(item)));
+            let mut active = rule.active.iter().any(|s| s.any(item));
+            if let Some(suffix) = &rule.description_active_suffix
+                && let Some(desc) = item.description.as_deref()
+            {
+                let parts: Vec<&str> = desc.split(", ").map(str::trim).collect();
+                if parts.last().is_some_and(|p| p.eq_ignore_ascii_case(suffix)) {
+                    active = true;
+                }
+                if name.is_none() && !parts.is_empty() && !parts[0].is_empty() {
+                    name = Some(parts[0].to_owned());
+                }
             }
+            let speaking = rule.speaking.iter().any(|s| s.any(item));
+            let muted = rule.muted.iter().any(|s| s.any(item));
+            let is_self = rule.self_marker.iter().any(|s| s.any(item));
+            let badge_frame = if hidden {
+                None
+            } else {
+                rule.visual_badge
+                    .as_ref()
+                    .and_then(|sel| sel.select_within(item).into_iter().find_map(|n| n.frame))
+            };
+            let base_id = item
+                .identifier
+                .clone()
+                .unwrap_or_else(|| format!("tile-{idx}"));
+            let tile_id = if seen_ids.insert(base_id.clone()) {
+                base_id
+            } else {
+                let mut n = idx;
+                loop {
+                    let candidate = format!("{base_id}#{n}");
+                    if seen_ids.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            };
+            out.push(ExtractedTile {
+                tile_id,
+                name,
+                is_self,
+                speaking,
+                active,
+                muted,
+                frame: (!hidden).then_some(item.frame).flatten(),
+                badge_frame,
+            });
         }
-        let speaking = rule.speaking.iter().any(|s| s.any(item));
-        let muted = rule.muted.iter().any(|s| s.any(item));
-        let is_self = rule.self_marker.iter().any(|s| s.any(item));
-        let badge_frame = if hidden {
-            None
-        } else {
-            rule.visual_badge
-                .as_ref()
-                .and_then(|sel| sel.select_within(item).into_iter().find_map(|n| n.frame))
-        };
-        let tile_id = item
-            .identifier
-            .clone()
-            .unwrap_or_else(|| format!("tile-{idx}"));
-        out.push(ExtractedTile {
-            tile_id,
-            name,
-            is_self,
-            speaking,
-            active,
-            muted,
-            frame: (!hidden).then_some(item.frame).flatten(),
-            badge_frame,
-        });
     }
     out
 }
@@ -1529,6 +1562,112 @@ mod tests {
         assert!(
             r.extract(&hidden_tree).visual_queries().is_empty(),
             "tiles in a minimized/hidden window must not produce visual/OCR queries"
+        );
+
+        // Duplicate DOM tile_id across a minimized window and a visible window
+        // must never let the visible tile's visual result mark the minimized tile
+        // as speaking.
+        let mut hidden_dup = AxNode {
+            role: "AXWindow".into(),
+            children: vec![AxNode {
+                role: "AXWebArea".into(),
+                children: vec![tile("tile-1", Some("Hidden Person"))],
+                ..AxNode::new("AXWebArea")
+            }],
+            ..AxNode::new("AXWindow")
+        };
+        hidden_dup.document = Some(broscribe_platform::DocumentContext::new(
+            None,
+            Some("win-hidden-dup".into()),
+            true,
+        ));
+        let mut visible_dup = AxNode {
+            role: "AXWindow".into(),
+            children: vec![AxNode {
+                role: "AXWebArea".into(),
+                children: vec![tile("tile-1", Some("Visible Person"))],
+                ..AxNode::new("AXWebArea")
+            }],
+            ..AxNode::new("AXWindow")
+        };
+        visible_dup.document = Some(broscribe_platform::DocumentContext::new(
+            None,
+            Some("win-visible-dup".into()),
+            false,
+        ));
+        let dup_tree = AxTree {
+            root: node("AXApplication", "", "", vec![hidden_dup, visible_dup]),
+            incomplete: Default::default(),
+        };
+        let dup_extracted = r.extract(&dup_tree);
+        let queries = dup_extracted.visual_queries();
+        assert_eq!(queries.len(), 1, "only visible tile should query visual");
+        let vis_dup = vec![broscribe_platform::VisualTileResult {
+            tile_id: queries[0].tile_id.clone(),
+            speaking: true,
+            ocr_name: None,
+        }];
+        let mut dup_engine = RuleEngine::new(r.clone());
+        let dup_events = dup_engine.apply_with_visual(dup_extracted, &vis_dup, 5.0);
+        assert!(
+            dup_events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Visible Person"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "visible tile must receive its speaking result: {dup_events:?}"
+        );
+        assert!(
+            !dup_events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Hidden Person"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "hidden tile must not inherit another window's speaking result: {dup_events:?}"
+        );
+    }
+
+    #[test]
+    fn discord_rule_extracts_both_electron_and_native_gpui_voice_tiles() {
+        let rules = builtin_rules().unwrap();
+        let r = reader_for_app(&rules, "com.hnc.DiscordCanary").expect("discord canary matches");
+        // Native Rust/GPUI (Project Phoenix / AccessKit) voice list without CSS classes.
+        let native_row = AxNode {
+            role: "AXRow".into(),
+            description: Some("Marco Diaz".into()),
+            children: vec![AxNode {
+                role: "AXGroup".into(),
+                identifier: Some("speaking-indicator".into()),
+                ..AxNode::new("AXGroup")
+            }],
+            ..AxNode::new("AXRow")
+        };
+        let tree = AxTree {
+            root: node(
+                "AXApplication",
+                "",
+                "",
+                vec![AxNode {
+                    role: "AXList".into(),
+                    identifier: Some("voice-participants".into()),
+                    children: vec![native_row],
+                    ..AxNode::new("AXList")
+                }],
+            ),
+            incomplete: Default::default(),
+        };
+        let mut engine = RuleEngine::new(r.clone());
+        let events = engine.apply(r.extract(&tree), 4.0);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Marco Diaz"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "native Discord voice list should emit speaking interval: {events:?}"
         );
     }
 }

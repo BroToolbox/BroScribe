@@ -28,6 +28,7 @@ pub mod ui;
 pub mod uninstall;
 pub mod update;
 pub mod verbatim;
+pub mod visual;
 pub mod watch;
 
 pub use broscribe_core::fsutil::write_atomic_with_mode;

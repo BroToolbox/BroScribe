@@ -38,6 +38,8 @@ pub enum Kind {
     Document,
     /// A generic container (a `div`, a native panel).
     Group,
+    /// A list of [`Kind::Row`]s (e.g. native AccessKit/GPUI lists).
+    List,
     /// A tree or outline list of [`Kind::Row`]s.
     Outline,
     /// A tab group (used by native video-tile containers such as Zoom).
@@ -510,10 +512,34 @@ fn spec(rule: &str) -> Spec {
             Element::group(Vec::new()).id("huddle-participants"),
             Element::group(Vec::new()).id("huddle-captions"),
         ),
-        "discord" => electron(
-            Element::group(Vec::new()).classes(&["voiceParticipants", "panel"]),
-            Element::group(Vec::new()).id("captions"),
-        ),
+        "discord" => Spec {
+            extra: vec![
+                // Native Rust/GPUI (AccessKit) voice list carrying both
+                // Electron class markers and native identifier markers without
+                // creating a duplicate `[roster]` container.
+                Element::new(
+                    Kind::List,
+                    vec![
+                        Element::new(
+                            Kind::Row,
+                            vec![
+                                Element::text(SPEAKER),
+                                Element::group(Vec::new()).classes(&["speaking"]),
+                                Element::group(Vec::new()).classes(&["muted"]),
+                                Element::group(Vec::new()).id("speaking-indicator"),
+                                Element::group(Vec::new()).id("muted-indicator"),
+                            ],
+                        )
+                        .labelled(SPEAKER),
+                    ],
+                )
+                .id("voice-participants"),
+            ],
+            ..electron(
+                Element::group(Vec::new()).classes(&["voiceParticipants", "panel"]),
+                Element::group(Vec::new()).id("captions"),
+            )
+        },
         "zoom" => {
             let controls = vec![
                 Element::button("Leave", false),
@@ -542,7 +568,24 @@ fn spec(rule: &str) -> Spec {
                 ..native("Zoom Meeting", "closed-caption")
             }
         }
-        "webex" => native("Synthetic meeting", "closed-captions"),
+        "webex" => Spec {
+            extra: vec![
+                Element::text(&format!("Speaking: {SPEAKER}")),
+                Element::group(vec![
+                    Element::text(SPEAKER),
+                    Element::group(Vec::new()).id("speaking-indicator"),
+                    Element::group(Vec::new()).id("muted-indicator"),
+                ])
+                .id("video-tile-1"),
+            ],
+            localized_active: vec![
+                Element::text(&format!("Falando: {SPEAKER}")),
+                Element::text(&format!("Hablando: {SPEAKER}")),
+                Element::text(&format!("Parle : {SPEAKER}")),
+                Element::text(&format!("Spricht: {SPEAKER}")),
+            ],
+            ..native("Synthetic meeting", "closed-captions")
+        },
         "meet-chrome" | "meet-edge" | "meet-safari" | "meet-brave" | "meet-arc"
         | "meet-vivaldi" => meet(),
         other => panic!("no conformance fixture for shipped rule {other}"),
