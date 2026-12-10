@@ -636,8 +636,10 @@ pub fn reference_sample(
 
 /// A currently available confirmed clip of the person's known voice,
 /// skipping samples from `exclude_meetings`. Plays one contributing range,
-/// capped to [`super::MAX_SAMPLE_S`]. Reads the library and audio paths on
-/// disk, so call on a background executor.
+/// capped to [`super::MAX_SAMPLE_S`]. A meeting sample without ranges plays
+/// its speaker's longest segment inside the stored span, or is skipped when
+/// its meeting can't confirm one. Reads the library and audio paths on disk,
+/// so call on a background executor.
 pub fn reference_clip(
     lib: &Library,
     cache_dir: &Path,
@@ -658,10 +660,29 @@ pub fn reference_clip(
                     .as_ref()
                     .is_none_or(|id| !exclude_meetings.contains(id))
         })
-        .filter_map(|print| clip_of(person, &print.source))
-        .map(|clip| Clip {
-            end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
-            ..clip
+        .filter_map(|print| {
+            let clip = clip_of(person, &print.source)?;
+            let src = &print.source;
+            let (start_s, end_s) = match (&src.meeting_id, src.speaker_id) {
+                // An older meeting sample without ranges may span the
+                // speaker's first turn to the last, other voices included.
+                (Some(meeting_id), Some(speaker)) if src.ranges.is_empty() => {
+                    let meeting = lib.load_meeting(meeting_id).ok()?;
+                    if meeting.speaker_namespace != src.speaker_namespace {
+                        return None;
+                    }
+                    longest(
+                        super::speaker_segments(&meeting, speaker)
+                            .map(|(a, b)| (a.max(src.start), b.min(src.end))),
+                    )?
+                }
+                _ => (clip.start_s, clip.end_s),
+            };
+            Some(Clip {
+                start_s,
+                end_s: end_s.min(start_s + super::MAX_SAMPLE_S),
+                ..clip
+            })
         })
         .find(|clip| {
             if unavailable.contains(&clip.source) {
@@ -697,21 +718,20 @@ fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> 
 /// which can hold other speakers.
 pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
     let source = clip_source(person, src)?;
-    let ranges: Vec<(f64, f64)> = if src.ranges.is_empty() {
-        vec![(src.start, src.end)]
-    } else {
-        src.ranges
-            .iter()
-            .map(|&[start, end]| (f64::from(start), f64::from(end)))
-            .collect()
-    };
-    let (start_s, end_s) = ranges
-        .into_iter()
-        .filter(|&(start, end)| start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
-        .min_by(|&(a, b), &(c, d)| (d - c).total_cmp(&(b - a)).then_with(|| a.total_cmp(&c)))?;
+    let (start_s, end_s) = longest(
+        src.audio_ranges()
+            .map(|[start, end]| (f64::from(start), f64::from(end))),
+    )?;
     Some(Clip {
         source,
         start_s,
         end_s,
     })
+}
+
+/// The longest valid range (ties: the earlier one).
+fn longest(ranges: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64)> {
+    ranges
+        .filter(|&(start, end)| start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
+        .min_by(|&(a, b), &(c, d)| (d - c).total_cmp(&(b - a)).then_with(|| a.total_cmp(&c)))
 }

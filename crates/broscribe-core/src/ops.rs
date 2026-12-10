@@ -1066,7 +1066,8 @@ pub fn voice_matches(
 }
 
 /// The weak sample an auto-name adds: the centroid and its exact contributing
-/// clean-turn ranges (deterministic ID). `None` without a centroid or
+/// clean-turn ranges, or the speaker's own segments for an older centroid
+/// without ranges (deterministic ID). `None` without a centroid or
 /// speaker, or when the centroid is not a finite vector (it never enrolls).
 pub fn weak_sample(
     meeting: &Meeting,
@@ -1099,7 +1100,15 @@ pub fn weak_sample(
         VoiceprintKind::Auto,
         Strength::Weak,
     );
-    sample.source.ranges = c.ranges.clone();
+    sample.source.ranges = if c.ranges.is_empty() {
+        // An older centroid has no ranges: keep the speaker's own turns, never
+        // the span across them, which holds other voices.
+        speaker_segments(meeting, speaker)
+            .map(|(a, b)| [a as f32, b as f32])
+            .collect()
+    } else {
+        c.ranges.clone()
+    };
     sample.source.set_speaker(meeting, speaker);
     Ok(Some(sample))
 }
@@ -3522,6 +3531,24 @@ fn speaker_span(meeting: &Meeting, speaker: SpeakerId) -> (f64, f64) {
         });
     }
     span.unwrap_or((0.0, 0.0))
+}
+
+/// The valid ranges of `speaker`'s own transcript segments.
+fn speaker_segments(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+) -> impl Iterator<Item = (f64, f64)> + '_ {
+    meeting
+        .segments
+        .iter()
+        .filter(move |s| {
+            s.speaker == Some(speaker)
+                && s.start.is_finite()
+                && s.end.is_finite()
+                && s.start >= 0.0
+                && s.end > s.start
+        })
+        .map(|s| (s.start, s.end))
 }
 
 #[allow(clippy::too_many_arguments)]

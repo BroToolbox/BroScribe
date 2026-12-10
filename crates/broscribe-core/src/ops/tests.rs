@@ -1900,6 +1900,83 @@ fn clip_of_never_spans_across_a_samples_ranges() {
     assert_eq!((clip.start_s, clip.end_s), (10.0, 120.0));
 }
 
+/// Ana speaks at 10–12 and 100–103 s, Bruno in between; Ana's centroid
+/// comes from an older analysis without ranges.
+fn ana_around_bruno() -> Meeting {
+    let mut rng = Rng::new(11);
+    let mut m = meeting(
+        MA,
+        10,
+        vec![
+            spk(1, Some(rng.voice(0, 0.03))),
+            spk(2, Some(rng.voice(1, 0.03))),
+        ],
+    );
+    m.duration_s = 120.0;
+    m.segments = vec![
+        seg(0, 1, 10.0, "first"),
+        Segment {
+            end: 100.0,
+            ..seg(1, 2, 12.0, "other")
+        },
+        Segment {
+            end: 103.0,
+            ..seg(2, 1, 100.0, "last")
+        },
+    ];
+    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
+    m
+}
+
+#[test]
+fn confirming_a_centroid_without_ranges_stores_the_speakers_own_turns() {
+    let (_tmp, lib) = setup(Vec::new(), vec![ana_around_bruno()]);
+    let out = with_index(&lib, |tx, idx| {
+        name_speaker(tx, idx, &mid(MA), sid(1), "Ana Example", Vec::new(), MODEL)
+    })
+    .unwrap();
+    let prints = lib.load_voiceprints(&out.person_id).unwrap();
+    let [print] = prints.embeddings.as_slice() else {
+        panic!("one confirmed sample: {prints:?}");
+    };
+    assert_eq!(print.strength, Strength::Confirmed);
+    assert_eq!((print.source.start, print.source.end), (10.0, 103.0));
+    assert_eq!(print.source.ranges, vec![[10.0, 12.0], [100.0, 103.0]]);
+}
+
+#[test]
+fn reference_clip_plays_one_own_turn_of_a_legacy_envelope_or_skips_it() {
+    let m = ana_around_bruno();
+    let (tmp, lib) = setup(Vec::new(), vec![m.clone()]);
+    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
+    let out = with_index(&lib, |tx, idx| {
+        name_speaker(tx, idx, &mid(MA), sid(1), "Ana Example", Vec::new(), MODEL)
+    })
+    .unwrap();
+    let ana = out.person_id;
+    // As an older version stored it: the envelope only, no ranges, and an
+    // older enrollment to fall back to.
+    kept_enrollment(&lib, &ana, b"synthetic enrollment");
+    lib.write(|tx| {
+        let mut prints = lib.load_voiceprints(&ana)?;
+        prints.embeddings.rotate_left(1);
+        prints.embeddings.last_mut().unwrap().source.ranges.clear();
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+
+    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
+    assert!(matches!(&clip.source, ClipSource::Meeting { meeting_id, .. } if *meeting_id == m.id));
+    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
+
+    // Reanalysed: the speaker number no longer proves whose turns these are.
+    let mut reanalysed = lib.load_meeting(&m.id).unwrap();
+    reanalysed.speaker_namespace = "reanalysed".into();
+    lib.write(|tx| tx.save_meeting(&reanalysed)).unwrap();
+    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
+    assert!(matches!(clip.source, ClipSource::Enrollment { .. }));
+}
+
 #[test]
 fn reference_clip_excludes_specified_meetings() {
     let person = pid(ANA);
