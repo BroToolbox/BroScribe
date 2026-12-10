@@ -54,12 +54,37 @@ const ESTIMATED_RATE: u32 = 48_000;
 /// or the disk level changed.
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
 
+/// Timings used by [`Recorder`] sessions. Production callers use
+/// [`SessionTimings::default`]; tests may supply shorter intervals.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct SessionTimings {
+    pub poll: Duration,
+    pub disk_check: Duration,
+    pub first_retry: Duration,
+    pub manifest_delay: Duration,
+    pub health_every: Duration,
+}
+
+impl Default for SessionTimings {
+    fn default() -> Self {
+        Self {
+            poll: POLL,
+            disk_check: DISK_CHECK,
+            first_retry: FIRST_RETRY,
+            manifest_delay: MANIFEST_DELAY,
+            health_every: HEALTH_EVERY,
+        }
+    }
+}
+
 /// Platform-independent recorder; native adapters are supplied by the daemon.
 pub struct Recorder {
     mic: Arc<dyn MicCapture>,
     system: Arc<dyn SystemAudioCapture>,
     info: Arc<dyn SystemInfo>,
     priority: Arc<dyn ProcessPriority>,
+    timings: SessionTimings,
 }
 
 /// Health as the journal thread keeps it, mic first.
@@ -127,7 +152,14 @@ impl Recorder {
             system,
             info,
             priority,
+            timings: SessionTimings::default(),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_timings(mut self, timings: SessionTimings) -> Self {
+        self.timings = timings;
+        self
     }
 
     /// Starts a session: returns once both devices capture into a new
@@ -177,7 +209,7 @@ impl Recorder {
             journal.dir(),
             broscribe_core::ledger::Kind::Journal,
         )?;
-        journal.defer_close_writes(MANIFEST_DELAY);
+        journal.defer_close_writes(self.timings.manifest_delay);
         journal.keep_closed_audio();
         let status = Arc::new(Mutex::new(SessionStatus {
             status: RecordingStatus::Recording,
@@ -216,6 +248,7 @@ impl Recorder {
             status: status.clone(),
             health: health.clone(),
             ended: ended.clone(),
+            timings: self.timings,
         };
         let writer = thread::Builder::new()
             .name("capture-journal".into())
@@ -586,10 +619,10 @@ impl HealthNotice {
 }
 
 /// Restart delay after `failures` consecutive failures.
-fn backoff(failures: u32) -> Duration {
+fn backoff(failures: u32, first_retry: Duration) -> Duration {
     match failures {
         0 | 1 => Duration::ZERO,
-        n => FIRST_RETRY
+        n => first_retry
             .saturating_mul(1 << (n - 2).min(5))
             .min(LONGEST_RETRY),
     }
@@ -603,6 +636,7 @@ struct Tracks {
     health: Arc<Mutex<Health>>,
     health_notice: HealthNotice,
     events: Arc<dyn CaptureEvents>,
+    timings: SessionTimings,
 }
 
 impl Tracks {
@@ -614,7 +648,7 @@ impl Tracks {
     /// held: the receiver reads the health back.
     fn send_health(&mut self) {
         let notice = &mut self.health_notice;
-        if notice.pending && (notice.urgent || notice.sent.elapsed() >= HEALTH_EVERY) {
+        if notice.pending && (notice.urgent || notice.sent.elapsed() >= self.timings.health_every) {
             notice.pending = false;
             notice.urgent = false;
             notice.sent = Instant::now();
@@ -709,7 +743,7 @@ impl Tracks {
             }
             Err(error) => {
                 run.failures += 1;
-                let wait = backoff(run.failures);
+                let wait = backoff(run.failures, self.timings.first_retry);
                 let at = Instant::now() + wait;
                 run.retry_at = Some(at);
                 let revision = {
@@ -747,7 +781,7 @@ impl Tracks {
                 run.failures = 0;
             }
             run.failures += 1;
-            let wait = backoff(run.failures);
+            let wait = backoff(run.failures, self.timings.first_retry);
             run.since = Instant::now();
             run.retry_at = Some(run.since + wait);
             let recorded = journal.track_down(track, ns(anchor));
@@ -851,6 +885,7 @@ struct Job {
     status: Arc<Mutex<SessionStatus>>,
     health: Arc<Mutex<Health>>,
     ended: Arc<Mutex<Option<Ended>>>,
+    timings: SessionTimings,
 }
 
 /// Closes and deletes the journal of a start that failed.
@@ -877,6 +912,7 @@ impl Job {
             status,
             health,
             ended,
+            timings,
         } = self;
         let anchor = Instant::now();
         let _ = priority.set_current_thread(PriorityClass::Capture);
@@ -899,6 +935,7 @@ impl Job {
             preview_control.clone(),
             out.clone(),
             priority.clone(),
+            timings.poll,
         )
         .ok();
         let now = Instant::now();
@@ -922,6 +959,7 @@ impl Job {
                 sent: now,
             },
             events: out.events.clone(),
+            timings,
         };
         // The devices open on the device thread, the microphone first, while
         // this thread already journals and publishes the audio of those open.
@@ -1023,7 +1061,7 @@ impl Job {
                     stopped_reason = Some("capture_device_unavailable".into());
                 }
             }
-            if stopped_reason.is_none() && disk_checked.elapsed() >= DISK_CHECK {
+            if stopped_reason.is_none() && disk_checked.elapsed() >= timings.disk_check {
                 disk_checked = Instant::now();
                 let rates = tracks.rates();
                 match info.free_disk_bytes(journal.dir()) {
@@ -1076,7 +1114,7 @@ impl Job {
                 meters_at = Instant::now();
             }
             report(&status, &journal, ns(anchor));
-            let command = match command_rx.recv_timeout(POLL) {
+            let command = match command_rx.recv_timeout(timings.poll) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1484,6 +1522,7 @@ fn spawn_sender(
     control: Arc<PreviewControl>,
     out: CaptureOutputs,
     priority: Arc<dyn ProcessPriority>,
+    poll: Duration,
 ) -> std::io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("capture-preview".into())
@@ -1506,7 +1545,7 @@ fn spawn_sender(
                         }
                     }
                 }
-                match feed.pop_timeout(POLL) {
+                match feed.pop_timeout(poll) {
                     Some(LiveItem::Audio(audio)) => {
                         let slot = &mut resamplers[audio.track.index()];
                         if slot
@@ -1558,8 +1597,18 @@ mod tests {
     use broscribe_platform::AudioDevice;
     use broscribe_platform::fakes::{FakeCapture, FakeMicCapture, FakeSystemInfo};
     use broscribe_platform::priority::FakeProcessPriority;
+    use std::sync::Condvar;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Condvar, OnceLock};
+
+    fn fast_timings() -> SessionTimings {
+        SessionTimings {
+            disk_check: Duration::from_millis(15),
+            first_retry: Duration::from_millis(20),
+            health_every: Duration::from_millis(15),
+            manifest_delay: Duration::from_millis(15),
+            poll: Duration::from_millis(5),
+        }
+    }
 
     /// Disk checks after the start-up one take just over the check interval,
     /// so the writer checks the disk on every loop, before refreshing status.
@@ -1574,7 +1623,7 @@ mod tests {
         }
         fn free_disk_bytes(&self, path: &Path) -> broscribe_platform::Result<u64> {
             if self.0.fetch_add(1, Ordering::AcqRel) > 0 {
-                thread::sleep(Duration::from_millis(1_050));
+                thread::sleep(Duration::from_millis(25));
             }
             FakeSystemInfo::default().free_disk_bytes(path)
         }
@@ -1627,6 +1676,7 @@ mod tests {
             info,
             Arc::new(FakeProcessPriority::default()),
         )
+        .with_timings(fast_timings())
         .start(
             config(root, mic_device),
             CaptureOutputs {
@@ -1641,7 +1691,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -1687,7 +1737,7 @@ mod tests {
         session.pause().unwrap();
         let paused = session.status();
         assert_eq!(paused.status, RecordingStatus::Paused);
-        assert!(paused.elapsed_s >= 1.0, "{}", paused.elapsed_s);
+        assert!(paused.elapsed_s >= 0.02, "{}", paused.elapsed_s);
         session.resume().unwrap();
         assert_eq!(session.status().status, RecordingStatus::Recording);
         session.stop().unwrap();
@@ -1916,6 +1966,7 @@ mod tests {
             Arc::new(FakeSystemInfo::default()),
             Arc::new(FakeProcessPriority::default()),
         )
+        .with_timings(fast_timings())
         .start_session(
             config(root.path(), None),
             CaptureOutputs {
@@ -2106,10 +2157,21 @@ mod tests {
     #[derive(Default)]
     struct Watched {
         notices: Mutex<Vec<CaptureNotice>>,
-        health: OnceLock<Arc<Mutex<Health>>>,
+        health: Mutex<(Option<Arc<Mutex<Health>>>, bool)>,
         seen: Mutex<Vec<CaptureHealth>>,
     }
     impl Watched {
+        fn attach(&self, health: Arc<Mutex<Health>>) {
+            let missed = {
+                let mut slot = lock(&self.health);
+                assert!(slot.0.replace(health.clone()).is_none());
+                std::mem::take(&mut slot.1)
+            };
+            if missed {
+                let snapshot = lock(&health).snapshot();
+                lock(&self.seen).push(snapshot);
+            }
+        }
         fn seen(&self) -> Vec<CaptureHealth> {
             lock(&self.seen).clone()
         }
@@ -2125,8 +2187,18 @@ mod tests {
             match notice {
                 CaptureNotice::Meters { .. } => {}
                 CaptureNotice::HealthChanged => {
-                    if let Some(health) = self.health.get() {
-                        let health = lock(health).snapshot();
+                    let health = {
+                        let mut slot = lock(&self.health);
+                        match slot.0.clone() {
+                            Some(health) => Some(health),
+                            None => {
+                                slot.1 = true;
+                                None
+                            }
+                        }
+                    };
+                    if let Some(health) = health {
+                        let health = lock(&health).snapshot();
                         lock(&self.seen).push(health);
                     }
                 }
@@ -2148,6 +2220,7 @@ mod tests {
             disk.clone(),
             Arc::new(FakeProcessPriority::default()),
         )
+        .with_timings(fast_timings())
         .start_session(
             config(root, None),
             CaptureOutputs {
@@ -2156,7 +2229,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(watched.health.set(session.health.clone()).is_ok());
+        watched.attach(session.health.clone());
         (session, watched)
     }
 
@@ -2177,9 +2250,21 @@ mod tests {
         let (mic, system) = (Arc::new(Flaky::default()), Arc::new(Flaky::default()));
         let disk = Disk::new(100 * GIB);
         let (session, watched) = watch(root.path(), &mic, &system, &disk);
-        wait_until("the first disk measurement", || {
-            watched.last_seen(disk_is(DiskLevel::Ok, 100 * GIB))
+        let expected_headroom = DiskGuard::default()
+            .check(100 * GIB, journal_bytes_per_second(&[16_000, 16_000]))
+            .headroom_s;
+        wait_until("the first post-admission disk measurement", || {
+            watched.last_seen(|health| {
+                health.disk.is_some_and(|disk| {
+                    disk.level == DiskLevel::Ok
+                        && disk.free_bytes == 100 * GIB
+                        && disk.headroom_s == expected_headroom
+                })
+            })
         });
+        // Flush the writer loop iteration that produced the settled measurement
+        // before asserting that subsequent unchanged checks announce nothing.
+        disk.checked();
         let announced = watched.seen().len();
         disk.checked();
         assert_eq!(watched.seen().len(), announced, "nothing changed");
@@ -2390,7 +2475,7 @@ mod tests {
                     return Ok(100 << 30);
                 }
                 self.checking.store(true, Ordering::Release);
-                thread::sleep(Duration::from_millis(300));
+                thread::sleep(Duration::from_millis(60));
                 Ok(1)
             }
             fn cpu_cores(&self) -> usize {
@@ -2436,6 +2521,7 @@ mod tests {
             disk.clone(),
             Arc::new(FakeProcessPriority::default()),
         )
+        .with_timings(fast_timings())
         .start(
             config(root.path(), None),
             CaptureOutputs {

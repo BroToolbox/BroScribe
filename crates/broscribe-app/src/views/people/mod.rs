@@ -4421,12 +4421,12 @@ mod tests {
 
     use super::*;
 
-    #[cfg(unix)]
     #[gpui::test]
     fn photo_control_requires_an_explicit_account_and_keeps_errors_scoped_to_it(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let p = person();
@@ -4445,31 +4445,52 @@ mod tests {
                 "microsoft365_groups":"not_requested","target_results":[]
             })
         };
-        let status_path = dir.path().join("status.json");
-        std::fs::write(
-            &status_path,
-            serde_json::to_vec(&serde_json::json!({"integrations":[
-                {"integration":"microsoft-graph","configured":true,"state":{"status":"signed_out"},
-                    "microsoft_accounts":[account(blocked,true),account(selected,false)]},
-                {"integration":"google","configured":true,"state":{"status":"active"}}
-            ]}))
-            .unwrap(),
-        )
-        .unwrap();
-        let cli = dir.path().join("synthetic-cli");
-        let requests = dir.path().join("photo-requests");
+        let status = serde_json::json!({"integrations":[
+            {"integration":"microsoft-graph","configured":true,"state":{"status":"signed_out"},
+                "microsoft_accounts":[account(blocked,true),account(selected,false)]},
+            {"integration":"google","configured":true,"state":{"status":"active"}}
+        ]});
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_for_cli = Arc::clone(&requests);
         let photo = dir.path().join("synthetic-photo.jpg");
-        std::fs::write(&cli, format!(
-            "#!/bin/sh\ncase \"$*\" in\n*\"integrations status\"*) cat '{}';;\n*\"people photo {} --account microsoft-graph/{selected}\"*) if [ -f '{}' ]; then printf '%s\\n' request >> '{}'; printf '%s\\n' '{{\"error\":{{\"code\":\"account_not_found\",\"message\":\"The selected synthetic account was removed; refresh photo accounts.\"}}}}'; exit 1; fi; printf '%s\\n' request >> '{}'; printf '%s\\n' '{{\"photos\":[{{\"path\":\"{}\"}}],\"errors\":[]}}';;\n*) printf '%s\\n' unexpected >> '{}'; printf '%s\\n' '{{\"error\":{{\"code\":\"unexpected_source\",\"message\":\"Photo source was not the explicitly selected account\"}}}}'; exit 1;;\nesac\n",
-            status_path.display(), p.id, requests.display(), requests.display(), requests.display(), photo.display(), requests.display())).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let expected_photo = format!("people photo {} --account microsoft-graph/{selected}", p.id);
         let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
             dir.path(),
         ))
         .unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(paths, Default::default(), lib, cli),
+                crate::test_support::app_init_fake(
+                    paths,
+                    Default::default(),
+                    lib,
+                    move |req, _| {
+                        let joined = req.full_joined();
+                        if joined.contains("integrations status") {
+                            return crate::test_support::cli_result_json(status.clone());
+                        }
+                        if joined.contains(&expected_photo) {
+                            let mut log = requests_for_cli.lock().unwrap();
+                            let already_requested = !log.is_empty();
+                            log.push("request".into());
+                            if already_requested {
+                                return crate::test_support::cli_result_raw(
+                                    1,
+                                    br#"{"error":{"code":"account_not_found","message":"The selected synthetic account was removed; refresh photo accounts."}}"#,
+                                );
+                            }
+                            return crate::test_support::cli_result_json(serde_json::json!({
+                                "photos": [{ "path": photo }],
+                                "errors": [],
+                            }));
+                        }
+                        requests_for_cli.lock().unwrap().push("unexpected".into());
+                        crate::test_support::cli_result_raw(
+                            1,
+                            br#"{"error":{"code":"unexpected_source","message":"Photo source was not the explicitly selected account"}}"#,
+                        )
+                    },
+                ),
                 cx,
             )
         });
@@ -4487,7 +4508,10 @@ mod tests {
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1000.)));
         click(cx, "person-directory", Role::Button);
-        assert!(!requests.exists(), "Opening the popover is read-only");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "Opening the popover is read-only"
+        );
         assert!(cx.update(|window, cx| {
             let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
             tree.read(tree.find("person-photo-reason")).1 == "Choose an account first"
@@ -4504,7 +4528,10 @@ mod tests {
                 ["people", "photo", p.id.as_str()].map(OsString::from)
             );
         });
-        assert!(!requests.exists(), "Opening the picker is read-only");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "Opening the picker is read-only"
+        );
         click(cx, "person-photo-account", Role::ComboBox);
         cx.simulate_input("Microsoft account 2");
         cx.simulate_keystrokes("enter");
@@ -4517,7 +4544,7 @@ mod tests {
             assert!(matches!(&choice.source, PhotoSource::Microsoft(account) if account.account_id.as_str() == selected));
         });
         assert!(
-            !requests.exists(),
+            requests.lock().unwrap().is_empty(),
             "Choosing the source does not fetch a photo"
         );
         cx.update(|window, cx| {
@@ -4549,8 +4576,8 @@ mod tests {
             });
         }
         assert_eq!(
-            std::fs::read_to_string(requests).unwrap(),
-            "request\nrequest\n",
+            requests.lock().unwrap().as_slice(),
+            ["request", "request"],
             "No implicit fallback to another account or automatic retry"
         );
     }
@@ -5640,26 +5667,18 @@ mod tests {
 
     /// The directory query (a name or email) reaches the actual lookup
     /// child only on stdin, never in its argv.
-    #[cfg(unix)]
     #[gpui::test]
     fn directory_query_travels_only_on_stdin(cx: &mut gpui::TestAppContext) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
         let dir = tempfile::tempdir().unwrap();
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let p = person();
         lib.write(|tx| tx.save_person(&p)).unwrap();
-        let cli = dir.path().join("synthetic-cli");
-        let d = dir.path().display();
-        std::fs::write(
-            &cli,
-            format!(
-                "#!/bin/sh\n[ \"$4 $5\" = 'people lookup' ] || {{ printf '{{}}'; exit 0; }}\n\
-                 printf '%s\\n' \"$*\" >> '{d}/args.log'\ncat > '{d}/stdin.json'\n\
-                 printf '{{\"results\":[],\"errors\":[]}}'\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let args_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stdin_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let args_for_cli = Arc::clone(&args_log);
+        let stdin_for_cli = Arc::clone(&stdin_bytes);
         let root = lib.root().to_owned();
         let paths = broscribe_platform::resolve_paths(&broscribe_platform::fakes::FakePaths::new(
             dir.path(),
@@ -5667,7 +5686,22 @@ mod tests {
         .unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(paths, Default::default(), lib, cli),
+                crate::test_support::app_init_fake(
+                    paths,
+                    Default::default(),
+                    lib,
+                    move |req, _| {
+                        let words = req.words();
+                        if words.first().map(AsRef::as_ref) != Some("people")
+                            || words.get(1).map(AsRef::as_ref) != Some("lookup")
+                        {
+                            return Ok(serde_json::json!({}));
+                        }
+                        args_for_cli.lock().unwrap().push(req.full_joined());
+                        *stdin_for_cli.lock().unwrap() = req.stdin.unwrap_or_default().to_vec();
+                        Ok(serde_json::json!({"results": [], "errors": []}))
+                    },
+                ),
                 cx,
             )
         });
@@ -5683,7 +5717,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
+        let args = args_log.lock().unwrap().join("\n");
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             [format!(
@@ -5692,8 +5726,7 @@ mod tests {
             )]
         );
         assert!(!args.contains("synthetic-marker"), "{args}");
-        let sent: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("stdin.json")).unwrap()).unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&stdin_bytes.lock().unwrap()).unwrap();
         assert_eq!(sent, serde_json::json!({ "query": query }));
         window
             .update(cx, |view, _, _| {

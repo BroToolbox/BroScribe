@@ -4591,23 +4591,57 @@ mod tests {
 
     use crate::state::Route;
 
+    /// Either an executable CLI path or an in-process fake handler for settings tests.
+    #[derive(Clone)]
+    pub(super) enum TestCli {
+        Path(PathBuf),
+        Fake(Arc<crate::jobs::FakeCliHandler>),
+    }
+
+    impl TestCli {
+        pub(super) fn fake(handler: impl crate::test_support::FakeCliFn) -> Self {
+            Self::Fake(Arc::new(handler))
+        }
+
+        pub(super) fn into_init(
+            self,
+            paths: broscribe_platform::ResolvedPaths,
+            config: Config,
+            library: Library,
+        ) -> crate::state::AppStateInit {
+            match self {
+                Self::Path(cli) => crate::test_support::app_init(paths, config, library, cli),
+                Self::Fake(handler) => crate::test_support::app_init_fake(
+                    paths,
+                    config,
+                    library,
+                    move |req, on_stderr| handler(req, on_stderr),
+                ),
+            }
+        }
+    }
+
+    impl From<PathBuf> for TestCli {
+        fn from(path: PathBuf) -> Self {
+            Self::Path(path)
+        }
+    }
+
     /// A synthetic `broscribe` that logs its argv and lists one HTTP provider
     /// without consent text and two input devices.
-    pub(super) fn synthetic_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+    pub(super) fn synthetic_cli(dir: &Path) -> TestCli {
         let log = dir.join("args.log");
-        let reply = "{\"providers\":[{\"id\":\"remote\",\"runtime\":\"openai-compatible-http\",\"has_key\":false}],\
-                     \"devices\":[{\"id\":\"synthetic-builtin\",\"name\":\"Synthetic Built-in Mic\",\"is_default\":true},\
-                     {\"id\":\"synthetic-usb\",\"name\":\"Synthetic USB Mic\",\"is_default\":false}]}";
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{}'\n\
-                 echo '{reply}'\n",
-                log.display(),
-            ),
-            &format!("fx_log_args {};fx_echo {}", ps_path(&log), ps_str(reply)),
-        )
+        let reply: serde_json::Value = serde_json::json!({
+            "providers": [{"id": "remote", "runtime": "openai-compatible-http", "has_key": false}],
+            "devices": [
+                {"id": "synthetic-builtin", "name": "Synthetic Built-in Mic", "is_default": true},
+                {"id": "synthetic-usb", "name": "Synthetic USB Mic", "is_default": false}
+            ]
+        });
+        TestCli::fake(move |req, _| {
+            crate::test_support::append_log_line(&log, &req.full_joined());
+            Ok(reply.clone())
+        })
     }
 
     #[test]
@@ -4828,15 +4862,15 @@ mod tests {
         cx: &mut TestAppContext,
         dir: &Path,
         mic: Arc<FakeMicCapture>,
-        cli: PathBuf,
+        cli: impl Into<TestCli>,
     ) -> (Entity<AppState>, gpui::WindowHandle<SettingsView>) {
+        let cli = cli.into();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                cli.into_init(
                     resolve_paths(&FakePaths::new(dir)).unwrap(),
                     Config::default(),
                     Library::open(dir.join("lib")).unwrap(),
-                    cli,
                 ),
                 cx,
             )
@@ -4853,9 +4887,9 @@ mod tests {
 
     #[gpui::test]
     fn open_at_login_and_agent_access_go_through_the_cli(cx: &mut TestAppContext) {
-        use crate::views::agents::tests::{commands, synthetic_agents_cli};
+        use crate::views::agents::tests::{commands, synthetic_agents_fake};
         let dir = tempfile::tempdir().unwrap();
-        let cli = synthetic_agents_cli(dir.path());
+        let cli = TestCli::fake(synthetic_agents_fake(dir.path()));
         let (_state, window) =
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         let count = |c: &str| commands(dir.path()).iter().filter(|l| *l == c).count();
@@ -4897,10 +4931,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(count("agents install"), 1);
         // A failed command is shown.
-        std::fs::remove_file(crate::test_support::native_cli_path(
-            &dir.path().join("synthetic-cli"),
-        ))
-        .unwrap();
+        std::fs::write(dir.path().join("fail-cli"), b"").unwrap();
         window
             .update(cx, |this, _, cx| this.set_open_at_login(false, cx))
             .unwrap();
@@ -4986,9 +5017,9 @@ mod tests {
 
     #[gpui::test]
     fn open_at_login_switch_changes_the_cli_setting_and_exposes_its_value(cx: &mut TestAppContext) {
-        use crate::views::agents::tests::synthetic_agents_cli;
+        use crate::views::agents::tests::synthetic_agents_fake;
         let dir = tempfile::tempdir().unwrap();
-        let cli = synthetic_agents_cli(dir.path());
+        let cli = TestCli::fake(synthetic_agents_fake(dir.path()));
         let _tray = broscribe_platform::fakes::FakeStatusIconPlace::new(
             broscribe_platform::StatusIconPlace::NoTrayHost,
         );
@@ -5148,7 +5179,6 @@ mod tests {
     #[gpui::test]
     fn r54_follow_up_retention_reaches_mounted_settings_and_activity(cx: &mut TestAppContext) {
         use super::maintenance::{Operation, Request};
-        use crate::test_support::{ps_str, write_cli};
         use broscribe_core::activity::ActivityState;
 
         let dir = tempfile::tempdir().unwrap();
@@ -5158,11 +5188,7 @@ mod tests {
             "retention": {"recordings": 1, "enrollment_files_removed": 0,
                 "leftovers_removed": 0, "due_dates_updated": 0, "kept_for_live_jobs": 0, "unreadable": 0},
         });
-        let cli = write_cli(
-            &dir.path().join("synthetic-success-cli"),
-            &format!("printf '%s\n' '{report}'\n"),
-            &format!("fx_echo {}", ps_str(&report.to_string())),
-        );
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let cases = [
             (
                 Request::Recheck,
@@ -5217,7 +5243,6 @@ mod tests {
     #[gpui::test]
     fn r12_index_rebuilt_with_search_warning_has_a_partial_activity_title(cx: &mut TestAppContext) {
         use super::maintenance::{Operation, Request};
-        use crate::test_support::{ps_str, write_cli};
         use broscribe_core::activity::ActivityState;
 
         let dir = tempfile::tempdir().unwrap();
@@ -5225,11 +5250,7 @@ mod tests {
             "meetings": 2, "people": 1, "vectors_pruned": 0, "skipped": [],
             "vectors_error": "synthetic_vectors_error"
         });
-        let cli = write_cli(
-            &dir.path().join("synthetic-rebuild-cli"),
-            &format!("printf '%s\n' '{report}'\n"),
-            &format!("fx_echo {}", ps_str(&report.to_string())),
-        );
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
         view.update(visual, |view, cx| {
@@ -5255,18 +5276,13 @@ mod tests {
     #[gpui::test]
     fn r14_partial_index_rebuild_explains_the_first_skipped_update(cx: &mut TestAppContext) {
         use super::maintenance::{Operation, Request};
-        use crate::test_support::{ps_str, write_cli};
 
         let dir = tempfile::tempdir().unwrap();
         let report = serde_json::json!({
             "meetings": 2, "people": 1, "vectors_pruned": 0,
             "skipped": [{"path": "/synthetic/library/meeting.json", "error": "permission denied"}]
         });
-        let cli = write_cli(
-            &dir.path().join("synthetic-rebuild-cli"),
-            &format!("printf '%s\n' '{report}'\n"),
-            &format!("fx_echo {}", ps_str(&report.to_string())),
-        );
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
         view.update(visual, |view, cx| {
@@ -6140,32 +6156,21 @@ mod tests {
 
     #[gpui::test]
     fn download_and_use_waits_for_a_successful_model_pull(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("model-commands.log");
         let fail = dir.path().join("fail");
-        let reply = r#"{"installed":true}"#;
-        let error = r#"{"error":{"code":"cancelled","message":"synthetic cancellation"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\n' \"$*\" >> '{}'
-case \"$*\" in
- *'models pull acorn'*) if test -f '{}'; then echo '{error}'; exit 1; fi;;
-esac
-echo '{reply}'
-",
-                log.display(),
-                fail.display()
-            ),
-            &format!(
-                "fx_log_args {};if ($all -clike '*models pull acorn*' -and (Test-Path {})) {{fx_echo {};exit 1}};fx_echo {}",
-                ps_path(&log),
-                ps_path(&fail),
-                ps_str(error),
-                ps_str(reply)
-            ),
-        );
+        let cli = {
+            let log = log.clone();
+            let fail = fail.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log, &full);
+                if full.contains("models pull acorn") && fail.exists() {
+                    return Err(CliError::answered("cancelled", "synthetic cancellation"));
+                }
+                Ok(serde_json::json!({"installed": true}))
+            })
+        };
         std::fs::write(&fail, "").unwrap();
         let (_, window) =
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
@@ -6227,7 +6232,6 @@ echo '{reply}'
 
     #[gpui::test]
     fn download_all_stops_on_failure_and_keeps_completed_models(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("download-commands.log");
         let models = serde_json::json!({
@@ -6237,27 +6241,18 @@ echo '{reply}'
                 {"id":"beech", "display_name":"Beech", "state":"missing", "license_verified":true},
                 {"id":"clover", "display_name":"Clover", "state":"missing", "license_verified":true}
             ]
-        })
-        .to_string();
-        let failure = r#"{"error":{"code":"io","message":"download failed"}}"#;
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\n' \"$*\" >> '{}'
-case \"$*\" in
- *'models pull beech'*) echo '{failure}'; exit 1;;
-esac
-echo '{models}'
-",
-                log.display()
-            ),
-            &format!(
-                "fx_log_args {};if ($all -clike '*models pull beech*') {{fx_echo {};exit 1}};fx_echo {}",
-                ps_path(&log),
-                ps_str(failure),
-                ps_str(&models)
-            ),
-        );
+        });
+        let cli = {
+            let log = log.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log, &full);
+                if full.contains("models pull beech") {
+                    return Err(CliError::answered("io", "download failed"));
+                }
+                Ok(models.clone())
+            })
+        };
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.run_until_parked();
         vcx.update(|window, cx| {
@@ -6282,34 +6277,31 @@ echo '{models}'
 
     #[gpui::test]
     fn deleting_a_model_restores_focus_and_runs_only_after_confirmation(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
-
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("remove.log");
-        let reply = r#"{"removed":true}"#;
         let listing = r#"{"models":[{"id":"clover","display_name":"Clover","roles":["asr"],"state":"installed","license_verified":true}]}"#;
-        let removed = listing.replace("installed", "missing");
-        let cli = write_cli(
-            &dir.path().join("remove-cli"),
-            &format!(
-                r#"case "$*" in
- *'models remove'*) printf '%s' "$*" > '{}'; echo '{reply}';;
- *'models list'*) if test -f '{}'; then echo '{removed}'; else echo '{listing}'; fi;;
- *) echo '{{}}';;
-esac
-"#,
-                log.display(),
-                log.display(),
-            ),
-            &format!(
-                "if ($all -clike '*models remove*') {{fx_log_args {};fx_echo {}}} elseif ($all -clike '*models list*') {{if (Test-Path {}) {{fx_echo {}}} else {{fx_echo {}}}}} else {{fx_echo '{{}}'}}",
-                ps_path(&log),
-                ps_str(reply),
-                ps_path(&log),
-                ps_str(&removed),
-                ps_str(listing),
-            ),
-        );
+        let listing_val: serde_json::Value = serde_json::from_str(listing).unwrap();
+        let removed_val: serde_json::Value =
+            serde_json::from_str(&listing.replace("installed", "missing")).unwrap();
+        let cli = {
+            let log = log.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                if full.contains("models remove") {
+                    std::fs::write(&log, &full)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    Ok(serde_json::json!({"removed": true}))
+                } else if full.contains("models list") {
+                    Ok(if log.exists() {
+                        removed_val.clone()
+                    } else {
+                        listing_val.clone()
+                    })
+                } else {
+                    Ok(serde_json::json!({}))
+                }
+            })
+        };
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
@@ -6677,21 +6669,17 @@ esac
     #[gpui::test]
     fn uninstall_confirmation_previews_and_escape_returns_to_the_opener(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        use crate::test_support::{ps_path, ps_str, write_cli};
         let log = dir.path().join("args.log");
         let preview = serde_json::json!({
             "ready": true, "confirmation": "synthetic-preview", "manual_steps": [], "steps": []
-        })
-        .to_string();
-        let cli = write_cli(
-            &dir.path().join("uninstall-cli"),
-            &format!(
-                "printf '%s\n' \"$*\" >> '{}'\necho '{}'",
-                log.display(),
-                preview
-            ),
-            &format!("fx_log_args {};fx_echo {}", ps_path(&log), ps_str(&preview)),
-        );
+        });
+        let cli = {
+            let log = log.clone();
+            TestCli::fake(move |req, _| {
+                crate::test_support::append_log_line(&log, &req.full_joined());
+                Ok(preview.clone())
+            })
+        };
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         vcx.update(|window, cx| {
             view.update(cx, |this, cx| {
@@ -7070,8 +7058,6 @@ esac
 
     #[gpui::test]
     fn r13_uninstall_dialog_and_pane_list_tab_reveal_their_controls(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_str, write_cli};
-
         let dir = tempfile::tempdir().unwrap();
         let steps = (0..14)
             .map(|i| {
@@ -7081,13 +7067,8 @@ esac
             .collect::<Vec<_>>();
         let preview = serde_json::json!({
             "ready": true, "confirmation": "synthetic-preview", "manual_steps": [], "steps": steps
-        })
-        .to_string();
-        let cli = write_cli(
-            &dir.path().join("uninstall-cli"),
-            &format!("echo '{preview}'"),
-            &format!("fx_echo {}", ps_str(&preview)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(preview.clone()));
         let (_, view, vcx) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         // Keep both panes mounted at Largest so Tab must leave the sidebar.
         // The short window still makes the pane list and Uninstall body scroll.
@@ -7783,18 +7764,14 @@ esac
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = pull_cli(
-            dir.path(),
-            r#"i=0
-while [ $i -lt 5000 ]; do echo "synthetic-model: $((i % 100))% of 1 MB" >&2; i=$((i + 1)); done
-echo 'synthetic-model: 100% of 1 MB' >&2
-echo '{"installed":"synthetic-model"}'"#,
-            &format!(
-                "for($i=0;$i -lt 5000;$i++){{fx_eecho ('synthetic-model: '+($i % 100)+'% of 1 MB')}};\
-                 fx_eecho 'synthetic-model: 100% of 1 MB';fx_echo {}",
-                installed_ps()
-            ),
-        );
+        let cli = crate::test_support::fake_runner(dir.path().join("lib"), |_, on_stderr| {
+            for i in 0..5000 {
+                let line = format!("synthetic-model: {}% of 1 MB", i % 100);
+                on_stderr(line.as_bytes());
+            }
+            on_stderr(b"synthetic-model: 100% of 1 MB");
+            Ok(serde_json::json!({"installed": "synthetic-model"}))
+        });
         let (task, mut progress, _cancel) =
             spawn_pull(cli, "synthetic-model".into(), false, &cx.executor());
         // The UI reads no progress until the pull has ended.
@@ -8024,35 +8001,32 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
 
     #[gpui::test]
     fn r27_settings_repair_counts_and_lists_current_removals(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
         use maintenance::{RepairScope, Request};
         let dir = tempfile::tempdir().unwrap();
-        let repair_reply = r#"{"status":"partly_done","scopes":{"deletions":{"status":"partly_done","finished":0,"pending":1,"meeting_ids":["m-000001"]}}}"#;
+        let repair_reply: Value = serde_json::json!({
+            "status": "partly_done",
+            "scopes": {"deletions": {"status": "partly_done", "finished": 0, "pending": 1, "meeting_ids": ["m-000001"]}}
+        });
         let retry = "cleanup retry recording:m-000001";
         let pending_path = FakePaths::new(dir.path())
             .default_library_dir()
             .join(cleanup::PENDING_FILE);
         let log = dir.path().join("args.log");
-        let cli = write_cli(
-            &dir.path().join("synthetic-repair"),
-            &format!(
-                r#"printf '%s\n' "$*" >> '{}'
-                case "$*" in
-                    *'{retry}'*) rm '{}'; echo '{{"state":"deleted"}}';;
-                    *) echo '{repair_reply}';;
-                esac"#,
-                log.display(),
-                pending_path.display()
-            ),
-            &format!(
-                "fx_log_args {}; if ($all -clike '*{retry}*') {{Remove-Item -LiteralPath {}; fx_echo {}}} else {{fx_echo {}}}",
-                ps_path(&log),
-                ps_path(&pending_path),
-                ps_str(r#"{"state":"deleted"}"#),
-                ps_str(repair_reply)
-            ),
-        );
+        let cli = {
+            let log = log.clone();
+            let pending_path = pending_path.clone();
+            TestCli::fake(move |req, _| {
+                let full = req.full_joined();
+                crate::test_support::append_log_line(&log, &full);
+                if full.contains(retry) {
+                    let _ = std::fs::remove_file(&pending_path);
+                    Ok(serde_json::json!({"state": "deleted"}))
+                } else {
+                    Ok(repair_reply.clone())
+                }
+            })
+        };
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
         visual.simulate_resize(gpui::size(1440_u32.into(), 900_u32.into()));
@@ -8203,13 +8177,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                 "verdict": "delete", "reason": "override", "recording_fence": "synthetic",
                 "meeting_started_at": broscribe_core::schema::now(),
             },
-        })
-        .to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("cli"),
-            &format!("printf '%s\\n' '{reply}'"),
-            &format!("fx_print {}", crate::test_support::ps_str(&reply)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(reply.clone()));
         let mut config = Config::default();
         config.setup.defer_assistant = true;
         let (state, view, visual) = settings_root_window_with(cx, dir.path(), config, cli);
@@ -8323,12 +8292,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                  "recording_outcome": "removed",
                  "left_in_place": [{"path": "/synthetic/community-recording.m4a", "reason": "shared"}]}
             ]
-        }).to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("retention-cli"),
-            &format!("echo '{report}'"),
-            &format!("fx_echo {}", crate::test_support::ps_str(&report)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         kit::resize(visual, 1440., 900.);
         view.update_in(visual, |view, window, cx| {
@@ -8423,19 +8388,15 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             "discard_preview": {"files": [file], "token": "synthetic-preview-token"},
         });
         let log_path = dir.path().join("args.log");
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{}'; case \"$*\" in *'--confirm-discard'*) echo '{{\"state\":\"deleted\"}}';; *) echo '{reply}';; esac",
-                log_path.display()
-            ),
-            &format!(
-                "fx_log_args {}; if ($all -clike '*--confirm-discard*') {{ fx_print {} }} else {{ fx_print {} }}",
-                crate::test_support::ps_path(&log_path),
-                crate::test_support::ps_str(r#"{"state":"deleted"}"#),
-                crate::test_support::ps_str(&reply.to_string())
-            ),
-        );
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            crate::test_support::append_log_line(&log_path, &full);
+            if full.contains("--confirm-discard") {
+                Ok(serde_json::json!({"state": "deleted"}))
+            } else {
+                Ok(reply.clone())
+            }
+        });
         let (state, view, visual) =
             settings_root_window_with(cx, dir.path(), Config::default(), cli);
         kit::resize(visual, 1440., 900.);
@@ -8506,12 +8467,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                  "left_in_place": [{"path": "/synthetic/community-recording.m4a", "reason": "shared"}]}
             ],
             "interruption": {"changed_target": "m-000003", "untouched_targets": ["m-000004"]},
-        }).to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("retention-cli"),
-            &format!("echo '{report}'"),
-            &format!("fx_echo {}", crate::test_support::ps_str(&report)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), Config::default(), cli);
         kit::resize(visual, 1440., 900.);
         let op = maintenance::Operation::Retention;
@@ -8730,20 +8687,17 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
     #[gpui::test]
     fn summary_instructions_are_saved_through_stdin(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().display();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 case \"$*\" in *--stdin*) cat > '{d}/stdin.log' ;; esac\n\
-                 echo '{{}}'\n"
-            ),
-            &format!(
-                "fx_log_args {};if($all -clike '*--stdin*'){{fx_save_stdin {}}};fx_echo '{{}}'",
-                crate::test_support::ps_path(&dir.path().join("args.log")),
-                crate::test_support::ps_path(&dir.path().join("stdin.log")),
-            ),
-        );
+        let args_log = dir.path().join("args.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let cli = TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            crate::test_support::append_log_line(&args_log, &full);
+            if full.contains("--stdin") {
+                std::fs::write(&stdin_log, req.stdin.unwrap_or_default())
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            Ok(serde_json::json!({}))
+        });
         let (_state, window) =
             settings_window_with(cx, dir.path(), Arc::new(FakeMicCapture::new(16_000)), cli);
         let text = "Focus on the synthetic risks, in three bullet points.";
@@ -8785,7 +8739,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cx: &'a mut TestAppContext,
         dir: &Path,
         initial: Config,
-        cli: PathBuf,
+        cli: impl Into<TestCli>,
     ) -> (
         Entity<AppState>,
         Entity<SettingsView>,
@@ -8805,7 +8759,7 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         cx: &'a mut TestAppContext,
         dir: &Path,
         mut initial: Config,
-        cli: PathBuf,
+        cli: impl Into<TestCli>,
         library: PathBuf,
         from_env: bool,
     ) -> (
@@ -8813,12 +8767,13 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         Entity<SettingsView>,
         &'a mut gpui::VisualTestContext,
     ) {
+        let cli = cli.into();
         let mut paths = resolve_paths(&FakePaths::new(dir)).unwrap();
         paths.library_from_env = from_env.then(|| library.clone());
         initial.save(&paths.data_dir).unwrap();
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(paths, initial, Library::open(library).unwrap(), cli),
+                cli.into_init(paths, initial, Library::open(library).unwrap()),
                 cx,
             )
         });
@@ -8869,37 +8824,29 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
         }
     }
 
-    /// A synthetic CLI that logs argv and answers `retention apply --dry-run`
+    /// An in-process fake CLI that logs argv and answers `retention apply --dry-run`
     /// with `reply_json`, its `@POLICY@` replaced by the `--policy` value (or
     /// fails with exit 1 when `fail` is true).
-    fn retention_cli(dir: &Path, reply_json: &str, fail: bool) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
+    fn retention_cli(dir: &Path, reply_json: &str, fail: bool) -> TestCli {
         let log = dir.join("args.log");
-        let (sh_exit, ps_exit) = if fail {
-            ("\nexit 1", ";exit 1")
-        } else {
-            ("", "")
-        };
-        write_cli(
-            &dir.join("synthetic-retention-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{log}'\n\
-                 case \"$*\" in\n\
-                 *'retention apply --dry-run'*)\n\
-                 policy=$(printf '%s\\n' \"$*\" | sed -n 's/.*--policy \\([^ ]*\\).*/\\1/p')\n\
-                 printf '%s\\n' '{reply_json}' | sed \"s/@POLICY@/$policy/g\"{sh_exit};;\n\
-                 *) echo '{{}}';;\n\
-                 esac\n",
-                log = log.display()
-            ),
-            &format!(
-                "fx_log_args {};if($all -clike '*retention apply --dry-run*'){{$p='';\
-                 if($all -cmatch '--policy (\\S+)'){{$p=$Matches[1]}};\
-                 fx_echo ({} -replace '@POLICY@',$p){ps_exit}}}else{{fx_echo '{{}}'}}",
-                ps_path(&log),
-                ps_str(reply_json)
-            ),
-        )
+        let reply_json = reply_json.to_owned();
+        TestCli::fake(move |req, _| {
+            let full = req.full_joined();
+            crate::test_support::append_log_line(&log, &full);
+            if full.contains("retention apply --dry-run") {
+                let words = req.words();
+                let policy = words
+                    .iter()
+                    .position(|w| w.as_ref() == "--policy")
+                    .and_then(|i| words.get(i + 1))
+                    .map(|w| w.as_ref())
+                    .unwrap_or("");
+                let body = reply_json.replace("@POLICY@", policy);
+                crate::test_support::cli_result_raw(if fail { 1 } else { 0 }, body.as_bytes())
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        })
     }
 
     fn cli_log(dir: &Path) -> String {
@@ -10540,13 +10487,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
             }],
             "agents": [],
             "mcp": { "enabled": false }
-        })
-        .to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("agents-cli"),
-            &format!("echo '{status}'"),
-            &format!("fx_echo {}", crate::test_support::ps_str(&status)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(status.clone()));
         let mut config = Config::default();
         config.appearance.reading_size = ReadingSize::Largest;
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), config, cli);
@@ -10617,13 +10559,8 @@ echo 'synthetic-model: 50% of 1 MB' >&2"#,
                  "recording_outcome": "left_in_place",
                  "left_in_place": [{"path": "/synthetic/audio.m4a", "reason": "changed"}]}
             ],
-        })
-        .to_string();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("retention-cli"),
-            &format!("echo '{report}'"),
-            &format!("fx_echo {}", crate::test_support::ps_str(&report)),
-        );
+        });
+        let cli = TestCli::fake(move |_, _| Ok(report.clone()));
         let mut config = Config::default();
         config.appearance.reading_size = ReadingSize::Largest;
         let (_, view, visual) = settings_root_window_with(cx, dir.path(), config, cli);

@@ -227,8 +227,10 @@ mod tests {
         let root = dir.path();
         let canonical_root = root.canonicalize().unwrap();
         let (tx, rx) = mpsc::channel();
-        let debouncer = ChangeDebouncer::spawn(
+        let debouncer = ChangeDebouncer::spawn_with(
             LibraryChangeFilter::new(root),
+            Duration::from_millis(20),
+            Duration::from_millis(200),
             Box::new(move |paths| tx.send(paths).unwrap()),
         )
         .unwrap();

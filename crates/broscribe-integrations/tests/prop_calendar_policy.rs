@@ -29,7 +29,7 @@ use proptest::prelude::*;
 
 const APPS: &[&str] = &["teams", "zoom", "meet"];
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
+fn prop_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -37,7 +37,7 @@ fn prop_config(long_cases: u32) -> ProptestConfig {
             let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
+            if long { long_cases } else { default_cases }
         });
     ProptestConfig {
         cases,
@@ -120,7 +120,7 @@ fn event_spec_strategy() -> impl Strategy<Value = EventSpec> {
 }
 
 proptest! {
-    #![proptest_config(prop_config(2000))]
+    #![proptest_config(prop_config(64, 2000))]
 
     #[test]
     fn prop_recording_policy_id_invariant_across_timezones_and_reschedules(
@@ -244,35 +244,6 @@ proptest! {
     }
 
     #[test]
-    fn prop_allows_policy_never_elevates_above_app_policy(
-        app_policy in proptest::option::of(policy_strategy()),
-        choice in policy_strategy(),
-    ) {
-        let now = base_utc();
-        let event = UpcomingEvent {
-            event_id: Some("a".repeat(64)),
-            title: Some("Synthetic".into()),
-            start: now,
-            end: now + TimeDelta::minutes(30),
-            join_links: Vec::new(),
-            app: Some("teams".into()),
-            meeting_app_detected: false,
-            attendees: Vec::new(),
-            policy: app_policy,
-            app_policy,
-            policy_overridden: false,
-            policy_applies: true,
-            effective_policy: app_policy,
-            policy_label: String::new(),
-        };
-        let expected = match app_policy {
-            None => true,
-            Some(app) => policy_rank(choice) <= policy_rank(app),
-        };
-        prop_assert_eq!(event.allows_policy(choice), expected);
-    }
-
-    #[test]
     fn prop_upcoming_sorts_deduplicates_and_respects_limit(
         specs in prop::collection::vec(event_spec_strategy(), 0..12),
         limit in 0usize..=10usize,
@@ -310,6 +281,10 @@ proptest! {
             }
         }
     }
+}
+
+proptest! {
+    #![proptest_config(prop_config(64, 2000))]
 
     #[test]
     fn prop_event_policy_round_trips_on_disk(
@@ -324,48 +299,95 @@ proptest! {
         set_event_policy(tmp.path(), &id, policy).unwrap();
         prop_assert_eq!(event_policy(tmp.path(), &id).unwrap(), Some(policy));
     }
+}
 
-    #[test]
-    fn prop_attendee_matcher_enforces_email_priority_and_uniqueness(
-        share_alias in any::<bool>(),
-        supply_conflicting_email in any::<bool>(),
-        uppercase_email in any::<bool>(),
-    ) {
-        let mut p1 = Person::new(PersonId::parse("p-000001").unwrap(), "Alex Example");
-        p1.emails.push("alex@example.invalid".into());
-        p1.aliases.push("Al".into());
-        let mut p2 = Person::new(PersonId::parse("p-000002").unwrap(), "Blair Example");
-        if share_alias {
-            p2.aliases.push("Al".into());
-        } else {
-            p2.aliases.push("Bl".into());
+#[test]
+fn prop_allows_policy_never_elevates_above_app_policy() {
+    let now = base_utc();
+    let policies = [
+        EventRecordingPolicy::Auto,
+        EventRecordingPolicy::Ask,
+        EventRecordingPolicy::Never,
+    ];
+    let app_policies = [
+        None,
+        Some(EventRecordingPolicy::Auto),
+        Some(EventRecordingPolicy::Ask),
+        Some(EventRecordingPolicy::Never),
+    ];
+    for app_policy in app_policies {
+        for choice in policies {
+            let event = UpcomingEvent {
+                event_id: Some("a".repeat(64)),
+                title: Some("Synthetic".into()),
+                start: now,
+                end: now + TimeDelta::minutes(30),
+                join_links: Vec::new(),
+                app: Some("teams".into()),
+                meeting_app_detected: false,
+                attendees: Vec::new(),
+                policy: app_policy,
+                app_policy,
+                policy_overridden: false,
+                policy_applies: true,
+                effective_policy: app_policy,
+                policy_label: String::new(),
+            };
+            let expected = match app_policy {
+                None => true,
+                Some(app) => policy_rank(choice) <= policy_rank(app),
+            };
+            assert_eq!(
+                event.allows_policy(choice),
+                expected,
+                "app_policy={app_policy:?}, choice={choice:?}"
+            );
         }
-        let people = [p1.clone(), p2.clone()];
-        let matcher = AttendeeMatcher::new(&people);
+    }
+}
 
-        // Unique email always matches p1 even if name is p2's name.
-        let email = if uppercase_email {
-            " ALEX@EXAMPLE.INVALID "
-        } else {
-            "alex@example.invalid"
-        };
-        let by_email = matcher.person_id(&Attendee {
-            name: Some("Blair Example".into()),
-            email: Some(email.into()),
-            is_self: false,
-        });
-        prop_assert_eq!(by_email, Some(p1.id.clone()));
+#[test]
+fn prop_attendee_matcher_enforces_email_priority_and_uniqueness() {
+    for share_alias in [false, true] {
+        for supply_conflicting_email in [false, true] {
+            for uppercase_email in [false, true] {
+                let mut p1 = Person::new(PersonId::parse("p-000001").unwrap(), "Alex Example");
+                p1.emails.push("alex@example.invalid".into());
+                p1.aliases.push("Al".into());
+                let mut p2 = Person::new(PersonId::parse("p-000002").unwrap(), "Blair Example");
+                if share_alias {
+                    p2.aliases.push("Al".into());
+                } else {
+                    p2.aliases.push("Bl".into());
+                }
+                let people = [p1.clone(), p2.clone()];
+                let matcher = AttendeeMatcher::new(&people);
 
-        // Shared alias is ambiguous -> None; unique alias without conflicting email -> p1.
-        let alias_match = matcher.person_id(&Attendee {
-            name: Some("AL".into()),
-            email: supply_conflicting_email.then(|| "other@example.invalid".into()),
-            is_self: false,
-        });
-        if share_alias || supply_conflicting_email {
-            prop_assert_eq!(alias_match, None);
-        } else {
-            prop_assert_eq!(alias_match, Some(p1.id.clone()));
+                // Unique email always matches p1 even if name is p2's name.
+                let email = if uppercase_email {
+                    " ALEX@EXAMPLE.INVALID "
+                } else {
+                    "alex@example.invalid"
+                };
+                let by_email = matcher.person_id(&Attendee {
+                    name: Some("Blair Example".into()),
+                    email: Some(email.into()),
+                    is_self: false,
+                });
+                assert_eq!(by_email, Some(p1.id.clone()));
+
+                // Shared alias is ambiguous -> None; unique alias without conflicting email -> p1.
+                let alias_match = matcher.person_id(&Attendee {
+                    name: Some("AL".into()),
+                    email: supply_conflicting_email.then(|| "other@example.invalid".into()),
+                    is_self: false,
+                });
+                if share_alias || supply_conflicting_email {
+                    assert_eq!(alias_match, None);
+                } else {
+                    assert_eq!(alias_match, Some(p1.id.clone()));
+                }
+            }
         }
     }
 }

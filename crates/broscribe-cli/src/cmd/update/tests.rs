@@ -586,12 +586,20 @@ impl World {
                 Arc::new(FakeTrustStore::default()),
             ),
             updates: UpdateDeps::with_transport(platform, Arc::new(self.transport.clone())),
+            daemon_stop_wait: None,
         }
     }
 
-    /// Runs `broscribe --json <args…>` with the agent registered.
+    /// Runs `broscribe --json <args…>` with the agent registered, ignoring
+    /// ambient `BROSCRIBE_DATA_DIR` / `BROSCRIBE_LIBRARY`.
     fn run(&self, args: &[&str]) -> (i32, Value) {
         self.run_with(&self.deps(true), args)
+    }
+
+    /// Like [`World::run`], but honors process `BROSCRIBE_DATA_DIR` /
+    /// `BROSCRIBE_LIBRARY` (for subprocess tests that explicitly set them).
+    fn run_with_env(&self, args: &[&str]) -> (i32, Value) {
+        run_cli_with_env(&self.deps(true), args)
     }
 
     /// Runs the command on this thread, where a handed-off step starts no
@@ -633,6 +641,13 @@ impl World {
     fn stage(&self, build: u64) {
         self.publish(build);
         let (code, value) = self.run(&["update", "download"]);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["state"], "staged");
+    }
+
+    fn stage_with_env(&self, build: u64) {
+        self.publish(build);
+        let (code, value) = self.run_with_env(&["update", "download"]);
         assert_eq!(code, 0, "{value}");
         assert_eq!(value["state"], "staged");
     }
@@ -681,8 +696,8 @@ impl World {
                     autostart: &service,
                     probe,
                     agent_listening: &listening,
-                    timeout: Duration::from_millis(300),
-                    poll: Duration::from_millis(10),
+                    timeout: Duration::from_millis(60),
+                    poll: Duration::from_millis(5),
                 },
             )
             .unwrap()
@@ -769,12 +784,24 @@ fn code(value: &Value) -> &str {
 /// Runs `broscribe --json <args…>` on this thread with `deps`, where a
 /// handed-off step starts no runner process ([`started_runner`]).
 fn run_cli(deps: &Deps, args: &[&str]) -> (i32, Value) {
+    run_cli_inner(deps, args, true)
+}
+
+fn run_cli_with_env(deps: &Deps, args: &[&str]) -> (i32, Value) {
+    run_cli_inner(deps, args, false)
+}
+
+fn run_cli_inner(deps: &Deps, args: &[&str], isolated: bool) -> (i32, Value) {
     super::TEST_RUNNER.set(Some(started_runner));
     let mut argv: Vec<OsString> = vec!["broscribe".into(), "--json".into()];
     argv.extend(args.iter().map(OsString::from));
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = run(argv, deps, &mut out, &mut err);
+    let code = if isolated {
+        crate::run_isolated(argv, deps, &mut out, &mut err)
+    } else {
+        run(argv, deps, &mut out, &mut err)
+    };
     let value = serde_json::from_slice(&out).unwrap_or_else(|_| {
         panic!(
             "no JSON for {args:?}: {}{}",
@@ -825,13 +852,14 @@ fn assert_working_directory_refusal(value: &Value, data: &Path, library: &Path) 
 
 #[test]
 fn update_rejects_a_relative_profile_selector_from_either_working_folder() {
-    use broscribe_platform::paths::ENV_DATA_DIR;
+    use broscribe_platform::paths::{ENV_DATA_DIR, ENV_LIBRARY};
 
     const CHILD: &str = "BROSCRIBE_TEST_RELATIVE_UPDATE_DATA";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
             .env(ENV_DATA_DIR, "profile")
+            .env_remove(ENV_LIBRARY)
             .args([
                 "--exact",
                 "cmd::update::tests::update_rejects_a_relative_profile_selector_from_either_working_folder",
@@ -857,7 +885,7 @@ fn update_rejects_a_relative_profile_selector_from_either_working_folder() {
             if action != "recover" {
                 args.push("--yes");
             }
-            let (status, value) = world.run(&args);
+            let (status, value) = world.run_with_env(&args);
             assert_eq!(status, 1, "{value}");
             assert_eq!(code(&value), "invalid_input");
             let message = value["error"]["message"].as_str().unwrap();
@@ -877,18 +905,12 @@ fn update_refuses_each_relative_library_selector_before_admission() {
 
     const CHILD: &str = "BROSCRIBE_TEST_RELATIVE_UPDATE_LIBRARY";
     const RELATIVE: &str = "retry-library";
-    let Some(source) = std::env::var_os(CHILD) else {
+    let Some(group) = std::env::var_os(CHILD) else {
         let config_base = tempfile::tempdir().unwrap();
-        for source in [
-            "--library",
-            ENV_LIBRARY,
-            "config",
-            "shadowed-env",
-            "shadowed-config",
-        ] {
+        for group in ["unset", "env"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .env(CHILD, source)
+                .env(CHILD, group)
                 .env(ENV_MAINTENANCE_CONFIG_BASE, config_base.path())
                 .env_remove(ENV_DATA_DIR)
                 .env_remove(ENV_LIBRARY)
@@ -896,60 +918,72 @@ fn update_refuses_each_relative_library_selector_before_admission() {
                     "--exact",
                     "cmd::update::tests::update_refuses_each_relative_library_selector_before_admission",
                 ]);
-            if source == ENV_LIBRARY || source == "shadowed-env" {
+            if group == "env" {
                 child.env(ENV_LIBRARY, RELATIVE);
             }
             let output = child.output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success() && stdout.contains("1 passed"),
-                "{source}: {stdout}"
+                "{group}: {stdout}"
             );
         }
         return;
     };
 
-    // A shadowed source (overridden by an absolute --library) still counts:
-    // the updater protects it too, read against the current folder.
-    let shadowed = source.to_str().unwrap().starts_with("shadowed-");
-    let world = World::after_exit();
-    let data = world.data_dir();
-    if source == "config" || source == "shadowed-config" {
-        Config::update(&data, |config| {
-            config.library = Some(PathBuf::from(RELATIVE));
-            Ok(())
-        })
-        .unwrap();
-    }
-    let expected_source = match source.to_str().unwrap() {
-        "config" | "shadowed-config" => format!("`library` in {}", Config::path(&data).display()),
-        "shadowed-env" => ENV_LIBRARY.to_owned(),
-        other => other.to_owned(),
+    let sources: &[&str] = if group == "env" {
+        &[ENV_LIBRARY, "shadowed-env"]
+    } else {
+        &["--library", "config", "shadowed-config"]
     };
-    let absolute = data.with_file_name("absolute-library");
-    for action in ["install", "rollback", "recover"] {
-        let mut args = vec!["update", action];
-        if action != "recover" {
-            args.push("--yes");
+    for &source in sources {
+        // A shadowed source (overridden by an absolute --library) still counts:
+        // the updater protects it too, read against the current folder.
+        let shadowed = source.starts_with("shadowed-");
+        let world = World::after_exit();
+        let data = world.data_dir();
+        if source == "config" || source == "shadowed-config" {
+            Config::update(&data, |config| {
+                config.library = Some(PathBuf::from(RELATIVE));
+                Ok(())
+            })
+            .unwrap();
         }
-        if expected_source == "--library" {
-            args.extend(["--library", RELATIVE]);
-        } else if shadowed {
-            args.extend(["--library", absolute.to_str().unwrap()]);
+        let expected_source = match source {
+            "config" | "shadowed-config" => {
+                format!("`library` in {}", Config::path(&data).display())
+            }
+            "shadowed-env" => ENV_LIBRARY.to_owned(),
+            other => other.to_owned(),
+        };
+        let absolute = data.with_file_name("absolute-library");
+        for action in ["install", "rollback", "recover"] {
+            let mut args = vec!["update", action];
+            if action != "recover" {
+                args.push("--yes");
+            }
+            if expected_source == "--library" {
+                args.extend(["--library", RELATIVE]);
+            } else if shadowed {
+                args.extend(["--library", absolute.to_str().unwrap()]);
+            }
+            let (exit, value) = world.run_with_env(&args);
+            assert_eq!(exit, 1, "{source} {action}: {value}");
+            assert_eq!(code(&value), "invalid_input", "{source} {action}: {value}");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&expected_source),
+                "{source} {action}: {message}"
+            );
+            assert!(message.contains(RELATIVE), "{source} {action}: {message}");
+            assert!(message.contains("absolute"), "{source} {action}: {message}");
+            assert!(
+                broscribe_core::maintenance::profile_id(&data)
+                    .unwrap()
+                    .is_none(),
+                "{source} {action} acquired a mode lease"
+            );
         }
-        let (exit, value) = world.run(&args);
-        assert_eq!(exit, 1, "{action}: {value}");
-        assert_eq!(code(&value), "invalid_input", "{action}: {value}");
-        let message = value["error"]["message"].as_str().unwrap();
-        assert!(message.contains(&expected_source), "{action}: {message}");
-        assert!(message.contains(RELATIVE), "{action}: {message}");
-        assert!(message.contains("absolute"), "{action}: {message}");
-        assert!(
-            broscribe_core::maintenance::profile_id(&data)
-                .unwrap()
-                .is_none(),
-            "{action} acquired a mode lease"
-        );
     }
 }
 
@@ -1634,8 +1668,8 @@ fn env_selected_profile_rollback_protects_the_default_profiles_library() {
     })
     .unwrap();
     world.agent = Some(agent);
-    world.stage(11);
-    let (exit, report) = world.run(&["update", "install", "--yes"]);
+    world.stage_with_env(11);
+    let (exit, report) = world.run_with_env(&["update", "install", "--yes"]);
     assert_eq!(exit, 0, "{report}");
     assert_eq!(report["state"], "awaiting_confirmation", "{report}");
     let fence = report["fence"].as_u64().unwrap();
@@ -1654,7 +1688,7 @@ fn env_selected_profile_rollback_protects_the_default_profiles_library() {
         Ok(())
     })
     .unwrap();
-    let (exit, report) = world.run(&["update", "rollback", "--yes"]);
+    let (exit, report) = world.run_with_env(&["update", "rollback", "--yes"]);
     assert_eq!(exit, 1, "{report}");
     assert_eq!(
         code(&report),
@@ -1781,8 +1815,8 @@ fn stopped_windows_run_library_is_protected_by_cli_and_rediscovered_by_runner() 
             autostart: &registry(),
             probe: &FakeProcessProbe::new(RUNNER_PID),
             agent_listening: &|_| Ok(true),
-            timeout: Duration::from_millis(300),
-            poll: Duration::from_millis(10),
+            timeout: Duration::from_millis(60),
+            poll: Duration::from_millis(5),
         },
     )
     .unwrap();
@@ -3583,6 +3617,7 @@ fn shadowed_environment_library_blocks_an_update_even_with_a_flag() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "cmd::update::tests::shadowed_environment_library_blocks_an_update_even_with_a_flag"])
             .env(CHILD, root.path().join("alias"))
+            .env_remove("BROSCRIBE_DATA_DIR")
             .env("BROSCRIBE_LIBRARY", root.path().join("alias"))
             .output().unwrap();
         assert!(
@@ -3598,7 +3633,8 @@ fn shadowed_environment_library_blocks_an_update_even_with_a_flag() {
     world.enable();
     world.publish(11);
     let library = world.data_dir().with_file_name("flag-library");
-    let (code, report) = world.run(&["--library", library.to_str().unwrap(), "update", "download"]);
+    let (code, report) =
+        world.run_with_env(&["--library", library.to_str().unwrap(), "update", "download"]);
     assert_ne!(code, 0, "{report}");
     assert_eq!(
         report["error"]["code"],
@@ -4288,6 +4324,8 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
         CheckOutcome, FakeInstallAdmission, InstallAdmission, UpdateExpectation,
     };
 
+    #[cfg(windows)]
+    let mut windows_allowlist_cases = Vec::new();
     for with_unknown in [false, true] {
         let world = World::new();
         let mut deps = world.deps(false);
@@ -4716,7 +4754,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             );
         }
         #[cfg(windows)]
-        assert_windows_allowlist(
+        windows_allowlist_cases.push(prepare_windows_allowlist_case(
             &data,
             &cache,
             &unknown
@@ -4725,7 +4763,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
                 .filter(|p| p.starts_with(&data) || p.starts_with(&cache))
                 .cloned()
                 .collect::<Vec<_>>(),
-        );
+        ));
 
         let (code, report) = world.run_with(
             &deps,
@@ -4795,10 +4833,25 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             );
         }
     }
+    #[cfg(windows)]
+    assert_windows_allowlist_batch(&windows_allowlist_cases);
 }
 
 #[cfg(windows)]
-fn assert_windows_allowlist(data: &Path, cache: &Path, unknown: &[PathBuf]) {
+struct WindowsAllowlistCase {
+    _temp: tempfile::TempDir,
+    data_copy: PathBuf,
+    cache_copy: PathBuf,
+    expected: std::collections::BTreeSet<PathBuf>,
+    expect_cache_exists: bool,
+}
+
+#[cfg(windows)]
+fn prepare_windows_allowlist_case(
+    data: &Path,
+    cache: &Path,
+    unknown: &[PathBuf],
+) -> WindowsAllowlistCase {
     fn copy(src: &Path, dst: &Path) {
         std::fs::create_dir(dst).unwrap();
         for item in std::fs::read_dir(src).unwrap() {
@@ -4818,47 +4871,6 @@ fn assert_windows_allowlist(data: &Path, cache: &Path, unknown: &[PathBuf]) {
     let cache_copy = temp_path.join("cache");
     copy(data, &data_copy);
     copy(cache, &cache_copy);
-    let helper = temp_path.join("uninstall-after-exit.ps1");
-    std::fs::write(
-        &helper,
-        include_str!("../../../../broscribe-platform-windows/src/uninstall-after-exit.ps1"),
-    )
-    .unwrap();
-    let script = r#"
-        $ErrorActionPreference = 'Stop'
-        . $env:BROSCRIBE_TEST_HELPER
-        $shapes = $env:BROSCRIBE_UNINSTALL_PROFILE_SHAPES | ConvertFrom-Json
-        $kept = [Collections.Generic.List[string]]::new()
-        $keptParents = [Collections.Generic.List[string]]::new()
-        $data = Full-Path $env:BROSCRIBE_TEST_DATA
-        foreach ($kind in @('run', 'updates')) { Remove-Owned (Join-Path $data $kind) $kind }
-        Remove-Owned $data 'data' @('run', 'cache', 'updates', 'update-runner', 'app-backups')
-        Remove-Owned (Full-Path $env:BROSCRIBE_TEST_CACHE) 'cache'
-        $kept | ForEach-Object { Write-Output $_ }
-    "#;
-    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let output = std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("BROSCRIBE_TEST_HELPER", &helper)
-        .env("BROSCRIBE_TEST_DATA", &data_copy)
-        .env("BROSCRIBE_TEST_CACHE", &cache_copy)
-        .env(
-            "BROSCRIBE_UNINSTALL_PROFILE_SHAPES",
-            broscribe_platform::profile_cleanup::ALLOWLIST,
-        )
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let kept: std::collections::BTreeSet<_> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(PathBuf::from)
-        .collect();
     let expected: std::collections::BTreeSet<_> = unknown
         .iter()
         .map(|path| {
@@ -4870,16 +4882,93 @@ fn assert_windows_allowlist(data: &Path, cache: &Path, unknown: &[PathBuf]) {
         })
         .chain([data_copy.join(broscribe_core::maintenance::LOCK_FILE)])
         .collect();
-    assert_eq!(kept, expected);
+    let expect_cache_exists = unknown.iter().any(|path| path.starts_with(cache));
+    WindowsAllowlistCase {
+        _temp: temp,
+        data_copy,
+        cache_copy,
+        expected,
+        expect_cache_exists,
+    }
+}
+
+#[cfg(windows)]
+fn assert_windows_allowlist_batch(cases: &[WindowsAllowlistCase]) {
+    let temp = tempfile::tempdir().unwrap();
+    let temp_path =
+        broscribe_platform::plain_verbatim(&broscribe_platform::stable_path(temp.path()));
+    let helper = temp_path.join("uninstall-after-exit.ps1");
+    std::fs::write(
+        &helper,
+        include_str!("../../../../broscribe-platform-windows/src/uninstall-after-exit.ps1"),
+    )
+    .unwrap();
+    let payload: Vec<_> = cases
+        .iter()
+        .map(|c| {
+            json!({
+                "data": c.data_copy.to_string_lossy(),
+                "cache": c.cache_copy.to_string_lossy(),
+            })
+        })
+        .collect();
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        . $env:BROSCRIBE_TEST_HELPER
+        $shapes = $env:BROSCRIBE_UNINSTALL_PROFILE_SHAPES | ConvertFrom-Json
+        $cases = $env:BROSCRIBE_TEST_CASES | ConvertFrom-Json
+        foreach ($case in $cases) {
+            Write-Output '---CASE---'
+            $kept = [Collections.Generic.List[string]]::new()
+            $keptParents = [Collections.Generic.List[string]]::new()
+            $data = Full-Path $case.data
+            foreach ($kind in @('run', 'updates')) { Remove-Owned (Join-Path $data $kind) $kind }
+            Remove-Owned $data 'data' @('run', 'cache', 'updates', 'update-runner', 'app-backups')
+            Remove-Owned (Full-Path $case.cache) 'cache'
+            $kept | ForEach-Object { Write-Output $_ }
+        }
+    "#;
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = std::process::Command::new(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("BROSCRIBE_TEST_HELPER", &helper)
+        .env(
+            "BROSCRIBE_TEST_CASES",
+            serde_json::to_string(&payload).unwrap(),
+        )
+        .env(
+            "BROSCRIBE_UNINSTALL_PROFILE_SHAPES",
+            broscribe_platform::profile_cleanup::ALLOWLIST,
+        )
+        .output()
+        .unwrap();
     assert!(
-        data_copy
-            .join(broscribe_core::maintenance::LOCK_FILE)
-            .is_file()
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        cache_copy.exists(),
-        unknown.iter().any(|path| path.starts_with(cache))
-    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut sections: Vec<std::collections::BTreeSet<PathBuf>> = Vec::new();
+    for line in stdout.lines() {
+        if line == "---CASE---" {
+            sections.push(std::collections::BTreeSet::new());
+        } else if let Some(current) = sections.last_mut()
+            && !line.is_empty()
+        {
+            current.insert(PathBuf::from(line));
+        }
+    }
+    assert_eq!(sections.len(), cases.len());
+    for (case, kept) in cases.iter().zip(sections) {
+        assert_eq!(kept, case.expected);
+        assert!(
+            case.data_copy
+                .join(broscribe_core::maintenance::LOCK_FILE)
+                .is_file()
+        );
+        assert_eq!(case.cache_copy.exists(), case.expect_cache_exists);
+    }
 }
 
 #[cfg(windows)]

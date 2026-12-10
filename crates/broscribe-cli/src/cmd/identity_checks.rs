@@ -2,7 +2,7 @@ use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, con
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{Ctx, query::read_stdin, to_value};
+use crate::{Ctx, to_value};
 
 pub(crate) fn snapshot(
     lib: &Library,
@@ -207,7 +207,7 @@ pub(super) fn reopen(
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
     let (person_ref, meeting_ref, speaker_ref, sample_ref, reopen_all) = if spec_stdin {
-        let spec: ReopenSpec = read_stdin("people reopen-identification")?;
+        let spec: ReopenSpec = ctx.input_json("people reopen-identification")?;
         (
             spec.person_id,
             spec.meeting_id,

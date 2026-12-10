@@ -213,6 +213,7 @@ def zip_tree(app: Path, artifact: Path) -> Path:
     return artifact
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class DiskImageVerifierTests(DiskImageFixture):
     def test_identical_app_passes_and_the_image_is_mounted_privately_and_detached(self):
         tools = FakeTools(self.volume)
@@ -565,6 +566,7 @@ class DiskImageVerifierTests(DiskImageFixture):
                 quiet(verify.main, argv)
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class DiskImageProvenanceTests(DiskImageFixture):
     def test_provenance_records_the_disk_image_beside_unchanged_zip_fields(self):
         signing_json = self.root / "signing.json"
@@ -687,6 +689,9 @@ class ReleaseAssetSetTests(unittest.TestCase):
                 (self.draft_files("adhoc", folder="macos-arm64-notarized", dmg=(False, False)), "disagrees"),
                 ([*self.draft_files()[:-1], Path("artifacts/linux-x86_64") / self.draft_files()[-1].name],
                  "split across artifact folders"),
+                ([Path("artifacts/windows-x64-bogus") / p.name if "windows-x64" in p.name else p
+                  for p in self.draft_files()],
+                 "not a recognized Windows signing folder"),
                 (self.draft_files(dmg=(True, False)), "needs both"),
                 (self.draft_files(envelope=True), "unsigned release")):
             with self.subTest(message), self.assertRaisesRegex(metadata.MetadataError, message):
@@ -730,6 +735,7 @@ class ReleaseAssetSetTests(unittest.TestCase):
                         refresh.release_assets(release | {"assets": [{"name": n} for n in rest]})
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class RefreshDiskImageTests(DiskImageFixture):
     def package(self) -> Path:
         provenance = self.provenance()
@@ -751,6 +757,7 @@ class RefreshDiskImageTests(DiskImageFixture):
             refresh.verify_disk_image(self.root / "packages")
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class RefreshMainTests(unittest.TestCase):
     """refresh-update.py main() end to end, offline: a published release of
     four synthetic packages and its baseline envelope, a fake `broscribe`
@@ -860,6 +867,16 @@ class RefreshMainTests(unittest.TestCase):
         self.assertTrue(tools.attached)
         self.assertTrue(any(call[0] == "spctl" for call in tools.calls))
 
+    def test_legacy_v0_4_0_windows_provenance_without_signing_refreshes(self):
+        win_prov = self.published / "windows-x64" / f"BroScribe-{self.VERSION}-{self.BUILD}-windows-x64.provenance.json"
+        record = json.loads(win_prov.read_text())
+        record.pop("signing", None)
+        win_prov.write_text(json.dumps(record))
+        tools = FakeTools(self.volume)
+        code, err, _ = self.run_refresh(tools)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(any(call[0] == "spctl" for call in tools.calls))
+
     def test_a_substituted_disk_image_is_refused_before_any_manifest(self):
         # The ZIP still matches the authenticated envelope; only the DMG (and
         # the sidecar and provenance fields that describe it) changed.
@@ -943,16 +960,18 @@ class NotaryTimeLimitTests(unittest.TestCase):
 
 
 def stub_repo(root: Path, *scripts: str, grace: int | None = None) -> Path:
-    """A copy of scripts/<name> beside the real common.sh (optionally with a
-    one-second notary upload grace), so the scripts find their siblings."""
+    """A copy of scripts/<name> beside the real common.sh (optionally
+    overriding the notary upload grace in seconds), so the scripts find their
+    siblings."""
     folder = root / "repo/scripts"
     folder.mkdir(parents=True)
     for name in scripts:
         shutil.copy2(SCRIPTS / name, folder)
-    common = (SCRIPTS / "common.sh").read_text()
+    shutil.copy2(SCRIPTS / "desktop_artifacts.py", folder)
+    common = (SCRIPTS / "common.sh").read_text(encoding="utf-8")
     if grace is not None:
         common = common.replace("NOTARY_UPLOAD_GRACE_SECONDS=600", f"NOTARY_UPLOAD_GRACE_SECONDS={grace}")
-    (folder / "common.sh").write_text(common)
+    (folder / "common.sh").write_text(common, encoding="utf-8")
     return folder
 
 
@@ -1219,15 +1238,17 @@ class NotarizeScriptTests(unittest.TestCase):
                    "sys.exit(1 if (fail == 'verify-dmg' and '--dmg' in sys.argv)"
                    " or (fail == 'verify-zip' and sys.argv[1].endswith('.zip')) else 0)\n", python)
         write_stub(scripts / "release-metadata.py", log +
-                   "log('release-metadata', *sys.argv[1:])\n"
-                   "if sys.argv[1] == 'notary-log':\n"
-                   "    out = arg('--out'); out.write_text('sanitized\\n'); out.chmod(0o600); sys.exit(0)\n"
-                   "if os.environ.get('FAKE_FAIL') == 'provenance':\n"
-                   "    arg('--dist-dir').joinpath(arg('--artifact').stem + '.provenance.json').write_text('{partial')\n"
-                   "    sys.exit(1)\n"
-                   "artifact, dist = arg('--artifact'), arg('--dist-dir')\n"
-                   "(dist / (artifact.stem + '.provenance.json')).write_text('{}')\n"
-                   "(dist / (artifact.name + '.sha256')).write_text('0' * 64 + '  ' + artifact.name + '\\n')\n",
+                   "def sha256_file(*_a, **_k):\n    return '0' * 64\n"
+                   "if __name__ == '__main__':\n"
+                   "    log('release-metadata', *sys.argv[1:])\n"
+                   "    if sys.argv[1] == 'notary-log':\n"
+                   "        out = arg('--out'); out.write_text('sanitized\\n'); out.chmod(0o600); sys.exit(0)\n"
+                   "    if os.environ.get('FAKE_FAIL') == 'provenance':\n"
+                   "        arg('--dist-dir').joinpath(arg('--artifact').stem + '.provenance.json').write_text('{partial')\n"
+                   "        sys.exit(1)\n"
+                   "    artifact, dist = arg('--artifact'), arg('--dist-dir')\n"
+                   "    (dist / (artifact.stem + '.provenance.json')).write_text('{}')\n"
+                   "    (dist / (artifact.name + '.sha256')).write_text('0' * 64 + '  ' + artifact.name + '\\n')\n",
                    python)
         write_stub(scripts / "package-macos-dmg.sh",
                    'log package-macos-dmg.sh "$@" "timeout=$BROSCRIBE_NOTARY_TIMEOUT"\n'
@@ -1303,7 +1324,7 @@ class NotarizeScriptTests(unittest.TestCase):
         self.assertEqual(self.release_files(), set())
 
     def test_release_workflow_verifies_the_disk_image_only_for_notarized_builds(self):
-        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        workflow = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
         signing = workflow.split("      - name: Sign, optionally notarize, and verify macOS", 1)[1]
         signing = signing.split("      - name:", 1)[0]
         adhoc, notarized = signing.split("          else\n", 1)
@@ -1322,7 +1343,7 @@ class NotarizeScriptTests(unittest.TestCase):
         self.assertIn("ad-hoc macOS ZIP is a preview", notes)
 
     def test_release_workflow_checks_an_unsigned_disk_image_on_every_macos_run(self):
-        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        workflow = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
         steps = workflow.split("      - name: ")
         names = [step.split("\n", 1)[0] for step in steps]
         bundle = names.index("Build unsigned macOS bundle")

@@ -154,10 +154,11 @@ def showcase():
     for key, (person_id, name) in show.PEOPLE.items():
         person = library / "people" / person_id
         person.mkdir(parents=True)
+        note = show.PERSON_NOTES.get(key, "Invented volunteer.")
         (person / "person.md").write_text(
             f'---\nid: {person_id}\nname: {name}\n'
             f'is_self: {json.dumps(key == show.SELF)}\n'
-            f'created_at: "2026-10-01T09:00:00+00:00"\n---\n\nInvented volunteer.\n'
+            f'created_at: "2026-10-01T09:00:00+00:00"\n---\n\n{note}\n'
         )
 
     meetings = []
@@ -176,6 +177,24 @@ def showcase():
         for _, speaker, text in lines:
             words[speaker] += len(text.split())
         total = sum(words.values())
+        review = spec.get("review", {})
+        speaker_rows = []
+        for speaker in speakers:
+            row = {
+                "id": speaker,
+                "track": "mixed",
+                "assignment": "none",
+                "talk_s": round(duration * 0.9 * words[speaker] / total, 1),
+            }
+            if speaker in review:
+                pending = review[speaker]
+                row["assignment"] = pending["assignment"]
+                if pending["assignment"] == "suggested":
+                    row["suggestion"] = {
+                        "person_id": show.PEOPLE[pending["person"]][0],
+                        "score": pending["score"],
+                    }
+            speaker_rows.append(row)
         stamp = at.isoformat()
         meeting = {
             "schema_version": 2, "id": spec["id"], "source": "recording",
@@ -183,9 +202,7 @@ def showcase():
             "started_at": stamp, "created_at": stamp, "updated_at": stamp,
             "duration_s": duration, "app": spec["app"], "tags": spec["tags"],
             "languages": [{"lang": "en", "from_s": 0.0, "to_s": duration}],
-            "speakers": [{"id": speaker, "track": "mixed", "assignment": "none",
-                          "talk_s": round(duration * 0.9 * words[speaker] / total, 1)}
-                         for speaker in speakers],
+            "speakers": speaker_rows,
             "tracks": [{"id": "mixed", "role": "mixed"}],
             "segments": segments,
             "processing": {"status": "done"},
@@ -212,9 +229,14 @@ def showcase():
 
     # Speaker names through the identity code path: confirmed people, so the
     # transcript carries names and People counts meetings and talk time.
+    # Speakers listed in `review` stay pending for Today's "Needs you" and Review.
     for spec in show.MEETINGS:
+        review = spec.get("review", {})
         for index, key in enumerate(spec["people"]):
-            cli(env, "speakers", "name", spec["id"], f"S{index + 1}", show.PEOPLE[key][0])
+            speaker_id = f"S{index + 1}"
+            if speaker_id in review:
+                continue
+            cli(env, "speakers", "name", spec["id"], speaker_id, show.PEOPLE[key][0])
 
     # Notes through the enrichment code path, from the synthetic provider.
     bin_dir = Path.home() / ".local/bin"

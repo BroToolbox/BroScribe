@@ -18,7 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 # Async server side of the transport: Unix sockets or Windows named pipes
 # (`net`), termination signals and connection timeouts.
-tokio = { workspace = true, features = ["net", "io-util", "signal", "time", "rt"] }
+tokio = { workspace = true, features = ["net", "io-util", "signal", "time", "rt", "macros"] }
 # Corporate TLS trust: the OS trust store's root certificates (Keychain,
 # Windows certificate store, OpenSSL locations) as DER, behind the platform
 # trust-store factory; consumers still verify every connection with rustls.
@@ -34,7 +34,7 @@ broscribe-platform-macos.workspace = true
 [dev-dependencies]
 broscribe-core = { workspace = true, features = ["test-no-fsync"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util", "sync"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 broscribe-platform-windows = { path = "../broscribe-platform-windows" }

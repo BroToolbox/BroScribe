@@ -990,16 +990,11 @@ mod tests {
             "pending_recording_session": "synthetic-stopped",
             "pending_details": "Synthetic journal",
         });
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("delete-cli"),
-            &format!("echo '{report}'"),
-            &format!(
-                "fx_echo {}",
-                crate::test_support::ps_str(&report.to_string())
-            ),
+        let (state, _, _) = crate::views::person_picker::fixtures::state_with_fake_cli(
+            cx,
+            dir.path(),
+            move |_, _| Ok(report.clone()),
         );
-        let (state, _, _) =
-            crate::views::person_picker::fixtures::state_with_cli(cx, dir.path(), cli);
         let prompt = cx.new(|_| DeleteMeetingPrompt {
             state,
             meeting_id: MeetingId::random(),

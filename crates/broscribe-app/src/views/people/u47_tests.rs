@@ -43,6 +43,27 @@ fn state(dir: &Path, lib: Library, cli: PathBuf, cx: &mut TestAppContext) -> Ent
     })
 }
 
+fn state_with_fake_cli(
+    dir: &Path,
+    lib: Library,
+    handler: impl crate::test_support::FakeCliFn,
+    cx: &mut TestAppContext,
+) -> Entity<AppState> {
+    let paths = broscribe_platform::resolve_paths(&FakePaths::new(dir)).unwrap();
+    cx.update(|cx| {
+        crate::ui::theme::init(cx);
+        cx.bind_keys(crate::ui::keymap::key_bindings(cx));
+    });
+    cx.new(|cx| {
+        let mut state = AppState::new(
+            crate::test_support::app_init_fake(paths, Default::default(), lib, handler),
+            cx,
+        );
+        state.set_local_jobs_allowed(false, cx);
+        state
+    })
+}
+
 fn mounted(
     state: &Entity<AppState>,
     cx: &mut TestAppContext,
@@ -494,18 +515,18 @@ fn people_editor_return_escape_and_draft_discard_are_fenced(cx: &mut TestAppCont
     let a = Person::new(PersonId::random(), "Amira Fiction");
     let b = Person::new(PersonId::random(), "Bela Fiction");
     save_people(&lib, &[&a, &b]);
-    let reply = r#"{"undo_id":"pu-u47"}"#;
-    let cli = crate::test_support::write_cli(
-        &dir.path().join("cli"),
-        &format!(
-            r#"case "$*" in *'people edit'*) cat >/dev/null; echo '{reply}';; *) echo '{{}}';; esac"#
-        ),
-        &format!(
-            "if($all -clike '*people edit*'){{fx_drain_stdin;fx_echo {}}}else{{fx_echo '{{}}'}}",
-            crate::test_support::ps_str(reply),
-        ),
+    let state = state_with_fake_cli(
+        dir.path(),
+        lib,
+        |req, _| {
+            if req.joined().contains("people edit") {
+                Ok(serde_json::json!({"undo_id": "pu-u47"}))
+            } else {
+                Ok(serde_json::json!({}))
+            }
+        },
+        cx,
     );
-    let state = state(dir.path(), lib, cli, cx);
     let (people, window) = mounted(&state, cx);
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -1336,13 +1357,12 @@ fn directory_popover_names_the_account_and_uses_add_email(cx: &mut TestAppContex
     let lib = Library::open(dir.path().join("library")).unwrap();
     let person = Person::new(PersonId::random(), "Amira Fiction");
     save_people(&lib, &[&person]);
-    let status = r#"{"integrations":[]}"#;
-    let cli = crate::test_support::write_cli(
-        &dir.path().join("cli"),
-        &format!("printf '%s' '{status}'"),
-        &format!("fx_print {}", crate::test_support::ps_str(status)),
+    let state = state_with_fake_cli(
+        dir.path(),
+        lib,
+        |_, _| Ok(serde_json::json!({"integrations": []})),
+        cx,
     );
-    let state = state(dir.path(), lib, cli, cx);
     let (people, window) = mounted(&state, cx);
     cx.run_until_parked();
     let mut visual = VisualTestContext::from_window(window.into(), cx);
@@ -1589,7 +1609,7 @@ fn own_voice_undo_retries_after_busy_lock_and_interrupted_replay(cx: &mut TestAp
     lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
     let other = MeetingId::random();
     let audio = [&meeting.id, &other].map(|id| due_recording(&lib, id));
-    let app = state(dir.path(), lib, retention_cli(dir.path()), cx);
+    let app = state_with_fake_cli(dir.path(), lib, retention_cli(dir.path()), cx);
     let lib = app.read_with(cx, |state, _| state.library().clone());
     let (_, edit) = crate::views::meeting::name_own_voice(
         &lib,

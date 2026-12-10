@@ -40,6 +40,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
 
@@ -448,7 +449,7 @@ def embedded_assets(manifest: Path, policy: Policy) -> list[dict]:
     a missing licence or one the policy does not allow fails the run: these
     files are listed by hand, so there is nothing to leave unresolved."""
     try:
-        data = tomllib.loads(manifest.read_text())
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise InputError(f"cannot read {manifest}: {error}") from None
     out = []
@@ -561,9 +562,143 @@ def run_cargo_metadata(triple: str) -> dict:
     return json.loads(output)
 
 
+def render_spdx_sbom(inventory: dict, version: str,
+                     extracted_licenses: dict[str, str] | None = None) -> dict:
+    """Render an SPDX 2.3 JSON SBOM from the verified third-party inventory."""
+    triple = inventory["target"]
+    root_id = "SPDXRef-BroScribe"
+    packages = [{
+        "SPDXID": root_id,
+        "name": "BroScribe",
+        "versionInfo": version,
+        "downloadLocation": "https://github.com/BroToolbox/BroScribe",
+        "licenseConcluded": "Apache-2.0",
+        "licenseDeclared": "Apache-2.0",
+        "filesAnalyzed": False,
+        "primaryPackagePurpose": "APPLICATION",
+    }]
+    relationships = [{
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": root_id,
+    }]
+
+    def safe_id(prefix: str, label: str, idx: int) -> str:
+        slug = re.sub(r"[^A-Za-z0-9.-]+", "-", label).strip("-")
+        return f"SPDXRef-{prefix}-{slug}-{idx}"
+
+    def spdx_license(value: str | None) -> str:
+        if not value:
+            return "NOASSERTION"
+        return re.sub(r"\s*/\s*", " OR ", value.strip())
+
+    def spdx_download_location(value: str | None) -> str:
+        text = (value or "").strip()
+        if text.startswith(("http://", "https://")) and not any(ch.isspace() for ch in text):
+            return text
+        return "NOASSERTION"
+
+    for idx, pkg in enumerate(inventory["packages"]):
+        spdx_id = safe_id("Crate", f"{pkg['name']}-{pkg['version']}", idx)
+        download_loc = spdx_download_location(pkg.get("source_url"))
+        packages.append({
+            "SPDXID": spdx_id,
+            "name": pkg["name"],
+            "versionInfo": pkg["version"],
+            "downloadLocation": download_loc,
+            "licenseConcluded": spdx_license(pkg["license"]),
+            "licenseDeclared": spdx_license(pkg["declared_license"]),
+            "filesAnalyzed": False,
+            "externalRefs": [{
+                "referenceCategory": "PACKAGE-MANAGER",
+                "referenceType": "purl",
+                "referenceLocator": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
+            }],
+        })
+        relationships.append({
+            "spdxElementId": root_id,
+            "relationshipType": "DEPENDS_ON",
+            "relatedSpdxElement": spdx_id,
+        })
+    for idx, native in enumerate(inventory["native"]):
+        spdx_id = safe_id("Native", native["library"], idx)
+        entry = {
+            "SPDXID": spdx_id,
+            "name": native["library"],
+            "versionInfo": native.get("archive") or "NOASSERTION",
+            "downloadLocation": "NOASSERTION",
+            "licenseConcluded": native.get("license") or "NOASSERTION",
+            "licenseDeclared": native.get("license") or "NOASSERTION",
+            "filesAnalyzed": False,
+            "comment": native.get("project", ""),
+        }
+        if native.get("sha256"):
+            entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": native["sha256"]}]
+        packages.append(entry)
+        relationships.append({
+            "spdxElementId": root_id,
+            "relationshipType": "STATIC_LINK",
+            "relatedSpdxElement": spdx_id,
+        })
+    for idx, asset in enumerate(inventory["embedded"]):
+        spdx_id = safe_id("Asset", Path(asset["file"]).name, idx)
+        source_text = (asset.get("source") or "").strip()
+        download_loc = spdx_download_location(source_text)
+        comment_parts = [p for p in (asset.get("project", ""), source_text if download_loc == "NOASSERTION" else "") if p]
+        entry = {
+            "SPDXID": spdx_id,
+            "name": asset["file"],
+            "versionInfo": "NOASSERTION",
+            "downloadLocation": download_loc,
+            "licenseConcluded": asset.get("license") or "NOASSERTION",
+            "licenseDeclared": asset.get("license") or "NOASSERTION",
+            "filesAnalyzed": False,
+            "comment": " — ".join(comment_parts),
+        }
+        if asset.get("sha256"):
+            entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": asset["sha256"]}]
+        packages.append(entry)
+        relationships.append({
+            "spdxElementId": root_id,
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": spdx_id,
+        })
+    digest = sha256_bytes(json.dumps(inventory, sort_keys=True).encode("utf-8"))
+    doc = {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": f"BroScribe-{version}-{triple}",
+        "documentNamespace": f"https://github.com/BroToolbox/BroScribe/spdx/{version}/{triple}/{digest[:16]}",
+        "creationInfo": {
+            "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "creators": ["Tool: BroScribe-third-party-notices.py"],
+        },
+        "packages": packages,
+        "relationships": relationships,
+    }
+    referenced = sorted({
+        ref
+        for pkg in packages
+        for field in (pkg.get("licenseConcluded", ""), pkg.get("licenseDeclared", ""))
+        for ref in re.findall(r"LicenseRef-[A-Za-z0-9.-]+", field)
+    })
+    if referenced:
+        texts = extracted_licenses or {}
+        doc["hasExtractedLicensingInfos"] = [
+            {
+                "licenseId": ref,
+                "name": ref,
+                "extractedText": texts.get(ref) or f"See THIRD_PARTY_NOTICES.txt for {ref}.",
+            }
+            for ref in referenced
+        ]
+    return doc
+
+
 def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_manifest: Path,
              native_lib_dir: Path | None, allow_incomplete: bool, apache_text: str,
-             asset_manifest: Path | None = None) -> tuple[int, list[str]]:
+             asset_manifest: Path | None = None, sbom_spdx: Path | None = None) -> tuple[int, list[str]]:
     third_party, build_time = distributed_packages(metadata)
     results = sorted((evaluate(p, policy) for p in third_party), key=lambda r: (r.name, r.version))
     sys_package = next((p for p in third_party if p["name"] == NATIVE_SYS_CRATE), None)
@@ -571,6 +706,12 @@ def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_
                                 policy) if sys_package else []
 
     errors = [f"{r.name} {r.version}: {r.detail}" for r in results if r.status == "error"]
+    present = {(r.name, r.version) for r in results}
+    present_names = {r.name for r in results}
+    for name, version in sorted(policy.texts):
+        if name in present_names and (name, version) not in present:
+            errors.append(
+                f"{name} {version}: stale reviewed [[text]] entry (crate is present at another version only)")
     errors += [f"native {n['library']}: {n['detail']}" for n in natives if n["status"] == "error"]
     assets = embedded_assets(asset_manifest, policy) if asset_manifest else []
     errors += [f"embedded {a['file']}: {a['detail']}" for a in assets if a["status"] == "error"]
@@ -610,8 +751,30 @@ def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_
                             for p in build_time],
     }
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "THIRD_PARTY_NOTICES.txt").write_text(render_notices(results, natives, apache_text, complete, triple, assets))
-    (out_dir / "third-party-inventory.json").write_text(json.dumps(inventory, indent=2, sort_keys=True) + "\n")
+    (out_dir / "THIRD_PARTY_NOTICES.txt").write_text(
+        render_notices(results, natives, apache_text, complete, triple, assets), encoding="utf-8")
+    (out_dir / "third-party-inventory.json").write_text(
+        json.dumps(inventory, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if sbom_spdx is not None:
+        app_pkg = next((p for p in metadata.get("packages", []) if p.get("name") == "broscribe-app"), {})
+        extracted: dict[str, str] = {}
+        for item in (*natives, *assets):
+            lic = item.get("license") or ""
+            refs = re.findall(r"LicenseRef-[A-Za-z0-9.-]+", lic)
+            if refs and item.get("_texts"):
+                combined = "\n\n".join(t.text.strip() for t in item["_texts"] if t.text.strip())
+                for ref in refs:
+                    extracted.setdefault(ref, combined)
+        for r in results:
+            lic = " AND ".join(r.chosen) if r.chosen else ""
+            refs = re.findall(r"LicenseRef-[A-Za-z0-9.-]+", lic)
+            if refs and r.files:
+                combined = "\n\n".join(f.text.strip() for f in r.files if f.text.strip())
+                for ref in refs:
+                    extracted.setdefault(ref, combined)
+        sbom = render_spdx_sbom(inventory, app_pkg.get("version", "0.0.0"), extracted_licenses=extracted)
+        sbom_spdx.parent.mkdir(parents=True, exist_ok=True)
+        sbom_spdx.write_text(json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0, unresolved
 
 
@@ -626,15 +789,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--native-manifest", type=Path, default=NATIVE_MANIFEST)
     parser.add_argument("--asset-manifest", type=Path, default=ASSET_MANIFEST)
     parser.add_argument("--apache-text", type=Path, default=REPO / "LICENSE")
+    parser.add_argument("--sbom-spdx", type=Path, help="also write an SPDX 2.3 JSON SBOM to FILE")
     args = parser.parse_args(argv)
     try:
-        metadata = json.loads(args.metadata.read_text()) if args.metadata else run_cargo_metadata(args.target)
-        apache_text = args.apache_text.read_text()
+        metadata = json.loads(args.metadata.read_text(encoding="utf-8")) if args.metadata else run_cargo_metadata(args.target)
+        apache_text = args.apache_text.read_text(encoding="utf-8")
         if "Apache License" not in apache_text or "Version 2.0, January 2004" not in apache_text:
             raise InputError(f"{args.apache_text} is not the Apache License 2.0 text")
         code, messages = generate(metadata, args.target, args.out_dir, Policy.load(args.policy),
                                   args.native_manifest, args.native_lib_dir, args.allow_incomplete, apache_text,
-                                  args.asset_manifest)
+                                  args.asset_manifest, sbom_spdx=args.sbom_spdx)
     except (InputError, OSError, json.JSONDecodeError, KeyError) as error:
         print(f"third-party-notices: {error}", file=sys.stderr)
         return 2

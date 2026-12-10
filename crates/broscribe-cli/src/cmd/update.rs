@@ -38,7 +38,7 @@
 //! updater (`scripts/update-macos.py`) the same durable admission, owned
 //! through its own record so that `update recover` never ends it.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,12 +142,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: UpdateCmd) -> Result<()> {
         UpdateCmd::Install {
             yes: _,
             expectation_stdin,
-        } => install(ctx, read_expectation(expectation_stdin, "update install")?),
+        } => {
+            let expectation = read_expectation(ctx, expectation_stdin, "update install")?;
+            install(ctx, expectation)
+        }
         UpdateCmd::Confirm => confirm(ctx),
         UpdateCmd::Rollback {
             yes: _,
             expectation_stdin,
-        } => rollback(ctx, read_expectation(expectation_stdin, "update rollback")?),
+        } => {
+            let expectation = read_expectation(ctx, expectation_stdin, "update rollback")?;
+            rollback(ctx, expectation)
+        }
         UpdateCmd::Recover => recover(ctx),
         UpdateCmd::Admission { action } => match action {
             AdmissionCmd::Acquire => admission_acquire(ctx),
@@ -227,9 +233,13 @@ fn open<'a>(
 
 /// `update install|rollback --expectation-stdin`: the exact update the
 /// user confirmed (`{"from","to","signer"}`), read whole from stdin.
-fn read_expectation(given: bool, command: &str) -> Result<Option<UpdateExpectation>> {
+fn read_expectation(
+    ctx: &Ctx<'_>,
+    given: bool,
+    command: &str,
+) -> Result<Option<UpdateExpectation>> {
     if given {
-        crate::query::read_stdin(command).map(Some)
+        ctx.input_json(command).map(Some)
     } else {
         Ok(None)
     }
@@ -2236,12 +2246,12 @@ fn validate(settings: &UpdateSettings) -> Result<()> {
 }
 
 /// `update settings set` input: the `[updates]` table read whole from stdin.
-fn read_settings() -> Result<UpdateSettings> {
+fn read_settings(ctx: &Ctx<'_>) -> Result<UpdateSettings> {
     #[cfg(test)]
     if let Some(settings) = TEST_SETTINGS.take() {
         return Ok(settings);
     }
-    crate::query::read_stdin("update settings set")
+    ctx.input_json("update settings set")
 }
 
 /// Replaces `[updates]`. A pending update keeps the settings it was checked
@@ -2264,7 +2274,7 @@ fn settings_set(
     enabled: Option<bool>,
     expect_revision: Option<u64>,
 ) -> Result<()> {
-    let spec = enabled.is_none().then(read_settings).transpose()?;
+    let spec = enabled.is_none().then(|| read_settings(ctx)).transpose()?;
     let data_dir = ctx.data_dir().to_path_buf();
     let deps = ctx.deps;
     let current = ctx.config()?.updates;
@@ -2350,26 +2360,14 @@ fn release_key_show(ctx: &mut Ctx<'_>, label: &str) -> Result<()> {
     emit(ctx, value)
 }
 
-fn read_release_stdin(what: &str) -> Result<Vec<u8>> {
-    let limit = Limits::default().max_envelope_bytes;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| Error::io(format!("reading the {what} from stdin"), e))?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::InvalidInput(format!(
-            "the {what} is larger than {limit} bytes"
-        )));
-    }
-    Ok(bytes)
+fn read_release_stdin(ctx: &Ctx<'_>, what: &str) -> Result<Vec<u8>> {
+    ctx.input_bytes(what, Limits::default().max_envelope_bytes)
 }
 
 fn verify_release(ctx: &mut Ctx<'_>, allow_expired: bool) -> Result<()> {
     let config = UpdateConfig::from_settings(&UpdateSettings::default())?;
     let manifest = verify_release_envelope(
-        &read_release_stdin("envelope")?,
+        &read_release_stdin(ctx, "envelope")?,
         &config.anchors,
         &config.limits,
         Utc::now(),
@@ -2383,7 +2381,7 @@ fn verify_release(ctx: &mut Ctx<'_>, allow_expired: bool) -> Result<()> {
 
 /// Signs the exact manifest bytes from stdin, bounded by the envelope limit.
 fn sign(ctx: &mut Ctx<'_>, keys: &[String], key_file: Option<&Path>) -> Result<()> {
-    let manifest = String::from_utf8(read_release_stdin("manifest")?)
+    let manifest = String::from_utf8(read_release_stdin(ctx, "manifest")?)
         .map_err(|_| Error::InvalidInput("the manifest is not UTF-8 text".into()))?;
     let now = Utc::now();
     let cancel = Cancel::new();

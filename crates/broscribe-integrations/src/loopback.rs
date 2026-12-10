@@ -249,8 +249,11 @@ fn respond(stream: &mut TcpStream, status: u16, message: &str) {
          Connection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
+    let mut buf = Vec::with_capacity(head.len() + body.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(body.as_bytes());
+    let _ = stream.set_nodelay(true);
+    let _ = stream.write_all(&buf);
     let _ = stream.flush();
 }
 
@@ -336,7 +339,7 @@ mod tests {
     fn times_out() {
         let l = LoopbackListener::bind().unwrap();
         let err = l
-            .wait_for_code("s", Duration::from_millis(100), &current)
+            .wait_for_code("s", Duration::from_millis(30), &current)
             .unwrap_err();
         assert_eq!(err.code(), "timeout");
     }
@@ -357,7 +360,7 @@ mod tests {
                 }
             })
         });
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(30));
         cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = waiter.join().unwrap().unwrap_err();
         assert_eq!(err.code(), "denied");

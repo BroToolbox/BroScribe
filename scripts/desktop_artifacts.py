@@ -53,14 +53,15 @@ def json_bytes(value: dict) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
 
 
-def artifact_record(artifact: Path, build: dict, inventory: bytes, entries: int, installed: int) -> dict:
+def artifact_record(artifact: Path, build: dict, inventory: bytes, entries: int, installed: int,
+                    signing: dict | None = None) -> dict:
     git = build["git"]
     if not re.fullmatch("[0-9a-f]{40}", git["commit"]) or git.get("dirty") is not False:
         raise ValueError("release needs a clean git commit")
     if any(not re.fullmatch("[0-9a-f]{64}", digest)
            for digest in (build["cargo_lock_sha256"], build["sherpa_onnx"]["sha256"])):
         raise ValueError("invalid release input digest")
-    return {
+    record = {
         "schema": 1,
         "artifact": {"name": artifact.name, "sha256": sha256_file(artifact),
                      "size": artifact.stat().st_size, "entries": entries, "installed_size": installed},
@@ -69,6 +70,9 @@ def artifact_record(artifact: Path, build: dict, inventory: bytes, entries: int,
         "bundle_identifier": APP_ID,
         "third_party_inventory_sha256": hashlib.sha256(inventory).hexdigest(),
     }
+    if signing is not None:
+        record["signing"] = signing
+    return record
 
 
 @cache

@@ -408,23 +408,10 @@ pub(crate) fn read_stdin_whole(command: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Text read whole from stdin (`--instructions-stdin`, `instructions set
-/// --stdin`), trailing whitespace removed, so instructions never appear in
-/// argv. Empty text is returned as such: for a run it means "none".
-pub(crate) fn read_stdin_text(command: &str) -> Result<String> {
-    checked_instructions(read_stdin_whole(command)?)
-}
-
 pub(crate) fn checked_instructions(mut text: String) -> Result<String> {
     text.truncate(text.trim_end().len());
     broscribe_core::config::validate_instructions(&text)?;
     Ok(text)
-}
-
-/// A title read whole from stdin (`title --stdin`, `record title --stdin`),
-/// so titles never appear in argv; checked as [`checked_title`].
-pub(crate) fn read_stdin_title(command: &str) -> Result<String> {
-    checked_title(&read_stdin_whole(command)?)
 }
 
 /// The core's title rule (trimmed, one non-empty line, bounded length),

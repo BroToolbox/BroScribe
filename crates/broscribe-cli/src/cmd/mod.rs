@@ -20,7 +20,6 @@ use crate::cli::{
     MeetingCmd, PeopleCmd, ProvidersCmd, QueueCmd, RetentionCmd, SetupCmd, SetupSpec,
     TranscriptCmd,
 };
-use crate::query::read_stdin;
 
 pub(crate) mod actions;
 mod activity;
@@ -215,10 +214,12 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }) => timeline::person_clip(ctx, &person, &sample, &out),
             Some(PeopleCmd::Recheck { person }) => identity_checks::recheck(ctx, person.as_deref()),
             Some(PeopleCmd::KeepIdentification { .. }) => {
-                identity_checks::keep(ctx, read_stdin("people keep-identification")?)
+                let spec = ctx.input_json("people keep-identification")?;
+                identity_checks::keep(ctx, spec)
             }
             Some(PeopleCmd::KeepSample { .. }) => {
-                identity_checks::keep_sample(ctx, read_stdin("people keep-sample")?)
+                let spec = ctx.input_json("people keep-sample")?;
+                identity_checks::keep_sample(ctx, spec)
             }
             Some(PeopleCmd::ReopenIdentification {
                 person,
@@ -244,13 +245,15 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             }) => identity_checks::remove_sample(ctx, &person, &sample, dry_run || !yes),
             Some(PeopleCmd::Review) => identity_review::review(ctx),
             Some(PeopleCmd::Identify { .. }) => {
-                identity_review::identify(ctx, read_stdin("people identify")?)
+                let spec = ctx.input_json("people identify")?;
+                identity_review::identify(ctx, spec)
             }
             Some(PeopleCmd::MergePreview { a, b }) => identity_review::merge_preview(ctx, &a, &b),
             Some(PeopleCmd::Merge { resume, .. }) => identity_review::merge(ctx, resume),
             Some(PeopleCmd::NotSame { a, b }) => identity_review::not_same(ctx, &a, &b),
             Some(PeopleCmd::Add { .. }) => {
-                meeting_edits::add_person(ctx, read_stdin("people add")?)
+                let spec = ctx.input_json("people add")?;
+                meeting_edits::add_person(ctx, spec)
             }
             Some(PeopleCmd::Show { person }) => read::person(ctx, &person),
             Some(PeopleCmd::Lookup {
@@ -262,7 +265,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 // clap gives exactly one of the argument and `--query-stdin`.
                 let query = match query {
                     Some(query) => query,
-                    None => read_stdin::<LookupSpec>("people lookup")?.query,
+                    None => ctx.input_json::<LookupSpec>("people lookup")?.query,
                 };
                 read::lookup_people(ctx, &query, integration, account.as_deref())
             }
@@ -325,7 +328,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             None => {
                 let mut args = args;
                 if args.spec_stdin {
-                    let spec: SetupSpec = read_stdin("setup")?;
+                    let spec: SetupSpec = ctx.input_json("setup")?;
                     (args.name, args.emails, args.people_file) =
                         (spec.name, spec.emails, spec.people_file);
                 }
@@ -345,7 +348,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(SetupCmd::Finish) => setup::complete_step(ctx, "assistant"),
             Some(SetupCmd::Voice(mut a)) => {
                 if a.spec_stdin {
-                    let spec: IdentitySpec = read_stdin("setup voice")?;
+                    let spec: IdentitySpec = ctx.input_json("setup voice")?;
                     (a.name, a.emails) = (spec.name, spec.emails);
                 }
                 voice::setup_voice(ctx, a)
@@ -395,7 +398,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 let admission = ctx.admission.ok_or_else(|| {
                     Error::Internal("MCP invocation has no mode admission".into())
                 })?;
-                crate::mcp::serve_admitted(ctx.deps, library, admission)
+                crate::mcp::serve_admitted(ctx.deps, library, admission, ctx.env_selectors)
             }
             Some(McpCmd::Enable) => agents::mcp_switch(ctx, true),
             Some(McpCmd::Disable) => agents::mcp_switch(ctx, false),
@@ -519,7 +522,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
         Command::Templates { action } => templates::run(ctx, action),
         Command::Export(mut a) => {
             if a.spec_stdin {
-                a.out = Some(read_stdin::<ExportSpec>("export")?.out);
+                a.out = Some(ctx.input_json::<ExportSpec>("export")?.out);
             }
             export::run(ctx, a)
         }

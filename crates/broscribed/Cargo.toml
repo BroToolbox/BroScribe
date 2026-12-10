@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "broscribed"
 path = "src/main.rs"
+test = false
 
 # No ML or UI crates here (plan §12.1): inference runs in `broscribe-worker`.
 [dependencies]
@@ -31,7 +32,7 @@ chrono.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

@@ -18,17 +18,17 @@ validate permissions, device capture and the signed packages.
 
 | Job | Runner | Runs |
 |---|---|---|
-| `supply-chain` | `ubuntu-24.04` | `scripts/check-publish-age.py Cargo.lock` (three-day minimum age, yanked versions, no git sources); the shipping-script unit tests (`python3 -m unittest discover -s scripts/tests`, offline fixtures); `cargo fmt --all --check` |
-| `macos` | `macos-15` (Apple silicon) | checks for an arm64 host, Xcode and CMake; `fetch.sh --target osx-arm64`; Clippy with `-D warnings` and `cargo test --workspace` through `scripts/build-target.sh aarch64-apple-darwin`, keeping only line tables in dev/test debug info; checks the macOS third-party licence inventory; fails if `Cargo.lock` changed |
-| `linux` (arm64) | `ubuntu-24.04-arm` | `scripts/docker-linux-test.sh`: the digest-pinned `rust:1.100.0-trixie` image, linux-aarch64 sherpa-onnx by checksum, rejection of any `metal` feature, Clippy, `cargo build --locked --all-targets`, `cargo test --locked` and the licence inventory for the workspace, with four Cargo jobs and line-table-only dev/test debug info; fails if `Cargo.lock` changed |
+| `supply-chain` | `ubuntu-24.04` | `scripts/check-repo-hygiene.py` (no tracked secrets, keys or `*.private.*` files); `shellcheck -x -P SCRIPTDIR` across shipping and CI shell scripts; shipping-script unit tests (`python3 -m unittest discover -s scripts/tests`, offline fixtures); `cargo fmt --all --check`; `scripts/check-publish-age.py Cargo.lock` (three-day minimum age, yanked versions, index checksums, no git or unreviewed path sources). Gates all platform jobs (`needs: supply-chain`) so fast failures do not spin up expensive runners |
+| `macos` | `macos-15` (Apple silicon) | checks for an arm64 host, Xcode and CMake; `fetch.sh --target osx-arm64`; Clippy with `-D warnings`; verifies shipping crates never enable dev-only test features (`test-no-fsync`/`test-support`); `cargo test --workspace --no-fail-fast` through `scripts/build-target.sh aarch64-apple-darwin` (workspace dev line-table debuginfo, `[profile.dev.package."*"] debug = 0`, hot third-party deps at `opt-level = 2`); links the `broscribe-app` executable (`cargo build --locked -p broscribe-app --bin broscribe-app`); native menu separator paint check; checks the macOS third-party licence inventory; fails if `Cargo.lock` changed |
+| `linux` (arm64) | `ubuntu-24.04-arm` | `scripts/docker-linux-test.sh`: the digest-pinned `rust:1.100.0-trixie` image, linux-aarch64 sherpa-onnx by checksum, rejection of any `metal` feature, Clippy, `cargo test --locked --no-fail-fast` linked with `lld`, explicit `broscribe-app` executable link check, and the licence inventory for the workspace, with four Cargo jobs and line-table-only dev/test debug info; fails if `Cargo.lock` changed |
 | `linux` (x64) | `ubuntu-24.04` | `scripts/docker-linux-test.sh --amd64`: the same steps with linux-x64 sherpa-onnx, using the pinned Rust distribution on a digest-pinned Ubuntu 24.04 userland |
-| `windows` | `windows-2025` | two parallel lanes on separate runners. Both load the x64 environment with `VsDevCmd.bat`, put the MSVC linker first in Git Bash, use a short Cargo target path and the runner's default Cargo job count, check for CMake and run `fetch.sh --target win-x64`; dev/test builds keep only line tables (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). **tests:** workspace fake/synthetic tests (which also compile the examples) through the explicit `x86_64-pc-windows-msvc` wrapper. **clippy and release build:** Clippy with `-D warnings`, then release `cargo build --workspace` of the libraries and executables; runs `cleanup-matcher.Tests.ps1` in separate Windows PowerShell 5.1 and PowerShell 7 steps; checks the Windows third-party licence inventory. Each lane fails if `Cargo.lock` changed. No Windows hardware or desktop-runtime claim |
+| `windows` | `windows-2025` | two parallel lanes on separate runners. Both load the x64 environment with `VsDevCmd.bat`, enable Visual Studio's bundled Ninja (`CMAKE_GENERATOR=Ninja`) for `whisper.cpp`, link with the pinned Rust 1.100.0 toolchain's bundled `rust-lld.exe` while keeping MSVC tools first in Git Bash, use a short Cargo target path and the runner's default Cargo job count, check for CMake and run `fetch.sh --target win-x64`; dev/test builds keep line tables for workspace crates, strip third-party debug info (`[profile.dev.package."*"] debug = 0`), and optimize hot third-party runtime dependencies (`opt-level = 2`). **clippy and tests:** Clippy with `-D warnings`, workspace fake/synthetic tests (which also compile the examples) sharing one dev target directory through the explicit `x86_64-pc-windows-msvc` wrapper, and the Windows third-party licence inventory. **release build:** runs `cleanup-matcher.Tests.ps1` in Windows PowerShell 5.1 and PowerShell 7 first (fast-fail), then release `cargo build --workspace` of the libraries and executables (`CARGO_PROFILE_RELEASE_DEBUG=0` in CI) and the shipping feature check. Each lane fails if `Cargo.lock` changed. No Windows hardware or desktop-runtime claim |
 | `merge-gate` (**BroScribe CI**) | `ubuntu-24.04` | succeeds only when every job above succeeded; this is the required status check |
 
 Rules the workflow follows:
 
 - **No actions.** There is no `uses:` step, so no third-party or GitHub-authored action code runs. Checkout is a shallow `git fetch` of the exact commit. The job token reaches git only in that one step, through `GIT_CONFIG_*` environment variables (never argv, never written to git config), and is masked; build and test steps never receive it.
-- **Least privilege.** `permissions: contents: read`. The workflow triggers on `push` and `pull_request` for `main` and on `workflow_dispatch`, never `pull_request_target`, so untrusted pull-request code never runs with a privileged token.
+- **Least privilege.** Top-level `permissions: {}`; jobs that check out code declare `permissions: contents: read`, and `merge-gate` declares `permissions: {}`. The workflow triggers on `push` and `pull_request` for `main` and on `workflow_dispatch`, never `pull_request_target`, so untrusted pull-request code never runs with a privileged token.
 - **Pinned inputs.** Rust 1.100.0 is installed explicitly and must equal the `rust-toolchain.toml` channel; every Cargo command uses `--locked`; native libraries come only from `fetch.sh` against `SHA256SUMS`; the Linux images are pinned by digest. Nothing is installed from an unpinned package manager on the macOS and Windows runners: a missing prerequisite fails the job instead. (The Linux containers install build packages from the Debian or Ubuntu archive for their pinned base; their versions are not pinned.)
 - **No caches.** No dependency or build cache is restored, so a poisoned cache cannot reach a build.
 
@@ -46,12 +46,21 @@ workflow itself, and on `workflow_dispatch`; never on
 `pull_request_target`. Its top-level permissions are empty. The `capture` job
 (`ubuntu-24.04-arm`, `contents: read`) checks out the exact commit as CI does
 and runs `scripts/linux-desktop/screenshots.sh`: the pinned desktop image, the
-app built from that commit, and four screens of invented data captured without
-network. It uploads only the four PNGs and `manifest.json`; on a pull request
-that artifact shows reviewers the UI change. When the capture fails, its logs
+app built from that commit, and ten screens of invented data captured without
+network (Today, Meetings, Meeting light/dark, People, Review, Search, Actions,
+Settings Privacy and Recording controls). It uploads only those ten PNGs and
+`manifest.json`; on a pull request
+that artifact shows reviewers the UI change. On same-repo pull requests, a
+separate `comment` job (`ubuntu-24.04`, `contents: read` and
+`pull-requests: write` only, never `contents: write`) downloads that artifact,
+validates it as data, compares its pixel hashes against the published
+`screenshots` branch, and posts or updates a single sticky PR comment listing
+which screens changed plus a direct link to the artifact (skipping stale runs
+if a newer commit has already been pushed). Pull requests from forks stay
+read-only and skip `comment`. When the capture fails, its logs
 and AT-SPI dumps (invented data only) go to a separate
-`screenshots-diagnostics` artifact kept for three days, which `publish` never
-downloads. Runs on `main` share one concurrency group: a newer run never
+`screenshots-diagnostics` artifact kept for three days, which neither
+`comment` nor `publish` ever downloads. Runs on `main` share one concurrency group: a newer run never
 cancels the active one, though a newer pending run may replace an older
 pending run. Any other ref gets its own concurrency group and cancels its
 older runs. The `publish` job, the only one
@@ -74,47 +83,35 @@ review as `ci.yml`. A branch ruleset covering every branch must leave
 
 ## Merge policy
 
-Every change to `main` goes through a pull request with passing **BroScribe CI**.
-`@raphaelbarreiros` and `@Renan-Brasilio` can merge their own PRs from
-branches in this repository after CI.
-Other PRs need an approval from either maintainer on the current head commit.
-A maintainer's outstanding request for changes blocks a contributor PR.
-Only the two maintainers have write access to the repository, so no one else
-can push to a branch that merges without review. Keep it that way: before
-anyone else gets write access, including through organization roles, teams or
-outside collaborators, require review for maintainer PRs from in-repository
-branches too.
+Every change to `main` goes through a pull request with passing, up-to-date
+**BroScribe CI**, squash-merged through GitHub's native merge button or
+auto-merge.
 
-GitHub's native approval requirement applies to all PR authors. Configure these
-two independent rulesets for the author-specific policy:
+Only `@raphaelbarreiros` and `@Renan-Brasilio` have write access to the
+repository, so no one else can merge a pull request or push to an in-repository
+branch. Maintainers can squash-merge their own PRs after CI passes, and review
+external pull requests before merging. Keep it that way: before anyone else gets
+write access, including through organization roles, teams or outside
+collaborators, raise the ruleset's required approving review count while keeping
+zero bypass actors.
 
-1. For `main`, require a pull request and up-to-date **BroScribe CI** from
-   GitHub Actions. Set the native approval count to zero. Give this ruleset no
-   bypass actor. Disallow force pushes and deletion.
-2. In a second `main` ruleset, restrict updates and allow only the dedicated
-   BroScribe merge GitHub App to bypass that update restriction. Give the app
-   contents write and pull requests read access. Install the app on this
-   repository only. Enable squash merging.
+Configure a single `main` ruleset (`main: pull request and BroScribe CI`):
 
-Create the `merge` environment with the selected deployment branch `main`.
-Set its `MERGE_APP_ID` variable and `MERGE_APP_PRIVATE_KEY` secret. The
-[merge workflow](../.github/workflows/merge.yml) runs from protected `main`
-only for the two maintainers. To merge, run **Merge a pull request** and enter
-the PR number. The workflow checks the current PR author, reviews and head
-through GitHub, verifies the required rules are active, including the update restriction,
-and requests a squash
-merge of that head. GitHub enforces
-the separate CI ruleset at merge time.
+- Require a pull request before merging, squash-only, with
+  `dismiss_stale_reviews_on_push` enabled and `required_approving_review_count`
+  set to zero.
+- Require up-to-date **BroScribe CI** from GitHub Actions
+  (`strict_required_status_checks_policy`).
+- Give this ruleset no bypass actor.
+- Disallow force pushes and deletion.
+
+Enable squash merging, auto-merge and automatic head-branch deletion in the
+repository settings, and disable merge commits and rebase merges.
 
 A pull request runs its own version of `ci.yml`, so a change to
 `.github/workflows/` or to the scripts CI runs can alter the check it is judged
-by. Maintainers review such changes line by line before approving them, and
-rerun CI on `main` after merging.
-
-Prove the setup with a failing CI, a maintainer-authored PR and a fork PR
-before accepting external contributions. Exercise a missing approval, a new
-head after approval and a valid approval on that head. Verify that the GitHub
-App cannot merge while the CI ruleset is unsatisfied.
+by. Maintainers review such changes line by line before merging them, and rerun
+CI on `main` after merging.
 
 ## Publication checklist
 
@@ -211,11 +208,11 @@ Archive installations without a saved inventory use the union of historical Linu
 
 ## Release workflow
 
-`.github/workflows/release.yml` runs on `v*` tag pushes and manual dispatch. Four native jobs use the pinned Rust toolchain and SHA-256-verified sherpa-onnx inputs to build, package and verify macOS ARM64, Linux x86-64, Linux ARM64 and Windows x64 MSVC. Tag names must match the workspace version. Each job uploads an archive, its checksum and its provenance; a notarized macOS job also uploads the disk image and its checksum. The build number is the workflow run number plus `BROSCRIBE_BUILD_NUMBER_BASE` (repository variable, default 300000000). Keep it above the previous release. A matching tag push with all jobs green creates a draft GitHub Release. Only that job has `contents: write`. Its final signing step assembles a single stable manifest and checks the version, build, Git commit and lockfile agree across the artifacts. It includes only Developer ID–signed, notarized and stapled macOS packages for team `3CHB92P2NM`. It offers the original Linux tarballs and Windows ZIP. The macOS disk image is never in the manifest. Before signing and again before creating the draft, `release-metadata.py assets` checks the exact asset names (a numeric count would accept a wrong mix): three files per package (archive, `.sha256`, `.provenance.json`) of one build, plus the `.dmg` and `.dmg.sha256` for a notarized macOS build and none for an ad-hoc one, and `broscribe-update.json` exactly when signing succeeded. That is 14 assets for a notarized build (15 with the envelope) and 12 for an ad-hoc preview (13). A half disk image pair, a disk image beside an ad-hoc ZIP or any other file fails the job. The draft notes list the DMG first for macOS and the ZIP as the update payload and alternative download. The owner publishes the draft. The envelope uses its generation time as `published_at` and expires 90 days later, so keep draft review within that window.
+`.github/workflows/release.yml` runs on `v*` tag pushes and manual dispatch. A fast `preflight` job (`ubuntu-24.04`) runs once to check repository hygiene, ShellCheck, shipping-script tests, `Cargo.lock` publish age/checksums, formatting, release identity, a populated `## [X.Y.Z]` section in `CHANGELOG.md` (on tag push), and a monotonic build number strictly above every published GitHub Release. Once `preflight` passes, `build` and `verify` run in parallel across all four native targets (`macos-arm64`, `linux-x86_64`, `linux-aarch64`, `windows-x64`) using the pinned Rust toolchain and SHA-256-verified sherpa-onnx inputs: `verify` runs Clippy, workspace tests, no-Metal/no-dev-feature checks, macOS native menu separator paint, and Windows PowerShell cleanup-matcher tests; `build` compiles, packages, signs, notarizes, and verifies the release archives (with `lld`, `objcopy` `.debug` symbol extraction, and `--max-glibc 2.39` on Linux; `Ninja`, `rust-lld.exe`, `/Brepro`, `.pdb` archiving, and PE import/Authenticode verification on Windows; and workflow-only artifacts `release-symbols-*`, `release-sbom-*`, and failure-only `release-notary-logs-*`—note that workflow artifacts on a public repository are downloadable by signed-in users and never contain secrets). Signing runs under the protected `release-signing` GitHub environment (allowed on `v*` tags and `main`). The build number is the workflow run number plus `BROSCRIBE_BUILD_NUMBER_BASE` (repository variable, default 300000000). Keep it above the previous release. A matching tag push with `preflight`, `build`, and `verify` green runs the `draft` job on `ubuntu-24.04` (timeout 20 minutes, protected `update-signing` environment, whose deployment policy must allow both `main` and `v*` tags without required reviewers so unattended monthly refreshes can run). Only `draft` has `contents: write` (plus `id-token: write` and `attestations: write` for SHA-pinned `actions/attest-build-provenance`). `draft` compiles the minimal `broscribe-update-sign` binary directly from the reviewed checkout inside the `update-signing` trust boundary, assembles one stable manifest (embedding the version's `CHANGELOG.md` notes via `--release-notes-file`), binds all four packages and any macOS `.dmg` to the exact `GITHUB_SHA`, `build_number`, and `Cargo.lock` SHA-256, signs and verifies `broscribe-update.json`, generates build-provenance attestations for the release packages, and idempotently stages (reconciling any stale assets on an existing draft) and verifies the draft GitHub Release by name, size, and SHA-256 digest. Staging fails closed if the tag is already published, if duplicate drafts exist for the tag, or if draft status is lost before an edit, stale-asset deletion, or upload (resolve duplicate drafts manually and never publish while `draft` is running). It includes only Developer ID–signed, notarized and stapled macOS packages for team `3CHB92P2NM`. It offers the original Linux tarballs and Windows ZIP. The macOS disk image is never in the manifest. Before signing and again before creating the draft, `release-metadata.py assets` checks the exact asset names (a numeric count would accept a wrong mix): three files per package (archive, `.sha256`, `.provenance.json`) of one build, plus the `.dmg` and `.dmg.sha256` for a notarized macOS build and none for an ad-hoc one, and `broscribe-update.json` exactly when signing succeeded. That is 14 assets for a notarized build (15 with the envelope) and 12 for an ad-hoc preview (13). A half disk image pair, a disk image beside an ad-hoc ZIP or any other file fails the job. The draft notes include the version's changelog section and list the DMG first for macOS and the ZIP as the update payload and alternative download. The owner publishes the draft. The envelope uses its generation time as `published_at` and expires 90 days later, so keep draft review within that window.
 
-Before creating a release tag, use **Actions → release → Run workflow** to dispatch the workflow on the branch at the intended release commit. Configure the release signing credentials before dispatch. Wait for all four hosted jobs and download their archives, checksums and provenance. Check each signing status and confirm the draft job was skipped. Manual dispatch only uploads artifacts.
+Before creating a release tag, use **Actions → release → Run workflow** to dispatch the workflow on `main` (required to attach the `release-signing` environment for a signed dry run; dispatching on a feature branch exercises the ad-hoc macOS / unsigned Windows preview paths when secrets are scoped to `release-signing`). Wait for all nine hosted jobs (`preflight`, four `build` jobs, and four `verify` jobs) and download the four package artifacts, checksums and provenance. Check each signing status and confirm the `draft` job was skipped (manual dispatch only uploads workflow artifacts; it never stages a draft release).
 
-- For macOS, configure `MACOS_CERTIFICATE_P12` and `NOTARY_API_KEY_P8` as base64, and set `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` (Developer ID Application), `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`. The job builds the unsigned bundle and verifies its symbols before the signing step receives any secrets. On every macOS run, ad-hoc or notarized, it then builds and verifies an unsigned test disk image of that bundle (`package-macos-dmg.sh --unsigned` into `target/dmg-unsigned/`, never `dist` or an upload), so a runner difference in `hdiutil` (an unexpected hidden root entry such as `.fseventsd`, or a persistent “Resource busy”) fails a manual dispatch before any tag. The signing step sets `BROSCRIBE_NOTARY_TIMEOUT=30m` for each of the two notarizations, and the macOS job's 210-minute limit leaves room for the build, the tests and both bounded submissions (the other jobs keep 150). The signing step uses umask 077 for the temporary keychain and signing secrets, then umask 022 for signing, notarizing and packaging. `MACOS_SIGN_IDENTITY` reaches both `sign-macos.sh` and `notarize-macos.sh`, which signs the disk image with it. After notarization the step verifies the ZIP and then the disk image (`--dmg … --compare-zip … --codesign --require-stapled`) against the final provenance. It deletes the temporary keychain at exit. Without credentials, the job signs ad hoc and uploads a clearly labeled preview ZIP and fails if any disk image exists. Never publish that ZIP as the macOS release.
+- For macOS, configure `MACOS_CERTIFICATE_P12` and `NOTARY_API_KEY_P8` as base64, and set `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` (Developer ID Application), `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`. The job builds the unsigned bundle and verifies its symbols before the signing step receives any secrets. On every macOS run, ad-hoc or notarized, it then builds and verifies an unsigned test disk image of that bundle (`package-macos-dmg.sh --unsigned` into `target/dmg-unsigned/`, never `dist` or an upload), so a runner difference in `hdiutil` (an unexpected hidden root entry such as `.fseventsd`, or a persistent “Resource busy”) fails a manual dispatch before any tag. The signing step sets `BROSCRIBE_NOTARY_TIMEOUT=30m` for each of the two notarizations, and the macOS build job's 210-minute limit leaves room for the build and both bounded submissions (the other build jobs keep 150, `verify` jobs use 120, and `preflight` and `draft` use 20). The signing step uses umask 077 for the temporary keychain and signing secrets, then umask 022 for signing, notarizing and packaging. `MACOS_SIGN_IDENTITY` reaches both `sign-macos.sh` and `notarize-macos.sh`, which signs the disk image with it. After notarization the step verifies the ZIP and then the disk image (`--dmg … --compare-zip … --codesign --require-stapled`) against the final provenance. It deletes the temporary keychain at exit. Without credentials, the job signs ad hoc and uploads a clearly labeled preview ZIP and fails if any disk image exists. Never publish that ZIP as the macOS release.
 - For Windows, optional `WINDOWS_CERTIFICATE_PFX` (base64) and `WINDOWS_CERTIFICATE_PASSWORD` enable Authenticode and signature verification before archiving. When signing, set the optional repository variable `WINDOWS_TIMESTAMP_SERVER` to the URL of your Authenticode timestamp service. A configured timestamp must verify. Without this variable, signatures are untimestamped and the uploaded artifact label and draft notes say so. Without the certificate and password, the artifact and draft identify the build as unsigned. Partial or failing credentials fail the relevant job.
 
 ### Provision a release update key
@@ -226,7 +223,7 @@ The repository already has its key (below); these steps are only for a new repos
 seed_dir="$(mktemp -d)"
 seed="$seed_dir/release.seed"
 BROSCRIBE_DATA_DIR="$seed_dir/profile" broscribe --json update release-key new --out "$seed"
-base64 < "$seed" | tr -d '\r\n' | gh secret set UPDATE_SIGNING_KEY --repo BroToolbox/BroScribe
+base64 < "$seed" | tr -d '\r\n' | gh secret set UPDATE_SIGNING_KEY --env update-signing --repo BroToolbox/BroScribe
 ```
 
 The current release key (key_id `8f2ce0c9193a3cc6`, created 2026-11-25) is already in `crates/broscribe-core/release-keys.txt`, and its seed is kept in the owner's password manager. The workflow exposes `UPDATE_SIGNING_KEY` only to the final signing step after builds and verification, decodes it to a temporary mode-0600 file, deletes the file and verifies the result with the compiled key before staging the envelope. If the secret is absent, the workflow logs that signing was skipped and creates the draft without the envelope.
@@ -239,7 +236,7 @@ The current release key (key_id `8f2ce0c9193a3cc6`, created 2026-11-25) is alrea
 
 The envelope format accepts multiple signatures. Release and refresh CI each sign with the single `UPDATE_SIGNING_KEY` secret, which is sufficient for this sequence.
 
-Keep the published release's assets editable and keep `UPDATE_SIGNING_KEY` available to the repository. **Refresh the stable update envelope** (`.github/workflows/refresh-update.yml`) runs monthly on the default branch. It authenticates the latest published stable release's envelope against the compiled release keys, even if its validity window has ended. It checks all four archives and their checksum and provenance files. It verifies the macOS checksum sidecar for both the notarized release and the ad-hoc preview. A notarized macOS release must have exactly its `.dmg` and `.dmg.sha256` (an ad-hoc preview none); after the ZIP has matched the authenticated envelope, the workflow runs the full disk image check against that ZIP (`--dmg … --compare-zip … --codesign --require-stapled`) before it emits any manifest. A substituted disk image is rejected if its signer, stapled ticket, layout or app differs from the envelope-authenticated ZIP, even when its checksum and provenance were rewritten to match. A different disk image that is validly signed by the team, notarized and holds the identical app would pass: the disk image's own digest is not in the signed envelope. Changing the ZIP and the disk image together fails, because the ZIP no longer matches the envelope. With `--allow-missing-baseline` (the manual bootstrap), there is no envelope to authenticate the ZIP, so the disk image is compared with an unauthenticated ZIP; the team pin, the tickets and Gatekeeper still apply. No release was published before disk images, so there is no notarized release without one to accept; keep this rule unless such a release is ever published. Each Linux and Windows archive must match one complete published file layout in `crates/broscribe-platform/src/release_layouts.json`. Keep historical layouts when adding a new one. The workflow requires the manifest to match the authenticated one except for the two dates. An ad-hoc macOS preview stays out of the update feed. After upload it downloads and verifies the replacement. On a failed upload or verification it attempts to restore the authenticated previous envelope and fails the run.
+Keep the published release's assets editable and keep `UPDATE_SIGNING_KEY` scoped strictly to the protected `update-signing` environment (remove any legacy repository-level `UPDATE_SIGNING_KEY` secret after migrating it into `update-signing` so no unprotected workflow can read it). **Refresh the stable update envelope** (`.github/workflows/refresh-update.yml`) runs monthly on the default branch under the `update-signing` environment. It checks `Cargo.lock` publish age first, then builds only the minimal `broscribe-update-sign` tool from `broscribe-updates` (no ML runtimes or native archive download) on `macos-15`. It authenticates the latest published stable release's envelope against the compiled release keys, even if its validity window has ended, and preserves any `release_notes` carried in that authenticated manifest. It checks all four archives and their checksum and provenance files. It verifies the macOS checksum sidecar for both the notarized release and the ad-hoc preview. A notarized macOS release must have exactly its `.dmg` and `.dmg.sha256` (an ad-hoc preview none); after the ZIP has matched the authenticated envelope, the workflow runs the full disk image check against that ZIP (`--dmg … --compare-zip … --codesign --require-stapled`) before it emits any manifest. A substituted disk image is rejected if its signer, stapled ticket, layout or app differs from the envelope-authenticated ZIP, even when its checksum and provenance were rewritten to match. A different disk image that is validly signed by the team, notarized and holds the identical app would pass: the disk image's own digest is not in the signed envelope. Changing the ZIP and the disk image together fails, because the ZIP no longer matches the envelope. With `--allow-missing-baseline` (the manual bootstrap), there is no envelope to authenticate the ZIP, so the disk image is compared with an unauthenticated ZIP; the team pin, the tickets and Gatekeeper still apply. No release was published before disk images, so there is no notarized release without one to accept; keep this rule unless such a release is ever published. Each Linux and Windows archive must match one complete published file layout in `crates/broscribe-platform/src/release_layouts.json`. Keep historical layouts when adding a new one. Historical Windows releases published before signing provenance (such as `v0.4.0`) omit `signing` and are accepted only during refresh when no packaged executable carries a PE security directory; new release drafts always require explicit Windows signing metadata. The workflow requires the manifest to match the authenticated one except for the two dates. An ad-hoc macOS preview stays out of the update feed. After upload it downloads and verifies the replacement. On a failed upload or verification it attempts to restore the authenticated previous envelope and fails the run.
 
 The workflow fails when `UPDATE_SIGNING_KEY` is missing. A release without an envelope also fails unless the owner runs **Run workflow** with **Bootstrap an unsigned release after manually verifying its assets** enabled. Use that option only after verifying the published assets yourself.
 

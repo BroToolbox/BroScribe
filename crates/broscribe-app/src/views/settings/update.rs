@@ -33,7 +33,7 @@
 //! disclosure is an identified accessible node carrying its actual words.
 
 use std::ffi::OsString;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1339,12 +1339,12 @@ impl UpdateView {
             })
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn phase(&self) -> &Phase {
         &self.phase
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> Option<&UpdateSnapshot> {
         self.snapshot.as_ref()
     }
@@ -1353,7 +1353,7 @@ impl UpdateView {
         self.status_message.as_ref().or(self.message.as_ref())
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn restart(&self) -> Option<Restart> {
         self.restart
     }
@@ -1977,7 +1977,7 @@ impl UpdateView {
 
     /// The replacement awaiting confirmation: set only together with
     /// [`Phase::Confirming`], cleared by every other phase.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn pending(&self) -> Option<&Pending> {
         self.pending.as_ref()
     }
@@ -2989,7 +2989,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn notifications_wait_for_recording_and_holds_then_persist_by_build(
         cx: &mut gpui::TestAppContext,
@@ -2997,8 +2996,7 @@ mod tests {
         use std::{cell::Cell, rc::Rc};
 
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (daemon, _, notices) = cx.update(|cx| {
@@ -3076,14 +3074,12 @@ mod tests {
         assert_eq!(saved().notified_build, Some(13));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn update_delivery_waits_for_a_durable_claim_and_retries_after_withdrawal(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
         let (daemon, _, notices, _host) = cx.update(|cx| {
@@ -3206,12 +3202,10 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn failed_claim_retries_only_on_the_next_verified_check(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         std::fs::create_dir_all(data.join("ui-state.json")).unwrap();
         write_check_offer(dir.path(), 11);
@@ -3241,11 +3235,7 @@ mod tests {
         cx.run_until_parked();
         assert!(notifier.actions.lock().unwrap().is_empty());
 
-        std::fs::write(
-            dir.path().join("check.sh"),
-            r#"echo '{"error":{"code":"cancelled","message":"synthetic cancellation"}}'; exit 1"#,
-        )
-        .unwrap();
+        set_step_error(dir.path(), "check", "cancelled", "synthetic cancellation");
         view.update(cx, |view, cx| view.check_for_updates(cx));
         cx.run_until_parked();
         assert!(notifier.actions.lock().unwrap().is_empty());
@@ -3263,14 +3253,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_pending_post_error_retries_the_same_build_on_the_next_verified_check(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
@@ -3308,12 +3296,10 @@ mod tests {
         assert_eq!(saved().notified_build, Some(11));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn visible_delivery_without_open_deduplicates_after_relaunch(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Pending);
         let (notices, host) = cx.update(|cx| {
@@ -3339,8 +3325,7 @@ mod tests {
 
         drop(host);
         let mut reopened = cx.new_app();
-        let (state, _, _) =
-            fixtures::state_with_cli(&mut reopened, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(&mut reopened, dir.path());
         let (notices, _host) = reopened.update(|cx| {
             ui_state::install(dir.path(), cx);
             let (daemon, _, notices) = test_notice_state(&state, cx);
@@ -3355,14 +3340,12 @@ mod tests {
         assert_eq!(notifier.actions.lock().unwrap().len(), 1);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn late_failures_restore_the_surviving_notification_and_allow_a_recheck(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (notices, _host) = cx.update(|cx| {
@@ -3834,31 +3817,25 @@ mod tests {
 
     /// Automatic checks start no child (and so use no network) while
     /// updates are off or not set up, and publish the offer when on.
-    #[cfg(unix)]
     #[test]
     fn automatic_checks_run_nothing_while_off_and_report_offers_when_on() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
         let log = dir.path().join("args.log");
-        let cli_path = dir.path().join("synthetic-cli");
         let offer = json!({
             "state": "available", "version": "1.2.0", "build": 11,
             "target": "aarch64-apple-darwin", "size": 1024, "installed": identity(10),
             "signer_pin": "TEAMID1234",
         });
-        std::fs::write(
-            &cli_path,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\necho '{offer}'\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let cli = crate::test_support::runner(cli_path, dir.path().join("lib"));
+        let cli = {
+            let log = log.clone();
+            let offer = offer.clone();
+            crate::test_support::fake_runner(dir.path().join("lib"), move |req, _| {
+                crate::test_support::append_log_line(&log, &req.full_joined());
+                crate::test_support::cli_result_json(offer.clone())
+            })
+        };
         let check = || automatic_check(&Config::load(&data).unwrap().updates, &cli);
 
         assert_eq!(
@@ -3902,16 +3879,12 @@ mod tests {
         assert!(!ran.contains("download") && !ran.contains("install"));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn automatic_check_ticks_use_the_saved_wall_clock_and_reread_preferences(
         cx: &mut gpui::TestAppContext,
     ) {
-        use crate::views::person_picker::fixtures;
-
         let dir = tempfile::tempdir().unwrap();
-        let cli = write_synthetic_cli(dir.path());
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         Config::default().save(&data_dir).unwrap();
         let recent = UpdateCheckAttempt {
@@ -3941,7 +3914,7 @@ mod tests {
             "state": "available", "version": "1.2.0", "build": 11,
             "size": 1024, "installed": identity(10),
         });
-        std::fs::write(dir.path().join("check.sh"), format!("echo '{offer}'")).unwrap();
+        set_step_json(dir.path(), "check", &offer);
         let overdue = UpdateCheckAttempt {
             at: recent.at - CHECK_PERIOD,
             failed: false,
@@ -3972,14 +3945,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn the_first_poll_checks_a_source_changed_while_the_app_was_closed(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut config = Config::default();
         let original_scope = feed_scope(&config.updates);
@@ -4022,14 +3993,12 @@ mod tests {
         assert_eq!(saved.notified_build, None);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_manual_check_loads_an_external_source_change_before_running(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut config = Config::default();
         config.updates.enabled = false;
@@ -4068,14 +4037,12 @@ mod tests {
         }));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn config_stale_clears_the_old_offer_and_a_manual_retry_uses_the_new_source(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (view, notices) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -4086,19 +4053,21 @@ mod tests {
         assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_some()));
         let old_scope = feed_scope(&UpdateSettings::default()).unwrap();
 
-        std::fs::write(
-            dir.path().join("check.sh"),
-            format!(
-                r#"cat > '{}' <<'CONFIG'
-[updates]
-channel = 'preview'
-CONFIG
-echo '{{"error":{{"code":"config_stale","message":"synthetic source change"}}}}'
-exit 1"#,
-                data.join("config.toml").display(),
-            ),
-        )
-        .unwrap();
+        set_step_reply(
+            dir.path(),
+            "check",
+            &FakeStepReply {
+                exit: 1,
+                stdout:
+                    json!({"error": {"code": "config_stale", "message": "synthetic source change"}})
+                        .to_string(),
+                writes: vec![(
+                    data.join("config.toml"),
+                    "[updates]\nchannel = 'preview'\n".into(),
+                )],
+                ..FakeStepReply::default()
+            },
+        );
         view.update(cx, |view, cx| view.check_for_updates(cx));
         cx.run_until_parked();
         assert_eq!(
@@ -4142,13 +4111,11 @@ exit 1"#,
         }));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_background_check_suppresses_a_build_staged_by_the_cli(cx: &mut gpui::TestAppContext) {
         use crate::ui::a11y_tree::draw_and_read;
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         let (view, notices, _host, _checks) = cx.update(|cx| {
@@ -4197,7 +4164,6 @@ exit 1"#,
         assert!(notifier.actions.lock().unwrap().is_empty());
     }
 
-    #[cfg(unix)]
     fn render_updates<'a>(
         view: &Entity<UpdateView>,
         cx: &'a mut gpui::TestAppContext,
@@ -4208,7 +4174,6 @@ exit 1"#,
         cx
     }
 
-    #[cfg(unix)]
     fn rendered_update_switch(window: &mut Window, cx: &mut App) -> String {
         crate::ui::a11y_tree::draw_and_read(window, cx);
         let tree: Value = serde_json::from_str(&window.debug_a11y_tree_json().unwrap()).unwrap();
@@ -4222,13 +4187,11 @@ exit 1"#,
             .to_owned()
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn rendered_controls_follow_external_enable_and_disable(cx: &mut gpui::TestAppContext) {
         use crate::ui::a11y_tree::draw_and_read;
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut config = Config::default();
         config.updates.enabled = false;
@@ -4287,14 +4250,12 @@ exit 1"#,
         );
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn polling_restores_the_off_switch_after_a_transient_status_failure(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut config = Config::default();
         config.updates.enabled = false;
@@ -4309,12 +4270,7 @@ exit 1"#,
         cx.run_until_parked();
         let executor = cx.executor().clone();
         let cx = render_updates(&view, cx);
-        let failure = dir.path().join("status.sh");
-        std::fs::write(
-            &failure,
-            r#"echo '{"error":{"code":"io","message":"synthetic"}}'; exit 1"#,
-        )
-        .unwrap();
+        set_step_error(dir.path(), "status", "io", "synthetic");
         view.update(cx, |view, cx| view.refresh(cx));
         cx.run_until_parked();
         assert_eq!(cx.update(rendered_update_switch), "False");
@@ -4330,7 +4286,7 @@ exit 1"#,
         executor.advance_clock(FIRST_CHECK_DELAY);
         cx.run_until_parked();
         assert_eq!(ran(dir.path(), "update status"), reads + 1);
-        std::fs::remove_file(failure).unwrap();
+        clear_step_reply(dir.path(), "status");
         for _ in 0..2 {
             executor.advance_clock(CHECK_TICK);
             cx.run_until_parked();
@@ -4350,7 +4306,6 @@ exit 1"#,
         );
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn off_or_unavailable_status_blocks_automatic_publication(cx: &mut gpui::TestAppContext) {
         for local_state in [
@@ -4359,8 +4314,7 @@ exit 1"#,
         ] {
             let mut app = cx.new_app();
             let dir = tempfile::tempdir().unwrap();
-            let (state, _, _) =
-                fixtures::state_with_cli(&mut app, dir.path(), write_synthetic_cli(dir.path()));
+            let (state, _, _) = state_with_synthetic_cli(&mut app, dir.path());
             let data = state.read_with(&app, |state, _| state.paths().data_dir.clone());
             let notifier = FakeNotifier::default();
             *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -4378,17 +4332,11 @@ exit 1"#,
                 config.updates.enabled = false;
                 let child_dir = dir.path().join("child");
                 config.save(&child_dir).unwrap();
-                let check = dir.path().join("check.sh");
-                let reply = std::fs::read_to_string(&check).unwrap();
-                std::fs::write(
-                    check,
-                    format!(
-                        "cp '{}/config.toml' '{}/config.toml'\n{reply}",
-                        child_dir.display(),
-                        data.display()
-                    ),
-                )
-                .unwrap();
+                let mut reply = read_step_reply(dir.path(), "check").unwrap();
+                reply
+                    .copies
+                    .push((child_dir.join("config.toml"), data.join("config.toml")));
+                set_step_reply(dir.path(), "check", &reply);
             }
             app.executor().advance_clock(FIRST_CHECK_DELAY);
             app.run_until_parked();
@@ -4416,12 +4364,10 @@ exit 1"#,
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn definitive_negative_clears_offers_even_if_local_status_fails(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (view, notices) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -4437,7 +4383,7 @@ exit 1"#,
         ] {
             publish_offer(&notices, 11, cx);
             assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_some()));
-            std::fs::write(dir.path().join("status.sh"), "exit 1").unwrap();
+            set_step_exit(dir.path(), "status", 1);
             let at = Utc::now();
             let sequence = notices.update(cx, |notices, cx| notices.begin_check(at, cx));
             let outcome = AutoCheck::Checked(result);
@@ -4455,21 +4401,19 @@ exit 1"#,
                 saved.last_attempt,
                 Some(UpdateCheckAttempt { at, failed: true })
             );
-            std::fs::remove_file(dir.path().join("status.sh")).unwrap();
+            clear_step_reply(dir.path(), "status");
             view.update(cx, |view, cx| view.refresh(cx));
             cx.run_until_parked();
             assert!(view.read_with(cx, |view, cx| view.banner_state(cx).is_none()));
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn failed_deferred_revalidation_retries_after_an_hour_without_a_window(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (daemon, view, _checks) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -4483,7 +4427,7 @@ exit 1"#,
         cx.run_until_parked();
         let saved = || ui_state::UiState::load(&data.join("ui-state.json")).update_notices;
         assert!(!saved().last_attempt.unwrap().failed);
-        std::fs::write(dir.path().join("status.sh"), "exit 1").unwrap();
+        set_step_exit(dir.path(), "status", 1);
         set_recording(&daemon, false, cx);
         cx.run_until_parked();
         let attempt = saved().last_attempt.unwrap();
@@ -4498,14 +4442,12 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "update check"), 1);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn offline_automatic_checks_refresh_cli_staging_and_keep_only_eligible_banners(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (view, notices) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -4541,7 +4483,6 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "update install"), 0);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn an_observed_hold_survives_an_unavailable_agent_until_status_confirms_release(
         cx: &mut gpui::TestAppContext,
@@ -4578,7 +4519,6 @@ exit 1"#,
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn agent_refusals_keep_recovery_visible_after_a_legacy_rollback(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -4661,14 +4601,12 @@ exit 1"#,
         });
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn background_controls_keep_the_status_revision_across_external_enable(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (view, notices) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -4708,7 +4646,6 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "settings show"), 0);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn automatic_status_does_not_retry_or_publish_during_an_explicit_step(
         cx: &mut gpui::TestAppContext,
@@ -4750,12 +4687,10 @@ exit 1"#,
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn an_unconfigured_updates_pane_refreshes_once_when_turned_off(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(
@@ -4804,7 +4739,6 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "update check"), 0);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_superseded_manual_check_cannot_display_a_definitive_result(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -4844,12 +4778,10 @@ exit 1"#,
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn ending_capture_revalidates_a_deferred_offer_without_a_window(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -4880,12 +4812,10 @@ exit 1"#,
         assert_eq!(saved().outstanding_offer, None);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn releasing_an_update_hold_refreshes_status_before_announcing(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -4919,13 +4849,12 @@ exit 1"#,
         assert!(notifier.actions.lock().unwrap().is_empty());
     }
 
-    #[cfg(unix)]
     fn assert_cold_start_defers_offers_until_agent_status_recovers(
         cx: &mut gpui::TestAppContext,
         durable_hold: bool,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let cli = write_synthetic_cli(dir.path());
+        init_synthetic_dir(dir.path());
         let path = dir.path().join("status.json");
         let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         status["agent"] = json!({"running": null, "code": "busy"});
@@ -4935,7 +4864,7 @@ exit 1"#,
         std::fs::write(&path, status.to_string()).unwrap();
         write_check_offer(dir.path(), 11);
 
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -4988,7 +4917,6 @@ exit 1"#,
         assert!(posted[0].id.ends_with("-11"));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn cold_start_defers_offers_when_a_failed_agent_query_reports_a_durable_hold(
         cx: &mut gpui::TestAppContext,
@@ -4996,7 +4924,6 @@ exit 1"#,
         assert_cold_start_defers_offers_until_agent_status_recovers(cx, true);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn cold_start_defers_offers_when_a_failed_agent_query_reports_no_hold(
         cx: &mut gpui::TestAppContext,
@@ -5004,7 +4931,6 @@ exit 1"#,
         assert_cold_start_defers_offers_until_agent_status_recovers(cx, false);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn the_first_agent_state_revalidates_a_disk_only_hold_without_a_window(
         cx: &mut gpui::TestAppContext,
@@ -5013,8 +4939,7 @@ exit 1"#,
         use broscribe_platform::fakes::FakeStatusItem;
 
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut config = Config::default();
         config.updates.enabled = false;
@@ -5106,13 +5031,11 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "update check"), 0);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn an_automatic_status_read_preserves_the_named_confirmation(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         set_pending(dir.path(), staged(10, 11), "11");
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let (view, _checks) = cx.update(|cx| {
             ui_state::install(&data, cx);
@@ -5157,12 +5080,10 @@ exit 1"#,
         assert_eq!(ran(dir.path(), "update install"), 0);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn manual_check_never_publishes_a_build_already_staged(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
@@ -5205,22 +5126,19 @@ exit 1"#,
         }))
     }
 
-    #[cfg(unix)]
     fn write_check_offer(dir: &Path, build: u64) {
         let offer = json!({
             "state": "available", "version": "1.2.0", "build": build,
             "size": 1024, "installed": identity(10),
         });
-        std::fs::write(dir.join("check.sh"), format!("echo '{offer}'")).unwrap();
+        set_step_json(dir, "check", &offer);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_fresh_app_reverifies_an_offer_deferred_before_relaunch(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         set_pending(dir.path(), json!({"state": "idle"}), "");
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let notifier = FakeNotifier::default();
         let (daemon, _, notices, host) = cx.update(|cx| {
@@ -5256,8 +5174,7 @@ exit 1"#,
         // On disk the hint is for build 11, but the feed now offers build 12.
         write_check_offer(dir.path(), 12);
         let mut fresh = cx.new_app();
-        let (state, _, _) =
-            fixtures::state_with_cli(&mut fresh, dir.path(), dir.path().join("synthetic-cli"));
+        let (state, _, _) = state_with_synthetic_cli(&mut fresh, dir.path());
         let notifier = FakeNotifier::default();
         *notifier.delivery.lock().unwrap() = Some(NotificationDelivery::Delivered);
         let (view, _host, _checks) = fresh.update(|cx| {
@@ -5280,14 +5197,12 @@ exit 1"#,
         assert!(posted[0].id.ends_with("-12"));
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn a_revision_reset_enables_checks_and_a_damaged_off_config_does_not_record_attempts(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         let mut disabled = Config::default();
         disabled.updates.enabled = false;
@@ -5330,15 +5245,13 @@ exit 1"#,
         });
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn banner_waits_for_capture_and_hold_and_settings_off_rejects_the_in_flight_check(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
         set_pending(dir.path(), json!({"state": "idle"}), "");
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default(); // Native denial leaves the banner in charge.
         let (daemon, view, notices, _host) = cx.update(|cx| {
             ui_state::install(dir.path(), cx);
@@ -5408,15 +5321,13 @@ exit 1"#,
         assert_eq!(notifier.actions.lock().unwrap().len(), 1);
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn download_invalidates_earlier_checks_and_staged_or_installed_builds_hide_notices(
         cx: &mut gpui::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
         set_pending(dir.path(), json!({"state": "idle"}), "");
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let notifier = FakeNotifier::default();
         let (view, notices, _host) = cx.update(|cx| {
             ui_state::install(dir.path(), cx);
@@ -5460,63 +5371,197 @@ exit 1"#,
         );
     }
 
-    /// A synthetic `broscribe` in `dir`, run through the app's shared
-    /// [`CliRunner`] as the view runs it, that logs its arguments, answers
-    /// `update status` with `dir/status.json` before writing to stderr,
-    /// `update download` by running
-    /// `dir/download.sh`, `update recover` by running `dir/recover.sh`, and
-    /// accepts an install or rollback only when the
-    /// expectation on its stdin (kept in `dir/stdin.json`) names the update
-    /// build in `dir/pending`, as the real updater compares it under its
-    /// locks; anything else is refused with `update_changed`.
-    #[cfg(unix)]
-    fn synthetic_cli(dir: &Path) -> CliRunner {
-        crate::test_support::runner(write_synthetic_cli(dir), dir.join("library"))
+    /// Scripted reply for one update subcommand (`dir/<step>.reply.json`),
+    /// consumed by [`fake_update_handler`].
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    struct FakeStepReply {
+        #[serde(default)]
+        exit: i32,
+        #[serde(default)]
+        stdout: String,
+        #[serde(default)]
+        copies: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        #[serde(default)]
+        writes: Vec<(std::path::PathBuf, String)>,
     }
 
-    #[cfg(unix)]
-    fn write_synthetic_cli(dir: &Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let script = r#"#!/bin/sh
-dir='@DIR@'
-echo "$*" >> "$dir/args.log"
-case "$*" in
-*'update status'*)
-  if [ -f "$dir/status.sh" ]; then
-    . "$dir/status.sh"
-  else
-    cat "$dir/status.json"
-  fi
-  echo 'status shown' >&2 ;;
-*'update check'*) . "$dir/check.sh" ;;
-*'update confirm'*) . "$dir/confirm.sh" ;;
-*'settings set'*) echo '{"revision":4}' ;;
-*'update download'*) . "$dir/download.sh" ;;
-*'update recover'*) . "$dir/recover.sh" ;;
-*'update install --expectation-stdin'*|*'update rollback --expectation-stdin'*)
-  cat > "$dir/stdin.json"
-  if grep -q "\"to\":{[^}]*\"build\":$(cat "$dir/pending")," "$dir/stdin.json"; then
-    echo '{"state":"awaiting_confirmation","fence":4}'
-  else
-    echo '{"error":{"code":"update_changed","message":"the pending update changed"}}'
-    exit 1
-  fi ;;
-*) echo '{"error":{"code":"internal","message":"unexpected"}}'; exit 1 ;;
-esac
-"#
-        .replace("@DIR@", &dir.display().to_string());
-        let cli = dir.join("synthetic-cli");
+    fn init_synthetic_dir(dir: &Path) {
         if !dir.join("status.json").exists() {
             set_pending(dir, json!({"state": "idle"}), "");
         }
+    }
+
+    fn step_reply_path(dir: &Path, step: &str) -> std::path::PathBuf {
+        dir.join(format!("{step}.reply.json"))
+    }
+
+    fn set_step_reply(dir: &Path, step: &str, reply: &FakeStepReply) {
+        std::fs::write(
+            step_reply_path(dir, step),
+            serde_json::to_vec(reply).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_step_reply(dir: &Path, step: &str) -> Option<FakeStepReply> {
+        let bytes = std::fs::read(step_reply_path(dir, step)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn clear_step_reply(dir: &Path, step: &str) {
+        let _ = std::fs::remove_file(step_reply_path(dir, step));
+    }
+
+    fn set_step_json(dir: &Path, step: &str, value: &Value) {
+        set_step_reply(
+            dir,
+            step,
+            &FakeStepReply {
+                stdout: value.to_string(),
+                ..FakeStepReply::default()
+            },
+        );
+    }
+
+    fn set_step_error(dir: &Path, step: &str, code: &str, message: &str) {
+        set_step_reply(
+            dir,
+            step,
+            &FakeStepReply {
+                exit: 1,
+                stdout: json!({"error": {"code": code, "message": message}}).to_string(),
+                ..FakeStepReply::default()
+            },
+        );
+    }
+
+    fn set_step_exit(dir: &Path, step: &str, exit: i32) {
+        set_step_reply(
+            dir,
+            step,
+            &FakeStepReply {
+                exit,
+                ..FakeStepReply::default()
+            },
+        );
+    }
+
+    fn run_step_reply(dir: &Path, step: &str) -> std::result::Result<Value, CliError> {
+        let Some(reply) = read_step_reply(dir, step) else {
+            return Err(CliError::new(
+                "exit",
+                format!("no synthetic reply configured for {step}"),
+            ));
+        };
+        for (from, to) in &reply.copies {
+            std::fs::copy(from, to).map_err(|e| CliError::new("io", e.to_string()))?;
+        }
+        for (path, content) in &reply.writes {
+            std::fs::write(path, content).map_err(|e| CliError::new("io", e.to_string()))?;
+        }
+        crate::test_support::cli_result_raw(reply.exit, reply.stdout.as_bytes())
+    }
+
+    /// An in-process fake `broscribe` backed by `dir`, run through the app's
+    /// shared [`CliRunner`] as the view runs it: logs argv to `dir/args.log`,
+    /// answers `update status` from `dir/status.reply.json` or `dir/status.json`
+    /// (emitting `"status shown"` to stderr on success), answers `update check`,
+    /// `confirm`, `download`, and `recover` from `dir/<step>.reply.json`, and
+    /// accepts an install or rollback only when the expectation on stdin (saved
+    /// in `dir/stdin.json`) names the pending build in `dir/pending`; anything
+    /// else is refused with `update_changed`.
+    fn fake_update_handler(dir: &Path) -> impl crate::test_support::FakeCliFn {
+        init_synthetic_dir(dir);
+        let dir = dir.to_path_buf();
+        move |req, on_stderr| {
+            crate::test_support::append_log_line(&dir.join("args.log"), &req.full_joined());
+            let joined = req.joined();
+            if joined.contains("update status") {
+                let result = if read_step_reply(&dir, "status").is_some() {
+                    run_step_reply(&dir, "status")
+                } else {
+                    let bytes = std::fs::read(dir.join("status.json"))
+                        .map_err(|e| CliError::new("io", e.to_string()))?;
+                    crate::test_support::cli_result_raw(0, &bytes)
+                };
+                if result.is_ok() {
+                    on_stderr(b"status shown");
+                }
+                result
+            } else if joined.contains("update check") {
+                run_step_reply(&dir, "check")
+            } else if joined.contains("update confirm") {
+                run_step_reply(&dir, "confirm")
+            } else if joined.contains("settings set") {
+                Ok(json!({"revision": 4}))
+            } else if joined.contains("update download") {
+                run_step_reply(&dir, "download")
+            } else if joined.contains("update recover") {
+                run_step_reply(&dir, "recover")
+            } else if joined.contains("update install --expectation-stdin")
+                || joined.contains("update rollback --expectation-stdin")
+            {
+                let stdin = req.stdin.unwrap_or_default();
+                std::fs::write(dir.join("stdin.json"), stdin)
+                    .map_err(|e| CliError::new("io", e.to_string()))?;
+                let pending = std::fs::read_to_string(dir.join("pending")).unwrap_or_default();
+                let pending = pending.trim();
+                let matches = serde_json::from_slice::<Value>(stdin)
+                    .ok()
+                    .is_some_and(|v| {
+                        v["to"]["build"]
+                            .as_u64()
+                            .is_some_and(|build| build.to_string() == pending)
+                    });
+                if matches {
+                    Ok(json!({"state": "awaiting_confirmation", "fence": 4}))
+                } else {
+                    Err(CliError::answered(
+                        "update_changed",
+                        "the pending update changed",
+                    ))
+                }
+            } else {
+                Err(CliError::answered("internal", "unexpected"))
+            }
+        }
+    }
+
+    fn synthetic_cli(dir: &Path) -> CliRunner {
+        crate::test_support::fake_runner(dir.join("library"), fake_update_handler(dir))
+    }
+
+    fn state_with_synthetic_cli(
+        cx: &mut gpui::TestAppContext,
+        dir: &Path,
+    ) -> (
+        Entity<crate::state::AppState>,
+        broscribe_core::Library,
+        crate::views::person_picker::fixtures::Synthetic,
+    ) {
+        crate::views::person_picker::fixtures::state_with_fake_cli(
+            cx,
+            dir,
+            fake_update_handler(dir),
+        )
+    }
+
+    /// Real OS child runner for the process-tree cancellation test.
+    #[cfg(unix)]
+    fn os_download_cancel_cli(dir: &Path) -> CliRunner {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cli = dir.join("synthetic-cancel-cli");
+        let script = r#"#!/bin/sh
+echo '{"progress":{"step":"download","bytes":1,"total":2}}' >&2
+exec sleep 60
+"#;
         std::fs::write(&cli, script).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        cli
+        crate::test_support::runner(cli, dir.join("library"))
     }
 
     /// How many times the synthetic CLI was asked for `what`.
-    #[cfg(unix)]
     fn ran(dir: &Path, what: &str) -> usize {
         std::fs::read_to_string(dir.join("args.log"))
             .unwrap_or_default()
@@ -5526,7 +5571,6 @@ esac
 
     /// What the synthetic updater has pending: `update` as `update status`
     /// reports it, and the build an expectation must name.
-    #[cfg(unix)]
     fn set_pending(dir: &Path, update: Value, build: &str) {
         let status = json!({
             "settings": { "enabled": update["state"] != "off", "feed_configured": true,
@@ -5539,12 +5583,10 @@ esac
         std::fs::write(dir.join("pending"), build).unwrap();
     }
 
-    #[cfg(unix)]
     fn staged(from: u64, to: u64) -> Value {
         json!({ "state": "staged", "from": identity(from), "to": identity(to), "signer": signer() })
     }
 
-    #[cfg(unix)]
     fn sent_expectation(dir: &Path) -> Expectation {
         serde_json::from_slice(&std::fs::read(dir.join("stdin.json")).unwrap()).unwrap()
     }
@@ -5553,7 +5595,6 @@ esac
     /// the click: the confirmation carries exactly 11, is refused, the view
     /// reloads and nothing is retried; build 12 installs only after its own
     /// confirmation. `--yes` is never sent.
-    #[cfg(unix)]
     #[gpui::test]
     fn a_confirmation_installs_only_the_update_it_named(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -5620,7 +5661,6 @@ esac
     /// The installed update is confirmed for rollback, then kept elsewhere
     /// before the click: the rollback names it, is refused, and the view
     /// shows the updater idle again. `--yes` is never sent.
-    #[cfg(unix)]
     #[gpui::test]
     fn a_rollback_confirmation_rolls_back_only_the_update_it_named(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -5660,11 +5700,10 @@ esac
         assert!(!sent.contains("--yes"));
     }
 
-    /// `update status` writes a valid answer far larger than a pipe
-    /// before its stderr closes: the view reads it whole and is ready, never
-    /// left loading; past the runner's output limit the same answer is an
-    /// explicit error, still not loading.
-    #[cfg(unix)]
+    /// `update status` returns a large valid raw-byte answer: under the
+    /// default output limit the view reads it whole and is ready, never left
+    /// loading; past the runner's output limit the raw byte cap fails the
+    /// reply with an explicit error, still not loading.
     #[gpui::test]
     fn a_large_status_answer_completes_or_fails_as_too_large(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -5712,30 +5751,31 @@ esac
     }
 
     /// A download floods progress while nothing reads it, among malformed,
-    /// non-UTF-8 and over-long stderr lines: only the newest value and one
-    /// wake-up wait, the progress after the bad lines still arrives, and the
-    /// child's own answer ends the step.
-    #[cfg(unix)]
+    /// non-UTF-8 and over-long stderr lines (dropped by the runner's bounded
+    /// line reader): only the newest value and one wake-up wait, the progress
+    /// after the bad lines still arrives, and the final answer ends the step.
     #[test]
     fn a_progress_flood_holds_only_the_newest_value_and_bad_stderr_never_stops_it() {
         let dir = tempfile::tempdir().unwrap();
-        let cli = synthetic_cli(dir.path());
-        let download = format!(
-            r#"i=0
-while [ $i -lt 5000 ]; do
-  echo "{{\"progress\":{{\"step\":\"download\",\"bytes\":$i,\"total\":5000}}}}" >&2
-  i=$((i+1))
-done
-head -c {long} /dev/zero | tr '\000' x >&2
-echo >&2
-echo '{{"progress":' >&2
-printf '\377\376 not text\n' >&2
-echo '{{"progress":{{"step":"download","bytes":5000,"total":5000}}}}' >&2
-echo '{{"state":"staged","size":5000}}'
-"#,
-            long = crate::jobs::MAX_PROGRESS_LINE + 1
-        );
-        std::fs::write(dir.path().join("download.sh"), download).unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let cli =
+            crate::test_support::fake_runner(dir.path().join("library"), move |req, on_stderr| {
+                crate::test_support::append_log_line(
+                    &dir_path.join("args.log"),
+                    &req.full_joined(),
+                );
+                for i in 0..5000 {
+                    let line =
+                        format!(r#"{{"progress":{{"step":"download","bytes":{i},"total":5000}}}}"#);
+                    on_stderr(line.as_bytes());
+                }
+                let long = vec![b'x'; crate::jobs::MAX_PROGRESS_LINE + 1];
+                on_stderr(&long);
+                on_stderr(br#"{"progress":"#);
+                on_stderr(b"\xff\xfe not text");
+                on_stderr(br#"{"progress":{"step":"download","bytes":5000,"total":5000}}"#);
+                Ok(json!({"state": "staged", "size": 5000}))
+            });
         let (progress, mut wake) = DownloadProgress::new();
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -5765,13 +5805,7 @@ echo '{{"state":"staged","size":5000}}'
     #[test]
     fn a_cancelled_download_stops_its_child_and_ends_cancelled() {
         let dir = tempfile::tempdir().unwrap();
-        let cli = synthetic_cli(dir.path());
-        std::fs::write(
-            dir.path().join("download.sh"),
-            "echo '{\"progress\":{\"step\":\"download\",\"bytes\":1,\"total\":2}}' >&2\n\
-             exec sleep 60\n",
-        )
-        .unwrap();
+        let cli = os_download_cancel_cli(dir.path());
         let (progress, mut wake) = DownloadProgress::new();
         let cancel = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
@@ -5806,7 +5840,6 @@ echo '{{"state":"staged","size":5000}}'
     /// starts ends as cancelled and runs nothing; a download ends with its
     /// own answer; an install keeps its phase through a cancel and a
     /// re-show, and ends with its own answer, never relabelled cancelled.
-    #[cfg(unix)]
     #[gpui::test]
     fn only_checks_and_downloads_cancel_and_every_step_ends_with_its_own_answer(
         cx: &mut gpui::TestAppContext,
@@ -5814,11 +5847,11 @@ echo '{{"state":"staged","size":5000}}'
         let dir = tempfile::tempdir().unwrap();
         let cli = synthetic_cli(dir.path());
         set_pending(dir.path(), json!({ "state": "idle" }), "none");
-        std::fs::write(
-            dir.path().join("download.sh"),
-            r#"echo '{"state":"staged","size":2}'"#,
-        )
-        .unwrap();
+        set_step_json(
+            dir.path(),
+            "download",
+            &json!({"state": "staged", "size": 2}),
+        );
         cx.update(gpui::init);
         let window = cx.add_window(|_, cx| UpdateView::new(cli.clone(), cx));
         cx.run_until_parked();
@@ -5891,17 +5924,14 @@ echo '{{"state":"staged","size":5000}}'
     /// What assistive technology gets for `element`: its ID, role, name
     /// ([`crate::ui::a11y_name`]) and description; `None` when it gets no
     /// node (no ID or no role).
-    #[cfg(unix)]
     fn a11y_node<E: gpui::Element>(element: &E) -> Option<A11yNode> {
         let (id, role, name) = crate::ui::a11y_name(element)?;
         Some((id, role, name, crate::ui::a11y_description(element)))
     }
 
-    #[cfg(unix)]
     type A11yNode = (String, Role, String, String);
 
     /// Every node the view shows, through the node writer.
-    #[cfg(unix)]
     fn nodes(this: &UpdateView, cx: &Context<UpdateView>) -> Vec<A11yNode> {
         let nodes: Vec<A11yNode> = this
             .parts(cx)
@@ -5922,7 +5952,6 @@ echo '{{"state":"staged","size":5000}}'
         nodes
     }
 
-    #[cfg(unix)]
     fn find<'a>(nodes: &'a [A11yNode], id: &str) -> &'a A11yNode {
         nodes
             .iter()
@@ -5933,7 +5962,6 @@ echo '{{"state":"staged","size":5000}}'
     /// The install and rollback confirmations carry their whole disclosure
     /// (both builds, both targets, the signer) to assistive technology, and
     /// every status, progress, refusal and state line carries its words.
-    #[cfg(unix)]
     #[gpui::test]
     fn update_disclosures_statuses_and_refusals_reach_assistive_technology(
         cx: &mut gpui::TestAppContext,
@@ -6077,7 +6105,6 @@ echo '{{"state":"staged","size":5000}}'
     /// (like the real CLI) removes the download and releases the admission
     /// after the unchanged build is proven, and the state read after it is
     /// idle with recording free. No install is ever sent.
-    #[cfg(unix)]
     #[gpui::test]
     fn a_held_staged_update_offers_finish_recovery_instead_of_install(
         cx: &mut gpui::TestAppContext,
@@ -6104,12 +6131,19 @@ echo '{{"state":"staged","size":5000}}'
         recovered["agent"]["install"] = Value::Null;
         recovered["runner"] = Value::Null;
         std::fs::write(dir.path().join("recovered.json"), recovered.to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("recover.sh"),
-            "cp \"$dir/recovered.json\" \"$dir/status.json\"\n\
-             echo '{\"state\":\"discarded_staged\",\"admission\":{\"released\":4}}'\n",
-        )
-        .unwrap();
+        set_step_reply(
+            dir.path(),
+            "recover",
+            &FakeStepReply {
+                stdout: json!({"state": "discarded_staged", "admission": {"released": 4}})
+                    .to_string(),
+                copies: vec![(
+                    dir.path().join("recovered.json"),
+                    dir.path().join("status.json"),
+                )],
+                ..FakeStepReply::default()
+            },
+        );
         cx.update(gpui::init);
         let (view, cx) = cx.add_window_view(move |_, cx| UpdateView::new(cli, cx));
         cx.run_until_parked();
@@ -6175,12 +6209,10 @@ echo '{{"state":"staged","size":5000}}'
         assert_eq!(ran(dir.path(), "update install"), 0, "no install was sent");
         assert_eq!(ran(dir.path(), "update discard"), 0);
     }
-    #[cfg(unix)]
     #[gpui::test]
     fn finish_recovery_explains_a_hold_left_by_a_stopped_agent(cx: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) =
-            fixtures::state_with_cli(cx, dir.path(), write_synthetic_cli(dir.path()));
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
         let path = dir.path().join("status.json");
         let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         status["agent"]["install"] = json!({"fence": 4, "durable": true});
@@ -6188,12 +6220,19 @@ echo '{{"state":"staged","size":5000}}'
         let mut offline = status.clone();
         offline["agent"]["running"] = json!(false);
         std::fs::write(dir.path().join("offline.json"), offline.to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("recover.sh"),
-            r#"cp "$dir/offline.json" "$dir/status.json"
-echo '{"state":"clean","admission":{"agent":"not_running"}}'"#,
-        )
-        .unwrap();
+        set_step_reply(
+            dir.path(),
+            "recover",
+            &FakeStepReply {
+                stdout: json!({"state": "clean", "admission": {"agent": "not_running"}})
+                    .to_string(),
+                copies: vec![(
+                    dir.path().join("offline.json"),
+                    dir.path().join("status.json"),
+                )],
+                ..FakeStepReply::default()
+            },
+        );
         let view = cx.update(|cx| UpdateView::shared(&state, cx));
         cx.run_until_parked();
 
@@ -6229,18 +6268,23 @@ echo '{"state":"clean","admission":{"agent":"not_running"}}'"#,
             .expect("Finish recovery is still shown");
         status["agent"]["install"] = Value::Null;
         std::fs::write(dir.path().join("recovered.json"), status.to_string()).unwrap();
-        std::fs::write(
-            dir.path().join("recover.sh"),
-            r#"cp "$dir/recovered.json" "$dir/status.json"
-echo '{"state":"clean","admission":{"released":4}}'"#,
-        )
-        .unwrap();
+        set_step_reply(
+            dir.path(),
+            "recover",
+            &FakeStepReply {
+                stdout: json!({"state": "clean", "admission": {"released": 4}}).to_string(),
+                copies: vec![(
+                    dir.path().join("recovered.json"),
+                    dir.path().join("status.json"),
+                )],
+                ..FakeStepReply::default()
+            },
+        );
         cx.simulate_click(finish.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         assert_eq!(ran(dir.path(), "update recover"), 2);
     }
 
-    #[cfg(unix)]
     fn modal_window(
         cx: &mut gpui::TestAppContext,
         cli: CliRunner,
@@ -6257,7 +6301,6 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
         (view.unwrap(), cx)
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn update_facts_automatic_switch_and_admin_command_are_actionable(
         cx: &mut gpui::TestAppContext,
@@ -6293,8 +6336,7 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
         let result = json!({"state": "available", "version": "1.3.0", "build": 11,
             "target": "aarch64-apple-darwin", "size": 1024, "installed": identity(10),
             "release_notes": "Synthetic change in this release."});
-        let check = dir.path().join("check.sh");
-        std::fs::write(&check, format!("echo '{result}'")).unwrap();
+        set_step_json(dir.path(), "check", &result);
         let pos = cx.debug_bounds("updates-check").unwrap().center();
         cx.simulate_click(pos, gpui::Modifiers::none());
         cx.run_until_parked();
@@ -6320,11 +6362,7 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
             "Synthetic change in this release."
         );
 
-        std::fs::write(
-            &check,
-            r#"echo '{"error":{"code":"network","message":"synthetic outage"}}'; exit 1"#,
-        )
-        .unwrap();
+        set_step_error(dir.path(), "check", "network", "synthetic outage");
         view.update(cx, |this, cx| this.check_for_updates(cx));
         cx.run_until_parked();
         assert!(saved_attempt().failed);
@@ -6358,7 +6396,6 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
         );
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn install_and_rollback_are_modal_and_cancel_restores_focus(cx: &mut gpui::TestAppContext) {
         use crate::ui::a11y_tree::draw_and_read;
@@ -6412,7 +6449,6 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
         }
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn all_update_holds_reach_the_shell_and_keep_releases_the_shared_step(
         cx: &mut gpui::TestAppContext,
@@ -6471,11 +6507,18 @@ echo '{"state":"clean","admission":{"released":4}}'"#,
             status(json!({"state":"idle"}), Value::Null),
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("confirm.sh"),
-            r#"cat "$dir/ready.json" > "$dir/status.json"; echo '{"state":"confirmed"}'"#,
-        )
-        .unwrap();
+        set_step_reply(
+            dir.path(),
+            "confirm",
+            &FakeStepReply {
+                stdout: json!({"state": "confirmed"}).to_string(),
+                copies: vec![(
+                    dir.path().join("ready.json"),
+                    dir.path().join("status.json"),
+                )],
+                ..FakeStepReply::default()
+            },
+        );
         let keep = cx.debug_bounds("updates-keep").unwrap();
         cx.simulate_click(keep.center(), gpui::Modifiers::none());
         view.update(cx, |this, cx| this.keep(cx));

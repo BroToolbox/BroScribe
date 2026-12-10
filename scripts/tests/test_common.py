@@ -23,7 +23,10 @@ NO_HOOKS_OR_SIGNING = ("-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgsi
                        "-c", "tag.gpgsign=false", "-c", "core.fsmonitor=false")
 
 
-@unittest.skipIf(shutil.which("bash") is None or shutil.which("git") is None, "bash and git are required")
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash") and shutil.which("git"),
+    "POSIX bash and git are required",
+)
 class GitTreeDirtyTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

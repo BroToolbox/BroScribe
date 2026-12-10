@@ -10,6 +10,7 @@ publish.workspace = true
 [[bin]]
 name = "broscribe-update-runner"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 # Minimal on purpose: it runs from outside the installation while every

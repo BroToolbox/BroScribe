@@ -450,6 +450,7 @@ class VerifierTests(unittest.TestCase):
         deep = "BroScribe.app/" + "/".join(["d"] * 64) + "/f"
         cases = {
             "AppleDouble file": ("BroScribe.app/Contents/._Info.plist", "unsafe path component"),
+            "DS_Store file": ("BroScribe.app/Contents/.DS_Store", "unsafe path component"),
             "AppleDouble folder": ("BroScribe.app/__MACOSX/x", "unsafe path component"),
             "top-level __MACOSX": ("__MACOSX/BroScribe.app/._x", "outside the archive root"),
             "other root": ("Other.app/x", "outside the archive root"),
@@ -533,6 +534,46 @@ class VerifierTests(unittest.TestCase):
         with mock.patch.object(verify, "MAX_ENTRIES", 3):
             self.assert_refused("the updater accepts at most 3")
 
+    def test_strict_layout_rejects_unexpected_extra_bundle_file(self):
+        app = make_bundle(self.root)
+        artifact = self.root / "BroScribe-strict.zip"
+        with zipfile.ZipFile(artifact, "w") as archive:
+            write_zip_entry(archive, "BroScribe.app/", b"")
+            for path in sorted(app.rglob("*")):
+                if path.is_file():
+                    write_zip_entry(archive, (Path("BroScribe.app") / path.relative_to(app)).as_posix(),
+                                    path.read_bytes())
+            write_zip_entry(archive, "BroScribe.app/Contents/Resources/stray.txt", b"stray")
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        artifact.with_name(artifact.name + ".sha256").write_text(f"{digest}  {artifact.name}\n")
+        self.assertEqual(quiet(verify.main, [str(artifact)])[0], 0)
+        code, err = quiet(verify.main, [str(artifact), "--strict-layout"])
+        self.assertEqual(code, 1)
+        self.assertIn("stray.txt", err)
+
+    @unittest.skipUnless(os.name == "posix", "requires bash")
+    def test_common_retry_cmd_returns_nonzero_on_exhaustion_and_zero_on_recovery(self):
+        common_sh = REPO / "scripts" / "common.sh"
+        fail = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f'source "{common_sh}"; retry_cmd 2 0 false'],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(fail.returncode, 0)
+        self.assertIn("command failed (exit 1)", fail.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "count"
+            recover = subprocess.run(
+                [
+                    "bash", "-euo", "pipefail", "-c",
+                    f'source "{common_sh}"; '
+                    f'flaky() {{ if [[ -f "{marker}" ]]; then return 0; fi; touch "{marker}"; return 7; }}; '
+                    f'retry_cmd 3 0 flaky',
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(recover.returncode, 0, recover.stderr)
+            self.assertIn("command failed (exit 7)", recover.stderr)
+
 
 class SymbolVerifierTests(unittest.TestCase):
     def setUp(self):
@@ -596,9 +637,6 @@ class SymbolVerifierTests(unittest.TestCase):
                 self.assertIn("AppleDouble metadata", err)
 
     def test_symlinked_symbols_are_refused(self):
-        alias = self.symbols / "alias"
-        alias.symlink_to("UUIDS.txt")
-        self.assertEqual(quiet(verify.main, [str(self.symbols), "--symbols"])[0], 2)
         artifact = self.root / "linked.zip"
         with zipfile.ZipFile(artifact, "w") as archive:
             entry = zipfile.ZipInfo("symbols/alias")
@@ -606,6 +644,16 @@ class SymbolVerifierTests(unittest.TestCase):
             entry.external_attr = 0o120777 << 16
             archive.writestr(entry, "UUIDS.txt")
         self.assertEqual(quiet(verify.main, [str(artifact), "--symbols"])[0], 2)
+        alias = self.symbols / "alias"
+        try:
+            alias.symlink_to("UUIDS.txt")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314 or (
+                os.name != "posix" and isinstance(error, PermissionError)
+            ):
+                self.skipTest(f"symlinks unavailable: {error}")
+            raise
+        self.assertEqual(quiet(verify.main, [str(self.symbols), "--symbols"])[0], 2)
 
     def test_empty_symbol_payload_cannot_pass(self):
         self.dwarf.write_bytes(b"")

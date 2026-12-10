@@ -902,7 +902,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (app, lib, fixture) =
-            fixtures::state_with_cli(cx, dir.path(), retention_cli(dir.path()));
+            fixtures::state_with_fake_cli(cx, dir.path(), retention_cli(dir.path()));
         let other = MeetingId::random();
         let audio = [&fixture.meeting, &other].map(|id| due_recording(&lib, id));
         ops::with_index(&lib, |tx, index| {

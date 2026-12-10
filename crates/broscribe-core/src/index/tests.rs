@@ -1116,19 +1116,21 @@ fn writer_upgrades_version_4_keeping_the_completeness_mark() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn read_only_version_4_index_is_read_without_hints() {
-    use std::os::unix::fs::PermissionsExt;
     let (_tmp, lib) = setup();
     rebuild(&lib);
     downgrade_to_v4(&lib);
     let db = Index::path(lib.root());
-    let mode = |m| fs::set_permissions(&db, fs::Permissions::from_mode(m)).unwrap();
-    mode(0o444);
+    let set_ro = |path: &Path, ro: bool| {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(ro);
+        fs::set_permissions(path, perms).unwrap();
+    };
+    set_ro(&db, true);
     if fs::OpenOptions::new().write(true).open(&db).is_ok() {
         // Running as root: file modes do not stop writes.
-        mode(0o644);
+        set_ro(&db, false);
         return;
     }
     let idx = reader(&lib);
@@ -1141,11 +1143,11 @@ fn read_only_version_4_index_is_read_without_hints() {
     assert!(idx.resolved_models("claude-cli").unwrap().is_empty());
     drop(idx);
     // SQLite gives the `-wal`/`-shm` files it created the database's mode.
-    mode(0o644);
+    set_ro(&db, false);
     for suffix in ["-wal", "-shm"] {
         let side = PathBuf::from(format!("{}{suffix}", db.display()));
         if side.exists() {
-            fs::set_permissions(&side, fs::Permissions::from_mode(0o644)).unwrap();
+            set_ro(&side, false);
         }
     }
     assert_eq!(meta_value(&lib, "schema_version"), "4");

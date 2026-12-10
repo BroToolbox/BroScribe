@@ -3279,28 +3279,22 @@ mod tests {
     /// The sheet's actual import children: flags in argv, while the path,
     /// title and participants (names and emails) travel only in the stdin
     /// spec; handling, language and date keep their flags.
-    #[cfg(unix)]
     #[gpui::test]
     fn import_children_keep_identity_data_off_argv(cx: &mut gpui::TestAppContext) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         use crate::views::person_picker::fixtures;
 
         let dir = tempfile::tempdir().unwrap();
-        let cli = dir.path().join("synthetic-cli");
-        let d = dir.path().display();
-        std::fs::write(
-            &cli,
-            format!(
-                "#!/bin/sh\n[ \"$4\" = import ] || {{ printf '{{}}'; exit 0; }}\n\
-                 printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 cat >> '{d}/stdin.log'\nprintf '\\n' >> '{d}/stdin.log'\n\
-                 printf '{{\"job_id\":\"j-synthetic\"}}'\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (state, lib, _) = fixtures::state_with_cli(cx, dir.path(), cli);
+        let args_log = dir.path().join("args.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let (state, lib, _) = fixtures::state_with_fake_cli(cx, dir.path(), move |req, _| {
+            let words = req.words();
+            if words.first().map(AsRef::as_ref) != Some("import") {
+                return Ok(serde_json::json!({}));
+            }
+            crate::test_support::append_log_line(&args_log, &req.full_joined());
+            crate::test_support::append_log_bytes(&stdin_log, req.stdin.unwrap_or_default());
+            Ok(serde_json::json!({"job_id": "j-synthetic"}))
+        });
         let file = dir.path().join("synthetic-marker-path.m4a");
         let folder = dir.path().join("synthetic-marker-folder");
         let mut single = form(

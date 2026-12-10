@@ -65,7 +65,7 @@ whisper-rs = "0.16.0"
 # `onig` pre-tokenizer regexes as upstream's default.
 model2vec-rs = { version = "0.4.0", default-features = false, features = ["onig", "local-only"] }
 rmcp = { version = "=3.9.0", features = ["server", "transport-io", "macros"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
+tokio = "1.54.1"
 schemars = "1.2.3"
 ureq = { version = "=3.5.1", features = ["platform-verifier"] }
 tar = "0.4.46"
@@ -126,6 +126,118 @@ gpui-pre = { path = "third_party/gpui-pre-0.3.12" }
 gpui-pre-linux = { path = "third_party/gpui-pre-linux-0.3.12" }
 gpui-pre-macos = { path = "third_party/gpui-pre-macos-0.3.12" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows-0.3.12" }
+
+# Strip debug info from third-party dependencies in dev/test builds while
+# keeping workspace crates' debug/line-table info intact. Substantially cuts
+# object/PDB sizes and link times across all platforms (especially Windows MSVC).
+[profile.dev.package."*"]
+debug = 0
+
+# Optimize only the measured hot third-party runtime dependencies in dev/test
+# builds (GPUI layout/rendering, DSP/AEC/FFT, SQLite, JSON/hashing/proptest,
+# audio decoding, AST scans, and archive compression). Workspace crates remain
+# at opt-level = 0 for fast incremental builds and debugging, while cold
+# third-party crates stay at opt-level = 0 for fast clean CI builds.
+[profile.dev.package.gpui-pre]
+opt-level = 2
+[profile.dev.package.gpui-pre-macos]
+opt-level = 2
+[profile.dev.package.gpui-pre-linux]
+opt-level = 2
+[profile.dev.package.gpui-pre-windows]
+opt-level = 2
+[profile.dev.package.gpui-pre-collections]
+opt-level = 2
+[profile.dev.package.gpui-pre-scheduler]
+opt-level = 2
+[profile.dev.package.gpui-pre-shared-string]
+opt-level = 2
+[profile.dev.package.gpui-pre-sum-tree]
+opt-level = 2
+[profile.dev.package.gpui-base]
+opt-level = 2
+[profile.dev.package.gpui-component]
+opt-level = 2
+[profile.dev.package.gpui-kit]
+opt-level = 2
+[profile.dev.package.taffy]
+opt-level = 2
+[profile.dev.package.lyon_tessellation]
+opt-level = 2
+[profile.dev.package.lyon_path]
+opt-level = 2
+[profile.dev.package.lyon_geom]
+opt-level = 2
+[profile.dev.package.euclid]
+opt-level = 2
+[profile.dev.package.hashbrown]
+opt-level = 2
+[profile.dev.package.rustc-hash]
+opt-level = 2
+[profile.dev.package.fastrand]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.serde]
+opt-level = 2
+[profile.dev.package.smallvec]
+opt-level = 2
+[profile.dev.package.smol_str]
+opt-level = 2
+[profile.dev.package.slotmap]
+opt-level = 2
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 2
+[profile.dev.package.sonora-agc2]
+opt-level = 2
+[profile.dev.package.sonora-common-audio]
+opt-level = 2
+[profile.dev.package.sonora-fft]
+opt-level = 2
+[profile.dev.package.sonora-ns]
+opt-level = 2
+[profile.dev.package.sonora-simd]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+[profile.dev.package.rusqlite]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.proptest]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.resvg]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.symphonia-core]
+opt-level = 2
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 2
+[profile.dev.package.symphonia-format-riff]
+opt-level = 2
+[profile.dev.package.syn]
+opt-level = 2
+[profile.dev.package.proc-macro2]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 2
+[profile.dev.package.bzip2-sys]
+opt-level = 2
 
 # Release executables keep line tables in a separate symbol file (a packed
 # dSYM on macOS) so crash reports can be symbolicated; scripts/bundle-macos.sh

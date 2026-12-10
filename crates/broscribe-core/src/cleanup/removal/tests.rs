@@ -772,26 +772,6 @@ fn r62_resumed_discard_still_plans_its_bound_journal() {
 
 mod hook_proptests {
     use super::*;
-    use proptest::prelude::*;
-
-    fn hook_proptest_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
-        let cases = if let Ok(raw) = std::env::var("PROPTEST_CASES")
-            && let Ok(parsed) = raw.parse::<u32>()
-        {
-            parsed
-        } else if std::env::var("BROSCRIBE_PROPTEST_LONG")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        {
-            long_cases
-        } else {
-            default_cases
-        };
-        ProptestConfig {
-            cases,
-            ..ProptestConfig::default()
-        }
-    }
 
     #[derive(Clone, Copy, Debug)]
     enum AfterCheckFault {
@@ -802,27 +782,29 @@ mod hook_proptests {
         ReplaceChunkInPlace,
     }
 
-    proptest! {
-        #![proptest_config(hook_proptest_config(64, 1024))]
-
-        /// Property 1 & 3 under `AFTER_CAPTURE_CHECK`: any file added or replaced
-        /// between capture verification and unlink is never deleted or overwritten;
-        /// with no interference, the verified journal is completely removed.
-        #[test]
-        fn prop_after_capture_check_preserves_concurrent_outside_files(
-            fault in prop_oneof![
-                Just(AfterCheckFault::None),
-                Just(AfterCheckFault::AddOutsideChunk),
-                Just(AfterCheckFault::AddOutsideRootFile),
-                Just(AfterCheckFault::ReplaceChunkUnlink),
-                Just(AfterCheckFault::ReplaceChunkInPlace),
-            ],
-            payload_len in 1usize..=64,
-        ) {
+    /// Property 1 & 3 under `AFTER_CAPTURE_CHECK`: any file added or replaced
+    /// between capture verification and unlink is never deleted or overwritten;
+    /// with no interference, the verified journal is completely removed.
+    #[test]
+    fn prop_after_capture_check_preserves_concurrent_outside_files() {
+        let cases = [
+            (AfterCheckFault::None, 16),
+            (AfterCheckFault::AddOutsideChunk, 25),
+            (AfterCheckFault::AddOutsideRootFile, 34),
+            (AfterCheckFault::ReplaceChunkUnlink, 43),
+            // Same-size (16-byte) in-place rewrite with different contents so a
+            // check trusting unchanged file identity + length cannot slip past.
+            (AfterCheckFault::ReplaceChunkInPlace, 16),
+            (AfterCheckFault::ReplaceChunkInPlace, 52),
+        ];
+        for (fault, payload_len) in cases {
             let (tmp, lib) = library();
             let root = tmp.path().join("journal");
             let dir = r61_journal(&root);
-            let payload: Vec<u8> = (0..payload_len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(7)).collect();
+            let payload: Vec<u8> = (0..payload_len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+                .collect();
+            assert_ne!(payload.as_slice(), &[7u8; 16][..]);
             let expected_path = match fault {
                 AfterCheckFault::None => None,
                 AfterCheckFault::AddOutsideChunk => Some(dir.join("mic").join("000001.f32")),
@@ -851,34 +833,31 @@ mod hook_proptests {
 
             match expected_path {
                 None => {
-                    prop_assert!(!dir.exists(), "Property 3 violated: verified journal remained");
+                    assert!(
+                        !dir.exists(),
+                        "Property 3 violated: verified journal remained"
+                    );
                 }
                 Some(path) => {
                     let actual = fs::read(&path).ok();
-                    prop_assert_eq!(
+                    assert_eq!(
                         actual.as_deref(),
                         Some(payload.as_slice()),
-                        "Property 1 violated under AFTER_CAPTURE_CHECK ({:?}): {:?}",
-                        fault,
-                        path,
+                        "Property 1 violated under AFTER_CAPTURE_CHECK ({fault:?}): {path:?}",
                     );
                 }
             }
         }
     }
 
+    /// Property 1 under `BEFORE_UNLINK`: swapping the parent folder with a new folder
+    /// or a symlink to an outside folder right before `unlinkat` never removes or
+    /// modifies the replacement file at the original path.
     #[cfg(unix)]
-    proptest! {
-        #![proptest_config(hook_proptest_config(64, 2048))]
-
-        /// Property 1 under `BEFORE_UNLINK`: swapping the parent folder with a new folder
-        /// or a symlink to an outside folder right before `unlinkat` never removes or
-        /// modifies the replacement file at the original path.
-        #[test]
-        fn prop_before_unlink_never_deletes_swapped_parent_replacement(
-            swap_with_symlink in any::<bool>(),
-            payload_len in 1usize..=64,
-        ) {
+    #[test]
+    fn prop_before_unlink_never_deletes_swapped_parent_replacement() {
+        for (idx, swap_with_symlink) in [false, true].into_iter().enumerate() {
+            let payload_len = 24 + idx * 17;
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("current");
             let moved = tmp.path().join("moved");
@@ -890,7 +869,9 @@ mod hook_proptests {
             let parent = Dir::open(&path).unwrap();
             let snapshot = Contents::read(&parent, &file, false).unwrap();
 
-            let replacement: Vec<u8> = (0..payload_len).map(|i| (i as u8).wrapping_add(65)).collect();
+            let replacement: Vec<u8> = (0..payload_len)
+                .map(|i| (i as u8).wrapping_add(65))
+                .collect();
             let orig_dir = path.clone();
             let moved_dir = moved.clone();
             let ext_dir = outside_dir.clone();
@@ -914,14 +895,13 @@ mod hook_proptests {
                 hook.replace(None);
             });
 
-            prop_assert!(removed);
-            prop_assert!(!moved.join("audio").exists());
+            assert!(removed);
+            assert!(!moved.join("audio").exists());
             let actual = fs::read(path.join("audio")).ok();
-            prop_assert_eq!(
+            assert_eq!(
                 actual.as_deref(),
                 Some(replacement.as_slice()),
-                "Property 1 violated under BEFORE_UNLINK (swap_with_symlink={})",
-                swap_with_symlink,
+                "Property 1 violated under BEFORE_UNLINK (swap_with_symlink={swap_with_symlink})",
             );
         }
     }

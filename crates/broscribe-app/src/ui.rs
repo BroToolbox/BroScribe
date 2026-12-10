@@ -3874,8 +3874,8 @@ pub(crate) fn a11y_name<E: gpui::Element>(element: &E) -> Option<(String, Role, 
 }
 
 /// The description GPUI writes for `element` (empty when none). Only the
-/// Unix update tests read it.
-#[cfg(all(test, unix))]
+/// update tests read it.
+#[cfg(test)]
 pub(crate) fn a11y_description<E: gpui::Element>(element: &E) -> String {
     a11y_written(element)
         .and_then(|(_, node)| node.description().map(str::to_owned))
@@ -5095,6 +5095,28 @@ mod tests {
                     config,
                     Library::open(dir.join("lib")).unwrap(),
                     crate::test_support::native_cli_path(&dir.join("no-such-cli")),
+                ),
+                cx,
+            )
+        });
+        crate::test_support::open_meetings(&state, cx);
+        state
+    }
+
+    pub(super) fn shell_state_with_fake_cli(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+        handler: impl crate::test_support::FakeCliFn,
+    ) -> Entity<AppState> {
+        let mut config = Config::default();
+        config.setup.completed_steps.push(ASSISTANT_DONE.into());
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    config,
+                    Library::open(dir.join("lib")).unwrap(),
+                    handler,
                 ),
                 cx,
             )
@@ -7160,24 +7182,30 @@ mod tests {
         use broscribe_core::cleanup::{self, Doubt, Target};
 
         let dir = tempfile::tempdir().unwrap();
-        let state = shell_state(cx, dir.path());
+        let meeting_slot = Arc::new(std::sync::OnceLock::<MeetingId>::new());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let meeting_slot = meeting_slot.clone();
+            move |req, _| {
+                let id = meeting_slot
+                    .get()
+                    .ok_or_else(|| crate::jobs::CliError::new("io", "meeting not ready"))?;
+                let key = Target::Meeting(id.clone()).key();
+                let all = req.full_joined();
+                if all.contains(&format!("cleanup retry {key}")) {
+                    Ok(serde_json::json!({"target": key, "state": "confirm_meeting"}))
+                } else if all.contains(&format!("delete {id} --dry-run")) {
+                    Ok(serde_json::json!({
+                        "state": "planned",
+                        "preview_confirmation": "fresh-token"
+                    }))
+                } else {
+                    crate::test_support::cli_result_raw(0, b"")
+                }
+            }
+        });
         let id = split_meeting(&state, "Synthetic planning", cx);
+        meeting_slot.set(id.clone()).unwrap();
         let target = Target::Meeting(id.clone());
-        let retry = serde_json::json!({"target": target.key(), "state": "confirm_meeting"});
-        let reply = serde_json::json!({"state": "planned", "preview_confirmation": "fresh-token"});
-        crate::test_support::write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup retry {}'*) echo '{retry}';; *'delete {id} --dry-run'*) echo '{reply}';; esac",
-                target.key()
-            ),
-            &format!(
-                "if ($all -clike '*cleanup retry {}*') {{fx_print {}}} elseif ($all -clike '*delete {id} --dry-run*') {{fx_print {}}}",
-                target.key(),
-                crate::test_support::ps_str(&retry.to_string()),
-                crate::test_support::ps_str(&reply.to_string())
-            ),
-        );
         state.update(cx, |state, cx| {
             let entry = serde_json::json!({
                 "target": target, "title": "Old synthetic title",
@@ -7222,7 +7250,6 @@ mod tests {
     }
 
     fn r55_meeting_preview_activity(cx: &mut TestAppContext, retry: bool) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::{
             cleanup,
             ledger::{Owner, Store},
@@ -7231,7 +7258,33 @@ mod tests {
         use broscribe_platform::fakes::FakeProcessProbe;
 
         let dir = tempfile::tempdir().unwrap();
-        let state = shell_state(cx, dir.path());
+        let cli_state = Arc::new(std::sync::OnceLock::<(std::path::PathBuf, String)>::new());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let cli_state = cli_state.clone();
+            move |req, _| {
+                let Some((pending, target)) = cli_state.get() else {
+                    return Err(crate::jobs::CliError::new("io", "fixture not ready"));
+                };
+                let verb = if retry { "retry" } else { "dismiss" };
+                if req
+                    .full_joined()
+                    .contains(&format!("cleanup {verb} {target}"))
+                {
+                    std::fs::remove_file(pending)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    if retry {
+                        Ok(serde_json::json!({"state": "confirm_meeting", "target": target}))
+                    } else {
+                        Ok(serde_json::json!({"state": "dismissed"}))
+                    }
+                } else {
+                    Ok(serde_json::json!({
+                        "state": "planned",
+                        "preview_confirmation": "fresh-token"
+                    }))
+                }
+            }
+        });
         let id = split_meeting(&state, "Synthetic planning", cx);
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let ledger = Store::library(lib.root()).file(&Owner::Meeting(id.clone()));
@@ -7245,29 +7298,10 @@ mod tests {
         assert!(refused.pending.unwrap().preview_only);
         let pending = lib.root().join(cleanup::PENDING_FILE);
         let target = format!("meeting:{id}");
-        let plan = r#"{"state":"planned","preview_confirmation":"fresh-token"}"#;
-        let (verb, reply) = if retry {
+        if retry {
             std::fs::write(&ledger, &backup).unwrap();
-            (
-                "retry",
-                serde_json::json!({"state": "confirm_meeting", "target": target}).to_string(),
-            )
-        } else {
-            ("dismiss", r#"{"state":"dismissed"}"#.into())
-        };
-        write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup {verb} {target}'*) rm '{}'; echo '{reply}';; *) echo '{plan}';; esac",
-                pending.display()
-            ),
-            &format!(
-                "if ($all -clike '*cleanup {verb} {target}*') {{Remove-Item -LiteralPath {}; fx_echo {}}} else {{fx_echo {}}}",
-                ps_path(&pending),
-                ps_str(&reply),
-                ps_str(plan)
-            ),
-        );
+        }
+        cli_state.set((pending.clone(), target.clone())).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
         let (_, visual) = super::u56_tests::root_shell(&state, cx);
         open_activity(visual);
@@ -7711,13 +7745,15 @@ mod tests {
     fn legacy_discard_state(cx: &mut TestAppContext, dir: &std::path::Path) -> Entity<AppState> {
         use broscribe_core::cleanup::{self, Doubt, Target};
 
-        let reply = r#"{"target":"session:s-0000a2","discard_preview":{"files":["synthetic/track.f32"],"token":"synthetic-preview"}}"#;
-        crate::test_support::write_cli(
-            &dir.join("no-such-cli"),
-            &format!("printf '%s\\n' '{reply}'"),
-            &format!("fx_print {}", crate::test_support::ps_str(reply)),
-        );
-        let state = shell_state(cx, dir);
+        let state = shell_state_with_fake_cli(cx, dir, |_, _| {
+            Ok(serde_json::json!({
+                "target": "session:s-0000a2",
+                "discard_preview": {
+                    "files": ["synthetic/track.f32"],
+                    "token": "synthetic-preview"
+                }
+            }))
+        });
         state.update(cx, |state, cx| {
             let entry = serde_json::json!({
                 "target": Target::Session("s-0000a2".into()), "title": "Synthetic recording",
@@ -8177,26 +8213,23 @@ mod tests {
 
     #[gpui::test]
     fn r25_activity_dismisses_the_request_and_shows_a_later_occurrence(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
 
         let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join("lib").join(cleanup::PENDING_FILE);
-        let reply = r#"{"state":"dismissed"}"#;
-        let cli = write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup dismiss person:p-000001'*) rm '{}';; esac\necho '{reply}'",
-                pending.display()
-            ),
-            &format!(
-                "if ($all -clike '*cleanup dismiss person:p-000001*') {{Remove-Item -LiteralPath {}}}; fx_echo {}",
-                ps_path(&pending),
-                ps_str(reply),
-            ),
-        );
-        assert!(cli.is_file());
-        let state = shell_state(cx, dir.path());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let pending = pending.clone();
+            move |req, _| {
+                if req
+                    .full_joined()
+                    .contains("cleanup dismiss person:p-000001")
+                {
+                    std::fs::remove_file(&pending)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                }
+                Ok(serde_json::json!({"state": "dismissed"}))
+            }
+        });
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let path = lib.root().join("synthetic");
         std::fs::write(&path, "keep").unwrap();
@@ -8251,11 +8284,28 @@ mod tests {
 
     #[gpui::test]
     fn r58_activity_reports_storage_receipt_dismissal(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::activity::CleanupReceipt;
 
         let dir = tempfile::tempdir().unwrap();
-        let state = shell_state(cx, dir.path());
+        let receipt_slot = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let receipt_slot = receipt_slot.clone();
+            move |req, _| {
+                if req
+                    .full_joined()
+                    .contains("cleanup dismiss scheduled-storage")
+                {
+                    let Some(receipt) = receipt_slot.get() else {
+                        return Err(crate::jobs::CliError::new("io", "receipt not ready"));
+                    };
+                    std::fs::remove_file(receipt)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    Ok(serde_json::json!({"state": "dismissed", "target": "scheduled-storage"}))
+                } else {
+                    crate::test_support::cli_result_raw(0, b"")
+                }
+            }
+        });
         let lib = state.read_with(cx, |state, _| state.library().clone());
         CleanupReceipt::publish_scheduled_storage(
             &lib,
@@ -8274,19 +8324,7 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .unwrap();
-        let reply = r#"{"state":"dismissed","target":"scheduled-storage"}"#;
-        write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup dismiss scheduled-storage'*) rm '{}'; echo '{reply}';; esac",
-                receipt.display()
-            ),
-            &format!(
-                "if ($all -clike '*cleanup dismiss scheduled-storage*') {{Remove-Item -LiteralPath {}; fx_echo {}}}",
-                ps_path(&receipt),
-                ps_str(reply)
-            ),
-        );
+        receipt_slot.set(receipt.clone()).unwrap();
         state.update(cx, |state, cx| state.refresh_activity(cx));
         let (_, visual) = split_shell(&state, cx);
         visual.run_until_parked();
@@ -8308,7 +8346,6 @@ mod tests {
     fn r62_activity_older_recordings_notice_opens_library_and_ok_dismisses_forever(
         cx: &mut TestAppContext,
     ) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::{
             config::{Config, Retention},
             ledger::{Kind, Owner, Store, older},
@@ -8318,7 +8355,25 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let state = shell_state(cx, dir.path());
+        let notice_slot = Arc::new(std::sync::OnceLock::<std::path::PathBuf>::new());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let notice_slot = notice_slot.clone();
+            move |req, _| {
+                if req
+                    .full_joined()
+                    .contains(&format!("cleanup dismiss {}", older::ROW))
+                {
+                    let Some(notice) = notice_slot.get() else {
+                        return Err(crate::jobs::CliError::new("io", "notice not ready"));
+                    };
+                    std::fs::write(notice, r#"{"shown":true,"dismissed":true}"#)
+                        .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    Ok(serde_json::json!({"state": "dismissed", "target": older::ROW}))
+                } else {
+                    crate::test_support::cli_result_raw(0, b"")
+                }
+            }
+        });
         let (lib, data_dir) = state.read_with(cx, |state, _| {
             (state.library().clone(), state.paths().data_dir.clone())
         });
@@ -8379,25 +8434,7 @@ mod tests {
                     .starts_with("cleanup-receipt-older-recordings-")
             })
             .expect("notice state file written in profile data dir");
-        let dismissed_json = r#"{"shown":true,"dismissed":true}"#;
-        let reply = format!(r#"{{"state":"dismissed","target":"{}"}}"#, older::ROW);
-        write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup dismiss {}'*) printf '%s' '{}' > '{}'; echo '{}';; esac",
-                older::ROW,
-                dismissed_json,
-                notice_file.display(),
-                reply,
-            ),
-            &format!(
-                "if ($all -clike '*cleanup dismiss {}*') {{Set-Content -LiteralPath {} -Value {}; fx_echo {}}}",
-                older::ROW,
-                ps_path(&notice_file),
-                ps_str(dismissed_json),
-                ps_str(&reply),
-            ),
-        );
+        notice_slot.set(notice_file).unwrap();
 
         open_activity(visual);
         visual.update(|window, cx| {
@@ -8479,13 +8516,9 @@ mod tests {
         use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
 
         let dir = tempfile::tempdir().unwrap();
-        let reply = r#"{"state":"dismissed"}"#;
-        crate::test_support::write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!("printf '%s\\n' '{reply}'"),
-            &format!("fx_print {}", crate::test_support::ps_str(reply)),
-        );
-        let state = shell_state(cx, dir.path());
+        let state = shell_state_with_fake_cli(cx, dir.path(), |_, _| {
+            Ok(serde_json::json!({"state": "dismissed"}))
+        });
         let id = broscribe_core::MeetingId::parse("m-000001").unwrap();
         state.update(cx, |state, cx| {
             let saved = save_reading_size(&state.paths().data_dir, size);
@@ -8615,7 +8648,6 @@ mod tests {
     }
 
     fn assert_removal_retry_feedback(cx: &mut TestAppContext, waiting: bool) {
-        use crate::test_support::{ps_path, ps_str, write_cli};
         use broscribe_core::cleanup::{self, Doubt, PendingEntry, PendingItem, Target};
 
         let dir = tempfile::tempdir().unwrap();
@@ -8626,26 +8658,20 @@ mod tests {
         } else {
             serde_json::json!({"state": "deleted"})
         };
-        let reply = reply.to_string();
-        let (remove_pending, ps_remove_pending) = if waiting {
-            (String::new(), String::new())
-        } else {
-            (
-                format!("rm '{}'; ", pending.display()),
-                format!("Remove-Item -LiteralPath {}; ", ps_path(&pending)),
-            )
-        };
-        write_cli(
-            &dir.path().join("no-such-cli"),
-            &format!(
-                "case \"$*\" in *'cleanup retry person:p-000001'*) {remove_pending}echo '{reply}';; esac"
-            ),
-            &format!(
-                "if ($all -clike '*cleanup retry person:p-000001*') {{{ps_remove_pending}fx_echo {}}}",
-                ps_str(&reply),
-            ),
-        );
-        let state = shell_state(cx, dir.path());
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let pending = pending.clone();
+            move |req, _| {
+                if req.full_joined().contains("cleanup retry person:p-000001") {
+                    if !waiting {
+                        std::fs::remove_file(&pending)
+                            .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                    }
+                    Ok(reply.clone())
+                } else {
+                    crate::test_support::cli_result_raw(0, b"")
+                }
+            }
+        });
         let lib = state.read_with(cx, |state, _| state.library().clone());
         let entry = PendingEntry {
             target: Target::Person(broscribe_core::PersonId::parse("p-000001").unwrap()),
@@ -8911,32 +8937,26 @@ mod tests {
     fn r14_activity_double_click_waits_for_durable_retry_and_cancel_refresh(
         cx: &mut TestAppContext,
     ) {
-        use crate::test_support::{ps_str, write_cli};
         use broscribe_core::queue::{ENRICH_KIND, JobState, Queue};
 
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
-        let cli = write_cli(
-            &dir.path().join("synthetic-cli"),
-            &format!(
-                "printf '%s\n' \"$*\" >> '{}'\nprintf '%s\n' '{{}}'\n",
-                calls.display()
-            ),
-            &format!(
-                "fx_log_args {}; fx_echo '{{}}'",
-                ps_str(&calls.to_string_lossy())
-            ),
-        );
         let lib = Library::open(dir.path().join("lib")).unwrap();
         let mut config = Config::default();
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     config,
                     lib.clone(),
-                    cli,
+                    {
+                        let calls = calls.clone();
+                        move |req, _| {
+                            crate::test_support::append_log_line(&calls, &req.full_joined());
+                            Ok(serde_json::json!({}))
+                        }
+                    },
                 ),
                 cx,
             )
@@ -9019,7 +9039,6 @@ mod tests {
 
     #[gpui::test]
     fn activity_double_click_retries_a_partial_import_once_and_keeps_open(cx: &mut TestAppContext) {
-        use crate::test_support::{ps_str, write_cli};
         use crate::views::import_sheet::{ImportRequest, ImportRuns};
 
         let dir = tempfile::tempdir().unwrap();
@@ -9028,23 +9047,15 @@ mod tests {
             "imported": [{"meeting_id": meeting, "title": "Synthetic meeting"}],
             "failed": [{"code": "decode", "message": "Synthetic unreadable audio"}]
         });
-        let cli = write_cli(
-            &dir.path().join("import-cli"),
-            &format!("cat >/dev/null\nprintf '%s\n' '{report}'\n"),
-            &format!(
-                "[Console]::In.ReadToEnd() | Out-Null; fx_echo {}",
-                ps_str(&report.to_string())
-            ),
-        );
         let mut config = Config::default();
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |_, _| Ok(report.clone()),
                 ),
                 cx,
             )
@@ -9154,28 +9165,19 @@ mod tests {
         cx: &mut TestAppContext,
         report: broscribe_pipeline::batch::BatchSummary,
     ) {
-        use crate::test_support::{ps_str, write_cli};
         use crate::views::import_sheet::{ImportRequest, ImportRuns};
 
         let dir = tempfile::tempdir().unwrap();
-        let report = serde_json::to_string(&report).unwrap();
-        let cli = write_cli(
-            &dir.path().join("import-cli"),
-            &format!("cat >/dev/null\nprintf '%s\n' '{report}'\n"),
-            &format!(
-                "[Console]::In.ReadToEnd() | Out-Null; fx_echo {}",
-                ps_str(&report)
-            ),
-        );
+        let report = serde_json::to_value(&report).unwrap();
         let mut config = Config::default();
         config.setup.completed_steps.push(ASSISTANT_DONE.into());
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     config,
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |_, _| Ok(report.clone()),
                 ),
                 cx,
             )
@@ -11379,8 +11381,9 @@ mod tests {
     }
 
     /// Every Rust source file that can contain shipping UI, with its path under `src`.
-    fn interface_sources() -> Vec<(String, String)> {
-        rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+    fn interface_sources() -> &'static [(String, String)] {
+        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        SOURCES.get_or_init(|| rust_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")))
     }
 
     fn rust_sources(src: &Path) -> Vec<(String, String)> {
@@ -11427,7 +11430,7 @@ mod tests {
     fn app_window_removal_uses_the_checked_close_path() {
         let mut removed = 0;
         for (path, source) in interface_sources() {
-            let source = strip_comments_and_strings(&shipping_text(&source));
+            let source = strip_comments_and_strings(&shipping_text(source));
             let outside = if path == "ui/windows.rs" {
                 let (before, helper) = source.split_once("fn close_window_checked(").unwrap();
                 let (helper, after) = helper.split_once("\n}").unwrap();
@@ -11448,7 +11451,7 @@ mod tests {
     #[test]
     fn app_messages_use_the_kit_instead_of_platform_prompts() {
         for (path, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&source)
+            let code: String = strip_comments_and_strings(source)
                 .chars()
                 .filter(|character| !character.is_whitespace())
                 .collect();
@@ -11467,7 +11470,7 @@ mod tests {
     #[test]
     fn action_buttons_use_the_shared_component_and_only_links_use_a_hand_cursor() {
         for (name, source) in interface_sources() {
-            let code = strip_comments_and_strings(&source);
+            let code = strip_comments_and_strings(source);
             for retired in [
                 "control_chrome(",
                 "action_button(",
@@ -11506,7 +11509,7 @@ mod tests {
     #[test]
     fn list_positions_count_from_zero_through_the_kit() {
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11562,7 +11565,7 @@ mod tests {
             ("views/generate.rs", "options_content"),
         ];
         for (name, source) in interface_sources() {
-            let code = strip_comments_and_strings(&shipping_text(&source));
+            let code = strip_comments_and_strings(&shipping_text(source));
             for method in [".open_dialog(", ".open_alert_dialog("] {
                 for (start, _) in code.match_indices(method) {
                     let call = balanced(&code[start + method.len() - 1..], '(', ')');
@@ -11587,7 +11590,7 @@ mod tests {
     #[test]
     fn every_dropdown_row_is_drawn_by_the_kit() {
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11610,7 +11613,7 @@ mod tests {
     #[test]
     fn every_dialog_takes_its_width_in_rems() {
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11661,7 +11664,7 @@ mod tests {
             "Role::MenuListPopup",
         ];
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11696,7 +11699,7 @@ mod tests {
             if name == "ui/kit.rs" {
                 continue;
             }
-            let code = strip_comments_and_strings(&shipping_text(&source));
+            let code = strip_comments_and_strings(&shipping_text(source));
             for (start, _) in code.match_indices(".on_focus(") {
                 let call = balanced(&code[start + ".on_focus".len()..], '(', ')');
                 assert!(
@@ -11715,7 +11718,7 @@ mod tests {
     #[test]
     fn radio_rows_space_their_options_through_the_kit() {
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11752,7 +11755,7 @@ mod tests {
     #[test]
     fn custom_focus_styles_come_from_the_kit() {
         for (name, source) in interface_sources() {
-            let code: String = strip_comments_and_strings(&shipping_text(&source))
+            let code: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -11781,7 +11784,7 @@ mod tests {
     #[test]
     fn only_region_actions_use_primary_and_destructive_openers_use_outline() {
         for (name, source) in interface_sources() {
-            let production: String = strip_comments_and_strings(&shipping_text(&source))
+            let production: String = strip_comments_and_strings(&shipping_text(source))
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
                 .collect();
@@ -13548,12 +13551,12 @@ impl TranscriptView {\n\
     #[test]
     fn visible_sentence_children_use_named_text_nodes() {
         let errors: Vec<_> = interface_sources()
-            .into_iter()
+            .iter()
             .filter(|(name, _)| {
                 name == "ui.rs" || name == "ui/kit.rs" || name.starts_with("views/")
             })
             .flat_map(|(name, source)| {
-                unnamed_text_children(&source, name == "ui/kit.rs")
+                unnamed_text_children(source, name == "ui/kit.rs")
                     .into_iter()
                     .map(move |line| format!("{name}:{line}"))
             })
@@ -13626,7 +13629,7 @@ impl TranscriptView {\n\
             if path == "ui/type_scale.rs" {
                 continue;
             }
-            let shipping = shipping_text(&source);
+            let shipping = shipping_text(source);
             let mut code: String = shipping.chars().filter(|ch| !ch.is_whitespace()).collect();
             if path == "ui/kit.rs" {
                 // The fixed-size mouth glyphs are part of the mascot artwork.
@@ -13672,22 +13675,38 @@ impl TranscriptView {\n\
         literals
     }
 
-    fn copy_sources() -> Vec<(String, String)> {
-        let mut sources = interface_sources();
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for entry in std::fs::read_dir(crates).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "broscribed" || name.starts_with("broscribe-platform-") {
-                sources.extend(
-                    rust_sources(&entry.path().join("src"))
-                        .into_iter()
-                        .filter(|(path, _)| !path.ends_with("/tests.rs"))
-                        .map(|(path, source)| (format!("{name}/{path}"), source)),
-                );
+    fn copy_sources() -> &'static [(String, String)] {
+        static SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        SOURCES.get_or_init(|| {
+            let mut sources = interface_sources().to_vec();
+            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+            for entry in std::fs::read_dir(crates).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "broscribed" || name.starts_with("broscribe-platform-") {
+                    sources.extend(
+                        rust_sources(&entry.path().join("src"))
+                            .into_iter()
+                            .filter(|(path, _)| !path.ends_with("/tests.rs"))
+                            .map(|(path, source)| (format!("{name}/{path}"), source)),
+                    );
+                }
             }
-        }
-        sources
+            sources
+        })
+    }
+
+    type ShippingLiteralsEntry = (String, Vec<(usize, String)>);
+
+    fn copy_shipping_literals() -> &'static [ShippingLiteralsEntry] {
+        static LITERALS: std::sync::OnceLock<Vec<ShippingLiteralsEntry>> =
+            std::sync::OnceLock::new();
+        LITERALS.get_or_init(|| {
+            copy_sources()
+                .iter()
+                .map(|(path, source)| (path.clone(), shipping_literals(source)))
+                .collect()
+        })
     }
 
     fn retired_words(words: &str) -> Option<&'static str> {
@@ -13763,18 +13782,15 @@ impl TranscriptView {\n\
 
     #[test]
     fn copy_uses_glossary() {
-        let findings: Vec<_> = copy_sources()
-            .into_iter()
-            .flat_map(|(path, source)| {
-                shipping_literals(&source)
-                    .into_iter()
-                    .filter_map(move |(line, words)| {
-                        if glossary_protocol_literal(&path, &words) {
-                            return None;
-                        }
-                        retired_words(&words)
-                            .map(|retired| format!("{path}:{line}: {retired}: {words}"))
-                    })
+        let findings: Vec<_> = copy_shipping_literals()
+            .iter()
+            .flat_map(|(path, literals)| {
+                literals.iter().filter_map(move |(line, words)| {
+                    if glossary_protocol_literal(path, words) {
+                        return None;
+                    }
+                    retired_words(words).map(|retired| format!("{path}:{line}: {retired}: {words}"))
+                })
             })
             .collect();
         assert!(
@@ -13805,11 +13821,11 @@ impl TranscriptView {\n\
     #[test]
     fn visible_units_use_the_shared_formatters() {
         let mut findings = Vec::new();
-        for (path, source) in copy_sources() {
+        for (path, literals) in copy_shipping_literals() {
             if path == "ui/format.rs" {
                 continue;
             }
-            for (line, words) in shipping_literals(&source) {
+            for (line, words) in literals {
                 if words.contains("}%")
                     || words.contains("} %")
                     || words.contains("(s)")
@@ -13836,7 +13852,7 @@ impl TranscriptView {\n\
     fn no_debug_format_in_views() {
         let mut findings = Vec::new();
         for (path, source) in interface_sources() {
-            for (line, words) in shipping_literals(&source) {
+            for (line, words) in shipping_literals(source) {
                 // These are element IDs. Their names are stable for snapshots.
                 if matches!(
                     (path.as_str(), words.as_str()),
@@ -13982,7 +13998,7 @@ impl TranscriptView {\n\
     fn text_containers_follow_rem_height_and_use_bundled_inter_weights() {
         let mut findings = Vec::new();
         for (path, source) in interface_sources() {
-            let shipping = strip_comments_and_strings(&shipping_text(&source));
+            let shipping = strip_comments_and_strings(&shipping_text(source));
             let mut code: String = shipping.chars().filter(|ch| !ch.is_whitespace()).collect();
             if path == "ui/kit.rs" {
                 // The decorative visor face and meter segments pack art, not text.

@@ -1757,7 +1757,6 @@ impl LibraryView {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use broscribe_core::index::MetadataMatch;
     use broscribe_core::schema::ProcessingStatus;
     use chrono::{DateTime, FixedOffset};
@@ -2005,9 +2004,30 @@ mod tests {
     #[gpui::test]
     fn scoped_search_matches_transcript_only_inside_current_filters(cx: &mut gpui::TestAppContext) {
         use broscribe_core::schema::Segment;
+        use std::sync::{Arc, Mutex};
 
-        let (dir, lib, state, window, _, ids) =
-            setup_library_test_with_cli(cx, &["Synthetic planning", "Synthetic review"], "fixture");
+        let captured_query = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let reply_slot = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let query_for_cli = Arc::clone(&captured_query);
+        let reply_for_cli = Arc::clone(&reply_slot);
+        let (_dir, lib, state, window, _, ids) = setup_library_test_with_fake_cli(
+            cx,
+            &["Synthetic planning", "Synthetic review"],
+            move |_| {
+                move |req, _| {
+                    if req.words().iter().any(|w| w == "search") {
+                        *query_for_cli.lock().unwrap() =
+                            Some(req.stdin.unwrap_or_default().to_vec());
+                        return Ok(reply_for_cli
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({})));
+                    }
+                    Ok(serde_json::json!({}))
+                }
+            },
+        );
         for (i, id) in ids.iter().enumerate() {
             let mut meeting = lib.load_meeting(id).unwrap();
             meeting
@@ -2038,17 +2058,7 @@ mod tests {
         assert!(index.search_meetings(&text_query).unwrap().is_empty());
         let hits = index.search(&text_query).unwrap();
         assert_eq!(hits.len(), 2);
-        let reply = dir.path().join("hits.json");
-        std::fs::write(&reply, serde_json::json!({"results": hits}).to_string()).unwrap();
-        crate::test_support::write_cli(
-            &dir.path().join("fixture"),
-            r#"case " $* " in *" search "*) cat > "$(dirname "$0")/query.json"; cat "$(dirname "$0")/hits.json" ;; *) printf '{}' ;; esac"#,
-            &format!(
-                "if($argv -contains 'search'){{fx_save_stdin {};fx_cat {}}}else{{fx_print '{{}}'}}",
-                crate::test_support::ps_path(&dir.path().join("query.json")),
-                crate::test_support::ps_path(&reply),
-            ),
-        );
+        *reply_slot.lock().unwrap() = Some(serde_json::json!({"results": hits}));
         crate::test_support::open_meetings(&state, cx);
         window
             .update(cx, |view, window, cx| {
@@ -2075,7 +2085,7 @@ mod tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         let sent: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("query.json")).unwrap()).unwrap();
+            serde_json::from_slice(captured_query.lock().unwrap().as_ref().unwrap()).unwrap();
         assert_eq!(sent["query"], "orbit");
         assert_eq!(sent["tag"], "inside");
         state.read_with(&visual, |state, _| {
@@ -2539,7 +2549,6 @@ mod tests {
     /// the imports box, beside its Dismiss, never a row that only changes
     /// colour; a refused source inside the library and a folder's partial
     /// failure are said in words, never with a path or a code.
-    #[cfg(unix)]
     #[gpui::test]
     fn import_failures_are_their_own_alerts_without_a_path_or_a_code(
         cx: &mut gpui::TestAppContext,
@@ -2549,6 +2558,7 @@ mod tests {
         use broscribe_core::schema::Handling;
         use broscribe_platform::fakes::FakePaths;
         use broscribe_platform::resolve_paths;
+        use std::sync::{Arc, Mutex};
 
         use crate::ui::spoken_log;
         use crate::views::import_sheet::ImportRequest;
@@ -2556,27 +2566,26 @@ mod tests {
         const PRIVATE: &str = "/Users/synthetic-private/Library/BroScribe";
         const CODE: &str = "zz_synthetic_code_4q1";
         let dir = tempfile::tempdir().unwrap();
-        let answer = dir.path().join("answer.json");
-        let status = dir.path().join("status");
-        // `import` prints the answer file and exits with the status file's
-        // code; anything else answers nothing.
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("import-cli"),
-            &format!(
-                "cat > /dev/null\ncase \"$*\" in *import*) cat '{}'; exit \"$(cat '{}')\";; \
-                 esac\nexit 0\n",
-                answer.display(),
-                status.display()
-            ),
-            "",
-        );
+        // `import` answers with the configured JSON and exit code; anything
+        // else answers nothing.
+        let response = Arc::new(Mutex::new((serde_json::Value::Null, 0i32)));
+        let response_for_cli = Arc::clone(&response);
         let state = cx.new(|cx| {
             AppState::new(
-                crate::test_support::app_init(
+                crate::test_support::app_init_fake(
                     resolve_paths(&FakePaths::new(dir.path())).unwrap(),
                     Config::default(),
                     Library::open(dir.path().join("lib")).unwrap(),
-                    cli,
+                    move |req, _| {
+                        if req.joined().contains("import") {
+                            let (answer_json, code) = response_for_cli.lock().unwrap().clone();
+                            return crate::test_support::cli_result_raw(
+                                code,
+                                answer_json.to_string().as_bytes(),
+                            );
+                        }
+                        crate::test_support::cli_result_raw(0, b"")
+                    },
                 ),
                 cx,
             )
@@ -2622,8 +2631,7 @@ mod tests {
                 Role::Status,
             ),
         ] {
-            std::fs::write(&answer, answer_json.to_string()).unwrap();
-            std::fs::write(&status, code.to_string()).unwrap();
+            *response.lock().unwrap() = (answer_json, code);
             let path = if code == 0 {
                 format!("{PRIVATE}/inbox")
             } else {
@@ -3110,15 +3118,43 @@ mod tests {
         Entity<LibraryView>,
         Vec<MeetingId>,
     ) {
-        setup_library_test_with_cli(cx, titles, "no-such-cli")
+        setup_library_test_with_init(cx, titles, |dir, paths, config, lib, _| {
+            crate::test_support::app_init(paths, config, lib, dir.join("no-such-cli"))
+        })
     }
 
-    /// A library of `titles` (newest first) in a window, with the CLI at
-    /// `cli` in the test folder (nothing is written there).
-    fn setup_library_test_with_cli(
+    /// A library of `titles` (newest first) in a window, backed by an in-process
+    /// fake CLI built from the seeded meeting IDs.
+    fn setup_library_test_with_fake_cli<H>(
         cx: &mut gpui::TestAppContext,
         titles: &[&str],
-        cli: &str,
+        make_handler: impl FnOnce(&[MeetingId]) -> H,
+    ) -> (
+        tempfile::TempDir,
+        broscribe_core::Library,
+        Entity<AppState>,
+        gpui::WindowHandle<LibraryView>,
+        Entity<LibraryView>,
+        Vec<MeetingId>,
+    )
+    where
+        H: crate::test_support::FakeCliFn,
+    {
+        setup_library_test_with_init(cx, titles, |_, paths, config, lib, ids| {
+            crate::test_support::app_init_fake(paths, config, lib, make_handler(ids))
+        })
+    }
+
+    fn setup_library_test_with_init(
+        cx: &mut gpui::TestAppContext,
+        titles: &[&str],
+        make_init: impl FnOnce(
+            &std::path::Path,
+            broscribe_platform::ResolvedPaths,
+            broscribe_core::config::Config,
+            broscribe_core::Library,
+            &[MeetingId],
+        ) -> crate::state::AppStateInit,
     ) -> (
         tempfile::TempDir,
         broscribe_core::Library,
@@ -3150,17 +3186,14 @@ mod tests {
             .unwrap();
             ids.push(meeting.id);
         }
-        let state = cx.new(|cx| {
-            AppState::new(
-                crate::test_support::app_init(
-                    resolve_paths(&FakePaths::new(dir.path())).unwrap(),
-                    Config::default(),
-                    Library::open(dir.path().join("lib")).unwrap(),
-                    crate::test_support::native_cli_path(&dir.path().join(cli)),
-                ),
-                cx,
-            )
-        });
+        let init = make_init(
+            dir.path(),
+            resolve_paths(&FakePaths::new(dir.path())).unwrap(),
+            Config::default(),
+            Library::open(dir.path().join("lib")).unwrap(),
+            &ids,
+        );
+        let state = cx.new(|cx| AppState::new(init, cx));
         cx.update(crate::ui::theme::init);
         let window = cx.add_window(|window, cx| LibraryView::new(state.clone(), window, cx));
         let view = window.update(cx, |_, _, cx| cx.entity()).unwrap();
@@ -3514,26 +3547,19 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[gpui::test]
     fn grouped_search_keeps_speaker_position_and_exact_segment(cx: &mut gpui::TestAppContext) {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::{cell::RefCell, rc::Rc};
 
-        let (dir, _lib, state, window, view, ids) =
-            setup_library_test_with_cli(cx, &["Zephyr review", "Synthetic orbit"], "search-cli");
-        let executable = dir.path().join("search-cli");
-        let result = serde_json::json!({"results": [{
-            "meeting_id": ids[1], "snippet": "The **zephyr** draft",
-            "speaker_name": "Unknown (mic)", "speaker_display_name": "Voice 2 (mic)",
-            "start": 763, "segment_id": 12
-        }]});
-        std::fs::write(
-            &executable,
-            format!("#!/bin/sh\ncat > /dev/null\nprintf '%s' '{result}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_dir, _lib, state, window, view, ids) =
+            setup_library_test_with_fake_cli(cx, &["Zephyr review", "Synthetic orbit"], |ids| {
+                let result = serde_json::json!({"results": [{
+                    "meeting_id": ids[1], "snippet": "The **zephyr** draft",
+                    "speaker_name": "Unknown (mic)", "speaker_display_name": "Voice 2 (mic)",
+                    "start": 763, "segment_id": 12
+                }]});
+                move |_, _| crate::test_support::cli_result_json(result.clone())
+            });
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         type_search(&mut visual, window, &view, "zephyr");
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -4075,14 +4101,22 @@ mod tests {
     /// WRT-04: what the view renders for failed transcript searches never
     /// holds the CLI's code, a private path from its message or a system
     /// error number, whatever the code (a refusal, the CLI's `io`).
-    #[cfg(unix)]
     #[gpui::test]
     fn rendered_failures_never_show_a_code_or_a_path(cx: &mut gpui::TestAppContext) {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::{Arc, Mutex};
 
         const CODE: &str = "zz_synthetic_code_7f3";
-        let (dir, _lib, _state, window, view, _) =
-            setup_library_test_with_cli(cx, &["Zephyr roadmap"], "search-cli");
+        let answer_slot = Arc::new(Mutex::new(String::new()));
+        let answer_for_cli = Arc::clone(&answer_slot);
+        let (_dir, _lib, _state, window, view, _) =
+            setup_library_test_with_fake_cli(cx, &["Zephyr roadmap"], |_| {
+                move |_, _| {
+                    crate::test_support::cli_result_raw(
+                        1,
+                        answer_for_cli.lock().unwrap().as_bytes(),
+                    )
+                }
+            });
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         for (query, answer, cause) in [
             (
@@ -4097,13 +4131,7 @@ mod tests {
                 "BroScribe couldn't read or write a file.",
             ),
         ] {
-            let cli = dir.path().join("search-cli");
-            std::fs::write(
-                &cli,
-                format!("#!/bin/sh\ncat > /dev/null\nprintf '%s' '{answer}'\nexit 1\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            *answer_slot.lock().unwrap() = answer;
             type_search(&mut vcx, window, &view, query);
             vcx.run_until_parked();
             vcx.refresh().unwrap();
@@ -4129,56 +4157,66 @@ mod tests {
 
     /// A transcript page that fails during Load more: the meetings stay,
     /// the line says so, and Try again reads the failed page, not the first.
-    #[cfg(unix)]
     #[gpui::test]
     fn try_again_after_a_failed_load_more_reads_the_failed_transcript_page(
         cx: &mut gpui::TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
 
-        let (dir, _lib, state, window, view, ids) = setup_library_test_with_cli(
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fail = Arc::new(AtomicBool::new(true));
+        let log_for_cli = Arc::clone(&log);
+        let fail_for_cli = Arc::clone(&fail);
+        let (_dir, _lib, state, window, view, ids) = setup_library_test_with_fake_cli(
             cx,
             &["Zephyr roadmap", "Weekly sync", "Planning"],
-            "search-cli",
+            move |ids| {
+                let (weekly, planning) = (ids[1].to_string(), ids[2].to_string());
+                // Page 1 finds the weekly sync, pages 2-5 nothing, so a load stops
+                // before page 6; page 6 fails while `fail` is set, and then finds
+                // the planning meeting. Its message is empty.
+                let page = |results: &str, next: Option<&str>| {
+                    let next = next
+                        .map(|c| format!(r#","next_cursor":"{c}""#))
+                        .unwrap_or_default();
+                    format!(
+                        r#"{{"results":[{results}],"revision":{{"instance":"x","revision":1}}{next}}}"#
+                    )
+                };
+                let hit = |id: &str| format!(r#"{{"meeting_id":"{id}","snippet":"**zephyr**"}}"#);
+                let p1 = page(&hit(&weekly), Some("c2"));
+                let p6 = page(&hit(&planning), None);
+                let empty_pages: Vec<(String, String)> = (2..=5)
+                    .map(|n| {
+                        (
+                            format!("--cursor c{n}"),
+                            page("", Some(&format!("c{}", n + 1))),
+                        )
+                    })
+                    .collect();
+                move |req, _| {
+                    let joined = req.full_joined();
+                    log_for_cli.lock().unwrap().push(joined.clone());
+                    if joined.contains("--cursor c6") {
+                        if fail_for_cli.load(Ordering::SeqCst) {
+                            return crate::test_support::cli_result_raw(
+                                0,
+                                br#"{"error":{"code":"internal","message":""}}"#,
+                            );
+                        }
+                        return crate::test_support::cli_result_raw(0, p6.as_bytes());
+                    }
+                    for (cursor, body) in &empty_pages {
+                        if joined.contains(cursor) {
+                            return crate::test_support::cli_result_raw(0, body.as_bytes());
+                        }
+                    }
+                    crate::test_support::cli_result_raw(0, p1.as_bytes())
+                }
+            },
         );
         let (weekly, planning) = (ids[1].to_string(), ids[2].to_string());
-        // Page 1 finds the weekly sync, pages 2-5 nothing, so a load stops
-        // before page 6; page 6 fails while the `fail` marker exists, and
-        // then finds the planning meeting. Its message is empty.
-        let page = |results: &str, next: Option<&str>| {
-            let next = next
-                .map(|c| format!(r#","next_cursor":"{c}""#))
-                .unwrap_or_default();
-            format!(r#"{{"results":[{results}],"revision":{{"instance":"x","revision":1}}{next}}}"#)
-        };
-        let hit = |id: &str| format!(r#"{{"meeting_id":"{id}","snippet":"**zephyr**"}}"#);
-        let log = dir.path().join("search-args");
-        let fail = dir.path().join("fail");
-        let mut script = format!(
-            "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n",
-            log.display()
-        );
-        script.push_str(&format!(
-            "  *'--cursor c6'*) if [ -e '{}' ]; then printf '%s' '{}'; else printf '%s' '{}'; fi ;;\n",
-            fail.display(),
-            r#"{"error":{"code":"internal","message":""}}"#,
-            page(&hit(&planning), None),
-        ));
-        for n in 2..=5 {
-            let next = format!("c{}", n + 1);
-            script.push_str(&format!(
-                "  *'--cursor c{n}'*) printf '%s' '{}' ;;\n",
-                page("", Some(&next))
-            ));
-        }
-        script.push_str(&format!(
-            "  *) printf '%s' '{}' ;;\nesac\n",
-            page(&hit(&weekly), Some("c2"))
-        ));
-        let cli = dir.path().join("search-cli");
-        std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(&fail, b"").unwrap();
 
         let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
         vcx.refresh().unwrap();
@@ -4211,15 +4249,15 @@ mod tests {
             "Couldn't load more transcript matches. The search tool didn't answer."
         );
 
-        std::fs::remove_file(&fail).unwrap();
-        let calls = std::fs::read_to_string(&log).unwrap().lines().count();
+        fail.store(false, Ordering::SeqCst);
+        let calls = log.lock().unwrap().len();
         let retry = vcx.debug_bounds("library-transcript-retry").unwrap();
         vcx.simulate_click(retry.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         assert_eq!(listed(&mut vcx), [ids[0].to_string(), weekly, planning]);
         assert!(state.read_with(&vcx, |s, _| s.search().transcript_error().is_none()));
-        let log = std::fs::read_to_string(&log).unwrap();
-        let retried: Vec<&str> = log.lines().skip(calls).collect();
+        let log_entries = log.lock().unwrap();
+        let retried: Vec<&str> = log_entries.iter().skip(calls).map(String::as_str).collect();
         assert_eq!(retried.len(), 1, "{retried:?}");
         assert!(retried[0].contains("--cursor c6"), "{retried:?}");
     }

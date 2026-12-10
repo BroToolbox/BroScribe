@@ -6167,7 +6167,7 @@ mod tests {
         let audio = due_recording(&lib, &m.id);
         let unrelated = MeetingId::random();
         let unrelated_audio = due_recording(&lib, &unrelated);
-        let cli = crate::test_support::runner(retention_cli(dir.path()), lib.root().into());
+        let cli = crate::test_support::fake_runner(lib.root().into(), retention_cli(dir.path()));
         let fence = SpeakerFence::of(&m);
         reject_proposal(&lib, &m.id, sid(1), &person.id, MODEL, None, &fence, &cli).unwrap();
         assert_retention_skips_newer_transcript(dir.path(), &lib, &m.id, &audio);
@@ -6494,31 +6494,29 @@ mod tests {
         assert_eq!(line_fingerprints(&m, &[0, 99]), None);
     }
 
-    /// A synthetic `broscribe`: argv to `args.log`, stdin to `stdin.log` (one
-    /// line per call), then prints `reply.json`. It writes nothing: tests
+    /// An in-process fake `broscribe`: argv to `args.log`, stdin to `stdin.log`
+    /// (one line per call), then reads `reply.json`. It writes nothing: tests
     /// apply the real command's effect themselves where they need it.
-    pub(super) fn synthetic_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
-        let d = dir.display();
-        let stdin_log = ps_path(&dir.join("stdin.log"));
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "case \"$*\" in *'providers list'*) \
-                   if test -f '{d}/reply.json' && grep -q '\"providers\"' '{d}/reply.json'; then cat '{d}/reply.json'; \
-                   else printf '%s\\n' '{{\"providers\":[]}}'; fi; exit 0;; esac\n\
-                 printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 cat >> '{d}/stdin.log'\nprintf '\\n' >> '{d}/stdin.log'\n\
-                 cat '{d}/reply.json'\n"
-            ),
-            &format!(
-                "if($all -clike '*providers list*'){{if((fx_exists {reply}) -and (([IO.File]::ReadAllText({reply})).Contains({providers}))){{fx_cat {reply}}}else{{fx_print {empty_providers}}};exit 0}};fx_log_args {};fx_append_stdin {stdin_log};fx_append {stdin_log} ([string][char]10);fx_cat {reply}",
-                ps_path(&dir.join("args.log")),
-                reply = ps_path(&dir.join("reply.json")),
-                providers = ps_str(r#""providers""#),
-                empty_providers = ps_str(r#"{"providers":[]}"#),
-            ),
-        )
+    pub(super) fn fake_cli(dir: &Path) -> impl crate::test_support::FakeCliFn {
+        let dir = dir.to_path_buf();
+        move |req, _| {
+            let full = req.full_joined();
+            if full.contains("providers list") {
+                if let Ok(bytes) = std::fs::read(dir.join("reply.json"))
+                    && String::from_utf8_lossy(&bytes).contains("\"providers\"")
+                {
+                    return crate::test_support::cli_result_raw(0, &bytes);
+                }
+                return Ok(json!({"providers": []}));
+            }
+            crate::test_support::append_log_line(&dir.join("args.log"), &full);
+            crate::test_support::append_log_bytes(
+                &dir.join("stdin.log"),
+                req.stdin.unwrap_or_default(),
+            );
+            let bytes = std::fs::read(dir.join("reply.json")).unwrap_or_default();
+            crate::test_support::cli_result_raw(0, &bytes)
+        }
     }
 
     pub(super) fn reply(dir: &Path, value: serde_json::Value) {
@@ -6567,8 +6565,8 @@ mod tests {
         (argv, stdin)
     }
 
-    /// Opens the meeting after `edit` changed it on disk (index rebuilt), on
-    /// the Transcript tab, with [`synthetic_cli`].
+    /// Opens the meeting after `edit` changed it on disk (index built once),
+    /// on the Transcript tab, with [`fake_cli`].
     pub(super) fn open_edited(
         cx: &mut TestAppContext,
         edit: impl FnOnce(&mut Meeting, &Synthetic),
@@ -6580,15 +6578,8 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
-        lib.write(|tx| {
-            let mut m = tx.library().load_meeting(&s.meeting)?;
-            edit(&mut m, &s);
-            tx.save_meeting(&m)?;
-            broscribe_core::index::Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (app, lib, s) =
+            fixtures::state_with_fake_cli_and_edit(cx, dir.path(), edit, fake_cli(dir.path()));
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
         let window = cx.add_window({
@@ -6990,15 +6981,8 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
-        lib.write(|tx| {
-            let mut m = tx.library().load_meeting(&s.meeting)?;
-            edit(&mut m, &s);
-            tx.save_meeting(&m)?;
-            broscribe_core::index::Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (app, lib, s) =
+            fixtures::state_with_fake_cli_and_edit(cx, dir.path(), edit, fake_cli(dir.path()));
         let id = s.meeting.clone();
         app.update(cx, |st, cx| st.open_meeting(id.clone(), cx));
         let (view, visual) = crate::ui::kit::root_window(cx, 1440., 900., {
@@ -7027,15 +7011,8 @@ mod tests {
         tempfile::TempDir,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
-        lib.write(|tx| {
-            let mut m = tx.library().load_meeting(&s.meeting)?;
-            edit(&mut m, &s);
-            tx.save_meeting(&m)?;
-            broscribe_core::index::Index::rebuild(tx)?;
-            Ok(())
-        })
-        .unwrap();
+        let (app, _lib, s) =
+            fixtures::state_with_fake_cli_and_edit(cx, dir.path(), edit, fake_cli(dir.path()));
         app.update(cx, |st, cx| {
             let mut config = st.config().clone();
             config
@@ -8530,28 +8507,32 @@ mod tests {
     }
 
     /// A synthetic `broscribe` listing one usable provider and no models.
-    pub(super) fn listing_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_str, write_cli};
-        let providers = r#"{"providers":[{"id":"agent-a","name":"Synthetic Agent","purpose":"llm","runtime":"agent-cli","enabled":true,"consented":true,"provider_confirmation":"synthetic-agent-grant"}]}"#;
-        let models = r#"{"provider":"agent-a","source":"none","models":[]}"#;
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "case \"$4 $5\" in\n\
-                 'providers list') printf '{providers}' ;;\n\
-                 'providers models') printf '{models}' ;;\n\
-                 *) printf '{{}}' ;;\n\
-                 esac\n"
-            ),
-            &format!(
-                "$w=fx_words 4,5;\
-                 if($w -ceq 'providers list'){{fx_print {}}}\
-                 elseif($w -ceq 'providers models'){{fx_print {}}}\
-                 else{{fx_print '{{}}'}}",
-                ps_str(providers),
-                ps_str(models),
-            ),
-        )
+    pub(super) fn listing_cli() -> impl crate::test_support::FakeCliFn {
+        |req, _| {
+            let words = req.words();
+            match (
+                words.first().map(AsRef::as_ref),
+                words.get(1).map(AsRef::as_ref),
+            ) {
+                (Some("providers"), Some("list")) => Ok(json!({
+                    "providers": [{
+                        "id": "agent-a",
+                        "name": "Synthetic Agent",
+                        "purpose": "llm",
+                        "runtime": "agent-cli",
+                        "enabled": true,
+                        "consented": true,
+                        "provider_confirmation": "synthetic-agent-grant",
+                    }]
+                })),
+                (Some("providers"), Some("models")) => Ok(json!({
+                    "provider": "agent-a",
+                    "source": "none",
+                    "models": [],
+                })),
+                _ => Ok(json!({})),
+            }
+        }
     }
 
     /// The seeded meeting with ~60 decisions and a ~200-line `meeting-notes`
@@ -8560,7 +8541,7 @@ mod tests {
         cx: &mut TestAppContext,
         dir: &Path,
     ) -> (Entity<MeetingView>, gpui::AnyWindowHandle) {
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir, listing_cli(dir));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir, listing_cli());
         let mut m = lib.load_meeting(&s.meeting).unwrap();
         let decisions: Vec<serde_json::Value> = (0..60)
             .map(|i| json!({"id": format!("d{i}"), "text": format!("Synthetic decision {i}"), "at_s": i as f64}))
@@ -8639,7 +8620,7 @@ mod tests {
     #[gpui::test]
     fn a_library_match_selects_and_scrolls_to_its_segment(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, fixture) = fixtures::state_with_cli(cx, dir.path(), listing_cli(dir.path()));
+        let (app, lib, fixture) = fixtures::state_with_fake_cli(cx, dir.path(), listing_cli());
         let mut meeting = lib.load_meeting(&fixture.meeting).unwrap();
         meeting.segments = (0..60)
             .map(|id| Segment {
@@ -11455,10 +11436,10 @@ mod lane_tests {
     #[gpui::test]
     fn export_modal_cancel_and_success_restore_the_export_opener(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, _, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         fixture::reply(dir.path(), json!({ "sections":["transcript"] }));
         app.update(cx, |state, cx| state.open_meeting(synthetic.meeting, cx));
@@ -11515,10 +11496,10 @@ mod lane_tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let mut saved = lib.load_meeting(&synthetic.meeting).unwrap();
         fixture::with_recording(&mut saved, &synthetic);
@@ -11603,10 +11584,10 @@ mod lane_tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let mut older = lib.load_meeting(&synthetic.meeting).unwrap();
         older.id = MeetingId::random();
@@ -11766,10 +11747,10 @@ mod lane_tests {
     fn meeting_sections_markers_and_idle_position_restore_for_the_session(cx: &mut TestAppContext) {
         use broscribe_core::schema::{Bookmark, Note};
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::listing_cli(dir.path()),
+            fixture::listing_cli(),
         );
         let mut meeting = lib.load_meeting(&synthetic.meeting).unwrap();
         meeting.bookmarks = vec![Bookmark {

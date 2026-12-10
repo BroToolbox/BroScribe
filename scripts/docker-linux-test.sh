@@ -4,20 +4,22 @@
 #
 #   scripts/docker-linux-test.sh                 build + test the workspace
 #   scripts/docker-linux-test.sh --amd64          Ubuntu 24.04 x64 baseline
-#   scripts/docker-linux-test.sh -p broscribe-platform-linux   only these packages
+#   scripts/docker-linux-test.sh -p broscribe-platform-linux   package selectors only
 #
 # Steps: install the native build dependencies and fetch/verify the
 # selected sherpa-onnx libraries as root, then drop to an unprivileged
 # user (the checkout owner's UID) for the rest so permission-based tests are enforced:
 # reject Metal in the workspace feature tree (except wgpu's own inert
-# "metal" feature, below), then warning-free Clippy, `cargo build
-# --all-targets`, `cargo test` and the third-party licence inventory.
-# Linux builds the portable CPU baseline.
+# "metal" feature, below), then warning-free Clippy, `cargo test` (which builds
+# and links workspace tests and examples with lld), a `broscribe-app` binary
+# link check (whenever `broscribe-app` is selected), and the third-party licence
+# inventory (full workspace). Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
 # parallel rustc/link jobs so the final links fit Docker Desktop's memory.
-# CARGO_PROFILE_DEV_DEBUG, when set, reaches the container unchanged.
+# CARGO_PROFILE_DEV_DEBUG, BROSCRIBE_PROPTEST_LONG and BROSCRIBE_SCALE_MEETINGS,
+# when set, reach the container unchanged.
 set -euo pipefail
 
 # rust:1.100.0-trixie (multi-arch index), verified from Docker Hub on 2026-11-16.
@@ -27,6 +29,7 @@ IMAGE="docker.io/library/rust:1.100.0-trixie@sha256:e19840879045c951c905d0eaa988
 PLATFORM="linux/arm64"
 ARCHIVE_TARGET="linux-aarch64"
 TRIPLE="aarch64-unknown-linux-gnu"
+TRIPLE_UPPER="AARCH64_UNKNOWN_LINUX_GNU"
 VOLUME_NAME=broscribe-linux
 ubuntu_baseline=false
 if [[ "${1:-}" == --amd64 ]]; then
@@ -34,6 +37,7 @@ if [[ "${1:-}" == --amd64 ]]; then
   PLATFORM="linux/amd64"
   ARCHIVE_TARGET="linux-x64"
   TRIPLE="x86_64-unknown-linux-gnu"
+  TRIPLE_UPPER="X86_64_UNKNOWN_LINUX_GNU"
   VOLUME_NAME=broscribe-linux-x64
   ubuntu_baseline=true
 fi
@@ -63,6 +67,13 @@ fi
 full_workspace=false
 if [[ $# -gt 0 ]]; then
   packages="$(printf '%q ' "$@")"
+  for arg in "$@"; do
+    case "$arg" in
+      --workspace|--all)
+        full_workspace=true
+        ;;
+    esac
+  done
 else
   packages="--workspace"
   full_workspace=true
@@ -79,13 +90,22 @@ export DEBIAN_FRONTEND=noninteractive
 printf 'force-unsafe-io\n' >/etc/dpkg/dpkg.cfg.d/broscribe-unsafe-io
 printf '%s\n' 'path-exclude=/usr/share/doc/*' 'path-exclude=/usr/share/man/*' \
   'path-exclude=/usr/share/locale/*' >/etc/dpkg/dpkg.cfg.d/broscribe-no-docs
+printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\n' >/etc/apt/apt.conf.d/80-broscribe-retries
 echo "installing the native build packages"
-apt-get update -qq
-apt-get install -y -qq --no-install-recommends \
-  libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang pkg-config cmake \
-  libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-  libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev \
-  build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
+for attempt in 1 2 3; do
+  if apt-get -o APT::Update::Error-Mode=any update -qq && (
+    apt-get install -y -qq --no-install-recommends \
+      libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake \
+      libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+      libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev \
+      build-essential git bzip2 ca-certificates curl ffmpeg python3 >/dev/null
+  ); then
+    break
+  fi
+  [[ "\$attempt" -lt 3 ]] || exit 1
+  rm -rf /var/lib/apt/lists/*
+  sleep \$((attempt * 5))
+done
 echo "native build packages installed"
 cd /src
 rustup component add clippy --toolchain "$IMAGE_TOOLCHAIN"
@@ -102,6 +122,7 @@ rm -f /usr/local/cargo/.package-cache /usr/local/cargo/.package-cache-mutate
 chown -R broscribe:broscribe /target /usr/local/cargo/registry
 export SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET
 export CARGO_TARGET_DIR=/target
+export CARGO_TARGET_${TRIPLE_UPPER}_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 exec setpriv --reuid=broscribe --regid=broscribe --init-groups \
   env HOME=/home/broscribe USER=broscribe LOGNAME=broscribe \
   bash -euo pipefail -s <<'USER_EOF'
@@ -118,8 +139,13 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
   exit 1
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
-cargo build --locked --all-targets ${packages}
 cargo test --locked --no-fail-fast ${packages}
+selected_packages="\$(cargo tree --locked --depth 0 ${packages})"
+if grep -E '^broscribe-app v' >/dev/null <<<"\$selected_packages"; then
+  # broscribe-app sets test = false on its bin and has no integration tests, so
+  # cargo test alone does not link the shipping GUI executable.
+  cargo build --locked -p broscribe-app --bin broscribe-app
+fi
 if $full_workspace; then
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
@@ -131,6 +157,9 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
   -e CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
   -e CARGO_PROFILE_DEV_DEBUG \
+  -e CARGO_TERM_COLOR \
+  -e BROSCRIBE_PROPTEST_LONG \
+  -e BROSCRIBE_SCALE_MEETINGS \
   -v "${root}:/src" \
   -v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry" \
   -v "${VOLUME_NAME}-target:/target" \

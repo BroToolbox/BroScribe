@@ -23,8 +23,141 @@ defaults:
     shell: bash
 
 jobs:
+  preflight:
+    name: Preflight supply-chain, release identity and formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      build_number: ${{ steps.identity.outputs.build_number }}
+    env:
+      BUILD_NUMBER_BASE: ${{ vars.BROSCRIBE_BUILD_NUMBER_BASE || '300000000' }}
+    steps:
+      - name: Check out the exact release commit
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: Check release identity, changelog and monotonic build number
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          releases_json="$RUNNER_TEMP/existing-releases.json"
+          command -v gh >/dev/null 2>&1 || { echo "gh CLI is required for release history checks." >&2; exit 1; }
+          for attempt in 1 2 3; do
+            if gh api --paginate --slurp "repos/$GH_REPO/releases" > "$releases_json"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 3))
+          done
+          python3 - "$releases_json" <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          import tomllib
+
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Release version must be MAJOR.MINOR.PATCH.")
+          is_tag = os.environ["GITHUB_REF_TYPE"] == "tag"
+          if is_tag and os.environ["GITHUB_REF_NAME"] != "v" + version:
+              raise SystemExit("Release tag must match the workspace version.")
+          build = int(os.environ["BUILD_NUMBER_BASE"]) + int(os.environ["GITHUB_RUN_NUMBER"])
+          if not 1 <= build <= 999999999:
+              raise SystemExit("Build number must be between 1 and 999999999.")
+
+          # On tag pushes, require a populated CHANGELOG.md section for this version.
+          if is_tag:
+              changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)"
+              match = re.search(pattern, changelog)
+              if not match or not match.group(1).strip():
+                  raise SystemExit(f"CHANGELOG.md has no non-empty ## [{version}] section.")
+
+          # Ensure the derived build number strictly exceeds every published release's build.
+          pages = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
+          asset_re = re.compile(r"^BroScribe-\d+\.\d+\.\d+-(\d+)-")
+          highest = 0
+          for rel in releases:
+              if rel.get("draft"):
+                  continue
+              if is_tag and rel.get("tag_name") == "v" + version:
+                  raise SystemExit(f"Published release v{version} already exists.")
+              for asset in rel.get("assets", []):
+                  m = asset_re.match(asset.get("name", ""))
+                  if m:
+                      highest = max(highest, int(m.group(1)))
+          if build <= highest:
+              raise SystemExit(
+                  f"Build number {build} does not exceed the highest published build {highest}; "
+                  "raise repository variable BROSCRIBE_BUILD_NUMBER_BASE."
+              )
+          print(f"version={version}")
+          print(f"build_number={build}")
+          PY
+
+      - name: Repository privacy and secret hygiene
+        run: python3 scripts/check-repo-hygiene.py
+
+      - name: ShellCheck on shipping and CI scripts
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null || { echo "shellcheck is required" >&2; exit 1; }
+          shellcheck -x -P SCRIPTDIR scripts/*.sh packaging/linux/*.sh third_party/sherpa-onnx/*.sh
+
+      - name: Shipping-script unit tests (offline fixtures)
+        run: python3 -m unittest discover -s scripts/tests
+
+      - name: Lock-file publish age, yanked versions, checksums and sources
+        run: python3 scripts/check-publish-age.py Cargo.lock
+
+      - name: Install the pinned Rust toolchain and check formatting
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          [[ "$channel" == "$RUST_TOOLCHAIN" ]]
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
+          cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          cargo fmt --all --check
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: preflight
+    environment: ${{ (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') || github.ref == 'refs/heads/main') && 'release-signing' || '' }}
     permissions:
       contents: read
     strategy:
@@ -35,8 +168,8 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
             sherpa: osx-arm64
-            # Build and tests, then two notarizations (app, disk image) of at
-            # most BROSCRIBE_NOTARY_TIMEOUT plus upload grace each.
+            # Build, unsigned DMG test, then two notarizations (app, disk image)
+            # of at most BROSCRIBE_NOTARY_TIMEOUT plus upload grace each.
             timeout_minutes: 210
           - platform: linux-x86_64
             runner: ubuntu-24.04
@@ -58,8 +191,10 @@ jobs:
     env:
       RELEASE_TARGET: ${{ matrix.target }}
       SHERPA_TARGET: ${{ matrix.sherpa }}
-      BUILD_NUMBER_BASE: ${{ vars.BROSCRIBE_BUILD_NUMBER_BASE || '300000000' }}
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+      BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - name: Check out the exact release commit
         env:
@@ -71,48 +206,36 @@ jobs:
           git init --quiet .
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
-
-      - name: Check release identity
-        run: |
-          set -euo pipefail
-          python_runner=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python_runner=python; fi
-          "$python_runner" - <<'PY' >> "$GITHUB_ENV"
-          import os
-          from pathlib import Path
-          import re
-          import tomllib
-
-          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-              raise SystemExit("Release version must be MAJOR.MINOR.PATCH.")
-          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + version:
-              raise SystemExit("Release tag must match the workspace version.")
-          build = int(os.environ["BUILD_NUMBER_BASE"]) + int(os.environ["GITHUB_RUN_NUMBER"])
-          if not 1 <= build <= 999999999:
-              raise SystemExit("Build number must be between 1 and 999999999.")
-          print(f"BROSCRIBE_BUILD_NUMBER={build}")
-          print(f"RELEASE_VERSION={version}")
-          PY
 
       - name: Native Linux prerequisites
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang pkg-config cmake \
-            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
-            libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev libssl-dev bzip2 ca-certificates ffmpeg
-          # Dev/test builds keep line tables only, as in CI: full debug info for the
-          # workspace tests exhausted the arm64 runner. The release profile is unchanged.
-          echo 'CARGO_PROFILE_DEV_DEBUG=line-tables-only' >> "$GITHUB_ENV"
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
+              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
+                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep $((attempt * 5))
+          done
+          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
 
       - name: Native Windows prerequisites
         if: runner.os == 'Windows'
@@ -139,6 +262,20 @@ jobs:
           if (!$vc) { throw 'MSVC tool path is missing.' }
           Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
           "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Expose Windows SDK x64 tools (rc.exe, mt.exe) on PATH for CMake+Ninja.
+          $sdkBin = ($variables | Where-Object { $_ -match '^WindowsSdkVerBinPath=' }) -replace '^WindowsSdkVerBinPath=', ''
+          if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'x64/rc.exe'))) {
+            Join-Path $sdkBin 'x64' | Add-Content $env:GITHUB_PATH
+          }
+          # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
+          # (faster parallel C++ compilation and avoids orphan vctip processes).
+          $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+          if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
+            $ninjaDir | Add-Content $env:GITHUB_PATH
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          } elseif (Get-Command ninja.exe -ErrorAction SilentlyContinue) {
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          }
           "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
           # Dev/test builds keep line tables only: readable backtraces, much smaller
           # objects and PDBs, faster MSVC links. The release profile is unchanged.
@@ -149,40 +286,41 @@ jobs:
           set -euo pipefail
           channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
           [[ "$channel" == "$RUST_TOOLCHAIN" ]]
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
           rustc -vV | grep -Fx "host: $RELEASE_TARGET"
           cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sysroot="$(cygpath -u "$(rustc --print sysroot)")"
+            rust_lld="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+            if [[ -f "$rust_lld" ]]; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$rust_lld")" >> "$GITHUB_ENV"
+            fi
+          fi
           command -v cmake
           third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
-
-      - name: Supply-chain and script gates
-        if: matrix.platform == 'macos-arm64'
-        run: |
-          set -euo pipefail
-          python3 scripts/check-publish-age.py Cargo.lock
-          python3 -m unittest discover -s scripts/tests
-
-      - name: Format, lint and test the native workspace
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            export PATH="$(cygpath -u "$BROSCRIBE_MSVC_BIN"):$PATH"
-            command -v cl.exe
-          fi
-          cargo fmt --all --check
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            features="$(cargo tree --locked --target "$RELEASE_TARGET" -e features)"
-            metal="$(grep -i 'feature "metal"' <<<"$features" | grep -Ev 'wgpu(-core)? feature "metal"' || :)"
-            [[ -z "$metal" ]] || { printf '%s\n' "$metal" >&2; exit 1; }
-          fi
-          scripts/build-target.sh "$RELEASE_TARGET" clippy --locked --workspace --all-targets -- -D warnings
-          scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace
-          git diff --exit-code -- Cargo.lock
+          # Pre-fetch all locked crates for this target (including workspace
+          # dev-dependencies) so offline `cargo metadata` in third-party-notices.py
+          # succeeds even though `build` runs in parallel with `verify`.
+          cargo fetch --locked --target "$RELEASE_TARGET"
 
       - name: Build unsigned macOS bundle
         if: runner.os == 'macOS'
-        run: scripts/bundle-macos.sh --build-unsigned
+        run: |
+          set -euo pipefail
+          scripts/bundle-macos.sh --build-unsigned
+          stem="BroScribe-$RELEASE_VERSION-$BROSCRIBE_BUILD_NUMBER-macos-arm64"
+          python3 scripts/third-party-notices.py --target "$RELEASE_TARGET" \
+            --native-lib-dir third_party/sherpa-onnx/lib-osx-arm64 \
+            --out-dir "$RUNNER_TEMP/broscribe-macos-notices" \
+            --sbom-spdx "$CARGO_TARGET_DIR/dist/sbom/$stem.spdx.json"
+          git diff --exit-code -- Cargo.lock
 
       - name: Check the disk image path with an unsigned test image
         if: runner.os == 'macOS'
@@ -220,7 +358,7 @@ jobs:
           umask 022
           stem="BroScribe-$RELEASE_VERSION-$BROSCRIBE_BUILD_NUMBER-macos-arm64"
           if [[ -z "$MACOS_CERTIFICATE_P12$MACOS_CERTIFICATE_PASSWORD$MACOS_SIGN_IDENTITY$NOTARY_API_KEY_P8$NOTARY_KEY_ID$NOTARY_ISSUER_ID" ]]; then
-            BROSCRIBE_SIGN_IDENTITY=- scripts/sign-macos.sh "$CARGO_TARGET_DIR/BroScribe.app"
+            BROSCRIBE_SIGN_IDENTITY=- scripts/sign-macos.sh --skip-pre-verify "$CARGO_TARGET_DIR/BroScribe.app"
             python3 scripts/package-macos-preview.py
             # A disk image exists only for a notarized build.
             shopt -s nullglob
@@ -268,12 +406,13 @@ jobs:
             rm -f -- "$work/release.p12" "$work/notary.p8"
             unset MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD NOTARY_API_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID password
             umask 022
-            BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY" scripts/sign-macos.sh "$CARGO_TARGET_DIR/BroScribe.app"
+            BROSCRIBE_EXPECTED_TEAM_ID=3CHB92P2NM BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY" \
+              scripts/sign-macos.sh --skip-pre-verify "$CARGO_TARGET_DIR/BroScribe.app"
             BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY" \
               BROSCRIBE_NOTARY_KEYCHAIN="$keychain" scripts/notarize-macos.sh BroScribeRelease
             python3 scripts/verify-macos-artifact.py "$CARGO_TARGET_DIR/dist/$stem.zip" \
               --provenance "$CARGO_TARGET_DIR/dist/$stem.provenance.json" \
-              --require-complete-licences --codesign --require-stapled
+              --require-complete-licences --strict-layout --codesign --require-stapled
             python3 scripts/verify-macos-artifact.py --dmg "$CARGO_TARGET_DIR/dist/$stem.dmg" \
               --compare-zip "$CARGO_TARGET_DIR/dist/$stem.zip" \
               --provenance "$CARGO_TARGET_DIR/dist/$stem.provenance.json" \
@@ -282,15 +421,31 @@ jobs:
           fi
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
+      - name: Upload sanitized macOS notarization logs on failure
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-notary-logs-macos-arm64
+          path: ${{ env.CARGO_TARGET_DIR }}/dist/notarization*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Build, package and verify Linux
         id: linux
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s scripts/tests -p test_desktop_artifacts.py
-          python3 scripts/package-desktop.py "$RELEASE_TARGET"
+          features="$(cargo tree --locked --target "$RELEASE_TARGET" -e features --workspace)"
+          if grep -E '"metal"|[ /]metal( |$)' <<<"$features" \
+            | grep -vE '── (wgpu|wgpu-core) feature "metal"( \(\*\))?$'; then
+            echo "error: a metal feature is enabled in the Linux release build" >&2
+            exit 1
+          fi
           stem="BroScribe-$RELEASE_VERSION-$BROSCRIBE_BUILD_NUMBER-linux-$(uname -m)"
-          python3 scripts/verify-desktop-artifact.py "$CARGO_TARGET_DIR/dist/$stem.tar.gz"
+          python3 scripts/package-desktop.py "$RELEASE_TARGET" --max-glibc 2.39 \
+            --sbom-out "$CARGO_TARGET_DIR/dist/sbom/$stem.spdx.json"
+          python3 scripts/verify-desktop-artifact.py "$CARGO_TARGET_DIR/dist/$stem.tar.gz" --max-glibc 2.39
+          git diff --exit-code -- Cargo.lock
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
       - name: Build Windows MSVC release executables
@@ -299,6 +454,7 @@ jobs:
           set -euo pipefail
           export PATH="$(cygpath -u "$BROSCRIBE_MSVC_BIN"):$PATH"
           python scripts/package-desktop.py "$RELEASE_TARGET" --build-only
+          git diff --exit-code -- Cargo.lock
 
       - name: Optionally sign Windows executables
         id: windows_sign
@@ -310,7 +466,9 @@ jobs:
           WINDOWS_TIMESTAMP_SERVER: ${{ vars.WINDOWS_TIMESTAMP_SERVER }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $signingJson = Join-Path $env:RUNNER_TEMP 'windows-signing.json'
           if (!$env:WINDOWS_CERTIFICATE_PFX -and !$env:WINDOWS_CERTIFICATE_PASSWORD) {
+            @{ status = 'unsigned' } | ConvertTo-Json -Compress | Set-Content -Encoding utf8 $signingJson
             'status=unsigned' | Add-Content $env:GITHUB_OUTPUT
             exit 0
           }
@@ -334,11 +492,28 @@ jobs:
             }
             foreach ($name in @('broscribe-app', 'broscribe', 'broscribed', 'broscribe-worker', 'broscribe-update-runner')) {
               $path = Join-Path $release "$name.exe"
-              $signed = Set-AuthenticodeSignature -FilePath $path -Certificate $certificate -HashAlgorithm SHA256 @timestamp
-              if ($signed.Status -ne 'Valid' -or ($timestamp.Count -and !$signed.TimeStamperCertificate)) {
-                throw "Authenticode signature or requested timestamp failed verification for $name."
+              $signed = $null
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $signed = Set-AuthenticodeSignature -FilePath $path -Certificate $certificate -HashAlgorithm SHA256 @timestamp
+                if ($signed.Status -ne 'Valid' -or ($timestamp.Count -and !$signed.TimeStamperCertificate)) {
+                  if ($attempt -eq 3) {
+                    throw "Authenticode signature or requested timestamp failed verification for $name."
+                  }
+                  Start-Sleep -Seconds ($attempt * 5)
+                  continue
+                }
+                break
               }
             }
+            $meta = @{
+              status = $status
+              thumbprint = $certificate.Thumbprint
+              subject = $certificate.Subject
+            }
+            if ($env:WINDOWS_TIMESTAMP_SERVER) {
+              $meta.timestamp_server = $env:WINDOWS_TIMESTAMP_SERVER
+            }
+            $meta | ConvertTo-Json -Compress | Set-Content -Encoding utf8 $signingJson
             "status=$status" | Add-Content $env:GITHUB_OUTPUT
           } finally {
             if ($certificate) {
@@ -353,8 +528,10 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$(cygpath -u "$BROSCRIBE_MSVC_BIN"):$PATH"
-          python scripts/package-desktop.py "$RELEASE_TARGET" --package-only
           stem="BroScribe-$RELEASE_VERSION-$BROSCRIBE_BUILD_NUMBER-windows-x64"
+          python scripts/package-desktop.py "$RELEASE_TARGET" --package-only \
+            --signing-json "$RUNNER_TEMP/windows-signing.json" \
+            --sbom-out "$CARGO_TARGET_DIR/dist/sbom/$stem.spdx.json"
           python scripts/verify-desktop-artifact.py "$CARGO_TARGET_DIR/dist/$stem.zip"
           echo "stem=$stem" >> "$GITHUB_OUTPUT"
 
@@ -366,13 +543,60 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  draft:
-    name: Create draft GitHub Release
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: build
-    runs-on: macos-15
+      - name: Upload workflow debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-symbols-${{ matrix.platform }}
+          path: ${{ env.CARGO_TARGET_DIR }}/dist/symbols/*.zip
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+
+      - name: Upload workflow SPDX SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-sbom-${{ matrix.platform }}
+          path: ${{ env.CARGO_TARGET_DIR }}/dist/sbom/*.spdx.json
+          if-no-files-found: error
+          retention-days: 90
+
+  verify:
+    name: Verify ${{ matrix.platform }} (clippy, tests)
+    needs: preflight
     permissions:
-      contents: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            sherpa: osx-arm64
+            timeout_minutes: 120
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            sherpa: linux-x64
+            timeout_minutes: 120
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            sherpa: linux-aarch64
+            timeout_minutes: 120
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            sherpa: win-x64
+            timeout_minutes: 120
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      SHERPA_TARGET: ${{ matrix.sherpa }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - name: Check out the exact release commit
         env:
@@ -384,33 +608,253 @@ jobs:
           git init --quiet .
           git config core.autocrlf false
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-            git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
           git checkout --quiet --detach FETCH_HEAD
           git log -1 --format='checked out %H'
 
-      - name: Download verified packages
+      - name: Native Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any update \
+              && sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends \
+                libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev clang lld pkg-config cmake ninja-build \
+                libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev \
+                libfontconfig-dev libfreetype-dev libvulkan-dev libzstd-dev bzip2 ca-certificates ffmpeg; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sudo rm -rf /var/lib/apt/lists/*
+            sleep $((attempt * 5))
+          done
+          echo 'CMAKE_GENERATOR=Ninja' >> "$GITHUB_ENV"
+
+      - name: Cleanup matcher (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell.exe -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
+
+      - name: Cleanup matcher (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File crates/broscribe-platform-windows/tests/cleanup-matcher.Tests.ps1
+
+      - name: Native Windows prerequisites
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools are required.' }
+          $env:BROSCRIBE_VSDEVCMD = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          Push-Location $env:RUNNER_TEMP
+          try {
+            @('call "%BROSCRIBE_VSDEVCMD%" -no_logo -host_arch=x64 -arch=x64 >nul',
+              'if errorlevel 1 exit /b 1', 'set') | Set-Content -Encoding ascii broscribe-msvc.cmd
+            $variables = & cmd.exe /d /c broscribe-msvc.cmd
+            if ($LASTEXITCODE -ne 0) { throw 'Visual Studio environment setup failed.' }
+          } finally {
+            Remove-Item -Force broscribe-msvc.cmd -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+          $allowed = '^(INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCINSTALLDIR|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|WindowsSdkBinPath|WindowsSdkVerBinPath|UniversalCRTSdkDir|UCRTVersion)='
+          $variables | Where-Object { $_ -match $allowed } | Add-Content $env:GITHUB_ENV
+          $vc = ($variables | Where-Object { $_ -match '^VCToolsInstallDir=' }) -replace '^VCToolsInstallDir=', ''
+          if (!$vc) { throw 'MSVC tool path is missing.' }
+          Join-Path $vc 'bin/Hostx64/x64' | Add-Content $env:GITHUB_PATH
+          "BROSCRIBE_MSVC_BIN=$(Join-Path $vc 'bin/Hostx64/x64')" | Add-Content $env:GITHUB_ENV
+          # Expose Windows SDK x64 tools (rc.exe, mt.exe) on PATH for CMake+Ninja.
+          $sdkBin = ($variables | Where-Object { $_ -match '^WindowsSdkVerBinPath=' }) -replace '^WindowsSdkVerBinPath=', ''
+          if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'x64/rc.exe'))) {
+            Join-Path $sdkBin 'x64' | Add-Content $env:GITHUB_PATH
+          }
+          # Use Visual Studio's bundled Ninja for whisper.cpp instead of MSBuild
+          # (faster parallel C++ compilation and avoids orphan vctip processes).
+          $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+          if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {
+            $ninjaDir | Add-Content $env:GITHUB_PATH
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          } elseif (Get-Command ninja.exe -ErrorAction SilentlyContinue) {
+            'CMAKE_GENERATOR=Ninja' | Add-Content $env:GITHUB_ENV
+          }
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'bs')" | Add-Content $env:GITHUB_ENV
+          # Dev/test builds keep line tables only: readable backtraces, much smaller
+          # objects and PDBs, faster MSVC links. The release profile is unchanged.
+          'CARGO_PROFILE_DEV_DEBUG=line-tables-only' | Add-Content $env:GITHUB_ENV
+
+      - name: Install the pinned native toolchain and verify inputs
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          [[ "$channel" == "$RUST_TOOLCHAIN" ]]
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
+          rustc -vV | grep -Fx "host: $RELEASE_TARGET"
+          cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sysroot="$(cygpath -u "$(rustc --print sysroot)")"
+            rust_lld="$sysroot/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
+            if [[ -f "$rust_lld" ]]; then
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$(cygpath -w "$rust_lld")" >> "$GITHUB_ENV"
+            fi
+          fi
+          command -v cmake
+          third_party/sherpa-onnx/fetch.sh --target "$SHERPA_TARGET"
+
+      - name: Lint and test the native workspace
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export PATH="$(cygpath -u "$BROSCRIBE_MSVC_BIN"):$PATH"
+            command -v cl.exe
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            target_upper="$(tr '[:lower:]-' '[:upper:]_' <<<"$RELEASE_TARGET")"
+            export "CARGO_TARGET_${target_upper}_RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+            features="$(cargo tree --locked --target "$RELEASE_TARGET" -e features --workspace)"
+            if grep -E '"metal"|[ /]metal( |$)' <<<"$features" \
+              | grep -vE '── (wgpu|wgpu-core) feature "metal"( \(\*\))?$'; then
+              echo "error: a metal feature is enabled in the Linux build" >&2
+              exit 1
+            fi
+          fi
+          scripts/build-target.sh "$RELEASE_TARGET" clippy --locked --workspace --all-targets -- -D warnings
+          shipped="$(cargo tree --locked --offline --target "$RELEASE_TARGET" --edges normal -e features \
+            -p broscribe-app -p broscribe-cli -p broscribed -p broscribe-worker -p broscribe-update-runner)"
+          if grep -E 'feature "(test-no-fsync|test-support)"' <<<"$shipped"; then
+            echo "error: shipping dependency graph activates a dev-only test feature" >&2
+            exit 1
+          fi
+          scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --no-fail-fast
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            scripts/build-target.sh "$RELEASE_TARGET" test --locked --workspace --lib native_renderer_paints_the_menu_separator -- --ignored
+          fi
+          git diff --exit-code -- Cargo.lock
+
+  draft:
+    name: Create draft GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [preflight, build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: update-signing
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out the exact release commit
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: Build update signer from the reviewed checkout
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          [[ "$channel" == "$RUST_TOOLCHAIN" ]]
+          for attempt in 1 2 3; do
+            if rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          rustc --version | grep -F "rustc ${RUST_TOOLCHAIN} "
+          cargo --version | grep -F "cargo ${RUST_TOOLCHAIN} "
+          cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign
+          install -m 700 target/release/broscribe-update-sign "$RUNNER_TEMP/broscribe-update-sign"
+          git diff --exit-code -- Cargo.lock
+
+      - name: Download verified macOS package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          path: artifacts
+          pattern: macos-arm64-*
+          path: downloads
+
+      - name: Download verified Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: linux-*
+          path: downloads
+
+      - name: Download verified Windows package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: windows-x64-*
+          path: downloads
 
       - name: Build the combined update manifest
+        env:
+          BROSCRIBE_BUILD_NUMBER: ${{ needs.preflight.outputs.build_number }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          mkdir -p artifacts
+          for folder in downloads/macos-arm64-* downloads/linux-x86_64 downloads/linux-aarch64 downloads/windows-x64-*; do
+            mv "$folder" artifacts/
+          done
           assets=(artifacts/*/*)
           # Exactly one release's assets by name: four packages with two
           # sidecars each, and the DMG pair only for a notarized macOS build.
           python3 scripts/release-metadata.py assets --tag "$GITHUB_REF_NAME" "${assets[@]}"
-          python3 scripts/release-metadata.py manifest --packages artifacts --tag "$GITHUB_REF_NAME" \
+          python3 - "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/changelog-notes.md" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          version, out_path = sys.argv[1], Path(sys.argv[2])
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)", changelog)
+          notes = match.group(1).strip() if match else ""
+          out_path.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
+          PY
+          manifest_args=(
+            --packages artifacts
+            --tag "$GITHUB_REF_NAME"
+            --expected-commit "$GITHUB_SHA"
+            --expected-build "$BROSCRIBE_BUILD_NUMBER"
+            --expected-cargo-lock Cargo.lock
             --out "$RUNNER_TEMP/broscribe-manifest.json"
-          macos_zip=(artifacts/macos-arm64-*/*.zip)
-          [[ "${#macos_zip[@]}" == 1 ]]
-          # Use the CLI from the already verified native build.
-          unzip -p "${macos_zip[0]}" BroScribe.app/Contents/MacOS/broscribe > "$RUNNER_TEMP/broscribe-release-cli"
-          chmod 700 "$RUNNER_TEMP/broscribe-release-cli"
+          )
+          if [[ -s "$RUNNER_TEMP/changelog-notes.md" ]]; then
+            manifest_args+=(--release-notes-file "$RUNNER_TEMP/changelog-notes.md")
+          fi
+          python3 scripts/release-metadata.py manifest "${manifest_args[@]}"
 
       - name: Sign and verify the update envelope
         id: update
@@ -445,14 +889,21 @@ jobs:
               output.write(seed)
           PY
           unset UPDATE_SIGNING_KEY
-          export BROSCRIBE_DATA_DIR="$work/profile"
-          cli="$RUNNER_TEMP/broscribe-release-cli"
-          "$cli" update sign-manifest --key-file "$work/seed" --manifest-stdin \
+          signer="$RUNNER_TEMP/broscribe-update-sign"
+          "$signer" update sign-manifest --key-file "$work/seed" --manifest-stdin \
             < "$RUNNER_TEMP/broscribe-manifest.json" > "$work/envelope"
           rm -f -- "$work/seed"
-          "$cli" update verify-manifest --envelope-stdin < "$work/envelope"
+          "$signer" update verify-manifest --envelope-stdin < "$work/envelope"
           mv -- "$work/envelope" "$RUNNER_TEMP/broscribe-update.json"
           echo 'signed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Attest verified release packages
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            artifacts/*/*.zip
+            artifacts/*/*.dmg
+            artifacts/*/*.tar.gz
 
       - name: Stage draft for owner review
         env:
@@ -478,6 +929,10 @@ jobs:
           macos_dmg=("${macos[0]}"/*.dmg)
           release_notes="$RUNNER_TEMP/broscribe-release-notes.md"
           {
+            if [[ -s "$RUNNER_TEMP/changelog-notes.md" ]]; then
+              cat "$RUNNER_TEMP/changelog-notes.md"
+              printf '\n---\n\n'
+            fi
             printf 'macOS package: %s\nWindows package: %s\n\n' "${macos[0]#artifacts/macos-arm64-}" "${windows[0]#artifacts/windows-x64-}"
             if [[ ${#macos_dmg[@]} == 1 ]]; then
               printf 'macOS: install from %s. Open it, drag BroScribe to Applications, eject the disk image and open BroScribe from Applications.\n' "${macos_dmg[0]##*/}"
@@ -486,5 +941,201 @@ jobs:
             printf 'Complete real-desktop smoke runs and confirm redistribution terms before publication.\n'
             printf 'An ad-hoc macOS ZIP is a preview without a disk image and needs a notarized replacement before distribution.\n'
           } > "$release_notes"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "BroScribe $GITHUB_REF_NAME" \
-            --notes-file "$release_notes" "${assets[@]}"
+
+          existing_json="$RUNNER_TEMP/existing-tag-release.json"
+          existing_err="$RUNNER_TEMP/existing-tag-release.err"
+          # Draft-aware REST lookup: returns confirmed missing/draft/published only on HTTP 200,
+          # avoiding `gh release view` masking a 500 on the draft lookup as "release not found".
+          lookup_tag_release() {
+            local out_json="$1" err_file="$2"
+            local raw_pages="$RUNNER_TEMP/releases-pages.json"
+            rm -f -- "$out_json"
+            for view_attempt in 1 2 3; do
+              if gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$raw_pages" 2> "$err_file"; then
+                python3 - "$raw_pages" "$GITHUB_REF_NAME" "$out_json" <<'PY' || return 1
+          import json
+          from pathlib import Path
+          import sys
+
+          pages = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          tag = sys.argv[2]
+          out_path = Path(sys.argv[3])
+          releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
+          matches = [rel for rel in releases if rel.get("tag_name") == tag]
+          if not matches:
+              out_path.write_text(json.dumps({"state": "missing", "assets": []}), encoding="utf-8")
+              raise SystemExit(0)
+          if any(not rel.get("draft", False) for rel in matches):
+              out_path.write_text(json.dumps({"state": "published", "assets": []}), encoding="utf-8")
+              raise SystemExit(0)
+          if len(matches) > 1:
+              raise SystemExit(f"Multiple draft releases exist for {tag}; resolve duplicates before staging.")
+          rel = matches[0]
+          assets = [
+              {"name": a["name"], "size": a.get("size"), "digest": a.get("digest")}
+              for a in rel.get("assets", [])
+          ]
+          out_path.write_text(json.dumps({"state": "draft", "isDraft": True, "assets": assets}), encoding="utf-8")
+          PY
+                return 0
+              fi
+              [[ "$view_attempt" -lt 3 ]] || return 1
+              sleep $((view_attempt * 5))
+            done
+          }
+
+          require_draft_state() {
+            local out_json="$1" err_file="$2"
+            if ! lookup_tag_release "$out_json" "$err_file"; then
+              [[ -s "$err_file" ]] && cat "$err_file" >&2
+              exit 1
+            fi
+            local state
+            state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$out_json")"
+            if [[ "$state" != "draft" ]]; then
+              echo "Refusing to modify non-draft release state '$state' for $GITHUB_REF_NAME." >&2
+              exit 1
+            fi
+          }
+
+          if ! lookup_tag_release "$existing_json" "$existing_err"; then
+            [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+            exit 1
+          fi
+          initial_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$existing_json")"
+          if [[ "$initial_state" == "published" ]]; then
+            echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+
+          if [[ "$initial_state" == "draft" ]]; then
+            for attempt in 1 2 3; do
+              require_draft_state "$RUNNER_TEMP/pre-edit.json" "$existing_err"
+              if gh release edit "$GITHUB_REF_NAME" --title "BroScribe $GITHUB_REF_NAME" \
+                --notes-file "$release_notes"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            # Remove stale assets from any prior build number or signing mode on this draft.
+            python3 - "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-assets.txt" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          existing = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
+          desired = {Path(p).name for p in sys.argv[2:]}
+          for name in sorted(existing - desired):
+              print(name)
+          PY
+            while IFS= read -r stale; do
+              [[ -n "$stale" ]] || continue
+              for attempt in 1 2 3; do
+                require_draft_state "$RUNNER_TEMP/pre-delete.json" "$existing_err"
+                if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
+                  break
+                fi
+                # Confirm the release is still a draft before checking whether deletion
+                # actually succeeded on GitHub or retrying; fail closed if lookup fails.
+                require_draft_state "$RUNNER_TEMP/recheck-assets.json" "$existing_err"
+                if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          names = {a["name"] for a in data.get("assets", [])}
+          raise SystemExit(0 if data.get("state") == "draft" and sys.argv[2] not in names else 1)
+          PY
+                then
+                  break
+                fi
+                [[ "$attempt" -lt 3 ]] || exit 1
+                sleep $((attempt * 5))
+              done
+            done < "$RUNNER_TEMP/stale-assets.txt"
+          else
+            # Create the empty draft first so an upload retry never creates duplicate drafts.
+            for attempt in 1 2 3; do
+              if gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "BroScribe $GITHUB_REF_NAME" \
+                --notes-file "$release_notes"; then
+                break
+              fi
+              # Only retry create if a successful draft-aware REST lookup confirms absence;
+              # fail closed on API errors to avoid creating duplicate drafts.
+              if ! lookup_tag_release "$existing_json" "$existing_err"; then
+                [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+                exit 1
+              fi
+              view_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$existing_json")"
+              if [[ "$view_state" == "draft" ]]; then
+                break
+              fi
+              if [[ "$view_state" != "missing" ]]; then
+                echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
+                exit 1
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+          fi
+
+          for attempt in 1 2 3; do
+            require_draft_state "$RUNNER_TEMP/pre-upload.json" "$existing_err"
+            if gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
+          # Verify every uploaded asset matches its local name, size, and SHA-256 digest.
+          for attempt in 1 2 3; do
+            if gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/staged-assets.json"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          python3 - "$RUNNER_TEMP/staged-assets.json" "$GITHUB_REF_NAME" "${assets[@]}" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          staged = {a["name"]: a for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["assets"]}
+          tag = sys.argv[2]
+          local = {Path(p).name: Path(p) for p in sys.argv[3:]}
+          if set(staged) != set(local):
+              raise SystemExit(f"Staged asset mismatch: {sorted(staged)} != {sorted(local)}")
+          for name, path in sorted(local.items()):
+              size = path.stat().st_size
+              if staged[name].get("size") != size:
+                  raise SystemExit(f"Staged size mismatch for {name}: {staged[name].get('size')} != {size}")
+              expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+              digest = staged[name].get("digest")
+              if digest:
+                  if digest != expected:
+                      raise SystemExit(f"Staged digest mismatch for {name}: {digest} != {expected}")
+              else:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      for attempt in (1, 2, 3):
+                          try:
+                              subprocess.run(
+                                  ["gh", "release", "download", tag, "--pattern", name, "--dir", tmp, "--clobber"],
+                                  check=True,
+                              )
+                              break
+                          except subprocess.CalledProcessError:
+                              if attempt == 3:
+                                  raise
+                              time.sleep(attempt * 5)
+                      actual = "sha256:" + hashlib.sha256((Path(tmp) / name).read_bytes()).hexdigest()
+                  if actual != expected:
+                      raise SystemExit(f"Downloaded staged digest mismatch for {name}: {actual} != {expected}")
+          print(f"verified {len(local)} staged release assets")
+          PY

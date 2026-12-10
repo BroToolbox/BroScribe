@@ -137,58 +137,109 @@ impl ProcessTreeHandle for JobTree {
 mod tests {
     use super::*;
     use broscribe_platform::{TreeExit, wait_tree};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
+
+    const JOB_PID_FILE_ENV: &str = "BROSCRIBE_TEST_JOB_PID_FILE";
+    const JOB_DETACHED_ENV: &str = "BROSCRIBE_TEST_JOB_DETACHED";
+    const JOB_GRANDCHILD_ENV: &str = "BROSCRIBE_TEST_JOB_GRANDCHILD";
+    const JOB_READY_FILE_ENV: &str = "BROSCRIBE_TEST_JOB_READY_FILE";
+
+    #[test]
+    #[ignore = "helper process for job tests"]
+    fn job_grandchild_helper() {
+        if std::env::var_os(JOB_GRANDCHILD_ENV).is_none() {
+            return;
+        }
+        if let Some(ready_file) = std::env::var_os(JOB_READY_FILE_ENV) {
+            let ready_path = std::path::PathBuf::from(ready_file);
+            let tmp_file = ready_path.with_extension("ready.tmp");
+            std::fs::write(&tmp_file, b"ready").unwrap();
+            std::fs::rename(&tmp_file, &ready_path).unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "helper process for job tests"]
+    // Intentionally leaves `grandchild` running when `detached == true` so the
+    // parent test verifies the Job Object kills surviving descendants on exit.
+    #[allow(clippy::zombie_processes)]
+    fn job_leader_helper() {
+        let Some(pid_file) = std::env::var_os(JOB_PID_FILE_ENV).map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let detached = std::env::var_os(JOB_DETACHED_ENV).is_some_and(|v| v == "1");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "job::tests::job_grandchild_helper", "--ignored"])
+            .env(JOB_GRANDCHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ready_file) = std::env::var_os(JOB_READY_FILE_ENV) {
+            cmd.env(JOB_READY_FILE_ENV, ready_file);
+        }
+        let grandchild = cmd.spawn().unwrap();
+        let tmp_file = pid_file.with_extension("pid.tmp");
+        std::fs::write(&tmp_file, grandchild.id().to_string()).unwrap();
+        std::fs::rename(&tmp_file, &pid_file).unwrap();
+        if !detached {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
 
     #[test]
     fn the_job_kills_descendants_on_timeout_and_after_normal_exit() {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
         let tmp = tempfile::tempdir().unwrap();
-        let system =
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        let cmd = system.join("cmd.exe");
-        let ping = system.join("ping.exe");
+        let exe = std::env::current_exe().unwrap();
         for detached in [false, true] {
-            let marker = tmp.path().join(format!("grandchild-{detached}.txt"));
-            // The leader starts a grandchild that writes its marker after
-            // ~5 s; on the first pass the leader then waits (timeout), on the
-            // second it exits at once.
-            // Keep shell syntax in batch files: Command::arg uses C-runtime
-            // escaping, which is not cmd.exe /c's quoting convention.
-            std::fs::write(
-                tmp.path().join("grandchild.cmd"),
-                format!(
-                    "@echo off\r\n\"{}\" -n 6 127.0.0.1 >nul\r\necho late>grandchild-{detached}.txt\r\n",
-                    ping.display(),
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                tmp.path().join("leader.cmd"),
-                format!(
-                    "@echo off\r\nstart \"\" /b \"{}\" /d /c grandchild.cmd\r\n{}",
-                    cmd.display(),
-                    if detached {
-                        "exit /b %errorlevel%\r\n".to_owned()
-                    } else {
-                        format!("\"{}\" -n 30 127.0.0.1 >nul\r\n", ping.display())
-                    },
-                ),
-            )
-            .unwrap();
-            let mut command = Command::new(&cmd);
+            let pid_file = tmp.path().join(format!("grandchild-{detached}.pid"));
+            let ready_file = tmp.path().join(format!("grandchild-{detached}.ready"));
+            let mut command = Command::new(&exe);
             command
-                .current_dir(tmp.path())
-                .args(["/d", "/c", "leader.cmd"]);
+                .args(["--exact", "job::tests::job_leader_helper", "--ignored"])
+                .env(JOB_PID_FILE_ENV, &pid_file)
+                .env(JOB_READY_FILE_ENV, &ready_file)
+                .env(JOB_DETACHED_ENV, if detached { "1" } else { "0" })
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             let control = WinProcessTreeControl;
             control.prepare(&mut command).unwrap();
             let mut child = command.spawn().unwrap();
             let mut tree = control.attach(&child).unwrap();
-            let exit = wait_tree(
-                tree.as_mut(),
-                &mut child,
-                Some(Instant::now() + Duration::from_secs(1)),
-                None,
-            )
-            .unwrap();
+
+            let until = Instant::now() + Duration::from_secs(10);
+            while !pid_file.exists() || !ready_file.exists() {
+                assert!(
+                    Instant::now() < until,
+                    "grandchild pid/ready files did not appear (detached={detached})"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Open a SYNCHRONIZE handle before killing or dropping the job so
+            // Windows cannot recycle `grandchild_pid` before we observe exit.
+            let grandchild = OwnedHandle(
+                unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, grandchild_pid) }
+                    .expect("open grandchild process before ending job"),
+            );
+            assert_eq!(
+                unsafe { WaitForSingleObject(grandchild.0, 0) },
+                WAIT_TIMEOUT,
+                "grandchild already exited before job teardown"
+            );
+
+            let deadline =
+                Instant::now() + Duration::from_millis(if detached { 5_000 } else { 150 });
+            let exit = wait_tree(tree.as_mut(), &mut child, Some(deadline), None).unwrap();
             if detached {
                 assert!(
                     matches!(exit, TreeExit::Exited(status) if status.success()),
@@ -198,8 +249,11 @@ mod tests {
                 assert_eq!(exit, TreeExit::TimedOut);
             }
             drop(tree);
-            std::thread::sleep(Duration::from_secs(7));
-            assert!(!marker.exists(), "a descendant outlived its job");
+            assert_eq!(
+                unsafe { WaitForSingleObject(grandchild.0, 5_000) },
+                WAIT_OBJECT_0,
+                "a descendant outlived its job"
+            );
         }
     }
 }

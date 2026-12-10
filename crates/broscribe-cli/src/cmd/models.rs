@@ -984,11 +984,17 @@ mod tests {
     use std::sync::Arc;
 
     use broscribe_models::fakes::FakeModelProvider;
+    use broscribe_platform::DecoderChain;
     use broscribe_platform::fakes::{
         FakeAutostart, FakeBrowserLauncher, FakeMicCapture, FakePaths, FakeProcessProbe,
         FakeProcessTreeControl, FakeSecretStore, FakeTrustStore,
     };
-    use broscribe_platform::{DecoderChain, resolve_paths};
+
+    fn resolve_paths(
+        paths: &dyn broscribe_platform::AppPaths,
+    ) -> broscribe_core::Result<broscribe_platform::ResolvedPaths> {
+        broscribe_platform::paths::resolve_paths_from(paths, |_| None)
+    }
 
     use super::*;
     use crate::Deps;
@@ -1018,6 +1024,7 @@ mod tests {
                 Arc::new(FakeTrustStore::default()),
             ),
             clock: crate::WallClock::System,
+            daemon_stop_wait: None,
         }
     }
 

@@ -771,8 +771,12 @@ mod tests {
         assert!(line.len() < 512);
     }
 
-    #[test]
-    fn real_after_exit_helper_runs_an_empty_plan_and_does_not_count_surviving_targets() {
+    fn run_real_after_exit_helper_case(
+        system: &Path,
+        with_unknowns: bool,
+        foreign_reference: bool,
+        share_mode: Option<(u32, &str)>,
+    ) {
         use broscribe_platform::uninstall::RemovalProtection;
         use windows::Win32::{
             Foundation::WAIT_OBJECT_0,
@@ -782,136 +786,168 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sentinel = temp.path().join("leave-alone");
         std::fs::write(&sentinel, "synthetic sibling").unwrap();
-        let system = crate::native::system_directory().unwrap();
         let helper_parent = temp.path().join("helper's café");
         std::fs::create_dir(&helper_parent).unwrap();
         let reference = stable_path(&helper_parent).join("BroScribe.uninstall-helper.json");
         let plain_reference = plain_verbatim(&reference);
-        for (with_unknowns, foreign_reference, share_mode) in [
-            (false, false, None),
-            (true, true, None),
-            (true, false, Some((0, "checked"))),
-            (true, false, Some((1, "removed"))),
-        ] {
-            let run = create_helper_folder(&helper_parent).unwrap();
-            let receipt = write_helper_files(&run).unwrap();
-            let mut referenced_receipt = stable_path(&receipt);
-            if foreign_reference {
-                referenced_receipt.set_file_name("other-receipt.txt");
-            }
-            let saved = format!(
-                "\"{}\"",
-                referenced_receipt.to_str().unwrap().replace('\\', "\\\\")
-            );
-            std::fs::write(&reference, &saved).unwrap();
-            let profile = stable_path(&temp.path().join("profile"));
-            let unknowns = [
-                profile.join("run/keep.txt"),
-                profile.join("update-runner/keep.txt"),
-            ];
-            let deferred = with_unknowns.then(|| {
-                for path in &unknowns {
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(path, "synthetic unknown").unwrap();
-                }
-                DeferredProfile {
-                    identity: directory_identity(&profile).unwrap().unwrap(),
-                    data_dir: profile,
-                    marker: None,
-                    remove_data: false,
-                    discard_unsaved: false,
-                    remove_update_runner: true,
-                    protection: RemovalProtection::default(),
-                    default_cleanup: None,
-                }
-            });
-            let inventory = run.join("release-inventory.json");
-            std::fs::write(&inventory, "[]").unwrap();
-            let mut command = after_exit_command(
-                &system,
-                None,
-                deferred.as_ref(),
-                &receipt,
-                String::new(),
-                &[],
-            )
-            .unwrap();
-            command
-                .env("BROSCRIBE_UNINSTALL_RELEASE_INVENTORY", inventory)
-                .env("BROSCRIBE_UNINSTALL_REFERENCE", &reference);
-            let held_reference = share_mode.map(|(share, _)| {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(share)
-                    .open(&reference)
-                    .unwrap()
-            });
-            let (child, _) = crate::shell::spawn_detached_command(&command).unwrap();
-            unsafe {
-                if WaitForSingleObject(child.0, 30_000) != WAIT_OBJECT_0 {
-                    let _ = TerminateProcess(child.0, 1);
-                    panic!("after-exit PowerShell helper did not finish");
-                }
-                let mut code = 0;
-                GetExitCodeProcess(child.0, &mut code).unwrap();
-                assert_eq!(
-                    code,
-                    0,
-                    "{:?}",
-                    std::fs::read_to_string(receipt.with_extension("txt.details"))
-                );
-            }
-            drop(held_reference);
-            assert_eq!(
-                std::fs::read_to_string(&receipt).unwrap().trim(),
-                if share_mode.is_some() {
-                    "Done. Removed 0 entries. Helper reference kept."
-                } else if with_unknowns {
-                    "Done. Removed 0 entries."
-                } else {
-                    "Done. Removed 1 entries."
-                }
-            );
-            let details = receipt.with_extension("txt.details");
-            let remaining = std::fs::read_dir(&run)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect::<std::collections::BTreeSet<_>>();
-            let expected = std::collections::BTreeSet::from([receipt, details.clone()]);
-            let details = std::fs::read_to_string(details).unwrap();
-            if let Some((_, action)) = share_mode {
-                assert_eq!(std::fs::read_to_string(&reference).unwrap(), saved);
-                assert!(
-                    details.contains(&format!(
-                        "kept: {} (could not be {action}: ",
-                        plain_reference.display()
-                    )),
-                    "{details}"
-                );
-            } else if with_unknowns {
-                assert_eq!(std::fs::read_to_string(&reference).unwrap(), saved);
-                assert!(!details.contains(plain_reference.to_str().unwrap()));
-            } else {
-                assert!(!reference.exists());
-                assert!(details.contains(&format!("removed: {}", plain_reference.display())));
-            }
-            if with_unknowns {
-                for path in unknowns {
-                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "synthetic unknown");
-                    assert!(details.contains(plain_verbatim(&path).to_str().unwrap()));
-                }
-            }
-            assert_eq!(remaining, expected);
-            assert_eq!(
-                std::fs::read_to_string(&sentinel).unwrap(),
-                "synthetic sibling"
-            );
-            std::fs::remove_dir_all(run).unwrap();
-            if with_unknowns {
-                std::fs::remove_file(&reference).unwrap();
-            }
-            assert_eq!(std::fs::read_dir(&helper_parent).unwrap().count(), 0);
+        let run = create_helper_folder(&helper_parent).unwrap();
+        let receipt = write_helper_files(&run).unwrap();
+        let mut referenced_receipt = stable_path(&receipt);
+        if foreign_reference {
+            referenced_receipt.set_file_name("other-receipt.txt");
         }
+        let saved = format!(
+            "\"{}\"",
+            referenced_receipt.to_str().unwrap().replace('\\', "\\\\")
+        );
+        std::fs::write(&reference, &saved).unwrap();
+        let profile = stable_path(&temp.path().join("profile"));
+        let unknowns = [
+            profile.join("run/keep.txt"),
+            profile.join("update-runner/keep.txt"),
+        ];
+        let deferred = with_unknowns.then(|| {
+            for path in &unknowns {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "synthetic unknown").unwrap();
+            }
+            DeferredProfile {
+                identity: directory_identity(&profile).unwrap().unwrap(),
+                data_dir: profile,
+                marker: None,
+                remove_data: false,
+                discard_unsaved: false,
+                remove_update_runner: true,
+                protection: RemovalProtection::default(),
+                default_cleanup: None,
+            }
+        });
+        let inventory = run.join("release-inventory.json");
+        std::fs::write(&inventory, "[]").unwrap();
+        let mut command = after_exit_command(
+            system,
+            None,
+            deferred.as_ref(),
+            &receipt,
+            String::new(),
+            &[],
+        )
+        .unwrap();
+        command
+            .env("BROSCRIBE_UNINSTALL_RELEASE_INVENTORY", inventory)
+            .env("BROSCRIBE_UNINSTALL_REFERENCE", &reference);
+        let held_reference = share_mode.map(|(share, _)| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(&reference)
+                .unwrap()
+        });
+        let (child, _) = crate::shell::spawn_detached_command(&command).unwrap();
+        unsafe {
+            if WaitForSingleObject(child.0, 30_000) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(child.0, 1);
+                panic!("after-exit PowerShell helper did not finish");
+            }
+            let mut code = 0;
+            GetExitCodeProcess(child.0, &mut code).unwrap();
+            assert_eq!(
+                code,
+                0,
+                "{:?}",
+                std::fs::read_to_string(receipt.with_extension("txt.details"))
+            );
+        }
+        drop(held_reference);
+        assert_eq!(
+            std::fs::read_to_string(&receipt).unwrap().trim(),
+            if share_mode.is_some() {
+                "Done. Removed 0 entries. Helper reference kept."
+            } else if with_unknowns {
+                "Done. Removed 0 entries."
+            } else {
+                "Done. Removed 1 entries."
+            }
+        );
+        let details = receipt.with_extension("txt.details");
+        let remaining = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = std::collections::BTreeSet::from([receipt, details.clone()]);
+        let details = std::fs::read_to_string(details).unwrap();
+        if let Some((_, action)) = share_mode {
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), saved);
+            assert!(
+                details.contains(&format!(
+                    "kept: {} (could not be {action}: ",
+                    plain_reference.display()
+                )),
+                "{details}"
+            );
+        } else if with_unknowns {
+            assert_eq!(std::fs::read_to_string(&reference).unwrap(), saved);
+            assert!(!details.contains(plain_reference.to_str().unwrap()));
+        } else {
+            assert!(!reference.exists());
+            assert!(details.contains(&format!("removed: {}", plain_reference.display())));
+        }
+        if with_unknowns {
+            for path in unknowns {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "synthetic unknown");
+                assert!(details.contains(plain_verbatim(&path).to_str().unwrap()));
+            }
+        }
+        assert_eq!(remaining, expected);
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "synthetic sibling"
+        );
+        std::fs::remove_dir_all(run).unwrap();
+        if with_unknowns {
+            std::fs::remove_file(&reference).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&helper_parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn real_after_exit_helper_runs_an_empty_plan_and_does_not_count_surviving_targets() {
+        let system = crate::native::system_directory().unwrap();
+        let cases = [
+            ("empty_plan", false, false, None),
+            ("foreign_reference", true, true, None),
+            ("locked_share_none", true, false, Some((0, "checked"))),
+            ("locked_share_read", true, false, Some((1, "removed"))),
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(name, with_unknowns, foreign_reference, share_mode)| {
+                    let system = system.as_path();
+                    (
+                        name,
+                        scope.spawn(move || {
+                            run_real_after_exit_helper_case(
+                                system,
+                                with_unknowns,
+                                foreign_reference,
+                                share_mode,
+                            );
+                        }),
+                    )
+                })
+                .collect();
+            for (name, handle) in handles {
+                if let Err(payload) = handle.join() {
+                    let detail = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic");
+                    panic!("after-exit helper case `{name}` failed: {detail}");
+                }
+            }
+        });
     }
 
     #[test]

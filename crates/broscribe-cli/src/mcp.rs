@@ -101,10 +101,47 @@ const URI_SUFFIX: &str = "/transcript.md";
 const URI_TEMPLATE: &str = "meeting://{id}/transcript.md";
 const MARKDOWN: &str = "text/markdown";
 
+#[derive(Clone, Copy)]
+pub(super) enum ServerRuntime {
+    /// Production `broscribe mcp`: multi-threaded tokio runtime with the
+    /// caller's environment-selector policy.
+    Production(crate::EnvSelectors),
+    /// In-process test `serve_on`: single-threaded tokio runtime and isolated
+    /// `deps.paths` resolution (ignoring ambient `BROSCRIBE_*` env vars).
+    Test,
+}
+
+impl ServerRuntime {
+    fn build_tokio(self) -> std::io::Result<tokio::runtime::Runtime> {
+        let mut builder = match self {
+            ServerRuntime::Production(_) => tokio::runtime::Builder::new_multi_thread(),
+            ServerRuntime::Test => tokio::runtime::Builder::new_current_thread(),
+        };
+        builder.enable_all().build()
+    }
+
+    pub(super) fn env_selectors(self) -> crate::EnvSelectors {
+        match self {
+            ServerRuntime::Production(selectors) => selectors,
+            ServerRuntime::Test => crate::EnvSelectors::Ignore,
+        }
+    }
+
+    pub(super) fn resolve_paths(self, deps: &Deps) -> Result<broscribe_platform::ResolvedPaths> {
+        match self.env_selectors() {
+            crate::EnvSelectors::Process => resolve_paths(deps.paths.as_ref()),
+            crate::EnvSelectors::Ignore => {
+                broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
+            }
+        }
+    }
+}
+
 pub(crate) fn serve_admitted(
     deps: &Deps,
     library: PathBuf,
     admission: &broscribe_core::maintenance::ModeLease,
+    env_selectors: crate::EnvSelectors,
 ) -> Result<()> {
     init_tracing();
     serve_on_admitted(
@@ -113,6 +150,7 @@ pub(crate) fn serve_admitted(
         admission,
         tokio::io::stdin(),
         tokio::io::stdout(),
+        ServerRuntime::Production(env_selectors),
     )
 }
 
@@ -134,7 +172,14 @@ where
         broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
         Some(&deps.paths.profile_claims()),
     )?;
-    serve_on_admitted(deps, library, &admission, reader, writer)
+    serve_on_admitted(
+        deps,
+        library,
+        &admission,
+        reader,
+        writer,
+        ServerRuntime::Test,
+    )
 }
 
 fn serve_on_admitted<R, W>(
@@ -143,6 +188,7 @@ fn serve_on_admitted<R, W>(
     admission: &broscribe_core::maintenance::ModeLease,
     reader: R,
     writer: W,
+    runtime_mode: ServerRuntime,
 ) -> Result<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -163,7 +209,7 @@ where
     server.profile_claims_error = admission.profile_claims_error();
     // run joins the protocol thread, whose runtime waits for blocking work.
     // The admission therefore also covers disconnected and queued jobs.
-    run(deps, server, requests, reader, writer)
+    run(deps, server, requests, reader, writer, runtime_mode)
 }
 
 /// Serves `server` over `reader`/`writer` on its own protocol thread while
@@ -175,6 +221,7 @@ fn run<R, W>(
     mut requests: mpsc::Receiver<WorkerJob>,
     reader: R,
     writer: W,
+    runtime_mode: ServerRuntime,
 ) -> Result<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -182,9 +229,8 @@ where
 {
     let lib = server.lib.clone();
     let data_dir = server.data_dir.clone();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+    let runtime = runtime_mode
+        .build_tokio()
         .map_err(|e| Error::io("starting the MCP runtime", e))?;
     let protocol = std::thread::Builder::new()
         .name("broscribe-mcp".into())
@@ -213,7 +259,7 @@ where
                 WorkerJob::Command(job) => {
                     let _ = std::thread::Builder::new()
                         .name("broscribe-mcp-command".into())
-                        .spawn_scoped(scope, || job.run(deps));
+                        .spawn_scoped(scope, move || job.run(deps, runtime_mode));
                 }
                 WorkerJob::Samples(job) => {
                     // Cancelled (or abandoned) while queued: never computed.
@@ -232,7 +278,7 @@ where
                     let _ = job.reply.send(samples);
                 }
                 WorkerJob::Retention { target, reply } => {
-                    let result = resolve_paths(deps.paths.as_ref()).and_then(|paths| {
+                    let result = runtime_mode.resolve_paths(deps).and_then(|paths| {
                         retention::apply_targets(
                             &lib,
                             &data_dir,
@@ -3452,6 +3498,7 @@ mod tests {
                 Arc::new(FakeTrustStore::default()),
             ),
             clock: crate::system_clock(),
+            daemon_stop_wait: None,
         }
     }
 
@@ -3641,7 +3688,7 @@ mod tests {
                 .block_on(async move { script(RawClient::connect(client_io).await).await });
         });
         let (reader, writer) = tokio::io::split(server_io);
-        run(deps, server, requests, reader, writer).unwrap();
+        run(deps, server, requests, reader, writer, ServerRuntime::Test).unwrap();
         client.join().unwrap();
     }
 

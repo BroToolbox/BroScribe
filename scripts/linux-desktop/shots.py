@@ -14,6 +14,8 @@ and a zlib stream that ends exactly where the image data ends.
                                                print "publish" or "unchanged"
     shots.py source-commit <published manifest>
                                                print its source commit, if valid
+    shots.py pr-comment <new manifest> [<published manifest>] --commit <sha> --run-url <url> [--artifact-url <url>]
+                                               render a Markdown PR summary comment
 """
 
 from __future__ import annotations
@@ -27,7 +29,31 @@ import sys
 import zlib
 from pathlib import Path
 
-IMAGES = ("library.png", "meeting.png", "meeting-dark.png", "recording.png")
+IMAGES = (
+    "library.png",
+    "meetings.png",
+    "meeting.png",
+    "meeting-dark.png",
+    "people.png",
+    "review.png",
+    "search.png",
+    "actions.png",
+    "settings.png",
+    "recording.png",
+)
+SCREEN_LABELS = {
+    "library.png": "Today",
+    "meetings.png": "Meetings",
+    "meeting.png": "Meeting (light)",
+    "meeting-dark.png": "Meeting (dark)",
+    "people.png": "People",
+    "review.png": "Review",
+    "search.png": "Search",
+    "actions.png": "Actions",
+    "settings.png": "Settings (Privacy)",
+    "recording.png": "Recording",
+}
+PR_COMMENT_MARKER = "<!-- broscribe-screenshots-pr-comment -->"
 MANIFEST = "manifest.json"
 EXPECTED_FILES = frozenset(IMAGES + (MANIFEST,))
 WIDTH, HEIGHT = 1280, 800
@@ -207,7 +233,7 @@ def validate(folder: Path, commit: str) -> dict:
     if manifest["source_commit"] != commit or not COMMIT.fullmatch(commit):
         raise Invalid("manifest source_commit is not the commit being published")
     if not isinstance(manifest["images"], dict) or set(manifest["images"]) != set(IMAGES):
-        raise Invalid("manifest must list exactly the four images")
+        raise Invalid(f"manifest must list exactly the {len(IMAGES)} expected images")
     for name in IMAGES:
         try:
             entry = describe(_read_limited(folder / name, MAX_IMAGE_BYTES))
@@ -219,20 +245,46 @@ def validate(folder: Path, commit: str) -> dict:
 
 
 def pixel_map(manifest: dict | None) -> dict | None:
-    """Image name to pixel hash, or None for a missing or unreadable manifest."""
+    """Image name to pixel hash for a current manifest, or None when incomplete."""
     try:
         images = manifest["images"]
-        return {name: images[name]["pixels_sha256"] for name in IMAGES}
+        if not isinstance(images, dict) or set(images) != set(IMAGES):
+            return None
+        hashes = {}
+        for name in IMAGES:
+            digest = images[name]["pixels_sha256"]
+            if not isinstance(digest, str) or not digest:
+                return None
+            hashes[name] = digest
+        return hashes
     except (KeyError, TypeError):
         return None
 
 
+def published_pixel_map(manifest: dict | None) -> dict[str, str] | None:
+    """Image name to pixel hash for a published baseline (may list a different screen set)."""
+    if not isinstance(manifest, dict):
+        return None
+    images = manifest.get("images")
+    if not isinstance(images, dict) or not images:
+        return None
+    hashes: dict[str, str] = {}
+    for name, entry in images.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            return None
+        digest = entry.get("pixels_sha256")
+        if not isinstance(digest, str) or not digest:
+            return None
+        hashes[name] = digest
+    return hashes
+
+
 def decide(new: dict, published: dict | None) -> str:
-    """"unchanged" when every image has the published pixels, else "publish"."""
+    """"unchanged" when the published set and every pixel hash match, else "publish"."""
     current = pixel_map(new)
     if current is None:
         raise Invalid("new manifest has no pixel hashes")
-    return "unchanged" if pixel_map(published) == current else "publish"
+    return "unchanged" if published_pixel_map(published) == current else "publish"
 
 
 def read_published(path: Path | None) -> dict | None:
@@ -252,6 +304,90 @@ def source_commit(manifest: dict | None) -> str:
     return commit if isinstance(commit, str) and COMMIT.fullmatch(commit) else ""
 
 
+def _validate_http_url(url: str, label: str) -> str:
+    if not (url.startswith("https://") or url.startswith("http://")):
+        raise Invalid(f"{label} must be an http(s) URL")
+    if any(ch.isspace() or ch in "[]()<>" for ch in url):
+        raise Invalid(f"{label} contains characters not allowed in Markdown links")
+    return url
+
+
+def pr_comment(
+    new: dict,
+    published: dict | None,
+    *,
+    commit: str,
+    run_url: str,
+    artifact_url: str | None = None,
+) -> str:
+    """Render a sticky Markdown PR summary comparing captured pixels to the baseline."""
+    if not COMMIT.fullmatch(commit):
+        raise Invalid("commit must be 40 lowercase hex digits")
+    current = pixel_map(new)
+    if current is None:
+        raise Invalid("new manifest has no pixel hashes")
+    _validate_http_url(run_url, "run_url")
+    clean_artifact_url = _validate_http_url(artifact_url, "artifact_url") if artifact_url else None
+
+    baseline = published_pixel_map(published)
+    baseline_commit = source_commit(published)
+    short_commit = commit[:7]
+
+    if baseline is not None:
+        changed = [name for name in IMAGES if name in baseline and current[name] != baseline[name]]
+        added = [name for name in IMAGES if name not in baseline]
+        removed = sorted(set(baseline) - set(IMAGES))
+        if not changed and not added and not removed:
+            headline = "### Screenshots — no visual changes"
+        else:
+            parts = []
+            if changed:
+                parts.append(f"{len(changed)} changed")
+            if added:
+                parts.append(f"{len(added)} new")
+            if removed:
+                parts.append(f"{len(removed)} removed")
+            if len(parts) == 1 and changed:
+                headline = f"### Screenshots — {len(changed)} of {len(IMAGES)} screens changed"
+            else:
+                headline = f"### Screenshots — {', '.join(parts)} (of {len(IMAGES)} screens)"
+        if baseline_commit:
+            subtitle = (
+                f"Compared commit `{short_commit}` against the published "
+                f"`screenshots` baseline (`{baseline_commit[:7]}`)."
+            )
+        else:
+            subtitle = f"Compared commit `{short_commit}` against the published `screenshots` baseline."
+    else:
+        headline = "### Screenshots — captured (no published baseline)"
+        subtitle = f"Captured commit `{short_commit}`; no published `screenshots` baseline exists yet."
+
+    rows = [
+        "| Screen | File | Status | Pixel SHA-256 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for name in IMAGES:
+        label = SCREEN_LABELS[name]
+        new_hash = current[name][:12]
+        if baseline is None or name not in baseline:
+            status = "New"
+            hashes = f"`{new_hash}`"
+        elif current[name] != baseline[name]:
+            status = "Changed"
+            hashes = f"`{baseline[name][:12]}` → `{new_hash}`"
+        else:
+            status = "Unchanged"
+            hashes = f"`{new_hash}`"
+        rows.append(f"| {label} | `{name}` | {status} | {hashes} |")
+
+    if clean_artifact_url:
+        footer = f"[Download screenshots artifact]({clean_artifact_url}) · [View workflow run]({run_url})"
+    else:
+        footer = f"[View workflow run and screenshots artifact]({run_url})"
+
+    return "\n".join([PR_COMMENT_MARKER, headline, "", subtitle, "", *rows, "", footer]) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -264,6 +400,12 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("published", type=Path, nargs="?")
     command = commands.add_parser("source-commit", help="print a published manifest's commit, if any")
     command.add_argument("published", type=Path)
+    command = commands.add_parser("pr-comment", help="render a Markdown PR summary comment")
+    command.add_argument("new", type=Path)
+    command.add_argument("published", type=Path, nargs="?")
+    command.add_argument("--commit", required=True)
+    command.add_argument("--run-url", required=True)
+    command.add_argument("--artifact-url", default="")
     args = parser.parse_args(argv)
     try:
         if args.command == "manifest":
@@ -273,6 +415,16 @@ def main(argv: list[str] | None = None) -> int:
             print("artifact valid")
         elif args.command == "source-commit":
             print(source_commit(read_published(args.published)))
+        elif args.command == "pr-comment":
+            sys.stdout.write(
+                pr_comment(
+                    json.loads(args.new.read_text(encoding="utf-8")),
+                    read_published(args.published),
+                    commit=args.commit,
+                    run_url=args.run_url,
+                    artifact_url=args.artifact_url or None,
+                )
+            )
         else:
             print(decide(json.loads(args.new.read_text(encoding="utf-8")), read_published(args.published)))
     except Invalid as error:

@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from support import load_script
 
@@ -40,8 +41,11 @@ class Fixture:
         blocks = ['version = 4\n']
         for pkg in lock_packages:
             lines = [f'name = "{pkg["name"]}"', f'version = "{pkg["version"]}"']
-            if pkg.get("source", REGISTRY):
-                lines.append(f'source = "{pkg.get("source", REGISTRY)}"')
+            source = pkg.get("source", REGISTRY)
+            if source:
+                lines.append(f'source = "{source}"')
+                if source in age.CRATES_IO_SOURCES and pkg.get("checksum") is not False:
+                    lines.append(f'checksum = "{pkg.get("checksum", "0" * 64)}"')
             if pkg.get("dependencies"):
                 lines.append("dependencies = [" + ", ".join(f'"{d}"' for d in pkg["dependencies"]) + "]")
             blocks.append("[[package]]\n" + "\n".join(lines) + "\n")
@@ -189,6 +193,116 @@ class PublishAgeTests(unittest.TestCase):
     def test_offline_requires_index_dir(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(age.main(["Cargo.lock", "--offline"]), 2)
+
+    def test_checksum_mismatch_and_missing_checksums_fail(self):
+        fx = Fixture(
+            self,
+            {"widget": "1"},
+            [app_on("widget"), {"name": "widget", "version": "1.2.3", "checksum": "f" * 64}],
+            {"widget": [entry("1.2.3")]},
+        )
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Cargo.lock checksum", out)
+
+        missing_lock = Fixture(
+            self,
+            {"widget": "1"},
+            [app_on("widget"), {"name": "widget", "version": "1.2.3", "checksum": False}],
+            {"widget": [entry("1.2.3")]},
+        )
+        code, out = missing_lock.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("missing checksum in Cargo.lock", out)
+
+        bad_index = entry("1.2.3")
+        bad_index.pop("cksum")
+        missing_cksum = Fixture(
+            self,
+            {"widget": "1"},
+            [app_on("widget"), {"name": "widget", "version": "1.2.3"}],
+            {"widget": [bad_index]},
+        )
+        code, out = missing_cksum.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("missing cksum in crates.io index", out)
+
+    def test_crates_io_prefix_spoof_is_rejected(self):
+        fx = Fixture(
+            self,
+            {},
+            [app_on(), {"name": "spoof", "version": "0.1.0", "source": REGISTRY + ".evil"}],
+            {},
+        )
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("spoof 0.1.0: unknown source", out)
+
+    def test_unreviewed_local_path_dependency_is_rejected(self):
+        fx = Fixture(
+            self,
+            {},
+            [app_on(), {"name": "rogue-local", "version": "0.1.0", "source": None}],
+            {},
+        )
+        code, out = fx.run()
+        self.assertEqual(code, 1, out)
+        self.assertIn("unreviewed local/path dependency", out)
+
+    def test_repo_hygiene_rejects_private_env_and_key_files(self):
+        hygiene = load_script("check-repo-hygiene.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notes.private.md").write_text("secret", encoding="utf-8")
+            (root / ".env").write_text("TOKEN=1", encoding="utf-8")
+            (root / ".env.example").write_text("TOKEN=", encoding="utf-8")
+            (root / "cert.p12").write_bytes(b"der")
+            (root / "leak.txt").write_text("-----BEGIN PRIVATE KEY-----\nabc\n", encoding="utf-8")
+            (root / "pgp.asc").write_text("-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n", encoding="utf-8")
+            (root / "tests").mkdir()
+            (root / "tests" / "leak.txt").write_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n", encoding="utf-8")
+            problems = hygiene.check_files(
+                root,
+                ["notes.private.md", ".env", ".env.example", "cert.p12", "leak.txt", "pgp.asc", "tests/leak.txt"],
+            )
+            self.assertEqual(len(problems), 6, problems)
+            self.assertTrue(any("notes.private.md" in p for p in problems))
+            self.assertTrue(any(".env:" in p for p in problems))
+            self.assertTrue(any("cert.p12" in p for p in problems))
+            self.assertTrue(any("leak.txt" in p for p in problems))
+            self.assertTrue(any("pgp.asc" in p for p in problems))
+            self.assertTrue(any("tests/leak.txt" in p for p in problems))
+            # Oversized files must be flagged even if the path is PEM-allowlisted.
+            allowlisted = root / "scripts/check-repo-hygiene.py"
+            allowlisted.parent.mkdir(parents=True, exist_ok=True)
+            allowlisted.write_bytes(b"x" * 64)
+            (root / "big.txt").write_bytes(b"y" * 64)
+            with patch.object(hygiene, "MAX_SCAN_BYTES", 32):
+                oversized = hygiene.check_files(root, ["big.txt", "scripts/check-repo-hygiene.py"])
+            self.assertEqual(len(oversized), 2, oversized)
+            self.assertTrue(any("big.txt" in p and "scan limit" in p for p in oversized))
+            self.assertTrue(any("scripts/check-repo-hygiene.py" in p and "scan limit" in p for p in oversized))
+
+    def test_index_download_supports_proxy_env_and_redirects(self):
+        idx = age.Index(None, offline=False)
+        self.addCleanup(idx.close)
+        expected_url = f"{age.INDEX.rstrip('/')}/wi/dg/widget"
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:8080"}, clear=False):
+            with patch.object(idx, "_download_via_urllib", return_value="{}") as via_urllib:
+                self.assertEqual(idx._download("widget"), "{}")
+                via_urllib.assert_called_once_with(expected_url, "widget")
+        fake_response = MagicMock(status=302)
+        fake_response.read.return_value = b""
+        fake_response.getheader.return_value = None
+        fake_conn = MagicMock()
+        fake_conn.getresponse.return_value = fake_response
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+        with patch.dict(os.environ, clean_env, clear=True):
+            with patch.object(idx, "_connection", return_value=fake_conn):
+                with patch.object(idx, "_download_via_urllib", return_value="{}") as via_urllib:
+                    self.assertEqual(idx._download("widget"), "{}")
+                    via_urllib.assert_called_once_with(expected_url, "widget")
 
 
 class RequirementTests(unittest.TestCase):

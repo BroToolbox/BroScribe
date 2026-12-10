@@ -384,6 +384,9 @@ pub(super) fn read_secret(
 }
 
 pub(super) fn set_key(ctx: &mut Ctx<'_>, id: &str) -> Result<()> {
+    if let Some(input) = ctx.request_input.clone() {
+        return set_key_from(ctx, id, &mut std::io::Cursor::new(input.as_bytes()), false);
+    }
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     set_key_from(ctx, id, &mut stdin.lock(), terminal)
@@ -650,7 +653,13 @@ mod tests {
         FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
         FakeTrustStore,
     };
-    use broscribe_platform::{DecoderChain, SecretStore, resolve_paths};
+    use broscribe_platform::{DecoderChain, SecretStore};
+
+    fn resolve_paths(
+        paths: &dyn broscribe_platform::AppPaths,
+    ) -> broscribe_core::Result<broscribe_platform::ResolvedPaths> {
+        broscribe_platform::paths::resolve_paths_from(paths, |_| None)
+    }
 
     use super::*;
     use crate::Deps;
@@ -684,6 +693,7 @@ mod tests {
                 Arc::new(FakeProcessTreeControl::default()),
                 Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         }
     }
 
@@ -778,7 +788,7 @@ mod tests {
             .map(OsString::from)
             .collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = crate::run(argv, deps, &mut out, &mut err);
+        let code = crate::run_isolated(argv, deps, &mut out, &mut err);
         (code, serde_json::from_slice(&out).unwrap_or(Value::Null))
     }
 

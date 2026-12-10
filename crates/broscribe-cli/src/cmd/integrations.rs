@@ -15,7 +15,6 @@ use crate::{
         AttemptArg, CalendarRemovalSpec, CalendarSelectionSpec, IntegrationArg, IntegrationsCmd,
         SystemCalendarSelectionSpec,
     },
-    query::read_stdin,
     to_value,
 };
 use broscribe_core::calendar::{AccountId, AccountRef, GoogleCalendarStamp, RemoteIntegration};
@@ -165,7 +164,7 @@ fn setup_native(
         )));
     }
     let calendar_ids = if spec_stdin {
-        let spec: SystemCalendarSelectionSpec = read_stdin("integrations setup")?;
+        let spec: SystemCalendarSelectionSpec = ctx.input_json("integrations setup")?;
         calendar_selection(spec.calendar_ids, "calendar_ids")?
     } else if clear_calendars {
         Vec::new()
@@ -729,9 +728,16 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: IntegrationsCmd) -> Result<()> {
                         "only Google uses --client-secret-stdin".into(),
                     ));
                 }
-                let stdin = std::io::stdin();
-                let terminal = stdin.is_terminal();
-                Some(read_client_secret(&mut stdin.lock(), terminal)?)
+                if let Some(input) = ctx.request_input.as_deref() {
+                    Some(read_client_secret(
+                        &mut std::io::Cursor::new(input.as_bytes()),
+                        false,
+                    )?)
+                } else {
+                    let stdin = std::io::stdin();
+                    let terminal = stdin.is_terminal();
+                    Some(read_client_secret(&mut stdin.lock(), terminal)?)
+                }
             } else {
                 None
             };

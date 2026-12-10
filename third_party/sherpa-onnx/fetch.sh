@@ -102,10 +102,35 @@ fi
 
 if [[ ! -f "$ARCHIVE" ]]; then
   part="$(mktemp "${ARCHIVE}.part.XXXXXX")"
-  curl --fail --location --silent --show-error \
-    --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --connect-timeout 30 --max-time "$max_seconds" --max-filesize "$SIZE" \
-    --output "$part" "$URL"
+  deadline=$((SECONDS + max_seconds))
+  attempt=1
+  while true; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "fetch.sh: download timed out after ${max_seconds}s" >&2
+      exit 1
+    fi
+    connect_timeout=$(( remaining < 30 ? remaining : 30 ))
+    rc=0
+    if curl --fail --location --silent --show-error \
+      --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout "$connect_timeout" --max-time "$remaining" --max-filesize "$SIZE" \
+      --output "$part" "$URL"; then
+      break
+    else
+      rc=$?
+    fi
+    if (( attempt >= 4 || rc == 63 )); then
+      exit "$rc"
+    fi
+    remaining=$((deadline - SECONDS))
+    delay=$((2 * attempt))
+    if (( remaining <= delay )); then
+      exit "$rc"
+    fi
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
   if ! archive_matches "$part"; then
     echo "downloaded ${ARCHIVE} does not match its pinned size (${SIZE} bytes) and SHA-256; discarded" >&2
     exit 1
@@ -116,8 +141,49 @@ fi
 
 # Unpack beside the destination: the final mv is then a rename on the same
 # volume, not a copy of about 1 GB from the system temp drive (Windows CI).
+# Prefer parallel bzip2 decompressors when available (on Windows, the 123 MB
+# win-x64 archive takes ~3 minutes with single-threaded MSYS2 bzip2 vs ~25 s
+# with native 7-Zip + Win32 tar.exe).
+unpack_bz2_tar() {
+  local archive="$1" dest_dir="$2"
+  if command -v lbzip2 >/dev/null 2>&1; then
+    lbzip2 -dc "$archive" | tar -xf - -C "$dest_dir"
+    return
+  fi
+  if command -v pbzip2 >/dev/null 2>&1; then
+    pbzip2 -dc "$archive" | tar -xf - -C "$dest_dir"
+    return
+  fi
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      local seven_zip="" win_tar=""
+      if command -v 7z >/dev/null 2>&1; then
+        seven_zip="7z"
+      elif command -v cygpath >/dev/null 2>&1; then
+        local candidate
+        candidate="$(cygpath -u "${PROGRAMFILES:-C:\\Program Files}/7-Zip/7z.exe")"
+        [[ -x "$candidate" ]] && seven_zip="$candidate"
+      fi
+      if [[ -n "$seven_zip" ]]; then
+        if command -v cygpath >/dev/null 2>&1; then
+          local tar_candidate
+          tar_candidate="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}/System32/tar.exe")"
+          [[ -x "$tar_candidate" ]] && win_tar="$tar_candidate"
+        fi
+        if [[ -n "$win_tar" ]]; then
+          "$seven_zip" x -so -bd -tbzip2 "$archive" | "$win_tar" -xf - -C "$(cygpath -w "$dest_dir")"
+        else
+          "$seven_zip" x -so -bd -tbzip2 "$archive" | tar -xf - -C "$dest_dir"
+        fi
+        return
+      fi
+      ;;
+  esac
+  tar -xjf "$archive" -C "$dest_dir"
+}
+
 work="$(mktemp -d "${here}/unpack.XXXXXX")"
-tar -xjf "$ARCHIVE" -C "$work"
+unpack_bz2_tar "$ARCHIVE" "$work"
 src="$(find "$work" -mindepth 1 -maxdepth 2 -type d -name lib | head -n 1)"
 [[ -n "$src" ]] || { echo "no lib/ folder in ${ARCHIVE}" >&2; exit 1; }
 

@@ -1842,10 +1842,10 @@ mod tests {
         use broscribe_core::cleanup::{Doubt, PendingItem, Target};
 
         cx.update(crate::ui::theme::init);
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir,
-            fixture::synthetic_cli(dir),
+            fixture::fake_cli(dir),
         );
         let id = synthetic.meeting.clone();
         let mut meeting = lib.load_meeting(&id).unwrap();
@@ -2024,10 +2024,10 @@ mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let id = &synthetic.meeting;
         let mut meeting = lib.load_meeting(id).unwrap();
@@ -2126,10 +2126,10 @@ mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let id = &synthetic.meeting;
         let folder = lib.meeting_dir(id).unwrap();
@@ -2261,10 +2261,10 @@ mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let id = &synthetic.meeting;
         let mut meeting = lib.load_meeting(id).unwrap();
@@ -2316,10 +2316,10 @@ mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let id = &synthetic.meeting;
         let mut meeting = lib.load_meeting(id).unwrap();
@@ -2507,10 +2507,10 @@ mod tests {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let id = &synthetic.meeting;
         let mut meeting = lib.load_meeting(id).unwrap();
@@ -3501,10 +3501,10 @@ mod tests {
     fn transcribe_again_confirms_the_mode_the_queue_accepts(cx: &mut TestAppContext) {
         for paired in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_cli(
+            let (app, lib, synthetic) = crate::views::person_picker::fixtures::state_with_fake_cli(
                 cx,
                 dir.path(),
-                fixture::synthetic_cli(dir.path()),
+                fixture::fake_cli(dir.path()),
             );
             let mut saved = lib.load_meeting(&synthetic.meeting).unwrap();
             fixture::with_recording(&mut saved, &synthetic);
@@ -3877,6 +3877,7 @@ mod tests {
                 Arc::new(FakeProcessTreeControl::default()),
                 Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         };
         let lib_arg = lib_root.to_str().unwrap();
         let argv = ["broscribe", "--library", lib_arg, "--json"]
@@ -3926,10 +3927,10 @@ mod tests {
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, _) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, _) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let paths = app.read_with(cx, |state, _| state.paths().clone());
         let id = r92_import_moved(&paths, lib.root(), dir.path(), "r92-desktop-mixed.wav");
@@ -4028,10 +4029,10 @@ mod tests {
 
         cx.update(crate::ui::theme::init);
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, _) = crate::views::person_picker::fixtures::state_with_cli(
+        let (app, lib, _) = crate::views::person_picker::fixtures::state_with_fake_cli(
             cx,
             dir.path(),
-            fixture::synthetic_cli(dir.path()),
+            fixture::fake_cli(dir.path()),
         );
         let paths = app.read_with(cx, |state, _| state.paths().clone());
         let id = r92_import_moved(&paths, lib.root(), dir.path(), "r92-desktop-edit.wav");

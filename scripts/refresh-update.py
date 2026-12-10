@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 spec = importlib.util.spec_from_file_location("release_metadata", Path(__file__).with_name("release-metadata.py"))
 metadata = importlib.util.module_from_spec(spec)
@@ -53,7 +54,8 @@ def verify_disk_image(packages: Path) -> None:
         raise ValueError(f"{dmg.name} failed verification against {zip_path.name}")
 
 
-def refresh_manifest(release: dict, downloads: Path, packages: Path, now: datetime) -> dict:
+def refresh_manifest(release: dict, downloads: Path, packages: Path, now: datetime, *,
+                     release_notes: str | None = None) -> dict:
     tag, layout = release_assets(release)
     expected = {asset["name"] for asset in release["assets"]}
     if {path.name for path in downloads.iterdir()} != expected:
@@ -63,7 +65,8 @@ def refresh_manifest(release: dict, downloads: Path, packages: Path, now: dateti
         target.mkdir(parents=True)
         for name in names:
             (downloads / name).rename(target / name)
-    return metadata.combined_manifest(packages, tag, now, allow_legacy_layout=True)
+    return metadata.combined_manifest(packages, tag, now, allow_legacy_layout=True,
+                                      release_notes=release_notes)
 
 
 def require_baseline(release: dict, event: str, allow_missing: bool) -> bool:
@@ -98,14 +101,24 @@ def check_previous(old: dict, fresh: dict) -> None:
         raise ValueError("the existing update envelope describes different release artifacts")
 
 
-def publish_envelope(tag: str, cli: Path, signed: Path, backup: Path | None) -> None:
+def publish_envelope(tag: str, cli: Path, signed: Path, backup: Path | None, *, retries: int = 1) -> None:
+    def run_retry(command: list[str]) -> None:
+        attempts = max(1, retries)
+        for attempt in range(attempts):
+            try:
+                subprocess.run(command, timeout=120, check=True)
+                return
+            except subprocess.SubprocessError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(min(2.0 ** attempt, 8.0))
+
     def replace(path: Path, *, allow_expired: bool = False) -> None:
         expected = path.read_bytes()
-        subprocess.run(["gh", "release", "upload", tag, str(path), "--clobber"],
-                       timeout=120, check=True)
+        run_retry(["gh", "release", "upload", tag, str(path), "--clobber"])
         with tempfile.TemporaryDirectory() as download:
-            subprocess.run(["gh", "release", "download", tag, "--pattern", ENVELOPE,
-                            "--dir", download], timeout=120, check=True)
+            run_retry(["gh", "release", "download", tag, "--pattern", ENVELOPE,
+                       "--dir", download, "--clobber"])
             public = (Path(download) / ENVELOPE).read_bytes()
         verify(cli, public, allow_expired=allow_expired)
         if public != expected:
@@ -139,6 +152,7 @@ def main() -> int:
     parser.add_argument("--event", default="schedule")
     parser.add_argument("--allow-missing-baseline", action="store_true")
     parser.add_argument("--publish", type=Path)
+    parser.add_argument("--retries", type=int, default=1)
     args = parser.parse_args()
     if args.publish is not None:
         if args.cli is None or args.downloads is None or args.packages or args.out:
@@ -153,13 +167,15 @@ def main() -> int:
         tag, _ = release_assets(release)
         if args.publish is not None:
             backup = args.downloads / ENVELOPE if has_baseline else None
-            publish_envelope(tag, args.cli, args.publish, backup)
+            publish_envelope(tag, args.cli, args.publish, backup, retries=args.retries)
         elif args.downloads is None:
             for asset in release["assets"]:
                 print(asset["name"])
         else:
             old = authenticate_baseline(args.downloads / ENVELOPE, args.cli) if has_baseline else None
-            manifest = refresh_manifest(release, args.downloads, args.packages, datetime.now(timezone.utc))
+            prior_notes = old.get("release_notes") if isinstance(old, dict) else None
+            manifest = refresh_manifest(release, args.downloads, args.packages, datetime.now(timezone.utc),
+                                        release_notes=prior_notes)
             if old is not None:
                 check_previous(old, manifest)
             verify_disk_image(args.packages)

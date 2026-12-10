@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "broscribe-app"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 broscribe-core.workspace = true

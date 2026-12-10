@@ -1033,9 +1033,7 @@ mod tests {
 
     #[gpui::test]
     fn summary_credit_and_header_actions_fit_in_about(cx: &mut TestAppContext) {
-        use super::super::tests::{
-            meeting_control_bounds, meeting_test_shell, reply, synthetic_cli,
-        };
+        use super::super::tests::{fake_cli, meeting_control_bounds, meeting_test_shell, reply};
         use crate::views::person_picker::fixtures;
         use broscribe_core::config::ReadingSize;
 
@@ -1052,7 +1050,7 @@ mod tests {
             }]}),
         );
         let (app, lib, fixture) =
-            fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+            fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let mut enrichment = result();
         enrichment.stale = false;
         enrichment.instructions = None;

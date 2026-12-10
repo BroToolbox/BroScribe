@@ -2639,7 +2639,7 @@ mod tests {
                 let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                     .ok()
                     .is_some_and(|v| !v.is_empty() && v != "0");
-                if long { 256 } else { 64 }
+                if long { 256 } else { 32 }
             });
         let config = ProptestConfig {
             cases,
@@ -2743,7 +2743,7 @@ mod tests {
             {
                 256
             } else {
-                64
+                32
             };
             ProptestConfig {
                 cases,

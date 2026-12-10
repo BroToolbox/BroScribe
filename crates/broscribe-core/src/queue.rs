@@ -4905,7 +4905,9 @@ mod tests {
             .claim(&lib, &id, &Probe::new(std::process::id(), &[]))
             .unwrap()
             .unwrap();
-        std::process::abort();
+        // Exit abnormally without running Drop (skipping SIGABRT crash dumps).
+        std::mem::forget(_lease);
+        std::process::exit(1);
     }
 
     #[test]

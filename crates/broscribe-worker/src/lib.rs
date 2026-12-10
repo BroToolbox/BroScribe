@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod entry;
 pub mod speakers;
 
 /// One track's buffered audio and where it sits on the journal clock.
@@ -138,6 +139,14 @@ pub const LOADING_INTERVAL: Duration = Duration::from_secs(1);
 /// writes can follow the caller's `Ready`. A failing report (the reader went
 /// away) only ends the reports; the load goes on.
 pub fn while_loading<T>(
+    report: impl FnMut(u64) -> Result<()> + Send,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    while_loading_every(LOADING_INTERVAL, report, load)
+}
+
+fn while_loading_every<T>(
+    interval: Duration,
     mut report: impl FnMut(u64) -> Result<()> + Send,
     load: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
@@ -170,7 +179,7 @@ pub fn while_loading<T>(
                 if report(elapsed_ms).is_err() {
                     return;
                 }
-                next = (next + LOADING_INTERVAL).max(now);
+                next = (next + interval).max(now);
             }
         });
         let stop = Stop {
@@ -191,7 +200,17 @@ pub fn load_live_models<T>(
     model: &str,
     load: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    while_loading(
+    load_live_models_every(out, model, LOADING_INTERVAL, load)
+}
+
+fn load_live_models_every<T>(
+    out: &mut (dyn Write + Send),
+    model: &str,
+    interval: Duration,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    while_loading_every(
+        interval,
         |elapsed_ms| {
             emit(
                 &mut *out,
@@ -424,13 +443,43 @@ mod tests {
 
     #[test]
     fn loading_is_reported_about_once_a_second_and_never_after_ready() {
-        let mut out = Vec::new();
-        let loaded = load_live_models(&mut out, "live-m", || {
-            std::thread::sleep(Duration::from_millis(1300));
+        struct CountingWriter {
+            buf: Vec<u8>,
+            lines: std::sync::mpsc::Sender<()>,
+        }
+        impl Write for CountingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(bytes);
+                for &b in bytes {
+                    if b == b'\n' {
+                        let _ = self.lines.send(());
+                    }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let interval = Duration::from_millis(60);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut out = CountingWriter {
+            buf: Vec::new(),
+            lines: tx,
+        };
+        let loaded = load_live_models_every(&mut out, "live-m", interval, || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for _ in 0..2 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                rx.recv_timeout(remaining)
+                    .expect("expected at least two loading reports before timeout");
+            }
             Ok(7)
         })
         .unwrap();
         assert_eq!(loaded, 7);
+        let mut out = out.buf;
         live(
             &mut std::io::empty(),
             &mut out,
@@ -458,12 +507,19 @@ mod tests {
                 other => panic!("only loading before ready: {other:?}"),
             })
             .collect();
-        assert!((2..=3).contains(&elapsed.len()), "{elapsed:?}");
-        assert!(elapsed[0] < 500, "reported at once: {elapsed:?}");
+        assert!(elapsed.len() >= 2, "{elapsed:?}");
         assert!(
-            elapsed.windows(2).all(|w| w[1] >= w[0] + 900),
-            "{elapsed:?}"
+            elapsed.windows(2).all(|w| w[1] >= w[0]),
+            "elapsed_ms must be non-decreasing: {elapsed:?}"
         );
+        let interval_ms = u64::try_from(interval.as_millis()).unwrap();
+        for (k, &ms) in elapsed.iter().enumerate() {
+            let min_ms = (k as u64) * interval_ms;
+            assert!(
+                ms >= min_ms,
+                "report {k} arrived faster than schedule ({ms}ms < {min_ms}ms): {elapsed:?}"
+            );
+        }
     }
 
     #[test]

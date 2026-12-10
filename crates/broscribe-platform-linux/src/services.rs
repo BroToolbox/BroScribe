@@ -2427,25 +2427,62 @@ mod tests {
         );
     }
 
+    /// Attaches a test-owned pipe's read-end to FD 3 of `command`. Keeping the
+    /// returned `PipeWriter` open holds the helper alive while it reads from FD 3;
+    /// dropping it sends EOF so the helper exits cleanly with no PID-based kill.
+    fn attach_release_pipe(command: &mut Command) -> (std::io::PipeReader, std::io::PipeWriter) {
+        use std::os::unix::io::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let (rx, tx) = std::io::pipe().unwrap();
+        let raw_rx = rx.as_raw_fd();
+        // SAFETY: `pre_exec` calls only async-signal-safe `dup2` / `fcntl`
+        // to pass the test-owned pipe read-end on FD 3 without `FD_CLOEXEC`.
+        unsafe {
+            command.pre_exec(move || {
+                if raw_rx != 3 {
+                    if libc::dup2(raw_rx, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        (rx, tx)
+    }
+
     #[test]
     fn opener_that_keeps_stdout_open_does_not_block() {
+        use std::io::Write as _;
+
         // Like a browser started by xdg-open: a child holding stdout/stderr
         // open for long after the opener itself exits.
         // Execute immutable /bin/sh rather than a just-written executable:
         // a concurrent fork can temporarily inherit its writable descriptor.
         let mut opener = Command::new("/bin/sh");
-        opener.args(["-c", "(sleep 30; echo late) &\necho started\nexit 0"]);
+        let (release_rx, mut release_tx) = attach_release_pipe(&mut opener);
+        opener.args(["-c", "read -r _ <&3 &\necho started\nexit 0"]);
         let started = std::time::Instant::now();
         launch_detached(
             opener.arg("https://example.invalid/"),
             Duration::from_secs(10),
         )
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release_rx);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Writing succeeds only while the detached descendant still holds FD 3
+        // open and blocked on `read`; sending a newline also lets it exit cleanly.
+        release_tx
+            .write_all(b"\n")
+            .expect("detached helper should still be blocked on FD 3");
     }
 
     #[test]
     fn opener_failure_is_reported_and_a_lingering_opener_is_not_waited_for() {
+        use std::io::Write as _;
+
         assert!(
             launch_detached(
                 Command::new("/bin/sh").args(["-c", "exit 3"]),
@@ -2454,10 +2491,22 @@ mod tests {
             .is_err()
         );
         let mut lingering = Command::new("/bin/sh");
-        lingering.args(["-c", "exec sleep 30"]);
+        let (release_rx, mut release_tx) = attach_release_pipe(&mut lingering);
+        lingering.args(["-c", "read -r _ <&3"]);
         let started = std::time::Instant::now();
-        launch_detached(&mut lingering, Duration::from_millis(200)).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(5));
+        launch_detached(&mut lingering, Duration::from_millis(50)).unwrap();
+        drop(release_rx);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "launch_detached returned early ({elapsed:?}); lingering helper did not block"
+        );
+        assert!(elapsed < Duration::from_secs(3));
+        // Writing succeeds only while the lingering helper still holds FD 3
+        // open and blocked on `read`; sending a newline also lets it exit cleanly.
+        release_tx
+            .write_all(b"\n")
+            .expect("lingering helper should still be blocked on FD 3");
     }
 
     #[test]

@@ -1395,7 +1395,7 @@ fn a_claim_during_a_deletion_waits_for_its_commit() {
                 fx.queue().claim(&fx.lib, &job, &fx.probe)
             });
             wait.recv().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(!claimer.is_finished(), "the claim waits for the fence");
             let report = delete_meeting(&fx.lib, &fx.probe, &fx.opts(), &m.id);
             Ok((report, claimer))
@@ -1832,16 +1832,15 @@ fn a_discard_leaves_a_changed_journal_in_place() {
 /// nothing changed — no sample removed, no recheck requested — and
 /// following the instruction lets it finish.
 #[test]
-#[cfg(unix)]
 fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed() {
-    type Setup = fn(&Fx) -> Doubt;
+    type Setup = fn(&Fx) -> (Doubt, Option<LeaseHandle>);
     let cases: Vec<(&str, Setup)> = vec![
         ("the session's ledger damaged", |fx| {
             let file =
                 ledger::Store::library(fx.lib.root()).file(&ledger::Owner::Session(SESSION.into()));
             fs::copy(&file, file.with_extension("bak")).unwrap();
             fs::write(&file, b"{ torn").unwrap();
-            Doubt::RestoreLedger
+            (Doubt::RestoreLedger, None)
         }),
         ("a record job of the session still running", |fx| {
             let job = fx.enqueue(
@@ -1852,8 +1851,8 @@ fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed
                     "journal_dir": fx.journal_root().join(SESSION),
                 }),
             );
-            std::mem::forget(fx.claim(&job));
-            Doubt::InUse
+            let lease = fx.claim(&job);
+            (Doubt::InUse, Some(lease))
         }),
     ];
     for (name, setup) in cases {
@@ -1867,7 +1866,7 @@ fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed
             "Ana Example",
             vec![print(&pid, VoiceprintKind::Auto, Some("m-00abcd"), 1)],
         );
-        let reason = setup(&fx);
+        let (reason, lease) = setup(&fx);
         let report = discard_session(&fx.lib, &fx.probe, &fx.opts(), SESSION, AGENT_IDLE).unwrap();
         assert!(!report.complete, "{name}: {report:?}");
         let pending = report.pending.clone().expect(name);
@@ -1875,6 +1874,7 @@ fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed
             pending.items.iter().any(|i| i.reason == reason),
             "{name}: {pending:#?}"
         );
+        assert_eq!(pending.wait_message().is_some(), lease.is_some(), "{name}");
         assert!(audio.exists(), "{name}");
         assert!(fx.queue().job_dir(&job).exists(), "{name}");
         assert_eq!(
@@ -1884,7 +1884,10 @@ fn every_unproven_item_keeps_a_discard_pending_until_the_instruction_is_followed
         );
         assert!(fx.queue().get(&learning::job_id(MODEL)).is_err(), "{name}");
         assert!(has_discard_intent(&fx.journal_root(), SESSION), "{name}");
-        if reason == Doubt::RestoreLedger {
+        if let Some(lease) = lease {
+            assert_eq!(pending.advice, "Try again when it finishes.", "{name}");
+            lease.release(&fx.lib).unwrap();
+        } else if reason == Doubt::RestoreLedger {
             assert!(pending.advice.starts_with("Restore the required records"));
             fs::remove_file(&session_ledger).unwrap();
             let retry =
