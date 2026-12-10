@@ -140,13 +140,15 @@ origin() {
 park_pointer() { xdotool mousemove 1439 899; }
 
 # Click the centre of the named accessible node with the real pointer, then
-# park the pointer off-screen so hover tooltips never linger in a screenshot.
+# move to neutral window padding before parking off-screen so hover tooltips
+# receive a MouseMove outside the clicked control and never linger.
 click() {
   local window=$1 name=$2 role=${3:-}
   local node
   node="$(a11y locate "$name" ${role:+--role "$role"} --timeout 20)"
   read -r x y < <(jq -r '"\(.x + (.width / 2) | floor) \(.y + (.height / 2) | floor)"' <<<"$node")
   xdotool mousemove --window "$window" "$x" "$y" click 1
+  xdotool mousemove --sync --window "$window" 4 4
   park_pointer
 }
 
