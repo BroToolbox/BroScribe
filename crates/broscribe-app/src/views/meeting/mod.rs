@@ -1806,6 +1806,8 @@ enum NamingTarget {
 struct NamingSession {
     target: NamingTarget,
     speaker_anchor: Option<ElementId>,
+    /// The review card's speaker revision when the picker opened.
+    conflict_revision: Option<String>,
     /// The meeting's speakers when the picker opened: a reanalysis may give
     /// the speaker number to another voice, a regrouping may show it as
     /// another speaker.
@@ -1846,6 +1848,10 @@ fn voice_review_naming_id(speaker: SpeakerId) -> (&'static str, usize) {
     ("voice-review-other", speaker.number() as usize)
 }
 
+fn voice_review_line_key(speaker: SpeakerId) -> SharedString {
+    format!("voice-review-line-{speaker}").into()
+}
+
 /// The player key of a live decision's stretch of the recording.
 fn live_review_key(decision: u64) -> SharedString {
     format!("live-review-{decision}").into()
@@ -1874,7 +1880,11 @@ fn samples_of(view: &mut MeetingView) -> &mut SamplePlayback {
 fn naming_still_valid(session: &NamingSession, data: &MeetingData) -> bool {
     session.fence == SpeakerFence::of(&data.meeting)
         && match &session.target {
-            NamingTarget::Speaker(speaker) => data.speakers.iter().any(|row| row.id == *speaker),
+            NamingTarget::Speaker(speaker) => data
+                .speakers
+                .iter()
+                .chain(&data.speakers_without_evidence)
+                .any(|row| row.id == *speaker),
             NamingTarget::Line { segment_ids, .. } => data
                 .lines
                 .iter()
@@ -3530,6 +3540,34 @@ impl MeetingView {
         self.play_sample(key, clip, cx);
     }
 
+    fn toggle_voice_review_line(&mut self, speaker: SpeakerId, cx: &mut Context<Self>) {
+        let key = voice_review_line_key(speaker);
+        if self.samples.is_playing(&key) {
+            self.stop_sample(cx);
+            return;
+        }
+        let Some(line) = self
+            .data
+            .as_ref()
+            .and_then(|data| visible_conflict(&data.meeting, speaker))
+            .and_then(|conflict| conflict.lines.first())
+        else {
+            return;
+        };
+        let Some(source) = self.sample_source() else {
+            return;
+        };
+        self.play_sample(
+            key,
+            Clip {
+                source,
+                start_s: line.start,
+                end_s: line.end.min(line.start + ops::MAX_SAMPLE_S),
+            },
+            cx,
+        );
+    }
+
     /// Steps `speaker` to their next (or previous) sample and plays it.
     pub fn step_sample(&mut self, speaker: SpeakerId, forward: bool, cx: &mut Context<Self>) {
         let Some(source) = self.sample_source() else {
@@ -4170,25 +4208,7 @@ impl MeetingView {
                         return Notice::Error(identity_failure("Couldn't name the speaker.", &e));
                     }
                 };
-                if view.naming_is(generation) {
-                    if let Some(session) = view
-                        .naming
-                        .as_ref()
-                        .filter(|session| session.speaker_anchor.is_some())
-                    {
-                        let focus = if session.speaker_anchor
-                            == Some(voice_review_naming_id(speaker_id).into())
-                        {
-                            &view.review_focus
-                        } else {
-                            &view.title_focus
-                        };
-                        session.popover.dismiss_to(focus, window, cx);
-                        view.end_naming(cx);
-                    } else {
-                        view.dismiss_naming(window, cx);
-                    }
-                }
+                view.finish_speaker_naming(speaker_id, generation, window, cx);
                 view.remember_identity(history_target, "Identification", edit);
                 let message = view.named_speaker_message(&naming);
                 view.state
@@ -4196,6 +4216,35 @@ impl MeetingView {
                 Notice::Info(message)
             },
         );
+    }
+
+    fn finish_speaker_naming(
+        &mut self,
+        speaker: SpeakerId,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.naming.as_ref().filter(|n| n.generation == generation) else {
+            return;
+        };
+        if let Some(anchor) = &session.speaker_anchor {
+            let focus = if *anchor == voice_review_naming_id(speaker).into() {
+                &self.review_focus
+            } else {
+                &self.title_focus
+            };
+            session.popover.dismiss_to(focus, window, cx);
+            self.end_naming(cx);
+        } else {
+            self.dismiss_naming(window, cx);
+        }
+    }
+
+    fn shown_conflict_revision(&self, speaker: SpeakerId) -> Option<String> {
+        self.voice_review_focus.get(&speaker)?;
+        let meeting = &self.data.as_ref()?.meeting;
+        Some(ops::speaker_revision(meeting, meeting.speaker(speaker)?))
     }
 
     /// The fence of the speakers the view shows now, if loaded.
@@ -4210,14 +4259,22 @@ impl MeetingView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_speaker(speaker_id, person, None, window, cx);
+        self.confirm_speaker(
+            speaker_id,
+            PersonChoice::Existing(person),
+            None,
+            None,
+            window,
+            cx,
+        );
     }
 
     fn confirm_speaker(
         &mut self,
         speaker_id: SpeakerId,
-        person: PersonId,
+        choice: PersonChoice,
         conflict_revision: Option<String>,
+        picker_generation: Option<u64>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -4226,8 +4283,11 @@ impl MeetingView {
         };
         let model = self.model_and_thresholds(cx).0;
         let id = self.meeting_id.clone();
-        let accepting = conflict_revision.is_none();
-        let (wait, failed) = if accepting {
+        let proposal = match &choice {
+            PersonChoice::Existing(person) if conflict_revision.is_none() => Some(person.clone()),
+            _ => None,
+        };
+        let (wait, failed) = if proposal.is_some() {
             (
                 "Wait until the suggestion is accepted.",
                 "Couldn't accept the suggestion.",
@@ -4248,16 +4308,19 @@ impl MeetingView {
                     lib,
                     &id,
                     speaker_id,
-                    person.as_str(),
+                    choice.person_ref(),
                     &model,
-                    accepting.then_some(&person),
+                    proposal.as_ref(),
                     &fence,
                     conflict_revision.as_deref(),
                     true,
                 )
             },
-            move |view, result, _, cx| match result {
+            move |view, result, window, cx| match result {
                 Ok((naming, edit)) => {
+                    if let Some(generation) = picker_generation {
+                        view.finish_speaker_naming(speaker_id, generation, window, cx);
+                    }
                     view.remember_identity(EditTarget::Speaker(speaker_id), "Identification", edit);
                     let message = view.named_speaker_message(&naming);
                     view.state
@@ -4936,6 +4999,23 @@ impl MeetingView {
         self.start_naming_at(speaker_id, None, window, cx);
     }
 
+    fn start_voice_review_naming(
+        &mut self,
+        speaker: SpeakerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = self.voice_review_focus.get(&speaker) else {
+            return;
+        };
+        self.start_naming_at(
+            speaker,
+            Some((voice_review_naming_id(speaker).into(), focus.naming.clone())),
+            window,
+            cx,
+        );
+    }
+
     fn start_naming_at(
         &mut self,
         speaker_id: SpeakerId,
@@ -4943,11 +5023,12 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self
-            .data
-            .as_ref()
-            .and_then(|d| d.speakers.iter().find(|row| row.id == speaker_id))
-        else {
+        let Some(row) = self.data.as_ref().and_then(|data| {
+            data.speakers
+                .iter()
+                .chain(&data.speakers_without_evidence)
+                .find(|row| row.id == speaker_id)
+        }) else {
             return;
         };
         let label = format!("Name for {}", row.label);
@@ -5009,6 +5090,18 @@ impl MeetingView {
         let Some(data) = self.data.as_ref() else {
             return;
         };
+        let speaker_anchor = anchor.as_ref().map(|(id, _)| id.clone());
+        let conflict_revision = match (&target, &speaker_anchor) {
+            (NamingTarget::Speaker(speaker), Some(anchor))
+                if *anchor == voice_review_naming_id(*speaker).into() =>
+            {
+                let Some(revision) = self.shown_conflict_revision(*speaker) else {
+                    return;
+                };
+                Some(revision)
+            }
+            _ => None,
+        };
         let fence = SpeakerFence::of(&data.meeting);
         let voice = match &target {
             NamingTarget::Speaker(speaker) => Some(*speaker),
@@ -5018,7 +5111,6 @@ impl MeetingView {
         .map(std::sync::Arc::new);
         self.naming_generation += 1;
         let generation = self.naming_generation;
-        let speaker_anchor = anchor.as_ref().map(|(id, _)| id.clone());
         let opener = anchor
             .map(|(_, focus)| focus)
             .unwrap_or_else(|| match &target {
@@ -5066,6 +5158,7 @@ impl MeetingView {
         self.naming = Some(NamingSession {
             target,
             speaker_anchor,
+            conflict_revision,
             fence,
             generation,
             picker,
@@ -5141,6 +5234,19 @@ impl MeetingView {
                 .is_some_and(|d| naming_still_valid(session, d));
         if !current {
             self.end_naming(cx);
+            return;
+        }
+        if let (NamingTarget::Speaker(speaker), Some(revision)) =
+            (&session.target, &session.conflict_revision)
+        {
+            self.confirm_speaker(
+                *speaker,
+                choice,
+                Some(revision.clone()),
+                Some(generation),
+                window,
+                cx,
+            );
             return;
         }
         let fence = session.fence.clone();
@@ -9333,6 +9439,153 @@ mod tests {
         let speaker = meeting.speaker(sid(1)).unwrap();
         assert_eq!(speaker.assignment, Assignment::Confirmed);
         assert_eq!(speaker.person_id.as_ref(), Some(&fixture.ana));
+    }
+
+    fn open_voice_review_picker_with_keyboard(visual: &mut gpui::VisualTestContext) {
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(kit::tab_to(
+            visual,
+            tree.read(tree.find("voice-review-other-1")).1
+        ));
+        press_key(visual, "enter");
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_names_from_overview_and_returns_focus(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        visual.simulate_input("Caption Person");
+        press_key(visual, "enter");
+        visual.run_until_parked();
+
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(
+            meeting.speaker(sid(1)).unwrap().person_id.as_ref(),
+            Some(&fixture.placeholder)
+        );
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        view.update_in(visual, |view, window, _| {
+            assert!(view.picker().is_none());
+            assert!(view.review_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_cannot_overwrite_an_intervening_name(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        visual.simulate_input("Caption Person");
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                sid(1),
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        press_key(visual, "enter");
+        visual.run_until_parked();
+
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(
+            meeting.speaker(sid(1)).unwrap().person_id.as_ref(),
+            Some(&fixture.ana)
+        );
+        view.read_with(visual, |view, _| {
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Speaker(sid(1))),
+                Some(Notice::Error(message)) if message.contains("speaker or suggestion changed")
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_plays_the_only_line_when_it_was_renamed(cx: &mut TestAppContext) {
+        let (view, visual, app, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            meeting.segments.truncate(1);
+            meeting.segments[0].start = 5.;
+            meeting.segments[0].end = 25.;
+            meeting.speakers.truncate(1);
+            meeting.speakers[0].person_id = Some(fixture.jose.clone());
+            meeting.speakers[0].assignment = Assignment::Auto;
+        });
+        crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+        ops::with_index(&lib, |tx, index| {
+            let meeting = tx.load_meeting(&fixture.meeting)?;
+            ops::set_utterance_people(
+                tx,
+                index,
+                &fixture.meeting,
+                &[ops::segment_fingerprint(&meeting.segments[0])],
+                Some(fixture.ana.as_str()),
+                "fake",
+            )
+        })
+        .unwrap();
+        app.update(visual, |app, _| {
+            app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("voice-review-play-line-1")),
+            ("Button", "Play the line at 00:00:05")
+        );
+        assert!(kit::tab_to(visual, "Play the line at 00:00:05"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, visual),
+            PlayerState::Playing { position_s: 5. }
+        );
+        visual.executor().advance_clock(Duration::from_secs(14));
+        visual.run_until_parked();
+        assert!(app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        assert!(!app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
+    }
+
+    #[gpui::test]
+    fn voice_review_naming_action_after_reload_removed_the_card_is_ignored(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.read_with(visual, |view, _| {
+            assert!(view.voice_review_focus.contains_key(&sid(1)));
+        });
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                sid(1),
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        view.update_in(visual, |view, window, cx| {
+            assert!(!view.voice_review_focus.contains_key(&sid(1)));
+            view.start_voice_review_naming(sid(1), window, cx);
+            assert!(view.picker().is_none());
+        });
     }
 
     #[gpui::test]

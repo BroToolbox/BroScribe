@@ -214,9 +214,13 @@ impl MeetingView {
         let id = speaker.number() as usize;
         let voice = voice_label(speaker);
         let focus = &self.voice_review_focus[&speaker];
-        let key = sample_key(speaker);
-        let playable =
-            matches!(data.audio, AudioSource::Available { .. }) && !row.samples.is_empty();
+        let has_audio = matches!(data.audio, AudioSource::Available { .. });
+        let playable = has_audio && !row.samples.is_empty();
+        let key = if playable {
+            sample_key(speaker)
+        } else {
+            voice_review_line_key(speaker)
+        };
         let samples = SampleControls {
             key: &key,
             speaker: &voice,
@@ -244,6 +248,28 @@ impl MeetingView {
                     format!("Play a sample of {voice} from this meeting")
                 }))
                 .children(navigation);
+        } else if has_audio && let Some(line) = conflict.lines.first() {
+            let action = if self.samples.is_playing(&key) {
+                "Stop"
+            } else {
+                "Play"
+            };
+            let label = format!(
+                "{action} the line at {}",
+                broscribe_core::render::format_hms(line.start)
+            );
+            listen = listen.child(
+                button(
+                    ("voice-review-play-line", id),
+                    label.clone(),
+                    true,
+                    cx,
+                    move |this, _, cx| this.toggle_voice_review_line(speaker, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(label),
+            );
         }
         let line = conflict
             .lines
@@ -289,10 +315,6 @@ impl MeetingView {
                     )
                 }),
         );
-        let revision = ops::speaker_revision(
-            &data.meeting,
-            data.meeting.speaker(speaker).expect("shown speaker"),
-        );
         let mut decisions = div().flex().flex_wrap().gap_2().children(
             identity_conflict_people(conflict)
                 .enumerate()
@@ -302,7 +324,6 @@ impl MeetingView {
                     }
                     let name = &names[person];
                     let person = person.clone();
-                    let revision = revision.clone();
                     Some(
                         kit::design_button(
                             ("voice-review-name", ix),
@@ -313,13 +334,16 @@ impl MeetingView {
                             },
                             cx,
                             move |this, window, cx| {
-                                this.confirm_speaker(
-                                    speaker,
-                                    person.clone(),
-                                    Some(revision.clone()),
-                                    window,
-                                    cx,
-                                )
+                                if let Some(revision) = this.shown_conflict_revision(speaker) {
+                                    this.confirm_speaker(
+                                        speaker,
+                                        PersonChoice::Existing(person.clone()),
+                                        Some(revision),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             },
                         )
                         .accessibility_label(format!("Name {voice} as {name}")),
@@ -332,16 +356,7 @@ impl MeetingView {
             "Someone else…",
             true,
             cx,
-            move |this, window, cx| {
-                let opener = this.voice_review_focus[&speaker].naming.clone();
-                this.open_picker(
-                    NamingTarget::Speaker(speaker),
-                    format!("Name for {}", voice_label(speaker)),
-                    Some((anchor.into(), opener)),
-                    window,
-                    cx,
-                );
-            },
+            move |this, window, cx| this.start_voice_review_naming(speaker, window, cx),
         )
         .small()
         .ghost()
