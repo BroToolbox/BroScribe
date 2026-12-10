@@ -973,13 +973,18 @@ class DesktopArtifacts(unittest.TestCase):
                 else:
                     for bad_pdb in (
                         make_pdb(block_size=4096, num_blocks=16, truncate_to=56),
+                        make_pdb(block_size=4096, num_blocks=16, truncate_to=8192),
                         make_pdb(block_size=4096, num_blocks=2),
                         make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=0),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=3 * 4096 + 1),
                         make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=1048576),
                     ):
                         last.write_bytes(bad_pdb)
                         with self.assertRaisesRegex(ValueError, "truncated or malformed Windows PDB"):
                             package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                    # Exact directory-size boundary (num_dir_bytes == size) is accepted.
+                    last.write_bytes(make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=3 * 4096))
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}-exact", build)
                 last.write_bytes(valid_bytes)
                 archive_path = package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 self.assertTrue(archive_path.name.endswith("-symbols.zip"))

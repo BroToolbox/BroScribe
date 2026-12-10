@@ -272,6 +272,16 @@ class PublishAgeTests(unittest.TestCase):
             self.assertTrue(any("leak.txt" in p for p in problems))
             self.assertTrue(any("pgp.asc" in p for p in problems))
             self.assertTrue(any("tests/leak.txt" in p for p in problems))
+            # Oversized files must be flagged even if the path is PEM-allowlisted.
+            allowlisted = root / "scripts/check-repo-hygiene.py"
+            allowlisted.parent.mkdir(parents=True, exist_ok=True)
+            allowlisted.write_bytes(b"x" * 64)
+            (root / "big.txt").write_bytes(b"y" * 64)
+            with patch.object(hygiene, "MAX_SCAN_BYTES", 32):
+                oversized = hygiene.check_files(root, ["big.txt", "scripts/check-repo-hygiene.py"])
+            self.assertEqual(len(oversized), 2, oversized)
+            self.assertTrue(any("big.txt" in p and "scan limit" in p for p in oversized))
+            self.assertTrue(any("scripts/check-repo-hygiene.py" in p and "scan limit" in p for p in oversized))
 
     def test_index_download_supports_proxy_env_and_redirects(self):
         idx = age.Index(None, offline=False)

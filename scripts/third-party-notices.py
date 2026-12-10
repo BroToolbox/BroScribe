@@ -592,10 +592,15 @@ def render_spdx_sbom(inventory: dict, version: str,
             return "NOASSERTION"
         return re.sub(r"\s*/\s*", " OR ", value.strip())
 
+    def spdx_download_location(value: str | None) -> str:
+        text = (value or "").strip()
+        if text.startswith(("http://", "https://")) and not any(ch.isspace() for ch in text):
+            return text
+        return "NOASSERTION"
+
     for idx, pkg in enumerate(inventory["packages"]):
         spdx_id = safe_id("Crate", f"{pkg['name']}-{pkg['version']}", idx)
-        raw_url = pkg.get("source_url") or ""
-        download_loc = raw_url if raw_url.startswith(("http://", "https://")) else "NOASSERTION"
+        download_loc = spdx_download_location(pkg.get("source_url"))
         packages.append({
             "SPDXID": spdx_id,
             "name": pkg["name"],
@@ -637,15 +642,18 @@ def render_spdx_sbom(inventory: dict, version: str,
         })
     for idx, asset in enumerate(inventory["embedded"]):
         spdx_id = safe_id("Asset", Path(asset["file"]).name, idx)
+        source_text = (asset.get("source") or "").strip()
+        download_loc = spdx_download_location(source_text)
+        comment_parts = [p for p in (asset.get("project", ""), source_text if download_loc == "NOASSERTION" else "") if p]
         entry = {
             "SPDXID": spdx_id,
             "name": asset["file"],
             "versionInfo": "NOASSERTION",
-            "downloadLocation": asset.get("source") or "NOASSERTION",
+            "downloadLocation": download_loc,
             "licenseConcluded": asset.get("license") or "NOASSERTION",
             "licenseDeclared": asset.get("license") or "NOASSERTION",
             "filesAnalyzed": False,
-            "comment": asset.get("project", ""),
+            "comment": " — ".join(comment_parts),
         }
         if asset.get("sha256"):
             entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": asset["sha256"]}]

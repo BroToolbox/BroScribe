@@ -64,50 +64,18 @@ DOCKERFILE
 fi
 
 full_workspace=false
-link_app_bin=false
 if [[ $# -gt 0 ]]; then
   packages="$(printf '%q ' "$@")"
-  prev=""
-  app_excluded=false
-  spec_matches_app() {
-    local pat="${1%%@*}"
-    # shellcheck disable=SC2053
-    [[ -n "$pat" && "broscribe-app" == $pat ]]
-  }
   for arg in "$@"; do
     case "$arg" in
       --workspace|--all)
         full_workspace=true
-        link_app_bin=true
-        ;;
-      -p=*)
-        if spec_matches_app "${arg#-p=}"; then link_app_bin=true; fi
-        ;;
-      -p?*)
-        if spec_matches_app "${arg#-p}"; then link_app_bin=true; fi
-        ;;
-      --package=*)
-        if spec_matches_app "${arg#--package=}"; then link_app_bin=true; fi
-        ;;
-      --exclude=*)
-        if spec_matches_app "${arg#--exclude=}"; then app_excluded=true; fi
         ;;
     esac
-    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && spec_matches_app "$arg"; then
-      link_app_bin=true
-    fi
-    if [[ "$prev" == "--exclude" ]] && spec_matches_app "$arg"; then
-      app_excluded=true
-    fi
-    prev="$arg"
   done
-  if $app_excluded; then
-    link_app_bin=false
-  fi
 else
   packages="--workspace"
   full_workspace=true
-  link_app_bin=true
 fi
 
 # Packages: PipeWire and ALSA (capture, cpal), clang (bindgen for pipewire-sys),
@@ -171,7 +139,8 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
 cargo test --locked --no-fail-fast ${packages}
-if $link_app_bin; then
+selected_packages="$(cargo tree --locked --depth 0 ${packages})"
+if grep -E '^broscribe-app v' >/dev/null <<<"$selected_packages"; then
   # broscribe-app sets test = false on its bin and has no integration tests, so
   # cargo test alone does not link the shipping GUI executable.
   cargo build --locked -p broscribe-app --bin broscribe-app

@@ -46,10 +46,12 @@ def check_files(repo: Path, paths: list[str]) -> list[str]:
             problems.append(f"{rel}: tracked credential/key file ({suffix}) is forbidden")
             continue
         full = repo / rel
-        if not full.is_file() or rel in ALLOWED_PEM_FILES:
+        if not full.is_file():
             continue
         if full.stat().st_size > MAX_SCAN_BYTES:
             problems.append(f"{rel}: tracked file exceeds {MAX_SCAN_BYTES} bytes scan limit")
+            continue
+        if rel in ALLOWED_PEM_FILES:
             continue
         data = full.read_bytes()
         if PRIVATE_KEY_HEADER.search(data):

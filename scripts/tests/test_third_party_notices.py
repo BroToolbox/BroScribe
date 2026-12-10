@@ -391,7 +391,13 @@ class GenerateTests(unittest.TestCase):
                 "license": "MIT AND LicenseRef-utf8proc-Unicode-data",
                 "sha256": "a" * 64,
             }],
-            "embedded": [],
+            "embedded": [{
+                "file": "fonts/Inter-Regular.ttf",
+                "project": "Inter",
+                "source": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip (SHA-256 0000), extras/ttf/Inter-Regular.ttf",
+                "license": "OFL-1.1",
+                "sha256": "b" * 64,
+            }],
         }
         sbom = notices.render_spdx_sbom(
             inventory, "0.4.0",
@@ -400,6 +406,8 @@ class GenerateTests(unittest.TestCase):
         by_name = {pkg["name"]: pkg for pkg in sbom["packages"]}
         self.assertEqual(by_name["gpui-pre"]["downloadLocation"], "NOASSERTION")
         self.assertEqual(by_name["serde"]["downloadLocation"], "https://crates.io/crates/serde/1.0.228")
+        self.assertEqual(by_name["fonts/Inter-Regular.ttf"]["downloadLocation"], "NOASSERTION")
+        self.assertIn("Inter-4.1.zip", by_name["fonts/Inter-Regular.ttf"]["comment"])
         infos = sbom.get("hasExtractedLicensingInfos", [])
         self.assertEqual(len(infos), 1)
         self.assertEqual(infos[0]["licenseId"], "LicenseRef-utf8proc-Unicode-data")
