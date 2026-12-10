@@ -961,15 +961,14 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
-    /// A stored sample of the known voice ([`ops::reference_clip`]) of
-    /// each person a shown speaker's proposal or identity conflict names,
-    /// so the meeting's voice can be compared with theirs. A person without
-    /// a replayable sample has no entry.
+    /// The known voice ([`ops::reference_clip`]) of each person a shown
+    /// speaker's proposal or identity conflict names, so the meeting's voice
+    /// can be compared with theirs. A person without one has no entry.
     pub reference_voices: BTreeMap<PersonId, ops::Clip>,
 }
 
-/// [`MeetingData::reference_voices`]: one voiceprint read per person named
-/// by a shown speaker's proposal or identity conflict.
+/// [`MeetingData::reference_voices`] of each person named by a shown
+/// speaker's proposal or identity conflict.
 fn reference_voices(
     lib: &Library,
     cache_dir: &Path,
@@ -3679,7 +3678,7 @@ impl MeetingView {
         self.samples.is_playing(&key) || self.samples.is_pending(&key)
     }
 
-    /// Plays (or stops) the stored sample of `person`'s known voice, to
+    /// Plays (or stops) `person`'s known voice, to
     /// compare it with a speaker of this meeting. Nothing without one.
     pub fn toggle_reference_voice(&mut self, person: &PersonId, cx: &mut Context<Self>) {
         let Some(clip) = self
@@ -9968,9 +9967,19 @@ mod tests {
             meeting.speakers.truncate(1);
             meeting.speakers[0].person_id = Some(fixture.jose.clone());
             meeting.speakers[0].assignment = Assignment::Auto;
+            // Ana speaks, confirmed, only in this meeting.
+            let mut ana = Speaker::new(SpeakerId::new(2).unwrap(), "t0");
+            ana.person_id = Some(fixture.ana.clone());
+            ana.assignment = Assignment::Confirmed;
+            meeting.speakers.push(ana);
+            let mut line = meeting.segments[0].clone();
+            line.id = 2;
+            line.speaker = Some(SpeakerId::new(2).unwrap());
+            (line.start, line.end) = (30., 33.);
+            meeting.segments.push(line);
         });
         crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
-        let line = ops::with_index(&lib, |tx, index| {
+        ops::with_index(&lib, |tx, index| {
             let meeting = tx.load_meeting(&fixture.meeting)?;
             let line = ops::segment_fingerprint(&meeting.segments[0]);
             ops::set_utterance_people(
@@ -9980,28 +9989,7 @@ mod tests {
                 std::slice::from_ref(&line),
                 Some(fixture.ana.as_str()),
                 "fake",
-            )?;
-            Ok(line)
-        })
-        .unwrap();
-        let sha = lib
-            .load_meeting(&fixture.meeting)
-            .unwrap()
-            .recording
-            .unwrap()
-            .sha256;
-        fixtures::enroll(&lib, &fixture.ana, &fixtures::voice(0.6));
-        lib.write(|tx| {
-            let mut prints = tx.library().load_voiceprints(&fixture.ana)?;
-            let source = &mut prints.embeddings[0].source;
-            source.kind = broscribe_core::schema::VoiceprintKind::Confirmation;
-            source.meeting_id = Some(fixture.meeting.clone());
-            source.sha256 = Some(sha);
-            source.start = 5.0;
-            source.end = 10.0;
-            source.ranges = vec![[5.0, 10.0]];
-            source.line = Some(line);
-            tx.save_voiceprints(&prints)
+            )
         })
         .unwrap();
         fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));

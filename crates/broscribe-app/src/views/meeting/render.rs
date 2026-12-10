@@ -12,7 +12,7 @@ impl MeetingView {
         crate::ui::kit::badge(crate::ui::kit::BadgeTone::Neutral, text, cx)
     }
 
-    /// "Play {name}'s voice": the stored sample of `person`'s known voice
+    /// "Play {name}'s voice": `person`'s known voice
     /// ([`MeetingData::reference_voices`]), to compare with this meeting's
     /// speaker. `None` when there is no replayable sample of them.
     pub(super) fn reference_voice_button(

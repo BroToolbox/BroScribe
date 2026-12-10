@@ -89,6 +89,15 @@ fn rank_samples((a, b): (f64, f64), (c, d): (f64, f64)) -> std::cmp::Ordering {
 /// only ranks: a speaker with only short lines still gets them. Without a
 /// transcript, use saved clean diarization ranges as clips with empty text.
 pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
+    voice_lines(meeting, shown, false)
+}
+
+/// [`sample_clips`] without falling back to overlapped lines.
+pub(super) fn clean_sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
+    voice_lines(meeting, shown, true)
+}
+
+fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<SampleClip> {
     let shown = effective_speaker(meeting, shown);
     let Some(speaker) = meeting.speaker(shown) else {
         return Vec::new();
@@ -133,7 +142,11 @@ pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
             covered(&others, a, b) <= MAX_OVERLAP_SHARE * (b - a)
         })
         .collect();
-    let mut picked = if clear.is_empty() { own } else { clear };
+    let mut picked = if clear.is_empty() && !clean_only {
+        own
+    } else {
+        clear
+    };
     picked.sort_by(|x, y| rank_samples(capped(x), capped(y)));
     picked.truncate(MAX_SAMPLES);
     picked

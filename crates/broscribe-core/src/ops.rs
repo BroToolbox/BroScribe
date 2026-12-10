@@ -3682,12 +3682,9 @@ fn drop_meeting_samples(
 
 /// Moves `meeting`'s learned samples (every person, kind and model) to the
 /// speaker IDs of a new analysis, e.g. after reprocessing renumbered them:
-/// `new_speaker` gives the current speaker of each speaker of the
-/// `published` meeting. A sample whose previous speaker has no single
-/// successor (ambiguous or vanished) loses its recorded speaker, so
-/// attribution falls back to its audio ranges. A moved sample without
-/// ranges first records its previous speaker's runs inside its span, read
-/// from `published`, so it never stands for another voice of its new speaker.
+/// `new_speaker` gives the current speaker of each `published` one. A sample
+/// whose previous speaker has no single successor (ambiguous or vanished)
+/// loses its recorded speaker, so attribution falls back to its audio ranges.
 ///
 /// An auto sample stands for its speaker's auto naming, which the new
 /// analysis resolves afresh: its earlier auto person is that speaker's
@@ -3705,20 +3702,19 @@ fn drop_meeting_samples(
 /// picks the same one and skips the samples it already moved, instead of
 /// applying the mapping twice (which would undo a swap). A mapping that
 /// keeps every published speaker keeps the namespace too. Only voiceprint
-/// files with a sample that changed (speaker, namespace or ranges) or was removed
+/// files with a sample that changed (speaker or namespace) or was removed
 /// are saved. Returns the number of samples whose speaker changed.
 pub fn migrate_sample_speakers(
     tx: &mut WriteTx<'_>,
     meeting: &mut Meeting,
-    published: &Meeting,
+    published: &[SpeakerId],
     new_speaker: impl Fn(SpeakerId) -> Option<SpeakerId>,
 ) -> Result<usize> {
-    let ids: Vec<_> = published.speakers.iter().map(|s| s.id).collect();
     let old = std::mem::take(&mut meeting.speaker_namespace);
-    meeting.speaker_namespace = if ids.iter().all(|&s| new_speaker(s) == Some(s)) {
+    meeting.speaker_namespace = if published.iter().all(|&s| new_speaker(s) == Some(s)) {
         old.clone()
     } else {
-        successor_namespace(&old, &ids, &new_speaker)
+        successor_namespace(&old, published, &new_speaker)
     };
     let meeting = &*meeting;
     let mut changed = 0;
@@ -3757,20 +3753,6 @@ pub fn migrate_sample_speakers(
             {
                 dirty = true;
                 return false;
-            }
-            if e.source.ranges.is_empty()
-                && e.source.speaker_namespace != meeting.speaker_namespace
-                && let Some(recorded) = e.source.speaker_id
-            {
-                // Keep the old speaker's own runs while that analysis is
-                // known: the new speaker may hold other voices in the span.
-                e.source.ranges = speaker_runs(published, recorded)
-                    .into_iter()
-                    .map(|(a, b)| (a.max(e.source.start), b.min(e.source.end)))
-                    .filter(|(a, b)| b > a)
-                    .map(|(a, b)| [a as f32, b as f32])
-                    .collect();
-                dirty = true;
             }
             if speaker != e.source.speaker_id {
                 e.source.speaker_id = speaker;

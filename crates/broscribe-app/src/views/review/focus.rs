@@ -1373,7 +1373,7 @@ mod tests {
         #[gpui::test]
         fn identify_excludes_reference_voices_from_the_rows_meetings(cx: &mut TestAppContext) {
             use crate::ui::a11y_tree::draw_and_read;
-            use broscribe_core::schema::{Meeting, Source, VoiceprintKind};
+            use broscribe_core::schema::{Meeting, Source};
 
             let dir = tempfile::tempdir().unwrap();
             let (app, lib, s) = fixtures::state(cx, dir.path());
@@ -1387,6 +1387,13 @@ mod tests {
             second.speakers = vec![first.speakers[0].clone()];
             second.speakers[0].talk_s = 5.;
             second.segments = vec![first.segments[0].clone()];
+            // José and Ana speak, confirmed, only in the row's meetings.
+            first.speakers[2].assignment = Assignment::Confirmed;
+            first.speakers[2].person_id = Some(s.jose.clone());
+            let mut ana = first.speakers[2].clone();
+            ana.person_id = Some(s.ana.clone());
+            second.speakers.push(ana);
+            second.segments.push(first.segments[2].clone());
             ops::with_index(&lib, |tx, index| {
                 tx.save_meeting(&first)?;
                 index.upsert_meeting(tx, &first)?;
@@ -1397,29 +1404,9 @@ mod tests {
             .unwrap();
             crate::views::retention_fixtures::due_recording(&lib, &s.meeting);
             crate::views::retention_fixtures::due_recording(&lib, &other);
-            let from_meeting = |person: &PersonId, meeting_id: &MeetingId, vector: &[f32]| {
-                let sha = lib
-                    .load_meeting(meeting_id)
-                    .unwrap()
-                    .recording
-                    .unwrap()
-                    .sha256;
-                fixtures::enroll(&lib, person, vector);
-                lib.write(|tx| {
-                    let mut prints = tx.library().load_voiceprints(person)?;
-                    let source = &mut prints.embeddings[0].source;
-                    source.kind = VoiceprintKind::Confirmation;
-                    source.meeting_id = Some(meeting_id.clone());
-                    source.sha256 = Some(sha);
-                    source.start = 2.0;
-                    source.end = 6.0;
-                    source.ranges = vec![[2.0, 6.0]];
-                    tx.save_voiceprints(&prints)
-                })
-                .unwrap();
-            };
-            from_meeting(&s.jose, &s.meeting, &[1., 0.]);
-            from_meeting(&s.ana, &other, &[0.9, 0.4]);
+            // Voice matches without replayable audio.
+            fixtures::enroll(&lib, &s.jose, &[1., 0.]);
+            fixtures::enroll(&lib, &s.ana, &[0.9, 0.4]);
             fixtures::enroll_replayable(&lib, &s.ana_other, &[0.8, 0.6]);
             assert!(ops::reference_clip(&lib, dir.path(), &s.jose, &[]).is_some());
             assert!(ops::reference_clip(&lib, dir.path(), &s.ana, &[]).is_some());

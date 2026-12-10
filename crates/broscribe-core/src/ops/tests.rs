@@ -1775,105 +1775,117 @@ fn meeting_resolver_uses_only_independent_roster_evidence() {
     assert_eq!(m.speaker(sid(1)).unwrap().assignment, Assignment::Suggested);
 }
 
-#[test]
-fn reference_clip_uses_the_first_available_voice() {
-    let person = pid(ANA);
-    let mut m = meeting(MA, 10, Vec::new());
-    let mut recording = schema::tests::sample_meeting().recording.unwrap();
-    recording.state = RecordingState::Deleted;
-    m.recording = Some(recording);
-    let (tmp, lib) = setup(
-        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
-        vec![m.clone()],
-    );
-    let first = new_voiceprint(
-        &person,
-        MODEL,
-        &m,
-        &basis(0),
-        2.0,
-        4.0,
-        VoiceprintKind::Hint,
-        Strength::Confirmed,
-    );
-    let second = new_voiceprint(
-        &person,
-        MODEL,
-        &m,
-        &basis(0),
-        6.0,
-        9.0,
-        VoiceprintKind::Confirmation,
-        Strength::Confirmed,
-    );
-    lib.write(|tx| tx.upsert_voiceprints(&person, vec![first, second]))
-        .unwrap();
-    assert_eq!(reference_clip(&lib, tmp.path(), &person, &[]), None);
+/// A meeting on `day` with a recording: S1, confirmed as Ana, says `ana` on
+/// the microphone and S2 (Bruno, unnamed) says `bruno` on system audio.
+fn ana_and_bruno(id: &str, day: u32, ana: &[(f64, f64)], bruno: &[(f64, f64)]) -> Meeting {
+    let mut s1 = spk(1, None);
+    s1.assignment = Assignment::Confirmed;
+    s1.person_id = Some(pid(ANA));
+    let mut s2 = spk(2, None);
+    s2.track = "t1".into();
+    let mut m = meeting(id, day, vec![s1, s2]);
+    let lines = ana.iter().map(|&r| (1, "t0", r));
+    let lines = lines.chain(bruno.iter().map(|&r| (2, "t1", r)));
+    m.segments = lines
+        .enumerate()
+        .map(|(i, (speaker, track, (start, end)))| Segment {
+            track: track.into(),
+            end,
+            ..seg(i as u32, speaker, start, "line")
+        })
+        .collect();
+    m.segments.sort_by(|a, b| a.start.total_cmp(&b.start));
+    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
+    m
+}
 
-    kept_enrollment(&lib, &person, b"synthetic enrollment");
-    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
-    assert!(matches!(clip.source, ClipSource::Enrollment { person_id, .. } if person_id == person));
+/// A library of Ana and `meetings`, each recording on disk unless deleted.
+fn known_voice_library(meetings: Vec<Meeting>) -> (TempDir, Library) {
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let (tmp, lib) = setup(vec![(ana, vec![])], meetings.clone());
+    for m in &meetings {
+        if let Some(audio) = lib.meeting_audio_path(m).unwrap() {
+            fs::write(audio, b"audio").unwrap();
+        }
+    }
+    (tmp, lib)
+}
+
+/// Ana's known voice in `lib`, as the meeting and seconds it plays.
+fn known_voice(tmp: &TempDir, lib: &Library, exclude: &[&str]) -> Option<(String, f64, f64)> {
+    let exclude: Vec<_> = exclude.iter().map(|m| mid(m)).collect();
+    let clip = reference_clip(lib, tmp.path(), &pid(ANA), &exclude)?;
+    let source = match clip.source {
+        ClipSource::Meeting { meeting_id, .. } => meeting_id.to_string(),
+        ClipSource::Enrollment { .. } => "enrollment".into(),
+    };
+    Some((source, clip.start_s, clip.end_s))
 }
 
 #[test]
-fn reference_clip_ignores_weak_samples() {
-    let person = pid(ANA);
-    let (tmp, lib) = setup(
-        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
-        Vec::new(),
+fn reference_clip_plays_a_clean_line_of_another_meeting_newest_first() {
+    let (tmp, lib) = known_voice_library(vec![
+        // Bruno talks over most of Ana's long line from the other track.
+        ana_and_bruno(MB, 10, &[(0.0, 10.0), (20.0, 24.0)], &[(2.0, 8.0)]),
+        ana_and_bruno(MA, 12, &[(30.0, 33.0)], &[]),
+    ]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 30.0, 33.0)));
+    assert_eq!(
+        known_voice(&tmp, &lib, &[MA]),
+        Some((MB.into(), 20.0, 24.0))
     );
-    kept_enrollment(&lib, &person, b"synthetic weak enrollment");
+    assert_eq!(known_voice(&tmp, &lib, &[MA, MB]), None);
+}
+
+#[test]
+fn reference_clip_prefers_an_enrollment_capped_to_max_sample() {
+    let (tmp, lib) = known_voice_library(vec![ana_and_bruno(MA, 12, &[(30.0, 33.0)], &[])]);
+    kept_enrollment(&lib, &pid(ANA), b"synthetic enrollment");
     lib.write(|tx| {
-        let mut prints = lib.load_voiceprints(&person)?;
-        prints.embeddings[0].strength = Strength::Weak;
+        let mut prints = lib.load_voiceprints(&pid(ANA))?;
+        prints.embeddings[0].source.end = 40.0;
         tx.save_voiceprints(&prints)
     })
     .unwrap();
-    assert_eq!(reference_clip(&lib, tmp.path(), &person, &[]), None);
+    assert_eq!(
+        known_voice(&tmp, &lib, &[]),
+        Some(("enrollment".into(), 12.0, 12.0 + MAX_SAMPLE_S))
+    );
 }
 
 #[test]
-fn reference_clip_plays_longest_contributing_range_capped_to_max_sample() {
-    let person = pid(ANA);
-    let mut m = meeting(MA, 10, Vec::new());
-    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
-    let (tmp, lib) = setup(
-        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
-        vec![m.clone()],
-    );
-    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
+fn reference_clip_skips_meetings_without_their_recording_or_confirmed_voice() {
+    let mut deleted = ana_and_bruno(MA, 14, &[(30.0, 33.0)], &[]);
+    deleted.recording.as_mut().unwrap().state = RecordingState::Deleted;
+    let mut auto = ana_and_bruno(MC, 13, &[(30.0, 33.0)], &[]);
+    auto.speakers[0].assignment = Assignment::Auto;
+    // Ana's confirmed voice is grouped into Bruno's.
+    let mut grouped = ana_and_bruno(MD, 12, &[(30.0, 33.0)], &[]);
+    grouped.speakers[1].track = "t0".into();
+    grouped.speaker_groups = vec![schema::SpeakerGroup::new(
+        sid(2),
+        [sid(1)],
+        schema::GroupOrigin::User,
+    )];
+    let (tmp, lib) = known_voice_library(vec![
+        deleted,
+        auto,
+        grouped,
+        ana_and_bruno(MB, 10, &[(20.0, 24.0)], &[]),
+    ]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
+}
 
-    let mut short_turns = new_voiceprint(
-        &person,
-        MODEL,
-        &m,
-        &basis(0),
-        10.0,
-        103.0,
-        VoiceprintKind::Confirmation,
-        Strength::Confirmed,
-    );
-    short_turns.source.ranges = vec![[10.0, 12.0], [100.0, 103.0]];
-    lib.write(|tx| tx.upsert_voiceprints(&person, vec![short_turns]))
-        .unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
-    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
-
-    let mut long_turn = new_voiceprint(
-        &person,
-        MODEL,
-        &m,
-        &basis(0),
-        10.0,
-        120.0,
-        VoiceprintKind::Confirmation,
-        Strength::Confirmed,
-    );
-    long_turn.source.ranges = vec![[10.0, 12.0], [100.0, 120.0]];
-    lib.write(|tx| tx.upsert_voiceprints(&person, vec![long_turn]))
-        .unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
-    assert_eq!((clip.start_s, clip.end_s), (100.0, 100.0 + MAX_SAMPLE_S));
+#[test]
+fn reference_clip_tries_the_next_meeting_when_every_line_is_overlapped() {
+    let overlapped = ana_and_bruno(MA, 12, &[(0.0, 10.0)], &[(2.0, 8.0)]);
+    let (tmp, lib) = known_voice_library(vec![
+        overlapped.clone(),
+        ana_and_bruno(MB, 10, &[(20.0, 24.0)], &[]),
+    ]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MB.into(), 20.0, 24.0)));
+    let (tmp, lib) = known_voice_library(vec![overlapped]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), None);
 }
 
 #[test]
@@ -1942,192 +1954,6 @@ fn confirming_a_centroid_without_ranges_stores_the_speakers_own_turns() {
     assert_eq!(print.strength, Strength::Confirmed);
     assert_eq!((print.source.start, print.source.end), (10.0, 103.0));
     assert_eq!(print.source.ranges, vec![[10.0, 12.0], [100.0, 103.0]]);
-}
-
-/// [`ana_around_bruno`] with Ana's confirmed sample as an older version
-/// stored it (the envelope only, no ranges) and an older enrollment to fall
-/// back to.
-fn legacy_envelope_of_ana() -> (TempDir, Library, Meeting, PersonId) {
-    let m = ana_around_bruno();
-    let (tmp, lib) = setup(Vec::new(), vec![m.clone()]);
-    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
-    let out = with_index(&lib, |tx, idx| {
-        name_speaker(tx, idx, &mid(MA), sid(1), "Ana Example", Vec::new(), MODEL)
-    })
-    .unwrap();
-    let ana = out.person_id;
-    kept_enrollment(&lib, &ana, b"synthetic enrollment");
-    lib.write(|tx| {
-        let mut prints = lib.load_voiceprints(&ana)?;
-        prints.embeddings.rotate_left(1);
-        prints.embeddings.last_mut().unwrap().source.ranges.clear();
-        tx.save_voiceprints(&prints)
-    })
-    .unwrap();
-    let m = lib.load_meeting(&m.id).unwrap();
-    (tmp, lib, m, ana)
-}
-
-#[test]
-fn reference_clip_plays_one_own_turn_of_a_legacy_envelope_or_skips_it() {
-    let (tmp, lib, m, ana) = legacy_envelope_of_ana();
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert!(matches!(&clip.source, ClipSource::Meeting { meeting_id, .. } if *meeting_id == m.id));
-    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
-
-    // Reanalysed: the speaker number no longer proves whose turns these are.
-    let mut reanalysed = m.clone();
-    reanalysed.speaker_namespace = "reanalysed".into();
-    lib.write(|tx| tx.save_meeting(&reanalysed)).unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert!(matches!(clip.source, ClipSource::Enrollment { .. }));
-}
-
-#[test]
-fn reference_clip_plays_a_confirmed_run_not_one_line_of_it() {
-    let mut m = ana_around_bruno();
-    m.segments = vec![
-        seg(0, 2, 20.0, "before"),
-        Segment {
-            end: 36.0,
-            ..seg(1, 1, 30.0, "one")
-        },
-        Segment {
-            end: 42.0,
-            ..seg(2, 1, 36.0, "two")
-        },
-        Segment {
-            end: 50.0,
-            ..seg(3, 1, 42.0, "three")
-        },
-        seg(4, 2, 50.0, "after"),
-    ];
-    let ana = pid(ANA);
-    let (tmp, lib) = setup(
-        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
-        vec![m.clone()],
-    );
-    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
-    // As naming a voice stores it: one run, speaker set, no ranges.
-    let mut run = new_voiceprint(
-        &ana,
-        MODEL,
-        &m,
-        &basis(0),
-        30.0,
-        50.0,
-        VoiceprintKind::Confirmation,
-        Strength::Confirmed,
-    );
-    run.source.set_speaker(&m, sid(1));
-    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![run]))
-        .unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert_eq!((clip.start_s, clip.end_s), (30.0, 30.0 + MAX_SAMPLE_S));
-}
-
-#[test]
-fn reference_clip_skips_a_legacy_envelope_whose_speaker_reanalysis_cleared() {
-    let (tmp, lib, m, ana) = legacy_envelope_of_ana();
-    // As an earlier reanalysis with no successor for Ana's voice left it.
-    let mut reanalysed = m.clone();
-    reanalysed.speaker_namespace = "reanalysed".into();
-    lib.write(|tx| {
-        let mut prints = lib.load_voiceprints(&ana)?;
-        let sample = &mut prints.embeddings.last_mut().unwrap().source;
-        sample.speaker_id = None;
-        sample.speaker_namespace = "reanalysed".into();
-        tx.save_voiceprints(&prints)?;
-        tx.save_meeting(&reanalysed)
-    })
-    .unwrap();
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert!(matches!(clip.source, ClipSource::Enrollment { .. }));
-}
-
-/// Reanalyses `m` into `new` through the real sample remap.
-fn reanalyse(
-    lib: &Library,
-    m: &Meeting,
-    mut new: Meeting,
-    to: impl Fn(SpeakerId) -> Option<SpeakerId>,
-) {
-    lib.write(|tx| {
-        migrate_sample_speakers(tx, &mut new, m, to)?;
-        tx.save_meeting(&new)
-    })
-    .unwrap();
-}
-
-#[test]
-fn reanalysis_with_no_successor_keeps_a_legacy_envelope_to_its_own_turn() {
-    // Ana's voice vanishes from the new analysis.
-    let (tmp, lib, m, ana) = legacy_envelope_of_ana();
-    reanalyse(&lib, &m, m.clone(), |s| (s == sid(2)).then_some(s));
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert!(matches!(&clip.source, ClipSource::Meeting { .. }));
-    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
-}
-
-#[test]
-fn reanalysis_merging_speakers_never_plays_the_other_voice_as_a_legacy_envelope() {
-    // The new analysis puts Ana and Bruno under one speaker.
-    let (tmp, lib, m, ana) = legacy_envelope_of_ana();
-    let mut merged = m.clone();
-    merged.speakers.retain(|s| s.id == sid(1));
-    for s in &mut merged.segments {
-        s.speaker = Some(sid(1));
-    }
-    reanalyse(&lib, &m, merged, |_| Some(sid(1)));
-    let clip = reference_clip(&lib, tmp.path(), &ana, &[]).unwrap();
-    assert!(matches!(&clip.source, ClipSource::Meeting { .. }));
-    assert_eq!((clip.start_s, clip.end_s), (100.0, 103.0));
-}
-
-#[test]
-fn reference_clip_excludes_specified_meetings() {
-    let person = pid(ANA);
-    let mut m = meeting(MA, 10, vec![spk(1, None)]);
-    m.recording = Some(schema::tests::sample_meeting().recording.unwrap());
-    let (tmp, lib) = setup(
-        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
-        vec![m.clone()],
-    );
-    fs::write(lib.meeting_audio_path(&m).unwrap().unwrap(), b"audio").unwrap();
-
-    kept_enrollment(&lib, &person, b"synthetic enrollment");
-    let mut from_meeting = new_voiceprint(
-        &person,
-        MODEL,
-        &m,
-        &basis(0),
-        0.0,
-        2.0,
-        VoiceprintKind::Confirmation,
-        Strength::Confirmed,
-    );
-    from_meeting.source.set_speaker(&m, sid(1));
-    lib.write(|tx| tx.upsert_voiceprints(&person, vec![from_meeting.clone()]))
-        .unwrap();
-
-    let clip = reference_clip(&lib, tmp.path(), &person, &[]).unwrap();
-    assert!(matches!(clip.source, ClipSource::Meeting { meeting_id, .. } if meeting_id == m.id));
-
-    let excluded = reference_clip(&lib, tmp.path(), &person, std::slice::from_ref(&m.id)).unwrap();
-    assert!(
-        matches!(excluded.source, ClipSource::Enrollment { person_id, .. } if person_id == person)
-    );
-
-    lib.write(|tx| {
-        let mut prints = lib.load_voiceprints(&person)?;
-        prints.embeddings.retain(|p| p.id == from_meeting.id);
-        tx.save_voiceprints(&prints)
-    })
-    .unwrap();
-    assert_eq!(
-        reference_clip(&lib, tmp.path(), &person, std::slice::from_ref(&m.id)),
-        None
-    );
 }
 
 #[test]
@@ -2420,9 +2246,10 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
     .unwrap();
 
     let mut migrated = m.clone();
+    let published = [sid(1), sid(2), sid(3)];
     let changed = lib
         .write(|tx| {
-            migrate_sample_speakers(tx, &mut migrated, &m, |s| match s.number() {
+            migrate_sample_speakers(tx, &mut migrated, &published, |s| match s.number() {
                 1 => Some(sid(2)),
                 2 => Some(sid(1)),
                 _ => None,
@@ -2438,10 +2265,12 @@ fn remapping_moves_every_persons_meeting_samples_and_clears_unmapped_speakers() 
     assert!(retry.speaker_namespace.is_empty());
     let changed_again = lib
         .write(|tx| {
-            migrate_sample_speakers(tx, &mut retry, &m, |s| match s.number() {
-                1 => Some(sid(2)),
-                2 => Some(sid(1)),
-                _ => None,
+            migrate_sample_speakers(tx, &mut retry, &[sid(3), sid(2), sid(1)], |s| {
+                match s.number() {
+                    1 => Some(sid(2)),
+                    2 => Some(sid(1)),
+                    _ => None,
+                }
             })
         })
         .unwrap();
@@ -2513,10 +2342,12 @@ fn remapping_rewrites_only_the_files_whose_samples_change() {
         std::fs::read(path(person)).unwrap()
     };
     let (ana, bia) = (compact(ANA), compact(BIA));
+    let published = [sid(1), sid(2)];
+
     // Every published speaker keeps its ID: nothing changes or is written.
     let mut same = m.clone();
     let changed = lib
-        .write(|tx| migrate_sample_speakers(tx, &mut same, &m, Some))
+        .write(|tx| migrate_sample_speakers(tx, &mut same, &published, Some))
         .unwrap();
     assert_eq!(changed, 0);
     assert_eq!(same.speaker_namespace, m.speaker_namespace);
@@ -2528,7 +2359,9 @@ fn remapping_rewrites_only_the_files_whose_samples_change() {
     let mut renumbered = m.clone();
     let changed = lib
         .write(|tx| {
-            migrate_sample_speakers(tx, &mut renumbered, &m, |s| (s == sid(1)).then_some(s))
+            migrate_sample_speakers(tx, &mut renumbered, &published, |s| {
+                (s == sid(1)).then_some(s)
+            })
         })
         .unwrap();
     assert_eq!(changed, 1);
@@ -2583,8 +2416,12 @@ fn moved_auto_samples_follow_the_new_resolution() {
         speaker.assignment = assignment;
         speaker.person_id = person;
     }
-    lib.write(|tx| migrate_sample_speakers(tx, &mut renamed, &m, |s| Some(sid(3 - s.number()))))
-        .unwrap();
+    lib.write(|tx| {
+        migrate_sample_speakers(tx, &mut renamed, &[sid(1), sid(2)], |s| {
+            Some(sid(3 - s.number()))
+        })
+    })
+    .unwrap();
     // Ana's sample went with her earlier naming of the old S1; Bia's moved.
     assert!(auto_speakers(ANA).is_empty());
     assert_eq!(auto_speakers(BIA), [Some(sid(1))]);
