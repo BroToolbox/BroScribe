@@ -2419,6 +2419,7 @@ mod tests {
             index: IndexState::default(),
             install: None,
             build: None,
+            startup_pending: false,
         };
         let received =
             |state: DaemonState| to_the_microsecond(state.recording.expect("recording").health);

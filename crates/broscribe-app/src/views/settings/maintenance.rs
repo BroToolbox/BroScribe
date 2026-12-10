@@ -146,6 +146,7 @@ fn activity_item(operation: Operation) -> Option<ActivityItem> {
         kind,
         label: label.into(),
         meeting: None,
+        target: None,
         state: ActivityState::Running,
         progress: ActivityProgress {
             fraction: None,
@@ -155,6 +156,8 @@ fn activity_item(operation: Operation) -> Option<ActivityItem> {
         // Dismissals bind to the same run as the row, while its feed bucket
         // stays keyed by the operation.
         failure_attempt: Some(run.to_string()),
+        needs_model: false,
+        holds_only_copy: false,
         actions: Vec::new(),
         expires_at: None,
         import_path: None,

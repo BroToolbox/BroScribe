@@ -8817,6 +8817,7 @@ mod tests {
                         kind: ActivityKind::Other,
                         label: "Synthetic activity".into(),
                         meeting: None,
+                        target: None,
                         state: status,
                         progress: ActivityProgress {
                             fraction: None,
@@ -8824,6 +8825,8 @@ mod tests {
                         },
                         started_at: broscribe_core::schema::now(),
                         failure_attempt: None,
+                        needs_model: false,
+                        holds_only_copy: false,
                         actions: Vec::new(),
                         expires_at: None,
                         related_meetings: Vec::new(),
@@ -8890,6 +8893,7 @@ mod tests {
                         kind: ActivityKind::SearchRefresh,
                         label: "Index rebuilt · some updates skipped".into(),
                         meeting: None,
+                        target: None,
                         state: ActivityState::DoneWithProblems,
                         progress: ActivityProgress {
                             fraction: None,
@@ -8897,6 +8901,8 @@ mod tests {
                         },
                         started_at: broscribe_core::schema::now(),
                         failure_attempt: Some(attempt.into()),
+                        needs_model: false,
+                        holds_only_copy: false,
                         actions: Vec::new(),
                         expires_at: None,
                         related_meetings: Vec::new(),
@@ -9723,12 +9729,15 @@ mod tests {
                     kind: ActivityKind::Import,
                     label: format!("Importing the synthetic telescope recording {i}"),
                     meeting: None,
+                    target: None,
                     state: ActivityState::Queued,
                     progress: ActivityProgress {
                         fraction: None,
                         words: "Queued · 2 jobs ahead".into(),
                     },
                     failure_attempt: None,
+                    needs_model: false,
+                    holds_only_copy: false,
                     started_at: start,
                     actions: vec![ActivityAction::app(ActivityVerb::Cancel)],
                     expires_at: None,
@@ -9741,12 +9750,15 @@ mod tests {
                 kind: ActivityKind::Import,
                 label: "Import unfinished".into(),
                 meeting: None,
+                target: None,
                 state: ActivityState::DoneWithProblems,
                 progress: ActivityProgress {
                     fraction: None,
                     words: "0 imported · 1 still being processed · Run it again later.".into(),
                 },
                 failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
                 started_at: start,
                 actions: vec![ActivityAction::app(ActivityVerb::Retry)],
                 expires_at: None,
@@ -10022,6 +10034,601 @@ mod tests {
         visual.update(|window, cx| {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
+    }
+
+    #[gpui::test]
+    fn activity_failed_recording_shows_context_actions_and_persists_dismiss_across_relaunch(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
+        use broscribe_ipc::{DaemonState, Event, StoppedRecording, StoppedRecordingState};
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let discarded_commands = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let state = shell_state_with_fake_cli(cx, dir.path(), {
+            let discarded_commands = discarded_commands.clone();
+            move |req, _| {
+                let joined = req.full_joined();
+                if joined.contains("record discard") {
+                    discarded_commands.lock().unwrap().push(joined.clone());
+                }
+                if joined.contains("record discard --session s-20260104-141500-cafe --yes") {
+                    Ok(serde_json::json!({
+                        "status": "discarded",
+                        "session_id": "s-20260104-141500-cafe",
+                        "cleanup": "pending"
+                    }))
+                } else {
+                    crate::test_support::cli_result_raw(0, b"")
+                }
+            }
+        });
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = FakeProcessProbe::new(1);
+        let session = "s-20260104-141500-cafe";
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let journal_dir = broscribe_core::lifecycle::journal_root(&data_dir).join(session);
+        let job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({
+                        "session_id": session,
+                        "journal_dir": journal_dir,
+                    }),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "model missing: /synthetic/private/parakeet-tdt")
+            .unwrap();
+        lease.release(&lib).unwrap();
+
+        let daemon_state: DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 123,
+            "version": "synthetic",
+            "protocol": broscribe_ipc::PROTOCOL_VERSION,
+            "library": lib.root().canonicalize().unwrap(),
+            "recording": null,
+            "jobs": { "running": null, "waiting": 0, "deferred": 0 },
+            "preview": { "state": "off" }
+        }))
+        .unwrap();
+        let mut reported = daemon_state.clone();
+        reported.stopped.push(StoppedRecording {
+            session_id: session.into(),
+            title: Some("Synthetic quarterly review".into()),
+            tags: Vec::new(),
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Failed {
+                error: Some("model missing: /synthetic/private/parakeet-tdt".into()),
+            },
+        });
+        let daemon = cx.update(|cx| {
+            crate::daemon::DaemonClient::detached(
+                Arc::new(crate::daemon::SocketTransport::new(data_dir.clone())),
+                cx,
+            )
+        });
+        state.update(cx, |state, cx| state.attach_daemon(daemon.clone(), cx));
+        daemon.update(cx, |daemon, cx| {
+            daemon.received(Event::State(Box::new(reported.clone())), cx)
+        });
+        state.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+        visual.run_until_parked();
+
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("job-target")).1,
+                "Synthetic quarterly review"
+            );
+            assert_eq!(
+                tree.read(tree.find("job-failure")).1,
+                "A model it needs isn't installed."
+            );
+            assert_eq!(tree.read(tree.find("job-try-again")).0, "Button");
+            assert_eq!(tree.read(tree.find("job-discard-recording")).0, "Button");
+            assert_eq!(tree.read(tree.find("job-models")).0, "Button");
+            assert_eq!(tree.read(tree.find("job-copy-details")).0, "Button");
+            assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
+
+        // Copy details puts path-free diagnostic info on the clipboard.
+        kit::dialog_gate::click(visual, "job-copy-details", Role::Button);
+        visual.run_until_parked();
+        let copied = visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(copied.contains(job.as_str()), "{copied}");
+        assert!(
+            copied.contains("Cause: A model it needs isn't installed."),
+            "{copied}"
+        );
+        assert!(
+            !copied.contains("/synthetic/private"),
+            "Copy details must never leak raw filesystem paths: {copied}"
+        );
+
+        // Discard recording opens a destructive confirmation dialog before running CLI.
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-discard-title")).1,
+                "Discard “Synthetic quarterly review”?"
+            );
+        });
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("activity-discard-cancel"))
+        );
+        assert!(discarded_commands.lock().unwrap().is_empty());
+        // Escape closes the dialog without discarding and restores focus to Discard recording.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(discarded_commands.lock().unwrap().is_empty());
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("job-discard-recording")),
+            "expected focus back on job-discard-recording after Escape, got {:?}",
+            super::transient_editors::check::focused_element(visual)
+        );
+        // Re-open and cancel via Cancel button; focus returns to Discard recording again.
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "activity-discard-cancel", Role::Button);
+        visual.run_until_parked();
+        assert!(discarded_commands.lock().unwrap().is_empty());
+        assert!(
+            super::transient_editors::check::focused_element(visual)
+                .as_deref()
+                .is_some_and(|id| id.contains("job-discard-recording")),
+            "expected focus back on job-discard-recording after Cancel, got {:?}",
+            super::transient_editors::check::focused_element(visual)
+        );
+
+        // Clicking Dismiss persists to job.json and keeps the popover open long
+        // enough to show that the unsaved recording is still kept on disk.
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        assert!(queue.get(&job).unwrap().failure_dismissed());
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                (
+                    "Status",
+                    "Dismissed from Activity. The recording is still kept."
+                )
+            );
+        });
+        kit::dialog_gate::click(visual, "activity-close", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(tree.all("toolbar-activity").is_empty());
+        });
+
+        // Restarting and failing the recording again surfaces it again. If the
+        // session leaves the failed state while Discard confirmation is open,
+        // confirming refuses to run `record discard`.
+        lib.write(|tx| {
+            queue.restart_finished(
+                tx,
+                RECORD_FINAL_KIND,
+                session,
+                serde_json::json!({
+                    "session_id": session,
+                    "journal_dir": journal_dir,
+                }),
+            )
+        })
+        .unwrap();
+        let lease2 = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease2.fail_terminal(&lib, "worker crashed").unwrap();
+        lease2.release(&lib).unwrap();
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        open_activity(visual);
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        // Daemon transitions the stopped recording to Processing (e.g. retried elsewhere).
+        let mut retrying = daemon_state;
+        retrying.stopped.push(StoppedRecording {
+            session_id: session.into(),
+            title: Some("Synthetic quarterly review".into()),
+            tags: Vec::new(),
+            stopped_at: chrono::Utc::now(),
+            stop_reason: None,
+            frozen_journal_folder: None,
+            state: StoppedRecordingState::Running { fraction: None },
+        });
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(Event::State(Box::new(retrying)), cx)
+        });
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "activity-discard-confirm", Role::Button);
+        visual.run_until_parked();
+        assert!(
+            discarded_commands.lock().unwrap().is_empty(),
+            "stale discard confirmation must not discard a retried recording"
+        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                (
+                    "Alert",
+                    "This recording changed while the confirmation was open."
+                )
+            );
+        });
+
+        // Restore failed state and confirm Discard cleanly: appends --yes only after confirmation.
+        daemon.update(visual, |daemon, cx| {
+            daemon.received(Event::State(Box::new(reported)), cx)
+        });
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "job-discard-recording", Role::Button);
+        visual.run_until_parked();
+        kit::dialog_gate::click(visual, "activity-discard-confirm", Role::Button);
+        visual.run_until_parked();
+        assert!(
+            discarded_commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd.contains("record discard --session s-20260104-141500-cafe --yes")),
+            "{:?}",
+            discarded_commands.lock().unwrap()
+        );
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("activity-feedback")),
+                (
+                    "Status",
+                    "Recording discarded. Its files are being removed in the background."
+                )
+            );
+        });
+
+        // Dismiss this second failure and verify a fresh AppState (relaunch) stays empty.
+        let attempt2 = queue.get(&job).unwrap().failure_attempt().unwrap();
+        lib.write(|tx| queue.dismiss_failed(tx, &job, Some(&attempt2), &probe))
+            .unwrap();
+        let relaunched = shell_state(cx, dir.path());
+        relaunched.update(cx, |state, cx| state.refresh_activity(cx));
+        let (_, relaunched_visual) = split_shell(&relaunched, cx);
+        relaunched_visual.run_until_parked();
+        relaunched_visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("toolbar-activity").is_empty(),
+                "dismissed failure must not return after relaunch"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn activity_suppresses_live_events_for_superseded_drafts_and_cli_dismissals_and_keeps_fallback_dismiss(
+        cx: &mut TestAppContext,
+    ) {
+        use broscribe_core::queue::{
+            IMPORT_KIND, JobState, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
+        };
+        use broscribe_platform::fakes::FakeProcessProbe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = shell_state(cx, dir.path());
+        let lib = state.read_with(cx, |state, _| state.library().clone());
+        let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = FakeProcessProbe::new(1);
+        let (_, visual) = super::u56_tests::root_shell(&state, cx);
+
+        // 1. Live record-provisional failure arrives while the app is open, then
+        // record-final is enqueued (suppressing the draft in snapshot) and later
+        // succeeds and deletes the draft folder (emitting JobDone). Neither stage
+        // may resurrect a ghost row from recent_failures.
+        let session = "s-20260106-100000-cafe";
+        let journal_dir = broscribe_core::lifecycle::journal_root(&data_dir).join(session);
+        let draft = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_PROVISIONAL_KIND,
+                    &format!("{session}@mic10.system10"),
+                    serde_json::json!({
+                        "session_id": session,
+                        "journal_dir": journal_dir,
+                    }),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &draft, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "worker exited without completing the job")
+            .unwrap();
+        lease.release(&lib).unwrap();
+        let draft_attempt = queue.get(&draft).unwrap().failure_attempt();
+
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: draft.to_string(),
+                    kind: RECORD_PROVISIONAL_KIND.into(),
+                    meeting_id: None,
+                    phase: "gave_up".into(),
+                    fraction: None,
+                    failure_attempt: draft_attempt.clone(),
+                    message: Some("worker exited without completing the job".into()),
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        open_activity(visual);
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.read(tree.find("job-dismiss")).0, "Button");
+        });
+
+        let final_job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    serde_json::json!({
+                        "session_id": session,
+                        "journal_dir": journal_dir,
+                    }),
+                )
+            })
+            .unwrap();
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("activity-failed-indicator").is_empty(),
+                "superseded provisional failure must not resurrect from recent_failures"
+            );
+        });
+
+        // Final job completes, removes the superseded draft folder, and emits JobDone.
+        let final_lease = queue.claim(&lib, &final_job, &probe).unwrap().unwrap();
+        final_lease
+            .commit(&lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        final_lease.release(&lib).unwrap();
+        lib.write(|tx| queue.remove_superseded_provisional(tx, session, &probe))
+            .unwrap();
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: final_job.to_string(),
+                    kind: RECORD_FINAL_KIND.into(),
+                    meeting_id: None,
+                    phase: "done".into(),
+                    fraction: Some(1.0),
+                    failure_attempt: None,
+                    message: None,
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("activity-failed-indicator").is_empty(),
+                "deleted superseded provisional failure must not resurrect after JobDone"
+            );
+        });
+
+        // 2. A live failure dismissed externally (CLI/MCP) while the app is open
+        // stays hidden on refresh rather than resurrecting from recent_failures.
+        let import_job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    IMPORT_KIND,
+                    "cli-dismissed",
+                    serde_json::json!({"path": "synthetic-cli.wav"}),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &import_job, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, "worker crashed").unwrap();
+        lease.release(&lib).unwrap();
+        let import_attempt = queue.get(&import_job).unwrap().failure_attempt();
+        state.update(visual, |state, cx| {
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: import_job.to_string(),
+                    kind: IMPORT_KIND.into(),
+                    meeting_id: None,
+                    phase: "gave_up".into(),
+                    fraction: None,
+                    failure_attempt: import_attempt.clone(),
+                    message: Some("worker crashed".into()),
+                },
+                cx,
+            );
+        });
+        visual.run_until_parked();
+        lib.write(|tx| queue.dismiss_failed(tx, &import_job, import_attempt.as_deref(), &probe))
+            .unwrap();
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("activity-failed-indicator").is_empty(),
+                "CLI/MCP-dismissed failure must not resurrect from recent_failures"
+            );
+        });
+        // Even if the externally dismissed job is subsequently pruned from disk,
+        // the cached failure event stays retired and must not resurrect it.
+        lib.write(|tx| {
+            queue.prune(
+                tx,
+                &probe,
+                &broscribe_core::queue::PruneCriteria {
+                    done: false,
+                    failed: true,
+                    quarantine_invalid: false,
+                    min_age: std::time::Duration::ZERO,
+                    kinds: vec![IMPORT_KIND.into()],
+                    limit: usize::MAX,
+                },
+            )
+        })
+        .unwrap();
+        assert!(!queue.job_dir(&import_job).exists());
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert!(
+                tree.all("activity-failed-indicator").is_empty(),
+                "pruning an externally dismissed failure must not resurrect it"
+            );
+        });
+
+        // 3. A job holding the only copy of a moved file offers NO Dismiss button,
+        // keeps its durable recovery instructions even when a live event matches,
+        // and cannot be hidden by an early in-memory dismissal. A non-durable
+        // snapshot failure (e.g. another profile's job) still offers in-session
+        // Dismiss and clears when clicked.
+        let kept_job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    IMPORT_KIND,
+                    "only-copy-ui",
+                    serde_json::json!({"path": "kept.wav"}),
+                )
+            })
+            .unwrap();
+        let kept = queue.job_dir(&kept_job).join("kept.wav");
+        std::fs::write(&kept, b"audio").unwrap();
+        let kept_lease = queue.claim(&lib, &kept_job, &probe).unwrap().unwrap();
+        kept_lease
+            .fail_keeping(&lib, "decode error: bad audio", kept)
+            .unwrap();
+        kept_lease.release(&lib).unwrap();
+        let kept_attempt = queue.get(&kept_job).unwrap().failure_attempt().unwrap();
+        state.update(visual, |state, cx| {
+            // Simulate a live failure event + early transient in-memory dismiss
+            // landing before the queue snapshot identifies holds_only_copy.
+            state.daemon_progress(
+                &broscribe_ipc::JobProgress {
+                    job_id: kept_job.to_string(),
+                    kind: IMPORT_KIND.into(),
+                    meeting_id: None,
+                    phase: "gave_up".into(),
+                    fraction: None,
+                    failure_attempt: Some(kept_attempt.clone()),
+                    message: Some("decode error: bad audio".into()),
+                },
+                cx,
+            );
+            state.dismiss_job_failure(kept_job.to_string(), kept_attempt.clone(), cx);
+            state.refresh_activity(cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.all("activity-jobs").len(),
+                1,
+                "Activity popover should still be open"
+            );
+            assert!(
+                tree.read(tree.find("job-failure"))
+                    .1
+                    .contains("BroScribe kept the moved file in the library folder"),
+                "live failure event must not overwrite durable only-copy guidance: {}",
+                tree.read(tree.find("job-failure")).1
+            );
+            assert!(
+                tree.all("job-dismiss").is_empty(),
+                "only-copy job must never offer Dismiss"
+            );
+        });
+
+        // A foreign-profile job (no durable Dismiss) still keeps in-session Dismiss.
+        let other_dir = dir.path().join("other-profile");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_session = "s-20260107-100000-face";
+        let other_lib = broscribe_core::Library::open(lib.root())
+            .unwrap()
+            .with_cleanup_profile(&other_dir);
+        let foreign_job = other_lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    other_session,
+                    serde_json::json!({
+                        "session_id": other_session,
+                        "journal_dir": broscribe_core::lifecycle::journal_root(&other_dir).join(other_session),
+                    }),
+                )
+            })
+            .unwrap();
+        let foreign_lease = queue
+            .claim(&other_lib, &foreign_job, &probe)
+            .unwrap()
+            .unwrap();
+        foreign_lease
+            .fail_terminal(&other_lib, "worker crashed")
+            .unwrap();
+        foreign_lease.release(&other_lib).unwrap();
+        assert!(
+            !lib.can_run_job(&queue.get(&foreign_job).unwrap()),
+            "fixture must be treated as another profile's job"
+        );
+        state.update(visual, |state, cx| state.refresh_activity(cx));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("activity-jobs").len(), 1);
+            assert_eq!(
+                tree.all("job-dismiss").len(),
+                1,
+                "foreign-profile failure keeps in-session Dismiss while only-copy stays undismissable"
+            );
+        });
+        kit::dialog_gate::click(visual, "job-dismiss", Role::Button);
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            let tree = a11y_tree::draw_and_read(window, cx);
+            assert_eq!(tree.all("activity-jobs").len(), 1);
+            assert!(
+                tree.all("job-dismiss").is_empty(),
+                "foreign-profile row clears via in-session Dismiss without error"
+            );
+            assert!(tree.all("activity-feedback").is_empty());
         });
     }
 

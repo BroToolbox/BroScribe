@@ -119,6 +119,7 @@ use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent}
 pub mod dock;
 mod dock_view;
 mod view;
+pub(crate) use view::populate_discard_items;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PreviewLine {
@@ -11175,7 +11176,10 @@ mod tests {
             .cloned()
             .expect("retry countdown timer rendered");
         assert_eq!(status_a1_12.1, Role::Status);
-        assert_eq!(status_a1_12.2, "Couldn't transcribe.");
+        assert_eq!(
+            status_a1_12.2,
+            "Couldn't transcribe. The background worker stopped unexpectedly."
+        );
         assert_eq!(timer_a1_12.1, Role::Timer);
         assert_eq!(timer_a1_12.2, "12 seconds");
         assert_eq!(
@@ -11229,7 +11233,10 @@ mod tests {
             .find(|(id, _, _)| id == "stopped-state-s1-attempt-2")
             .cloned()
             .expect("retry status rendered");
-        assert_eq!(status_a2.2, "Couldn't transcribe.");
+        assert_eq!(
+            status_a2.2,
+            "Couldn't transcribe. The background worker stopped unexpectedly."
+        );
         assert_eq!(
             announcer.take(),
             vec![(status_a2.2, AnnouncementPriority::Medium)]

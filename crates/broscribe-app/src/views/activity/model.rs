@@ -33,11 +33,17 @@ impl JobEvents {
             job_failure: state.shown_job_failure().map(|failed| JobFailureLine {
                 job_id: failed.job_id.clone(),
                 attempt: failed.failure_attempt.clone(),
-                label: failed
-                    .kind
-                    .as_deref()
-                    .map_or(ActivityKind::Other, ActivityKind::for_job)
-                    .failed_label(&job_label(state, &failed.job_id, failed.kind.as_deref())),
+                label: {
+                    let kind = failed
+                        .kind
+                        .as_deref()
+                        .map_or(ActivityKind::Other, ActivityKind::for_job);
+                    let base = job_label(state, &failed.job_id, failed.kind.as_deref());
+                    match failed.kind.as_deref() {
+                        Some(job_kind) => kind.failed_label_for_job(job_kind, &base),
+                        None => kind.failed_label(&base),
+                    }
+                },
                 meeting: job_meeting(state, failed.meeting_id.as_ref()),
                 text: failed_job_text(state, failed),
                 needs_model: matches!(
@@ -118,6 +124,13 @@ pub(crate) fn failed_job_text(state: &AppState, failed: &FailedJob) -> String {
             .and_then(stored_error)
             .as_ref()
             .map(core_user_text)
+            .or_else(|| {
+                broscribe_core::activity::failed_job_cause(
+                    failed.kind.as_deref().unwrap_or_default(),
+                    failed.message.as_deref(),
+                )
+                .map(str::to_owned)
+            })
             .unwrap_or_else(|| "Something went wrong.".into()),
     };
     failure_text(&what, &cause, "")
@@ -155,17 +168,20 @@ pub(super) struct Row {
     pub(super) announcement: String,
     pub(super) show_import: bool,
     pub(super) open_models: bool,
+    pub(super) from_queue: bool,
+    pub(super) has_durable_dismiss: bool,
 }
 
 impl Row {
     pub(super) fn can_open_models(&self) -> bool {
         self.open_models
+            || self.item.needs_model
             || (self.item.kind == ActivityKind::ModelDownload
                 && self.item.state == ActivityState::Failed)
     }
 
     pub(super) fn dismissible(&self) -> bool {
-        dismissible(&self.item)
+        !self.has_durable_dismiss && !self.item.holds_only_copy && dismissible(&self.item)
     }
 
     pub(super) fn failure_attempt(&self) -> String {
@@ -210,6 +226,7 @@ fn transient(
             .into_iter()
             .collect(),
         meeting,
+        target: None,
         state,
         progress: ActivityProgress {
             fraction: None,
@@ -217,6 +234,8 @@ fn transient(
         },
         started_at: Default::default(),
         failure_attempt: None,
+        needs_model: false,
+        holds_only_copy: false,
         expires_at: None,
         related_meetings: Vec::new(),
         import_path: None,
@@ -291,6 +310,7 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
     }
     if let Some(failure) = &events.job_failure
         && !items.iter().any(|item| item.id == failure.job_id)
+        && !feed.is_suppressed_failure(&failure.job_id, failure.attempt.as_deref())
     {
         let mut item = transient(
             failure.job_id.clone(),
@@ -305,7 +325,9 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
     items
         .into_iter()
         .filter(|item| {
-            !dismissible(item) || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
+            !dismissible(item)
+                || item.holds_only_copy
+                || !state.job_failure_dismissed(&item.id, &failure_attempt(item))
         })
         .map(|mut item| {
             let failure = events.job_failure.as_ref().filter(|failure| {
@@ -313,7 +335,12 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
                     && failure.job_id == item.id
                     && item.failure_attempt == failure.attempt
             });
-            if let Some(failure) = failure {
+            if let Some(failure) = failure
+                && !item.holds_only_copy
+                && (item.progress.words.is_empty()
+                    || item.progress.words == "Failed"
+                    || matches!(item.kind, ActivityKind::Summary | ActivityKind::Template))
+            {
                 item.progress.words.clone_from(&failure.text);
             }
             let mut summary_runs = imports.summary_runs();
@@ -354,6 +381,11 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
                     || item.label.clone(),
                     |job| format!("{} · {}", item.label, job.words),
                 );
+            let from_queue = feed.is_queue_item(&item.id);
+            let has_durable_dismiss = item
+                .actions
+                .iter()
+                .any(|action| action.verb == ActivityVerb::Dismiss);
             Row {
                 cleanup_target_name: feed.cleanup_target_name(&item.id).map(str::to_owned),
                 item,
@@ -361,6 +393,8 @@ pub(super) fn rows(view: &ActivityToolbar, cx: &App) -> Vec<Row> {
                 announcement,
                 show_import: import.is_some(),
                 open_models: failure.is_some_and(|failure| failure.needs_model),
+                from_queue,
+                has_durable_dismiss,
             }
         })
         .collect()

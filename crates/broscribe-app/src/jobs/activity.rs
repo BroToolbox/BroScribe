@@ -1,20 +1,21 @@
 //! The observable Activity data consumed by the shell.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
 use broscribe_core::Library;
 use broscribe_core::activity::{
     self, ActivityAction, ActivityItem, ActivityKind, ActivityProgress, ActivityState,
-    ActivityVerb, CleanupDetails, RECENT_FOR, UNREADABLE_CLEANUP_LIST_ROW,
+    ActivityVerb, CleanupDetails, JobFailureDetails, RECENT_FOR, RecordingSessionLookup,
+    UNREADABLE_CLEANUP_LIST_ROW,
 };
 use broscribe_core::cleanup::LeftItem;
 use broscribe_core::schema::now;
+use broscribe_ipc::Event;
 use broscribe_ipc::protocol::DiscardReceipt;
 use broscribe_ipc::recording_words::UNTITLED_MEETING;
-use broscribe_ipc::{Event, StoppedRecordingState};
 use broscribe_platform_native::NativePlatform;
 use chrono::{DateTime, FixedOffset};
 use gpui::{App, Context, Entity, Subscription, Task};
@@ -30,9 +31,9 @@ pub trait ActivityProvider {
 type DownloadAction = Rc<dyn Fn(&mut App) -> bool>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecordingRetries {
+struct DaemonRecordingSessions {
     library: String,
-    sessions: HashSet<String>,
+    sessions: HashMap<String, RecordingSessionLookup>,
 }
 
 fn matches_library(reported: &str, library: &Path) -> bool {
@@ -85,14 +86,17 @@ impl CommandReceipt {
 pub struct ActivityFeed {
     queue: Vec<ActivityItem>,
     cleanup_details: HashMap<String, CleanupDetails>,
+    job_details: HashMap<String, JobFailureDetails>,
+    suppressed_failures: HashMap<String, Option<String>>,
+    suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
     removal_results: Vec<(ActivityItem, String, Option<std::path::PathBuf>)>,
     local: BTreeMap<&'static str, LocalActivity>,
     downloads: BTreeMap<String, DownloadRow>,
     shown: Vec<ActivityItem>,
     commands: BTreeMap<String, CommandReceipt>,
     download_actions: BTreeMap<String, (DownloadAction, Option<DownloadAction>)>,
-    recording_retries: Option<RecordingRetries>,
-    queue_recording_retries: Option<RecordingRetries>,
+    recording_sessions: Option<DaemonRecordingSessions>,
+    queue_recording_sessions: Option<DaemonRecordingSessions>,
     daemon_subscription: Option<Subscription>,
     next_id: u64,
     loading: bool,
@@ -110,6 +114,29 @@ impl ActivityFeed {
     /// Observe this entity for changes, then read the current rows.
     pub fn items(&self) -> &[ActivityItem] {
         &self.shown
+    }
+
+    pub(crate) fn is_queue_item(&self, id: &str) -> bool {
+        self.queue.iter().any(|item| item.id == id)
+    }
+
+    pub(crate) fn job_failure_details(&self, id: &str) -> Option<&JobFailureDetails> {
+        self.job_details.get(id)
+    }
+
+    /// Whether the latest queue snapshot intentionally hid `job_id` (durably
+    /// dismissed or a superseded mid-recording draft) so transient worker
+    /// events must not resurrect it.
+    pub(crate) fn is_suppressed_failure(&self, job_id: &str, attempt: Option<&str>) -> bool {
+        let Some(suppressed_attempt) = self.suppressed_failures.get(job_id) else {
+            return false;
+        };
+        match (attempt, suppressed_attempt.as_deref()) {
+            (Some(attempt), Some(suppressed)) if attempt.starts_with("queue:") => {
+                attempt == suppressed
+            }
+            _ => true,
+        }
     }
 
     /// The items behind a pending removal's row, with their paths: what
@@ -178,6 +205,7 @@ impl ActivityFeed {
                 kind: ActivityKind::Other,
                 label,
                 meeting: None,
+                target: None,
                 state: ActivityState::DoneRecently,
                 progress: ActivityProgress {
                     fraction: None,
@@ -185,6 +213,8 @@ impl ActivityFeed {
                 },
                 started_at: at,
                 failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
                 actions: Vec::new(),
                 expires_at: Some(at + RECENT_FOR),
                 related_meetings: Vec::new(),
@@ -349,9 +379,9 @@ impl ActivityFeed {
         library: Library,
         cx: &mut Context<Self>,
     ) {
-        self.set_recording_retries(None, &library, cx);
+        self.set_recording_sessions(None, &library, cx);
         self.daemon_subscription = Some(cx.subscribe(daemon, move |feed, _, event, cx| {
-            let retries = match event {
+            let sessions = match event {
                 DaemonEvent::Received(Event::State(state)) => {
                     if !state.discard_receipts.is_empty()
                         && matches_library(&state.library, library.root())
@@ -362,38 +392,28 @@ impl ActivityFeed {
                             }
                         }
                     }
-                    let sessions: HashSet<_> = state
-                        .stopped
-                        .iter()
-                        .filter(|recording| {
-                            matches!(recording.state, StoppedRecordingState::Failed { .. })
-                                && !state
-                                    .journal_issues
-                                    .iter()
-                                    .any(|issue| issue.session_id == recording.session_id)
+                    state
+                        .recording_session_lookups()
+                        .map(|sessions| DaemonRecordingSessions {
+                            library: state.library.clone(),
+                            sessions,
                         })
-                        .map(|recording| recording.session_id.clone())
-                        .collect();
-                    (!sessions.is_empty()).then(|| RecordingRetries {
-                        library: state.library.clone(),
-                        sessions,
-                    })
                 }
                 DaemonEvent::Disconnected | DaemonEvent::Received(Event::Lagged { .. }) => None,
                 _ => return,
             };
-            feed.set_recording_retries(retries, &library, cx);
+            feed.set_recording_sessions(sessions, &library, cx);
         }));
     }
 
-    fn set_recording_retries(
+    fn set_recording_sessions(
         &mut self,
-        retries: Option<RecordingRetries>,
+        sessions: Option<DaemonRecordingSessions>,
         library: &Library,
         cx: &mut Context<Self>,
     ) {
-        if retries != self.recording_retries {
-            self.recording_retries = retries;
+        if sessions != self.recording_sessions {
+            self.recording_sessions = sessions;
             self.publish(cx);
             self.refresh(library, cx);
         }
@@ -413,7 +433,7 @@ impl ActivityFeed {
         match verb {
             ActivityVerb::Cancel => Some(cancel.clone()),
             ActivityVerb::Retry => retry.clone(),
-            ActivityVerb::Open => None,
+            ActivityVerb::Open | ActivityVerb::Discard | ActivityVerb::Dismiss => None,
         }
     }
 
@@ -444,20 +464,27 @@ impl ActivityFeed {
         }
         self.loading = true;
         let library = lib.clone();
-        let retries = self.recording_retries.clone();
+        let sessions = self.recording_sessions.clone();
         let read = cx.background_executor().spawn(async move {
             let mut same_library = None;
-            let snapshot = activity::snapshot_with_recording_retries(
+            let snapshot = activity::snapshot_with_recording_sessions(
                 &library,
                 &*NativePlatform::process_probe(),
                 now(),
                 |session| {
-                    retries.as_ref().is_some_and(|retries| {
-                        retries.sessions.contains(session)
-                            && *same_library.get_or_insert_with(|| {
-                                matches_library(&retries.library, library.root())
-                            })
-                    })
+                    let Some(daemon) = sessions.as_ref() else {
+                        return RecordingSessionLookup::Unavailable;
+                    };
+                    if !*same_library
+                        .get_or_insert_with(|| matches_library(&daemon.library, library.root()))
+                    {
+                        return RecordingSessionLookup::Unavailable;
+                    }
+                    daemon
+                        .sessions
+                        .get(session)
+                        .cloned()
+                        .unwrap_or(RecordingSessionLookup::Gone)
                 },
             )
             .map(|mut snapshot| {
@@ -475,17 +502,28 @@ impl ActivityFeed {
                 }
                 snapshot
             });
-            (snapshot, retries)
+            (snapshot, sessions)
         });
         let lib = lib.clone();
         cx.spawn(async move |this, cx| {
-            let (result, retries) = read.await;
+            let (result, sessions) = read.await;
             let _ = this.update(cx, |feed, cx| {
                 feed.loading = false;
                 match result {
                     Ok(snapshot) => {
                         feed.queue = snapshot.items;
                         feed.cleanup_details = snapshot.cleanup_details;
+                        feed.job_details = snapshot.job_details;
+                        feed.suppressed_failures
+                            .retain(|id, _| !feed.queue.iter().any(|item| item.id == *id));
+                        feed.suppressed_failures
+                            .extend(snapshot.suppressed_failures);
+                        for (path, started_at) in snapshot.suppressed_import_paths {
+                            feed.suppressed_import_paths
+                                .entry(path)
+                                .and_modify(|existing| *existing = (*existing).max(started_at))
+                                .or_insert(started_at);
+                        }
                         feed.commands.retain(|id, receipt| {
                             receipt.timeout.is_none()
                                 || feed
@@ -493,7 +531,7 @@ impl ActivityFeed {
                                     .iter()
                                     .any(|item| item.id == *id && receipt.matches(item))
                         });
-                        feed.queue_recording_retries = retries;
+                        feed.queue_recording_sessions = sessions;
                         feed.lease_check = snapshot.next_lease_check.map(|at| {
                             let lib = lib.clone();
                             let delay =
@@ -595,34 +633,61 @@ impl ActivityFeed {
         {
             // The import sheet can finish before a queue refresh lands.
             // While a matching job is pending, its progress is authoritative.
-            // The sheet's terminal row knows its outcome and retry request.
+            // When both are terminal failures, keep the durable queue row's ID,
+            // attempt, dismissal eligibility and details while merging the
+            // sheet's retry button and failure text (unless the queue holds the
+            // only copy).
             if item.state != ActivityState::Queued
                 && let Some(path) = &item.import_path
-                && let Some(row) = rows.iter_mut().find(|row| {
-                    row.import_path.as_ref() == Some(path) && row.started_at >= item.started_at
-                })
             {
-                if item.state != ActivityState::Running
-                    && !matches!(row.state, ActivityState::Running | ActivityState::Queued)
+                if item.state == ActivityState::Failed
+                    && self
+                        .suppressed_import_paths
+                        .get(path)
+                        .is_some_and(|started_at| *started_at >= item.started_at)
                 {
-                    *row = item.clone();
+                    continue;
                 }
-                continue;
+                if let Some(row) = rows.iter_mut().find(|row| {
+                    row.import_path.as_ref() == Some(path) && row.started_at >= item.started_at
+                }) {
+                    if item.state != ActivityState::Running
+                        && !matches!(row.state, ActivityState::Running | ActivityState::Queued)
+                    {
+                        if row.state == ActivityState::Failed && item.state == ActivityState::Failed
+                        {
+                            if !row.holds_only_copy && !item.progress.words.is_empty() {
+                                row.progress.words = item.progress.words.clone();
+                            }
+                            if !row.actions.iter().any(|a| a.verb == ActivityVerb::Retry)
+                                && let Some(retry) =
+                                    item.actions.iter().find(|a| a.verb == ActivityVerb::Retry)
+                            {
+                                row.actions.insert(0, retry.clone());
+                            }
+                        } else {
+                            *row = item.clone();
+                        }
+                    }
+                    continue;
+                }
             }
             rows.push(item.clone());
         }
         rows.extend(self.downloads.values().map(|row| row.item.clone()));
         rows.extend(self.removal_results.iter().map(|(item, _, _)| item.clone()));
-        // An in-flight queue read cannot restore Retry after disconnect or a
-        // newer agent state. Only publish grants proved for the current state.
-        if self.recording_retries.is_none()
-            || self.recording_retries != self.queue_recording_retries
+        // An in-flight queue read cannot restore Retry or Discard after
+        // disconnect or a newer agent state. Only publish grants proved for
+        // the current state.
+        if self.recording_sessions.is_none()
+            || self.recording_sessions != self.queue_recording_sessions
         {
             for item in &mut rows {
                 item.actions.retain(|action| {
-                    !matches!(action.command.as_deref(),
-                        Some([record, retry, flag, _])
-                            if record == "record" && retry == "retry" && flag == "--session")
+                    action.verb != ActivityVerb::Discard
+                        && !matches!(action.command.as_deref(),
+                            Some([record, retry, flag, _])
+                                if record == "record" && retry == "retry" && flag == "--session")
                 });
             }
         }
@@ -709,9 +774,12 @@ pub(crate) fn download_item(
         kind,
         label,
         meeting: None,
+        target: None,
         state,
         progress: ActivityProgress { fraction, words },
         failure_attempt: None,
+        needs_model: false,
+        holds_only_copy: false,
         started_at,
         actions: action.map(ActivityAction::app).into_iter().collect(),
         expires_at: changed_at
@@ -846,7 +914,9 @@ mod tests {
         use std::sync::Arc;
 
         use broscribe_core::queue::{Queue, RECORD_FINAL_KIND};
-        use broscribe_ipc::{Call, DaemonState, IpcError, JournalIssue, StoppedRecording};
+        use broscribe_ipc::{
+            Call, DaemonState, IpcError, JournalIssue, StoppedRecording, StoppedRecordingState,
+        };
         use serde_json::{Value, json};
 
         use crate::daemon::{EventStream, Transport};
@@ -911,10 +981,21 @@ mod tests {
             frozen_journal_folder: None,
             state: StoppedRecordingState::Failed { error: None },
         };
+        let attempt = queue.get(&id).unwrap().failure_attempt().unwrap();
+        let dismiss = ActivityAction::cli(
+            ActivityVerb::Dismiss,
+            ["queue", "dismiss", id.as_str(), "--attempt", &attempt],
+        );
         let retry = ActivityAction::cli(
             ActivityVerb::Retry,
             ["record", "retry", "--session", session],
         );
+        let discard = ActivityAction::cli(
+            ActivityVerb::Discard,
+            ["record", "discard", "--session", session],
+        );
+        let dismiss_only = [dismiss.clone()];
+        let full_actions = [retry, discard, dismiss];
         let assert_rows = |cx: &mut gpui::TestAppContext, actions: &[ActivityAction]| {
             cx.run_until_parked();
             feed.read_with(cx, |feed, _| {
@@ -930,19 +1011,35 @@ mod tests {
             });
         };
 
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
+        // While startup recovery is pending, absent stopped sessions must stay
+        // Unavailable rather than claiming the capture is gone.
+        let mut starting = state.clone();
+        starting.startup_pending = true;
+        send(cx, starting);
+        assert_rows(cx, &dismiss_only);
+        feed.read_with(cx, |feed, _| {
+            assert!(
+                !feed.items()[0]
+                    .progress
+                    .words
+                    .contains("no longer available"),
+                "{:?}",
+                feed.items()[0].progress.words
+            );
+        });
         let mut reported = state.clone();
         reported.stopped = vec![StoppedRecording {
             session_id: "synthetic-other".into(),
             ..failed.clone()
         }];
         send(cx, reported.clone());
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
         reported.stopped = vec![failed.clone()];
         let other = tempfile::tempdir().unwrap();
         reported.library = other.path().to_string_lossy().into_owned();
         send(cx, reported);
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
 
         let mut reported = state;
         reported.stopped.push(failed);
@@ -952,28 +1049,31 @@ mod tests {
             corrupt: true,
         });
         send(cx, reported.clone());
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
         reported.journal_issues.clear();
         send(cx, reported.clone());
-        assert_rows(cx, std::slice::from_ref(&retry));
+        assert_rows(cx, &full_actions);
         reported.stopped[0].state = StoppedRecordingState::Discarding {
             inspection_error: None,
         };
         send(cx, reported.clone());
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
         reported.stopped[0].state = StoppedRecordingState::Failed { error: None };
         send(cx, reported.clone());
-        assert_rows(cx, std::slice::from_ref(&retry));
+        assert_rows(cx, &full_actions);
         daemon.update(cx, |daemon, cx| {
             daemon.received(Event::Lagged { dropped: 1 }, cx)
         });
-        assert_rows(cx, &[]);
+        assert_rows(cx, &dismiss_only);
         send(cx, reported);
-        assert_rows(cx, std::slice::from_ref(&retry));
+        assert_rows(cx, &full_actions);
         daemon.update(cx, |daemon, cx| daemon.lost(None, cx));
-        // The previous queue projection is still cached at disconnect.
-        feed.read_with(cx, |feed, _| assert!(feed.items()[0].actions.is_empty()));
-        assert_rows(cx, &[]);
+        // The previous queue projection is still cached at disconnect, but
+        // daemon-backed Retry and Discard are revoked immediately.
+        feed.read_with(cx, |feed, _| {
+            assert_eq!(feed.items()[0].actions, dismiss_only);
+        });
+        assert_rows(cx, &dismiss_only);
     }
 
     #[gpui::test]
@@ -988,8 +1088,11 @@ mod tests {
                 kind: ActivityKind::Import,
                 label: "Importing synthetic.wav".into(),
                 meeting: None,
+                target: None,
                 state: ActivityState::Running,
                 failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
                 started_at: at,
                 progress: ActivityProgress {
                     fraction: None,
@@ -1019,6 +1122,64 @@ mod tests {
             feed.queue.clear();
             feed.set_local_items("imports", vec![local], cx);
             assert_eq!(feed.items().len(), 1, "only the model download remains");
+        });
+    }
+
+    #[gpui::test]
+    fn failed_import_sheet_row_preserves_durable_queue_identity_and_only_copy_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let feed = cx.new(|_| ActivityFeed::default());
+        feed.update(cx, |feed, cx| {
+            let at = now();
+            let path = PathBuf::from("synthetic-failed.wav");
+            let sheet_failed = ActivityItem {
+                id: "import-sheet:7".into(),
+                kind: ActivityKind::Import,
+                label: "Import failed".into(),
+                meeting: None,
+                target: None,
+                state: ActivityState::Failed,
+                failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
+                started_at: at,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "Couldn't import the recording.".into(),
+                },
+                actions: vec![ActivityAction::app(ActivityVerb::Retry)],
+                expires_at: None,
+                related_meetings: Vec::new(),
+                import_path: Some(path.clone()),
+            };
+            let queue_failed = ActivityItem {
+                id: "j-0123456789abcdef".into(),
+                failure_attempt: Some("queue:3:2026-01-01T00:00:00+00:00".into()),
+                holds_only_copy: true,
+                progress: ActivityProgress {
+                    fraction: None,
+                    words: "BroScribe kept the moved file in the queue folder so nothing was lost. Move it out of the queue folder to clear this item.".into(),
+                },
+                actions: Vec::new(),
+                ..sheet_failed.clone()
+            };
+            feed.queue = vec![queue_failed];
+            feed.set_local_items("imports", vec![sheet_failed.clone()], cx);
+            assert_eq!(feed.items().len(), 1);
+            let merged = &feed.items()[0];
+            assert_eq!(merged.id, "j-0123456789abcdef");
+            assert!(merged.holds_only_copy);
+            assert!(merged.progress.words.contains("kept the moved file"));
+            assert!(merged.actions.iter().any(|a| a.verb == ActivityVerb::Retry));
+            assert!(!merged.actions.iter().any(|a| a.verb == ActivityVerb::Dismiss));
+
+            // Once the queue job is durably dismissed and suppressed, the
+            // matching import-sheet failure stays hidden too.
+            feed.queue.clear();
+            feed.suppressed_import_paths.insert(path, at);
+            feed.publish(cx);
+            assert!(feed.items().is_empty());
         });
     }
 }

@@ -88,6 +88,9 @@ pub fn transcription_cause(error: Option<&str>) -> Option<&'static str> {
         "library_busy" | "busy" => "BroScribe is busy with the library.",
         "lease_lost" => "Another BroScribe process took over this work.",
         "not_found" => "Part of the recording is missing.",
+        "worker crashed" | "worker exited without completing the job" => {
+            "The background worker stopped unexpectedly."
+        }
         "worker exhausted its attempts" => "Every attempt stopped unexpectedly.",
         _ => {
             return recording_save_conflict(Some(error)).or_else(|| {

@@ -1361,6 +1361,70 @@ pub struct DaemonState {
     /// runs.
     #[serde(default)]
     pub build: Option<AgentBuild>,
+    /// True while startup recovery is still scanning journals and rebuilding
+    /// `stopped` / `journal_issues`. Clients must not infer that an absent
+    /// recording session is gone while this is set.
+    #[serde(default)]
+    pub startup_pending: bool,
+}
+
+impl DaemonState {
+    /// Projects this daemon state into per-session lookups for
+    /// [`broscribe_core::activity::snapshot_with_recording_sessions`].
+    ///
+    /// Returns `None` while startup recovery is still rebuilding `stopped` and
+    /// `journal_issues`, so callers report `Unavailable` rather than `Gone`.
+    pub fn recording_session_lookups(
+        &self,
+    ) -> Option<std::collections::HashMap<String, broscribe_core::activity::RecordingSessionLookup>>
+    {
+        use broscribe_core::activity::{RecordingSessionLookup, RecordingSessionState};
+
+        if self.startup_pending {
+            return None;
+        }
+        let mut out = std::collections::HashMap::new();
+        if let Some(active) = &self.recording {
+            out.insert(
+                active.session_id.clone(),
+                RecordingSessionLookup::Unavailable,
+            );
+        }
+        for issue in &self.journal_issues {
+            out.insert(
+                issue.session_id.clone(),
+                RecordingSessionLookup::Stopped(RecordingSessionState {
+                    retryable: false,
+                    discardable: false,
+                    title: None,
+                    issue_code: Some(issue.code.clone()),
+                    issue_corrupt: issue.corrupt,
+                    frozen_journal_folder: None,
+                }),
+            );
+        }
+        for recording in &self.stopped {
+            let issue = self
+                .journal_issues
+                .iter()
+                .find(|issue| issue.session_id == recording.session_id);
+            let lookup = match recording.state {
+                StoppedRecordingState::Failed { .. } => {
+                    RecordingSessionLookup::Stopped(RecordingSessionState {
+                        retryable: issue.is_none(),
+                        discardable: issue.is_none(),
+                        title: recording.title.clone(),
+                        issue_code: issue.map(|issue| issue.code.clone()),
+                        issue_corrupt: issue.is_some_and(|issue| issue.corrupt),
+                        frozen_journal_folder: recording.frozen_journal_folder.clone(),
+                    })
+                }
+                _ => RecordingSessionLookup::Unavailable,
+            };
+            out.insert(recording.session_id.clone(), lookup);
+        }
+        Some(out)
+    }
 }
 
 /// The build an agent runs (`DaemonState.build`, `ping`).
@@ -2236,6 +2300,48 @@ mod extension_tests {
             };
             let received = IpcError::from(error).into_core();
             assert_eq!(received.code(), code);
+        }
+    }
+
+    #[test]
+    fn recording_session_lookups_withholds_map_while_startup_is_pending() {
+        let pending: DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 1,
+            "version": "0.4.0",
+            "protocol": PROTOCOL_VERSION,
+            "library": "/synthetic/lib",
+            "recording": null,
+            "jobs": {"running": null, "waiting": 0, "deferred": 0},
+            "preview": {"state": "off"},
+            "startup_pending": true
+        }))
+        .unwrap();
+        assert!(pending.recording_session_lookups().is_none());
+
+        let ready: DaemonState = serde_json::from_value(serde_json::json!({
+            "pid": 1,
+            "version": "0.4.0",
+            "protocol": PROTOCOL_VERSION,
+            "library": "/synthetic/lib",
+            "recording": null,
+            "jobs": {"running": null, "waiting": 0, "deferred": 0},
+            "preview": {"state": "off"},
+            "stopped": [{
+                "session_id": "s-20260108-100000-cafe",
+                "title": "Synthetic review",
+                "tags": [],
+                "stopped_at": "2026-01-08T10:00:00Z",
+                "state": {"phase": "failed", "error": "worker crashed"}
+            }]
+        }))
+        .unwrap();
+        let map = ready.recording_session_lookups().unwrap();
+        match map.get("s-20260108-100000-cafe") {
+            Some(broscribe_core::activity::RecordingSessionLookup::Stopped(info)) => {
+                assert!(info.retryable && info.discardable);
+                assert_eq!(info.title.as_deref(), Some("Synthetic review"));
+            }
+            other => panic!("expected stopped session lookup, got {other:?}"),
         }
     }
 }

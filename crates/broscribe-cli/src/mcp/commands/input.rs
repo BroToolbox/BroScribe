@@ -1139,3 +1139,12 @@ pub(super) struct UpcomingCalendarArgs {
     /// Maximum events to return (1–100, defaults to 10).
     pub(super) limit: Option<usize>,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DismissFailedJobInput {
+    /// Failed job ID from `list_activity` or `get_queue_status`.
+    pub(super) job_id: String,
+    /// Optional exact failure attempt token to prevent dismissing a newer failure.
+    pub(super) attempt: Option<String>,
+}

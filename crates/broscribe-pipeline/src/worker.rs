@@ -630,6 +630,13 @@ fn record_job(
     };
     let claimed = lease.claimed_job();
     let provisional = claimed.kind == PROVISIONAL_KIND;
+    let session_id = claimed
+        .input
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| (!provisional && !claimed.key.is_empty()).then(|| claimed.key.clone()));
     let result = input::<RecordInput>(claimed).and_then(|mut parsed| {
         parsed.journal_dir = env
             .lib
@@ -648,6 +655,18 @@ fn record_job(
     match result {
         Ok((id, publication)) => {
             lease.release(env.lib)?;
+            if !provisional
+                && let Some(session_id) = session_id.as_deref()
+                && let Err(error) = env
+                    .lib
+                    .write(|tx| queue.remove_superseded_provisional(tx, session_id, env.probe))
+            {
+                tracing::debug!(
+                    code = error.code(),
+                    session_id,
+                    "could not clean up superseded provisional recording jobs"
+                );
+            }
             if !env.lib.meeting_exists(&id)? {
                 return Ok(Outcome::Done("No audio to transcribe.".into()));
             }
@@ -4323,6 +4342,98 @@ mod record_worker_tests {
                 Some(journal_dir.as_path())
             );
         }
+    }
+
+    #[test]
+    fn final_recording_completion_removes_superseded_failed_provisional_job() {
+        let mut fx = Fixture::new();
+        fx.chain = broscribe_platform::DecoderChain::new(vec![Box::new(
+            broscribe_platform::encoder::FakeEncodedDecoder,
+        )]);
+        let session = "s-20260109-120000-cafe";
+        let journal_root = fx._tmp.path().join("journal");
+        let mut writer = JournalWriter::create(
+            &journal_root,
+            session,
+            SessionMeta {
+                library_root: Some(fx.lib.root().canonicalize().unwrap()),
+                setup: Some("headphones".into()),
+                ..Default::default()
+            },
+            2.0,
+            std::process::id(),
+        )
+        .unwrap();
+        writer.begin_segment(Track::Mic, 0, None, 16000, 0).unwrap();
+        writer
+            .append(Track::Mic, 0, &sine(200.0, 2.0, 0.2))
+            .unwrap();
+        let journal_dir = writer.dir().to_owned();
+        writer.finish(2_000_000_000, "user").unwrap();
+        let queue = Queue::open(fx.lib.root()).unwrap();
+        let (provisional, final_job) = fx
+            .lib
+            .write(|tx| {
+                let provisional = queue.enqueue(
+                    tx,
+                    PROVISIONAL_KIND,
+                    &format!("{session}@mic0"),
+                    serde_json::to_value(RecordInput {
+                        session_id: session.into(),
+                        journal_dir: journal_dir.clone(),
+                        cutoff: Some(broscribe_ipc::ChunkCutoff {
+                            chunks: BTreeMap::from([(broscribe_ipc::Track::Mic, 0)]),
+                            recording_s: 2.0,
+                        }),
+                    })
+                    .unwrap(),
+                )?;
+                let final_job = queue.enqueue(
+                    tx,
+                    broscribe_core::queue::RECORD_FINAL_KIND,
+                    session,
+                    serde_json::to_value(RecordInput {
+                        session_id: session.into(),
+                        journal_dir: journal_dir.clone(),
+                        cutoff: None,
+                    })
+                    .unwrap(),
+                )?;
+                Ok((provisional, final_job))
+            })
+            .unwrap();
+
+        let lease = queue
+            .claim(&fx.lib, &provisional, &fx.probe)
+            .unwrap()
+            .unwrap();
+        lease
+            .fail_terminal(&fx.lib, "worker exited without completing the job")
+            .unwrap();
+        lease.release(&fx.lib).unwrap();
+        assert!(queue.job_dir(&provisional).exists());
+
+        let options = WorkerOptions::new(
+            fx._tmp.path().join("cache"),
+            Arc::new(broscribe_platform::encoder::FakeEncoder::default()),
+            fx._tmp.path().to_owned(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::FakeCalendarAuthority::default()),
+        );
+        let summary = work_job(
+            &fx.env(),
+            &FakeModelProvider::default(),
+            &options,
+            &final_job,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.done, 1);
+        assert_eq!(queue.get(&final_job).unwrap().state, JobState::Done);
+        assert!(
+            !queue.job_dir(&provisional).exists(),
+            "completing record-final should clean up superseded failed record-provisional"
+        );
     }
 
     #[test]

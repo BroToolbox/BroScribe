@@ -2601,3 +2601,119 @@ fn activity_json_and_mcp_list_the_same_jobs() {
         "{text}"
     );
 }
+
+#[test]
+fn queue_dismiss_and_mcp_dismiss_failed_job_durably_hide_activity_failures() {
+    use broscribe_core::queue::{Queue, RECORD_PROVISIONAL_KIND};
+    use broscribe_platform::fakes::FakeProcessProbe;
+
+    let fixture = Fixture::new_small();
+    let library = Library::open_existing(fixture.lib()).unwrap();
+    let queue = Queue::open(library.root()).unwrap();
+    let probe = FakeProcessProbe::new(1);
+    let session_cli = "s-20260103-091500-aaaa";
+    let session_mcp = "s-20260103-101500-bbbb";
+    let (job_cli, job_mcp) = library
+        .write(|tx| {
+            Ok((
+                queue.enqueue(
+                    tx,
+                    RECORD_PROVISIONAL_KIND,
+                    &format!("{session_cli}@mic10.system10"),
+                    json!({
+                        "session_id": session_cli,
+                        "journal_dir": fixture.data_dir().join("journal").join(session_cli),
+                    }),
+                )?,
+                queue.enqueue(
+                    tx,
+                    RECORD_PROVISIONAL_KIND,
+                    &format!("{session_mcp}@mic10.system10"),
+                    json!({
+                        "session_id": session_mcp,
+                        "journal_dir": fixture.data_dir().join("journal").join(session_mcp),
+                    }),
+                )?,
+            ))
+        })
+        .unwrap();
+    for job in [&job_cli, &job_mcp] {
+        let lease = queue.claim(&library, job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&library, "worker exited without completing the job")
+            .unwrap();
+        lease.release(&library).unwrap();
+    }
+
+    let before = fixture.cli_ok(&["activity"]);
+    assert_eq!(
+        fixture.mcp(vec![("list_activity", json!({}))]),
+        std::slice::from_ref(&before)
+    );
+    let items = before["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{before}");
+    let row_cli = items
+        .iter()
+        .find(|item| item["id"] == job_cli.as_str())
+        .unwrap();
+    assert_eq!(row_cli["label"], "Draft transcript failed");
+    assert_eq!(row_cli["target"], "Recording from Jan 3, 2026 at 09:15");
+    assert_eq!(
+        row_cli["progress"]["words"],
+        "The background worker stopped unexpectedly."
+    );
+    let details_cli = before["details"][job_cli.as_str()].as_str().unwrap();
+    assert!(details_cli.contains(job_cli.as_str()));
+    assert!(details_cli.contains("Cause: The background worker stopped unexpectedly."));
+    let attempt_cli = queue.get(&job_cli).unwrap().failure_attempt().unwrap();
+    assert_eq!(
+        row_cli["actions"][0],
+        json!({
+            "verb": "dismiss",
+            "command": ["queue", "dismiss", job_cli.as_str(), "--attempt", attempt_cli]
+        })
+    );
+
+    // Dismiss one via CLI with exact attempt, and verify idempotency and queue status.
+    let cli_out = fixture.cli_ok(&[
+        "queue",
+        "dismiss",
+        job_cli.as_str(),
+        "--attempt",
+        &attempt_cli,
+    ]);
+    assert_eq!(cli_out["dismissed"], true);
+    assert_eq!(cli_out["changed"], true);
+    let cli_again = fixture.cli_ok(&[
+        "queue",
+        "dismiss",
+        job_cli.as_str(),
+        "--attempt",
+        &attempt_cli,
+    ]);
+    assert_eq!(cli_again["dismissed"], true);
+    assert_eq!(cli_again["changed"], false);
+
+    let status = fixture.cli_ok(&["queue", "status"]);
+    let status_cli = status["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == job_cli.as_str())
+        .unwrap();
+    assert_eq!(status_cli["dismissed"], true);
+
+    // Dismiss the second via MCP `dismiss_failed_job`.
+    let attempt_mcp = queue.get(&job_mcp).unwrap().failure_attempt().unwrap();
+    let mcp_out = fixture.mcp(vec![(
+        "dismiss_failed_job",
+        json!({"job_id": job_mcp.as_str(), "attempt": attempt_mcp}),
+    )]);
+    assert_eq!(mcp_out[0]["dismissed"], true);
+    assert_eq!(mcp_out[0]["changed"], true);
+
+    // Both CLI and MCP Activity are now durably empty.
+    let after = fixture.cli_ok(&["activity"]);
+    assert_eq!(after["items"], json!([]));
+    assert_eq!(fixture.mcp(vec![("list_activity", json!({}))]), [after]);
+}

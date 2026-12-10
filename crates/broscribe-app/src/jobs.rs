@@ -492,6 +492,16 @@ impl JobsStatus {
                     .map(|i| self.active.remove(i));
                 if ev.event == ProgressEventKind::JobDone {
                     self.completed += 1;
+                    let done_kind = ev
+                        .kind
+                        .as_deref()
+                        .or_else(|| previous.as_ref().and_then(|p| p.kind.as_deref()));
+                    self.recent_failures.retain(|f| {
+                        f.job_id != job_id
+                            && !(done_kind == Some(broscribe_core::queue::RECORD_FINAL_KIND)
+                                && f.kind.as_deref()
+                                    == Some(broscribe_core::queue::RECORD_PROVISIONAL_KIND))
+                    });
                     return true;
                 }
                 let had_active = previous.is_some();
