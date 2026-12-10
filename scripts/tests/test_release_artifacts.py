@@ -637,9 +637,6 @@ class SymbolVerifierTests(unittest.TestCase):
                 self.assertIn("AppleDouble metadata", err)
 
     def test_symlinked_symbols_are_refused(self):
-        alias = self.symbols / "alias"
-        alias.symlink_to("UUIDS.txt")
-        self.assertEqual(quiet(verify.main, [str(self.symbols), "--symbols"])[0], 2)
         artifact = self.root / "linked.zip"
         with zipfile.ZipFile(artifact, "w") as archive:
             entry = zipfile.ZipInfo("symbols/alias")
@@ -647,6 +644,16 @@ class SymbolVerifierTests(unittest.TestCase):
             entry.external_attr = 0o120777 << 16
             archive.writestr(entry, "UUIDS.txt")
         self.assertEqual(quiet(verify.main, [str(artifact), "--symbols"])[0], 2)
+        alias = self.symbols / "alias"
+        try:
+            alias.symlink_to("UUIDS.txt")
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314 or (
+                os.name != "posix" and isinstance(error, PermissionError)
+            ):
+                self.skipTest(f"symlinks unavailable: {error}")
+            raise
+        self.assertEqual(quiet(verify.main, [str(self.symbols), "--symbols"])[0], 2)
 
     def test_empty_symbol_payload_cannot_pass(self):
         self.dwarf.write_bytes(b"")

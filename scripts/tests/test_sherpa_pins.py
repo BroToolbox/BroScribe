@@ -6,6 +6,7 @@ synthetic lock files and folders; nothing is downloaded.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -25,11 +26,11 @@ def bash(script: str, *args: str) -> subprocess.CompletedProcess:
 
 
 def pinned(file_name: str) -> dict[str, str]:
-    lines = (REPO / "third_party" / "sherpa-onnx" / file_name).read_text().splitlines()
+    lines = (REPO / "third_party" / "sherpa-onnx" / file_name).read_text(encoding="utf-8").splitlines()
     return {archive: value for value, archive in (line.split() for line in lines if line.strip())}
 
 
-@unittest.skipIf(shutil.which("bash") is None, "bash is required")
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash is required")
 class SherpaPinTests(unittest.TestCase):
     def test_every_target_has_one_checksum_and_one_size(self):
         sums, sizes = pinned("SHA256SUMS"), pinned("ARCHIVE_SIZES")
@@ -80,7 +81,7 @@ class SherpaPinTests(unittest.TestCase):
     def test_repository_lock_and_manifest_agree_with_the_pin(self):
         version = bash('printf %s "$SHERPA_VERSION"').stdout
         self.assertEqual(bash('sherpa_check_lock "$1"', str(REPO / "Cargo.lock")).returncode, 0)
-        manifest = tomllib.loads((REPO / "Cargo.toml").read_text())
+        manifest = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(manifest["workspace"]["dependencies"]["sherpa-onnx"], f"={version}")
         self.assertEqual(manifest["workspace"]["package"]["rust-version"], "1.100")
 
