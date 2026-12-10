@@ -144,6 +144,13 @@ class CiCacheTests(unittest.TestCase):
             (whisper_hash / "run/stdout").write_text("cargo:rustc-link-lib=static=whisper\n", encoding="utf-8")
             (whisper_hash / "fingerprint").mkdir(parents=True)
             (whisper_hash / "fingerprint/run-build-script").write_text("fp", encoding="utf-8")
+            cmake_root_files = whisper_hash / "out/build/CMakeFiles/rules.ninja"
+            cmake_root_files.parent.mkdir(parents=True)
+            cmake_root_files.write_text("# ninja rules\n", encoding="utf-8")
+            cmake_cache = whisper_hash / "out/build/CMakeCache.txt"
+            cmake_cache.write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+            build_ninja = whisper_hash / "out/build/build.ninja"
+            build_ninja.write_text("include CMakeFiles/rules.ninja\n", encoding="utf-8")
             cmake_obj = whisper_hash / "out/build/src/CMakeFiles/whisper.dir/whisper.cpp.o"
             cmake_obj.parent.mkdir(parents=True)
             cmake_obj.write_bytes(b"o" * 4096)
@@ -175,7 +182,10 @@ class CiCacheTests(unittest.TestCase):
             self.assertFalse((build / "broscribe-core").exists())
             self.assertFalse((build / "broscribe-app").exists())
 
-            # Native intermediates gone.
+            # Native intermediates and paired CMake state files gone.
+            self.assertFalse((whisper_hash / "out/build/CMakeFiles").exists())
+            self.assertFalse(cmake_cache.exists())
+            self.assertFalse(build_ninja.exists())
             self.assertFalse((whisper_hash / "out/build/src/CMakeFiles").exists())
             for p in (sqlite_obj, sqlite_pdb, sqlite_ilk, sqlite_tlog, sqlite_idb):
                 self.assertFalse(p.exists())

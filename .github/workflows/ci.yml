@@ -134,7 +134,9 @@ jobs:
           enableCrossOsArchive: true
 
       - name: Populate shared Cargo registry cache (main push only)
+        id: populate-registry-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         run: |
           set -euo pipefail
           reg_home="$RUNNER_TEMP/cargo-registry-home"
@@ -151,7 +153,8 @@ jobs:
           rm -rf "$reg_home"
 
       - name: Save shared Cargo registry cache (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true' && steps.populate-registry-cache.outcome == 'success'
+        continue-on-error: true
         uses: actions/cache/save@v6
         with:
           path: .ci-cargo-registry

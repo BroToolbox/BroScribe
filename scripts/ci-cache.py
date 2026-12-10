@@ -48,6 +48,7 @@ HASH_SUFFIX = r"-[0-9a-f]{16}"
 HASH_SUFFIX_RE = re.compile(HASH_SUFFIX + r"$")
 REGISTRY_SUBDIRS = ("index", "cache")
 NATIVE_INTERMEDIATE_DIRS = frozenset({"CMakeFiles"})
+CMAKE_STATE_FILES = ("CMakeCache.txt", "build.ninja")
 NATIVE_INTERMEDIATE_SUFFIXES = frozenset({".o", ".obj", ".pdb", ".ilk", ".tlog", ".idb"})
 
 
@@ -184,18 +185,29 @@ def _prune_native_out_dir(out_dir: Path, removed: list[Path]) -> int:
     for current_root, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False):
         root_path = Path(current_root)
         kept_dirs: list[str] = []
+        pruned_cmake_dir = False
         for dirname in sorted(dirnames):
             candidate = root_path / dirname
             if dirname in NATIVE_INTERMEDIATE_DIRS and not candidate.is_symlink():
                 freed += _remove_path(candidate, removed)
+                pruned_cmake_dir = True
             else:
                 kept_dirs.append(dirname)
         dirnames[:] = kept_dirs
 
+        # Keep the CMake build directory consistent: if `CMakeFiles/` was pruned,
+        # also remove sibling `CMakeCache.txt` / `build.ninja` so a future build-script
+        # rerun reconfigures cleanly instead of failing on missing `CMakeFiles/rules.ninja`.
+        if pruned_cmake_dir:
+            for state_name in CMAKE_STATE_FILES:
+                state_path = root_path / state_name
+                if state_path.exists() and not state_path.is_symlink():
+                    freed += _remove_path(state_path, removed)
+
         for filename in sorted(filenames):
             if Path(filename).suffix.lower() in NATIVE_INTERMEDIATE_SUFFIXES:
                 candidate = root_path / filename
-                if not candidate.is_symlink():
+                if candidate.exists() and not candidate.is_symlink():
                     freed += _remove_path(candidate, removed)
     return freed
 

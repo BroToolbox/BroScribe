@@ -199,7 +199,8 @@ class ReleaseWorkflow(unittest.TestCase):
             1,
             ci.count(
                 "      - name: Save shared Cargo registry cache (main push only)\n"
-                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'\n"
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true' && steps.populate-registry-cache.outcome == 'success'\n"
+                "        continue-on-error: true\n"
             ),
         )
         self.assertEqual(
