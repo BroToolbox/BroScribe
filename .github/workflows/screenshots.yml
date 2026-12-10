@@ -1,7 +1,7 @@
 # README screenshots. Not a required check (docs/release.md).
 #
 # `capture` builds the app in the pinned Linux desktop image and photographs
-# four screens of an invented library (scripts/linux-desktop/screenshots.sh)
+# ten screens of an invented library (scripts/linux-desktop/screenshots.sh)
 # with a read-only token. Pull requests that touch the UI get the images as
 # an artifact for review, and `comment` posts or updates a sticky PR summary
 # listing which screens changed pixels plus a direct link to that artifact
@@ -120,8 +120,14 @@ jobs:
           name: screenshots
           path: |
             ${{ runner.temp }}/screenshots/library.png
+            ${{ runner.temp }}/screenshots/meetings.png
             ${{ runner.temp }}/screenshots/meeting.png
             ${{ runner.temp }}/screenshots/meeting-dark.png
+            ${{ runner.temp }}/screenshots/people.png
+            ${{ runner.temp }}/screenshots/review.png
+            ${{ runner.temp }}/screenshots/search.png
+            ${{ runner.temp }}/screenshots/actions.png
+            ${{ runner.temp }}/screenshots/settings.png
             ${{ runner.temp }}/screenshots/recording.png
             ${{ runner.temp }}/screenshots/manifest.json
           if-no-files-found: error
@@ -387,7 +393,10 @@ jobs:
 
           branch="$RUNNER_TEMP/screenshots-branch"
           git init --quiet "$branch"
-          for file in library.png meeting.png meeting-dark.png recording.png manifest.json; do
+          for file in \
+            library.png meetings.png meeting.png meeting-dark.png \
+            people.png review.png search.png actions.png settings.png recording.png \
+            manifest.json; do
             cp "$artifact/$file" "$branch/$file"
           done
           cat > "$branch/README.md" <<EOF

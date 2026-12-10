@@ -4,7 +4,7 @@
 #
 #   capture.sh <commit>
 #
-# Writes the four PNGs and manifest.json to /evidence/out and logs and
+# Writes the ten PNGs and manifest.json to /evidence/out and logs and
 # AT-SPI dumps to /evidence/diagnostics. Every screen waits for its own
 # content and for three identical captures in a row; a screen that never
 # settles fails the run instead of producing a half-loaded image. Every wait
@@ -179,15 +179,30 @@ absent_indicators() {
   # Keep the tree that failed: diagnostics then show which control it was.
   cp "$work/tree.json" "$diag/indicators.atspi.json"
   python3 - "$work/tree.json" <<'PY'
-import json, sys
-words = ("loading", "reconnecting", "not running", "isn't running", "offline",
-         "needs attention", "didn't understand", "couldn't", "tray icons",
-         "reading recent meetings", "reading upcoming calendar events", "checking for decisions",
-         "agent is unavailable", "calendar needs broscribe agent")
+import json, re, sys
+patterns = (
+    r"\bloading\b",
+    r"\bsearching\b",
+    r"\bmeasuring\b",
+    r"\breconnecting\b",
+    r"\bnot running\b",
+    r"\bisn't running\b",
+    r"\boffline\b",
+    r"\bneeds attention\b",
+    r"\bdidn't understand\b",
+    r"\bcouldn't\b",
+    r"\btray icons\b",
+    r"\breading recent meetings\b",
+    r"\breading upcoming calendar events\b",
+    r"\bchecking for decisions\b",
+    r"\bagent is unavailable\b",
+    r"\bcalendar needs broscribe agent\b",
+)
+combined = re.compile("|".join(patterns))
 for node in json.load(open(sys.argv[1])):
     text = f"{node['name']} {node['description']}"
     normalized = text.casefold().replace("’", "'")
-    if any(word in normalized for word in words) or node["name"].strip() == "Dismiss":
+    if combined.search(normalized) or node["name"].strip() == "Dismiss":
         sys.exit(f"indicator on screen: {text!r}")
 PY
 }
@@ -258,7 +273,7 @@ wait_luminance() {
   fail "window luminance never became $comparison"
 }
 
-# --- Today, meeting and dark meeting, with the real agent -----------------
+# --- Main window screens and Settings, with the real agent ----------------
 start_agent
 launch_app main
 main_window="$(wait_window Today '^Today - BroScribe$')"
@@ -269,7 +284,8 @@ park_pointer
 a11y find "Open $featured_title." --role button --timeout 60 > /dev/null
 a11y find "Your action items" --role heading --timeout 20 > /dev/null
 a11y find "No calendar connected." --timeout 20 > /dev/null
-a11y find "Nothing needs you right now." --timeout 20 > /dev/null
+a11y find "2 decisions waiting in Review" --timeout 20 > /dev/null
+a11y find "Is this Priya Halvorsen?" --timeout 20 > /dev/null
 a11y find Dismiss --role button --timeout 30 > /dev/null || fail "the no-tray banner did not appear"
 click "$main_window" Dismiss button
 absent_indicators
@@ -287,6 +303,78 @@ wait_meeting
 absent_indicators
 capture meeting-dark.png "$main_window"
 set_scheme light 2
+wait_luminance "$main_window" '> 0.7'
+
+click "$main_window" Meetings "list item"
+a11y find Today --role heading --timeout 20 > /dev/null
+a11y find Yesterday --role heading --timeout 20 > /dev/null
+a11y find "$featured_title" --contains --timeout 20 > /dev/null
+a11y find "Sponsor call: Lumen & Lathe Optics" --contains --timeout 20 > /dev/null
+absent_indicators
+capture meetings.png "$main_window"
+
+click "$main_window" People "list item"
+a11y find "10 people" --timeout 20 > /dev/null
+click "$main_window" "Ana Lindqvist"
+a11y find "Events lead, Moonberry Astronomy Club." --contains --timeout 20 > /dev/null
+a11y find Voice --role heading --timeout 20 > /dev/null
+a11y find Meetings --role heading --timeout 20 > /dev/null
+a11y find "$featured_title" --contains --timeout 20 > /dev/null
+absent_indicators
+capture people.png "$main_window"
+
+click "$main_window" Review "list item"
+a11y find "To identify" --role heading --timeout 20 > /dev/null
+a11y find "Start identifying" --role button --timeout 20 > /dev/null
+a11y find "Sponsor call: Lumen & Lathe Optics" --contains --timeout 20 > /dev/null
+a11y find "School outreach: Juniper Lane Primary" --contains --timeout 20 > /dev/null
+a11y find Confirm --role button --timeout 20 > /dev/null
+absent_indicators
+capture review.png "$main_window"
+
+click "$main_window" Today "list item"
+a11y find "All action items" --role button --timeout 20 > /dev/null
+click "$main_window" "All action items" button
+a11y find "Action items (" --role heading --timeout 20 > /dev/null
+a11y find "Decisions (" --role heading --timeout 20 > /dev/null
+a11y find "Split the sign-up form into two workshop time slots" --contains --timeout 20 > /dev/null
+a11y find "Run three telescope stations" --contains --timeout 20 > /dev/null
+absent_indicators
+capture actions.png "$main_window"
+
+xdotool windowactivate --sync "$main_window"
+click "$main_window" "Search what was said, people, tags"
+xdotool type --delay 30 --clearmodifiers "telescope"
+xdotool key Return
+a11y find "Matched by exact words" --contains --timeout 20 > /dev/null
+a11y find "Telescope workshop debrief" --contains --timeout 20 > /dev/null
+a11y find "forty cardboard telescope kits" --contains --timeout 20 > /dev/null
+# Click a non-interactive label so keyboard focus visuals from Return clear.
+click "$main_window" "Matched by exact words"
+absent_indicators
+capture search.png "$main_window"
+
+# Settings (Privacy) centered over Today inside the 1280x800 frame.
+click "$main_window" Today "list item"
+a11y find "Open $featured_title." --role button --timeout 20 > /dev/null
+click "$main_window" Settings button
+settings_window="$(wait_window Settings '^General - BroScribe$' "$main_window")"
+read -r main_x main_y < <(origin "$main_window")
+settings_w=920
+settings_h=660
+place "$settings_window" "$settings_w" "$settings_h" $((main_x + (width - settings_w) / 2)) $((main_y + 40))
+xdotool windowactivate --sync "$settings_window"
+xdotool windowraise "$settings_window"
+click "$settings_window" Privacy
+a11y find "Stays on this computer" --role heading --timeout 20 > /dev/null
+a11y find "Leaves only when you turn it on" --role heading --timeout 20 > /dev/null
+a11y find "Remove BroScribe" --role heading --timeout 20 > /dev/null
+absent_indicators
+read -r settings_x settings_y < <(origin "$settings_window")
+((settings_x >= main_x && settings_y >= main_y &&
+  settings_x + settings_w <= main_x + width && settings_y + settings_h <= main_y + height)) ||
+  fail "settings at ${settings_x},${settings_y} (${settings_w}x${settings_h}) are not inside the shot at ${main_x},${main_y}"
+capture settings.png root "${width}x${height}+${main_x}+${main_y}"
 
 stop_app
 stop_agent

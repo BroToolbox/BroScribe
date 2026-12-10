@@ -18,11 +18,14 @@ scripts/linux-desktop/screenshots.sh /tmp/broscribe-shots
 ```
 
 This builds as above, starts the screenshot desktop in a fresh, uniquely named
-container and removes it afterwards. The output folder gets exactly
-`library.png`, `meeting.png`, `meeting-dark.png`, `recording.png` (1280×800
-each, no PNG metadata) and `manifest.json` with the source commit and each
-image's file and pixel SHA-256. The images show Today, a saved meeting with
-its summary and transcript in light and dark mode, and the recording controls.
+container and removes it afterwards. The output folder gets ten PNG screenshots
+(`library.png`, `meetings.png`, `meeting.png`, `meeting-dark.png`, `people.png`,
+`review.png`, `search.png`, `actions.png`, `settings.png`, `recording.png`;
+1280×800 each, no PNG metadata) and `manifest.json` with the source commit and
+each image's file and pixel SHA-256. The images cover Today, the Meetings list,
+a saved meeting with its summary and transcript in light and dark mode, People,
+the Review queue, global Search, cross-meeting Actions & Decisions, Privacy
+settings and the recording controls.
 Logs and AT-SPI dumps go to
 `/tmp/broscribe-shots.diagnostics` (or a second argument) and are never
 published; in CI they are uploaded as a separate short-lived
@@ -35,7 +38,9 @@ so rustup downloads nothing.
 Everything shown is invented (`showcase.py`). `seed.py --showcase` writes the
 people and saves the meetings and their file ledgers through the core
 library writer, then uses the CLI: `speakers name`
-confirms every speaker, and `enrich` runs a synthetic local agent CLI,
+confirms named speakers (leaving two secondary-meeting voices pending — one
+suggested, one unnamed — so Today's "Needs you" card and the Review queue have
+realistic work), and `enrich` runs a synthetic local agent CLI,
 `showcase-notes` (shown as "Local notes model"), the only enabled provider,
 which answers with the invented notes. Updates are off and the text size is
 the default. These seeding CLI calls also run under libfaketime, at the seed

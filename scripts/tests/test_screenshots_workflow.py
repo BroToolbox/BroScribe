@@ -200,7 +200,7 @@ class Decoder(unittest.TestCase):
 
 
 class Manifest(unittest.TestCase):
-    def test_manifest_lists_the_four_images_without_host_details(self):
+    def test_manifest_lists_the_expected_images_without_host_details(self):
         with tempfile.TemporaryDirectory() as folder:
             write_artifact(Path(folder))
             manifest = json.loads((Path(folder) / "manifest.json").read_text())
@@ -259,7 +259,7 @@ class Validation(unittest.TestCase):
         self.check_refused(manifest(lambda m: m.update(extra=1)), "exactly source_commit")
         self.check_refused(manifest(lambda m: m["images"]["library.png"].update(pixels_sha256="0" * 64)),
                            "does not match")
-        self.check_refused(manifest(lambda m: m["images"].pop("meeting.png")), "exactly the four")
+        self.check_refused(manifest(lambda m: m["images"].pop("meeting.png")), f"exactly the {len(shots.IMAGES)}")
         self.check_refused(lambda f: (f / "meeting-dark.png").write_bytes(solid(99)), "does not match")
         self.check_refused(lambda f: (f / "manifest.json").write_text("[1"), "not JSON")
 
@@ -288,6 +288,12 @@ class Decision(unittest.TestCase):
         for entry in same_pixels["images"].values():
             entry["sha256"] = "f" * 64
         self.assertEqual("unchanged", shots.decide(new, same_pixels))
+        smaller_baseline = json.loads(json.dumps(same_pixels))
+        smaller_baseline["images"].pop("settings.png")
+        self.assertEqual("publish", shots.decide(new, smaller_baseline))
+        larger_baseline = json.loads(json.dumps(same_pixels))
+        larger_baseline["images"]["removed.png"] = dict(same_pixels["images"]["library.png"])
+        self.assertEqual("publish", shots.decide(new, larger_baseline))
 
     def test_published_manifest_is_read_defensively(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -404,6 +410,16 @@ class Workflow(unittest.TestCase):
         upload = self.jobs["capture"].split("      - name: Upload the screenshots\n", 1)[1]
         paths = re.findall(r"\$\{\{ runner\.temp \}\}/screenshots/(\S+)", upload)
         self.assertEqual(sorted(shots.EXPECTED_FILES), sorted(paths))
+        # screenshots.sh, capture.sh and publish stay in sync with shots.IMAGES.
+        screenshots_sh = (HARNESS / "screenshots.sh").read_text(encoding="utf-8")
+        copied = re.findall(r"\b([a-z0-9-]+\.(?:png|json))\b", screenshots_sh.split('mkdir -p "$out"', 1)[1])
+        self.assertEqual(sorted(shots.EXPECTED_FILES), sorted(copied))
+        capture_sh = (HARNESS / "capture.sh").read_text(encoding="utf-8")
+        captured = re.findall(r"(?m)^capture ([a-z0-9-]+\.png)\b", capture_sh)
+        self.assertEqual(sorted(shots.IMAGES), sorted(captured))
+        publish_copy = self.jobs["publish"].split('git init --quiet "$branch"', 1)[1].split("cat >", 1)[0]
+        published_files = re.findall(r"\b([a-z0-9-]+\.(?:png|json))\b", publish_copy)
+        self.assertEqual(sorted(shots.EXPECTED_FILES), sorted(published_files))
         self.assertIn("if-no-files-found: error", upload)
         self.assertIn("name: screenshots\n", upload)
         self.assertEqual(2, self.workflow.count("actions/download-artifact@"))
@@ -685,7 +701,7 @@ class PrComment(unittest.TestCase):
         self.assertIn("`aaaaaaa`", unchanged)
         self.assertIn("`bbbbbbb`", unchanged)
         self.assertIn("[Download screenshots artifact](https://github.com/BroToolbox/BroScribe/actions/runs/42/artifacts/99)", unchanged)
-        self.assertEqual(4, unchanged.count("| Unchanged |"))
+        self.assertEqual(len(shots.IMAGES), unchanged.count("| Unchanged |"))
 
         partial = json.loads(json.dumps(same))
         partial["images"]["meeting-dark.png"]["pixels_sha256"] = "1" * 64
@@ -695,10 +711,29 @@ class PrComment(unittest.TestCase):
             commit=COMMIT,
             run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
         )
-        self.assertIn("1 of 4 screens changed", changed)
+        self.assertIn(f"1 of {len(shots.IMAGES)} screens changed", changed)
         self.assertIn("| Meeting (dark) | `meeting-dark.png` | Changed |", changed)
-        self.assertEqual(3, changed.count("| Unchanged |"))
+        self.assertEqual(len(shots.IMAGES) - 1, changed.count("| Unchanged |"))
         self.assertIn("[View workflow run and screenshots artifact](https://github.com/BroToolbox/BroScribe/actions/runs/42)", changed)
+
+        # Older published baseline with a subset of screens compares shared
+        # screens against the baseline and marks only newly added screens New.
+        legacy_base = json.loads(json.dumps(base))
+        legacy_base["images"] = {
+            name: legacy_base["images"][name]
+            for name in ("library.png", "meeting.png", "meeting-dark.png", "recording.png")
+        }
+        expanded = shots.pr_comment(
+            partial,
+            legacy_base,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+        )
+        self.assertIn(f"1 changed, {len(shots.IMAGES) - 4} new (of {len(shots.IMAGES)} screens)", expanded)
+        self.assertEqual(3, expanded.count("| Unchanged |"))
+        self.assertEqual(1, expanded.count("| Changed |"))
+        self.assertEqual(len(shots.IMAGES) - 4, expanded.count("| New |"))
+        self.assertIn("| Settings (Privacy) | `settings.png` | New |", expanded)
 
         first = shots.pr_comment(
             same,
@@ -707,7 +742,7 @@ class PrComment(unittest.TestCase):
             run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
         )
         self.assertIn("no published baseline", first)
-        self.assertEqual(4, first.count("| New |"))
+        self.assertEqual(len(shots.IMAGES), first.count("| New |"))
 
     def test_rejects_bad_commit_and_unsafe_urls(self):
         same = self.manifest(10)
@@ -864,7 +899,7 @@ class CommentStep(unittest.TestCase):
         self.assertEqual(1, len(writes))
         self.assertEqual("POST", writes[0]["method"])
         self.assertEqual("repos/owner/repo/issues/20/comments", writes[0]["endpoint"])
-        self.assertIn("4 of 4 screens changed", writes[0]["body"])
+        self.assertIn(f"{len(shots.IMAGES)} of {len(shots.IMAGES)} screens changed", writes[0]["body"])
         self.assertIn("https://github.com/owner/repo/actions/runs/12345/artifacts/777", writes[0]["body"])
         self.assertEqual(writes[0]["body"], summary.read_text(encoding="utf-8"))
 

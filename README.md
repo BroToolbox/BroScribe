@@ -76,6 +76,8 @@ Then find anything: search every transcript by words, speaker or tag, browse
 people with their meetings and talking time, and export a meeting as Markdown,
 text or JSON.
 
+![People gallery showing each person's meetings, talking time and notes](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/people.png)
+
 ## Highlights
 
 - **Private by design.** Recordings, transcripts and voice profiles are ordinary
@@ -100,6 +102,31 @@ text or JSON.
   tray icon and notifications.
 
 ![The same meeting page in dark mode](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meeting-dark.png)
+
+<details>
+<summary>More screenshots: Meetings list, Voice review, Search, Actions and Privacy settings</summary>
+
+#### Meetings list
+
+![Filterable list of meetings grouped by day](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/meetings.png)
+
+#### Voice review queue
+
+![Review queue for confirming suggested voices and naming unknown speakers](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/review.png)
+
+#### Global search
+
+![Global search matching meetings and transcript excerpts](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/search.png)
+
+#### Action items and decisions
+
+![Action items and decisions across meetings with filters](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/actions.png)
+
+#### Privacy settings
+
+![Privacy settings explaining what stays on your computer and what is opt-in](https://raw.githubusercontent.com/BroToolbox/BroScribe/screenshots/settings.png)
+
+</details>
 
 *Screenshots: current development build on Linux (XFCE/X11) with invented data,
 updated by CI when the interface changes on `main`.*

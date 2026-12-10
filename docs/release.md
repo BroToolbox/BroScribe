@@ -46,8 +46,10 @@ workflow itself, and on `workflow_dispatch`; never on
 `pull_request_target`. Its top-level permissions are empty. The `capture` job
 (`ubuntu-24.04-arm`, `contents: read`) checks out the exact commit as CI does
 and runs `scripts/linux-desktop/screenshots.sh`: the pinned desktop image, the
-app built from that commit, and four screens of invented data captured without
-network. It uploads only the four PNGs and `manifest.json`; on a pull request
+app built from that commit, and ten screens of invented data captured without
+network (Today, Meetings, Meeting light/dark, People, Review, Search, Actions,
+Settings Privacy and Recording controls). It uploads only those ten PNGs and
+`manifest.json`; on a pull request
 that artifact shows reviewers the UI change. On same-repo pull requests, a
 separate `comment` job (`ubuntu-24.04`, `contents: read` and
 `pull-requests: write` only, never `contents: write`) downloads that artifact,

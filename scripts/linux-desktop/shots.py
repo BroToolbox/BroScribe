@@ -29,11 +29,28 @@ import sys
 import zlib
 from pathlib import Path
 
-IMAGES = ("library.png", "meeting.png", "meeting-dark.png", "recording.png")
+IMAGES = (
+    "library.png",
+    "meetings.png",
+    "meeting.png",
+    "meeting-dark.png",
+    "people.png",
+    "review.png",
+    "search.png",
+    "actions.png",
+    "settings.png",
+    "recording.png",
+)
 SCREEN_LABELS = {
-    "library.png": "Library",
+    "library.png": "Today",
+    "meetings.png": "Meetings",
     "meeting.png": "Meeting (light)",
     "meeting-dark.png": "Meeting (dark)",
+    "people.png": "People",
+    "review.png": "Review",
+    "search.png": "Search",
+    "actions.png": "Actions",
+    "settings.png": "Settings (Privacy)",
     "recording.png": "Recording",
 }
 PR_COMMENT_MARKER = "<!-- broscribe-screenshots-pr-comment -->"
@@ -216,7 +233,7 @@ def validate(folder: Path, commit: str) -> dict:
     if manifest["source_commit"] != commit or not COMMIT.fullmatch(commit):
         raise Invalid("manifest source_commit is not the commit being published")
     if not isinstance(manifest["images"], dict) or set(manifest["images"]) != set(IMAGES):
-        raise Invalid("manifest must list exactly the four images")
+        raise Invalid(f"manifest must list exactly the {len(IMAGES)} expected images")
     for name in IMAGES:
         try:
             entry = describe(_read_limited(folder / name, MAX_IMAGE_BYTES))
@@ -228,20 +245,46 @@ def validate(folder: Path, commit: str) -> dict:
 
 
 def pixel_map(manifest: dict | None) -> dict | None:
-    """Image name to pixel hash, or None for a missing or unreadable manifest."""
+    """Image name to pixel hash for a current manifest, or None when incomplete."""
     try:
         images = manifest["images"]
-        return {name: images[name]["pixels_sha256"] for name in IMAGES}
+        if not isinstance(images, dict) or set(images) != set(IMAGES):
+            return None
+        hashes = {}
+        for name in IMAGES:
+            digest = images[name]["pixels_sha256"]
+            if not isinstance(digest, str) or not digest:
+                return None
+            hashes[name] = digest
+        return hashes
     except (KeyError, TypeError):
         return None
 
 
+def published_pixel_map(manifest: dict | None) -> dict[str, str] | None:
+    """Image name to pixel hash for a published baseline (may list a different screen set)."""
+    if not isinstance(manifest, dict):
+        return None
+    images = manifest.get("images")
+    if not isinstance(images, dict) or not images:
+        return None
+    hashes: dict[str, str] = {}
+    for name, entry in images.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            return None
+        digest = entry.get("pixels_sha256")
+        if not isinstance(digest, str) or not digest:
+            return None
+        hashes[name] = digest
+    return hashes
+
+
 def decide(new: dict, published: dict | None) -> str:
-    """"unchanged" when every image has the published pixels, else "publish"."""
+    """"unchanged" when the published set and every pixel hash match, else "publish"."""
     current = pixel_map(new)
     if current is None:
         raise Invalid("new manifest has no pixel hashes")
-    return "unchanged" if pixel_map(published) == current else "publish"
+    return "unchanged" if published_pixel_map(published) == current else "publish"
 
 
 def read_published(path: Path | None) -> dict | None:
@@ -286,16 +329,28 @@ def pr_comment(
     _validate_http_url(run_url, "run_url")
     clean_artifact_url = _validate_http_url(artifact_url, "artifact_url") if artifact_url else None
 
-    baseline = pixel_map(published)
+    baseline = published_pixel_map(published)
     baseline_commit = source_commit(published)
     short_commit = commit[:7]
 
     if baseline is not None:
-        changed = [name for name in IMAGES if current[name] != baseline[name]]
-        if changed:
-            headline = f"### README screenshots — {len(changed)} of {len(IMAGES)} screens changed"
+        changed = [name for name in IMAGES if name in baseline and current[name] != baseline[name]]
+        added = [name for name in IMAGES if name not in baseline]
+        removed = sorted(set(baseline) - set(IMAGES))
+        if not changed and not added and not removed:
+            headline = "### Screenshots — no visual changes"
         else:
-            headline = "### README screenshots — no visual changes"
+            parts = []
+            if changed:
+                parts.append(f"{len(changed)} changed")
+            if added:
+                parts.append(f"{len(added)} new")
+            if removed:
+                parts.append(f"{len(removed)} removed")
+            if len(parts) == 1 and changed:
+                headline = f"### Screenshots — {len(changed)} of {len(IMAGES)} screens changed"
+            else:
+                headline = f"### Screenshots — {', '.join(parts)} (of {len(IMAGES)} screens)"
         if baseline_commit:
             subtitle = (
                 f"Compared commit `{short_commit}` against the published "
@@ -304,7 +359,7 @@ def pr_comment(
         else:
             subtitle = f"Compared commit `{short_commit}` against the published `screenshots` baseline."
     else:
-        headline = "### README screenshots — captured (no published baseline)"
+        headline = "### Screenshots — captured (no published baseline)"
         subtitle = f"Captured commit `{short_commit}`; no published `screenshots` baseline exists yet."
 
     rows = [
@@ -314,7 +369,7 @@ def pr_comment(
     for name in IMAGES:
         label = SCREEN_LABELS[name]
         new_hash = current[name][:12]
-        if baseline is None:
+        if baseline is None or name not in baseline:
             status = "New"
             hashes = f"`{new_hash}`"
         elif current[name] != baseline[name]:
