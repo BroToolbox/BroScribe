@@ -653,8 +653,10 @@ mod tests {
             .collect()
     }
 
-    /// A child that runs until killed: this test binary waiting on a test
-    /// that sleeps.
+    const FFPLAY_HELPER_ENV: &str = "BROSCRIBE_TEST_FFPLAY_HELPER";
+
+    /// A child that runs until killed or until its piped stdin closes: this
+    /// test binary waiting on a test that blocks on stdin.
     fn sleeper() -> Child {
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -662,7 +664,8 @@ mod tests {
                 "--exact",
                 "ffmpeg_player::tests::ffplay_sleeper_helper",
             ])
-            .stdin(Stdio::null())
+            .env(FFPLAY_HELPER_ENV, "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -672,7 +675,20 @@ mod tests {
     #[test]
     #[ignore = "helper process for reaping tests"]
     fn ffplay_sleeper_helper() {
-        std::thread::sleep(Duration::from_secs(30));
+        use std::io::Read as _;
+
+        if std::env::var_os(FFPLAY_HELPER_ENV).is_none() {
+            return;
+        }
+        let mut buf = [0u8; 16];
+        loop {
+            match std::io::stdin().read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
     }
 
     #[test]
@@ -937,8 +953,12 @@ mod tests {
 
     #[test]
     fn reaping_gives_up_after_its_deadline() {
-        let mut children = vec![(sleeper(), Instant::now())];
-        let pid = children[0].0.id();
+        let mut child = sleeper();
+        // Keep stdin open while `reap_ready` tests giving up on a live child;
+        // dropping `_keep_alive` closes stdin so the helper exits cleanly.
+        let _keep_alive = child.stdin.take();
+        let pid = child.id();
+        let mut children = vec![(child, Instant::now())];
         reap_ready(&mut children, Instant::now() + Duration::from_millis(1));
         assert!(children.is_empty(), "pid {pid} still tracked");
     }
