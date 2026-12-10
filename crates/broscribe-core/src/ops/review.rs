@@ -132,11 +132,20 @@ fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<Sam
         .map(|(s, _)| s)
         .filter(|s| s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start)
         .collect();
+    // Competing speech: every other line, and the speech diarization saved
+    // for other speakers, which can have no transcript line at all.
     let others: Vec<(f64, f64)> = meeting
         .segments
         .iter()
         .filter(|s| shown_of(s) != Some(shown))
         .map(|s| (s.start, s.end))
+        .chain(
+            meeting
+                .speakers
+                .iter()
+                .filter(|s| effective_speaker(meeting, s.id) != shown)
+                .flat_map(|s| s.clean_speech.iter().map(|&[a, b]| (a, b))),
+        )
         .collect();
     let clear: Vec<&Segment> = own
         .iter()

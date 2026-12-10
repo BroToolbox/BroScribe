@@ -1861,6 +1861,60 @@ fn reference_clip_finds_a_confirmed_meeting_behind_many_automatic_names() {
 }
 
 #[test]
+fn reference_clip_counts_speech_without_a_transcript_line_as_overlap() {
+    // Bruno's speech at 2–8 s was detected but recognised as no words: it
+    // has saved speech and no line, and still overlaps Ana's 0–10 s line.
+    let mut m = ana_and_bruno(MA, 12, &[(0.0, 10.0), (20.0, 24.0)], &[]);
+    m.speakers[1].clean_speech = vec![[2.0, 8.0]];
+    let (tmp, lib) = known_voice_library(vec![m.clone()]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 20.0, 24.0)));
+
+    // With only the overlapped line, the meeting gives no known voice.
+    m.segments.retain(|s| s.start < 20.0);
+    let (tmp, lib) = known_voice_library(vec![m]);
+    assert_eq!(known_voice(&tmp, &lib, &[]), None);
+}
+
+#[test]
+fn reference_clip_takes_the_newest_confirmation_after_a_profile_merge() {
+    // A merge appends the other profile's older samples after the newer
+    // one; their recordings are on a disconnected drive.
+    let recent = ana_and_bruno(MA, 20, &[(5.0, 9.0)], &[]);
+    let old: Vec<Meeting> = (1..=10)
+        .map(|day| ana_and_bruno(&format!("m-00e0{day:02x}"), day, &[(0.0, 4.0)], &[]))
+        .collect();
+    let ana = Person::new(pid(ANA), "Ana Example");
+    let mut all = vec![recent.clone()];
+    all.extend(old.iter().cloned());
+    let (tmp, lib) = setup(vec![(ana, vec![])], all);
+    fs::write(lib.meeting_audio_path(&recent).unwrap().unwrap(), b"audio").unwrap();
+    let sample = |m: &Meeting, i: usize, day: u32| {
+        let mut print = new_voiceprint(
+            &pid(ANA),
+            MODEL,
+            m,
+            &basis(0),
+            i as f64,
+            i as f64 + 1.0,
+            VoiceprintKind::Confirmation,
+            Strength::Confirmed,
+        );
+        print.created_at =
+            DateTime::parse_from_rfc3339(&format!("2026-11-{day:02}T12:00:00Z")).unwrap();
+        print
+    };
+    let mut prints = vec![sample(&recent, 0, 20)];
+    prints.extend(
+        old.iter()
+            .enumerate()
+            .map(|(i, m)| sample(m, i + 1, i as u32 + 1)),
+    );
+    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), prints))
+        .unwrap();
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 5.0, 9.0)));
+}
+
+#[test]
 fn reference_clip_plays_a_clean_line_of_another_meeting_newest_first() {
     let mut older = ana_and_bruno(MB, 10, &[(0.0, 10.0), (20.0, 24.0)], &[(2.0, 8.0)]);
     // Overlapping voices on the system track have no assigned speaker.

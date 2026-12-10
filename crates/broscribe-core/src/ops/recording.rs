@@ -664,10 +664,12 @@ pub fn reference_clip(
         )
     };
     let prints = lib.load_voiceprints(person).ok()?;
-    let enrollment = prints
-        .embeddings
+    // Newest first by when each sample was saved: a profile merge appends
+    // the other profile's older samples after the newer ones.
+    let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
+    newest.sort_by_key(|print| std::cmp::Reverse(print.created_at));
+    let enrollment = newest
         .iter()
-        .rev()
         .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
         .filter_map(|print| clip_of(person, &print.source))
         .find(found);
@@ -680,7 +682,7 @@ pub fn reference_clip(
     // Meetings where someone confirmed this voice, newest sample first: an
     // automatic name alone never makes a meeting a source.
     let mut meetings: Vec<&MeetingId> = Vec::new();
-    for print in prints.embeddings.iter().rev() {
+    for print in &newest {
         if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
             print.strength == schema::Strength::Confirmed
                 && !exclude_meetings.contains(id)
