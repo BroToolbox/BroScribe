@@ -9521,6 +9521,17 @@ mod tests {
                 .iter()
                 .any(|node| node.name.starts_with("Play sample: listen to Voice 1"))
         );
+        // The card says why it can't play, and its heading sits outside the list.
+        assert_eq!(
+            tree.read(tree.find("voice-review-no-audio-1")).1,
+            "No recording to play."
+        );
+        assert!(
+            !tree
+                .subtree(tree.find("voice-review"))
+                .into_iter()
+                .any(|ix| tree.nodes[ix].name == "Voices to check" && tree.read(ix).0 == "Heading")
+        );
         assert!(tab_to(visual, "Show in transcript: Voice 1 at"));
         press_key(visual, "enter");
         visual.update(draw);

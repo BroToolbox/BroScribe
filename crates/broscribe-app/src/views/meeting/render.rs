@@ -210,16 +210,23 @@ impl MeetingView {
         rows.peek()?;
         Some(
             div()
-                .id("voice-review")
-                .role(Role::List)
-                .aria_label("Voices to check")
+                .id("voice-review-section")
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(crate::ui::heading("voice-review-title", "Voices to check"))
-                .children(rows.map(|(row, conflict)| {
-                    self.voice_review_card(data, row, conflict, window, cx)
-                })),
+                .child(
+                    div()
+                        .id("voice-review")
+                        .role(Role::List)
+                        .aria_label("Voices to check")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rows.map(|(row, conflict)| {
+                            self.voice_review_card(data, row, conflict, window, cx)
+                        })),
+                ),
         )
     }
 
@@ -424,6 +431,11 @@ impl MeetingView {
             .gap_1()
             .child(text_line(("voice-review-message", id), Role::Note, message).whitespace_normal())
             .children(listen)
+            .children(audio_unavailable(&data.audio).map(|text| {
+                text_line(("voice-review-no-audio", id), Role::Label, text)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+            }))
             .children(playback_status)
             .children(sample_line)
             .children(compare)
@@ -744,37 +756,28 @@ impl MeetingView {
             .min_w_0()
             .key_context("MeetingControls")
             .children(self.playback_bar(data, cx))
-            .when(
-                !matches!(data.audio, AudioSource::Available { .. }),
-                |body| {
-                    let text = match data.audio {
-                        AudioSource::NoRecording => "No recording to play.",
-                        AudioSource::Deleted => "The recording was deleted.",
-                        AudioSource::Missing { .. } => "The recording is missing.",
-                        AudioSource::Available { .. } => unreachable!(),
-                    };
-                    body.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(kit::SPACE_2)
-                            .px(kit::SPACE_3)
-                            .py(kit::SPACE_2)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                crate::ui::icons::icon(IconName::VolumeX)
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(
-                                text_line("transcript-no-audio", Role::Note, text)
-                                    .min_w_0()
-                                    .text_role(TextRole::Body)
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                    )
-                },
-            )
+            .when_some(audio_unavailable(&data.audio), |body, text| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(kit::SPACE_2)
+                        .px(kit::SPACE_3)
+                        .py(kit::SPACE_2)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            crate::ui::icons::icon(IconName::VolumeX)
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            text_line("transcript-no-audio", Role::Note, text)
+                                .min_w_0()
+                                .text_role(TextRole::Body)
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+            })
             .child(self.transcript_tools(cx))
             .when(
                 self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
@@ -986,5 +989,15 @@ impl Render for MeetingView {
                         }),
                 ),
         )
+    }
+}
+
+/// Why this meeting's recording can't play, in words; `None` when it can.
+fn audio_unavailable(audio: &AudioSource) -> Option<&'static str> {
+    match audio {
+        AudioSource::NoRecording => Some("No recording to play."),
+        AudioSource::Deleted => Some("The recording was deleted."),
+        AudioSource::Missing { .. } => Some("The recording is missing."),
+        AudioSource::Available { .. } => None,
     }
 }
