@@ -1677,10 +1677,10 @@ pub(crate) enum MeetingCmd {
     },
     /// List the bookmarks and notes taken while recording, in recording-time order.
     Timeline { meeting: String },
-    /// List review notes and their revisions, or check one.
+    /// List review notes, or mark a saved note as checked.
     ReviewNotes {
         meeting: String,
-        /// One-based position of the note to mark checked.
+        /// Stored one-based position returned for a checkable note.
         #[arg(long)]
         dismiss: Option<usize>,
         /// Revision returned when the note was displayed.

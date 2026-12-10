@@ -1,6 +1,6 @@
 //! User-supplied line names and speaker rejections constrain every automatic name.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,8 +82,8 @@ impl IdentityConflict {
     }
 }
 
-/// Labels the distinct people named in one conflict. For a shared display
-/// name, prefer an unshared email, then the stable short profile ID.
+/// Labels the distinct people named in one conflict using recognizable
+/// profile details when they share a display name.
 pub fn identity_conflict_labels<'a>(
     ids: impl IntoIterator<Item = &'a PersonId>,
     people: &PeopleLookup,
@@ -95,32 +95,42 @@ pub fn identity_conflict_labels<'a>(
     names
         .iter()
         .map(|(&id, &name)| {
-            let label = if names
+            let peers = names
                 .iter()
-                .any(|(&other, &other_name)| other != id && other_name == name)
-            {
-                let email = people
-                    .get(id)
-                    .into_iter()
-                    .flat_map(|person| &person.emails)
-                    .find(|email| {
-                        !email.is_empty()
-                            && !names.keys().any(|&other| {
-                                other != id
-                                    && people.get(other).is_some_and(|person| {
-                                        person
-                                            .emails
-                                            .iter()
-                                            .any(|shared| shared.eq_ignore_ascii_case(email))
-                                    })
-                            })
-                    });
-                match email {
-                    Some(email) => format!("{name} ({email})"),
-                    None => format!("{name} (profile {})", id.short_hex()),
-                }
-            } else {
-                name.to_owned()
+                .filter(|&(&other, &other_name)| other != id && other_name == name)
+                .map(|(&other, _)| other);
+            if peers.clone().next().is_none() {
+                return (id.clone(), name.to_owned());
+            }
+            let peers = peers.filter_map(|other| people.get(other));
+            let hint = people.get(id).and_then(|person| {
+                let unshared = |details: fn(&Person) -> &[String]| {
+                    details(person)
+                        .iter()
+                        .map(|detail| detail.trim())
+                        .find(|detail| {
+                            let folded = detail.to_lowercase();
+                            !folded.is_empty()
+                                && !peers.clone().any(|other| {
+                                    details(other)
+                                        .iter()
+                                        .any(|shared| shared.trim().to_lowercase() == folded)
+                                })
+                        })
+                };
+                unshared(|p| &p.emails)
+                    .or_else(|| unshared(|p| &p.aliases))
+                    .or_else(|| {
+                        (person.is_self && !peers.clone().any(|p| p.is_self)).then_some("you")
+                    })
+                    .or_else(|| {
+                        (person.needs_review && !peers.clone().any(|p| p.needs_review))
+                            .then_some("from captions")
+                    })
+            });
+            let label = match hint {
+                Some(hint) => format!("{name} ({hint})"),
+                None => format!("{name} (profile {})", id.short_hex()),
             };
             (id.clone(), label)
         })
@@ -137,29 +147,30 @@ pub fn visible_identity_conflict<'a>(
     })
 }
 
-/// The saved review notes to display, with their original one-based positions.
-/// Older meetings may still have notes for grouped or dismissed speakers.
-pub fn visible_review_notes(meeting: &Meeting) -> impl Iterator<Item = (usize, &ReviewNote)> {
-    let voices: BTreeSet<_> = effective_speakers(meeting)
-        .filter(|speaker| visible_identity_conflict(meeting, speaker).is_some())
-        .map(|speaker| voice_label(speaker.id.number()))
-        .collect();
+/// Display saved notes at their one-based positions and render current voice
+/// conflicts as notes without a checkable position.
+pub fn visible_review_notes<'a>(
+    meeting: &'a Meeting,
+    people: &'a PeopleLookup,
+) -> impl Iterator<Item = (Option<usize>, Cow<'a, ReviewNote>)> {
     meeting
         .review_notes
         .iter()
         .enumerate()
-        .filter_map(move |(i, note)| {
-            // SpeakerIdentity notes predate structured speaker references.
-            let voice = note
-                .text
-                .strip_prefix("Review ")
-                .and_then(|text| text.split_once('.'))
-                .or_else(|| note.text.split_once(" still needs a name."))
-                .map(|(voice, _)| voice);
-            (note.source != ReviewSource::SpeakerIdentity
-                || voice.is_some_and(|voice| voices.contains(voice)))
-            .then_some((i + 1, note))
-        })
+        .filter(|(_, note)| note.source != ReviewSource::SpeakerIdentity)
+        .map(|(i, note)| (Some(i + 1), Cow::Borrowed(note)))
+        .chain(identity_conflicts(meeting).map(|(speaker, conflict)| {
+            let note = ReviewNote {
+                source: ReviewSource::SpeakerIdentity,
+                text: conflict.message_with_people(speaker, people),
+            };
+            (None, Cow::Owned(note))
+        }))
+}
+
+fn identity_conflicts(meeting: &Meeting) -> impl Iterator<Item = (SpeakerId, &IdentityConflict)> {
+    effective_speakers(meeting)
+        .filter_map(|speaker| Some((speaker.id, visible_identity_conflict(meeting, speaker)?)))
 }
 
 /// Indexes the user's line attributions once, by the raw and shown speakers.
@@ -322,9 +333,7 @@ pub fn refresh_identity_conflict_notes_with_people(
     people: &[Person],
 ) -> Result<()> {
     let notes = {
-        let mut conflicts = effective_speakers(meeting)
-            .filter_map(|speaker| Some((speaker.id, visible_identity_conflict(meeting, speaker)?)))
-            .peekable();
+        let mut conflicts = identity_conflicts(meeting).peekable();
         if conflicts.peek().is_some() {
             let people = PeopleLookup::new(people.iter().cloned().chain(lib.list_people()?));
             conflicts

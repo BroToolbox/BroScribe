@@ -712,9 +712,9 @@ struct AddPersonParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CheckReviewNoteParams {
     meeting_id: String,
-    /// One-based position from get_meeting.
+    /// One-based stored position from list_meeting_review_notes or get_meeting.review_note_positions.
     position: usize,
-    /// The revision for this position from get_meeting.review_note_revisions.
+    /// The revision paired with that position in the same response.
     revision: String,
 }
 
@@ -1623,7 +1623,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Mark the saved meeting review note at a displayed position and revision as checked.",
+        description = "Mark a saved review note as checked by its stored position and revision. For voice conflicts, name the speaker or use dismiss_speaker_review.",
         annotations(read_only_hint = false, open_world_hint = false)
     )]
     async fn check_review_note(
@@ -1637,17 +1637,7 @@ impl Server {
                 ops::with_index_checked(
                     &lib,
                     || cancel.check(),
-                    |tx, index| {
-                        let meeting = tx.load_meeting(&id)?;
-                        let position = ops::visible_review_notes(&meeting)
-                            .enumerate()
-                            .find(|(i, (position, note))| {
-                                (i + 1 == p.position || *position == p.position)
-                                    && ops::review_note_revision(note) == p.revision
-                            })
-                            .map_or(0, |(_, (position, _))| position);
-                        ops::dismiss_review_note(tx, index, &id, position, &p.revision)
-                    },
+                    |tx, index| ops::dismiss_review_note(tx, index, &id, p.position, &p.revision),
                 )?;
                 Ok(json!({ "meeting_id": id, "checked": p.position }))
             })
@@ -2902,7 +2892,13 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
             })
         })
         .collect();
-    let review_notes: Vec<_> = ops::visible_review_notes(m).map(|(_, note)| note).collect();
+    let (review_note_positions, review_notes): (Vec<_>, Vec<_>) =
+        ops::visible_review_notes(m, people).unzip();
+    let review_note_revisions: Vec<_> = review_note_positions
+        .iter()
+        .zip(&review_notes)
+        .map(|(position, note)| position.map(|_| ops::review_note_revision(note)))
+        .collect();
     Ok(json!({
         "meeting_id": m.id,
         "title": m.title,
@@ -2922,7 +2918,8 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "models": m.models,
         "review_notes": review_notes,
         "live_attributions": m.live_attributions,
-        "review_note_revisions": review_notes.into_iter().map(ops::review_note_revision).collect::<Vec<_>>(),
+        "review_note_positions": review_note_positions,
+        "review_note_revisions": review_note_revisions,
         "enrichment": query::enrichment_view(m),
         "transcript_uri": transcript_uri(&m.id),
     }))

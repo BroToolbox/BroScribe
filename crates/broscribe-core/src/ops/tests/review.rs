@@ -6,6 +6,47 @@ use super::*;
 use crate::queue::Queue;
 use crate::schema::{GroupOrigin, Handling, Recording, SpeakerGroup, UtterancePerson};
 
+#[test]
+fn identity_conflict_labels_prefer_unshared_profile_details() {
+    let mut first = Person::new(pid(ANA), "Ari");
+    let mut second = Person::new(pid(BIA), "Ari");
+    first.emails = vec!["shared@example.test".into(), "ari@example.test".into()];
+    second.emails = vec!["SHARED@example.test".into()];
+    first.aliases = vec!["Shared".into(), "Ari A".into()];
+    second.aliases = vec!["shared".into()];
+    first.is_self = true;
+    second.needs_review = true;
+
+    let labels = |first: &Person, second: &Person| {
+        let names = identity_conflict_labels(
+            [&first.id, &second.id],
+            &crate::render::PeopleLookup::new([first.clone(), second.clone()]),
+        );
+        (names[&first.id].clone(), names[&second.id].clone())
+    };
+    assert_eq!(
+        labels(&first, &second),
+        (
+            "Ari (ari@example.test)".into(),
+            "Ari (from captions)".into()
+        )
+    );
+    first.emails.pop();
+    assert_eq!(labels(&first, &second).0, "Ari (Ari A)");
+    first.aliases.pop();
+    assert_eq!(labels(&first, &second).0, "Ari (you)");
+    first.needs_review = true;
+    assert_eq!(
+        labels(&first, &second).1,
+        format!("Ari (profile {})", second.id.short_hex())
+    );
+    first.is_self = false;
+    assert_eq!(
+        labels(&first, &second).0,
+        format!("Ari (profile {})", first.id.short_hex())
+    );
+}
+
 fn line(id: u32, speaker: u32, start: f64, end: f64, text: &str) -> Segment {
     Segment {
         speech_overlap: Vec::new(),

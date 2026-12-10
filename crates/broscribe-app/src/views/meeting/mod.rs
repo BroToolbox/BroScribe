@@ -8416,7 +8416,8 @@ mod tests {
     fn conflict_card_names_tell_apart_people_who_share_a_name() {
         let mut first = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana");
         first.emails = vec!["ana@one.test".into()];
-        let second = Person::new(PersonId::parse("p-b2b2b2").unwrap(), "Ana");
+        let mut second = Person::new(PersonId::parse("p-b2b2b2").unwrap(), "Ana");
+        second.needs_review = true;
         let conflict: ops::IdentityConflict = serde_json::from_value(json!({
             "candidate": first.id,
             "lines": [{ "segment_id": 1, "person_id": second.id, "start": 1.0, "end": 2.0 }],
@@ -8428,8 +8429,7 @@ mod tests {
             &PeopleLookup::new([first.clone(), second.clone()]),
         );
         assert_eq!(names[&first.id], "Ana (ana@one.test)");
-        assert_ne!(names[&second.id], "Ana");
-        assert_ne!(names[&first.id], names[&second.id]);
+        assert_eq!(names[&second.id], "Ana (from captions)");
     }
 
     #[test]

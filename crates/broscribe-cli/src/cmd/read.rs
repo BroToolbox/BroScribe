@@ -474,7 +474,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
             })
         })
         .collect();
-    let review_notes: Vec<_> = ops::visible_review_notes(&m)
+    let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
         .map(|(_, note)| note)
         .collect();
     let value = json!({

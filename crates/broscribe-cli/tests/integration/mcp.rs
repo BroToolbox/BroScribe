@@ -3693,7 +3693,7 @@ fn mcp_speaker_and_people_review_each_backfill_writable_legacy_indexes() {
 #[test]
 fn identity_conflict_cli_and_mcp_hide_grouped_and_dismissed_speakers() {
     use broscribe_core::ops::IdentityConflict;
-    use broscribe_core::schema::{GroupOrigin, SpeakerGroup};
+    use broscribe_core::schema::{GroupOrigin, Person, SpeakerGroup};
 
     with_parity_client(|client, root, id| async move {
         let lib = Library::open_existing(root.join("library")).unwrap();
@@ -3706,10 +3706,10 @@ fn identity_conflict_cli_and_mcp_hide_grouped_and_dismissed_speakers() {
             .push(Speaker::new(dismissed, meeting.speakers[0].track.clone()));
         meeting.speakers[2].review_dismissed_at = Some(meeting.started_at);
         meeting.speaker_groups = vec![SpeakerGroup::new(kept, [kept, member], GroupOrigin::User)];
-        let person = broscribe_core::PersonId::parse("p-aabbcc").unwrap();
+        let person = Person::new(broscribe_core::PersonId::parse("p-aabbcc").unwrap(), "Ari");
         for speaker in &mut meeting.speakers {
             speaker.identity_conflict = Some(IdentityConflict {
-                candidate: Some(person.clone()),
+                candidate: Some(person.id.clone()),
                 lines: vec![],
                 rejected: true,
                 unlinked_caption: None,
@@ -3727,9 +3727,13 @@ fn identity_conflict_cli_and_mcp_hide_grouped_and_dismissed_speakers() {
             );
         }
         meeting.set_review_notes(ReviewSource::SpeakerIdentity, notes);
-        // Put a stale conflict before any displayed note to exercise positional writes.
+        // The regular note sits at position 4, behind the stored identity notes.
         meeting.review_notes.rotate_left(1);
-        lib.write(|tx| tx.save_meeting(&meeting)).unwrap();
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
 
         let result = ok(&client, "get_meeting", json!({"meeting_id": id})).await;
         let (_, cli) = cli_on(&deps(&root), None, &["show", id.as_str()]);
@@ -3741,8 +3745,12 @@ fn identity_conflict_cli_and_mcp_hide_grouped_and_dismissed_speakers() {
             assert!(rows[2]["identity_conflict"].is_null());
             let notes = answer["review_notes"].as_array().unwrap();
             assert_eq!(notes.len(), 2);
-            assert_eq!(notes[0]["source"], "speaker_identity");
-            assert!(notes[0]["text"].as_str().unwrap().contains("Voice 1."));
+            assert_eq!(notes[0]["source"], "reprocess");
+            assert_eq!(notes[1]["source"], "speaker_identity");
+            assert_eq!(
+                notes[1]["text"],
+                "Review Voice 1. You ruled out Ari for this speaker."
+            );
         }
         let notes = same_cli(
             &client,
@@ -3752,23 +3760,107 @@ fn identity_conflict_cli_and_mcp_hide_grouped_and_dismissed_speakers() {
             &["meeting", "review-notes", id.as_str()],
         )
         .await;
-        assert_eq!(notes["review_notes"][0]["position"], 3);
-        ok(
+        assert_eq!(notes["review_notes"][0]["position"], 4);
+        assert_eq!(notes["review_notes"][1]["position"], Value::Null);
+        assert_eq!(notes["review_notes"][1]["revision"], Value::Null);
+        assert_eq!(result["review_note_positions"], json!([4, null]));
+        assert_eq!(result["review_note_revisions"][1], Value::Null);
+
+        let revision = broscribe_core::ops::review_note_revision(&meeting.review_notes[2]);
+        let refused = call(
             &client,
             "check_review_note",
             json!({
-                "meeting_id": id, "position": 1, "revision": result["review_note_revisions"][0],
+                "meeting_id": id, "position": 3, "revision": revision,
             }),
         )
         .await;
-        let saved = lib.load_meeting(&id).unwrap();
-        assert!(saved.speaker(member).unwrap().identity_conflict.is_some());
-        assert!(
-            !saved
-                .review_notes
-                .iter()
-                .any(|note| note.text.contains("Voice 1."))
+        assert_eq!(refused.is_error, Some(true));
+        let (_, cli) = cli_on(
+            &deps(&root),
+            None,
+            &["meeting", "review-notes", id.as_str(), "--dismiss", "3"],
         );
+        let error = &refused.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "speaker_identity_note");
+        assert_eq!(cli["error"], *error);
+        let saved = lib.load_meeting(&id).unwrap();
+        assert_eq!(saved.review_notes, meeting.review_notes);
+        assert_eq!(
+            saved.speaker(kept).unwrap().identity_conflict,
+            meeting.speaker(kept).unwrap().identity_conflict
+        );
+
+        let check = |position| {
+            json!({
+                "meeting_id": id, "position": position, "revision": result["review_note_revisions"][0],
+            })
+        };
+        let wrong_position = call(&client, "check_review_note", check(2)).await;
+        assert_eq!(wrong_position.is_error, Some(true));
+        assert_eq!(
+            wrong_position.structured_content.unwrap()["error"]["code"],
+            "review_note_changed"
+        );
+        assert_eq!(
+            ok(&client, "check_review_note", check(4)).await["checked"],
+            4
+        );
+    });
+}
+
+#[test]
+fn identity_notes_use_current_people_and_voice_labels_on_read() {
+    use broscribe_core::ops::IdentityConflict;
+    use broscribe_core::schema::Person;
+
+    with_parity_client(|client, root, id| async move {
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        let mut meeting = lib.load_meeting(&id).unwrap();
+        let mut first = Person::new(broscribe_core::PersonId::parse("p-aabbcc").unwrap(), "Ari");
+        first.emails.push("ari@example.test".into());
+        let mut second = Person::new(broscribe_core::PersonId::parse("p-aabbdd").unwrap(), "Ari");
+        second.needs_review = true;
+        meeting.speakers[0].identity_conflict = Some(
+            serde_json::from_value::<IdentityConflict>(json!({
+                "candidate": first.id,
+                "lines": [{ "segment_id": 1, "person_id": second.id, "start": 2.0, "end": 3.0 }],
+                "rejected": false,
+            }))
+            .unwrap(),
+        );
+        let expected = "Review Voice 1. BroScribe found Ari (ari@example.test) and you named these lines Ari (from captions) at 00:00:02.";
+        for stale in [
+            "Review Voice 1. BroScribe found Ari and you named these lines Ari at 00:00:02.",
+            "Review Speaker 1.",
+        ] {
+            meeting.set_review_notes(ReviewSource::SpeakerIdentity, [stale.into()]);
+            lib.write(|tx| {
+                tx.save_person(&first)?;
+                tx.save_person(&second)?;
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+
+            let mcp = ok(&client, "get_meeting", json!({"meeting_id": id})).await;
+            let (code, cli) = cli_on(&deps(&root), None, &["show", id.as_str()]);
+            assert_eq!(code, 0, "{cli}");
+            let list = same_cli(
+                &client,
+                &root,
+                "list_meeting_review_notes",
+                json!({"meeting_id": id}),
+                &["meeting", "review-notes", id.as_str()],
+            )
+            .await;
+            for answer in [&mcp, &cli, &list] {
+                assert_eq!(answer["review_notes"][1]["text"], expected, "{stale}");
+            }
+            assert_eq!(
+                lib.load_meeting(&id).unwrap().review_notes,
+                meeting.review_notes
+            );
+        }
     });
 }
 
