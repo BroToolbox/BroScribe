@@ -944,25 +944,56 @@ jobs:
 
           existing_json="$RUNNER_TEMP/existing-tag-release.json"
           existing_err="$RUNNER_TEMP/existing-tag-release.err"
-          draft_exists=false
-          for attempt in 1 2 3; do
-            if gh release view "$GITHUB_REF_NAME" --json isDraft,assets > "$existing_json" 2> "$existing_err"; then
-              draft_exists=true
-              break
-            fi
-            if grep -qiE 'release not found|HTTP 404' "$existing_err"; then
-              draft_exists=false
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || { cat "$existing_err" >&2; exit 1; }
-            sleep $((attempt * 5))
-          done
+          # Draft-aware REST lookup: returns confirmed missing/draft/published only on HTTP 200,
+          # avoiding `gh release view` masking a 500 on the draft lookup as "release not found".
+          lookup_tag_release() {
+            local out_json="$1" err_file="$2"
+            local raw_pages="$RUNNER_TEMP/releases-pages.json"
+            for view_attempt in 1 2 3; do
+              if gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$raw_pages" 2> "$err_file"; then
+                python3 - "$raw_pages" "$GITHUB_REF_NAME" "$out_json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
 
-          if [[ "$draft_exists" == true ]]; then
-            if [[ "$(jq -r .isDraft "$existing_json")" != "true" ]]; then
-              echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
-              exit 1
-            fi
+          pages = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          tag = sys.argv[2]
+          out_path = Path(sys.argv[3])
+          releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
+          matches = [rel for rel in releases if rel.get("tag_name") == tag]
+          if not matches:
+              out_path.write_text(json.dumps({"state": "missing", "assets": []}), encoding="utf-8")
+              raise SystemExit(0)
+          if any(not rel.get("draft", False) for rel in matches):
+              out_path.write_text(json.dumps({"state": "published", "assets": []}), encoding="utf-8")
+              raise SystemExit(0)
+          if len(matches) > 1:
+              raise SystemExit(f"Multiple draft releases exist for {tag}; resolve duplicates before staging.")
+          rel = matches[0]
+          assets = [
+              {"name": a["name"], "size": a.get("size"), "digest": a.get("digest")}
+              for a in rel.get("assets", [])
+          ]
+          out_path.write_text(json.dumps({"state": "draft", "isDraft": True, "assets": assets}), encoding="utf-8")
+          PY
+                return 0
+              fi
+              [[ "$view_attempt" -lt 3 ]] || return 1
+              sleep $((view_attempt * 5))
+            done
+          }
+
+          if ! lookup_tag_release "$existing_json" "$existing_err"; then
+            [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+            exit 1
+          fi
+          initial_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$existing_json")"
+          if [[ "$initial_state" == "published" ]]; then
+            echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+
+          if [[ "$initial_state" == "draft" ]]; then
             for attempt in 1 2 3; do
               if gh release edit "$GITHUB_REF_NAME" --draft --title "BroScribe $GITHUB_REF_NAME" \
                 --notes-file "$release_notes"; then
@@ -990,9 +1021,8 @@ jobs:
                 fi
                 # If GitHub deleted the asset but the runner lost the response, confirm it is absent.
                 recheck_gone=false
-                for view_attempt in 1 2 3; do
-                  if gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/recheck-assets.json" 2>/dev/null; then
-                    if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
+                if lookup_tag_release "$RUNNER_TEMP/recheck-assets.json" "$existing_err"; then
+                  if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -1000,14 +1030,10 @@ jobs:
           names = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
           raise SystemExit(0 if sys.argv[2] not in names else 1)
           PY
-                    then
-                      recheck_gone=true
-                    fi
-                    break
+                  then
+                    recheck_gone=true
                   fi
-                  [[ "$view_attempt" -lt 3 ]] || break
-                  sleep $((view_attempt * 5))
-                done
+                fi
                 if [[ "$recheck_gone" == true ]]; then
                   break
                 fi
@@ -1022,31 +1048,18 @@ jobs:
                 --notes-file "$release_notes"; then
                 break
               fi
-              # Only retry create if GitHub confirms the release is still absent (404);
-              # fail closed on ambiguous API errors to avoid creating duplicate drafts.
-              view_state="error"
-              for view_attempt in 1 2 3; do
-                if gh release view "$GITHUB_REF_NAME" --json isDraft > "$existing_json" 2> "$existing_err"; then
-                  if [[ "$(jq -r .isDraft "$existing_json")" == "true" ]]; then
-                    view_state="draft"
-                  else
-                    view_state="published"
-                  fi
-                  break
-                fi
-                if grep -qiE 'release not found|HTTP 404' "$existing_err"; then
-                  view_state="missing"
-                  break
-                fi
-                [[ "$view_attempt" -lt 3 ]] || break
-                sleep $((view_attempt * 5))
-              done
+              # Only retry create if a successful draft-aware REST lookup confirms absence;
+              # fail closed on API errors to avoid creating duplicate drafts.
+              if ! lookup_tag_release "$existing_json" "$existing_err"; then
+                [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+                exit 1
+              fi
+              view_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$existing_json")"
               if [[ "$view_state" == "draft" ]]; then
                 break
               fi
               if [[ "$view_state" != "missing" ]]; then
-                [[ "$view_state" == "published" ]] && echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
-                [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+                echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
                 exit 1
               fi
               [[ "$attempt" -lt 3 ]] || exit 1

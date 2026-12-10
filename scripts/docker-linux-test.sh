@@ -64,11 +64,39 @@ DOCKERFILE
 fi
 
 full_workspace=false
+link_app_bin=false
 if [[ $# -gt 0 ]]; then
   packages="$(printf '%q ' "$@")"
+  prev=""
+  app_excluded=false
+  for arg in "$@"; do
+    case "$arg" in
+      --workspace|--all)
+        full_workspace=true
+        link_app_bin=true
+        ;;
+      -p=broscribe-app|--package=broscribe-app)
+        link_app_bin=true
+        ;;
+      --exclude=broscribe-app)
+        app_excluded=true
+        ;;
+    esac
+    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && [[ "$arg" == "broscribe-app" ]]; then
+      link_app_bin=true
+    fi
+    if [[ "$prev" == "--exclude" ]] && [[ "$arg" == "broscribe-app" ]]; then
+      app_excluded=true
+    fi
+    prev="$arg"
+  done
+  if $app_excluded; then
+    link_app_bin=false
+  fi
 else
   packages="--workspace"
   full_workspace=true
+  link_app_bin=true
 fi
 
 # Packages: PipeWire and ALSA (capture, cpal), clang (bindgen for pipewire-sys),
@@ -132,10 +160,12 @@ if grep -E '"metal"|[ /]metal( |$)' /target/linux-features.txt \
 fi
 cargo clippy --locked --all-targets ${packages} -- -D warnings
 cargo test --locked --no-fail-fast ${packages}
-if $full_workspace; then
+if $link_app_bin; then
   # broscribe-app sets test = false on its bin and has no integration tests, so
   # cargo test alone does not link the shipping GUI executable.
   cargo build --locked -p broscribe-app --bin broscribe-app
+fi
+if $full_workspace; then
   python3 scripts/third-party-notices.py --target "$TRIPLE" --native-lib-dir "/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET" --out-dir /target/notices
 fi
 echo "linux build, clippy, tests and feature check passed"

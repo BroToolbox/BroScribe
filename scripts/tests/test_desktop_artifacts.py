@@ -245,9 +245,12 @@ class DesktopArtifacts(unittest.TestCase):
         disk_image_sidecar.unlink()
         adhoc_sidecar = adhoc_zip.with_name(adhoc_zip.name + ".sha256")
         adhoc_sidecar.write_text(f'{record["artifact"]["sha256"]}  {adhoc_zip.name}\n')
-        zip_path.with_name(zip_path.stem + "-adhoc.provenance.json").write_bytes(json_bytes(
-            record | {"signing": {"kind": "ad-hoc"}, "notarization": {"stapled": False}}
-        ))
+        adhoc_prov = zip_path.with_name(zip_path.stem + "-adhoc.provenance.json")
+        adhoc_record = deepcopy(record)
+        adhoc_record["artifact"]["name"] = adhoc_zip.name
+        adhoc_record["signing"] = {"kind": "ad-hoc"}
+        adhoc_record["notarization"] = {"stapled": False}
+        adhoc_prov.write_bytes(json_bytes(adhoc_record))
         folder.rename(adhoc)
         adhoc_downloads = self.root / "adhoc-downloads"
         adhoc_downloads.mkdir()
@@ -854,6 +857,34 @@ class DesktopArtifacts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "HashMismatch"):
                     verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
                                                     artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              side_effect=subprocess.TimeoutExpired(["pwsh"], 120)):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+        # Malformed non-zero PE security directories must fail closed rather than look unsigned.
+        for cert_off, cert_sz in ((0x480, 4), (0x4F0, 64), (0, 32)):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll"))
+            struct.pack_into("<II", malformed, 0x80 + 24 + 112 + 4 * 8, cert_off, cert_sz)
+            with self.subTest(cert_off=cert_off, cert_sz=cert_sz):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
+
+    def test_legacy_v0_4_0_windows_provenance_without_signing_key(self):
+        build, files = self.fixture(WINDOWS)
+        artifact = self.emit(build, files)
+        prov = artifact.with_name(artifact.name.removesuffix(".zip") + ".provenance.json")
+        record = json_object(prov.read_bytes())
+        record.pop("signing")
+        prov.write_bytes(json_bytes(record))
+        # Current drafts require explicit signing metadata; legacy refresh allows absent signing for unsigned PEs.
+        with self.assertRaisesRegex(ValueError, "missing or invalid signing metadata"):
+            verify.verify(artifact, prov)
+        verify.verify(artifact, prov, allow_legacy_layout=True)
+        # Explicit null signing is still rejected even in legacy mode.
+        prov.write_bytes(json_bytes(record | {"signing": None}))
+        with self.assertRaisesRegex(ValueError, "missing or invalid signing metadata"):
+            verify.verify(artifact, prov, allow_legacy_layout=True)
 
     def test_elf_max_glibc_handles_two_and_three_component_versions(self):
         binary = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39.0\0GLIBC_2.39")
@@ -863,20 +894,71 @@ class DesktopArtifacts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "GLIBC_2.40"):
             verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.39"))
 
-    def test_archive_debug_symbols_requires_every_shipping_binary(self):
-        for target, ext in ((LINUX[0], ".debug"), (WINDOWS, ".pdb")):
+    def test_stage_debug_symbols_validates_format_and_preserves_dist_on_failure(self):
+        def make_pdb() -> bytes:
+            buf = bytearray(64)
+            buf[:32] = package.MSF7_MAGIC
+            struct.pack_into("<I", buf, 32, 4096)
+            return bytes(buf)
+
+        def make_elf_debug(*, include_debug_line: bool = True, line_type: int = 1, line_size: int = 16) -> bytes:
+            # Minimal ELF64 with section headers: 0=NULL, 1=.shstrtab, [2=.debug_line]
+            shstr = b"\0.shstrtab\0.debug_line\0"
+            shstr_off = 64
+            line_off = shstr_off + len(shstr)
+            sh_off = (line_off + line_size + 7) & ~7
+            shnum = 3 if include_debug_line else 2
+            buf = bytearray(sh_off + shnum * 64)
+            buf[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", buf, 40, sh_off)
+            struct.pack_into("<HHH", buf, 58, 64, shnum, 1)
+            buf[shstr_off:shstr_off + len(shstr)] = shstr
+            if include_debug_line and line_size > 0:
+                buf[line_off:line_off + line_size] = b"\x01" * line_size
+            # Section 1: .shstrtab (SHT_STRTAB=3)
+            struct.pack_into("<IIQQQQ", buf, sh_off + 64, 1, 3, 0, 0, shstr_off, len(shstr))
+            if include_debug_line:
+                # Section 2: .debug_line
+                struct.pack_into("<IIQQQQ", buf, sh_off + 128, 11, line_type, 0, 0, line_off, line_size)
+            return bytes(buf)
+
+        for target, ext, valid_bytes in (
+            (LINUX[0], ".debug", make_elf_debug()),
+            (WINDOWS, ".pdb", make_pdb()),
+        ):
             with self.subTest(target=target):
                 sym_src = self.root / f"syms-{target}"
                 sym_src.mkdir()
                 build = {"version": "1.2.3", "build": 42, "target": target}
                 for name in BINARIES[:-1]:
-                    (sym_src / f"{name}{ext}").write_bytes(b"sym")
+                    (sym_src / f"{name}{ext}").write_bytes(valid_bytes)
                 with self.assertRaisesRegex(ValueError, f"missing {ext} debug symbols.*{BINARIES[-1]}"):
-                    package.archive_debug_symbols(sym_src, self.dist, build)
-                (sym_src / f"{BINARIES[-1].replace('-', '_')}{ext}").write_bytes(b"sym")
-                archive_path = package.archive_debug_symbols(sym_src, self.dist, build)
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                # Empty / bogus symbol file must be rejected.
+                last = sym_src / f"{BINARIES[-1].replace('-', '_')}{ext}"
+                last.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "invalid or empty"):
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                if ext == ".debug":
+                    last.write_bytes(make_elf_debug(include_debug_line=False))
+                    with self.assertRaisesRegex(ValueError, "missing DWARF .debug_line"):
+                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                    last.write_bytes(make_elf_debug(line_type=8))
+                    with self.assertRaisesRegex(ValueError, "empty or non-PROGBITS"):
+                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                last.write_bytes(valid_bytes)
+                archive_path = package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 with zipfile.ZipFile(archive_path) as zf:
                     self.assertEqual(len(zf.namelist()), len(BINARIES))
+        # Conflicting file at dist/symbols must fail BEFORE any release files move into dist.
+        blocked_dist = self.root / "blocked-dist"
+        blocked_dist.mkdir()
+        (blocked_dist / "symbols").write_bytes(b"blocker")
+        build, files = self.fixture(WINDOWS)
+        staged = self.work / "stage-x86_64-pc-windows-msvc" / "BroScribe-1.2.3-42-windows-x64.zip"
+        with self.assertRaises(FileExistsError):
+            package.write_release(blocked_dist, self.work, build, files, [], symbols_archive=staged)
+        self.assertEqual([p.name for p in blocked_dist.iterdir()], ["symbols"])
 
     def test_combined_manifest_binds_commit_build_lock_dmg_and_release_notes_file(self):
         from test_release_metadata import NOW, SIGNING, make_bundle, zip_app
@@ -956,6 +1038,20 @@ class DesktopArtifacts(unittest.TestCase):
         tampered_sha = hashlib.sha256(b"tampered disk image").hexdigest()
         dmg.with_name(f"{dmg.name}.sha256").write_text(f"{tampered_sha}  {dmg.name}\n")
         with self.assertRaisesRegex(metadata.MetadataError, "disagrees with provenance disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        # Tampered embedded build-info.json inside macOS ZIP must fail even if external provenance matches.
+        dmg.write_bytes(b"synthetic disk image")
+        dmg.with_name(f"{dmg.name}.sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
+        info.write_bytes(json_bytes(build | {"git": {"commit": "f" * 40, "dirty": False},
+                                             "cargo_lock_sha256": desktop["cargo_lock_sha256"]}))
+        zip_app(app, zip_path)
+        new_zip_sha = metadata.sha256_file(zip_path)
+        zip_path.with_name(zip_path.name + ".sha256").write_text(f"{new_zip_sha}  {zip_path.name}\n")
+        tampered_rec = deepcopy(record)
+        tampered_rec["artifact"]["sha256"] = new_zip_sha
+        tampered_rec["artifact"]["size"] = zip_path.stat().st_size
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(tampered_rec))
+        with self.assertRaisesRegex(metadata.MetadataError, "embedded build-info.json disagrees"):
             metadata.combined_manifest(packages, "v1.2.3", NOW)
 
     def test_prepare_linux_binaries_extracts_strips_and_adds_debuglink(self):

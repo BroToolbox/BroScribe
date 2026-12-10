@@ -157,14 +157,12 @@ except (OSError, ValueError):
   done
   if [[ "$status" != Accepted ]]; then
     echo "${label} ${status:-failed} (notarytool exit ${submit_status})" >&2
-    if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
-      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null 2>"$work/log.stderr"; then
-        local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
-        if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
-        if [[ -n "${RUNNER_TEMP:-}" ]]; then redact+=(--redact "$RUNNER_TEMP"); fi
-        if [[ -n "${BROSCRIBE_SIGN_IDENTITY:-}" ]]; then redact+=(--redact "$BROSCRIBE_SIGN_IDENTITY"); fi
-        local extra_roots
-        extra_roots="$(python3 - "$repo" "$target_dir" <<'PY'
+    local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
+    if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
+    if [[ -n "${RUNNER_TEMP:-}" ]]; then redact+=(--redact "$RUNNER_TEMP"); fi
+    if [[ -n "${BROSCRIBE_SIGN_IDENTITY:-}" ]]; then redact+=(--redact "$BROSCRIBE_SIGN_IDENTITY"); fi
+    local extra_roots
+    extra_roots="$(python3 - "$repo" "$target_dir" <<'PY'
 import sys
 from pathlib import Path
 repo, target = Path(sys.argv[1]), Path(sys.argv[2])
@@ -173,10 +171,42 @@ from desktop_artifacts import build_roots, build_root_spellings
 for _, p in build_root_spellings(build_roots(target_dir=target, repo_dir=repo)):
     print(p)
 PY
-        )"
-        while IFS= read -r extra; do
-          [[ -n "$extra" ]] && redact+=(--redact "$extra")
-        done <<<"$extra_roots"
+    )"
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] && redact+=(--redact "$extra")
+    done <<<"$extra_roots"
+    _print_redacted_stderr_tail() {
+      local src="$1" heading="$2"
+      [[ -s "$src" ]] || return 0
+      python3 - "$src" "$heading" "${redact[@]}" <<'PY' >&2
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1])
+heading = sys.argv[2]
+tokens = []
+args = sys.argv[3:]
+i = 0
+while i + 1 < len(args):
+    if args[i] == "--redact" and args[i + 1]:
+        tokens.append(args[i + 1])
+    i += 2
+tokens = sorted(set(tokens), key=len, reverse=True)
+lines = src.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+out = []
+for line in lines:
+    for tok in tokens:
+        line = line.replace(tok, "<redacted>")
+    line = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<redacted-email>", line)
+    out.append(line)
+if out:
+    print(f"{heading}:")
+    for line in out:
+        print(f"  {line}")
+PY
+    }
+    _print_redacted_stderr_tail "$work/submit.stderr" "sanitized notarytool submit diagnostics"
+    if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
+      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null 2>"$work/log.stderr"; then
         mkdir -p "$dist"
         chmod 700 "$dist"
         local log="$dist/${log_prefix}-${submission}.log"
@@ -184,6 +214,7 @@ PY
           --in "$work/notary-log.json" --out "$log" "${redact[@]}"
         echo "sanitized notarization log saved: ${log##*/}" >&2
       else
+        _print_redacted_stderr_tail "$work/log.stderr" "sanitized notarytool log diagnostics"
         echo "could not retrieve the notarization log for submission $submission" >&2
       fi
     else

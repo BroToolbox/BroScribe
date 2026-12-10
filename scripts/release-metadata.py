@@ -571,6 +571,24 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
             problems = mac_verifier.check_checksum(artifact, None)
             if problems:
                 raise MetadataError("; ".join(problems))
+            entry = record.get("artifact")
+            if (not isinstance(entry, dict)
+                    or entry.get("name") != artifact.name
+                    or entry.get("size") != artifact.stat().st_size
+                    or not is_hex(entry.get("sha256"), 64)
+                    or sha256_file(artifact) != entry["sha256"]):
+                raise MetadataError(f"{artifact.name} disagrees with provenance artifact metadata")
+            with zipfile.ZipFile(artifact) as archive:
+                try:
+                    embedded = json.loads(archive.read("BroScribe.app/Contents/Resources/build-info.json"))
+                except (KeyError, ValueError) as error:
+                    raise MetadataError(f"{artifact.name} is missing a valid embedded build-info.json: {error}") from None
+            if (embedded.get("version") != record.get("version")
+                    or embedded.get("build") != record.get("build")
+                    or embedded.get("target") != record.get("target")
+                    or embedded.get("git") != record.get("git")
+                    or embedded.get("cargo_lock_sha256") != record.get("cargo_lock_sha256")):
+                raise MetadataError(f"{artifact.name} embedded build-info.json disagrees with provenance")
             if adhoc:
                 continue  # The verified preview is useful as a manual download only.
             dmg = artifact.with_suffix(".dmg")

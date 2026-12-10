@@ -302,17 +302,28 @@ class ReleaseWorkflow(unittest.TestCase):
                     "st = json.loads(sf.read_text())\n"
                     "args = sys.argv[1:]\n"
                     "st.setdefault('calls', []).append(args)\n"
-                    "cmd = args[1] if len(args) > 1 else ''\n"
-                    "if cmd == 'view':\n"
-                    "    mode = st.get('view_modes', []).pop(0) if st.get('view_modes') else None\n"
-                    "    if mode == '404':\n"
-                    "        sf.write_text(json.dumps(st))\n"
-                    "        sys.stderr.write('release not found\\n')\n"
-                    "        sys.exit(1)\n"
+                    "if args and args[0] == 'api':\n"
+                    "    mode = st.get('api_modes', []).pop(0) if st.get('api_modes') else None\n"
                     "    if mode == '500':\n"
                     "        sf.write_text(json.dumps(st))\n"
                     "        sys.stderr.write('HTTP 500 internal error\\n')\n"
                     "        sys.exit(1)\n"
+                    "    if mode == 'missing' or not st.get('exists', True):\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print('[[]]')\n"
+                    "        sys.exit(0)\n"
+                    "    assets = []\n"
+                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
+                    "        raw = base64.b64decode(b64)\n"
+                    "        entry = {'name': name, 'size': len(raw)}\n"
+                    "        if not st.get('omit_digest'):\n"
+                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
+                    "        assets.append(entry)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': st.get('is_draft', True), 'assets': assets}]]))\n"
+                    "    sys.exit(0)\n"
+                    "cmd = args[1] if len(args) > 1 else ''\n"
+                    "if cmd == 'view':\n"
                     "    assets = []\n"
                     "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
                     "        raw = base64.b64decode(b64)\n"
@@ -334,9 +345,11 @@ class ReleaseWorkflow(unittest.TestCase):
                     "    sys.exit(1 if lost else 0)\n"
                     "if cmd == 'create':\n"
                     "    st['create_count'] = st.get('create_count', 0) + 1\n"
-                    "    fail = st.pop('create_lost_response', False)\n"
+                    "    outcome = st.get('create_outcomes', ['ok']).pop(0) if st.get('create_outcomes') else 'ok'\n"
+                    "    if outcome in ('ok', 'lost_created'):\n"
+                    "        st['exists'] = True\n"
                     "    sf.write_text(json.dumps(st))\n"
-                    "    sys.exit(1 if fail else 0)\n"
+                    "    sys.exit(0 if outcome == 'ok' else 1)\n"
                     "if cmd == 'upload':\n"
                     "    for p in args[3:]:\n"
                     "        if p == '--clobber': continue\n"
@@ -376,6 +389,7 @@ class ReleaseWorkflow(unittest.TestCase):
 
         # 1. Stale asset deleted on server with lost response + missing remote digest + flaky fallback download.
         rc, out, final = run_scenario({
+            "exists": True,
             "is_draft": True,
             "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
             "delete_lost_response": True,
@@ -388,6 +402,7 @@ class ReleaseWorkflow(unittest.TestCase):
 
         # 2. Missing remote digest with tampered fallback download fails closed.
         rc, out, _ = run_scenario({
+            "exists": True,
             "is_draft": True,
             "assets": {},
             "omit_digest": True,
@@ -396,14 +411,35 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("Downloaded staged digest mismatch", out)
 
-        # 3. Double fault on create (create loses response, follow-up view returns 500) must NOT retry create.
+        # 3. Double fault on create (create loses response, follow-up REST lookup returns 500) must NOT retry create.
         rc, out, final = run_scenario({
-            "view_modes": ["404", "500", "500", "500"],
-            "create_lost_response": True,
+            "exists": False,
+            "api_modes": ["missing", "500", "500", "500"],
+            "create_outcomes": ["lost_created"],
             "assets": {},
         })
         self.assertNotEqual(rc, 0)
         self.assertEqual(final.get("create_count"), 1, out)
+
+        # 4. Create loses response but follow-up REST lookup confirms draft exists -> recovers without second create.
+        rc, out, final = run_scenario({
+            "exists": False,
+            "create_outcomes": ["lost_created"],
+            "assets": {},
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(final.get("create_count"), 1, out)
+        self.assertIn("verified 13 staged release assets", out)
+
+        # 5. Create fails and follow-up REST lookup confirms release still absent -> retries create and succeeds.
+        rc, out, final = run_scenario({
+            "exists": False,
+            "create_outcomes": ["failed_not_created", "ok"],
+            "assets": {},
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(final.get("create_count"), 2, out)
+        self.assertIn("verified 13 staged release assets", out)
 
 
 refresh = load_script("refresh-update.py")

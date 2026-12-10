@@ -193,7 +193,9 @@ def check_pe(data: bytes) -> bool:
     # Security / Authenticode Certificate Table (DataDirectory[4], uses file offset).
     if num_rva >= 5:
         cert_offset, cert_size = struct.unpack_from("<II", data, opt_start + 112 + 4 * 8)
-        if cert_offset > 0 and cert_size >= 8 and cert_offset + cert_size <= len(data):
+        if cert_offset != 0 or cert_size != 0:
+            if cert_offset == 0 or cert_size < 8 or cert_offset + cert_size > len(data):
+                raise ValueError("malformed PE security directory")
             return True
     return False
 
@@ -353,11 +355,14 @@ def verify_windows_authenticode(artifact: Path, signing: dict) -> None:
             "} }; "
             "ConvertTo-Json -InputObject @($rows) -Compress"
         )
-        result = subprocess.run(
-            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-            input=json.dumps(paths),
-            capture_output=True, text=True, check=False,
-        )
+        try:
+            result = subprocess.run(
+                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                input=json.dumps(paths),
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Windows Authenticode inspection timed out") from None
         if result.returncode != 0:
             raise ValueError(f"Windows Authenticode inspection failed (exit {result.returncode})")
         rows = json.loads(result.stdout or "[]")
@@ -448,7 +453,15 @@ def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (
     actual = json_object(raw)
     signing = actual.get("signing")
     if suffix.startswith("windows-"):
-        validate_windows_signing(signing, pe_authenticode, artifact=artifact)
+        if allow_legacy_layout and "signing" not in actual:
+            signed_bins = sorted(name for name, signed in pe_authenticode.items() if signed)
+            if signed_bins:
+                raise ValueError(
+                    "legacy Windows provenance without signing metadata cannot carry a PE security directory: "
+                    + ", ".join(signed_bins)
+                )
+        else:
+            validate_windows_signing(signing, pe_authenticode, artifact=artifact)
     elif signing is not None:
         raise ValueError("unexpected signing metadata in desktop provenance")
     expected = artifact_record(artifact, build, inventory, entries, installed, signing=signing)

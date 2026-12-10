@@ -808,6 +808,12 @@ def check_disk_image(dmg: Path, compare_zip: Path, provenance: Path | None, forb
             if (record.get("version"), str(record.get("build"))) != (
                     info.get("CFBundleShortVersionString"), info.get("CFBundleVersion")):
                 problems.append("provenance version/build does not match the disk image's Info.plist")
+        if record is not None and "Contents/Resources/build-info.json" in bundle.files:
+            build = json.loads(bundle.read("Contents/Resources/build-info.json"))
+            if record.get("git") != build.get("git"):
+                problems.append("provenance git identity does not match the disk image's build-info.json")
+            if record.get("cargo_lock_sha256") != build.get("cargo_lock_sha256"):
+                problems.append("provenance cargo_lock_sha256 does not match the disk image's build-info.json")
         problems += mounted_app_native_problems(app, codesign, stapled)
         return problems
     finally:
@@ -872,6 +878,10 @@ def main(argv: list[str] | None = None) -> int:
                         problems.append("provenance version/build does not match Info.plist")
                     if record.get("target") != build.get("target"):
                         problems.append("provenance target does not match build-info.json")
+                    if record.get("git") != build.get("git"):
+                        problems.append("provenance git identity does not match build-info.json")
+                    if record.get("cargo_lock_sha256") != build.get("cargo_lock_sha256"):
+                        problems.append("provenance cargo_lock_sha256 does not match build-info.json")
                     if record.get("bundle_identifier") != info.get("CFBundleIdentifier"):
                         problems.append("provenance bundle_identifier does not match Info.plist")
                     inv_sha = hashlib.sha256(bundle.read("Contents/Resources/third-party-inventory.json")).hexdigest()

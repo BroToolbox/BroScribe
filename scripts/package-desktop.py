@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -244,7 +245,8 @@ def write_archive(artifact: Path, files: dict, linux: bool) -> tuple[int, int]:
 
 
 def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list[str],
-                  signing: dict | None = None, max_glibc: tuple[int, ...] | None = None) -> Path:
+                  signing: dict | None = None, max_glibc: tuple[int, ...] | None = None,
+                  symbols_archive: Path | None = None) -> Path:
     suffix = TARGETS[build["target"]][1]
     linux = suffix.startswith("linux-")
     stem = f"BroScribe-{build['version']}-{build['build']}-{suffix}"
@@ -263,6 +265,10 @@ def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list
     provenance.write_bytes(json_bytes(record))
     sidecar.write_bytes(f"{record['artifact']['sha256']}  {artifact.name}\n".encode())
     verifier.verify(artifact, provenance, forbid, target_dir=dist.parent, max_glibc=max_glibc)
+    if symbols_archive is not None:
+        symbols_dir = dist / "symbols"
+        symbols_dir.mkdir(parents=True, exist_ok=True)
+        symbols_archive.replace(symbols_dir / symbols_archive.name)
     for path in (sidecar, provenance, artifact):
         path.replace(dist / path.name)
     return dist / artifact.name
@@ -296,10 +302,52 @@ def prepare_linux_binaries(release_dir: Path, stripped_dir: Path, symbols_stage:
         stripped.chmod(0o755)
 
 
+MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+
+
+def _validate_pdb(path: Path) -> None:
+    data = path.read_bytes()
+    if len(data) < 56 or not data.startswith(MSF7_MAGIC):
+        raise ValueError(f"invalid or empty Windows PDB symbol file: {path.name}")
+    block_size = struct.unpack_from("<I", data, 32)[0]
+    if block_size not in (512, 1024, 2048, 4096, 8192, 16384, 32768):
+        raise ValueError(f"invalid MSF block size in Windows PDB symbol file: {path.name}")
+
+
+def _validate_elf_debug(path: Path) -> None:
+    data = path.read_bytes()
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError(f"invalid or empty Linux debug symbol file: {path.name}")
+    e_shoff = struct.unpack_from("<Q", data, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+    if (e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum
+            or e_shoff + e_shnum * e_shentsize > len(data)):
+        raise ValueError(f"truncated ELF section headers in Linux debug file: {path.name}")
+    str_hdr = e_shoff + e_shstrndx * e_shentsize
+    str_off, str_size = struct.unpack_from("<QQ", data, str_hdr + 24)
+    if str_off + str_size > len(data):
+        raise ValueError(f"truncated ELF section string table in Linux debug file: {path.name}")
+    shstrtab = data[str_off:str_off + str_size]
+    for i in range(e_shnum):
+        hdr = e_shoff + i * e_shentsize
+        sh_name, sh_type = struct.unpack_from("<II", data, hdr)
+        sh_off, sh_size = struct.unpack_from("<QQ", data, hdr + 24)
+        if sh_name >= len(shstrtab):
+            continue
+        end = shstrtab.find(b"\0", sh_name)
+        name = shstrtab[sh_name:end if end >= 0 else len(shstrtab)]
+        if name == b".debug_line":
+            if sh_type == 1 and sh_size > 0 and sh_off + sh_size <= len(data):
+                return
+            raise ValueError(f"Linux debug file has empty or non-PROGBITS .debug_line: {path.name}")
+    raise ValueError(f"Linux debug file is missing DWARF .debug_line section: {path.name}")
+
+
 def stage_debug_symbols(symbols_source_dir: Path, stage_dir: Path, build: dict) -> Path:
     """Validate and stage debug symbols (.pdb on Windows, .debug on Linux) for every shipping binary."""
     suffix = TARGETS[build["target"]][1]
-    ext = ".debug" if suffix.startswith("linux-") else ".pdb"
+    linux = suffix.startswith("linux-")
+    ext = ".debug" if linux else ".pdb"
     found: list[Path] = []
     missing: list[str] = []
     for name in BINARIES:
@@ -308,6 +356,10 @@ def stage_debug_symbols(symbols_source_dir: Path, stage_dir: Path, build: dict) 
         if match is None:
             missing.append(name)
         else:
+            if linux:
+                _validate_elf_debug(match)
+            else:
+                _validate_pdb(match)
             found.append(match)
     if missing:
         raise ValueError(
@@ -324,17 +376,6 @@ def stage_debug_symbols(symbols_source_dir: Path, stage_dir: Path, build: dict) 
             with path.open("rb") as handle, archive.open(info, "w") as member:
                 shutil.copyfileobj(handle, member, length=1 << 20)
     return archive_path
-
-
-def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> Path:
-    """Archive debug symbols (.pdb on Windows, .debug on Linux) into dist/symbols/."""
-    symbols_dir = dist / "symbols"
-    symbols_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".broscribe-symbols-", dir=symbols_dir) as tmp:
-        staged = stage_debug_symbols(symbols_source_dir, Path(tmp), build)
-        final = symbols_dir / staged.name
-        staged.replace(final)
-        return final
 
 
 def package(args) -> None:
@@ -401,10 +442,8 @@ def package(args) -> None:
         staged_symbols = stage_debug_symbols(symbols_source, work / "symbols-archive", build)
         artifact = write_release(dist, work, build, files,
                                  [*builder_paths(TARGETS[args.target][0], remaps), *args.forbid],
-                                 signing=signing, max_glibc=max_glibc)
-        symbols_dir = dist / "symbols"
-        symbols_dir.mkdir(parents=True, exist_ok=True)
-        staged_symbols.replace(symbols_dir / staged_symbols.name)
+                                 signing=signing, max_glibc=max_glibc,
+                                 symbols_archive=staged_symbols)
         print(artifact)
 
 

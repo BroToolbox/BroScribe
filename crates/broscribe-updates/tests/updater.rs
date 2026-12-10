@@ -2760,40 +2760,93 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
         .write_all(manifest.as_bytes())
         .unwrap();
     let signed = sign_child.wait_with_output().unwrap();
-    assert!(
-        signed.status.success(),
-        "sign-manifest failed: {}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&signed.stderr);
-    assert!(
-        stderr.contains("signed with ") && stderr.contains("key ID "),
-        "{stderr}"
-    );
-    let envelope_json: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
-    assert_eq!(envelope_json["format"], "broscribe-update-envelope");
-    assert_eq!(envelope_json["manifest"], manifest);
-
-    // Verification against compiled release anchors must fail closed for the unpinned synthetic seed.
-    for extra in [&[][..], &["--allow-expired"][..]] {
-        let mut verify_child = Command::new(bin)
-            .args(["update", "verify-manifest", "--envelope-stdin"])
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        verify_child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(&signed.stdout)
-            .unwrap();
-        let verified = verify_child.wait_with_output().unwrap();
+    #[cfg(unix)]
+    {
         assert!(
-            !verified.status.success(),
-            "verify-manifest should reject unpinned key (extra={extra:?})"
+            signed.status.success(),
+            "sign-manifest failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
         );
+        let stderr = String::from_utf8_lossy(&signed.stderr);
+        assert!(
+            stderr.contains("signed with ") && stderr.contains("key ID "),
+            "{stderr}"
+        );
+        let envelope_json: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
+        assert_eq!(envelope_json["format"], "broscribe-update-envelope");
+        assert_eq!(envelope_json["manifest"], manifest);
+
+        // Verification against compiled release anchors must fail closed for the unpinned synthetic seed.
+        for extra in [&[][..], &["--allow-expired"][..]] {
+            let mut verify_child = Command::new(bin)
+                .args(["update", "verify-manifest", "--envelope-stdin"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            verify_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(&signed.stdout)
+                .unwrap();
+            let verified = verify_child.wait_with_output().unwrap();
+            let verify_stderr = String::from_utf8_lossy(&verified.stderr);
+            assert!(
+                !verified.status.success(),
+                "verify-manifest should reject unpinned key (extra={extra:?})"
+            );
+            assert!(
+                !verify_stderr.contains("usage:"),
+                "verify-manifest should reject signature, not usage (extra={extra:?}): {verify_stderr}"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(
+            !signed.status.success(),
+            "standalone seed file signing must fail on non-Unix"
+        );
+        let stderr = String::from_utf8_lossy(&signed.stderr);
+        assert!(
+            stderr.contains("POSIX mode 0600"),
+            "expected POSIX mode 0600 error on non-Unix, got: {stderr}"
+        );
+        let forged = serde_json::json!({
+            "format": "broscribe-update-envelope",
+            "schema": 1,
+            "manifest": manifest,
+            "signatures": [{"key_id": "0000000000000000", "ed25519": "00".repeat(64)}]
+        })
+        .to_string();
+        for extra in [&[][..], &["--allow-expired"][..]] {
+            let mut verify_child = Command::new(bin)
+                .args(["update", "verify-manifest", "--envelope-stdin"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            verify_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(forged.as_bytes())
+                .unwrap();
+            let verified = verify_child.wait_with_output().unwrap();
+            let verify_stderr = String::from_utf8_lossy(&verified.stderr);
+            assert!(
+                !verified.status.success(),
+                "verify-manifest should reject forged envelope (extra={extra:?})"
+            );
+            assert!(
+                !verify_stderr.contains("usage:"),
+                "verify-manifest should reject signature, not usage (extra={extra:?}): {verify_stderr}"
+            );
+        }
     }
 }
