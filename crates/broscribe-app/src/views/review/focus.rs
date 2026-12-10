@@ -1711,17 +1711,66 @@ mod tests {
         }
 
         #[gpui::test]
+        fn identify_undo_keeps_a_group_members_earlier_dismissal(cx: &mut TestAppContext) {
+            use super::super::super::tests::open_review_with;
+            use broscribe_core::schema::{GroupOrigin, SpeakerGroup};
+
+            let earlier = broscribe_core::schema::now() - chrono::Duration::days(1);
+            let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
+                ops::with_index(lib, |tx, index| {
+                    let mut meeting = tx.load_meeting(&fixture.meeting)?;
+                    meeting.speaker_mut(sid(3)).unwrap().review_dismissed_at = Some(earlier);
+                    meeting.speaker_groups.push(SpeakerGroup::new(
+                        sid(1),
+                        [sid(3)],
+                        GroupOrigin::User,
+                    ));
+                    tx.save_meeting(&meeting)?;
+                    index.upsert_meeting(tx, &meeting)
+                })
+                .unwrap();
+            });
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            cx.run_until_parked();
+            assert_eq!(current(&window, cx), sid(1));
+            press(&window, cx, "d");
+            assert!(ops::review_dismissed(
+                &lib.load_meeting(&fixture.meeting).unwrap(),
+                sid(1)
+            ));
+            window
+                .update(cx, |view, _, cx| {
+                    assert!(view.undo.as_ref().unwrap().group.is_none());
+                    view.undo_dismiss(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+
+            let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+            assert_eq!(meeting.speaker(sid(1)).unwrap().review_dismissed_at, None);
+            assert_eq!(
+                meeting.speaker(sid(3)).unwrap().review_dismissed_at,
+                Some(earlier)
+            );
+        }
+
+        #[gpui::test]
         fn identify_undo_restores_checked_meetings_after_a_writer_lock_failure(
             cx: &mut TestAppContext,
         ) {
             use super::super::super::tests::open_review_with;
             use broscribe_core::queue::{ENRICH_KIND, Queue};
-            use broscribe_core::schema::Source;
+            use broscribe_core::schema::{GroupOrigin, Source, SpeakerGroup};
             let extra: [MeetingId; 3] = std::array::from_fn(|_| MeetingId::random());
+            let earlier = broscribe_core::schema::now() - chrono::Duration::days(1);
             let (window, app, lib, fixture, _dir) = open_review_with(cx, |lib, fixture| {
                 let mut first = lib.load_meeting(&fixture.meeting).unwrap();
                 fixtures::set_voice(&mut first, 1, &[1., 0.]);
                 first.speakers[0].talk_s = 45.;
+                first.speaker_mut(sid(3)).unwrap().review_dismissed_at = Some(earlier);
+                first
+                    .speaker_groups
+                    .push(SpeakerGroup::new(sid(1), [sid(3)], GroupOrigin::User));
                 ops::with_index(lib, |tx, index| {
                     tx.save_meeting(&first)?;
                     index.upsert_meeting(tx, &first)?;
@@ -1831,10 +1880,12 @@ mod tests {
                     assert!(message.contains("Couldn’t restore 1 voice."));
                 })
                 .unwrap();
-            assert!(!ops::review_dismissed(
-                &lib.load_meeting(&fixture.meeting).unwrap(),
-                sid(1)
-            ));
+            let first = lib.load_meeting(&fixture.meeting).unwrap();
+            assert!(!ops::review_dismissed(&first, sid(1)));
+            assert_eq!(
+                first.speaker(sid(3)).unwrap().review_dismissed_at,
+                Some(earlier)
+            );
             assert!(ops::review_dismissed(
                 &lib.load_meeting(&extra[1]).unwrap(),
                 sid(1)

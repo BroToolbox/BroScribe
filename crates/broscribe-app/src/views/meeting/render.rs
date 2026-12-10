@@ -309,6 +309,7 @@ impl MeetingView {
             );
         }
         let line = line
+            .or_else(|| disputed_voice_lines(conflict).next())
             .map(|(segment, span)| (segment, span.start))
             .or_else(|| {
                 let line = conflict.lines.first()?;

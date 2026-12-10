@@ -10,6 +10,7 @@ pub(in crate::views::review) struct RestoreOccurrence {
     key: RowKey,
     fence: SpeakerFence,
     revision: String,
+    previous: DismissalTimes,
 }
 
 struct BatchResult {
@@ -175,7 +176,14 @@ impl ReviewView {
                     let (meeting, speaker) = (&receipt.key.0, receipt.key.1);
                     let result = tx.load_meeting(meeting).and_then(|current| {
                         ops::check_speaker_revision(&current, speaker, &receipt.revision)?;
-                        ops::restore_review(tx, index, meeting, speaker, &receipt.fence)
+                        ops::restore_review_dismissals(
+                            tx,
+                            index,
+                            meeting,
+                            speaker,
+                            &receipt.fence,
+                            &receipt.previous,
+                        )
                     });
                     match result {
                         Ok(outcome) => batch.restored += usize::from(outcome.changed),
@@ -307,7 +315,7 @@ fn apply_group(
             let change = (|| {
                 let before = tx.library().load_meeting(meeting)?;
                 let fence = SpeakerFence::of(&before);
-                if let Some(person) = person {
+                let previous = if let Some(person) = person {
                     reject_occurrence(
                         tx,
                         index,
@@ -317,9 +325,11 @@ fn apply_group(
                         model,
                         thresholds.as_ref(),
                     )?;
+                    Vec::new()
                 } else {
-                    ops::dismiss_review(tx, index, meeting, speaker, &fence)?;
-                }
+                    let outcome = ops::dismiss_review(tx, index, meeting, speaker, &fence)?;
+                    previous_dismissals(&before, &outcome)
+                };
                 let after = tx.library().load_meeting(meeting)?;
                 if person.is_some() && after == before {
                     return Ok(None);
@@ -338,6 +348,7 @@ fn apply_group(
                     key: (meeting.clone(), speaker),
                     fence: SpeakerFence::of(&after),
                     revision: ops::speaker_revision(&after, saved),
+                    previous,
                 }))
             })();
             match change {

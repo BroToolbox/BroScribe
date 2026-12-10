@@ -1855,12 +1855,17 @@ const VOICE_REVIEW_LINE_PREFIX: &str = "voice-review-line-";
 /// The line a voice card plays: the first playable line naming someone other
 /// than the candidate, or any playable line when the candidate was ruled out.
 fn disputed_voice_line(conflict: &ops::IdentityConflict) -> Option<(u32, std::ops::Range<f64>)> {
-    let line = conflict.lines.iter().find(|line| {
-        (conflict.rejected || conflict.candidate.as_ref() != Some(&line.person_id))
-            && line.start >= 0.
-            && line.end > line.start
-    })?;
-    Some((line.segment_id, line.start..line.end))
+    disputed_voice_lines(conflict).find(|(_, span)| span.start >= 0. && span.end > span.start)
+}
+
+fn disputed_voice_lines(
+    conflict: &ops::IdentityConflict,
+) -> impl Iterator<Item = (u32, std::ops::Range<f64>)> + '_ {
+    conflict
+        .lines
+        .iter()
+        .filter(|line| conflict.rejected || conflict.candidate.as_ref() != Some(&line.person_id))
+        .map(|line| (line.segment_id, line.start..line.end))
 }
 
 /// The player key of a live decision's stretch of the recording.
@@ -2769,6 +2774,7 @@ impl MeetingView {
         }
         self.load_error = None;
         self.meeting_not_found = false;
+        let review_voices: BTreeSet<_> = voice_review_rows(&data).map(|(row, _)| row.id).collect();
         if let Some(session) = self
             .naming
             .as_ref()
@@ -2782,16 +2788,20 @@ impl MeetingView {
             }
             self.end_naming(cx);
             if let Some(speaker) = card {
+                let visible = review_voices.contains(&speaker);
                 // A refused write already said why; keep its words.
                 let target = EditTarget::Speaker(speaker);
                 if !matches!(self.edit_status.get(&target), Some(Notice::Error(_))) {
-                    self.edit_status.insert(
-                        target,
-                        Notice::Error("The voice changed. Choose again.".into()),
-                    );
+                    let message = if visible {
+                        "The voice changed. Choose again."
+                    } else {
+                        "The voice changed and is no longer in Voices to check."
+                    };
+                    self.edit_status
+                        .insert(target, Notice::Error(message.into()));
                 }
                 self.voice_review_edit = Some(speaker);
-                if !voice_review_rows(&data).any(|(row, _)| row.id == speaker) {
+                if !visible {
                     self.review_focus.focus(window, cx);
                 }
             }
@@ -2848,8 +2858,17 @@ impl MeetingView {
             self.playback.cache_changed = false;
         }
         if let Some(key) = self.samples.active() {
-            let stop = if let Some(person) = key.strip_prefix(REFERENCE_VOICE_PREFIX) {
-                !data.reference_voices.keys().any(|id| id.as_str() == person)
+            let stop = if let Some(person) = key
+                .strip_prefix(REFERENCE_VOICE_PREFIX)
+                .and_then(|id| PersonId::parse(id).ok())
+            {
+                let now = data.reference_voices.get(&person);
+                now.is_none()
+                    || self
+                        .data
+                        .as_ref()
+                        .and_then(|old| old.reference_voices.get(&person))
+                        != now
             } else if let Some(speaker) = key.strip_prefix(VOICE_REVIEW_LINE_PREFIX) {
                 // The card's line, now and as shown: a changed line is other audio.
                 let line = |data: &MeetingData| {
@@ -2879,7 +2898,6 @@ impl MeetingView {
                 self.samples.stop(&self.state, cx);
             }
         }
-        let review_voices: BTreeSet<_> = voice_review_rows(&data).map(|(row, _)| row.id).collect();
         if let Some(old) = &self.data {
             let previous = banner_notes(&old.meeting, &old.live_review);
             let previous_voices = voice_review_rows(old).map(|(row, _)| row.id).collect();
@@ -9605,13 +9623,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn reference_voice_survives_reload_after_this_meetings_recording_is_deleted(
+    fn reference_voice_survives_unrelated_reloads_and_stops_when_its_clip_changes(
         cx: &mut TestAppContext,
     ) {
         use crate::views::retention_fixtures::due_recording;
         use broscribe_platform::fakes::FakeAudioPlayer;
 
-        let (view, visual, app, lib, fixture, _dir) =
+        let (view, visual, app, lib, fixture, dir) =
             open_edited_rooted(cx, identity_conflict_meeting);
         due_recording(&lib, &fixture.meeting);
         fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
@@ -9641,6 +9659,44 @@ mod tests {
         view.read_with(visual, |view, _| {
             assert!(matches!(view.data().unwrap().audio, AudioSource::Deleted));
         });
+        assert!(playing(visual));
+
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&fixture.jose)?;
+            prints.embeddings[0].source.end = 3.;
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        reload(visual);
+        let key = reference_voice_key(&fixture.jose);
+        view.read_with(visual, |view, _| {
+            assert_eq!(
+                view.data().unwrap().reference_voices[&fixture.jose].end_s,
+                3.
+            );
+            assert!(view.samples.active().is_none());
+        });
+        assert!(!playing(visual));
+
+        // Even a pending start is cancelled when a new source replaces the clip.
+        let mut data = load_meeting_data(&lib, &fixture.meeting, dir.path()).unwrap();
+        data.reference_voices.get_mut(&fixture.jose).unwrap().source = ClipSource::Enrollment {
+            person_id: fixture.jose.clone(),
+            sha256: broscribe_core::schema::sha256_hex(b"new voice reading"),
+        };
+        view.update_in(visual, |view, window, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx);
+            assert!(view.samples.is_pending(&key));
+            view.apply_load(view.load_generation, Ok(data), window, cx);
+            assert!(view.samples.active().is_none());
+        });
+        visual.run_until_parked();
+        assert!(!playing(visual));
+        reload(visual);
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx)
+        });
+        visual.run_until_parked();
         assert!(playing(visual));
 
         lib.write(|tx| {
@@ -10047,9 +10103,16 @@ mod tests {
         .unwrap();
         view.update_in(visual, |view, window, cx| view.reload(window, cx));
         visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes.iter().any(|node| {
+                node.name == "The voice changed and is no longer in Voices to check."
+            })
+        );
         view.update_in(visual, |view, window, cx| {
             assert!(!view.voice_review_focus.contains_key(&sid(1)));
             assert!(view.picker().is_none());
+            assert!(view.review_focus.is_focused(window));
             view.start_voice_review_naming(sid(1), window, cx);
             assert!(view.picker().is_none());
         });
@@ -10209,6 +10272,22 @@ mod tests {
             tree.read(tree.find("voice-review-show-1")).1,
             format!("Show in transcript: Voice 1 at {}", spoken_position(25.)),
         );
+    }
+
+    #[gpui::test]
+    fn voice_review_card_jumps_to_the_zero_length_disputed_line(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_voice_review_card(cx, |conflict, fixture| {
+            conflict.lines[0].person_id = fixture.jose.clone();
+            conflict.lines[1].end = conflict.lines[1].start;
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("voice-review-play-line-1").is_empty());
+        assert!(kit::tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(5));
+        });
     }
 
     #[gpui::test]
