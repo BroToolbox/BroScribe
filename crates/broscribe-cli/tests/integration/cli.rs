@@ -5,26 +5,34 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use broscribe_cli::{Deps, run};
+use broscribe_cli::{Deps, run_isolated as run};
 use broscribe_core::config::{CONFIRM_MAX_CAPTURE_S, CONFIRM_MIN_SPEECH_S, Config};
 use broscribe_core::lock::LibraryLock;
 use broscribe_core::queue::{JobState, Queue};
 use broscribe_core::{Library, MeetingId};
 use broscribe_models::DiarSegment;
 use broscribe_models::fakes::{FakeModelProvider, sine};
+use broscribe_platform::DecoderChain;
 use broscribe_platform::fakes::{
     FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl, FakeSecretStore,
     FakeTrustStore,
 };
 use broscribe_platform::symphonia_decoder::SymphoniaDecoder;
-use broscribe_platform::{DecoderChain, resolve_paths};
 use serde_json::Value;
+
+/// Resolves `paths` without reading ambient `BROSCRIBE_DATA_DIR` /
+/// `BROSCRIBE_LIBRARY` so in-process CLI tests stay isolated to `FakePaths`.
+fn resolve_paths(
+    paths: &dyn broscribe_platform::AppPaths,
+) -> broscribe_core::Result<broscribe_platform::ResolvedPaths> {
+    broscribe_platform::paths::resolve_paths_from(paths, |_| None)
+}
 
 #[path = "cli/forget_cleanup.rs"]
 mod forget_cleanup;
 
-/// Writes 16-bit PCM mono WAV at 16 kHz.
-fn write_wav(path: &Path, samples: &[f32]) {
+/// Encodes 16-bit PCM mono WAV bytes at 16 kHz.
+fn wav_bytes(samples: &[f32]) -> Vec<u8> {
     let rate: u32 = 16_000;
     let data_len = u32::try_from(samples.len() * 2).unwrap();
     let mut b = Vec::with_capacity(44 + data_len as usize);
@@ -44,7 +52,12 @@ fn write_wav(path: &Path, samples: &[f32]) {
         let v = (x.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
         b.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(path, b).unwrap();
+    b
+}
+
+/// Writes 16-bit PCM mono WAV at 16 kHz.
+fn write_wav(path: &Path, samples: &[f32]) {
+    std::fs::write(path, wav_bytes(samples)).unwrap();
 }
 
 fn silence(seconds: f64) -> Vec<f32> {
@@ -59,6 +72,29 @@ fn conversation() -> Vec<f32> {
     a.extend(sine(440.0, 4.0, 0.5));
     a.extend(silence(0.5));
     a
+}
+
+fn conversation_wav_bytes() -> &'static [u8] {
+    static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    WAV.get_or_init(|| wav_bytes(&conversation()))
+}
+
+type ToneWavCache =
+    std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<u8>>>>>;
+
+fn cached_tone_wav(
+    cache: &ToneWavCache,
+    freq: f32,
+    build: impl FnOnce() -> Vec<f32>,
+) -> std::sync::Arc<Vec<u8>> {
+    let map = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = freq.to_bits();
+    if let Some(bytes) = map.lock().unwrap().get(&key) {
+        return std::sync::Arc::clone(bytes);
+    }
+    let bytes = std::sync::Arc::new(wav_bytes(&build()));
+    let mut guard = map.lock().unwrap();
+    std::sync::Arc::clone(guard.entry(key).or_insert(bytes))
 }
 
 fn schedule() -> Vec<DiarSegment> {
@@ -113,6 +149,7 @@ impl Fixture {
                 std::sync::Arc::new(FakeProcessTreeControl::default()),
                 std::sync::Arc::new(FakeTrustStore::default()),
             ),
+            daemon_stop_wait: None,
         };
         Self { tmp, deps }
     }
@@ -123,7 +160,7 @@ impl Fixture {
 
     fn wav(&self, name: &str) -> PathBuf {
         let p = self.tmp.path().join("in").join(name);
-        write_wav(&p, &conversation());
+        std::fs::write(&p, conversation_wav_bytes()).unwrap();
         p
     }
 
@@ -169,19 +206,29 @@ impl Fixture {
 
     /// A 20 s "read passage" in one voice (200 Hz) between short silences.
     fn passage_wav(&self, name: &str, freq: f32) -> PathBuf {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<u8>>>>,
+        > = std::sync::OnceLock::new();
         let p = self.tmp.path().join("in").join(name);
-        let mut a = silence(0.5);
-        a.extend(sine(freq, 21.0, 0.5));
-        a.extend(silence(0.5));
-        write_wav(&p, &a);
+        let bytes = cached_tone_wav(&CACHE, freq, || {
+            let mut a = silence(0.5);
+            a.extend(sine(freq, 21.0, 0.5));
+            a.extend(silence(0.5));
+            a
+        });
+        std::fs::write(&p, bytes.as_slice()).unwrap();
         p
     }
 
     /// A 9 s confirmation: over the minimum detected speech, under the
     /// reading's ten-second `short_speech` warning.
     fn phrase_wav(&self, name: &str, freq: f32) -> PathBuf {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<Vec<u8>>>>,
+        > = std::sync::OnceLock::new();
         let p = self.tmp.path().join("in").join(name);
-        write_wav(&p, &sine(freq, 9.0, 0.5));
+        let bytes = cached_tone_wav(&CACHE, freq, || sine(freq, 9.0, 0.5));
+        std::fs::write(&p, bytes.as_slice()).unwrap();
         p
     }
 
@@ -777,7 +824,7 @@ fn settings_replace_words_saves_the_complete_list_only_over_its_baseline() {
 
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
-    let call = |args: &[&str], input: &str| binary_stdin(tmp.path(), tmp.path(), args, input);
+    let call = |args: &[&str], input: &str| in_process_stdin(tmp.path(), args, input);
     let edit = |input: Value| {
         call(
             &["settings", "replace-words", "--spec-stdin"],
@@ -4097,14 +4144,8 @@ fn retention_apply_publications_only_deletes_for_the_current_revision() {
             Ok((published, TranscriptRevision::capture(&meeting)?, audio))
         })
         .unwrap();
-    let apply = |input: &str| {
-        binary_stdin(
-            f.tmp.path(),
-            f.tmp.path(),
-            &["retention", "apply-publications"],
-            input,
-        )
-    };
+    let apply =
+        |input: &str| in_process_stdin(f.tmp.path(), &["retention", "apply-publications"], input);
     for revisions in [vec![], vec![published]] {
         let (ok, report) = apply(&serde_json::to_string(&revisions).unwrap());
         assert!(ok, "{report}");
@@ -4958,18 +4999,56 @@ fn corporate_account_commands_return_typed_json_and_refuse_ambiguous_mutations()
     assert_eq!(code, 2);
 }
 
-/// `broscribe --json integrations <args>` as its own process against `tmp`'s
-/// data folder, with `stdin` piped: calendar selections never travel in argv.
+fn stdin_deps(tmp: &Path) -> Deps {
+    Deps {
+        models: Box::new(FakeModelProvider {
+            asr_words: vec!["pricing".into(), "roadmap".into(), "review".into()],
+            schedule: schedule(),
+            embed_dim: 16,
+        }),
+        decoder: DecoderChain::new(vec![Box::new(SymphoniaDecoder::new())]),
+        mic: Box::new(fake_mic()),
+        ..crate::fake_deps(tmp)
+    }
+}
+
+/// `broscribe --json integrations <args>` in process against `tmp`'s
+/// data folder, with `stdin` injected: calendar selections never travel in argv.
 fn integrations_stdin(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
     let mut all = vec!["integrations"];
     all.extend_from_slice(args);
-    binary_stdin(tmp, tmp, &all, stdin)
+    in_process_stdin(tmp, &all, stdin)
+}
+
+/// `broscribe --json <args>` in process against `tmp`'s library and
+/// data folder, with `stdin` injected.
+fn in_process_stdin(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
+    let mut argv: Vec<OsString> = vec![
+        "broscribe".into(),
+        "--json".into(),
+        "--library".into(),
+        tmp.join("lib").into_os_string(),
+    ];
+    argv.extend(args.iter().map(OsString::from));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = broscribe_cli::run_with_input(
+        argv,
+        &stdin_deps(tmp),
+        Some(stdin.to_owned()),
+        &mut out,
+        &mut err,
+    );
+    let text = String::from_utf8(out).unwrap();
+    (
+        code == 0,
+        serde_json::from_str(&text).unwrap_or(Value::Null),
+    )
 }
 
 /// `broscribe --json <args>` as its own process against `tmp`'s library and
-/// data folder, working in `cwd`, with `stdin` piped (what `--spec-stdin`
-/// and the other stdin transports read: the process's own stdin).
-fn binary_stdin(tmp: &Path, cwd: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
+/// data folder, working in `cwd`, with `stdin` piped (smoke-tests real binary
+/// stdio piping and cwd-relative path resolution).
+fn binary_stdin_in_cwd(tmp: &Path, cwd: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
@@ -4993,6 +5072,108 @@ fn binary_stdin(tmp: &Path, cwd: &Path, args: &[&str], stdin: &str) -> (bool, Va
         out.status.success(),
         serde_json::from_str(&text).unwrap_or(Value::Null),
     )
+}
+
+/// Real-binary smoke coverage for the three stdin readers not exercised by
+/// `setup --spec-stdin` / `import --spec-stdin`:
+/// (a) `query::read_stdin_whole` (`title <id> --stdin`),
+/// (b) `cmd::identity_review` stdin loop (`identity edit-session`),
+/// (c) raw `Ctx::input_bytes` (`update verify-manifest --envelope-stdin`).
+#[test]
+fn binary_stdin_readers_smoke() {
+    use broscribe_core::SpeakerId;
+    use broscribe_core::index::Index;
+    use broscribe_core::schema::{
+        Meeting, Person, ProcessingStatus, Segment, Source, Speaker, Track, TrackRole,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = Library::open(tmp.path().join("lib")).unwrap();
+    let id = lib.new_meeting_id().unwrap();
+    let started = chrono::DateTime::parse_from_rfc3339("2026-10-05T14:00:00Z").unwrap();
+    let mut meeting = Meeting::new(id.clone(), Source::Import, started);
+    meeting.title = Some("Initial synthetic title".into());
+    meeting.duration_s = 4.0;
+    meeting.tracks = vec![Track {
+        id: "mixed".into(),
+        role: TrackRole::Mixed,
+    }];
+    meeting
+        .speakers
+        .push(Speaker::new(SpeakerId::new(1).unwrap(), "mixed"));
+    meeting.segments.push(Segment {
+        speech_overlap: Vec::new(),
+        id: 0,
+        track: "mixed".into(),
+        speaker: Some(SpeakerId::new(1).unwrap()),
+        start: 0.0,
+        end: 4.0,
+        text: "Synthetic status update".into(),
+        words: Vec::new(),
+    });
+    meeting.processing.status = ProcessingStatus::Done;
+    let person_id = lib.new_person_id();
+    let person = Person::new(person_id.clone(), "Robin Synthetic");
+    lib.write(|tx| {
+        tx.create_meeting_dir(&meeting)?;
+        tx.save_meeting(&meeting)?;
+        tx.save_person(&person)?;
+        Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+    })
+    .unwrap();
+
+    // (a) `query::read_stdin_whole` via `title <id> --stdin`.
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        tmp.path(),
+        &["title", id.as_str(), "--stdin"],
+        "Renamed via real stdin\n",
+    );
+    assert!(ok, "{value}");
+    assert_eq!(
+        lib.load_meeting(&id).unwrap().title.as_deref(),
+        Some("Renamed via real stdin")
+    );
+
+    // (b) `cmd/identity_review.rs` stdin loop via `identity edit-session`.
+    let request = format!(
+        "{}\n",
+        serde_json::json!({
+            "action": "name",
+            "meeting": id.as_str(),
+            "speaker": "S1",
+            "person": person_id.as_str(),
+        })
+    );
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        tmp.path(),
+        &["identity", "edit-session"],
+        &request,
+    );
+    assert!(ok, "{value}");
+    assert_eq!(value["result"]["person_id"], person_id.as_str(), "{value}");
+
+    // (c) raw `input_bytes` via `update verify-manifest --envelope-stdin`.
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        tmp.path(),
+        &["update", "verify-manifest", "--envelope-stdin"],
+        r#"{"format":"synthetic-other-envelope","schema":1,"manifest":"","signatures":[]}"#,
+    );
+    assert!(!ok, "{value}");
+    assert_eq!(
+        value["error"]["code"],
+        broscribe_updates::codes::MANIFEST_INVALID,
+        "{value}"
+    );
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("schema 1"),
+        "{value}"
+    );
 }
 
 #[test]
@@ -5083,8 +5264,8 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         "Name,Email\nBo Example,bo@example.invalid\nCy Example,cy@example.invalid\n",
     )
     .unwrap();
-    let setup = |spec: &str| {
-        binary_stdin(
+    let setup_in_cwd = |spec: &str| {
+        binary_stdin_in_cwd(
             tmp.path(),
             &cwd,
             &["setup", "--non-interactive", "--spec-stdin"],
@@ -5096,10 +5277,14 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         r#"{"people_file":"contacts.csv","words_file":"words.txt"}"#,
         r#"{"people_file":"absent.csv"}"#,
     ] {
-        let (ok, value) = setup(spec);
+        let (ok, value) = in_process_stdin(
+            tmp.path(),
+            &["setup", "--non-interactive", "--spec-stdin"],
+            spec,
+        );
         assert!(!ok, "{spec}: {value}");
     }
-    let (ok, value) = setup(
+    let (ok, value) = setup_in_cwd(
         r#"{"name":"Robin Example","emails":["robin@example.invalid"],"people_file":"contacts.csv"}"#,
     );
     assert!(ok, "{value}");
@@ -5110,7 +5295,7 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
         value["me"]["emails"],
         serde_json::json!(["robin@example.invalid"])
     );
-    let (ok, people) = binary_stdin(tmp.path(), &cwd, &["people"], "");
+    let (ok, people) = in_process_stdin(tmp.path(), &["people"], "");
     assert!(ok, "{people}");
     let mut names: Vec<&str> = people["people"]
         .as_array()
@@ -5121,7 +5306,7 @@ fn setup_spec_seeds_people_from_its_contacts_file_and_names_me() {
     names.sort_unstable();
     assert_eq!(names, ["Bo Example", "Cy Example", "Robin Example"]);
     // Seeding again updates the same people instead of adding others.
-    let (ok, value) = setup(r#"{"people_file":"contacts.csv"}"#);
+    let (ok, value) = setup_in_cwd(r#"{"people_file":"contacts.csv"}"#);
     assert!(ok, "{value}");
     assert_eq!(value["people"]["created"], 0, "{value}");
     assert!(value.get("me").is_none(), "{value}");
@@ -5140,14 +5325,14 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
         r#"{"format":"synthetic-other-format","version":1,"meetings":[]}"#,
     )
     .unwrap();
-    let import = |extra: &[&str], spec: &str| {
-        let mut args = vec!["import", "--spec-stdin"];
-        args.extend_from_slice(extra);
-        binary_stdin(tmp.path(), &cwd, &args, spec)
-    };
     // The file at the relative path was read and parsed: its own format is
     // what is refused.
-    let (ok, value) = import(&[], r#"{"manifest":"batch.json"}"#);
+    let (ok, value) = binary_stdin_in_cwd(
+        tmp.path(),
+        &cwd,
+        &["import", "--spec-stdin"],
+        r#"{"manifest":"batch.json"}"#,
+    );
     assert!(!ok, "{value}");
     assert_eq!(value["error"]["code"], "invalid_manifest", "{value}");
     assert!(
@@ -5158,7 +5343,7 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
         "{value}"
     );
     // Another working directory has no such manifest.
-    let (ok, value) = binary_stdin(
+    let (ok, value) = binary_stdin_in_cwd(
         tmp.path(),
         tmp.path(),
         &["import", "--spec-stdin"],
@@ -5176,7 +5361,9 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
         (&[][..], r#"{"manifest":"batch.json","title":"Synthetic"}"#),
         (&[][..], r#"{"manifest":"batch.json","path":"a.wav"}"#),
     ] {
-        let (ok, value) = import(extra, spec);
+        let mut args = vec!["import", "--spec-stdin"];
+        args.extend_from_slice(extra);
+        let (ok, value) = in_process_stdin(tmp.path(), &args, spec);
         assert!(!ok, "{extra:?} {spec}: {value}");
         assert_eq!(
             value["error"]["code"], "invalid_input",
@@ -5188,56 +5375,66 @@ fn import_spec_reads_the_manifest_it_names_relative_to_the_working_directory() {
 /// CL02: `integrations setup system-calendar --spec-stdin` hands the agent
 /// exactly the selection on stdin (address-like IDs included, repeats once,
 /// empty as an explicit clear); it never needs argv for a calendar.
-#[cfg(unix)]
 #[test]
 fn native_calendar_selection_from_stdin_reaches_the_agent_exactly() {
     use broscribe_ipc::{Call, Request, Response, SystemCalendarAction};
-    use std::io::{BufRead, Write};
-    // A short folder: the agent's socket lives under the data folder.
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    use broscribe_platform_native::ipc::Listener;
+    // A short folder on Unix: the agent's socket lives under the data folder.
+    let tmp = if cfg!(unix) {
+        tempfile::tempdir_in("/tmp").unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
     let data = tmp.path().join("data");
-    let endpoint = broscribe_platform_native::ipc::Endpoint::new(&data);
-    let location = endpoint.socket_location().unwrap();
-    broscribe_platform_native::ipc::ensure_private_dir(&location.dir).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&location.path).unwrap();
     let address = "synthetic.owner@example.invalid";
     let expected = [vec![address.to_owned(), "cal-b".to_owned()], Vec::new()];
     let replies = expected.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let agent = std::thread::spawn(move || {
-        for ids in replies {
-            loop {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                if std::io::BufReader::new(stream.try_clone().unwrap())
-                    .read_line(&mut line)
-                    .unwrap()
-                    == 0
-                {
-                    continue;
-                }
-                let request = Request::parse(&line).unwrap();
-                assert_eq!(
-                    request.call,
-                    Call::SystemCalendar {
-                        action: SystemCalendarAction::Configure {
-                            calendar_ids: ids.clone()
-                        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut listener = Listener::bind(&data).unwrap();
+                ready_tx.send(()).unwrap();
+                for ids in replies {
+                    loop {
+                        let connection = listener.accept().await.unwrap();
+                        let (mut reader, mut writer) = connection.into_split();
+                        let Some(line) = reader.read_line().await.unwrap() else {
+                            continue;
+                        };
+                        let request = Request::parse(&line).unwrap();
+                        assert_eq!(
+                            request.call,
+                            Call::SystemCalendar {
+                                action: SystemCalendarAction::Configure {
+                                    calendar_ids: ids.clone()
+                                }
+                            }
+                        );
+                        let reply = serde_json::json!({
+                            "integration": "system-calendar",
+                            "configured": true,
+                            "state": {"generation": 4, "status": "active", "native_calendar_ids": ids},
+                        });
+                        let response = Response {
+                            id: request.id,
+                            outcome: Ok(reply),
+                        };
+                        writer
+                            .write_line(response.to_line().unwrap())
+                            .await
+                            .unwrap();
+                        break;
                     }
-                );
-                let reply = serde_json::json!({
-                    "integration": "system-calendar",
-                    "configured": true,
-                    "state": {"generation": 4, "status": "active", "native_calendar_ids": ids},
-                });
-                let response = Response {
-                    id: request.id,
-                    outcome: Ok(reply),
-                };
-                writeln!(stream, "{}", response.to_line().unwrap()).unwrap();
-                break;
-            }
-        }
+                }
+            });
     });
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("fake agent listening");
     let configure = |spec: &str| {
         integrations_stdin(
             tmp.path(),
@@ -6080,8 +6277,7 @@ fn setup_refuses_a_me_name_from_stdin_before_saving_anything() {
     let words = tmp.path().join("words.txt");
     std::fs::write(&words, "ExampleCorp\n").unwrap();
     let setup = |spec: Value| {
-        binary_stdin(
-            tmp.path(),
+        in_process_stdin(
             tmp.path(),
             &[
                 "setup",
@@ -6141,8 +6337,7 @@ fn setup_refuses_a_people_file_with_a_refused_name_before_saving_anything() {
             "name": "Robin Example",
             "people_file": contacts.to_str().unwrap(),
         });
-        binary_stdin(
-            tmp.path(),
+        in_process_stdin(
             tmp.path(),
             &["setup", "--non-interactive", "--lang", "en", "--spec-stdin"],
             &spec.to_string(),
@@ -6202,7 +6397,7 @@ fn setup_voice_refuses_a_me_name_from_stdin_before_saving_anything() {
         let mut all = vec!["setup", "voice"];
         all.extend_from_slice(args);
         all.push("--spec-stdin");
-        binary_stdin(f.tmp.path(), f.tmp.path(), &all, &spec.to_string())
+        in_process_stdin(f.tmp.path(), &all, &spec.to_string())
     };
     // A name `setup` saved before names were checked is not given to a new
     // Me either.
@@ -6214,8 +6409,8 @@ fn setup_voice_refuses_a_me_name_from_stdin_before_saving_anything() {
         .map(|name| serde_json::json!({ "name": name }))
         .into_iter()
         .chain([serde_json::json!({})]);
+    let wav = f.passage_wav("p.wav", 200.0);
     for spec in specs {
-        let wav = f.passage_wav("p.wav", 200.0);
         let (ok, v) = voice(&["--from-file", wav.to_str().unwrap()], spec.clone());
         assert!(!ok, "{spec}: {v}");
         assert_eq!(v["error"]["code"], "invalid_input", "{spec}: {v}");
@@ -9539,7 +9734,7 @@ fn short_review_list_settings_and_fenced_dry_run_report_retention() {
             Ok(arriving.id)
         })
         .unwrap();
-    let (ok, error) = binary_stdin(root, root, &["speakers", "dismiss-short", "--yes"], "");
+    let (ok, error) = in_process_stdin(root, &["speakers", "dismiss-short", "--yes"], "");
     assert!(!ok, "{error}");
     assert_eq!(error["error"]["code"], "invalid_input", "{error}");
     assert!(
@@ -9558,8 +9753,7 @@ fn short_review_list_settings_and_fenced_dry_run_report_retention() {
         Ok(())
     })
     .unwrap();
-    let (ok, refused) = binary_stdin(
-        root,
+    let (ok, refused) = in_process_stdin(
         root,
         &["speakers", "dismiss-short", "--yes", "--fence-stdin"],
         &preview.to_string(),
@@ -9579,8 +9773,7 @@ fn short_review_list_settings_and_fenced_dry_run_report_retention() {
     })
     .unwrap();
 
-    let (ok, applied) = binary_stdin(
-        root,
+    let (ok, applied) = in_process_stdin(
         root,
         &["speakers", "dismiss-short", "--yes", "--fence-stdin"],
         &preview.to_string(),

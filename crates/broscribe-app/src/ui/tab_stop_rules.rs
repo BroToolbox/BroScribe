@@ -360,7 +360,7 @@ fn ignored_tab_calls(sources: &[(String, String)]) -> Vec<String> {
 
 #[test]
 fn a_div_takes_its_tab_behaviour_from_its_handle() {
-    let findings = ignored_tab_calls(&shipping());
+    let findings = ignored_tab_calls(shipping());
     assert!(
         findings.is_empty(),
         "GPUI ignores these calls; give the focus handle its Tab behaviour \

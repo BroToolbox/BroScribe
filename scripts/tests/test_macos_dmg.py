@@ -213,6 +213,7 @@ def zip_tree(app: Path, artifact: Path) -> Path:
     return artifact
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class DiskImageVerifierTests(DiskImageFixture):
     def test_identical_app_passes_and_the_image_is_mounted_privately_and_detached(self):
         tools = FakeTools(self.volume)
@@ -565,6 +566,7 @@ class DiskImageVerifierTests(DiskImageFixture):
                 quiet(verify.main, argv)
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class DiskImageProvenanceTests(DiskImageFixture):
     def test_provenance_records_the_disk_image_beside_unchanged_zip_fields(self):
         signing_json = self.root / "signing.json"
@@ -733,6 +735,7 @@ class ReleaseAssetSetTests(unittest.TestCase):
                         refresh.release_assets(release | {"assets": [{"name": n} for n in rest]})
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class RefreshDiskImageTests(DiskImageFixture):
     def package(self) -> Path:
         provenance = self.provenance()
@@ -754,6 +757,7 @@ class RefreshDiskImageTests(DiskImageFixture):
             refresh.verify_disk_image(self.root / "packages")
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX permissions and symlinks required")
 class RefreshMainTests(unittest.TestCase):
     """refresh-update.py main() end to end, offline: a published release of
     four synthetic packages and its baseline envelope, a fake `broscribe`
@@ -956,17 +960,18 @@ class NotaryTimeLimitTests(unittest.TestCase):
 
 
 def stub_repo(root: Path, *scripts: str, grace: int | None = None) -> Path:
-    """A copy of scripts/<name> beside the real common.sh (optionally with a
-    one-second notary upload grace), so the scripts find their siblings."""
+    """A copy of scripts/<name> beside the real common.sh (optionally
+    overriding the notary upload grace in seconds), so the scripts find their
+    siblings."""
     folder = root / "repo/scripts"
     folder.mkdir(parents=True)
     for name in scripts:
         shutil.copy2(SCRIPTS / name, folder)
     shutil.copy2(SCRIPTS / "desktop_artifacts.py", folder)
-    common = (SCRIPTS / "common.sh").read_text()
+    common = (SCRIPTS / "common.sh").read_text(encoding="utf-8")
     if grace is not None:
         common = common.replace("NOTARY_UPLOAD_GRACE_SECONDS=600", f"NOTARY_UPLOAD_GRACE_SECONDS={grace}")
-    (folder / "common.sh").write_text(common)
+    (folder / "common.sh").write_text(common, encoding="utf-8")
     return folder
 
 
@@ -1319,7 +1324,7 @@ class NotarizeScriptTests(unittest.TestCase):
         self.assertEqual(self.release_files(), set())
 
     def test_release_workflow_verifies_the_disk_image_only_for_notarized_builds(self):
-        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        workflow = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
         signing = workflow.split("      - name: Sign, optionally notarize, and verify macOS", 1)[1]
         signing = signing.split("      - name:", 1)[0]
         adhoc, notarized = signing.split("          else\n", 1)
@@ -1338,7 +1343,7 @@ class NotarizeScriptTests(unittest.TestCase):
         self.assertIn("ad-hoc macOS ZIP is a preview", notes)
 
     def test_release_workflow_checks_an_unsigned_disk_image_on_every_macos_run(self):
-        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        workflow = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
         steps = workflow.split("      - name: ")
         names = [step.split("\n", 1)[0] for step in steps]
         bundle = names.index("Build unsigned macOS bundle")

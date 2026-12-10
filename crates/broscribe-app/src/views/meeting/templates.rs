@@ -1920,7 +1920,7 @@ mod tests {
 
     use super::*;
     use crate::views::person_picker::fixtures;
-    use crate::views::template_catalog::test_support::{log, synthetic_cli};
+    use crate::views::template_catalog::test_support::{fake_cli, log};
     use broscribe_core::{Error, Library, templates};
     use std::sync::Arc;
 
@@ -2561,7 +2561,7 @@ mod tests {
         const OUTLINE: &str = "- [00:00:05] Kickoff\n  - Goals agreed\n  - Dates set\n\
                                - [00:10:00] Budget\n  - Over by 5%\n";
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let mut meeting = seed(&lib, &s.meeting, &data_dir);
         meeting
@@ -2755,7 +2755,7 @@ mod tests {
         const NOTES: &str = "Ship ~~Friday~~ Monday: read the [plan](https://example.com/plan) \
                              and [notes](notes.md).\n\n- See the [agenda](https://example.com/agenda)\n";
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let browser = Arc::new(FakeBrowserLauncher::default());
         app.update(cx, |s, _| s.set_browser(browser.clone()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
@@ -2967,7 +2967,7 @@ mod tests {
         notes: &str,
         browser: Arc<dyn broscribe_platform::BrowserLauncher>,
     ) -> (gpui::VisualTestContext, Entity<TemplatesTab>, usize) {
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir, synthetic_cli(dir));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir, fake_cli(dir));
         app.update(cx, |s, _| s.set_browser(browser));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let mut meeting = seed(&lib, &s.meeting, &data_dir);
@@ -3159,7 +3159,7 @@ mod tests {
         use crate::ui::spoken_log;
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let mut meeting = seed(&lib, &s.meeting, &data_dir);
         meeting.template_results.push(result(
@@ -3250,7 +3250,7 @@ mod tests {
         use crate::ui::spoken_log::{self, assert_distinct, node};
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let mut meeting = seed(&lib, &s.meeting, &data_dir);
         meeting.template_results.push(result(
@@ -3380,7 +3380,7 @@ mod tests {
     #[gpui::test]
     fn tab_lists_definitions_and_results_of_deleted_templates(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let meeting = seed(&lib, &s.meeting, &data_dir);
         let people = PeopleLookup::default();
@@ -3478,7 +3478,7 @@ mod tests {
     fn a_pending_template_ticks_while_the_tab_is_shown_even_if_collapsed(cx: &mut TestAppContext) {
         use broscribe_core::queue::{Queue, TEMPLATE_KIND, template_job_key};
         let dir = tempfile::tempdir().unwrap();
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         let meeting = seed(&lib, &s.meeting, &data_dir);
         // A run of the template was queued elsewhere (the CLI).
@@ -3571,7 +3571,7 @@ mod tests {
         Entity<AppState>,
         MeetingId,
     ) {
-        let (app, lib, s) = fixtures::state_with_cli(cx, dir, synthetic_cli(dir));
+        let (app, lib, s) = fixtures::state_with_fake_cli(cx, dir, fake_cli(dir));
         let mut meeting = lib.load_meeting(&s.meeting).unwrap();
         setup(&mut meeting);
         lib.write(|tx| tx.save_meeting(&meeting)).unwrap();

@@ -83,47 +83,35 @@ review as `ci.yml`. A branch ruleset covering every branch must leave
 
 ## Merge policy
 
-Every change to `main` goes through a pull request with passing **BroScribe CI**.
-`@raphaelbarreiros` and `@Renan-Brasilio` can merge their own PRs from
-branches in this repository after CI.
-Other PRs need an approval from either maintainer on the current head commit.
-A maintainer's outstanding request for changes blocks a contributor PR.
-Only the two maintainers have write access to the repository, so no one else
-can push to a branch that merges without review. Keep it that way: before
-anyone else gets write access, including through organization roles, teams or
-outside collaborators, require review for maintainer PRs from in-repository
-branches too.
+Every change to `main` goes through a pull request with passing, up-to-date
+**BroScribe CI**, squash-merged through GitHub's native merge button or
+auto-merge.
 
-GitHub's native approval requirement applies to all PR authors. Configure these
-two independent rulesets for the author-specific policy:
+Only `@raphaelbarreiros` and `@Renan-Brasilio` have write access to the
+repository, so no one else can merge a pull request or push to an in-repository
+branch. Maintainers can squash-merge their own PRs after CI passes, and review
+external pull requests before merging. Keep it that way: before anyone else gets
+write access, including through organization roles, teams or outside
+collaborators, raise the ruleset's required approving review count while keeping
+zero bypass actors.
 
-1. For `main`, require a pull request and up-to-date **BroScribe CI** from
-   GitHub Actions. Set the native approval count to zero. Give this ruleset no
-   bypass actor. Disallow force pushes and deletion.
-2. In a second `main` ruleset, restrict updates and allow only the dedicated
-   BroScribe merge GitHub App to bypass that update restriction. Give the app
-   contents write and pull requests read access. Install the app on this
-   repository only. Enable squash merging.
+Configure a single `main` ruleset (`main: pull request and BroScribe CI`):
 
-Create the `merge` environment with the selected deployment branch `main`.
-Set its `MERGE_APP_ID` variable and `MERGE_APP_PRIVATE_KEY` secret. The
-[merge workflow](../.github/workflows/merge.yml) runs from protected `main`
-only for the two maintainers. To merge, run **Merge a pull request** and enter
-the PR number. The workflow checks the current PR author, reviews and head
-through GitHub, verifies the required rules are active, including the update restriction,
-and requests a squash
-merge of that head. GitHub enforces
-the separate CI ruleset at merge time.
+- Require a pull request before merging, squash-only, with
+  `dismiss_stale_reviews_on_push` enabled and `required_approving_review_count`
+  set to zero.
+- Require up-to-date **BroScribe CI** from GitHub Actions
+  (`strict_required_status_checks_policy`).
+- Give this ruleset no bypass actor.
+- Disallow force pushes and deletion.
+
+Enable squash merging, auto-merge and automatic head-branch deletion in the
+repository settings, and disable merge commits and rebase merges.
 
 A pull request runs its own version of `ci.yml`, so a change to
 `.github/workflows/` or to the scripts CI runs can alter the check it is judged
-by. Maintainers review such changes line by line before approving them, and
-rerun CI on `main` after merging.
-
-Prove the setup with a failing CI, a maintainer-authored PR and a fork PR
-before accepting external contributions. Exercise a missing approval, a new
-head after approval and a valid approval on that head. Verify that the GitHub
-App cannot merge while the CI ruleset is unsatisfied.
+by. Maintainers review such changes line by line before merging them, and rerun
+CI on `main` after merging.
 
 ## Publication checklist
 

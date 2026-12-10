@@ -18,7 +18,8 @@
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
 # parallel rustc/link jobs so the final links fit Docker Desktop's memory.
-# CARGO_PROFILE_DEV_DEBUG, when set, reaches the container unchanged.
+# CARGO_PROFILE_DEV_DEBUG, BROSCRIBE_PROPTEST_LONG and BROSCRIBE_SCALE_MEETINGS,
+# when set, reach the container unchanged.
 set -euo pipefail
 
 # rust:1.100.0-trixie (multi-arch index), verified from Docker Hub on 2026-11-16.
@@ -157,6 +158,8 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
   -e CARGO_PROFILE_DEV_DEBUG \
   -e CARGO_TERM_COLOR \
+  -e BROSCRIBE_PROPTEST_LONG \
+  -e BROSCRIBE_SCALE_MEETINGS \
   -v "${root}:/src" \
   -v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry" \
   -v "${VOLUME_NAME}-target:/target" \

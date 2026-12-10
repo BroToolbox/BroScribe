@@ -978,36 +978,38 @@ mod tests {
     /// Diagnostics run only on an explicit copy, through the injected runner
     /// for the app's library, and reach the clipboard; without a runner the
     /// action is unavailable and runs nothing.
-    #[cfg(unix)]
     #[gpui::test]
     fn diagnostics_are_copied_only_when_asked(cx: &mut TestAppContext) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         cx.update(gpui::init);
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("args.log");
-        let cli = dir.path().join("synthetic-cli");
-        std::fs::write(
-            &cli,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{{\"schema\":1,\"agent\":{{\"availability\":\"not_running\"}}}}'\n",
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let library = dir.path().join("library");
         let reader: Arc<dyn PlatformAboutReader> =
             Arc::new(FakeAboutReader::new(facts(dir.path(), APP_VERSION)));
 
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let window = cx.add_window({
             let reader = Arc::clone(&reader);
-            let runner = crate::test_support::runner(cli.clone(), library.clone());
+            let log = log.clone();
+            let calls = Arc::clone(&calls);
+            let runner = crate::test_support::fake_runner(library.clone(), move |req, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::test_support::append_log_line(&log, &req.full_joined());
+                Ok(serde_json::json!({
+                    "schema": 1,
+                    "agent": { "availability": "not_running" }
+                }))
+            });
             move |_, cx| AboutView::new(reader, Some(runner), cx)
         });
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "opening About ran diagnostics"
+        );
         assert!(!log.exists(), "opening About ran diagnostics");
         assert!(cx.read_from_clipboard().is_none());
 
@@ -1015,6 +1017,7 @@ mod tests {
             .update(cx, |about, _, cx| about.copy_diagnostics(cx))
             .unwrap();
         cx.run_until_parked();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         window
             .update(cx, |about, _, cx| {
                 assert_eq!(about.copy, DiagnosticsCopy::Copied);

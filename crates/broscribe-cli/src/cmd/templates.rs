@@ -37,7 +37,7 @@ use serde_json::json;
 use super::enrich::{PROVIDER_STOP_NOTICE, env, watch_interrupts};
 use super::meeting_id;
 use crate::cli::{TemplatesAutoCmd, TemplatesCmd};
-use crate::query::{read_stdin_text, template_result_view, template_row, templates_view};
+use crate::query::{template_result_view, template_row, templates_view};
 use crate::{Ctx, to_value};
 
 /// Error code of an `edit` whose `baseline` no longer matches (the
@@ -402,7 +402,7 @@ fn run_template(
     }
     let id = meeting_id(meeting)?;
     let instructions = if instructions_stdin {
-        Some(read_stdin_text("templates run --instructions-stdin")?)
+        Some(ctx.input_text("templates run --instructions-stdin")?)
     } else {
         None
     };

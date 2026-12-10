@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use broscribe_core::config::Config;
 use broscribe_core::lifecycle::{self, DeleteOptions, SessionTitleOutcome};
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::RetentionTarget;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::queue::{
     Job, JobId, JobState, MAX_ATTEMPTS, Queue, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
@@ -103,6 +103,10 @@ pub struct DaemonConfig {
     pub subscriber_capacity: usize,
     /// Meter events at most this often (10 Hz).
     pub meter_interval: Duration,
+    /// Minimum time between automatic accessory UI launch attempts.
+    pub accessory_cooldown: Duration,
+    /// Meeting reader and capture-access poll interval.
+    pub reader_poll: Duration,
     /// The running agent's build identity ([`agent_build`]), read once at
     /// start by the native entry point; `None` when unknown.
     pub build: Option<AgentBuild>,
@@ -131,6 +135,8 @@ impl DaemonConfig {
             live: LiveSettings::default(),
             subscriber_capacity: bus::DEFAULT_CAPACITY,
             meter_interval: Duration::from_millis(100),
+            accessory_cooldown: Duration::from_secs(5),
+            reader_poll: Duration::from_secs(1),
             build: None,
         }
     }
@@ -324,6 +330,7 @@ pub(crate) struct Shared {
     pub permission_results: Mutex<HashMap<String, String>>,
     accessory_running: Arc<AtomicBool>,
     accessory_attempt: Mutex<Option<Instant>>,
+    accessory_launches: AtomicUsize,
     stopping: AtomicBool,
     pub shutdown: Shutdown,
     /// Held until the retention child exits. Its start is checked under the session mutex.
@@ -621,13 +628,14 @@ impl Shared {
             return;
         }
         let mut attempted = lock(&self.accessory_attempt);
-        if attempted.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        if attempted.is_some_and(|at| at.elapsed() < self.cfg.accessory_cooldown)
             || self.accessory_running.swap(true, Ordering::AcqRel)
         {
             return;
         }
         *attempted = Some(Instant::now());
         drop(attempted);
+        self.accessory_launches.fetch_add(1, Ordering::AcqRel);
         let command = self.cfg.accessory.clone().map(Ok).unwrap_or_else(|| {
             WorkerCommand::bundled_executable("broscribe-app").map(WorkerCommand::new)
         });
@@ -891,6 +899,7 @@ impl Daemon {
                 permission_results: Mutex::new(HashMap::new()),
                 accessory_running: Arc::new(AtomicBool::new(false)),
                 accessory_attempt: Mutex::new(None),
+                accessory_launches: AtomicUsize::new(0),
                 stopping: AtomicBool::new(false),
                 shutdown: Shutdown::new(),
                 retention: Arc::default(),
@@ -1000,6 +1009,11 @@ impl Daemon {
         }
     }
 
+    /// Number of accessory-UI launch attempts made by this daemon.
+    pub fn accessory_launch_count(&self) -> usize {
+        self.shared.accessory_launches.load(Ordering::Acquire)
+    }
+
     /// Starts startup recovery (on a blocking thread, so the accept loop
     /// answers at once), the queue scheduler, retention schedule and
     /// detection poller.
@@ -1017,7 +1031,7 @@ impl Daemon {
             loop {
                 tokio::select! {
                     () = reader_shared.shutdown.wait() => break,
-                    () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    () = tokio::time::sleep(reader_shared.cfg.reader_poll) => {
                         crate::readers::tick(&reader_shared);
                         if reader_shared.is_recording() {
                             let shared = Arc::clone(&reader_shared);
@@ -3493,12 +3507,13 @@ fn start_recording(
         }),
         preview: Some(Arc::clone(&live_preview)),
     }));
-    rt.spawn(Arc::clone(&live_preview).supervise(
+    rt.spawn(Arc::clone(&live_preview).supervise_with(
         s.cfg.worker.clone(),
         s.lib.root().to_owned(),
         s.cfg.data_dir.clone(),
         Arc::clone(&live_stop),
         Arc::clone(&s.admission),
+        s.cfg.live.clone(),
     ));
     *session = Some(Active {
         handle,
@@ -4973,23 +4988,16 @@ pub(crate) mod tests {
         assert_eq!(replay().len(), SAVED_RECORDINGS_MAX - 1);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn afipc_retention_shares_idle_admission() {
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("retention-started");
         let release = tmp.path().join("retention-release");
-        let worker = WorkerCommand {
-            program: "/bin/sh".into(),
-            prefix: vec![
-                "-c".into(),
-                "touch \"$0\"; for i in $(seq 200); do [ -f \"$1\" ] && exit 0; sleep 0.05; done"
-                    .into(),
-                marker.as_os_str().to_owned(),
-                release.as_os_str().to_owned(),
-            ],
-            data_dir_override: None,
-        };
+        let worker = crate::live::test_support::TimingWorker::new().command(&[
+            "wait-file",
+            marker.to_str().unwrap(),
+            release.to_str().unwrap(),
+        ]);
         let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
         let client = d.connect();
         let apply = || call(Call::RetentionApply { meetings: None });
@@ -5565,7 +5573,6 @@ pub(crate) mod tests {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn speaker_ipc_retention_keeps_audio_after_a_later_transcript_edit() {
         use broscribe_core::SpeakerId;
@@ -5578,15 +5585,8 @@ pub(crate) mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let args = tmp.path().join("worker-args");
-        let worker = WorkerCommand {
-            program: "/bin/sh".into(),
-            prefix: vec![
-                "-c".into(),
-                "shift 2; printf '%s\\n' \"$@\" > \"$0.tmp\" && mv \"$0.tmp\" \"$0\"".into(),
-                args.as_os_str().to_owned(),
-            ],
-            data_dir_override: None,
-        };
+        let worker = crate::live::test_support::TimingWorker::new()
+            .command(&["dump-args", args.to_str().unwrap()]);
         let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
         let s = &d.shared;
         let lib = &s.lib;
@@ -6349,7 +6349,6 @@ pub(crate) mod tests {
 
     /// Returns once an event `sub` delivered is `want` (one already in
     /// `seen` included); every event read meanwhile goes to `seen`.
-    #[cfg(unix)]
     async fn wait_for(
         sub: &mut Subscriber,
         seen: &mut Vec<Event>,
@@ -6381,33 +6380,25 @@ pub(crate) mod tests {
     /// the running recording's own transcript, identity and `idle` still
     /// arrive. Each old worker forks a helper holding its output before it
     /// reports `ready`; the helper writes the late lines only once the test
-    /// writes its gate (a FIFO the test holds open), so the late output
+    /// creates its gate file (with an abort gate on drop), so the late output
     /// deterministically arrives after the next recording runs, and any
-    /// earlier failure closes the gates and lets the helpers exit.
-    #[cfg(unix)]
+    /// earlier failure writes the abort gates and lets the helpers exit.
     #[tokio::test(flavor = "multi_thread")]
     async fn record_late_live_output_of_a_stopped_recording_names_it_never_the_next() {
         use broscribe_ipc::live::{LiveIdentityStatus, SpeakersEvent};
         use broscribe_ipc::{LiveEvent, LiveSegment, LiveSpeaker, Track};
+        struct AbortGates(PathBuf);
+        impl Drop for AbortGates {
+            fn drop(&mut self) {
+                for mode in ["live", "live-speakers"] {
+                    let _ = std::fs::write(self.0.join(format!("{mode}.abort")), b"");
+                }
+            }
+        }
         let tmp = tempfile::tempdir().unwrap();
         let gates = tmp.path().join("gates");
         std::fs::create_dir_all(&gates).unwrap();
-        // Held open for reading and writing from before the first start: a
-        // helper's open never waits, a release never blocks, and dropping
-        // them (the test ending, or failing) gives a waiting helper EOF.
-        let mut gate_files = ["live", "live-speakers"].map(|mode| {
-            let fifo = gates.join(mode);
-            let status = std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&fifo)
-                .unwrap()
-        });
+        let _abort_on_drop = AbortGates(gates.clone());
         let ready = |model: &str| {
             LiveEvent::Ready {
                 model: model.into(),
@@ -6434,43 +6425,20 @@ pub(crate) mod tests {
         }
         .to_line()
         .unwrap();
-        // `$3` is the worker subcommand, `live` or `live-speakers`. The
-        // first worker of each kind serves the old recording: before it
-        // reports `ready` it forks a helper that keeps the output open and,
-        // once its gate opens, writes the late lines (a late `ready` and a
-        // segment for the ASR preview); on EOF it writes nothing.
-        let script = format!(
-            "mode=$3
-             case $mode in
-               live) ready='{}'; late='{}
-{}'; own='{}' ;;
-               *) ready='{}'; late=''; own='' ;;
-             esac
-             first=
-             if mkdir '{gates}'/\"$mode.first\" 2>/dev/null; then
-               first=1
-               ( read go < '{gates}'/\"$mode\" && [ -n \"$late\" ] &&
-                 printf '%s\\n' \"$late\" ) </dev/null &
-             fi
-             printf '%s\\n' \"$ready\"
-             [ -n \"$first\" ] || [ -z \"$own\" ] || printf '%s\\n' \"$own\"
-             exec cat >/dev/null",
-            ready("synthetic"),
-            ready("stale"),
-            segment("late from the stopped recording"),
-            segment("from the running recording"),
-            speakers_ready,
-            gates = gates.display(),
-        );
-        let d = daemon_with_worker(
-            tmp.path(),
-            Arc::new(Engine::default()),
-            WorkerCommand {
-                program: "/bin/sh".into(),
-                prefix: vec!["-c".into(), script.into(), "worker".into()],
-                data_dir_override: None,
-            },
-        );
+        let live_ready = ready("synthetic");
+        let live_late_ready = ready("stale");
+        let live_late_segment = segment("late from the stopped recording");
+        let live_own_segment = segment("from the running recording");
+        let worker = crate::live::test_support::TimingWorker::new().command(&[
+            "late-gate",
+            gates.to_str().unwrap(),
+            &live_ready,
+            &live_late_ready,
+            &live_late_segment,
+            &live_own_segment,
+            &speakers_ready,
+        ]);
+        let d = daemon_with_worker(tmp.path(), Arc::new(Engine::default()), worker);
         let mut sub = d.subscribe();
         let mut seen = Vec::new();
         // Named through the start seam: the two recordings always differ.
@@ -6526,8 +6494,8 @@ pub(crate) mod tests {
         .await;
 
         // Release the old workers' late output.
-        for gate in &mut gate_files {
-            std::io::Write::write_all(gate, b"go\n").unwrap();
+        for mode in ["live", "live-speakers"] {
+            std::fs::write(gates.join(format!("{mode}.go")), b"go\n").unwrap();
         }
         // The old reader handles its late `ready` before this segment.
         wait_for(&mut sub, &mut seen, "the late transcript", |e| {

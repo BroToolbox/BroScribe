@@ -1,7 +1,7 @@
 //! State-machine property tests for the deletion, retention, import and
 //! recovery engine (properties 1–6 over library + profile + cache).
 //!
-//! Default CI mode runs 16 cases per property (or `PROPTEST_CASES`).
+//! Default CI mode runs 32 cases per property (or `PROPTEST_CASES`).
 //! Set `BROSCRIBE_PROPTEST_LONG=1` to run the full case counts.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -846,11 +846,13 @@ impl EngineHarness {
     }
 
     fn create_journal(&mut self, finish: bool, has_sidecar: bool) -> (String, PathBuf) {
+        static JOURNAL_AUDIO: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
         let n = self.next_id();
         let session_id = format!("sess-{n}");
         let meta = SessionMeta {
             library_root: Some(self.lib.root().to_path_buf()),
             title: Some(format!("Synthetic Session {n}")),
+            setup: Some("headphones".into()),
             ..SessionMeta::default()
         };
         let mut writer = JournalWriter::create(
@@ -863,12 +865,14 @@ impl EngineHarness {
         .unwrap();
         let started_at = self.now - TimeDelta::minutes(5);
         writer.set_started_at(started_at.to_utc()).unwrap();
-        let audio: Vec<f32> = (0..16_000)
-            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
-            .collect();
+        let audio = JOURNAL_AUDIO.get_or_init(|| {
+            (0..4_800)
+                .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+                .collect()
+        });
         for track in Track::ALL {
             writer.begin_segment(track, 0, None, 16_000, 0).unwrap();
-            writer.append(track, 0, &audio).unwrap();
+            writer.append(track, 0, audio).unwrap();
         }
         let dir = writer.dir().to_path_buf();
         if has_sidecar {
@@ -880,7 +884,7 @@ impl EngineHarness {
             .unwrap();
         }
         if finish {
-            writer.finish(1_000_000_000, "user").unwrap();
+            writer.finish(300_000_000, "user").unwrap();
         } else {
             // Simulate abrupt crash while recording (leave writer dropped without finish).
             drop(writer);
@@ -2566,7 +2570,7 @@ fn committed_move_recovery_after_recording_deletion() {
 }
 
 proptest! {
-    #![proptest_config(proptest_config(16, 256))]
+    #![proptest_config(proptest_config(32, 256))]
 
     /// Full state-machine test over library + profile + cache with sampled action sequences of 5–60.
     #[test]
@@ -2580,7 +2584,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(proptest_config(16, 256))]
+    #![proptest_config(proptest_config(32, 256))]
 
     /// Focused property: every Move import crash step (same-volume and forced cross-volume copy)
     /// either rolls back to exact original bytes, preserves an outside conflict file, or completes

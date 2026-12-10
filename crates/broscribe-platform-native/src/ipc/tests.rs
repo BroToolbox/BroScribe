@@ -270,9 +270,12 @@ fn calls_round_trip_and_subscriptions_stream_events() {
 
 #[test]
 fn the_answer_budget_outlasts_a_first_answer_a_short_probe_misses() {
-    // Every answer comes 3 s after its request: between 2 s and ANSWER_TIMEOUT.
-    let delay = Duration::from_secs(3);
-    assert!(ANSWER_TIMEOUT > delay + Duration::from_secs(1));
+    assert!(ANSWER_TIMEOUT >= Duration::from_secs(5));
+    // Every answer comes 600 ms after its request: between 250 ms and the 2 s budget.
+    let delay = Duration::from_millis(600);
+    let short_budget = Duration::from_millis(250);
+    let answer_budget = Duration::from_secs(2);
+    assert!(answer_budget > delay + Duration::from_millis(200));
     let daemon = FakeDaemon::start_after(delay, |request| {
         Reply::Respond(Response::ok(request.id.clone(), json!({"pong": true})))
     });
@@ -294,11 +297,11 @@ fn the_answer_budget_outlasts_a_first_answer_a_short_probe_misses() {
         (answer, started.elapsed())
     };
     let (short, answer) = std::thread::scope(|scope| {
-        let short = scope.spawn(|| probe(Duration::from_secs(2)));
-        let answer = scope.spawn(|| probe(ANSWER_TIMEOUT));
+        let short = scope.spawn(|| probe(short_budget));
+        let answer = scope.spawn(|| probe(answer_budget));
         (short.join().unwrap(), answer.join().unwrap())
     });
-    let missed = short.0.expect_err("a 2 s probe was answered");
+    let missed = short.0.expect_err("a short probe was answered");
     assert_eq!(missed, "timed out");
     assert_eq!(answer.0, Ok(json!({"pong": true})));
     assert!(answer.1 >= delay, "{answer:?}");
@@ -337,11 +340,12 @@ fn a_late_completion_inside_the_window_is_returned_without_resending() {
             result: json!({"connected": true}),
         },
     ]);
-    let value = Client::call_mutating_within(
+    let value = Client::call_mutating_within_pause(
         &daemon.endpoint,
         stop_call(),
         Duration::from_secs(5),
         Duration::from_secs(30),
+        Duration::from_millis(30),
     )
     .unwrap();
     assert_eq!(value, json!({"connected": true}));
@@ -355,16 +359,17 @@ fn a_late_completion_inside_the_window_is_returned_without_resending() {
 #[test]
 fn a_request_still_running_or_unknown_stays_uncertain() {
     for (states, window) in [
-        (vec![RequestState::Running], Duration::from_millis(1200)),
+        (vec![RequestState::Running], Duration::from_millis(150)),
         (vec![RequestState::Unknown], Duration::from_secs(30)),
     ] {
         let daemon = lossy(states);
         let started = Instant::now();
-        let err = Client::call_mutating_within(
+        let err = Client::call_mutating_within_pause(
             &daemon.endpoint,
             stop_call(),
             Duration::from_secs(5),
             window,
+            Duration::from_millis(30),
         )
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -398,7 +403,7 @@ fn remote_errors_keep_their_code() {
 #[test]
 fn a_silent_daemon_cannot_outlast_the_total_deadline() {
     let daemon = FakeDaemon::start(|_| Reply::Hold);
-    let mut client = Client::connect_daemon(&daemon.endpoint, Duration::from_millis(400))
+    let mut client = Client::connect_daemon(&daemon.endpoint, Duration::from_millis(300))
         .unwrap()
         .unwrap();
     let started = Instant::now();
@@ -412,7 +417,11 @@ fn a_silent_daemon_cannot_outlast_the_total_deadline() {
 
 #[test]
 fn cancellation_before_sending_is_not_sent_and_after_sending_is_uncertain() {
-    let daemon = FakeDaemon::start(|_| Reply::Hold);
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let daemon = FakeDaemon::start(move |_| {
+        let _ = seen_tx.send(());
+        Reply::Hold
+    });
     let cancel = CancelToken::new();
     cancel.cancel();
     let err = Client::call_mutating_cancellable(
@@ -435,7 +444,9 @@ fn cancellation_before_sending_is_not_sent_and_after_sending_is_uncertain() {
     let cancel = CancelToken::new();
     let later = cancel.clone();
     let canceller = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request never reached the daemon");
         later.cancel();
     });
     let started = Instant::now();
@@ -489,7 +500,7 @@ fn a_silent_status_answer_ends_with_the_reconcile_window() {
         &daemon.endpoint,
         stop_call(),
         timeout,
-        Duration::from_secs(2),
+        Duration::from_secs(1),
     )
     .unwrap_err();
     let elapsed = started.elapsed();
@@ -557,6 +568,7 @@ mod unix_folder {
         let (_tmp, endpoint) = private_endpoint();
         let socket = endpoint.socket_location().unwrap().clone();
         let listener = UnixListener::bind(&socket.path).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut line = String::new();
@@ -565,13 +577,14 @@ mod unix_folder {
             fs::set_permissions(&socket.dir, Permissions::from_mode(0o755)).unwrap();
             drop(stream);
             listener.set_nonblocking(true).unwrap();
-            std::thread::sleep(Duration::from_millis(1200));
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
             let reconnected = listener.accept().is_ok();
             fs::set_permissions(&socket.dir, Permissions::from_mode(0o700)).unwrap();
             reconnected
         });
         let err =
             Client::call_mutating(&endpoint, stop_call(), Duration::from_secs(5)).unwrap_err();
+        let _ = done_tx.send(());
         assert!(matches!(err, CallError::Uncertain { .. }), "{err}");
         assert!(
             !server.join().unwrap(),

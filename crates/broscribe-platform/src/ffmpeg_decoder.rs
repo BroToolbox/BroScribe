@@ -462,8 +462,12 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        // A `:` in the name checks the `file:` prefix.
+        // A `:` in the name checks the `file:` prefix on Unix; `:` is invalid
+        // in NTFS filenames on Windows.
+        #[cfg(unix)]
         let path = dir.path().join("sine:48k.wav");
+        #[cfg(not(unix))]
+        let path = dir.path().join("sine-48k.wav");
         write_sine_wav(&path, 48_000, 2, 48_000, 440.0, 0.5);
 
         let info = ff.probe(&path).unwrap();

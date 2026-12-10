@@ -240,8 +240,9 @@ mod tests {
     use broscribe_core::schema::{self, Meeting, Segment, Source};
     use broscribe_core::{Library, MeetingId};
     use broscribe_models::fakes::FakeModelProvider;
+    use broscribe_platform::DecoderChain;
     use broscribe_platform::fakes::{FakeMicCapture, FakePaths, FakeProcessProbe, FakeSecretStore};
-    use broscribe_platform::{DecoderChain, resolve_paths};
+    use broscribe_platform::paths::resolve_paths_from;
     use clap::Parser;
     use std::ffi::OsString;
 
@@ -325,8 +326,9 @@ mod tests {
                 std::sync::Arc::new(broscribe_platform::fakes::FakeTrustStore::default()),
             ),
             clock: crate::WallClock::System,
+            daemon_stop_wait: None,
         };
-        let paths = resolve_paths(deps.paths.as_ref()).unwrap();
+        let paths = resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
         let lib = Library::open(&paths.default_library_dir).unwrap();
         let mut meeting = Meeting::new(
             MeetingId::parse("m-000001").unwrap(),
@@ -356,7 +358,7 @@ mod tests {
                 .chain(args.iter().copied())
                 .map(OsString::from)
                 .collect();
-            let code = crate::run(argv, &deps, &mut out, &mut err);
+            let code = crate::run_isolated(argv, &deps, &mut out, &mut err);
             assert_eq!(
                 code,
                 0,

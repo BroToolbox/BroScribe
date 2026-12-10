@@ -1,5 +1,5 @@
 //! Synthetic command-line and daemon boundary coverage.
-use broscribe_cli::{Deps, run};
+use broscribe_cli::{Deps, run, run_isolated};
 use broscribe_models::fakes::FakeModelProvider;
 use broscribe_platform::fakes::{
     FakeAutostart, FakeMicCapture, FakePaths, FakeProcessProbe, FakeProcessTreeControl,
@@ -54,6 +54,7 @@ fn fixture(root: &std::path::Path) -> Deps {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
+        daemon_stop_wait: None,
     }
 }
 /// Gives the tests and their synthetic OS manager access to the same job.
@@ -114,6 +115,23 @@ fn fake_login_job(deps: &mut Deps, job: LoginJob) -> Arc<FakeAutostart> {
 }
 
 fn command(deps: &Deps, args: &[&str]) -> (i32, Value) {
+    let argv = ["broscribe", "--json"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(OsString::from)
+        .collect();
+    let (mut out, mut err) = (vec![], vec![]);
+    let code = run_isolated(argv, deps, &mut out, &mut err);
+    (
+        code,
+        serde_json::from_slice(&out)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out))),
+    )
+}
+
+/// Like [`command`], but honors process `BROSCRIBE_DATA_DIR` /
+/// `BROSCRIBE_LIBRARY` overrides (for subprocess tests that explicitly set them).
+fn command_with_env(deps: &Deps, args: &[&str]) -> (i32, Value) {
     let argv = ["broscribe", "--json"]
         .into_iter()
         .chain(args.iter().copied())
@@ -202,17 +220,16 @@ fn daemon_status_reports_absence() {
 #[test]
 fn daemon_status_waits_for_a_just_started_agent_s_first_answer() {
     // `daemon start` reports status right after the OS started the agent,
-    // which may take a while to answer its first request. A first answer
-    // 3 s after the ping arrived (beyond the former 1 s probe) is still
-    // verified. The delay starts when the request arrives, so scheduling of
-    // the test threads cannot shorten it.
+    // which may take a while to answer its first request. The unit test in
+    // `cmd::daemon` pins `ANSWER_TIMEOUT >= 3 s`; here we exercise a reply
+    // delayed past the historical 1 s probe timeout without stalling 3 s.
     let tmp = temp_home();
     let deps = fixture(tmp.path());
     let pid = std::process::id().wrapping_add(1);
     let server = spawn_agent(&deps, move |mut listener| async move {
         let (mut reader, mut writer, request) = next_request(&mut listener).await;
         assert_eq!(request.call.method(), "ping");
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
         let pong = broscribe_ipc::Response::ok(request.id, ping_value(pid, false));
         writer.write_line(pong.to_line().unwrap()).await.unwrap();
         let line = tokio::time::timeout(AGENT_WAIT, reader.read_line())
@@ -256,7 +273,8 @@ fn retention_policy_refuses_an_agent_on_another_library() {
 
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let paths = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+    let paths =
+        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
     broscribe_core::Library::open(paths.default_library_dir).unwrap();
     let other = tmp.path().join("another-library");
     let server = spawn_agent(&deps, |mut listener| async move {
@@ -361,7 +379,7 @@ where
     F: FnOnce(Listener) -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
 {
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let (ready, listening) = std::sync::mpsc::channel();
@@ -469,7 +487,8 @@ fn r27_discard_cli_retry_notifies_agent_after_commit() {
 
     let home = temp_home();
     let deps = fixture(home.path());
-    let paths = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+    let paths =
+        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
     let root = lifecycle::journal_root(&paths.data_dir);
     lifecycle::write_discard_intent(&root, ACTIVE).unwrap();
     let lib = Library::open(paths.default_library_dir)
@@ -541,7 +560,8 @@ fn setup_try_consumes_and_removes_the_running_daemons_sample() {
     let local_mic = FakeMicCapture::new(16_000);
     let local_stops = local_mic.stopped.clone();
     deps.mic = Box::new(local_mic);
-    let paths = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+    let paths =
+        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
     let mut cfg = broscribed::DaemonConfig::new(
         paths.default_library_dir.clone(),
         paths.data_dir.clone(),
@@ -631,7 +651,7 @@ fn named_sync_keeps_credential_recovery_codes_without_local_fallback() {
     ] {
         let tmp = temp_home();
         let deps = fixture(tmp.path());
-        let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+        let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
             .unwrap()
             .data_dir;
         std::fs::create_dir_all(&data).unwrap();
@@ -743,7 +763,7 @@ fn controls_and_detection_use_ipc_and_preserve_json_results() {
     assert_eq!(stopped["login_job_unloaded"], true, "{stopped}");
     assert_eq!(stopped["running"], false, "{stopped}");
     assert_eq!(stopped["agent"]["stopping"], true, "{stopped}");
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     assert_eq!(
@@ -821,7 +841,7 @@ fn maintenance_status_and_stop_use_control_ping_without_normal_state_or_install_
     use broscribe_core::maintenance::{Mode, ModeChange};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let change = ModeChange::acquire(&data).unwrap();
@@ -909,7 +929,7 @@ fn stopping_restarted_maintenance_control_keeps_admission_through_service_unload
     }
     let tmp = temp_home();
     let mut deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let change = ModeChange::acquire(&data).unwrap();
@@ -1008,7 +1028,7 @@ fn stopping_with_no_endpoint_fences_startup_until_the_login_job_is_unloaded() {
     for had_agent in [false, true] {
         let tmp = temp_home();
         let mut deps = fixture(tmp.path());
-        let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+        let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
             .unwrap()
             .data_dir;
         deps.autostart = Box::new(IdleJob(data.clone()));
@@ -1366,8 +1386,9 @@ fn stopping_leaves_another_profiles_login_job_that_spawns_after_the_last_observa
 fn stopping_cannot_claim_a_profile_with_a_held_pid_file_and_no_endpoint() {
     let home = temp_home();
     let mut deps = fixture(home.path());
+    deps.daemon_stop_wait = Some(Duration::from_millis(60));
     fake_login_job(&mut deps, LoginJob::Absent);
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let run = data.join("run");
@@ -1508,6 +1529,9 @@ fn check_restarted_stop_hold(changes_during_hold: bool, follow_up: RecoveryFollo
     const STARTING_MESSAGE: &str = "BroScribe Agent is still recovering";
     let tmp = temp_home();
     let mut deps = fixture(tmp.path());
+    if changes_during_hold {
+        deps.daemon_stop_wait = Some(Duration::from_millis(1000));
+    }
     let first = std::process::id().wrapping_add(1);
     let restarted = first.wrapping_add(1);
     let login_job = fake_login_job(&mut deps, running_job(first));
@@ -2452,7 +2476,7 @@ fn uninstall_blocks_while_another_process_holds_profile_admission() {
         .env(CHILD, &fixture.data)
         .args([
             "--exact",
-            "uninstall_blocks_while_another_process_holds_profile_admission",
+            "recording_cli::uninstall_blocks_while_another_process_holds_profile_admission",
             "--nocapture",
         ])
         .stdin(Stdio::piped())
@@ -3044,7 +3068,7 @@ fn windows_uninstall_refuses_a_working_directory_inside_the_installation() {
             .env(CHILD, "1")
             .args([
                 "--exact",
-                "windows_uninstall_refuses_a_working_directory_inside_the_installation",
+                "recording_cli::windows_uninstall_refuses_a_working_directory_inside_the_installation",
             ])
             .output()
             .unwrap();
@@ -3165,7 +3189,7 @@ fn uninstall_refuses_relative_profile_selectors_from_either_working_folder() {
                 .env_remove(ENV_LIBRARY)
                 .args([
                     "--exact",
-                    "uninstall_refuses_relative_profile_selectors_from_either_working_folder",
+                    "recording_cli::uninstall_refuses_relative_profile_selectors_from_either_working_folder",
                 ]);
             if source == ENV_DATA_DIR {
                 child.env(ENV_DATA_DIR, relative);
@@ -3216,7 +3240,7 @@ fn uninstall_refuses_relative_profile_selectors_from_either_working_folder() {
                     .chain(removal)
                     .chain(mode)
                     .collect::<Vec<_>>();
-                let (exit, report) = command(&fixture.deps, &invocation);
+                let (exit, report) = command_with_env(&fixture.deps, &invocation);
                 assert_eq!(exit, expected_exit, "{report}");
                 assert_eq!(report["ready"], false, "{report}");
                 let refusal = report["steps"]
@@ -3260,7 +3284,7 @@ fn maintenance_refuses_a_relative_macos_default_data_folder() {
                 .env_remove(ENV_LIBRARY)
                 .args([
                     "--exact",
-                    "maintenance_refuses_a_relative_macos_default_data_folder",
+                    "recording_cli::maintenance_refuses_a_relative_macos_default_data_folder",
                 ]);
             if absolute_override {
                 child.env(ENV_DATA_DIR, profile.path().join("profile"));
@@ -3294,7 +3318,7 @@ fn maintenance_refuses_a_relative_macos_default_data_folder() {
         &["update", "rollback", "--yes"],
         &["update", "recover"],
     ] {
-        let (exit, reply) = command(&fixture.deps, args);
+        let (exit, reply) = command_with_env(&fixture.deps, args);
         assert_eq!(exit, 1, "{reply}");
         assert_eq!(reply["error"]["code"], "invalid_input", "{reply}");
         assert!(
@@ -3312,7 +3336,7 @@ fn maintenance_refuses_a_relative_macos_default_data_folder() {
                 .chain(removal)
                 .chain(mode)
                 .collect::<Vec<_>>();
-            let (exit, report) = command(&fixture.deps, &args);
+            let (exit, report) = command_with_env(&fixture.deps, &args);
             assert_eq!(exit, expected_exit, "{report}");
             assert_eq!(report["ready"], false, "{report}");
             let steps = report["steps"].as_array().unwrap();
@@ -3368,7 +3392,7 @@ fn uninstall_refuses_a_relative_macos_default_library() {
             .env_remove(ENV_LIBRARY)
             .args([
                 "--exact",
-                "uninstall_refuses_a_relative_macos_default_library",
+                "recording_cli::uninstall_refuses_a_relative_macos_default_library",
             ])
             .output()
             .unwrap();
@@ -3440,113 +3464,115 @@ fn uninstall_refuses_a_relative_macos_default_library() {
 #[test]
 fn uninstall_library_removal_refuses_relative_selections_before_and_after_changing_folders() {
     use broscribe_core::config::Config;
-    use broscribe_platform::paths::{ENV_LIBRARY, ENV_MAINTENANCE_CONFIG_BASE};
+    use broscribe_platform::paths::{ENV_DATA_DIR, ENV_LIBRARY, ENV_MAINTENANCE_CONFIG_BASE};
     use std::path::Path;
 
     const CHILD: &str = "BROSCRIBE_TEST_RELATIVE_UNINSTALL_LIBRARY";
     let relative = Path::new("..").join("Meetings");
-    let Some(source) = std::env::var_os(CHILD) else {
-        for source in [
-            "config",
-            "--library",
-            ENV_LIBRARY,
-            "secondary",
-            "shadowed-config",
-            "shadowed-env",
-        ] {
+    let Some(group) = std::env::var_os(CHILD) else {
+        for group in ["unset", "env"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
-                .env(CHILD, source)
+                .env(CHILD, group)
+                .env_remove(ENV_DATA_DIR)
                 .env_remove(ENV_LIBRARY)
                 .env_remove(ENV_MAINTENANCE_CONFIG_BASE)
                 .args([
                     "--exact",
-                    "uninstall_library_removal_refuses_relative_selections_before_and_after_changing_folders",
+                    "recording_cli::uninstall_library_removal_refuses_relative_selections_before_and_after_changing_folders",
                 ]);
-            if source == ENV_LIBRARY || source == "shadowed-env" {
+            if group == "env" {
                 child.env(ENV_LIBRARY, &relative);
             }
             let output = child.output().unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success() && stdout.contains("1 passed"),
-                "{source}: {stdout}"
+                "{group}: {stdout}"
             );
         }
         return;
     };
 
-    let mut fixture = RemovalFixture::new();
-    fixture.deps.agents.uninstall = Arc::new(WindowsSettingsRemoval {
-        inner: fixture.platform.clone(),
-        expected: broscribe_platform::stable_path(&fixture.data),
-        remove_data: false,
-        keep_app: false,
-        remove_update_runner: false,
-        default_cleanup: None,
-    });
-    let original_dir = std::env::current_dir().unwrap();
-    let outside = fixture.install.with_file_name("Work").join("Temp");
-    std::fs::create_dir_all(&outside).unwrap();
-    let folders = [&fixture.install, &outside];
-    let libraries = folders.map(|cwd| cwd.parent().unwrap().join("Meetings"));
-    for library in &libraries {
-        broscribe_core::Library::open(library).unwrap();
-    }
-    let secondary = fixture.data.with_file_name("secondary-profile");
-    let mut args = vec!["uninstall"];
-    if source == "shadowed-config" || source == "shadowed-env" {
-        args.splice(..0, ["--library", fixture.library.to_str().unwrap()]);
-    }
-    let expected_source = if source == "--library" {
-        args.splice(..0, ["--library", relative.to_str().unwrap()]);
-        "--library"
-    } else if source == ENV_LIBRARY || source == "shadowed-env" {
-        ENV_LIBRARY
+    let sources: &[&str] = if group == "env" {
+        &[ENV_LIBRARY, "shadowed-env"]
     } else {
-        let profile = if source == "secondary" {
-            claim_profile(&secondary);
-            args.extend(["--data-dir", secondary.to_str().unwrap()]);
-            &secondary
-        } else {
-            &fixture.data
-        };
-        Config::update(profile, |config| {
-            config.library = Some(relative.clone());
-            Ok(())
-        })
-        .unwrap();
-        "config `library`"
+        &["config", "--library", "secondary", "shadowed-config"]
     };
+    let original_dir = std::env::current_dir().unwrap();
+    for &source in sources {
+        let mut fixture = RemovalFixture::new();
+        fixture.deps.agents.uninstall = Arc::new(WindowsSettingsRemoval {
+            inner: fixture.platform.clone(),
+            expected: broscribe_platform::stable_path(&fixture.data),
+            remove_data: false,
+            keep_app: false,
+            remove_update_runner: false,
+            default_cleanup: None,
+        });
+        let outside = fixture.install.with_file_name("Work").join("Temp");
+        std::fs::create_dir_all(&outside).unwrap();
+        let folders = [&fixture.install, &outside];
+        let libraries = folders.map(|cwd| cwd.parent().unwrap().join("Meetings"));
+        for library in &libraries {
+            broscribe_core::Library::open(library).unwrap();
+        }
+        let secondary = fixture.data.with_file_name("secondary-profile");
+        let mut args = vec!["uninstall"];
+        if source == "shadowed-config" || source == "shadowed-env" {
+            args.splice(..0, ["--library", fixture.library.to_str().unwrap()]);
+        }
+        let expected_source = if source == "--library" {
+            args.splice(..0, ["--library", relative.to_str().unwrap()]);
+            "--library"
+        } else if source == ENV_LIBRARY || source == "shadowed-env" {
+            ENV_LIBRARY
+        } else {
+            let profile = if source == "secondary" {
+                claim_profile(&secondary);
+                args.extend(["--data-dir", secondary.to_str().unwrap()]);
+                &secondary
+            } else {
+                &fixture.data
+            };
+            Config::update(profile, |config| {
+                config.library = Some(relative.clone());
+                Ok(())
+            })
+            .unwrap();
+            "config `library`"
+        };
 
-    for cwd in folders {
-        std::env::set_current_dir(cwd).unwrap();
-        for removal in ["--remove-library", "--remove-data"] {
-            for (mode, expected_exit) in [("--dry-run", 2), ("--yes", 1)] {
-                args.extend([removal, mode]);
-                let (exit, report) = command(&fixture.deps, &args);
-                args.truncate(args.len() - 2);
-                assert_eq!(exit, expected_exit, "{report}");
-                let refusal = report["steps"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|step| {
-                        step["action"] == "Validate removal selectors" && step["status"] == "failed"
-                    })
-                    .unwrap_or_else(|| panic!("{report}"));
-                let detail = refusal["detail"].as_str().unwrap();
-                assert!(detail.contains(expected_source), "{detail}");
-                assert!(
-                    detail.contains("absolute") && detail.contains("--dry-run"),
-                    "{detail}"
-                );
+        for cwd in folders {
+            std::env::set_current_dir(cwd).unwrap();
+            for removal in ["--remove-library", "--remove-data"] {
+                for (mode, expected_exit) in [("--dry-run", 2), ("--yes", 1)] {
+                    args.extend([removal, mode]);
+                    let (exit, report) = command_with_env(&fixture.deps, &args);
+                    args.truncate(args.len() - 2);
+                    assert_eq!(exit, expected_exit, "{source}: {report}");
+                    let refusal = report["steps"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|step| {
+                            step["action"] == "Validate removal selectors"
+                                && step["status"] == "failed"
+                        })
+                        .unwrap_or_else(|| panic!("{source}: {report}"));
+                    let detail = refusal["detail"].as_str().unwrap();
+                    assert!(detail.contains(expected_source), "{source}: {detail}");
+                    assert!(
+                        detail.contains("absolute") && detail.contains("--dry-run"),
+                        "{source}: {detail}"
+                    );
+                }
             }
         }
-    }
-    std::env::set_current_dir(original_dir).unwrap();
-    for library in libraries {
-        assert!(library.is_dir());
+        std::env::set_current_dir(&original_dir).unwrap();
+        for library in libraries {
+            assert!(library.is_dir());
+        }
     }
 }
 
@@ -3628,86 +3654,108 @@ fn windows_settings_uninstall_defers_the_open_profile_files_and_can_schedule_app
 #[test]
 fn windows_settings_from_secondary_schedules_default_cleanup_before_app_removal() {
     const CASE: &str = "BROSCRIBE_TEST_SECONDARY_UNINSTALL";
-    let Some(scenario) = std::env::var_os(CASE) else {
+    const OWNED_ROOT: &str = "BROSCRIBE_TEST_OWNED_ROOT";
+    const SENTINEL: &str = ".broscribe-test-owned";
+    if std::env::var_os(CASE).is_none() {
         let temp = temp_home();
-        for scenario in ["delete-default", "created-default", "keep-default"] {
-            let profile = temp.path().join(scenario);
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "windows_settings_from_secondary_schedules_default_cleanup_before_app_removal",
-                ])
-                .env(CASE, scenario)
-                .env("BROSCRIBE_DATA_DIR", profile)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-        }
+        std::fs::write(temp.path().join(SENTINEL), b"test-owned").unwrap();
+        let profile = temp.path().join("secondary");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "recording_cli::windows_settings_from_secondary_schedules_default_cleanup_before_app_removal",
+            ])
+            .env(CASE, "all")
+            .env(OWNED_ROOT, temp.path())
+            .env("BROSCRIBE_DATA_DIR", profile)
+            .env_remove("BROSCRIBE_LIBRARY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
-    };
+    }
+    let owned_root = broscribe_platform::stable_path(std::path::Path::new(
+        &std::env::var_os(OWNED_ROOT)
+            .expect("BROSCRIBE_TEST_OWNED_ROOT must be set for secondary uninstall child"),
+    ));
     let active = broscribe_platform::stable_path(std::path::Path::new(
         &std::env::var_os("BROSCRIBE_DATA_DIR").unwrap(),
     ));
-    let mut fixture = RemovalFixture::new();
-    let created = scenario == "created-default";
-    let remove_data = scenario == "delete-default";
-    if created {
-        std::fs::remove_dir_all(&fixture.data).unwrap();
-    }
-    broscribe_core::config::Config::default()
-        .save(&active)
-        .unwrap();
-    claim_profile(&active);
-    broscribe_platform_native::ipc::ensure_private_dir(&active.join("run")).unwrap();
-    let app = std::fs::File::create(active.join("run/app.lock")).unwrap();
-    app.try_lock().unwrap();
-    let default = broscribe_platform::stable_path(&fixture.data);
-    fixture.deps.agents.uninstall = Arc::new(WindowsSettingsRemoval {
-        inner: fixture.platform.clone(),
-        expected: active,
-        remove_data,
-        keep_app: false,
-        remove_update_runner: false,
-        default_cleanup: Some((default, remove_data, created)),
-    });
-    let mut args = vec!["uninstall", "--yes", "--from-settings"];
-    if remove_data {
-        args.push("--remove-data");
-    }
-    let (code, report) = command(&fixture.deps, &args);
-    assert_eq!(code, 0, "{report}");
-    let pending = report["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|step| step["status"] == "pending")
-        .map(|step| step["action"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        pending,
-        if remove_data {
-            vec![
-                "Remove data folder after exit",
-                "Remove default data folder after exit",
-                "Clear pending uninstall profiles after exit",
-                "Remove BroScribe app after exit",
-                "Clear after-exit helper reference",
-            ]
-        } else {
-            vec![
-                "Remove profile runtime files after exit",
-                "Clear pending uninstall profiles after exit",
-                "Remove BroScribe app after exit",
-                "Clear after-exit helper reference",
-            ]
-        }
+    assert!(
+        active.starts_with(&owned_root)
+            && active != owned_root
+            && owned_root.join(SENTINEL).is_file(),
+        "refusing to delete non-test-owned profile: active={}, owned_root={}",
+        active.display(),
+        owned_root.display()
     );
-    assert!(fixture.data.join("uninstall-pending.json").is_file());
-    assert!(fixture.install.is_dir());
+    for scenario in ["delete-default", "created-default", "keep-default"] {
+        if active.exists() {
+            std::fs::remove_dir_all(&active).unwrap();
+        }
+        let mut fixture = RemovalFixture::new();
+        let created = scenario == "created-default";
+        let remove_data = scenario == "delete-default";
+        if created {
+            std::fs::remove_dir_all(&fixture.data).unwrap();
+        }
+        broscribe_core::config::Config::default()
+            .save(&active)
+            .unwrap();
+        claim_profile(&active);
+        broscribe_platform_native::ipc::ensure_private_dir(&active.join("run")).unwrap();
+        let app = std::fs::File::create(active.join("run/app.lock")).unwrap();
+        app.try_lock().unwrap();
+        let default = broscribe_platform::stable_path(&fixture.data);
+        fixture.deps.agents.uninstall = Arc::new(WindowsSettingsRemoval {
+            inner: fixture.platform.clone(),
+            expected: active.clone(),
+            remove_data,
+            keep_app: false,
+            remove_update_runner: false,
+            default_cleanup: Some((default, remove_data, created)),
+        });
+        let mut args = vec!["uninstall", "--yes", "--from-settings"];
+        if remove_data {
+            args.push("--remove-data");
+        }
+        let (code, report) = command_with_env(&fixture.deps, &args);
+        assert_eq!(code, 0, "{scenario}: {report}");
+        let pending = report["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["status"] == "pending")
+            .map(|step| step["action"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pending,
+            if remove_data {
+                vec![
+                    "Remove data folder after exit",
+                    "Remove default data folder after exit",
+                    "Clear pending uninstall profiles after exit",
+                    "Remove BroScribe app after exit",
+                    "Clear after-exit helper reference",
+                ]
+            } else {
+                vec![
+                    "Remove profile runtime files after exit",
+                    "Clear pending uninstall profiles after exit",
+                    "Remove BroScribe app after exit",
+                    "Clear after-exit helper reference",
+                ]
+            }
+        );
+        assert!(fixture.data.join("uninstall-pending.json").is_file());
+        assert!(fixture.install.is_dir());
+        drop(app);
+    }
 }
 
 #[test]
@@ -3779,16 +3827,18 @@ fn uninstall_protects_a_library_shadowed_by_an_explicit_override() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "uninstall_protects_a_library_shadowed_by_an_explicit_override",
+                "recording_cli::uninstall_protects_a_library_shadowed_by_an_explicit_override",
             ])
             .env(CASE, temp.path())
+            .env_remove("BROSCRIBE_DATA_DIR")
             .env("BROSCRIBE_LIBRARY", temp.path().join("data/kept"))
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     };
@@ -3806,7 +3856,7 @@ fn uninstall_protects_a_library_shadowed_by_an_explicit_override() {
     std::fs::write(kept.join("keep.md"), "synthetic meeting").unwrap();
     claim_profile(&deps.paths.data_dir());
     let library = root.join("different-library");
-    let (code, report) = command(
+    let (code, report) = command_with_env(
         &deps,
         &[
             "--library",
@@ -3888,6 +3938,7 @@ fn stopping_does_not_report_a_live_legacy_job_on_an_unknown_endpoint_as_stopped(
     let legacy_home = temp_home();
     let legacy_deps = fixture(legacy_home.path());
     let mut deps = fixture(home.path());
+    deps.daemon_stop_wait = Some(Duration::from_millis(60));
     let pid = std::process::id().wrapping_add(1);
     let login_job = fake_login_job(&mut deps, running_job(pid));
     let (check_legacy, ready_to_check) = tokio::sync::oneshot::channel();
@@ -3907,7 +3958,7 @@ fn stopping_does_not_report_a_live_legacy_job_on_an_unknown_endpoint_as_stopped(
 
     // Check that the old process still listens on its separate endpoint.
     check_legacy.send(()).unwrap();
-    let data = broscribe_platform::resolve_paths(legacy_deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(legacy_deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let mut client = broscribe_platform_native::ipc::Client::connect_daemon(
@@ -3924,6 +3975,7 @@ fn stopping_does_not_report_a_live_legacy_job_on_an_unknown_endpoint_as_stopped(
 fn stopping_refuses_when_the_login_manager_cannot_identify_its_job() {
     let home = temp_home();
     let mut deps = fixture(home.path());
+    deps.daemon_stop_wait = Some(Duration::from_millis(60));
     let login_job = fake_login_job(&mut deps, LoginJob::Unknown);
     let (code, result) = command(&deps, &["daemon", "stop"]);
     assert_stop_unverified(code, &result);
@@ -4077,7 +4129,7 @@ fn r58_legacy_journal_cli_confirmation_and_retained_audio() {
     let args = "broscribe record resolve-journal discard --session s-legacy --yes";
     let (mut out, mut err) = (Vec::new(), Vec::new());
     assert_eq!(
-        run(
+        run_isolated(
             args.split_whitespace().map(OsString::from).collect(),
             &deps,
             &mut out,
@@ -4146,7 +4198,7 @@ fn trailing_json_is_not_consumed_as_a_recording_tag() {
         ],
     );
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(
+    let code = run_isolated(
         ["broscribe", "record", "tag", "+a", "-b", "--json"]
             .into_iter()
             .map(OsString::from)
@@ -4167,7 +4219,7 @@ fn trailing_json_is_not_consumed_as_a_recording_tag() {
 fn integration_setup_preserves_other_provider_settings() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     std::fs::create_dir_all(&data).unwrap();
@@ -4209,7 +4261,7 @@ fn google_client_secret_removal_and_revoking_sign_out_have_json_shapes() {
     use broscribe_integrations::{IntegrationId, account_dir, client_secret_key};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     std::fs::create_dir_all(&data).unwrap();
@@ -4313,7 +4365,7 @@ fn google_client_secret_removal_and_revoking_sign_out_have_json_shapes() {
 fn a_refused_agent_reload_keeps_the_saved_setup() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let server = fake_agent(
@@ -4353,7 +4405,7 @@ fn registered_client_changes_retire_only_an_effective_change() {
     use broscribe_integrations::{AccountStatus, IntegrationId, MicrosoftAccount, account_dir};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let id = IntegrationId::MicrosoftGraph;
@@ -4473,7 +4525,8 @@ fn forgetting_a_person_removes_directory_photos() {
     use broscribe_core::{Library, PersonId, schema::Person};
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let resolved = broscribe_platform::resolve_paths(deps.paths.as_ref()).unwrap();
+    let resolved =
+        broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
     let (data, library) = (resolved.data_dir, resolved.default_library_dir);
     let mut photos = Vec::new();
     for id in broscribe_integrations::IntegrationId::ALL {
@@ -4511,7 +4564,7 @@ fn forgetting_a_person_removes_directory_photos() {
 fn detect_status_reports_broken_settings_and_lists_apps_when_detection_is_off() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     std::fs::create_dir_all(&data).unwrap();
@@ -4621,7 +4674,7 @@ fn granted_status() -> Value {
 fn system_calendar_needs_no_oauth_client_and_never_runs_without_the_agent() {
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
 
@@ -4738,7 +4791,7 @@ fn native_calendar_actions_do_not_depend_on_advanced_oauth_configuration() {
     };
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let calendar = std::sync::Arc::new(FakeSystemCalendar::default());
@@ -5500,7 +5553,7 @@ fn follow(deps: &Deps, extra: &[&str]) -> Vec<Value> {
     .map(OsString::from)
     .collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(argv, deps, &mut out, &mut err);
+    let code = run_isolated(argv, deps, &mut out, &mut err);
     let lines = serde_json::Deserializer::from_slice(&out)
         .into_iter()
         .collect::<Result<Vec<Value>, _>>()
@@ -5728,7 +5781,7 @@ fn snapshot_failures_end_follow_with_one_compact_terminal_line() {
                 .map(OsString::from),
             );
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = run(args, &deps, &mut out, &mut err);
+            let code = run_isolated(args, &deps, &mut out, &mut err);
             server.join().unwrap();
             assert_eq!(code, 1, "{}", String::from_utf8_lossy(&err));
             let text = String::from_utf8(out).unwrap();
@@ -5817,7 +5870,7 @@ fn parity_watch_streams_state_meters_and_job_progress() {
         .map(OsString::from)
         .collect();
     assert_eq!(
-        run(args, &deps, &mut out, &mut err),
+        run_isolated(args, &deps, &mut out, &mut err),
         0,
         "{}",
         String::from_utf8_lossy(&err)
@@ -5837,7 +5890,7 @@ fn parity_app_permissions_are_queried_from_the_running_app() {
     use broscribe_platform_native::NativePlatform;
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let data = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let data = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .data_dir;
     let (send, mut requests) = handoff_channel();
@@ -5879,7 +5932,7 @@ fn parity_queue_reports_live_progress_from_its_library() {
     use serde_json::json;
     let tmp = temp_home();
     let deps = fixture(tmp.path());
-    let root = broscribe_platform::resolve_paths(deps.paths.as_ref())
+    let root = broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None)
         .unwrap()
         .default_library_dir;
     let lib = Library::open(&root).unwrap();

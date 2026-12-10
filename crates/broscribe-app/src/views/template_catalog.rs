@@ -14,58 +14,83 @@ pub(super) fn list_templates(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    /// A synthetic `broscribe`: argv to `args.log`, stdin of `--stdin`
+    /// In-process fake `broscribe`: argv to `args.log`, stdin of `--stdin`
     /// commands to `stdin.log` and of `--spec-stdin` to `spec.json`;
     /// `providers list` lists one usable provider; `templates edit` answers
     /// `template_changed` (writing nothing, like the CLI's baseline check)
     /// while `template-changed` exists, else `edit-reply.json` when present.
-    pub(crate) fn synthetic_cli(dir: &Path) -> PathBuf {
-        use crate::test_support::{ps_path, ps_str, write_cli};
-        let d = dir.display();
-        let file = |name: &str| ps_path(&dir.join(name));
-        let ps = format!(
-            "fx_log_args {args_log};\
-             if($all -clike '*--stdin*' -or $all -clike '*--instructions-stdin*'){{fx_append_stdin {stdin_log};fx_append {stdin_log} ([string][char]10)}}\
-             elseif($all -clike '*--spec-stdin*'){{fx_save_stdin {spec}}};\
-             $w=fx_words 4,5;\
-             if($w -ceq 'providers list'){{if(fx_exists {provider_reply}){{fx_cat {provider_reply}}}else{{fx_print {providers}}}}}\
-             elseif($w -ceq 'providers models'){{fx_print {models}}}\
-             elseif($w -clike 'export *' -and (fx_exists {export_fail})){{fx_print {export_error};exit 1}}\
-             elseif($w -ceq 'templates edit'){{\
-               if(fx_exists {changed}){{fx_print {changed_error};exit 1}};\
-               if(fx_exists {edit_reply}){{fx_cat {edit_reply}}}else{{fx_print '{{}}'}}}}\
-             else{{fx_print '{{}}'}}",
-            args_log = file("args.log"),
-            stdin_log = file("stdin.log"),
-            spec = file("spec.json"),
-            providers = ps_str(
-                r#"{"providers":[{"id":"agent-a","name":"Synthetic Agent","purpose":"llm","runtime":"agent-cli","enabled":true,"consented":true,"provider_confirmation":"synthetic-agent-grant"}]}"#
-            ),
-            models = ps_str(r#"{"provider":"agent-a","source":"none","models":[]}"#),
-            provider_reply = file("providers.json"),
-            export_fail = file("export-failure"),
-            export_error = ps_str(r#"{"error":{"code":"library_busy","message":"library busy"}}"#),
-            changed = file("template-changed"),
-            changed_error = ps_str(r#"{"error":{"code":"template_changed","message":"changed"}}"#),
-            edit_reply = file("edit-reply.json"),
-        );
-        write_cli(
-            &dir.join("synthetic-cli"),
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{d}/args.log'\n\
-                 case \"$*\" in *--stdin*|*--instructions-stdin*) cat >> '{d}/stdin.log'; printf '\\n' >> '{d}/stdin.log' ;; *--spec-stdin*) cat > '{d}/spec.json' ;; esac\n\
-                 case \"$4 $5\" in\n\
-                 'providers list') if [ -f '{d}/providers.json' ]; then cat '{d}/providers.json'; else printf '{{\"providers\":[{{\"id\":\"agent-a\",\"name\":\"Synthetic Agent\",\"purpose\":\"llm\",\"runtime\":\"agent-cli\",\"enabled\":true,\"consented\":true,\"provider_confirmation\":\"synthetic-agent-grant\"}}]}}'; fi ;;\n\
-                 'providers models') printf '{{\"provider\":\"agent-a\",\"source\":\"none\",\"models\":[]}}' ;;\n\
-                 'export '*) if [ -f '{d}/export-failure' ]; then printf '{{\"error\":{{\"code\":\"library_busy\",\"message\":\"library busy\"}}}}'; exit 1; fi; printf '{{}}' ;;\n\
-                 'templates edit') if [ -f '{d}/template-changed' ]; then printf '{{\"error\":{{\"code\":\"template_changed\",\"message\":\"changed\"}}}}'; exit 1; fi; if [ -f '{d}/edit-reply.json' ]; then cat '{d}/edit-reply.json'; else printf '{{}}'; fi ;;\n\
-                 *) printf '{{}}' ;;\n\
-                 esac\n"
-            ),
-            &ps,
-        )
+    pub(crate) fn fake_cli(dir: &Path) -> impl crate::test_support::FakeCliFn {
+        let dir = dir.to_path_buf();
+        move |req, _| {
+            let full = req.full_joined();
+            crate::test_support::append_log_line(&dir.join("args.log"), &full);
+            if full.contains("--stdin") || full.contains("--instructions-stdin") {
+                crate::test_support::append_log_bytes(
+                    &dir.join("stdin.log"),
+                    req.stdin.unwrap_or_default(),
+                );
+            } else if full.contains("--spec-stdin") {
+                std::fs::write(dir.join("spec.json"), req.stdin.unwrap_or_default())
+                    .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+            }
+            let words = req.words();
+            let first = words.first().map(|w| w.as_ref()).unwrap_or("");
+            let second = words.get(1).map(|w| w.as_ref()).unwrap_or("");
+            match (first, second) {
+                ("providers", "list") => {
+                    let path = dir.join("providers.json");
+                    if path.exists() {
+                        let bytes = std::fs::read(path).unwrap_or_default();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    } else {
+                        Ok(serde_json::json!({
+                            "providers": [{
+                                "id": "agent-a",
+                                "name": "Synthetic Agent",
+                                "purpose": "llm",
+                                "runtime": "agent-cli",
+                                "enabled": true,
+                                "consented": true,
+                                "provider_confirmation": "synthetic-agent-grant"
+                            }]
+                        }))
+                    }
+                }
+                ("providers", "models") => Ok(serde_json::json!({
+                    "provider": "agent-a",
+                    "source": "none",
+                    "models": []
+                })),
+                ("export", _) => {
+                    if dir.join("export-failure").exists() {
+                        Err(crate::jobs::CliError::answered(
+                            "library_busy",
+                            "library busy",
+                        ))
+                    } else {
+                        Ok(serde_json::json!({}))
+                    }
+                }
+                ("templates", "edit") => {
+                    if dir.join("template-changed").exists() {
+                        return Err(crate::jobs::CliError::answered(
+                            "template_changed",
+                            "changed",
+                        ));
+                    }
+                    let path = dir.join("edit-reply.json");
+                    if path.exists() {
+                        let bytes = std::fs::read(path).unwrap_or_default();
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    } else {
+                        Ok(serde_json::json!({}))
+                    }
+                }
+                _ => Ok(serde_json::json!({})),
+            }
+        }
     }
 
     pub(crate) fn log(dir: &Path, name: &str) -> String {

@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use syn::visit::{self, Visit};
 
@@ -377,57 +378,72 @@ impl<'ast> Visit<'ast> for Scan {
 }
 
 /// The app's sources relative to `src/`.
-fn all_sources() -> Vec<(String, String)> {
-    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                found.push(path);
+pub(super) fn all_sources() -> &'static [(String, String)] {
+    static ALL: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    found.push(path);
+                }
             }
         }
-    }
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect(&src, &mut files);
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix(&src)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            (name, std::fs::read_to_string(&path).unwrap())
-        })
-        .collect()
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect(&src, &mut files);
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .strip_prefix(&src)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                (name, std::fs::read_to_string(&path).unwrap())
+            })
+            .collect()
+    })
 }
 
 /// Shipping sources: test-only files left out; test items are skipped by
 /// the visitor.
-pub(super) fn shipping() -> Vec<(String, String)> {
-    all_sources()
-        .into_iter()
-        .filter(|(name, _)| {
-            !name.ends_with("_tests.rs")
-                && !name.ends_with("/tests.rs")
-                && name != "test_support.rs"
-                && name != "ui/scroll_regions.rs"
-                && name != "ui/tab_stop_rules.rs"
-                && name != "ui/transient_editors.rs"
-                && name != "ui/kit/focus_harness.rs"
-                && name != "ui/kit/redesign_tests.rs"
-        })
-        .collect()
+pub(super) fn shipping() -> &'static [(String, String)] {
+    static SHIPPING: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    SHIPPING.get_or_init(|| {
+        all_sources()
+            .iter()
+            .filter(|(name, _)| {
+                !name.ends_with("_tests.rs")
+                    && !name.ends_with("/tests.rs")
+                    && name != "test_support.rs"
+                    && name != "ui/scroll_regions.rs"
+                    && name != "ui/tab_stop_rules.rs"
+                    && name != "ui/transient_editors.rs"
+                    && name != "ui/kit/focus_harness.rs"
+                    && name != "ui/kit/redesign_tests.rs"
+            })
+            .cloned()
+            .collect()
+    })
 }
 
-fn scan(name: &str, source: &str) -> Scan {
-    let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let mut scan = Scan::default();
-    scan.visit_file(&file);
-    scan
+fn scans() -> &'static [(String, Scan)] {
+    static SCANS: OnceLock<Vec<(String, Scan)>> = OnceLock::new();
+    SCANS.get_or_init(|| {
+        shipping()
+            .iter()
+            .map(|(name, source)| {
+                let file = syn::parse_file(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut scan = Scan::default();
+                scan.visit_file(&file);
+                (name.clone(), scan)
+            })
+            .collect()
+    })
 }
 
 /// The text of `fn name`'s body in `source`, skipping braces in literals.
@@ -466,15 +482,14 @@ fn fn_body<'a>(source: &'a str, name: &str) -> Option<&'a str> {
 #[test]
 fn nothing_scrolls_outside_the_kit() {
     let mut findings = Vec::new();
-    for (name, source) in shipping() {
+    for (name, scan) in scans() {
         if name == "ui/kit/focus_scroll.rs" {
             continue;
         }
-        let scan = scan(&name, &source);
-        for (function, call) in scan.raw {
+        for (function, call) in &scan.raw {
             findings.push(format!("{name}::{function}: {call}"));
         }
-        for import in scan.raw_imports {
+        for import in &scan.raw_imports {
             findings.push(format!("{name}: use {import}"));
         }
     }
@@ -489,8 +504,8 @@ fn nothing_scrolls_outside_the_kit() {
 #[test]
 fn dialogs_scroll_their_body_in_the_kit() {
     let mut findings = Vec::new();
-    for (name, source) in shipping() {
-        for function in scan(&name, &source).dialog_children {
+    for (name, scan) in scans() {
+        for function in &scan.dialog_children {
             findings.push(format!("{name}::{function}"));
         }
     }
@@ -505,11 +520,11 @@ fn dialogs_scroll_their_body_in_the_kit() {
 #[test]
 fn native_focusable_components_are_reveal_targets() {
     let mut findings = Vec::new();
-    for (name, source) in shipping() {
+    for (name, scan) in scans() {
         if name.starts_with("ui/kit") {
             continue;
         }
-        for (function, (natives, wrapped)) in scan(&name, &source).natives {
+        for (function, (natives, wrapped)) in &scan.natives {
             if !natives.is_empty() && !wrapped {
                 findings.push(format!("{name}::{function}: {}", natives.join(", ")));
             }
@@ -529,19 +544,18 @@ fn every_scroll_area_has_a_tab_through_test() {
     // commands are not Tab stops: its keys move through them and bring
     // them into view (kit_menu_keys_reveal_the_commands_a_long_menu_scrolls_to).
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (name, source) in shipping() {
+    for (name, scan) in scans() {
         if matches!(
             name.as_str(),
             "ui/kit/focus_scroll.rs" | "ui/kit/layers.rs" | "ui/kit/menu.rs"
         ) {
             continue;
         }
-        let scan = scan(&name, &source);
-        for (function, _) in scan.areas {
-            *found.entry((name.clone(), function)).or_default() += 1;
+        for (function, _) in &scan.areas {
+            *found.entry((name.clone(), function.clone())).or_default() += 1;
         }
-        for function in scan.popovers {
-            *found.entry((name.clone(), function)).or_default() += 1;
+        for function in &scan.popovers {
+            *found.entry((name.clone(), function.clone())).or_default() += 1;
         }
     }
     let mut listed: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -627,12 +641,11 @@ fn text_only_areas_are_named_keyboard_scrollable_regions() {
             ));
         }
     }
-    for (file, source) in &sources {
+    for (file, scan) in scans() {
         // The kit builds dialog text bodies for their call sites.
         if matches!(file.as_str(), "ui/kit/focus_scroll.rs" | "ui/kit/layers.rs") {
             continue;
         }
-        let scan = scan(file, source);
         for function in &scan.functions_with_text_regions {
             if !named.contains(&(file.as_str(), function.as_str())) {
                 findings.push(format!(
@@ -651,11 +664,11 @@ fn text_only_areas_are_named_keyboard_scrollable_regions() {
 #[test]
 fn list_states_lay_out_past_their_viewport() {
     let mut findings = Vec::new();
-    for (name, source) in shipping() {
+    for (name, scan) in scans() {
         if name == "ui/kit/focus_scroll.rs" {
             continue;
         }
-        for function in scan(&name, &source).list_states {
+        for function in &scan.list_states {
             findings.push(format!("{name}::{function}"));
         }
     }
@@ -673,8 +686,7 @@ fn list_states_lay_out_past_their_viewport() {
 #[test]
 fn toolkit_popover_content_is_a_kit_layer() {
     let mut findings = Vec::new();
-    for (name, source) in shipping() {
-        let scan = scan(&name, &source);
+    for (name, scan) in scans() {
         for function in &scan.toolkit_popovers {
             if !scan.layers.contains(function) {
                 findings.push(format!("{name}::{function}"));

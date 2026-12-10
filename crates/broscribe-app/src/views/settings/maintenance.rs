@@ -2328,7 +2328,7 @@ mod tests {
 
     #[gpui::test]
     fn maintenance_refreshes_retention_before_running(cx: &mut gpui::TestAppContext) {
-        use crate::test_support::{ps_path, write_cli};
+        use super::super::tests::TestCli;
         use crate::ui::a11y_tree::draw_and_read;
         use crate::ui::kit::dialog_gate::{click, draw};
 
@@ -2347,19 +2347,21 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let reply = dir.path().join("preview.json");
             let log = dir.path().join("commands");
-            let cli = write_cli(
-                &dir.path().join("maintenance"),
-                &format!(
-                    "printf '%s\n' \"$*\" >> '{}'; case \"$*\" in *--dry-run*) cat '{}' ;; *) echo '{{}}' ;; esac",
-                    log.display(),
-                    reply.display(),
-                ),
-                &format!(
-                    "fx_log_args {}; if($all -clike '*--dry-run*'){{fx_print ([IO.File]::ReadAllText({}))}}else{{fx_echo '{{}}'}}",
-                    ps_path(&log),
-                    ps_path(&reply),
-                ),
-            );
+            let cli = TestCli::fake({
+                let log = log.clone();
+                let reply = reply.clone();
+                move |req, _| {
+                    let full = req.full_joined();
+                    crate::test_support::append_log_line(&log, &full);
+                    if full.contains("--dry-run") {
+                        let bytes = std::fs::read(&reply)
+                            .map_err(|e| crate::jobs::CliError::new("io", e.to_string()))?;
+                        crate::test_support::cli_result_raw(0, &bytes)
+                    } else {
+                        Ok(json!({}))
+                    }
+                }
+            });
             let write_preview = |policy, recordings| {
                 let retention = json!({
                     "dry_run": true, "policy": policy, "recordings": recordings, "bytes": 42,
@@ -2483,7 +2485,7 @@ mod tests {
 
     #[gpui::test]
     fn r51_bulk_maintenance_shows_retention_receipts(cx: &mut gpui::TestAppContext) {
-        use crate::test_support::{ps_str, write_cli};
+        use super::super::tests::TestCli;
 
         for request in [Request::Summarise, Request::Recheck] {
             let dir = tempfile::tempdir().unwrap();
@@ -2495,12 +2497,8 @@ mod tests {
                     "due_dates_updated": 0, "kept_for_live_jobs": 0, "unreadable": 0,
                     "interruption": {"reason": "progress_write_failed", "untouched_targets": ["recording:m-000002"]}
                 },
-            }).to_string();
-            let cli = write_cli(
-                &dir.path().join("maintenance"),
-                &format!("echo '{reply}'"),
-                &format!("fx_echo {}", ps_str(&reply)),
-            );
+            });
+            let cli = TestCli::fake(move |_, _| Ok(reply.clone()));
             let (state, view, visual) = super::super::tests::settings_root_window_with(
                 cx,
                 dir.path(),
@@ -2530,7 +2528,7 @@ mod tests {
 
     #[gpui::test]
     fn confirmed_maintenance_leaves_feedback_if_its_pane_changes(cx: &mut gpui::TestAppContext) {
-        use crate::test_support::{ps_path, write_cli};
+        use super::super::tests::TestCli;
 
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("commands");
@@ -2538,21 +2536,19 @@ mod tests {
             "dry_run": true, "meetings": 3, "summary_providers": ["Example Summary"],
             "provider_confirmation": "summary-approved", "preview_confirmation": "unchanged",
         });
-        let reply = dir.path().join("preview.json");
-        std::fs::write(&reply, answer.to_string()).unwrap();
-        let cli = write_cli(
-            &dir.path().join("maintenance"),
-            &format!(
-                r#"case "$*" in *enrich*) printf '%s\n' "$*" >> '{}'; cat '{}' ;; *) echo '{{}}' ;; esac"#,
-                log.display(),
-                reply.display(),
-            ),
-            &format!(
-                "if($all -clike '*enrich*'){{fx_log_args {}; fx_print ([IO.File]::ReadAllText({}))}}else{{fx_echo '{{}}'}}",
-                ps_path(&log),
-                ps_path(&reply),
-            ),
-        );
+        let cli = TestCli::fake({
+            let log = log.clone();
+            let answer = answer.clone();
+            move |req, _| {
+                let full = req.full_joined();
+                if full.contains("enrich") {
+                    crate::test_support::append_log_line(&log, &full);
+                    Ok(answer.clone())
+                } else {
+                    Ok(json!({}))
+                }
+            }
+        });
         let (_, view, visual) =
             super::super::tests::settings_root_window_with(cx, dir.path(), Config::default(), cli);
         visual.simulate_resize(gpui::size(px(960.), px(1300.)));

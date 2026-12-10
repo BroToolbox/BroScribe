@@ -272,15 +272,22 @@ class Validation(unittest.TestCase):
         self.check_refused(lambda f: (f / "extra.png").write_bytes(solid(1)), "unexpected artifact files")
         self.check_refused(lambda f: (f / "meeting.png").unlink(), "unexpected artifact files")
 
-        def symlink(folder):
-            (folder / "meeting.png").unlink()
-            (folder / "meeting.png").symlink_to(folder / "library.png")
-        self.check_refused(symlink, "not a regular file")
-
         def huge(folder):
             with (folder / "library.png").open("ab") as file:
                 file.truncate(shots.MAX_IMAGE_BYTES + 1)
         self.check_refused(huge, "larger than")
+
+        def symlink(folder):
+            (folder / "meeting.png").unlink()
+            try:
+                (folder / "meeting.png").symlink_to(folder / "library.png")
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314 or (
+                    os.name != "posix" and isinstance(error, PermissionError)
+                ):
+                    self.skipTest(f"symlinks unavailable: {error}")
+                raise
+        self.check_refused(symlink, "not a regular file")
 
     def test_manifest_must_match_commit_and_recomputed_hashes(self):
         def manifest(change):
@@ -484,6 +491,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("screenshots-diagnostics", self.jobs["comment"])
         self.assertNotIn("screenshots-diagnostics", self.jobs["publish"])
 
+    @unittest.skipUnless(shutil.which("sed"), "sed is required")
     def test_build_script_extracts_image_and_packages_from_docker_linux_test(self):
         script = REPO / "scripts/docker-linux-test.sh"
         build = (HARNESS / "build.sh").read_text(encoding="utf-8")
@@ -496,7 +504,10 @@ class Workflow(unittest.TestCase):
             self.assertIn(needed, packages)
 
 
-@unittest.skipUnless(shutil.which("git"), "git is required")
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash") and shutil.which("git"),
+    "POSIX bash and git are required",
+)
 class PublishStep(unittest.TestCase):
     """Run the publish step's script against a local bare repository."""
 
@@ -790,7 +801,10 @@ class PrComment(unittest.TestCase):
                 shots.pr_comment(same, None, commit=COMMIT, run_url="https://example.invalid/run", artifact_url=bad_url)
 
 
-@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "git and bash are required")
+@unittest.skipUnless(
+    os.name == "posix" and shutil.which("bash") and shutil.which("git"),
+    "POSIX bash and git are required",
+)
 class CommentStep(unittest.TestCase):
     """Run the PR comment step's script against a local bare repository and stub gh CLI."""
 

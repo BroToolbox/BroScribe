@@ -1557,6 +1557,12 @@ pub(crate) mod fixtures {
     /// People plus one done meeting with three speakers waiting for review:
     /// 1 unnamed, 2 suggested as José, 3 unnamed. Indexed.
     pub fn seed(lib: &Library) -> Synthetic {
+        seed_with(lib, |_, _| {})
+    }
+
+    /// Like [`seed`], applying `edit` to the synthetic meeting before the
+    /// single [`broscribe_core::index::Index::rebuild`].
+    pub fn seed_with(lib: &Library, edit: impl FnOnce(&mut Meeting, &Synthetic)) -> Synthetic {
         let person = |name: &str, emails: &[&str]| {
             let mut p = Person::new(PersonId::random(), name);
             p.emails = emails.iter().map(|e| (*e).to_owned()).collect();
@@ -1600,6 +1606,15 @@ pub(crate) mod fixtures {
                 words: Vec::new(),
             })
             .collect();
+        let synthetic = Synthetic {
+            ana: ana.id.clone(),
+            ana_other: ana_other.id.clone(),
+            jose: jose.id.clone(),
+            me: me.id.clone(),
+            placeholder: placeholder.id.clone(),
+            meeting: m.id.clone(),
+        };
+        edit(&mut m, &synthetic);
         lib.write(|tx| {
             for p in [&ana, &ana_other, &jose, &me, &placeholder] {
                 tx.save_person(p)?;
@@ -1610,14 +1625,7 @@ pub(crate) mod fixtures {
             Ok(())
         })
         .unwrap();
-        Synthetic {
-            ana: ana.id,
-            ana_other: ana_other.id,
-            jose: jose.id,
-            me: me.id,
-            placeholder: placeholder.id,
-            meeting: m.id,
-        }
+        synthetic
     }
 
     pub fn state(cx: &mut TestAppContext, dir: &Path) -> (Entity<AppState>, Library, Synthetic) {
@@ -1648,6 +1656,42 @@ pub(crate) mod fixtures {
         state.update(cx, |s, cx| s.set_local_jobs_allowed(false, cx));
         cx.update(gpui::init);
         (state, lib, synthetic)
+    }
+
+    /// [`state`] whose one-shot commands run an in-process fake CLI handler,
+    /// applying `edit` to the seeded meeting before building the index once.
+    pub fn state_with_fake_cli_and_edit(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        edit: impl FnOnce(&mut Meeting, &Synthetic),
+        handler: impl crate::test_support::FakeCliFn,
+    ) -> (Entity<AppState>, Library, Synthetic) {
+        let library = Library::open(dir.join("lib")).unwrap();
+        let synthetic = seed_with(&library, edit);
+        let lib = library.clone();
+        let state = cx.new(|cx| {
+            AppState::new(
+                crate::test_support::app_init_fake(
+                    resolve_paths(&FakePaths::new(dir)).unwrap(),
+                    Default::default(),
+                    library,
+                    handler,
+                ),
+                cx,
+            )
+        });
+        state.update(cx, |s, cx| s.set_local_jobs_allowed(false, cx));
+        cx.update(gpui::init);
+        (state, lib, synthetic)
+    }
+
+    /// [`state`] whose one-shot commands run an in-process fake CLI handler.
+    pub fn state_with_fake_cli(
+        cx: &mut TestAppContext,
+        dir: &Path,
+        handler: impl crate::test_support::FakeCliFn,
+    ) -> (Entity<AppState>, Library, Synthetic) {
+        state_with_fake_cli_and_edit(cx, dir, |_, _| {}, handler)
     }
 
     /// Registered people on disk.

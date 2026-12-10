@@ -1396,7 +1396,7 @@ mod tests {
 
     use super::*;
     use crate::views::person_picker::fixtures;
-    use crate::views::template_catalog::test_support::{log, synthetic_cli};
+    use crate::views::template_catalog::test_support::{fake_cli, log};
     #[test]
     fn helpers_build_stdin_args_and_free_ids() {
         let stdin: serde_json::Value =
@@ -1433,7 +1433,7 @@ mod tests {
         use crate::ui::kit::dialog_gate::{Expected, cancel_both_ways, click, draw};
 
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -1515,7 +1515,7 @@ mod tests {
     ) {
         use crate::ui::kit::dialog_gate::{click, draw};
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = state.read_with(cx, |state, _| state.paths().data_dir.clone());
         templates::save_user(&data_dir, "bant", "Acorn recap", "", "List the risks.").unwrap();
         cx.update(crate::ui::theme::init);
@@ -1562,7 +1562,7 @@ mod tests {
     #[gpui::test]
     fn settings_editors_write_through_the_cli_with_stdin(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -1678,7 +1678,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = crate::ui::kit::root_window(cx, 960., 640., |_, cx| {
             cx.new(|cx| TemplatesSettings::new(state, cx))
         });
@@ -1715,7 +1715,7 @@ mod tests {
     #[gpui::test]
     fn mounted_template_editor_reveals_tab_targets_in_both_directions(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = crate::ui::kit::root_window(cx, 960., 640., |_, cx| {
             cx.new(|cx| TemplatesSettings::new(state, cx))
         });
@@ -1747,7 +1747,7 @@ mod tests {
     #[gpui::test]
     fn template_editor_fields_fit_at_largest(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let (view, visual) = kit::root_window(cx, 1440., 900., |_, cx| {
             cx.new(|cx| TemplatesSettings::new(state, cx))
         });
@@ -1781,7 +1781,7 @@ mod tests {
     ) {
         use crate::ui::kit::dialog_gate::draw;
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         cx.update(crate::ui::theme::init);
         let mut view = None;
         let window = cx.add_window(|window, cx| {
@@ -1845,7 +1845,7 @@ mod tests {
     #[gpui::test]
     fn template_automatic_checkbox_explains_missing_summary_prerequisites(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, _, _) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (state, _, _) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let window = cx.add_window({
             let state = state.clone();
             move |_, cx| TemplatesSettings::new(state, cx)
@@ -1930,7 +1930,7 @@ mod tests {
         use crate::ui::spoken_log::{self, assert_distinct, node};
 
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -2116,7 +2116,7 @@ mod tests {
     #[gpui::test]
     fn an_outside_change_is_a_conflict_that_keeps_the_draft(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -2189,7 +2189,7 @@ mod tests {
     #[gpui::test]
     fn a_late_save_never_closes_or_fills_a_newer_editor(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,
@@ -2232,7 +2232,7 @@ mod tests {
     #[gpui::test]
     fn text_typed_during_its_save_stays_against_the_saved_version(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (app, _lib, _s) = fixtures::state_with_cli(cx, dir.path(), synthetic_cli(dir.path()));
+        let (app, _lib, _s) = fixtures::state_with_fake_cli(cx, dir.path(), fake_cli(dir.path()));
         let data_dir = app.read_with(cx, |st, _| st.paths().data_dir.clone());
         templates::save_user(
             &data_dir,

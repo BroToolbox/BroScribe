@@ -645,21 +645,28 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn sandbox_modes_and_cleanup() {
-        use std::os::unix::fs::PermissionsExt;
         let sb = Sandbox::new().unwrap();
         let dir = sb.path().to_path_buf();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         let f = sb.write_private("p.txt", b"x").unwrap();
-        assert_eq!(
-            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(f.is_file());
         assert!(
             sb.write_private("p.txt", b"y").is_err(),
             "never reuses a file"
@@ -758,7 +765,7 @@ mod tests {
                     }
                     // Give a prematurely launched command time to reach its
                     // first instruction while the library writer is held.
-                    let deadline = Instant::now() + Duration::from_millis(500);
+                    let deadline = Instant::now() + Duration::from_millis(150);
                     while !marker.exists() && Instant::now() < deadline {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -831,13 +838,13 @@ mod tests {
                 cwd: sb.path(),
                 env: &env,
                 stdin,
-                timeout: Duration::from_millis(if cancelled { 30_000 } else { 300 }),
+                timeout: Duration::from_millis(if cancelled { 30_000 } else { 100 }),
             };
             let started = Instant::now();
             let err = std::thread::scope(|s| {
                 if cancelled {
                     s.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(200));
+                        std::thread::sleep(Duration::from_millis(50));
                         cancel.store(true, Ordering::Release);
                     });
                 }
@@ -921,14 +928,21 @@ mod tests {
         tree.fail_attach.store(true, Ordering::SeqCst);
         let sb = Sandbox::new().unwrap();
         let marker = sb.path().join("late");
-        let args = sh(&format!("sleep 1; echo late > '{}'", marker.display()));
+        // Block on piped stdin until EOF: `run()` holds the write-end open
+        // while attaching the tree and must kill+reap the child before dropping
+        // the pipe. If it failed to kill the child, dropping stdin would send
+        // immediate EOF and let the child write `marker`.
+        let args = sh(&format!(
+            "read -r _ || true; echo late > '{}'",
+            marker.display()
+        ));
         let err = run(
             &RunSpec {
                 program: Path::new("/bin/sh"),
                 args: &args,
                 cwd: sb.path(),
                 env: &path_only(),
-                stdin: None,
+                stdin: Some(b"hold"),
                 timeout: Duration::from_secs(10),
             },
             &execution,
@@ -937,7 +951,7 @@ mod tests {
         .expect("an uncontained child is refused");
         assert_eq!(err.code(), "internal", "{err}");
         assert_eq!(counts(&tree), (1, 0, 0));
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(150));
         assert!(!marker.exists(), "the uncontained child kept running");
     }
 }

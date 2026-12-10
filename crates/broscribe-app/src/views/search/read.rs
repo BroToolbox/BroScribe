@@ -340,15 +340,9 @@ mod tests {
     fn an_empty_search_requires_a_current_index() {
         let dir = tempfile::tempdir().unwrap();
         let library = Library::open(dir.path().join("library")).unwrap();
-        let cli = crate::test_support::write_cli(
-            &dir.path().join("fixture"),
-            r#"cat >/dev/null; printf '%s' '{"mode":"keyword","results":[]}'"#,
-            &format!(
-                "fx_drain_stdin;fx_print {}",
-                crate::test_support::ps_str(r#"{"mode":"keyword","results":[]}"#)
-            ),
-        );
-        let cli = crate::test_support::runner(cli, library.root().into());
+        let cli = crate::test_support::fake_runner(library.root().into(), |_, _| {
+            Ok(serde_json::json!({"mode": "keyword", "results": []}))
+        });
         let read = |cursors, replace| {
             Read {
                 query: "orbit".into(),

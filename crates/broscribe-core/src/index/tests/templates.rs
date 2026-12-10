@@ -144,20 +144,22 @@ fn version_4_and_5_indexes_migrate_to_current_in_place() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn read_only_version_5_index_answers_template_search_with_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let (_tmp, lib) = setup();
     with_template(&lib);
     rebuild(&lib);
     downgrade_to_v5(&lib);
     let db = Index::path(lib.root());
-    let mode = |m| fs::set_permissions(&db, fs::Permissions::from_mode(m)).unwrap();
-    mode(0o444);
+    let set_ro = |path: &Path, ro: bool| {
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(ro);
+        fs::set_permissions(path, perms).unwrap();
+    };
+    set_ro(&db, true);
     if fs::OpenOptions::new().write(true).open(&db).is_ok() {
         // Running as root: file modes do not stop writes.
-        mode(0o644);
+        set_ro(&db, false);
         return;
     }
     let idx = reader(&lib);
@@ -168,11 +170,11 @@ fn read_only_version_5_index_answers_template_search_with_nothing() {
     assert!(idx.resolved_models("fake").unwrap().is_empty());
     assert_eq!(idx.search_meetings(&text("roadmap")).unwrap().len(), 1);
     drop(idx);
-    mode(0o644);
+    set_ro(&db, false);
     for suffix in ["-wal", "-shm"] {
         let side = PathBuf::from(format!("{}{suffix}", db.display()));
         if side.exists() {
-            fs::set_permissions(&side, fs::Permissions::from_mode(0o644)).unwrap();
+            set_ro(&side, false);
         }
     }
     assert_eq!(meta_value(&lib, "schema_version"), "5");

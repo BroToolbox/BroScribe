@@ -51,6 +51,19 @@ pub(crate) fn app_init(
     crate::state::AppStateInit::new(paths, config, library, cli, admission).unwrap()
 }
 
+/// [`app_init`] backed by an in-process [`crate::jobs::CliRunner`] fake handler.
+pub(crate) fn app_init_fake(
+    paths: broscribe_platform::ResolvedPaths,
+    config: broscribe_core::config::Config,
+    library: broscribe_core::Library,
+    handler: impl FakeCliFn,
+) -> crate::state::AppStateInit {
+    let cli = paths.data_dir.join("fake-cli");
+    let mut init = app_init(paths, config, library, cli);
+    init.cli = init.cli.with_fake(handler);
+    init
+}
+
 /// Enter Meetings explicitly in fixtures that exercise that route.
 pub(crate) fn open_meetings(
     state: &gpui::Entity<crate::state::AppState>,
@@ -71,6 +84,51 @@ pub(crate) fn runner(cli: PathBuf, library: PathBuf) -> crate::jobs::CliRunner {
             .unwrap(),
     );
     crate::jobs::CliRunner::new(cli, library, &paths, admission).unwrap()
+}
+
+/// A [`crate::jobs::CliRunner`] backed by an in-process fake handler.
+pub(crate) fn fake_runner(library: PathBuf, handler: impl FakeCliFn) -> crate::jobs::CliRunner {
+    runner(library.join("fake-cli"), library).with_fake(handler)
+}
+
+pub(crate) use crate::jobs::{FakeCliFn, cli_result_json, cli_result_raw};
+
+fn is_teardown_io_error(path: &Path, err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+        || path.parent().is_some_and(|parent| {
+            matches!(
+                std::fs::metadata(parent),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+}
+
+/// Append `line` + `\n` to a test log file; see [`append_log_bytes`].
+pub(crate) fn append_log_line(path: &Path, line: &str) {
+    append_log_bytes(path, line.as_bytes());
+}
+
+/// Append raw `bytes` + `\n` to a test log file, ignoring `NotFound` (or a
+/// removed parent directory) when the owning test's `TempDir` has already
+/// been dropped while a detached task finished. Genuine write/permission
+/// errors while the fixture directory still exists panic immediately.
+pub(crate) fn append_log_bytes(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut f = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if is_teardown_io_error(path, &err) => return,
+        Err(err) => panic!("failed to open test log {}: {err}", path.display()),
+    };
+    if let Err(err) = f.write_all(bytes).and_then(|()| f.write_all(b"\n")) {
+        if is_teardown_io_error(path, &err) {
+            return;
+        }
+        panic!("failed to write test log {}: {err}", path.display());
+    }
 }
 /// The file a fixture written at `stem` is run from: `stem` on Unix,
 /// `stem.cmd` on Windows (Windows runs a script by its extension).

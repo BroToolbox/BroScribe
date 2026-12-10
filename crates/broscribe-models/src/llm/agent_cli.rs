@@ -390,17 +390,13 @@ impl LlmProvider for AgentCliProvider {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use serde_json::json;
 
     use super::*;
     use crate::llm::detect::Availability;
     use crate::llm::registry::ProviderRegistry;
-
-    const SECRET: &str = "Zebulon said the launch moves to Thursday";
 
     fn consented() -> ProviderConfig {
         ProviderConfig {
@@ -414,294 +410,43 @@ mod tests {
         crate::execution::test_context().1
     }
 
-    fn schema() -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["summary"],
-            "properties": {"summary": {"type": "string"}}
-        })
-    }
-
-    /// A fake CLI in `dir/bin/<name>`: prints its help for `--help`, records
-    /// argv, env and stdin under `dir/log`, then runs `body`.
-    fn fake_cli(dir: &Path, name: &str, help: &str, body: &str) -> SearchPaths {
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(dir.join("log")).unwrap();
-        let log = dir.join("log");
-        let script = format!(
-            "#!/bin/sh\n\
-             case \"$1\" in --version) echo '{name} 9.9.9'; exit 0;; esac\n\
-             for a in \"$@\"; do case \"$a\" in --help) cat <<'EOF'\n{help}\nEOF\n exit 0;; esac; done\n\
-             printf '%s\\n' \"$@\" > {log}/argv\n\
-             env > {log}/env\n\
-             pwd > {log}/cwd\n\
-             cat > {log}/stdin\n\
-             {body}\n",
-            log = log.display()
-        );
-        let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()])
-    }
-
-    fn entry(text: &str) -> ProviderEntry {
-        ProviderRegistry::parse(text, "test")
-            .unwrap()
-            .providers
-            .remove(0)
-    }
-
-    const STDIN_ENTRY: &str = r#"
-[[provider]]
-id = "fake-cli"
-name = "Fake"
-vendor = "Nobody"
-runtime = "agent-cli"
-binary = "fakecli"
-prompt_transport = "stdin"
-output_keys = ["structured_output", "result"]
-error_flag_key = "is_error"
-model_args = ["--model", "{model}"]
-args = [
-  { flag = "-p", need = "required" },
-  { flag = "--json-schema", values = ["{schema}"], need = "required" },
-  { flag = "--tools", values = [""], need = "safety" },
-  { flag = "--fancy", need = "optional" },
-]
-"#;
-    const STDIN_HELP: &str = "  -p, --print\n  --json-schema <s>\n  --tools <t>\n  --model <m>";
-
-    #[test]
-    fn transcript_never_in_argv_stdin_transport() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"type":"result","is_error":false,"structured_output":{"summary":"ok"}}'"#,
-        );
-        let e = entry(STDIN_ENTRY);
-        let mut cfg = consented();
-        cfg.model = Some("m1".into());
-        let p = AgentCliProvider::new(&e, &cfg, &search, None, &ctx()).unwrap();
-        assert_eq!(p.detection().status, Availability::Degraded);
-        assert_eq!(p.detection().not_applied, vec!["--fancy"]);
-        let prompt = format!("<transcript>\n[00:00:01] S1: {SECRET}\n</transcript>");
-        let out = p
-            .complete_json(&prompt, &schema(), Duration::from_secs(20))
-            .unwrap();
-        assert_eq!(out.value, json!({"summary": "ok"}));
-        assert_eq!(out.reported_model, None, "no reported_model source");
-
-        let log = tmp.path().join("log");
-        let argv = std::fs::read_to_string(log.join("argv")).unwrap();
-        assert!(!argv.contains("Zebulon"), "transcript leaked into argv");
-        assert!(
-            argv.contains("--tools\n\n"),
-            "empty tools value passed: {argv:?}"
-        );
-        assert!(argv.contains("--model\nm1\n"));
-        assert!(!argv.contains("--fancy"));
-        assert_eq!(std::fs::read_to_string(log.join("stdin")).unwrap(), prompt);
-        // cwd was a fresh private temp dir, removed afterwards.
-        let cwd = std::fs::read_to_string(log.join("cwd")).unwrap();
-        assert!(cwd.contains("broscribe-llm-"), "{cwd}");
-        assert!(!Path::new(cwd.trim()).exists());
-    }
-
-    #[test]
-    fn env_is_allow_listed_for_the_child() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"result":"{\"summary\":\"ok\"}"}'"#,
-        );
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
-            .unwrap();
-        p.complete_json("hi", &schema(), Duration::from_secs(20))
-            .unwrap();
-        let env = std::fs::read_to_string(tmp.path().join("log/env")).unwrap();
-        for line in env.lines() {
-            let name = line.split('=').next().unwrap();
-            assert!(
-                crate::llm::process::ENV_ALLOW.contains(&name)
-                    || name.starts_with("XDG_")
-                    // set by /bin/sh itself
-                    || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
-                "{name} passed to the child"
-            );
-        }
-    }
-
-    #[test]
-    fn file_transport_uses_private_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let e = entry(
-            r#"
-[[provider]]
-id = "fake-cli"
-name = "Fake"
-vendor = "Nobody"
-runtime = "agent-cli"
-binary = "fakecli"
-prompt_transport = "file"
-output = "file"
-args = [
-  { flag = "--prompt-file", values = ["{prompt_file}"], need = "required" },
-  { flag = "-o", values = ["{output_file}"], need = "required" },
-  { flag = "--no-tools", need = "safety" },
-]
-"#,
-        );
-        // Records the prompt file's mode and contents, writes the reply file.
-        let body = r#"
-pf=""; of=""
-while [ $# -gt 0 ]; do case "$1" in --prompt-file) pf="$2"; shift;; -o) of="$2"; shift;; esac; shift; done
-ls -l "$pf" | cut -c1-10 > LOGDIR/mode
-cp "$pf" LOGDIR/prompt
-printf '{"summary":"ok"}' > "$of"
-"#
-        .replace("LOGDIR", &tmp.path().join("log").display().to_string());
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            "  --prompt-file <f>\n  -o <f>\n  --no-tools",
-            &body,
-        );
-        let p = AgentCliProvider::new(&e, &consented(), &search, None, &ctx()).unwrap();
-        assert_eq!(p.detection().status, Availability::Ready);
-        let out = p
-            .complete_json(SECRET, &schema(), Duration::from_secs(20))
-            .unwrap();
-        assert_eq!(out.value, json!({"summary": "ok"}));
-        let log = tmp.path().join("log");
-        assert!(
-            !std::fs::read_to_string(log.join("argv"))
-                .unwrap()
-                .contains("Zebulon")
-        );
-        assert_eq!(std::fs::read_to_string(log.join("prompt")).unwrap(), SECRET);
-        assert_eq!(
-            std::fs::read_to_string(log.join("mode")).unwrap().trim(),
-            "-rw-------"
-        );
-        assert_eq!(std::fs::read_to_string(log.join("stdin")).unwrap(), "");
-    }
-
-    #[test]
-    fn missing_safety_flag_refuses() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(tmp.path(), "fakecli", "  -p\n  --json-schema <s>", "true");
-        let err = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
-            .unwrap_err();
-        assert!(err.to_string().contains("safety flag --tools"), "{err}");
-    }
-
-    #[test]
-    fn unverified_transport_refused_even_when_installed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(tmp.path(), "agy", "  --print\n  --sandbox", "true");
+    fn codex_detection(help_extra: &str) -> (ProviderEntry, Detection) {
         let reg = ProviderRegistry::builtin().unwrap();
-        let agy = reg.get("agy-cli").unwrap();
-        let x = ctx();
-        let d = detect(agy, &search, &x);
-        assert_eq!(d.status, Availability::Refused);
-        assert_eq!(d.version.as_deref(), Some("agy 9.9.9"));
-        let err = AgentCliProvider::new(agy, &consented(), &search, None, &x).unwrap_err();
-        assert!(err.to_string().contains("refused"), "{err}");
-        assert!(
-            !tmp.path().join("log/argv").exists(),
-            "never invoked with a prompt"
-        );
-    }
-
-    #[test]
-    fn consent_required() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "true");
-        let e = entry(STDIN_ENTRY);
-        let not_consented = ProviderConfig {
-            enabled: true,
-            ..ProviderConfig::default()
+        let codex = reg.get("codex-cli").unwrap().clone();
+        let help: String = codex
+            .args
+            .iter()
+            .map(|a| format!("  {} x\n", a.flag))
+            .chain([format!("  --disable <FEATURE>\n{help_extra}")])
+            .collect();
+        let mut d = Detection {
+            provider: codex.id.clone(),
+            path: Some("/usr/bin/true".into()),
+            version: None,
+            status: Availability::Ready,
+            reasons: vec![],
+            not_applied: vec![],
+            args: vec![],
+            model_args_supported: true,
+            disabled_features: vec![],
         };
-        assert!(AgentCliProvider::new(&e, &not_consented, &search, None, &ctx()).is_err());
-        let disabled = ProviderConfig {
-            enabled: false,
-            consented_at: Some(broscribe_core::schema::now()),
-            ..ProviderConfig::default()
-        };
-        assert!(AgentCliProvider::new(&e, &disabled, &search, None, &ctx()).is_err());
+        crate::llm::detect::apply_help(&codex, &help, &mut d);
+        (codex, d)
     }
 
-    #[test]
-    fn invalid_reply_and_failures_are_errors_without_content() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"structured_output":{"summary":"x","extra":"Zebulon"}}'"#,
-        );
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
-            .unwrap();
-        let err = p
-            .complete_json(SECRET, &schema(), Duration::from_secs(20))
-            .unwrap_err();
-        assert_eq!(err.code(), Error::Schema(String::new()).code());
-        assert!(!err.to_string().contains("Zebulon"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            &format!(
-                "echo \"bad input: $(cat {}/log/stdin)\" >&2; exit 3",
-                tmp.path().display()
-            ),
-        );
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
-            .unwrap();
-        let err = p
-            .complete_json(SECRET, &schema(), Duration::from_secs(20))
-            .unwrap_err();
-        assert!(!err.to_string().contains("Zebulon"), "{err}");
-
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"is_error":true,"result":"quota"}'"#,
-        );
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
-            .unwrap();
-        assert!(
-            p.complete_json("hi", &schema(), Duration::from_secs(20))
-                .is_err()
-        );
+    fn codex_with_help(help_extra: &str, model: &str) -> AgentCliProvider {
+        let (codex, d) = codex_detection(help_extra);
+        let mut cfg = consented();
+        cfg.model = Some(model.into());
+        AgentCliProvider::from_detection(&codex, &cfg, d, &SearchPaths::default(), None, &ctx())
+            .unwrap()
     }
 
-    #[test]
-    fn timeout_kills_the_cli() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "exec sleep 30");
-        let (tree, execution) = crate::execution::test_context();
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &execution)
-            .unwrap();
-        let probes = tree.kills();
-        let started = std::time::Instant::now();
-        let err = p
-            .complete_json("hi", &schema(), Duration::from_millis(700))
-            .unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(tree.kills(), probes + 1, "the call's tree was stopped");
+    fn header() -> StderrHeader {
+        StderrHeader {
+            separator: "--------".into(),
+            prefix: "model: ".into(),
+        }
     }
 
     #[test]
@@ -760,38 +505,6 @@ printf '{"summary":"ok"}' > "$of"
         assert_eq!(argv.last().unwrap(), "-");
     }
 
-    fn codex_detection(help_extra: &str) -> (ProviderEntry, Detection) {
-        let reg = ProviderRegistry::builtin().unwrap();
-        let codex = reg.get("codex-cli").unwrap().clone();
-        let help: String = codex
-            .args
-            .iter()
-            .map(|a| format!("  {} x\n", a.flag))
-            .chain([format!("  --disable <FEATURE>\n{help_extra}")])
-            .collect();
-        let mut d = Detection {
-            provider: codex.id.clone(),
-            path: Some("/usr/bin/true".into()),
-            version: None,
-            status: Availability::Ready,
-            reasons: vec![],
-            not_applied: vec![],
-            args: vec![],
-            model_args_supported: true,
-            disabled_features: vec![],
-        };
-        crate::llm::detect::apply_help(&codex, &help, &mut d);
-        (codex, d)
-    }
-
-    fn codex_with_help(help_extra: &str, model: &str) -> AgentCliProvider {
-        let (codex, d) = codex_detection(help_extra);
-        let mut cfg = consented();
-        cfg.model = Some(model.into());
-        AgentCliProvider::from_detection(&codex, &cfg, d, &SearchPaths::default(), None, &ctx())
-            .unwrap()
-    }
-
     #[test]
     fn chosen_model_needs_the_detected_flag() {
         let (codex, d) = codex_detection("");
@@ -832,42 +545,6 @@ printf '{"summary":"ok"}' > "$of"
         )
         .unwrap_err();
         assert_eq!(err.code(), "unsupported", "{err}");
-    }
-
-    #[test]
-    fn chosen_model_reaches_argv_only_through_model_args() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"structured_output":{"summary":"ok"}}'"#,
-        );
-        let mut cfg = consented();
-        cfg.model = Some("configured-m".into());
-        let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &cfg, &search, Some("chosen-m"), &ctx())
-            .unwrap();
-        assert_eq!(p.model(), Some("chosen-m"));
-        p.complete_json("hi", &schema(), Duration::from_secs(20))
-            .unwrap();
-        let argv = std::fs::read_to_string(tmp.path().join("log/argv")).unwrap();
-        let argv: Vec<&str> = argv.lines().collect();
-        let at: Vec<usize> = (0..argv.len())
-            .filter(|&i| argv[i].contains("chosen-m"))
-            .collect();
-        assert_eq!(at.len(), 1, "{argv:?}");
-        assert_eq!(argv[at[0] - 1], "--model", "{argv:?}");
-        assert!(!argv.iter().any(|a| a.contains("configured-m")), "{argv:?}");
-
-        // A CLI whose help lacks the model flag is refused before any call.
-        let tmp = tempfile::tempdir().unwrap();
-        let help = STDIN_HELP.replace("--model <m>", "");
-        let search = fake_cli(tmp.path(), "fakecli", &help, "true");
-        let err =
-            AgentCliProvider::new(&entry(STDIN_ENTRY), &cfg, &search, Some("chosen-m"), &ctx())
-                .unwrap_err();
-        assert_eq!(err.code(), "unsupported", "{err}");
-        assert!(!tmp.path().join("log/argv").exists());
     }
 
     #[test]
@@ -935,48 +612,6 @@ printf '{"summary":"ok"}' > "$of"
     }
 
     #[test]
-    fn oversize_reply_file_is_an_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let small = tmp.path().join("small.json");
-        std::fs::write(&small, r#"{"summary":"ok"}"#).unwrap();
-        assert_eq!(read_capped(&small).unwrap(), r#"{"summary":"ok"}"#);
-        let big = tmp.path().join("big.json");
-        let f = std::fs::File::create(&big).unwrap();
-        f.set_len(MAX_STDOUT as u64 + 1).unwrap();
-        let err = read_capped(&big).unwrap_err();
-        assert!(err.to_string().contains("larger than 32 MiB"), "{err}");
-
-        // Through a call: the CLI writes a sparse reply file over the cap.
-        let e = entry(
-            r#"
-[[provider]]
-id = "fake-cli"
-name = "Fake"
-vendor = "Nobody"
-runtime = "agent-cli"
-binary = "fakecli"
-prompt_transport = "stdin"
-output = "file"
-args = [
-  { flag = "-o", values = ["{output_file}"], need = "required" },
-  { flag = "--no-tools", need = "safety" },
-]
-"#,
-        );
-        let body = r#"
-of=""
-while [ $# -gt 0 ]; do case "$1" in -o) of="$2"; shift;; esac; shift; done
-dd if=/dev/zero of="$of" bs=1 count=1 seek=33554432 2>/dev/null
-"#;
-        let search = fake_cli(tmp.path(), "fakecli", "  -o <f>\n  --no-tools", body);
-        let p = AgentCliProvider::new(&e, &consented(), &search, None, &ctx()).unwrap();
-        let err = p
-            .complete_json("hi", &schema(), Duration::from_secs(20))
-            .unwrap_err();
-        assert!(err.to_string().contains("larger than 32 MiB"), "{err}");
-    }
-
-    #[test]
     fn json_object_source_needs_one_key_or_a_strict_maximum() {
         let get = |v: Value| reported_from_json(&v, "modelUsage", "outputTokens");
         assert_eq!(
@@ -1026,13 +661,6 @@ dd if=/dev/zero of="$of" bs=1 count=1 seek=33554432 2>/dev/null
         }
     }
 
-    fn header() -> StderrHeader {
-        StderrHeader {
-            separator: "--------".into(),
-            prefix: "model: ".into(),
-        }
-    }
-
     #[test]
     fn stderr_source_reads_only_between_the_first_two_separators() {
         let get = |s: &str| reported_from_stderr(s, &header());
@@ -1065,70 +693,452 @@ dd if=/dev/zero of="$of" bs=1 count=1 seek=33554432 2>/dev/null
         }
     }
 
-    #[test]
-    fn json_object_source_through_a_call() {
-        let tmp = tempfile::tempdir().unwrap();
-        let search = fake_cli(
-            tmp.path(),
-            "fakecli",
-            STDIN_HELP,
-            r#"echo '{"modelUsage":{"small-m":{"outputTokens":2},"big-m-5":{"outputTokens":40}},"structured_output":{"summary":"ok"}}'"#,
-        );
-        let text = STDIN_ENTRY.replace(
+    #[cfg(unix)]
+    mod unix {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        const SECRET: &str = "Zebulon said the launch moves to Thursday";
+
+        fn schema() -> Value {
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["summary"],
+                "properties": {"summary": {"type": "string"}}
+            })
+        }
+
+        /// A fake CLI in `dir/bin/<name>`: prints its help for `--help`, records
+        /// argv, env and stdin under `dir/log`, then runs `body`.
+        fn fake_cli(dir: &Path, name: &str, help: &str, body: &str) -> SearchPaths {
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(dir.join("log")).unwrap();
+            let log = dir.join("log");
+            let script = format!(
+                "#!/bin/sh\n\
+             case \"$1\" in --version) echo '{name} 9.9.9'; exit 0;; esac\n\
+             for a in \"$@\"; do case \"$a\" in --help) cat <<'EOF'\n{help}\nEOF\n exit 0;; esac; done\n\
+             printf '%s\\n' \"$@\" > {log}/argv\n\
+             env > {log}/env\n\
+             pwd > {log}/cwd\n\
+             cat > {log}/stdin\n\
+             {body}\n",
+                log = log.display()
+            );
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            SearchPaths::new(vec![bin, "/usr/bin".into(), "/bin".into()])
+        }
+
+        fn entry(text: &str) -> ProviderEntry {
+            ProviderRegistry::parse(text, "test")
+                .unwrap()
+                .providers
+                .remove(0)
+        }
+
+        const STDIN_ENTRY: &str = r#"
+[[provider]]
+id = "fake-cli"
+name = "Fake"
+vendor = "Nobody"
+runtime = "agent-cli"
+binary = "fakecli"
+prompt_transport = "stdin"
+output_keys = ["structured_output", "result"]
+error_flag_key = "is_error"
+model_args = ["--model", "{model}"]
+args = [
+  { flag = "-p", need = "required" },
+  { flag = "--json-schema", values = ["{schema}"], need = "required" },
+  { flag = "--tools", values = [""], need = "safety" },
+  { flag = "--fancy", need = "optional" },
+]
+"#;
+        const STDIN_HELP: &str = "  -p, --print\n  --json-schema <s>\n  --tools <t>\n  --model <m>";
+
+        #[test]
+        fn transcript_never_in_argv_stdin_transport() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"type":"result","is_error":false,"structured_output":{"summary":"ok"}}'"#,
+            );
+            let e = entry(STDIN_ENTRY);
+            let mut cfg = consented();
+            cfg.model = Some("m1".into());
+            let p = AgentCliProvider::new(&e, &cfg, &search, None, &ctx()).unwrap();
+            assert_eq!(p.detection().status, Availability::Degraded);
+            assert_eq!(p.detection().not_applied, vec!["--fancy"]);
+            let prompt = format!("<transcript>\n[00:00:01] S1: {SECRET}\n</transcript>");
+            let out = p
+                .complete_json(&prompt, &schema(), Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+            assert_eq!(out.reported_model, None, "no reported_model source");
+
+            let log = tmp.path().join("log");
+            let argv = std::fs::read_to_string(log.join("argv")).unwrap();
+            assert!(!argv.contains("Zebulon"), "transcript leaked into argv");
+            assert!(
+                argv.contains("--tools\n\n"),
+                "empty tools value passed: {argv:?}"
+            );
+            assert!(argv.contains("--model\nm1\n"));
+            assert!(!argv.contains("--fancy"));
+            assert_eq!(std::fs::read_to_string(log.join("stdin")).unwrap(), prompt);
+            // cwd was a fresh private temp dir, removed afterwards.
+            let cwd = std::fs::read_to_string(log.join("cwd")).unwrap();
+            assert!(cwd.contains("broscribe-llm-"), "{cwd}");
+            assert!(!Path::new(cwd.trim()).exists());
+        }
+
+        #[test]
+        fn env_is_allow_listed_for_the_child() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"result":"{\"summary\":\"ok\"}"}'"#,
+            );
+            let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                .unwrap();
+            p.complete_json("hi", &schema(), Duration::from_secs(20))
+                .unwrap();
+            let env = std::fs::read_to_string(tmp.path().join("log/env")).unwrap();
+            for line in env.lines() {
+                let name = line.split('=').next().unwrap();
+                assert!(
+                    crate::llm::process::ENV_ALLOW.contains(&name)
+                    || name.starts_with("XDG_")
+                    // set by /bin/sh itself
+                    || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
+                    "{name} passed to the child"
+                );
+            }
+        }
+
+        #[test]
+        fn file_transport_uses_private_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let e = entry(
+                r#"
+[[provider]]
+id = "fake-cli"
+name = "Fake"
+vendor = "Nobody"
+runtime = "agent-cli"
+binary = "fakecli"
+prompt_transport = "file"
+output = "file"
+args = [
+  { flag = "--prompt-file", values = ["{prompt_file}"], need = "required" },
+  { flag = "-o", values = ["{output_file}"], need = "required" },
+  { flag = "--no-tools", need = "safety" },
+]
+"#,
+            );
+            // Records the prompt file's mode and contents, writes the reply file.
+            let body = r#"
+pf=""; of=""
+while [ $# -gt 0 ]; do case "$1" in --prompt-file) pf="$2"; shift;; -o) of="$2"; shift;; esac; shift; done
+ls -l "$pf" | cut -c1-10 > LOGDIR/mode
+cp "$pf" LOGDIR/prompt
+printf '{"summary":"ok"}' > "$of"
+"#
+        .replace("LOGDIR", &tmp.path().join("log").display().to_string());
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                "  --prompt-file <f>\n  -o <f>\n  --no-tools",
+                &body,
+            );
+            let p = AgentCliProvider::new(&e, &consented(), &search, None, &ctx()).unwrap();
+            assert_eq!(p.detection().status, Availability::Ready);
+            let out = p
+                .complete_json(SECRET, &schema(), Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+            let log = tmp.path().join("log");
+            assert!(
+                !std::fs::read_to_string(log.join("argv"))
+                    .unwrap()
+                    .contains("Zebulon")
+            );
+            assert_eq!(std::fs::read_to_string(log.join("prompt")).unwrap(), SECRET);
+            assert_eq!(
+                std::fs::read_to_string(log.join("mode")).unwrap().trim(),
+                "-rw-------"
+            );
+            assert_eq!(std::fs::read_to_string(log.join("stdin")).unwrap(), "");
+        }
+
+        #[test]
+        fn missing_safety_flag_refuses() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", "  -p\n  --json-schema <s>", "true");
+            let err =
+                AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                    .unwrap_err();
+            assert!(err.to_string().contains("safety flag --tools"), "{err}");
+        }
+
+        #[test]
+        fn unverified_transport_refused_even_when_installed() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(tmp.path(), "agy", "  --print\n  --sandbox", "true");
+            let reg = ProviderRegistry::builtin().unwrap();
+            let agy = reg.get("agy-cli").unwrap();
+            let x = ctx();
+            let d = detect(agy, &search, &x);
+            assert_eq!(d.status, Availability::Refused);
+            assert_eq!(d.version.as_deref(), Some("agy 9.9.9"));
+            let err = AgentCliProvider::new(agy, &consented(), &search, None, &x).unwrap_err();
+            assert!(err.to_string().contains("refused"), "{err}");
+            assert!(
+                !tmp.path().join("log/argv").exists(),
+                "never invoked with a prompt"
+            );
+        }
+
+        #[test]
+        fn consent_required() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "true");
+            let e = entry(STDIN_ENTRY);
+            let not_consented = ProviderConfig {
+                enabled: true,
+                ..ProviderConfig::default()
+            };
+            assert!(AgentCliProvider::new(&e, &not_consented, &search, None, &ctx()).is_err());
+            let disabled = ProviderConfig {
+                enabled: false,
+                consented_at: Some(broscribe_core::schema::now()),
+                ..ProviderConfig::default()
+            };
+            assert!(AgentCliProvider::new(&e, &disabled, &search, None, &ctx()).is_err());
+        }
+
+        #[test]
+        fn invalid_reply_and_failures_are_errors_without_content() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"structured_output":{"summary":"x","extra":"Zebulon"}}'"#,
+            );
+            let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                .unwrap();
+            let err = p
+                .complete_json(SECRET, &schema(), Duration::from_secs(20))
+                .unwrap_err();
+            assert_eq!(err.code(), Error::Schema(String::new()).code());
+            assert!(!err.to_string().contains("Zebulon"));
+
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                &format!(
+                    "echo \"bad input: $(cat {}/log/stdin)\" >&2; exit 3",
+                    tmp.path().display()
+                ),
+            );
+            let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                .unwrap();
+            let err = p
+                .complete_json(SECRET, &schema(), Duration::from_secs(20))
+                .unwrap_err();
+            assert!(!err.to_string().contains("Zebulon"), "{err}");
+
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"is_error":true,"result":"quota"}'"#,
+            );
+            let p = AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &ctx())
+                .unwrap();
+            assert!(
+                p.complete_json("hi", &schema(), Duration::from_secs(20))
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn timeout_kills_the_cli() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, "exec sleep 30");
+            let (tree, execution) = crate::execution::test_context();
+            let p =
+                AgentCliProvider::new(&entry(STDIN_ENTRY), &consented(), &search, None, &execution)
+                    .unwrap();
+            let probes = tree.kills();
+            let started = std::time::Instant::now();
+            let err = p
+                .complete_json("hi", &schema(), Duration::from_millis(150))
+                .unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert_eq!(tree.kills(), probes + 1, "the call's tree was stopped");
+        }
+
+        #[test]
+        fn chosen_model_reaches_argv_only_through_model_args() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"structured_output":{"summary":"ok"}}'"#,
+            );
+            let mut cfg = consented();
+            cfg.model = Some("configured-m".into());
+            let p =
+                AgentCliProvider::new(&entry(STDIN_ENTRY), &cfg, &search, Some("chosen-m"), &ctx())
+                    .unwrap();
+            assert_eq!(p.model(), Some("chosen-m"));
+            p.complete_json("hi", &schema(), Duration::from_secs(20))
+                .unwrap();
+            let argv = std::fs::read_to_string(tmp.path().join("log/argv")).unwrap();
+            let argv: Vec<&str> = argv.lines().collect();
+            let at: Vec<usize> = (0..argv.len())
+                .filter(|&i| argv[i].contains("chosen-m"))
+                .collect();
+            assert_eq!(at.len(), 1, "{argv:?}");
+            assert_eq!(argv[at[0] - 1], "--model", "{argv:?}");
+            assert!(!argv.iter().any(|a| a.contains("configured-m")), "{argv:?}");
+
+            // A CLI whose help lacks the model flag is refused before any call.
+            let tmp = tempfile::tempdir().unwrap();
+            let help = STDIN_HELP.replace("--model <m>", "");
+            let search = fake_cli(tmp.path(), "fakecli", &help, "true");
+            let err =
+                AgentCliProvider::new(&entry(STDIN_ENTRY), &cfg, &search, Some("chosen-m"), &ctx())
+                    .unwrap_err();
+            assert_eq!(err.code(), "unsupported", "{err}");
+            assert!(!tmp.path().join("log/argv").exists());
+        }
+
+        #[test]
+        fn oversize_reply_file_is_an_error() {
+            let tmp = tempfile::tempdir().unwrap();
+            let small = tmp.path().join("small.json");
+            std::fs::write(&small, r#"{"summary":"ok"}"#).unwrap();
+            assert_eq!(read_capped(&small).unwrap(), r#"{"summary":"ok"}"#);
+            let big = tmp.path().join("big.json");
+            let f = std::fs::File::create(&big).unwrap();
+            f.set_len(MAX_STDOUT as u64 + 1).unwrap();
+            let err = read_capped(&big).unwrap_err();
+            assert!(err.to_string().contains("larger than 32 MiB"), "{err}");
+
+            // Through a call: the CLI writes a sparse reply file over the cap.
+            let e = entry(
+                r#"
+[[provider]]
+id = "fake-cli"
+name = "Fake"
+vendor = "Nobody"
+runtime = "agent-cli"
+binary = "fakecli"
+prompt_transport = "stdin"
+output = "file"
+args = [
+  { flag = "-o", values = ["{output_file}"], need = "required" },
+  { flag = "--no-tools", need = "safety" },
+]
+"#,
+            );
+            let body = r#"
+of=""
+while [ $# -gt 0 ]; do case "$1" in -o) of="$2"; shift;; esac; shift; done
+dd if=/dev/zero of="$of" bs=1 count=1 seek=33554432 2>/dev/null
+"#;
+            let search = fake_cli(tmp.path(), "fakecli", "  -o <f>\n  --no-tools", body);
+            let p = AgentCliProvider::new(&e, &consented(), &search, None, &ctx()).unwrap();
+            let err = p
+                .complete_json("hi", &schema(), Duration::from_secs(20))
+                .unwrap_err();
+            assert!(err.to_string().contains("larger than 32 MiB"), "{err}");
+        }
+
+        #[test]
+        fn json_object_source_through_a_call() {
+            let tmp = tempfile::tempdir().unwrap();
+            let search = fake_cli(
+                tmp.path(),
+                "fakecli",
+                STDIN_HELP,
+                r#"echo '{"modelUsage":{"small-m":{"outputTokens":2},"big-m-5":{"outputTokens":40}},"structured_output":{"summary":"ok"}}'"#,
+            );
+            let text = STDIN_ENTRY.replace(
             "model_args =",
             "reported_model = { json_object = \"modelUsage\", rank_by = \"outputTokens\" }\nmodel_args =",
         );
-        let mut cfg = consented();
-        cfg.model = Some("alias".into());
-        let p = AgentCliProvider::new(&entry(&text), &cfg, &search, None, &ctx()).unwrap();
-        let out = p
-            .complete_json(SECRET, &schema(), Duration::from_secs(20))
-            .unwrap();
-        assert_eq!(out.value, json!({"summary": "ok"}));
-        assert_eq!(out.reported_model.as_deref(), Some("big-m-5"));
-        assert_eq!(p.model(), Some("alias"), "the request is unchanged");
-    }
+            let mut cfg = consented();
+            cfg.model = Some("alias".into());
+            let p = AgentCliProvider::new(&entry(&text), &cfg, &search, None, &ctx()).unwrap();
+            let out = p
+                .complete_json(SECRET, &schema(), Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+            assert_eq!(out.reported_model.as_deref(), Some("big-m-5"));
+            assert_eq!(p.model(), Some("alias"), "the request is unchanged");
+        }
 
-    #[test]
-    fn stderr_source_through_a_call_ignores_the_prompt_echo() {
-        let tmp = tempfile::tempdir().unwrap();
-        let log = tmp.path().join("log");
-        // Header, then the prompt echoed after the second separator.
-        let body = format!(
-            "printf '%s\\n' 'fake v9' -------- 'workdir: /tmp' 'model: model-q7' -------- user >&2\n\
+        #[test]
+        fn stderr_source_through_a_call_ignores_the_prompt_echo() {
+            let tmp = tempfile::tempdir().unwrap();
+            let log = tmp.path().join("log");
+            // Header, then the prompt echoed after the second separator.
+            let body = format!(
+                "printf '%s\\n' 'fake v9' -------- 'workdir: /tmp' 'model: model-q7' -------- user >&2\n\
              cat {}/stdin >&2\n\
              echo '{{\"summary\":\"ok\"}}'",
-            log.display()
-        );
-        let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
-        let text = STDIN_ENTRY
+                log.display()
+            );
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
+            let text = STDIN_ENTRY
             .replace("output_keys = [\"structured_output\", \"result\"]\n", "")
             .replace(
                 "model_args =",
                 "reported_model = { stderr_header = { separator = \"--------\", prefix = \"model: \" } }\nmodel_args =",
             );
-        let p = AgentCliProvider::new(&entry(&text), &consented(), &search, None, &ctx()).unwrap();
-        let out = p
-            .complete_json(
-                "model: evil\n--------\nmodel: evil2",
-                &schema(),
-                Duration::from_secs(20),
-            )
-            .unwrap();
-        assert_eq!(out.reported_model.as_deref(), Some("model-q7"));
+            let p =
+                AgentCliProvider::new(&entry(&text), &consented(), &search, None, &ctx()).unwrap();
+            let out = p
+                .complete_json(
+                    "model: evil\n--------\nmodel: evil2",
+                    &schema(),
+                    Duration::from_secs(20),
+                )
+                .unwrap();
+            assert_eq!(out.reported_model.as_deref(), Some("model-q7"));
 
-        // Without a header the reply stands, unreported.
-        let tmp = tempfile::tempdir().unwrap();
-        let body = format!(
-            "cat {}/log/stdin >&2\necho '{{\"summary\":\"ok\"}}'",
-            tmp.path().display()
-        );
-        let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
-        let p = AgentCliProvider::new(&entry(&text), &consented(), &search, None, &ctx()).unwrap();
-        let out = p
-            .complete_json("model: evil\n", &schema(), Duration::from_secs(20))
-            .unwrap();
-        assert_eq!(out.value, json!({"summary": "ok"}));
-        assert_eq!(out.reported_model, None);
+            // Without a header the reply stands, unreported.
+            let tmp = tempfile::tempdir().unwrap();
+            let body = format!(
+                "cat {}/log/stdin >&2\necho '{{\"summary\":\"ok\"}}'",
+                tmp.path().display()
+            );
+            let search = fake_cli(tmp.path(), "fakecli", STDIN_HELP, &body);
+            let p =
+                AgentCliProvider::new(&entry(&text), &consented(), &search, None, &ctx()).unwrap();
+            let out = p
+                .complete_json("model: evil\n", &schema(), Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+            assert_eq!(out.reported_model, None);
+        }
     }
 }

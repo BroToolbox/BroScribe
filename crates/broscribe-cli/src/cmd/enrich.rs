@@ -41,7 +41,6 @@ use serde_json::{Value, json};
 
 use super::{confirm_on_terminal, meeting_id};
 use crate::cli::{EnrichArgs, InstructionsCmd};
-use crate::query::read_stdin_text;
 use crate::{Ctx, to_value};
 
 /// Exit code of an `enrich --all` the user interrupted, after it reported
@@ -370,7 +369,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, a: EnrichArgs) -> Result<()> {
         validate_model_name(m)?;
     }
     let instructions = if a.instructions_stdin {
-        Some(read_stdin_text("enrich --instructions-stdin")?)
+        Some(ctx.input_text("enrich --instructions-stdin")?)
     } else {
         None
     };

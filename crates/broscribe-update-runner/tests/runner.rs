@@ -194,8 +194,8 @@ impl World {
                 autostart: self.agent.as_ref(),
                 probe: &self.probe,
                 agent_listening: listening,
-                timeout: Duration::from_millis(300),
-                poll: Duration::from_millis(10),
+                timeout: Duration::from_millis(40),
+                poll: Duration::from_millis(5),
             },
         )
         .unwrap()

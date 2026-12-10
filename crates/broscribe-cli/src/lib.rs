@@ -53,6 +53,11 @@ pub struct Deps {
     /// The wall clock commands read "now" from (relative dates and the
     /// continuations bound to them).
     pub clock: WallClock,
+    /// Optional override for `daemon stop` wait budgets (tests); `None` uses
+    /// the production default (`15 s`). When `Some`, `daemon stop` also zeroes
+    /// `LOGIN_MANAGER_TIMEOUT` so tests with instant fake autostart managers
+    /// do not reserve the production login-manager query timeout.
+    pub daemon_stop_wait: Option<std::time::Duration>,
 }
 
 /// A per-`Deps` wall clock: the system's, or one a test controls. Never
@@ -211,6 +216,17 @@ where
     }
 }
 
+/// Whether `run_inner` honours process `BROSCRIBE_DATA_DIR` / `BROSCRIBE_LIBRARY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnvSelectors {
+    /// Production default: read process `BROSCRIBE_DATA_DIR` and `BROSCRIBE_LIBRARY`.
+    Process,
+    /// Isolated test mode: ignore ambient process selectors and resolve strictly
+    /// through `deps.paths` so a developer's shell environment cannot hijack
+    /// in-process tests.
+    Ignore,
+}
+
 /// Runs one command; returns the process exit code. Command output goes to
 /// `out`; under `--json`, errors are also printed to `out` as
 /// `{"error":{"code","message"}}`, otherwise to `err`. Progress and notices
@@ -219,6 +235,45 @@ where
 pub fn run(
     args: Vec<OsString>,
     deps: &Deps,
+    out: &mut dyn Write,
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    run_inner(args, deps, None, EnvSelectors::Process, out, err)
+}
+
+/// Runs one command in process while ignoring ambient `BROSCRIBE_DATA_DIR` and
+/// `BROSCRIBE_LIBRARY` environment variables so tests stay isolated to
+/// `deps.paths`.
+#[doc(hidden)]
+pub fn run_isolated(
+    args: Vec<OsString>,
+    deps: &Deps,
+    out: &mut dyn Write,
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    run_inner(args, deps, None, EnvSelectors::Ignore, out, err)
+}
+
+/// Runs one command with `input` supplying stdin (used by integration tests to
+/// exercise `--*-stdin` commands in process without spawning a child binary).
+/// Ignores ambient `BROSCRIBE_DATA_DIR` and `BROSCRIBE_LIBRARY` so tests stay
+/// isolated to `deps.paths`.
+#[doc(hidden)]
+pub fn run_with_input(
+    args: Vec<OsString>,
+    deps: &Deps,
+    input: Option<String>,
+    out: &mut dyn Write,
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    run_inner(args, deps, input, EnvSelectors::Ignore, out, err)
+}
+
+fn run_inner(
+    args: Vec<OsString>,
+    deps: &Deps,
+    input: Option<String>,
+    env_selectors: EnvSelectors,
     out: &mut dyn Write,
     err: &mut (dyn Write + Send),
 ) -> i32 {
@@ -247,8 +302,13 @@ pub fn run(
             error
         }
     };
-    let profile_override = std::env::var_os(ENV_DATA_DIR).filter(|p| !p.is_empty());
-    let library_override = std::env::var_os(ENV_LIBRARY).filter(|p| !p.is_empty());
+    let (profile_override, library_override) = match env_selectors {
+        EnvSelectors::Process => (
+            std::env::var_os(ENV_DATA_DIR).filter(|p| !p.is_empty()),
+            std::env::var_os(ENV_LIBRARY).filter(|p| !p.is_empty()),
+        ),
+        EnvSelectors::Ignore => (None, None),
+    };
     use cli::UpdateCmd::{Install, Recover, Rollback};
     if let cli::Command::Update {
         action: Install { .. } | Rollback { .. } | Recover,
@@ -266,7 +326,7 @@ pub fn run(
     let mut paths = match resolve_paths_from(deps.paths.as_ref(), |name| match name {
         ENV_DATA_DIR => profile_override.clone(),
         ENV_LIBRARY => library_override.clone(),
-        _ => std::env::var_os(name),
+        _ => None,
     }) {
         Ok(paths) => paths,
         Err(error) => {
@@ -314,11 +374,15 @@ pub fn run(
         admission.as_ref(),
         out,
         err,
-        |ctx| match cmd::dispatch(ctx, cli.command) {
-            Ok(()) => ctx.exit_code.unwrap_or(0),
-            Err(e) => {
-                write_error(ctx.out, ctx.err, json, &e);
-                1
+        |ctx| {
+            ctx.env_selectors = env_selectors;
+            ctx.request_input = input;
+            match cmd::dispatch(ctx, cli.command) {
+                Ok(()) => ctx.exit_code.unwrap_or(0),
+                Err(e) => {
+                    write_error(ctx.out, ctx.err, json, &e);
+                    1
+                }
             }
         },
     )
@@ -366,6 +430,7 @@ pub(crate) struct Ctx<'a> {
     pub library_flag: Option<PathBuf>,
     pub paths: ResolvedPaths,
     pub admission: Option<&'a broscribe_core::maintenance::ModeLease>,
+    pub(crate) env_selectors: EnvSelectors,
     pub out: &'a mut dyn Write,
     /// The invocation's error stream; writes first deliver the notes queued
     /// before them, so lines keep the order they were produced in.
@@ -419,6 +484,7 @@ impl Ctx<'_> {
                 library_flag,
                 paths,
                 admission,
+                env_selectors: EnvSelectors::Process,
                 out,
                 err: &mut err,
                 request_input: None,
@@ -454,8 +520,13 @@ impl Ctx<'_> {
 
     pub(crate) fn input_json<T: serde::de::DeserializeOwned>(&self, command: &str) -> Result<T> {
         match self.request_input.as_deref() {
-            Some(input) => serde_json::from_str(input)
-                .map_err(|e| Error::InvalidInput(format!("{command} input: {e}"))),
+            Some(input) => serde_json::from_str(input).map_err(|e| {
+                Error::InvalidInput(if self.request_cancel.is_some() {
+                    format!("{command} input: {e}")
+                } else {
+                    format!("{command} input on stdin: {e}")
+                })
+            }),
             None if self.request_cancel.is_some() => {
                 Err(Error::Internal(format!("missing MCP input for {command}")))
             }
@@ -463,14 +534,52 @@ impl Ctx<'_> {
         }
     }
 
-    pub(crate) fn input_text(&self, command: &str) -> Result<String> {
+    pub(crate) fn input_whole(&self, command: &str) -> Result<String> {
         match self.request_input.as_deref() {
-            Some(input) => query::checked_instructions(input.to_owned()),
+            Some(input) => Ok(input.to_owned()),
             None if self.request_cancel.is_some() => {
                 Err(Error::Internal(format!("missing MCP input for {command}")))
             }
-            None => query::read_stdin_text(command),
+            None => query::read_stdin_whole(command),
         }
+    }
+
+    pub(crate) fn input_text(&self, command: &str) -> Result<String> {
+        query::checked_instructions(self.input_whole(command)?)
+    }
+
+    pub(crate) fn input_title(&self, command: &str) -> Result<String> {
+        query::checked_title(&self.input_whole(command)?)
+    }
+
+    pub(crate) fn input_bytes(&self, what: &str, limit: u64) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        match self.request_input.as_deref() {
+            Some(input) => {
+                input
+                    .as_bytes()
+                    .take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| Error::io(format!("reading the {what} from stdin"), e))?;
+            }
+            None if self.request_cancel.is_some() => {
+                return Err(Error::Internal(format!("missing MCP input for {what}")));
+            }
+            None => {
+                std::io::stdin()
+                    .lock()
+                    .take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| Error::io(format!("reading the {what} from stdin"), e))?;
+            }
+        }
+        if bytes.len() as u64 > limit {
+            return Err(Error::InvalidInput(format!(
+                "the {what} is larger than {limit} bytes"
+            )));
+        }
+        Ok(bytes)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -812,6 +921,7 @@ mod tests {
                 std::sync::Arc::new(FakeTrustStore::default()),
             ),
             clock: WallClock::System,
+            daemon_stop_wait: None,
         }
     }
 
@@ -825,7 +935,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut deps = deps();
         deps.paths = Box::new(FakePaths::new(root.path()));
-        let code = run(args, &deps, &mut out, &mut err);
+        let code = run_isolated(args, &deps, &mut out, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
