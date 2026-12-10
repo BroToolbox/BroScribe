@@ -139,14 +139,15 @@ origin() {
 
 park_pointer() { xdotool mousemove 1439 899; }
 
-# Click the centre of the named accessible node with the real pointer, so
-# no keyboard focus ring is drawn.
+# Click the centre of the named accessible node with the real pointer, then
+# park the pointer off-screen so hover tooltips never linger in a screenshot.
 click() {
   local window=$1 name=$2 role=${3:-}
   local node
   node="$(a11y locate "$name" ${role:+--role "$role"} --timeout 20)"
   read -r x y < <(jq -r '"\(.x + (.width / 2) | floor) \(.y + (.height / 2) | floor)"' <<<"$node")
   xdotool mousemove --window "$window" "$x" "$y" click 1
+  park_pointer
 }
 
 wait_meeting() {
@@ -329,6 +330,10 @@ a11y find "Start identifying" --role button --timeout 20 > /dev/null
 a11y find "Sponsor call: Lumen & Lathe Optics" --contains --timeout 20 > /dev/null
 a11y find "School outreach: Juniper Lane Primary" --contains --timeout 20 > /dev/null
 a11y find Confirm --role button --timeout 20 > /dev/null
+# Clear the completed seeding recheck receipt so Review shows only the queue.
+if a11y find "Dismiss the speaker recheck's result" --role button --timeout 2 > /dev/null 2>&1; then
+  click "$main_window" "Dismiss the speaker recheck's result" button
+fi
 absent_indicators
 capture review.png "$main_window"
 
