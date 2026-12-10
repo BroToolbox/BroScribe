@@ -17,7 +17,7 @@ use broscribe_ipc::{Event, RequestId, Track};
 
 use super::*;
 use crate::bus::EventBus;
-use crate::live::test_support::{TimingWorker, ps_str, worker as script_worker};
+use crate::live::test_support::TimingWorker;
 
 fn seg(start: f64, end: f64, words: &[(f64, f64)]) -> LiveSegment {
     LiveSegment {
@@ -720,6 +720,16 @@ fn record_live_cached_person_names_show_a_rename_on_the_next_segment() {
 
 // ---- supervision ----
 
+/// Fast supervision timings for tests (production defaults stay 1 s).
+fn fast_supervise() -> LiveSettings {
+    LiveSettings {
+        restart_backoff: Duration::from_millis(20),
+        restart_backoff_max: Duration::from_millis(20),
+        config_poll: Duration::from_millis(20),
+        ..Default::default()
+    }
+}
+
 /// Fast but valid settings: the shortest hop the driver accepts.
 fn quick_settings() -> LiveIdentitySettings {
     LiveIdentitySettings {
@@ -731,79 +741,139 @@ fn quick_settings() -> LiveIdentitySettings {
     }
 }
 
-/// [`quick_settings`] with a 0.8 s progress limit, eight times the timing
-/// fixture's 0.1 s line period, so scheduling delays under load are not
-/// silence. The watchdog checks once per limit: a worker whose lines did
-/// not count as signs of life would be killed within 1.6 s.
+/// [`quick_settings`] with a 0.4 s progress limit, twenty times the timing
+/// fixture's 20 ms line period, so scheduling delays under load are not
+/// silence.
 fn patient_settings() -> LiveIdentitySettings {
     LiveIdentitySettings {
-        progress_timeout_s: 0.8,
+        progress_timeout_s: 0.4,
         ..quick_settings()
     }
 }
 
-/// Every `live_identity` state `supervise` publishes for `worker` within
-/// `run_for`, the final one after the session ended included.
-async fn identity_states(
-    worker: WorkerCommand,
-    settings: LiveIdentitySettings,
-    run_for: Duration,
-    fixture: Option<TimingWorker>,
-) -> Vec<LiveIdentityState> {
-    let tmp = tempfile::tempdir().unwrap();
-    let bus = EventBus::new(1024);
-    let sub = bus.subscribe();
-    let preview = LivePreview::new("s1".into(), tmp.path().join("journal"), settings, bus);
-    let stop = Arc::new(Shutdown::new());
-    let supervisor = Arc::clone(&preview).supervise(
-        WorkerCommand {
-            data_dir_override: Some(tmp.path().join("data")),
-            ..worker
-        },
-        tmp.path().join("library"),
-        tmp.path().join("data"),
-        Arc::clone(&stop),
-        Arc::new(
-            broscribe_core::maintenance::ModeLease::acquire(
-                &tmp.path().join("data"),
-                broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
-            )
-            .unwrap(),
-        ),
-    );
-    let task = tokio::spawn(async move {
-        supervisor.await;
-        // The supervisor has closed stdin and reaped/joined every child.
-        drop(fixture);
-    });
-    tokio::time::sleep(run_for).await;
-    stop.trigger();
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut states = Vec::new();
-    while let Some(event) = sub.try_next() {
+/// Event-driven handle over one supervised `LivePreview`.
+struct SupervisedIdentity {
+    _tmp: tempfile::TempDir,
+    sub: crate::bus::Subscriber,
+    states: Vec<LiveIdentityState>,
+    stop: Arc<Shutdown>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SupervisedIdentity {
+    fn start(worker: WorkerCommand, settings: LiveIdentitySettings) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let bus = EventBus::new(1024);
+        let sub = bus.subscribe();
+        let preview = LivePreview::new("s1".into(), tmp.path().join("journal"), settings, bus);
+        let stop = Arc::new(Shutdown::new());
+        let supervisor = Arc::clone(&preview).supervise_with(
+            WorkerCommand {
+                data_dir_override: Some(tmp.path().join("data")),
+                ..worker
+            },
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            Arc::clone(&stop),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+            fast_supervise(),
+        );
+        let task = tokio::spawn(supervisor);
+        Self {
+            _tmp: tmp,
+            sub,
+            states: Vec::new(),
+            stop,
+            task,
+        }
+    }
+
+    fn record(&mut self, event: Event) -> Option<LiveIdentityState> {
         if let Event::LiveIdentity {
             session_id,
             identity,
         } = event
         {
             assert_eq!(session_id, "s1");
-            states.push(identity);
+            self.states.push(identity.clone());
+            return Some(identity);
+        }
+        None
+    }
+
+    async fn wait_for(
+        &mut self,
+        limit: Duration,
+        pred: impl Fn(&LiveIdentityState) -> bool,
+    ) -> LiveIdentityState {
+        if let Some(found) = self.states.iter().find(|s| pred(s)).cloned() {
+            return found;
+        }
+        let found = tokio::time::timeout(limit, async {
+            while let Some(event) = self.sub.next().await {
+                if let Some(state) = self.record(event)
+                    && pred(&state)
+                {
+                    return Some(state);
+                }
+            }
+            None
+        })
+        .await;
+        match found {
+            Ok(Some(state)) => state,
+            _ => panic!(
+                "timed out waiting for identity state; seen: {:?}",
+                self.states
+            ),
         }
     }
-    states
+
+    async fn drain_for(&mut self, duration: Duration) {
+        let _ = tokio::time::timeout(duration, async {
+            while let Some(event) = self.sub.next().await {
+                self.record(event);
+            }
+        })
+        .await;
+    }
+
+    async fn finish(self) -> Vec<LiveIdentityState> {
+        let Self {
+            _tmp,
+            sub,
+            mut states,
+            stop,
+            task,
+        } = self;
+        stop.trigger();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        while let Some(event) = sub.try_next() {
+            if let Event::LiveIdentity {
+                session_id,
+                identity,
+            } = event
+            {
+                assert_eq!(session_id, "s1");
+                states.push(identity);
+            }
+        }
+        states
+    }
 }
 
-async fn identity_epochs(
-    worker: WorkerCommand,
-    settings: LiveIdentitySettings,
-    run_for: Duration,
-    fixture: Option<TimingWorker>,
-) -> Vec<u64> {
+fn available_epochs(states: &[LiveIdentityState]) -> Vec<u64> {
     let mut ready_epochs = Vec::new();
-    for state in identity_states(worker, settings, run_for, fixture).await {
+    for state in states {
         if state.is_available() && !ready_epochs.contains(&state.epoch) {
             ready_epochs.push(state.epoch);
         }
@@ -835,6 +905,8 @@ async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
     // Ready, then heartbeats with audio pending but no window ever.
     let fixture = TimingWorker::new();
     let worker = fixture.command(&[
+        "--period-ms",
+        "20",
         "speakers",
         "0",
         "",
@@ -844,32 +916,39 @@ async fn record_live_watchdog_restarts_a_worker_without_useful_progress() {
             busy_ms: 5,
         }),
     ]);
-    let epochs = identity_epochs(
-        worker,
-        quick_settings(),
-        // Kill, one-second backoff and respawn, with room for slow runners.
-        Duration::from_secs(6),
-        Some(fixture),
-    )
+    let mut sup = SupervisedIdentity::start(worker, quick_settings());
+    sup.wait_for(Duration::from_secs(10), |s| {
+        s.is_available() && s.epoch >= 2
+    })
     .await;
+    let epochs = available_epochs(&sup.finish().await);
     assert!(epochs.len() >= 2, "restarted: {epochs:?}");
     assert_eq!(epochs[0], 1);
 }
 
 #[tokio::test]
 async fn record_live_idle_heartbeats_are_not_killed() {
-    // Ready, then idle heartbeats for well past the 1.6 s within which a
-    // silent worker is killed: nothing pending is not a stall. Compile
-    // before supervision; interpreter cold startup is not worker silence.
+    let settings = patient_settings();
+    let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
+    let poll_ms = fast_supervise().config_poll.as_millis() as u64;
+    // Ready, then idle heartbeats well past `progress_timeout_s + 2 * poll`:
+    // nothing pending is not a stall.
+    let drain_ms = (limit_ms * 13 / 8).max(limit_ms + 2 * poll_ms);
     let fixture = TimingWorker::new();
-    let worker = fixture.command(&["speakers", "0", "", &ready_line(), &idle_heartbeat_line()]);
-    let states = identity_states(
-        worker,
-        patient_settings(),
-        Duration::from_secs(3),
-        Some(fixture),
-    )
-    .await;
+    let worker = fixture.command(&[
+        "--period-ms",
+        "20",
+        "speakers",
+        "0",
+        "",
+        &ready_line(),
+        &idle_heartbeat_line(),
+    ]);
+    let mut sup = SupervisedIdentity::start(worker, settings);
+    sup.wait_for(Duration::from_secs(10), LiveIdentityState::is_available)
+        .await;
+    sup.drain_for(Duration::from_millis(drain_ms)).await;
+    let states = sup.finish().await;
     assert!(states.iter().any(|s| s.is_available()), "{states:?}");
     assert!(
         states
@@ -884,62 +963,112 @@ async fn record_live_watchdog_restarts_a_worker_stuck_in_its_first_window() {
     // Ready, then heartbeats from a worker whose first window never ends:
     // nothing pending (it was read before the window began), busy growing.
     let fixture = TimingWorker::new();
-    let worker = fixture.command(&["speakers-busy", "0", "", &ready_line(), ""]);
-    let epochs = identity_epochs(
-        worker,
-        quick_settings(),
-        // Kill, one-second backoff and respawn, with room for slow runners.
-        Duration::from_secs(6),
-        Some(fixture),
-    )
+    let worker = fixture.command(&[
+        "--period-ms",
+        "20",
+        "--busy-step-ms",
+        "50",
+        "speakers-busy",
+        "0",
+        "",
+        &ready_line(),
+        "",
+    ]);
+    let mut sup = SupervisedIdentity::start(worker, quick_settings());
+    sup.wait_for(Duration::from_secs(10), |s| {
+        s.is_available() && s.epoch >= 2
+    })
     .await;
+    let epochs = available_epochs(&sup.finish().await);
     assert!(epochs.len() >= 2, "restarted: {epochs:?}");
 }
 
 #[tokio::test]
 async fn record_live_disabled_identity_keeps_track_only_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let started = tmp.path().join("started");
+    let bus = EventBus::new(64);
+    let sub = bus.subscribe();
     let settings = LiveIdentitySettings {
         enabled: false,
         ..Default::default()
     };
-    let epochs = identity_epochs(
-        script_worker("exit 1", "exit 1"),
-        settings,
-        Duration::from_millis(300),
-        None,
+    let preview = LivePreview::new("s1".into(), tmp.path().join("journal"), settings, bus);
+    let stop = Arc::new(Shutdown::new());
+    let worker = TimingWorker::new().command(&["touch-and-fail", started.to_str().unwrap()]);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&preview).supervise_with(
+            WorkerCommand {
+                data_dir_override: Some(tmp.path().join("data")),
+                ..worker
+            },
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            stop,
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+            fast_supervise(),
+        ),
     )
-    .await;
-    assert!(epochs.is_empty());
+    .await
+    .expect("disabled identity ends supervision at once");
+    let mut states = Vec::new();
+    while let Some(event) = sub.try_next() {
+        if let Event::LiveIdentity {
+            session_id,
+            identity,
+        } = event
+        {
+            assert_eq!(session_id, "s1");
+            states.push(identity);
+        }
+    }
+    assert!(available_epochs(&states).is_empty(), "{states:?}");
+    assert!(
+        !started.exists(),
+        "disabled identity must not spawn a worker"
+    );
 }
 
 #[tokio::test]
 async fn record_live_speakers_loading_is_reported_until_ready() {
+    let settings = patient_settings();
+    let period_ms: u64 = 20;
+    let limit_ms = (settings.progress_timeout_s * 1000.0).ceil() as u64;
+    let poll_ms = fast_supervise().config_poll.as_millis() as u64;
+    let target_ms = (limit_ms * 7 / 4).max(limit_ms + 2 * poll_ms);
+    let loading_lines = target_ms.div_ceil(period_ms);
+    let period_arg = period_ms.to_string();
+    let count_arg = loading_lines.to_string();
     let loading = speakers_line(&SpeakersEvent::Loading {
         diarizer: "d".into(),
         embedder: "e".into(),
         elapsed_ms: 1,
     });
-    // Loading lines every 0.1 s for 2 s, past the 1.6 s within which a
-    // silent worker is killed: signs of life, so it is not killed. The
-    // window leaves room for slow hosted runners, where the twenty lines
-    // had not finished within 3.5 s. After ready the fixture keeps sending
-    // idle heartbeats until shutdown, so the longer window should keep the
-    // worker in epoch 1; a restart in it still fails the test.
+    // Loading lines every 20 ms well past `progress_timeout_s + 2 * poll`:
+    // signs of life, so the watchdog does not kill the worker.
     let fixture = TimingWorker::new();
     let worker = fixture.command(&[
+        "--period-ms",
+        &period_arg,
         "speakers",
-        "20",
+        &count_arg,
         &loading,
         &ready_line(),
         &idle_heartbeat_line(),
     ]);
-    let states = identity_states(
-        worker,
-        patient_settings(),
-        Duration::from_millis(8000),
-        Some(fixture),
-    )
+    let mut sup = SupervisedIdentity::start(worker, settings);
+    sup.wait_for(Duration::from_secs(10), |s| {
+        s.status == LiveIdentityStatus::Ready
+    })
     .await;
+    let states = sup.finish().await;
     let ready = states
         .iter()
         .position(|s| s.status == LiveIdentityStatus::Ready)
@@ -974,16 +1103,23 @@ async fn record_live_speakers_heartbeats_and_warnings_before_ready_are_no_sign_o
         message: "synthetic".into(),
     });
     let fixture = TimingWorker::new();
-    let worker = fixture.command(&["speakers-unready", &idle_heartbeat_line(), &warning]);
-    let states = identity_states(
-        worker,
-        quick_settings(),
-        // The silence kill and reap must finish before the stop; slow
-        // runners stretch the fixture's waits and the reap.
-        Duration::from_secs(4),
-        Some(fixture),
-    )
+    let worker = fixture.command(&[
+        "--period-ms",
+        "20",
+        "speakers-unready",
+        &idle_heartbeat_line(),
+        &warning,
+    ]);
+    let mut sup = SupervisedIdentity::start(worker, quick_settings());
+    sup.wait_for(Duration::from_secs(10), |s| {
+        s.epoch == 1
+            && s.status
+                == LiveIdentityStatus::Restarting {
+                    reason: WorkerProblem::Silent,
+                }
+    })
     .await;
+    let states = sup.finish().await;
     assert!(
         states.contains(&LiveIdentityState {
             status: LiveIdentityStatus::Restarting {
@@ -1006,41 +1142,28 @@ async fn record_live_speakers_terminal_worker_problem_is_unavailable_and_never_r
         embedder: "e".into(),
         elapsed_ms: 0,
     });
+    let fixture = TimingWorker::new();
     for reason in [WorkerProblem::ModelMissing, WorkerProblem::InvalidSettings] {
         let unavailable = speakers_line(&SpeakersEvent::Unavailable { reason });
-        for linger in [false, true] {
-            let then = if linger {
-                "exec cat >/dev/null"
-            } else {
-                "exit 1"
-            };
+        for mode in ["exit1", "exit0", "linger"] {
             let spawns = tempfile::tempdir().unwrap();
             let count = spawns.path().join("spawns");
-            let script = format!(
-                "echo spawn >> '{}'; printf '%s\\n' '{loading}' '{unavailable}'; {then}",
-                count.display()
+            let mut sup = SupervisedIdentity::start(
+                fixture.command(&[
+                    "terminal",
+                    count.to_str().unwrap(),
+                    mode,
+                    &loading,
+                    &unavailable,
+                ]),
+                LiveIdentitySettings::default(),
             );
-            let ps = format!(
-                "fx_append {count} ('spawn'+[char]10); \
-                 fx_echo {loading}; fx_echo {unavailable}; {then}",
-                count = ps_str(count.to_str().unwrap()),
-                loading = ps_str(&loading),
-                unavailable = ps_str(&unavailable),
-                then = if linger { "fx_drain_stdin" } else { "exit 1" },
-            );
-            // The watchdog is not under test here: a slow shell start (cold
-            // PowerShell on a loaded runner) must not count as silence.
-            let settings = LiveIdentitySettings {
-                progress_timeout_s: 30.0,
-                ..quick_settings()
-            };
-            let states = identity_states(
-                script_worker(&script, &ps),
-                settings,
-                Duration::from_millis(4000),
-                None,
-            )
+            sup.wait_for(Duration::from_secs(10), |s| {
+                matches!(s.status, LiveIdentityStatus::Unavailable { .. })
+            })
             .await;
+            sup.drain_for(Duration::from_millis(250)).await;
+            let states = sup.finish().await;
             let problems: Vec<&LiveIdentityStatus> = states
                 .iter()
                 .map(|s| &s.status)
@@ -1055,12 +1178,12 @@ async fn record_live_speakers_terminal_worker_problem_is_unavailable_and_never_r
             assert_eq!(
                 problems,
                 [&LiveIdentityStatus::Unavailable { reason }],
-                "{reason:?} {then}: {states:?}"
+                "{reason:?} {mode}: {states:?}"
             );
             assert_eq!(
                 std::fs::read_to_string(&count).unwrap(),
                 "spawn\n",
-                "{reason:?} {then}"
+                "{reason:?} {mode}"
             );
         }
     }
@@ -1099,30 +1222,14 @@ async fn record_live_identity_toggle_stops_only_the_companion_and_resumes_with_a
     let data_dir = f.journal_root.with_file_name("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let marks = f.journal_root.with_file_name("marks");
-    // Records each start and each end of stdin.
-    let script = format!(
-        "echo start >> '{marks}'; printf '%s\\n' '{ready}'; \
-         (while true; do printf '%s\\n' '{beat}'; sleep 0.1; done) & beat=$!; \
-         cat > /dev/null; kill $beat; echo eof >> '{marks}'",
-        marks = marks.display(),
-        ready = ready_line(),
-        beat = idle_heartbeat_line(),
-    );
-    // One process drains the binary SpeakersStart stream asynchronously
-    // while emitting NDJSON; EOF must be observed before Disabled is shown.
-    let ps = format!(
-        "fx_append {marks} ('start'+[char]10); fx_echo {ready}; \
-         $buffer=New-Object byte[] 4096; $read=$fx_in.ReadAsync($buffer,0,$buffer.Length); \
-         while($true){{\
-         if($read.IsCompleted){{\
-         if($read.GetAwaiter().GetResult() -eq 0){{break}}; \
-         $read=$fx_in.ReadAsync($buffer,0,$buffer.Length)\
-         }}; fx_echo {beat}; Start-Sleep -Milliseconds 100\
-         }}; fx_append {marks} ('eof'+[char]10)",
-        marks = ps_str(marks.to_str().unwrap()),
-        ready = ps_str(&ready_line()),
-        beat = ps_str(&idle_heartbeat_line()),
-    );
+    let worker = TimingWorker::new().command(&[
+        "--period-ms",
+        "20",
+        "toggle",
+        marks.to_str().unwrap(),
+        &ready_line(),
+        &idle_heartbeat_line(),
+    ]);
     let named = attribute_ok(
         &f,
         params(&shown(&f, 0), LiveAction::Name, Some("Kept Name")),
@@ -1130,10 +1237,10 @@ async fn record_live_identity_toggle_stops_only_the_companion_and_resumes_with_a
     let mut sub = f.preview.bus.subscribe();
     let stop = Arc::new(Shutdown::new());
     let task = tokio::spawn(
-        Arc::clone(&f.preview).supervise(
+        Arc::clone(&f.preview).supervise_with(
             WorkerCommand {
                 data_dir_override: Some(data_dir.clone()),
-                ..script_worker(&script, &ps)
+                ..worker
             },
             f.lib.root().to_owned(),
             data_dir.clone(),
@@ -1145,6 +1252,7 @@ async fn record_live_identity_toggle_stops_only_the_companion_and_resumes_with_a
                 )
                 .unwrap(),
             ),
+            fast_supervise(),
         ),
     );
     assert_eq!(
@@ -1229,13 +1337,10 @@ async fn record_live_hop_below_the_driver_minimum_is_refused_before_any_worker()
     };
     let preview = LivePreview::new("s1".into(), tmp.path().join("journal"), settings, bus);
     let stop = Arc::new(Shutdown::new());
-    let worker = script_worker(
-        &format!("touch '{}'; exit 1", started.display()),
-        &format!("fx_append {} ''; exit 1", ps_str(started.to_str().unwrap())),
-    );
+    let worker = TimingWorker::new().command(&["touch-and-fail", started.to_str().unwrap()]);
     tokio::time::timeout(
         Duration::from_secs(5),
-        Arc::clone(&preview).supervise(
+        Arc::clone(&preview).supervise_with(
             WorkerCommand {
                 data_dir_override: Some(tmp.path().join("data")),
                 ..worker
@@ -1250,6 +1355,7 @@ async fn record_live_hop_below_the_driver_minimum_is_refused_before_any_worker()
                 )
                 .unwrap(),
             ),
+            fast_supervise(),
         ),
     )
     .await

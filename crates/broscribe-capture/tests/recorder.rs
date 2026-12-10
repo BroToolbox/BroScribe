@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use broscribe_capture::{
     Recorder,
     journal::{self, Track},
+    session::SessionTimings,
     timeline::{Timeline, TimelineOptions},
 };
 use broscribe_ipc::{
@@ -16,6 +17,16 @@ use broscribe_platform::{
     AudioDevice, CaptureSession, MicCapture, MicChunk, MicSink, Result, SystemAudioCapture,
     fakes::FakeSystemInfo, priority::FakeProcessPriority,
 };
+
+fn fast_timings() -> SessionTimings {
+    SessionTimings {
+        disk_check: Duration::from_millis(15),
+        first_retry: Duration::from_millis(20),
+        health_every: Duration::from_millis(15),
+        manifest_delay: Duration::from_millis(15),
+        poll: Duration::from_millis(5),
+    }
+}
 
 #[derive(Default, Clone)]
 struct Source(Arc<Mutex<Option<MicSink>>>);
@@ -389,7 +400,7 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -421,6 +432,7 @@ fn a_failed_mic_reports_track_down_then_resumed_while_system_records() {
         Arc::new(FakeSystemInfo::default()),
         Arc::new(FakeProcessPriority::default()),
     )
+    .with_timings(fast_timings())
     .start(
         config(root.path()),
         CaptureOutputs {
@@ -587,6 +599,7 @@ fn low_disk_warns_once_before_the_protective_stop() {
         Arc::new(Filling::default()),
         Arc::new(FakeProcessPriority::default()),
     )
+    .with_timings(fast_timings())
     .start(
         config(root.path()),
         CaptureOutputs {
@@ -777,7 +790,8 @@ fn start_on_thread(
         system.clone(),
         info,
         Arc::new(FakeProcessPriority::default()),
-    );
+    )
+    .with_timings(fast_timings());
     let outputs = CaptureOutputs {
         live: preview.clone(),
         events: preview.clone(),
@@ -966,7 +980,8 @@ fn startup_preview_gaps_wait_for_admission_and_rejected_starts_announce_nothing(
             system.clone(),
             Arc::new(Published(published)),
             priority,
-        );
+        )
+        .with_timings(fast_timings());
         let outputs = CaptureOutputs {
             live: preview.clone(),
             events: preview.clone(),

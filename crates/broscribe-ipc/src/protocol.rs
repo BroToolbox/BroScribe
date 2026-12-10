@@ -2225,4 +2225,17 @@ mod extension_tests {
                 "me": {"peak_dbfs": -6.0, "rms_dbfs": -18.5}})
         );
     }
+
+    #[test]
+    fn maintenance_errors_keep_their_code_through_ipc() {
+        use broscribe_core::maintenance::{BUSY_CODE, ERROR_CODE};
+        for code in [ERROR_CODE, BUSY_CODE] {
+            let error = Error::Service {
+                code,
+                message: "synthetic maintenance refusal".into(),
+            };
+            let received = IpcError::from(error).into_core();
+            assert_eq!(received.code(), code);
+        }
+    }
 }

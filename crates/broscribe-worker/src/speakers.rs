@@ -81,6 +81,18 @@ pub fn run(
     model_ids: (&str, &str),
     evidence: &mut dyn EvidenceSource,
 ) -> Result<()> {
+    run_with_heartbeat(start, input, out, models, model_ids, evidence, HEARTBEAT)
+}
+
+fn run_with_heartbeat(
+    start: &SpeakersStart,
+    input: Box<dyn BufRead + Send>,
+    out: Box<dyn Write + Send>,
+    models: &SpeakerModels<'_>,
+    model_ids: (&str, &str),
+    evidence: &mut dyn EvidenceSource,
+    heartbeat_interval: Duration,
+) -> Result<()> {
     let out: Out = Arc::new(Mutex::new(out));
     let mut driver = Driver::new(start)?;
     let poll = Duration::from_millis(start.settings.poll_ms);
@@ -123,9 +135,19 @@ pub fn run(
         },
     )?;
     std::thread::scope(|scope| {
+        struct Stop<'a> {
+            done: &'a AtomicBool,
+            thread: std::thread::Thread,
+        }
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                self.thread.unpark();
+            }
+        }
         let heartbeat_out = Arc::clone(&out);
         let (busy_since, pending_ms, done) = (&busy_since, &pending_ms, &done);
-        scope.spawn(move || {
+        let heartbeat = scope.spawn(move || {
             while !done.load(Ordering::Acquire) {
                 let since = busy_since.load(Ordering::Acquire);
                 let now = epoch.elapsed().as_millis() as u64;
@@ -141,9 +163,13 @@ pub fn run(
                 if write_event(&heartbeat_out, &beat).is_err() {
                     return;
                 }
-                std::thread::park_timeout(HEARTBEAT);
+                std::thread::park_timeout(heartbeat_interval);
             }
         });
+        let _stop = Stop {
+            done,
+            thread: heartbeat.thread().clone(),
+        };
         let busy = |on: bool| {
             let at = if on {
                 (epoch.elapsed().as_millis() as u64).max(1)
@@ -153,29 +179,25 @@ pub fn run(
             busy_since.store(at, Ordering::Release);
         };
         let mut emit = |event: SpeakersEvent| write_event(&out, &event);
-        let result = (|| -> Result<()> {
+        loop {
             loop {
-                loop {
-                    match rx.try_recv() {
-                        Ok(message) => driver.input(message, models, evidence, &busy, &mut emit)?,
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return Ok(()),
-                    }
-                }
-                let step = driver.step(models, evidence, &busy, &mut emit)?;
-                pending_ms.store((step.pending_s * 1000.0) as u64, Ordering::Release);
-                if step.finished {
-                    return Ok(());
-                }
-                match rx.recv_timeout(poll) {
+                match rx.try_recv() {
                     Ok(message) => driver.input(message, models, evidence, &busy, &mut emit)?,
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return Ok(()),
                 }
             }
-        })();
-        done.store(true, Ordering::Release);
-        result
+            let step = driver.step(models, evidence, &busy, &mut emit)?;
+            pending_ms.store((step.pending_s * 1000.0) as u64, Ordering::Release);
+            if step.finished {
+                return Ok(());
+            }
+            match rx.recv_timeout(poll) {
+                Ok(message) => driver.input(message, models, evidence, &busy, &mut emit)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
     })
 }
 
@@ -347,13 +369,57 @@ mod tests {
         assert!(!text.contains("embedding"));
     }
 
-    /// Evidence that takes `delay` to load, as a slow library read would.
-    struct Slow(Arc<Evidence>, Duration);
+    /// Evidence that waits until `gate` opens (or a safety timeout elapses),
+    /// simulating a slow library read deterministically without racing a fixed sleep.
+    struct Slow {
+        evidence: Arc<Evidence>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        timeout: Duration,
+    }
 
     impl EvidenceSource for Slow {
         fn current(&mut self) -> Result<Arc<Evidence>> {
-            std::thread::sleep(self.1);
-            Ok(Arc::clone(&self.0))
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            let deadline = Instant::now() + self.timeout;
+            while !*open {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, _) = cvar.wait_timeout(open, remaining).unwrap();
+                open = guard;
+            }
+            Ok(Arc::clone(&self.evidence))
+        }
+    }
+
+    struct NotifyOnBusyHeartbeat {
+        out: Shared,
+        line: Vec<u8>,
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Write for NotifyOnBusyHeartbeat {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = self.out.write(bytes)?;
+            self.line.extend_from_slice(&bytes[..n]);
+            while let Some(pos) = self.line.iter().position(|&b| b == b'\n') {
+                let line = std::str::from_utf8(&self.line[..pos]).unwrap_or("");
+                if let Ok(SpeakersEvent::Heartbeat { busy_ms, .. }) = SpeakersEvent::parse(line)
+                    && busy_ms > 0
+                {
+                    let (lock, cvar) = &*self.gate;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                self.line.drain(..=pos);
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.out.flush()
         }
     }
 
@@ -388,23 +454,31 @@ mod tests {
         // End of stdin after the sample: the worker exits once it is handled.
         drop(writer);
         let out = Shared::default();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let embedder = ToneEmbedder::new("tone", 16);
-        run(
+        let heartbeat = Duration::from_millis(20);
+        run_with_heartbeat(
             &start,
             Box::new(std::io::BufReader::new(reader)),
-            Box::new(out.clone()),
+            Box::new(NotifyOnBusyHeartbeat {
+                out: out.clone(),
+                line: Vec::new(),
+                gate: Arc::clone(&gate),
+            }),
             &SpeakerModels {
                 diarizer: &ScheduleDiarizer::default(),
                 embedder: &embedder,
             },
             ("diarizer", "embedder"),
-            &mut Slow(
-                Arc::new(Evidence {
+            &mut Slow {
+                evidence: Arc::new(Evidence {
                     fingerprint: "e".into(),
                     ..Default::default()
                 }),
-                HEARTBEAT + HEARTBEAT / 2,
-            ),
+                gate,
+                timeout: Duration::from_secs(2),
+            },
+            heartbeat,
         )
         .unwrap();
         drop(journal);

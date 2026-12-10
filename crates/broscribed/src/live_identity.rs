@@ -111,9 +111,6 @@ struct NameCache {
     names: HashMap<String, (Stamp, Option<String>)>,
 }
 
-/// How often the config is checked for a changed `[live] identity`.
-const CONFIG_POLL: Duration = Duration::from_secs(1);
-
 /// `[live] identity` as last applied from `<data_dir>/config.toml`. The
 /// file is re-read only when its size or modification time changes; a read
 /// that fails keeps the last applied value, and one older than it (by
@@ -124,25 +121,27 @@ struct ConfigWatch {
     revision: u64,
     enabled: bool,
     checked: Instant,
+    poll: Duration,
 }
 
 impl ConfigWatch {
-    fn new(data_dir: PathBuf) -> Self {
+    fn new(data_dir: PathBuf, poll: Duration) -> Self {
         let mut watch = Self {
             stamp: file_stamp(&Config::path(&data_dir)),
             data_dir,
             revision: 0,
             enabled: true,
             checked: Instant::now(),
+            poll: poll.max(Duration::from_millis(1)),
         };
         watch.apply();
         watch
     }
 
     /// Whether live speaker analysis is on; checks the file at most once
-    /// per [`CONFIG_POLL`].
+    /// per `poll`.
     fn enabled(&mut self) -> bool {
-        if self.checked.elapsed() >= CONFIG_POLL {
+        if self.checked.elapsed() >= self.poll {
             self.checked = Instant::now();
             let stamp = file_stamp(&Config::path(&self.data_dir));
             if stamp != self.stamp {
@@ -436,13 +435,14 @@ impl LivePreview {
     /// restarting a failed one with backoff; preview turns stay track-only
     /// meanwhile. Turning it off stops only this companion (`Disabled`);
     /// turning it on again starts a fresh epoch.
-    pub async fn supervise(
+    pub(crate) async fn supervise_with(
         self: Arc<Self>,
         worker: WorkerCommand,
         library: PathBuf,
         data_dir: PathBuf,
         stop: Arc<Shutdown>,
         admission: Arc<broscribe_core::maintenance::ModeLease>,
+        restart: LiveSettings,
     ) {
         // Reader-owned previews retain the same process admission through their library.
         if let Err(error) = admission.require_normal() {
@@ -483,19 +483,19 @@ impl LivePreview {
             );
             return;
         }
-        let mut config = ConfigWatch::new(data_dir);
+        let mut config = ConfigWatch::new(data_dir, restart.config_poll);
         'session: while !stop.is_triggered() {
             if !config.enabled() {
                 self.set_identity(LiveIdentityStatus::Disabled, self.epoch());
                 while !config.enabled() {
                     tokio::select! {
-                        () = tokio::time::sleep(CONFIG_POLL) => {}
+                        () = tokio::time::sleep(config.poll) => {}
                         () = stop.wait() => break 'session,
                     }
                 }
             }
             match self
-                .run_enabled(&worker, &library, &mut config, &stop, &admission)
+                .run_enabled(&worker, &library, &mut config, &stop, &admission, &restart)
                 .await
             {
                 Run::Stopped | Run::Finished => break,
@@ -504,7 +504,7 @@ impl LivePreview {
                     // Unavailable until the session ends or it is turned off.
                     while config.enabled() {
                         tokio::select! {
-                            () = tokio::time::sleep(CONFIG_POLL) => {}
+                            () = tokio::time::sleep(config.poll) => {}
                             () = stop.wait() => break 'session,
                         }
                     }
@@ -530,8 +530,8 @@ impl LivePreview {
         config: &mut ConfigWatch,
         stop: &Shutdown,
         admission: &Arc<broscribe_core::maintenance::ModeLease>,
+        restart: &LiveSettings,
     ) -> Run {
-        let restart = LiveSettings::default();
         let mut failures: u32 = 0;
         let mut load_timeouts: u32 = 0;
         loop {
@@ -712,7 +712,9 @@ impl LivePreview {
         let limit = (self.settings.progress_timeout_s * 1000.0) as u64;
         let hop_ms = (self.settings.hop_s * 1000.0) as u64;
         let load_ms = u64::try_from(load_deadline.as_millis()).unwrap_or(u64::MAX);
-        let tick = Duration::from_millis(limit.clamp(1, 1000));
+        let tick = Duration::from_millis(limit.clamp(1, 1000))
+            .min(config.poll)
+            .max(Duration::from_millis(1));
         let ended = loop {
             match w.child.try_wait() {
                 Ok(Some(status)) if status.success() => break Ended::Finished,
@@ -787,7 +789,7 @@ impl LivePreview {
         // A worker that said it cannot run is terminal, whichever way its end
         // was noticed first (exit, kill, or the line read after the exit).
         let ended = match (ended, progress.unavailable.get()) {
-            (Ended::Failed(_), Some(&reason)) => Ended::Unavailable(reason),
+            (Ended::Failed(_) | Ended::Finished, Some(&reason)) => Ended::Unavailable(reason),
             (ended, _) => ended,
         };
         (ended, progress.is_ready())
