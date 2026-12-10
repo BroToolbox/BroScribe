@@ -295,10 +295,15 @@ impl MeetingChange {
 struct ProfileState {
     details: Option<(Person, String)>,
     prints: Voiceprints,
+    kept_checks: identity_checks::Kept,
 }
 
 impl ProfileState {
-    fn load(lib: &Library, id: &PersonId) -> Result<Self> {
+    fn load_with_kept(
+        lib: &Library,
+        id: &PersonId,
+        kept_checks: identity_checks::Kept,
+    ) -> Result<Self> {
         let details = match lib.load_person_with_notes(id) {
             Ok((mut person, notes)) => {
                 person.hue = Some(person.hue());
@@ -308,12 +313,26 @@ impl ProfileState {
             Err(e) => return Err(e),
         };
         let prints = lib.load_voiceprints(id)?;
-        if prints.person_id != *id {
-            return Err(Error::InvalidInput(
-                "Voice samples belong to a different profile.".into(),
-            ));
-        }
-        Ok(Self { details, prints })
+        super::validate_voiceprints_owner(id, &prints)?;
+        Ok(Self {
+            details,
+            prints,
+            kept_checks,
+        })
+    }
+
+    fn load_capture(lib: &Library, id: &PersonId) -> Result<Self> {
+        let kept_checks = identity_checks::read_kept_or_warn(lib, id).unwrap_or_default();
+        Self::load_with_kept(lib, id, kept_checks)
+    }
+
+    fn load_for_replay(lib: &Library, id: &PersonId, needs_kept: bool) -> Result<Self> {
+        let kept_checks = if needs_kept {
+            identity_checks::read_kept(lib, id)?
+        } else {
+            identity_checks::Kept::new()
+        };
+        Self::load_with_kept(lib, id, kept_checks)
     }
 
     fn print_order(&self) -> Vec<String> {
@@ -331,6 +350,7 @@ struct ProfileChange {
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
     known_prints: BTreeSet<String>,
+    kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
 impl ProfileChange {
@@ -371,6 +391,27 @@ impl ProfileChange {
                 )
             }))
             .collect();
+        let mut new_kept = after.kept_checks;
+        let kept_checks = before
+            .kept_checks
+            .into_iter()
+            .filter_map(|(k, rev)| {
+                let change = Change::between(Some(rev), new_kept.remove(&k))?;
+                Some((k, change))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let kept_checks = kept_checks
+            .into_iter()
+            .chain(new_kept.into_iter().map(|(k, rev)| {
+                (
+                    k,
+                    Change {
+                        before: None,
+                        after: Some(rev),
+                    },
+                )
+            }))
+            .collect();
         Self {
             // An identification can create a profile. Keep the name in People,
             // where later independent decisions might already refer to it.
@@ -382,6 +423,7 @@ impl ProfileChange {
             prints,
             print_order,
             known_prints,
+            kept_checks,
         }
     }
 
@@ -420,6 +462,18 @@ impl ProfileChange {
                     state.prints.embeddings.insert(at, print);
                 }
                 (None, None) => {}
+            }
+        }
+        for (key, change) in &self.kept_checks {
+            let mut value = state.kept_checks.get(key).cloned();
+            change.replace(&mut value, redo, retry)?;
+            match value {
+                Some(rev) => {
+                    state.kept_checks.insert(key.clone(), rev);
+                }
+                None => {
+                    state.kept_checks.remove(key);
+                }
             }
         }
         // A merged-away profile must never lose samples learned since Undo.
@@ -565,7 +619,8 @@ impl ReviewCapture {
 
     pub(crate) fn person(&mut self, lib: &Library, id: &PersonId) -> Result<()> {
         if !self.people.contains_key(id) {
-            self.people.insert(id.clone(), ProfileState::load(lib, id)?);
+            self.people
+                .insert(id.clone(), ProfileState::load_capture(lib, id)?);
         }
         Ok(())
     }
@@ -628,8 +683,11 @@ impl ReviewCapture {
             }
         }
         for (id, before) in self.people {
-            let change =
-                ProfileChange::between(before, ProfileState::load(lib, &id)?, self.merge.is_some());
+            let change = ProfileChange::between(
+                before,
+                ProfileState::load_capture(lib, &id)?,
+                self.merge.is_some(),
+            );
             affected.insert(id.clone());
             people.insert(id, change);
         }
@@ -655,7 +713,7 @@ impl ReviewCapture {
         if meetings.is_empty()
             && people
                 .values()
-                .all(|p| p.details.is_none() && p.prints.is_empty())
+                .all(|p| p.details.is_none() && p.prints.is_empty() && p.kept_checks.is_empty())
             && exclusions.is_none()
             && sidecars.is_empty()
         {
@@ -831,7 +889,8 @@ impl ReviewEdit {
         let mut profiles = Vec::new();
         let mut models = BTreeSet::new();
         for (id, change) in &mut people {
-            let mut profile = ProfileState::load(&lib, id)?;
+            let mut profile =
+                ProfileState::load_for_replay(&lib, id, !change.kept_checks.is_empty())?;
             if !redo && !self.retrying {
                 // Redo must also restore samples the confirmation worker added after the edit.
                 change.print_order.after = profile.print_order();
@@ -904,9 +963,17 @@ impl ReviewEdit {
         }
         for profile in profiles.iter().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
-            tx.save_person_with_notes(person, notes)?;
-            tx.save_voiceprints(&profile.prints)?;
-            index.upsert_person(tx, person)?;
+            let change = &self.people[&person.id];
+            if change.details.is_some() {
+                tx.save_person_with_notes(person, notes)?;
+                index.upsert_person(tx, person)?;
+            }
+            if !change.prints.is_empty() {
+                tx.save_voiceprints(&profile.prints)?;
+            }
+            if !change.kept_checks.is_empty() {
+                identity_checks::write_kept(tx, &person.id, &profile.kept_checks)?;
+            }
         }
         if let Some(store) = &store {
             for (path, bytes, present) in &copies {

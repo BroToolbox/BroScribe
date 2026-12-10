@@ -35,7 +35,7 @@
 
 mod focus;
 mod identity;
-mod identity_checks;
+pub(crate) mod identity_checks;
 mod live_conflicts;
 mod render;
 mod short_reviews;
@@ -701,6 +701,8 @@ pub struct ReviewView {
     identity: identity::ReviewIdentity,
     identity_checks: identity_checks::Snapshot,
     open_identity_check: Option<PersonId>,
+    show_kept_identity_checks: bool,
+    check_naming: Option<identity_checks::CheckNamingSession>,
     /// The focused "Identify voices" mode, while it is open.
     focus: Option<focus::FocusMode>,
     waveform: focus::Waveform,
@@ -851,6 +853,8 @@ impl ReviewView {
             identity: identity::ReviewIdentity::default(),
             identity_checks: None,
             open_identity_check: None,
+            show_kept_identity_checks: false,
+            check_naming: None,
             focus: None,
             waveform: focus::Waveform::default(),
             staged_name: None,
@@ -1242,7 +1246,7 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.naming.is_some() {
+        if self.naming.is_some() || self.check_naming.is_some() {
             // Keys go to the picker.
             if ev.keystroke.key == "escape" {
                 self.cancel_naming(window, cx);
@@ -1263,7 +1267,7 @@ impl ReviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.naming.is_some() || self.row_popup.is_some() {
+        if self.naming.is_some() || self.check_naming.is_some() || self.row_popup.is_some() {
             cx.propagate();
             return;
         }
@@ -1748,11 +1752,14 @@ impl ReviewView {
             }
             self.end_naming(cx);
         }
+        self.cancel_check_naming(window, cx);
     }
 
     /// Closes the picker; later choices from it are ignored.
     fn end_naming(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.naming.take().is_none() {
+        let closed_row = self.naming.take().is_some();
+        let closed_check = self.check_naming.take().is_some();
+        if !closed_row && !closed_check {
             return false;
         }
         self.stop_focus_reference(cx);

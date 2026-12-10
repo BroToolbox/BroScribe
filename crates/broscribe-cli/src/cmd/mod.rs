@@ -217,6 +217,32 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 let spec = ctx.input_json("people keep-identification")?;
                 identity_checks::keep(ctx, spec)
             }
+            Some(PeopleCmd::KeepSample { .. }) => {
+                let spec = ctx.input_json("people keep-sample")?;
+                identity_checks::keep_sample(ctx, spec)
+            }
+            Some(PeopleCmd::ReopenIdentification {
+                person,
+                meeting,
+                speaker,
+                sample,
+                all,
+                spec_stdin,
+            }) => identity_checks::reopen(
+                ctx,
+                person.as_deref(),
+                meeting.as_deref(),
+                speaker.as_deref(),
+                sample.as_deref(),
+                all,
+                spec_stdin,
+            ),
+            Some(PeopleCmd::RemoveSample {
+                person,
+                sample,
+                dry_run,
+                yes,
+            }) => identity_checks::remove_sample(ctx, &person, &sample, dry_run || !yes),
             Some(PeopleCmd::Review) => identity_review::review(ctx),
             Some(PeopleCmd::Identify { .. }) => {
                 let spec = ctx.input_json("people identify")?;

@@ -188,6 +188,39 @@ impl Fixture {
         serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"))
     }
 
+    /// Runs the `broscribe` binary with piped stdin, returning `(code, stdout, stderr)`.
+    fn run_stdin(&self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
+            .arg("--library")
+            .arg(self.lib())
+            .args(args)
+            .env("BROSCRIBE_DATA_DIR", self.data_dir())
+            .env_remove("BROSCRIBE_LIBRARY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(1),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+
+    /// Runs the `broscribe` binary with `--json` and piped stdin; panics unless exit code is 0.
+    fn json_stdin(&self, args: &[&str], stdin: &str) -> Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        let (code, stdout, stderr) = self.run_stdin(&all, stdin);
+        assert_eq!(code, 0, "{args:?} failed: {stdout}{stderr}");
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{args:?}: {e}: {stdout}"))
+    }
+
     fn data_dir(&self) -> PathBuf {
         resolve_paths(self.deps.paths.as_ref()).unwrap().data_dir
     }
@@ -1654,6 +1687,193 @@ fn people_recheck_json_groups_confirmed_mismatches_with_the_comparison_evidence(
         assert_eq!(alert["recordings_below_floor"], 3);
         assert_eq!(alert["similarity_floor"].as_f64().unwrap() as f32, 0.35);
     }
+
+    // Keep, then reopen (single and --all), then unconfirm, then remove a bad enrollment sample.
+    let decision = alerts[0]["decision"].clone();
+    let kept = f.json_stdin(
+        &["people", "keep-identification", "--spec-stdin"],
+        &decision.to_string(),
+    );
+    assert_eq!(kept["kept"], decision);
+    let after_keep = f.json(&["people", "recheck"]);
+    assert_eq!(after_keep["alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(after_keep["kept"].as_array().unwrap().len(), 1);
+
+    let reopened = f.json(&[
+        "people",
+        "reopen-identification",
+        person.id.as_str(),
+        "--meeting",
+        "m-000001",
+        "--speaker",
+        "S1",
+    ]);
+    assert_eq!(reopened["reopened"], 1);
+    let after_reopen = f.json(&["people", "recheck"]);
+    assert_eq!(after_reopen["alerts"].as_array().unwrap().len(), 2);
+    assert!(after_reopen.get("kept").is_none());
+
+    // Keep again and reopen via --spec-stdin with all: true.
+    let _ = f.json_stdin(
+        &["people", "keep-identification", "--spec-stdin"],
+        &decision.to_string(),
+    );
+    let reopened_all = f.json_stdin(
+        &["people", "reopen-identification", "--spec-stdin"],
+        &serde_json::json!({ "person_id": person.id, "all": true }).to_string(),
+    );
+    assert_eq!(reopened_all["reopened"], 1);
+
+    // Unconfirm m-000001 S1 with --fence-stdin: stale grouping fence is refused,
+    // current fence succeeds and drops its sample.
+    let stale_fence = serde_json::json!({
+        "speaker_namespace": "",
+        "grouping_revision": "stale-grouping-rev",
+    });
+    let (code, out, err) = f.run_stdin(
+        &[
+            "--json",
+            "speakers",
+            "unconfirm",
+            "m-000001",
+            "S1",
+            "--person",
+            person.id.as_str(),
+            "--fence-stdin",
+        ],
+        &stale_fence.to_string(),
+    );
+    assert_eq!(code, 1, "{out}{err}");
+    let fence_err: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        fence_err["error"]["code"], "speakers_regrouped",
+        "{fence_err}"
+    );
+
+    let current_fence = broscribe_core::ops::SpeakerFence::of(
+        &lib.load_meeting(&MeetingId::parse("m-000001").unwrap())
+            .unwrap(),
+    );
+    let unconfirmed = f.json_stdin(
+        &[
+            "speakers",
+            "unconfirm",
+            "m-000001",
+            "S1",
+            "--person",
+            person.id.as_str(),
+            "--fence-stdin",
+        ],
+        &serde_json::to_string(&current_fence).unwrap(),
+    );
+    assert_eq!(unconfirmed["previous_person_id"], person.id.as_str());
+    assert_eq!(unconfirmed["samples_removed"], 1);
+    assert_eq!(unconfirmed["after"]["assignment"], "none");
+    let after_unconfirm = f.json(&["people", "recheck"]);
+    assert_eq!(after_unconfirm["alerts"].as_array().unwrap().len(), 1);
+
+    // Add a standalone outlier enrollment sample, keep it, reopen it via --sample,
+    // and then remove it via `people remove-sample`.
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &person.id,
+            vec![broscribe_core::schema::Voiceprint {
+                id: "vp-outlier-enroll".into(),
+                model: model.clone(),
+                dim: 2,
+                vector_b64: broscribe_core::schema::encode_vector(&[1.0, 0.0]),
+                source: broscribe_core::schema::VoiceprintSource {
+                    kind: broscribe_core::schema::VoiceprintKind::Enrollment,
+                    meeting_id: None,
+                    sha256: Some("ee".repeat(32)),
+                    start: 0.0,
+                    end: 4.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: broscribe_core::schema::Strength::Confirmed,
+                created_at: broscribe_core::schema::now(),
+            }],
+        )
+    })
+    .unwrap();
+    let with_outlier = f.json(&["people", "recheck"]);
+    let outlier = with_outlier["sample_outliers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sample_id"] == "vp-outlier-enroll")
+        .expect("enrollment outlier detected");
+    let keep_sample_spec = serde_json::json!({
+        "person_id": person.id,
+        "sample_id": "vp-outlier-enroll",
+        "revision": outlier["revision"],
+    });
+    let kept_sample = f.json_stdin(
+        &["people", "keep-sample", "--spec-stdin"],
+        &keep_sample_spec.to_string(),
+    );
+    assert_eq!(kept_sample["kept"]["sample_id"], "vp-outlier-enroll");
+    let after_keep_sample = f.json(&["people", "recheck"]);
+    assert!(
+        after_keep_sample
+            .get("kept_sample_outliers")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s["sample_id"] == "vp-outlier-enroll"))
+    );
+    let reopened_sample = f.json(&[
+        "people",
+        "reopen-identification",
+        person.id.as_str(),
+        "--sample",
+        "vp-outlier-enroll",
+    ]);
+    assert_eq!(reopened_sample["reopened"], 1);
+    // Missing --dry-run / --yes is refused.
+    let missing_confirm = f.run(&[
+        "people",
+        "remove-sample",
+        person.id.as_str(),
+        "vp-outlier-enroll",
+    ]);
+    assert_ne!(missing_confirm.0, 0);
+
+    let preview_remove = f.json(&[
+        "people",
+        "remove-sample",
+        person.id.as_str(),
+        "vp-outlier-enroll",
+        "--dry-run",
+    ]);
+    assert_eq!(preview_remove["preview"], true);
+    assert_eq!(preview_remove["sample_id"], "vp-outlier-enroll");
+    let still_present = f.json(&["people", "recheck"]);
+    assert!(
+        still_present
+            .get("sample_outliers")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(|s| s["sample_id"] == "vp-outlier-enroll"))
+    );
+    let removed = f.json(&[
+        "people",
+        "remove-sample",
+        person.id.as_str(),
+        "vp-outlier-enroll",
+        "--yes",
+    ]);
+    assert_eq!(removed["sample_id"], "vp-outlier-enroll");
+    let after_remove = f.json(&["people", "recheck"]);
+    assert!(
+        !after_remove
+            .get("sample_outliers")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .any(|s| s["sample_id"] == "vp-outlier-enroll")
+    );
 }
 
 #[test]

@@ -1165,3 +1165,182 @@ fn an_unreadable_meeting_is_reported_and_never_stops_the_rest() {
     let report = lab.status().report.unwrap();
     assert!(report.unreadable.is_empty(), "{report:?}");
 }
+
+/// An interrupted unconfirm leaves `people/.unconfirm-pending.json` and a
+/// queued `reidentify` job; running `reidentify` finishes the pending profile
+/// cleanup before scoring other meetings so rejected samples never linger.
+#[test]
+fn reidentify_finishes_pending_unconfirm_cleanup_before_sweeping() {
+    let lab = Lab::new(MODEL, usual());
+    let a = lab.meeting(&[e(0)]);
+    let b = lab.meeting(&[e(0)]);
+    let ana = lab.name(&a, 1, "Ana Invented").person_id;
+    lab.finish();
+    assert_eq!(lab.state(&b, 1), (Assignment::Auto, Some(ana.clone())));
+
+    // Simulate an unconfirm of `a/S1` that already updated `meeting.json` and
+    // queued `reidentify`, but stopped before removing Ana's voiceprints.
+    let lib = lab.lib();
+    let mut meeting_a = lib.load_meeting(&a).unwrap();
+    let s1 = SpeakerId::new(1).unwrap();
+    let before = broscribe_core::ops::SpeakerState::of(meeting_a.speaker(s1).unwrap());
+    let fence = broscribe_core::ops::SpeakerFence::of(&meeting_a);
+    let rev = broscribe_core::ops::speaker_revision(&meeting_a, meeting_a.speaker(s1).unwrap());
+    let sample_ids: Vec<String> = lib
+        .load_voiceprints(&ana)
+        .unwrap()
+        .embeddings
+        .iter()
+        .filter(|v| v.source.meeting_id.as_ref() == Some(&a))
+        .map(|v| v.id.clone())
+        .collect();
+    assert!(!sample_ids.is_empty());
+
+    let speaker = meeting_a.speaker_mut(s1).unwrap();
+    speaker.assignment = Assignment::None;
+    speaker.person_id = None;
+    speaker.rejected_person_ids.push(ana.clone());
+    lib.write(|tx| tx.save_meeting(&meeting_a)).unwrap();
+
+    let pending_path = lib
+        .root()
+        .join(paths::PEOPLE_DIR)
+        .join(".unconfirm-pending.json");
+    let pending_json = serde_json::json!({
+        format!("{a}/{s1}/{ana}"): {
+            "meeting_id": a,
+            "speaker_id": s1,
+            "speaker_namespace": meeting_a.speaker_namespace,
+            "previous_person_id": ana,
+            "affected_speakers": [s1],
+            "removed_sample_ids": sample_ids,
+            "model": MODEL,
+            "dropped_models": [MODEL],
+            "before_state": before,
+            "original_fence": fence,
+            "original_revisions": { "S1": rev },
+            "separated": [{
+                "speaker_id": "S2",
+                "kept": s1,
+                "reason": "captions",
+                "person_id": ana,
+                "message": "S2 was separated"
+            }]
+        }
+    });
+    std::fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
+
+    lab.request(Some(&a));
+    lab.finish();
+
+    assert!(!pending_path.exists());
+    assert!(
+        lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .all(|v| v.source.meeting_id.as_ref() != Some(&a)),
+        "reidentify must drain pending unconfirm and remove Ana's rejected sample"
+    );
+    let vector_jobs = lab
+        .queue()
+        .list(broscribe_core::queue::VECTORS_KIND)
+        .unwrap();
+    let vec_job = vector_jobs
+        .iter()
+        .find(|job| job.input["meeting_id"] == a.as_str())
+        .expect("reidentify drain must queue refresh-vectors for separated pending unconfirm");
+    assert_eq!(
+        vec_job.input["search_confirmation"],
+        serde_json::json!(""),
+        "recovered vector refresh must stay strictly local-only without persisted Search approval"
+    );
+    // Because Ana lost her only confirmed sample before the sweep, `b/S1` is no
+    // longer auto-named as Ana.
+    assert_eq!(lab.state(&b, 1), (Assignment::None, None));
+}
+
+/// A persistently failing pending-unconfirm marker (for example an unwritable
+/// meeting folder while the queue remains writable) must NOT starve or livelock
+/// `reidentify`: the sweep advances to other healthy meetings and preserves the
+/// marker for later recovery.
+#[cfg(unix)]
+#[test]
+fn reidentify_advances_past_persistently_failing_pending_unconfirm_marker() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct RestoreDirPerms(std::path::PathBuf);
+    impl Drop for RestoreDirPerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let lab = Lab::new(MODEL, usual());
+    let a = lab.meeting(&[e(0)]);
+    let b = lab.meeting(&[e(1)]);
+    let c = lab.meeting(&[e(1)]);
+    let ana = lab.name(&a, 1, "Ana Invented").person_id;
+    let bia = lab.name(&b, 1, "Bia Invented").person_id;
+    let lib = lab.lib();
+
+    let mut meeting_a = lib.load_meeting(&a).unwrap();
+    let s1 = SpeakerId::new(1).unwrap();
+    let before = broscribe_core::ops::SpeakerState::of(meeting_a.speaker(s1).unwrap());
+    let fence = broscribe_core::ops::SpeakerFence::of(&meeting_a);
+    let rev = broscribe_core::ops::speaker_revision(&meeting_a, meeting_a.speaker(s1).unwrap());
+    let sample_ids: Vec<String> = lib
+        .load_voiceprints(&ana)
+        .unwrap()
+        .embeddings
+        .iter()
+        .filter(|v| v.source.meeting_id.as_ref() == Some(&a))
+        .map(|v| v.id.clone())
+        .collect();
+    let speaker = meeting_a.speaker_mut(s1).unwrap();
+    speaker.assignment = Assignment::None;
+    speaker.person_id = None;
+    speaker.rejected_person_ids.push(ana.clone());
+    lib.write(|tx| tx.save_meeting(&meeting_a)).unwrap();
+
+    let pending_path = lib
+        .root()
+        .join(paths::PEOPLE_DIR)
+        .join(".unconfirm-pending.json");
+    let pending_json = serde_json::json!({
+        format!("{a}/{s1}/{ana}"): {
+            "meeting_id": a,
+            "speaker_id": s1,
+            "speaker_namespace": meeting_a.speaker_namespace,
+            "previous_person_id": ana,
+            "affected_speakers": [s1],
+            "removed_sample_ids": sample_ids,
+            "model": MODEL,
+            "dropped_models": [MODEL],
+            "before_state": before,
+            "original_fence": fence,
+            "original_revisions": { "S1": rev },
+            "separated": []
+        }
+    });
+    std::fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
+
+    // Make Ana's person folder read-only so `tx.save_voiceprints` fails
+    // persistently during drain (after `tx.save_meeting` and `index.upsert_meeting`)
+    // while the queue and healthy meeting `c` stay writable.
+    let ana_dir = lib.person_dir(&ana);
+    let _guard = RestoreDirPerms(ana_dir.clone());
+    std::fs::set_permissions(&ana_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::File::create(ana_dir.join(".probe-write")).is_ok() {
+        let _ = std::fs::remove_file(ana_dir.join(".probe-write"));
+        return;
+    }
+
+    // `reidentify` must finish cleanly without looping, visit healthy meeting `c`,
+    // auto-name `c/S1` as Bia, and preserve `a`'s marker for later recovery.
+    lab.request(Some(&a));
+    lab.finish();
+    assert_eq!(lab.state(&c, 1), (Assignment::Auto, Some(bia)));
+    assert!(pending_path.exists());
+    assert_eq!(lab.status().state, JobState::Done);
+}

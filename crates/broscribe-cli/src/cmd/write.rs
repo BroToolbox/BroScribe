@@ -983,6 +983,54 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 write_separations(out, &outcome.separated)
             })
         }
+        SpeakersCmd::Unconfirm {
+            meeting,
+            speaker,
+            person,
+            fence_stdin,
+        } => {
+            let mid = meeting_id(&meeting)?;
+            let sid = speaker_id(&speaker)?;
+            let fence = read_fence(ctx, fence_stdin, "speakers unconfirm")?;
+            let outcome = ops::with_index(&lib, |tx, index| {
+                ops::unconfirm_speaker_checked(
+                    tx,
+                    index,
+                    &mid,
+                    sid,
+                    person.as_deref(),
+                    fence.as_ref(),
+                    None,
+                    &model,
+                    thresholds.as_ref(),
+                )
+            })?;
+            if let Some(target) = &outcome.retention {
+                let publications = std::slice::from_ref(target.revision());
+                if outcome.separated.is_empty() {
+                    super::retain_publications(ctx, &lib, publications);
+                } else {
+                    super::after_identity(ctx, &lib, &config, publications);
+                }
+            }
+            let agent_notified = super::kick_recheck(ctx);
+            let people = lib.people_lookup()?;
+            let mut value = to_value(&outcome)?;
+            value["meeting_id"] = json!(mid);
+            value["previous_person_name"] = json!(people.display_name(&outcome.previous_person_id));
+            value["agent_notified"] = json!(agent_notified);
+            ctx.emit(value, |out| {
+                writeln!(
+                    out,
+                    "Unconfirmed {} for {mid} {}; now {}.",
+                    name_of(&people, Some(&outcome.previous_person_id)),
+                    outcome.speaker_id,
+                    state_str(&people, &outcome.after)
+                )?;
+                write_redirect(out, outcome.redirected_from, outcome.speaker_id)?;
+                write_separations(out, &outcome.separated)
+            })
+        }
         SpeakersCmd::Merge {
             targets,
             auto: true,

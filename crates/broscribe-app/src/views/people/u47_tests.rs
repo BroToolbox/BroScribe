@@ -850,6 +850,8 @@ fn r12_person_trailing_links_reveal_their_own_bounds(cx: &mut TestAppContext) {
                 meeting_title: None,
                 meeting_date: None,
                 clip: None,
+                outlier: None,
+                removable: true,
             })
             .collect();
         cx.notify();
@@ -2214,4 +2216,317 @@ fn r76_people_discard_question_is_not_clipped_at_largest(cx: &mut TestAppContext
         discard.top() >= viewport.top() && discard.bottom() <= viewport.bottom(),
         "person-discard ({discard:?}) must fit completely inside person-detail-viewport ({viewport:?}) at Largest"
     );
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut TestAppContext) {
+    use broscribe_core::schema::{
+        Centroid, ProcessingStatus, Speaker, Voiceprint, encode_vector, now,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let config = broscribe_core::config::Config::default();
+    let model = config.profile.speaker_embedding.clone();
+    let person = Person::new(PersonId::parse("p-000010").unwrap(), "Synthetic Lee");
+    save_people(&lib, &[&person]);
+
+    let sid1 = broscribe_core::SpeakerId::new(1).unwrap();
+    for (n, voice) in [
+        (1, [0.0f32, 1.0]),
+        (2, [0.0, 1.0]),
+        (3, [0.0, 1.0]),
+        (4, [1.0, 0.0]),
+    ] {
+        let id = MeetingId::parse(&format!("m-00020{n}")).unwrap();
+        let mut m = Meeting::new(
+            id.clone(),
+            Source::Import,
+            chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+        );
+        m.title = Some(format!("Synthetic check {n}"));
+        m.processing.status = ProcessingStatus::Done;
+        let mut sp = Speaker::new(sid1, "t0");
+        sp.talk_s = 6.0;
+        sp.centroid = Some(Centroid::new(&model, &voice, 2));
+        m.speakers.push(sp);
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            ops::name_speaker(tx, index, &id, sid1, person.id.as_str(), vec![], &model)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    // Add a standalone outlier enrollment sample before keeping m-000204 so
+    // the kept decision's evidence revision matches the current voiceprints.
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &person.id,
+            vec![Voiceprint {
+                id: "vp-people-outlier".into(),
+                model: model.clone(),
+                dim: 2,
+                vector_b64: encode_vector(&[1.0, 0.0]),
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Enrollment,
+                    meeting_id: None,
+                    sha256: Some("bb".repeat(32)),
+                    start: 0.0,
+                    end: 4.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: now(),
+            }],
+        )
+    })
+    .unwrap();
+
+    // Keep the mismatch on m-000204 so it appears in kept identifications.
+    let initial_checks = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(initial_checks.alerts.len(), 1);
+    lib.write(|tx| ops::keep_identification(tx, &initial_checks.alerts[0].decision, &config))
+        .unwrap();
+
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    select(&people, &person, &mut visual);
+
+    // Outlier sample surfaces at row 0 with "Sounds different", Keep sample, Remove sample, and status banner.
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("person-voice-outliers");
+        assert!(
+            tree.read(tree.find("sample-row-0"))
+                .1
+                .contains("Sounds different")
+        );
+        tree.assert_button_label("sample-keep-0", "Keep sample");
+        tree.assert_button_label("sample-remove-0", "Remove sample");
+        tree.find("person-kept-identifications-toggle");
+    });
+
+    // Keep the flagged sample from People › Voice, verify it moves to kept checks, and undo it.
+    click(&mut visual, "sample-keep-0", Role::Button);
+    visual.run_until_parked();
+    let after_keep_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(after_keep_sample.kept_sample_outliers.len(), 1);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    let after_undo_keep_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert!(after_undo_keep_sample.kept_sample_outliers.is_empty());
+
+    // Simulate an active profile-edit undo AND then remove a sample; keyboard Cmd-Z
+    // must undo the newer sample removal (not the older profile edit).
+    let sample_id_0 = people.read_with(&visual, |view, _| {
+        let detail = view.detail.as_ref().unwrap();
+        detail
+            .samples
+            .iter()
+            .find(|s| s.outlier.is_some())
+            .unwrap()
+            .id
+            .clone()
+    });
+    people.update(&mut visual, |view, cx| {
+        view.undo = Some(PeopleView::offer_undo(
+            person.id.clone(),
+            "stale-profile-undo".into(),
+            "Saved Synthetic Robin.".into(),
+            cx,
+        ));
+        cx.notify();
+    });
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        !lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+    assert!(
+        people.read_with(&visual, |view, _| view.undo.is_none()),
+        "installing identity_undo must clear older profile-edit undo"
+    );
+    // Focus detail pane and dispatch keyboard Undo action.
+    people.update_in(&mut visual, |view, window, cx| {
+        view.detail_focus.focus(window, cx);
+    });
+    visual.dispatch_action(gpui::component::input::Undo);
+    visual.run_until_parked();
+    assert!(
+        lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0),
+        "keyboard Undo must restore the removed voice sample"
+    );
+
+    // Live unconfirmed auto sample hides Remove sample in People › Voice.
+    let auto_mid = MeetingId::parse("m-000209").unwrap();
+    let mut auto_m = Meeting::new(
+        auto_mid.clone(),
+        Source::Import,
+        DateTime::parse_from_rfc3339("2026-11-05T10:00:00Z").unwrap(),
+    );
+    auto_m.processing.status = ProcessingStatus::Done;
+    let mut auto_sp = Speaker::new(sid1, "t0");
+    auto_sp.talk_s = 5.0;
+    auto_sp.assignment = broscribe_core::schema::Assignment::Auto;
+    auto_sp.person_id = Some(person.id.clone());
+    auto_sp.centroid = Some(Centroid::new(&model, &[0.0, 1.0], 1));
+    auto_m.speakers.push(auto_sp);
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&auto_m)?;
+        tx.save_meeting(&auto_m)?;
+        index.upsert_meeting(tx, &auto_m)?;
+        let weak = ops::weak_sample(&auto_m, sid1, &person.id)?.unwrap();
+        tx.upsert_voiceprints(&person.id, vec![weak])?;
+        Ok(())
+    })
+    .unwrap();
+    let detail_with_auto = load_detail(&lib, &person.id).unwrap();
+    let auto_sample = detail_with_auto
+        .samples
+        .iter()
+        .find(|s| s.kind == VoiceprintKind::Auto && s.strength == Strength::Weak)
+        .expect("live auto sample loaded");
+    assert!(!auto_sample.removable);
+
+    // Expand kept identifications, reopen the kept check, and undo reopening.
+    click(
+        &mut visual,
+        "person-kept-identifications-toggle",
+        Role::Button,
+    );
+    visual.run_until_parked();
+    click(&mut visual, "person-kept-reopen-0", Role::Button);
+    visual.run_until_parked();
+    let after_reopen = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(after_reopen.alerts.len(), 1);
+    assert!(after_reopen.kept.is_empty());
+
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    let after_undo_reopen = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert!(after_undo_reopen.alerts.is_empty());
+    assert_eq!(after_undo_reopen.kept.len(), 1);
+
+    // Removing a sample installs identity_undo. While another identity write is
+    // busy (`identity_action_busy == true`), both Undo button and keyboard Undo
+    // must be blocked without consuming or starting replay of `identity_undo`.
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    assert!(people.read_with(&visual, |view, _| matches!(
+        view.identity_undo,
+        Some(IdentityUndo::Ready { .. })
+    )));
+    people.update(&mut visual, |view, cx| {
+        view.identity_action_busy = true;
+        // Also install an earlier profile-edit Undo offer: while an identity
+        // action is in flight, BOTH profile-edit Undo and identity Undo (button,
+        // keyboard shortcut, and menu `can_undo_for_focus`) must be blocked.
+        view.undo = Some(PersonUndo {
+            person: person.id.clone(),
+            undo_id: "synthetic-undo-id".into(),
+            running: false,
+            saved_message: "Saved.".into(),
+            _expiry: Task::ready(()),
+        });
+        view.message = Some(PeopleMessage {
+            words: "Saved.".into(),
+            copy: None,
+        });
+        cx.notify();
+    });
+    visual.run_until_parked();
+    people.update_in(&mut visual, |view, window, cx| {
+        view.detail_focus.focus(window, cx);
+        assert!(
+            !view.can_undo_for_focus(window, cx),
+            "Edit → Undo menu state must be disabled while identity_action_busy is true"
+        );
+    });
+    click(&mut visual, "person-undo-edit", Role::Button);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.dispatch_action(gpui::component::input::Undo);
+    people.update(&mut visual, |view, cx| {
+        view.undo_edit(cx);
+        view.undo_identity_action(cx);
+    });
+    visual.run_until_parked();
+    assert!(
+        people.read_with(&visual, |view, _| {
+            matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
+                && view.undo.as_ref().is_some_and(|u| !u.running)
+        }),
+        "both profile-edit Undo and identity Undo must stay untouched while identity_action_busy is true"
+    );
+    people.update_in(&mut visual, |view, window, cx| {
+        view.identity_action_busy = false;
+        assert!(
+            view.can_undo_for_focus(window, cx),
+            "Edit → Undo menu state must re-enable once identity_action_busy clears"
+        );
+        view.undo = None;
+        cx.notify();
+    });
+
+    // A no-op reopen (check already open) must display "Check was already open."
+    // while preserving the existing identity_undo receipt.
+    let unrelated_meeting = MeetingId::parse("m-000299").unwrap();
+    people.update(&mut visual, |view, cx| {
+        view.reopen_kept_check(
+            person.id.clone(),
+            Some(unrelated_meeting.clone()),
+            Some(sid1),
+            cx,
+        );
+    });
+    visual.run_until_parked();
+    assert!(people.read_with(&visual, |view, _| {
+        view.message
+            .as_ref()
+            .is_some_and(|m| m.words == "Check was already open.")
+            && matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
+    }));
+
+    // Undo still restores the removed sample after the no-op reopen.
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+
+    // Unreadable unrelated profile surfaces in People Identifications.
+    let corrupt_id = lib.new_person_id();
+    let corrupt_person = Person::new(corrupt_id.clone(), "Synthetic Corrupt");
+    lib.write(|tx| tx.save_person(&corrupt_person)).unwrap();
+    std::fs::write(
+        lib.person_dir(&corrupt_id)
+            .join(broscribe_core::paths::VOICEPRINTS_JSON),
+        "{corrupt",
+    )
+    .unwrap();
+    people.update(&mut visual, |view, cx| view.load_detail(cx));
+    visual.run_until_parked();
+    let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+    let notice = tree.find("person-identity-checks-incomplete-profiles");
+    assert_eq!(tree.nodes[notice].name, "1 profile could not be checked");
 }

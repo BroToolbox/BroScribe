@@ -175,6 +175,32 @@ enum SessionCommand {
         person: String,
         fence: Option<ops::SpeakerFence>,
     },
+    Unconfirm {
+        meeting: broscribe_core::MeetingId,
+        speaker: broscribe_core::SpeakerId,
+        person: Option<String>,
+        fence: Option<ops::SpeakerFence>,
+        revision: Option<String>,
+    },
+    RemoveSample {
+        person: String,
+        sample_id: String,
+    },
+    KeepIdentification {
+        decision: ops::IdentityCheckDecision,
+    },
+    KeepSample {
+        decision: ops::SampleOutlierDecision,
+    },
+    ReopenIdentification {
+        person: String,
+        meeting: Option<broscribe_core::MeetingId>,
+        speaker: Option<broscribe_core::SpeakerId>,
+    },
+    ReopenSample {
+        person: String,
+        sample_id: String,
+    },
     Group {
         meeting: broscribe_core::MeetingId,
         kept: broscribe_core::SpeakerId,
@@ -201,6 +227,12 @@ const MCP_UNDO_LIMIT: usize = 64;
 pub(crate) struct EditHistory {
     undo: Vec<ops::ReviewEdit>,
     redo: Vec<ops::ReviewEdit>,
+}
+
+impl EditHistory {
+    pub(crate) fn status(&self) -> (bool, bool) {
+        (!self.undo.is_empty(), !self.redo.is_empty())
+    }
 }
 
 pub(super) fn edit_session(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -443,6 +475,80 @@ fn session_command(
                         .as_ref()
                         .map(|target| target.revision().clone());
                     json!(outcome)
+                }
+                SessionCommand::Unconfirm {
+                    meeting,
+                    speaker,
+                    person,
+                    fence,
+                    revision,
+                } => {
+                    let outcome = ops::unconfirm_speaker_checked(
+                        tx,
+                        index,
+                        &meeting,
+                        speaker,
+                        person.as_deref(),
+                        fence.as_ref(),
+                        revision.as_deref(),
+                        model,
+                        thresholds.as_ref(),
+                    )?;
+                    if !outcome.separated.is_empty() {
+                        vectors(tx, &meeting)?;
+                    }
+                    publication = outcome
+                        .retention
+                        .as_ref()
+                        .map(|target| target.revision().clone());
+                    json!(outcome)
+                }
+                SessionCommand::RemoveSample { person, sample_id } => {
+                    let person_id = ops::find_person(tx.library(), &person)?
+                        .map(|p| p.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    json!(ops::remove_voice_sample(tx, &person_id, &sample_id)?)
+                }
+                SessionCommand::KeepIdentification { decision } => {
+                    ops::keep_identification(tx, &decision, config)?;
+                    json!({ "kept": decision })
+                }
+                SessionCommand::KeepSample { decision } => {
+                    ops::keep_sample_outlier(tx, &decision, config)?;
+                    json!({ "kept_sample": decision })
+                }
+                SessionCommand::ReopenIdentification {
+                    person,
+                    meeting,
+                    speaker,
+                } => {
+                    let person_id = ops::find_person(tx.library(), &person)?
+                        .map(|p| p.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    let reopened = ops::reopen_identification(
+                        tx,
+                        &person_id,
+                        meeting.as_ref(),
+                        speaker,
+                        model,
+                    )?;
+                    json!({
+                        "person_id": person_id,
+                        "meeting_id": meeting,
+                        "speaker_id": speaker,
+                        "reopened": reopened,
+                    })
+                }
+                SessionCommand::ReopenSample { person, sample_id } => {
+                    let person_id = ops::find_person(tx.library(), &person)?
+                        .map(|p| p.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", person.trim())))?;
+                    let reopened = ops::reopen_sample_outlier(tx, &person_id, &sample_id, model)?;
+                    json!({
+                        "person_id": person_id,
+                        "sample_id": sample_id,
+                        "reopened": reopened,
+                    })
                 }
                 SessionCommand::Group {
                     meeting,
@@ -705,5 +811,218 @@ mod tests {
             expected.enrichment.as_ref().unwrap().actions
         );
         assert!(ops::review_dismissed(&redone, SpeakerId::new(1).unwrap()));
+    }
+
+    #[test]
+    fn parity_session_replays_unconfirm_sample_removal_and_kept_actions() {
+        use broscribe_core::schema::{
+            Assignment, Centroid, Person, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
+            encode_vector,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path()).unwrap();
+        let config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        let now = broscribe_core::schema::now();
+        let person = Person::new(
+            broscribe_core::PersonId::parse("p-0000b1").unwrap(),
+            "Ana Synthetic",
+        );
+        let sid = SpeakerId::new(1).unwrap();
+        let mid_outlier = MeetingId::parse("m-0000b1").unwrap();
+        lib.write(|tx| tx.save_person(&person)).unwrap();
+        for (mid_str, vec) in [
+            ("m-0000b1", [0.0_f32, 1.0]),
+            ("m-0000b2", [1.0_f32, 0.0]),
+            ("m-0000b3", [1.0_f32, 0.0]),
+            ("m-0000b4", [1.0_f32, 0.0]),
+        ] {
+            let mid = MeetingId::parse(mid_str).unwrap();
+            let mut m = Meeting::new(mid.clone(), Source::Import, now);
+            m.processing.status = ProcessingStatus::Done;
+            m.duration_s = 12.0;
+            let mut sp = Speaker::new(sid, "t0");
+            sp.talk_s = 10.0;
+            sp.centroid = Some(Centroid {
+                model: model.clone(),
+                dim: 2,
+                vector_b64: encode_vector(&vec),
+                n_turns: 1,
+                ranges: Vec::new(),
+            });
+            m.speakers.push(sp);
+            lib.write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+            ops::with_index(&lib, |tx, index| {
+                ops::name_speaker(tx, index, &mid, sid, person.id.as_str(), Vec::new(), &model)
+            })
+            .unwrap();
+        }
+        // Add a standalone outlier enrollment sample to exercise remove_sample -> undo -> redo.
+        lib.write(|tx| {
+            tx.upsert_voiceprints(
+                &person.id,
+                vec![Voiceprint {
+                    id: "vp-session-enroll".into(),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[0.0, 1.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Enrollment,
+                        meeting_id: None,
+                        sha256: Some("ee".repeat(32)),
+                        start: 0.0,
+                        end: 4.0,
+                        ranges: Vec::new(),
+                        speaker_id: None,
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now,
+                }],
+            )
+        })
+        .unwrap();
+
+        let mut undo = Vec::new();
+        let mut redo = Vec::new();
+        let mut apply = |request: serde_json::Value| {
+            session_command(
+                &lib,
+                &config,
+                serde_json::from_value(request).unwrap(),
+                &mut undo,
+                &mut redo,
+                CLI_UNDO_LIMIT,
+            )
+            .unwrap()
+        };
+
+        // 1. Keep sample -> reopen sample -> undo -> redo.
+        let checks = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+        let outlier = checks
+            .sample_outliers
+            .iter()
+            .find(|s| s.sample_id == "vp-session-enroll")
+            .unwrap();
+        apply(json!({
+            "action": "keep_sample",
+            "decision": outlier.decision(),
+        }));
+        assert_eq!(
+            ops::identity_checks(&lib, Some(&person.id), &config)
+                .unwrap()
+                .kept_sample_outliers
+                .len(),
+            1
+        );
+        apply(json!({
+            "action": "reopen_sample",
+            "person": person.id,
+            "sample_id": "vp-session-enroll",
+        }));
+        assert!(
+            ops::identity_checks(&lib, Some(&person.id), &config)
+                .unwrap()
+                .kept_sample_outliers
+                .is_empty()
+        );
+        apply(json!({"action": "undo"}));
+        assert_eq!(
+            ops::identity_checks(&lib, Some(&person.id), &config)
+                .unwrap()
+                .kept_sample_outliers
+                .len(),
+            1
+        );
+        apply(json!({"action": "redo"}));
+        assert!(
+            ops::identity_checks(&lib, Some(&person.id), &config)
+                .unwrap()
+                .kept_sample_outliers
+                .is_empty()
+        );
+
+        // 2. Remove enrollment sample -> undo restores it -> redo removes it again.
+        apply(json!({
+            "action": "remove_sample",
+            "person": person.id,
+            "sample_id": "vp-session-enroll",
+        }));
+        assert!(
+            !lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-session-enroll")
+        );
+        apply(json!({"action": "undo"}));
+        assert!(
+            lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-session-enroll")
+        );
+        apply(json!({"action": "redo"}));
+        assert!(
+            !lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-session-enroll")
+        );
+
+        // 3. Unconfirm speaker -> undo restores confirmation and sample -> redo unconfirms again.
+        let loaded = lib.load_meeting(&mid_outlier).unwrap();
+        let fence = ops::SpeakerFence::of(&loaded);
+        let rev = ops::speaker_revision(&loaded, loaded.speaker(sid).unwrap());
+        apply(json!({
+            "action": "unconfirm",
+            "meeting": mid_outlier,
+            "speaker": "S1",
+            "person": person.id,
+            "fence": fence,
+            "revision": rev,
+        }));
+        assert_eq!(
+            lib.load_meeting(&mid_outlier)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::None
+        );
+        apply(json!({"action": "undo"}));
+        assert_eq!(
+            lib.load_meeting(&mid_outlier)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::Confirmed
+        );
+        assert!(
+            lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.source.meeting_id.as_ref() == Some(&mid_outlier))
+        );
+        apply(json!({"action": "redo"}));
+        assert_eq!(
+            lib.load_meeting(&mid_outlier)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::None
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! `broscribe mcp`: the MCP server on stdio (design §11, rmcp 3.9.0).
 //!
 //! The read tools are `search_meetings`, `search_utterances`, `get_meeting`, `generation_status`, `get_transcript`, `list_people`, `get_person`, `list_action_items`, `list_decisions`, `list_speaker_reviews`, `preview_short_speaker_reviews`, `people_review`, `speaker_voice_matches`, `recheck_identifications`, `speaker_duplicates`, `list_templates`, `get_template_result`, `search_templates`, `export_meeting`, `get_live_preview`, `get_diagnostics`, `get_recording_status`, `get_daemon_status`, `list_recording_prompts`, `get_queue_status`, `list_activity`, `get_identity_status`, `list_live_speaker_reviews`, `get_speaker_samples`, `list_person_samples`, `get_library_filters`, `get_library_disk_usage`, `check_library`, `get_meeting_timeline`, `list_meeting_review_notes`, `show_meeting_record`, `find_transcript`, `get_about`, `get_version`, `get_maintenance_status`, `get_app_permissions`, `get_detection_status`, `dump_reader_structure`, `list_audio_devices`, `get_microphone_pin`, `get_audio_check_status`, `list_models`, `check_models`, `get_setup_model_check`, `get_voice_enrollment_status`, `get_setup_status`, `get_voice_passage`, `get_setup_diagnostics`, `list_providers`, `list_provider_models`, `get_summary_instructions`, `get_template_definition`, `get_calendar_status`, `list_upcoming_calendar_events`, `list_calendar_accounts`, `list_calendars`, `get_calendar_login_attempt`, `search_directory`, `get_agent_tools_status`, `get_mcp_status`, `get_app_setting`, `get_text_size`, `get_theme`, `get_speaker_grouping`, `get_speaker_naming`, `get_library_folder`, `get_default_language`, `get_word_list`, `get_window_settings`, `get_import_handling`, `get_consent_reminder`, `get_automatic_summaries`, `preview_import`, `preview_index_repair`, `search_people`, `list_library_meetings`, `poll_daemon_events`, `preview_identity_reresolution`.
-//! The write tools are `edit_person`, `keep_identification`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `install_agent_tools`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`.
+//! The write tools are `edit_person`, `keep_identification`, `keep_sample_outlier`, `reopen_identification`, `remove_voice_sample`, `add_person`, `check_review_note`, `edit_action`, `cancel_generation`, `restore_generation`, `forget_person`, `forget_voice`, `reject_speaker`, `unconfirm_speaker`, `dismiss_speaker_review`, `restore_speaker_review`, `name_speaker`, `undo_live_speaker_name`, `tag_meeting`, `set_meeting_title`, `update_action_status`, `start_recording`, `pause_recording`, `resume_recording`, `stop_recording`, `process_recording_now`, `bookmark_recording`, `note_recording`, `set_recording_language`, `tag_recording`, `set_recording_participant`, `set_recording_title`, `set_recording_auto_stop`, `retry_recording`, `answer_recording_prompt`, `attribute_live_turn`, `dismiss_live_speaker_review`, `attribute_transcript_lines`, `queue_reprocess_meeting`, `import_recording`, `repair_library_index`, `check_recording_file`, `prepare_meeting_audio`, `export_meeting_clip`, `export_person_clip`, `undo_person_edit`, `start_daemon`, `install_daemon`, `show_app`, `request_app_permission`, `set_app_setting`, `set_text_size`, `set_theme`, `set_speaker_grouping`, `set_speaker_naming`, `set_default_language`, `add_words`, `replace_words`, `remove_word`, `set_import_handling`, `enable_consent_reminder`, `set_automatic_summaries`, `set_microphone_pin`, `pull_model`, `use_model`, `configure_model_profile`, `import_contacts`, `set_self_person`, `enroll_voice`, `check_microphone`, `try_setup_transcription`, `set_setup_deferred`, `setup_recording_access`, `run_audio_check`, `complete_setup_step`, `create_template`, `edit_template`, `set_template_automatic`, `set_summary_instructions`, `clear_summary_instructions`, `configure_provider`, `disable_provider`, `test_provider`, `prefer_provider`, `cache_person_photo`, `configure_google_calendar`, `select_system_calendars`, `select_calendars`, `remove_selected_calendar`, `sync_calendars`, `sync_calendar_account`, `cancel_calendar_login`, `install_agent_tools`, `apply_directory_email`, `connect_system_calendar`, `answer_agent_notice`, `stop_daemon`, `export_meeting_file`, `edit_meeting_session`.
 //!
 //! The resource template `meeting://<id>/transcript.md` returns the rendered
 //! `meeting.md`. See design §11 for the scope of these tools.
@@ -669,6 +669,74 @@ struct KeepIdentificationParams {
     person_id: String,
     /// Voice evidence revision from recheck_identifications.
     revision: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct KeepSampleOutlierParams {
+    /// Local person's ID, name, alias or e-mail.
+    person: String,
+    /// Voice sample ID from `recheck_identifications`.
+    sample_id: String,
+    /// Voice evidence revision from `recheck_identifications`.
+    revision: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ReopenIdentificationParams {
+    /// Local person's ID, name, alias or e-mail.
+    person: String,
+    /// Meeting ID (`m-xxxxxx`). Required with `speaker_id` unless `sample_id` or `all` is set.
+    #[serde(default)]
+    meeting_id: Option<String>,
+    /// Speaker ID (`S1`, `S2`, …). Required with `meeting_id` unless `sample_id` or `all` is set.
+    #[serde(default)]
+    speaker_id: Option<String>,
+    /// Kept voice sample ID to reopen (mutually exclusive with `meeting_id`/`speaker_id` and `all`).
+    #[serde(default)]
+    sample_id: Option<String>,
+    /// Reopen all kept identifications and kept sample outliers for this person on the active embedding model.
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RemoveVoiceSampleParams {
+    /// Local person's ID, name, alias or e-mail.
+    person: String,
+    /// Voice sample ID from `list_person_samples` or `recheck_identifications`.
+    sample_id: String,
+    /// Set true to permanently remove the voice sample. Omit to preview what will be removed.
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SpeakerFenceParam {
+    /// Speaker numbering namespace from the meeting or review read.
+    speaker_namespace: String,
+    /// Grouping overlay revision from the meeting or review read.
+    grouping_revision: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct UnconfirmSpeakerParams {
+    /// Meeting ID (`m-xxxxxx`).
+    meeting_id: String,
+    /// Speaker ID in that meeting (`S2`).
+    speaker_id: String,
+    /// Optional expected person (ID, name, alias or e-mail); refuses if the
+    /// speaker is no longer confirmed as them.
+    #[serde(default)]
+    person: Option<String>,
+    /// Refuse if the speaker revision from `get_meeting` has changed.
+    #[serde(default)]
+    revision: Option<String>,
+    /// Refuse if the meeting was reanalysed or its speaker grouping changed.
+    #[serde(default)]
+    fence: Option<SpeakerFenceParam>,
+    /// Set true to permanently drop the confirmation and its voice samples. Omit to preview.
+    #[serde(default)]
+    confirm: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1356,7 +1424,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check confirmed names against independent voice samples in the local library. Returns mismatch alerts with their evidence, groups by person with distinct meeting counts and zero-based indices into alerts, and counts of comparable identifications and unreadable meetings.",
+        description = "Check confirmed names and stored confirmed voice samples against independent voice samples in the local library. Returns mismatch alerts (with optional closer_person), kept identifications that still sound different, outlier voice samples, groups by person with distinct meeting counts and zero-based indices, and counts of comparable identifications and unreadable meetings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recheck_identifications(
@@ -1560,7 +1628,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a confirmed name after reviewing a possible mismatch. Pass the decision fields returned by recheck_identifications. New voice evidence can bring it back for review.",
+        description = "Keep a confirmed name after reviewing a possible mismatch. Pass the decision fields returned by recheck_identifications. New voice evidence or a closer matching person can bring it back for review, and reopen_identification can bring it back explicitly.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1589,6 +1657,120 @@ impl Server {
             })
             .await,
         )
+    }
+
+    #[tool(
+        description = "Keep a flagged voice sample outlier after reviewing it. Pass person, sample_id, and the revision from recheck_identifications. New voice evidence or a closer matching person can bring it back for review, and reopen_identification can bring it back explicitly.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn keep_sample_outlier(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<KeepSampleOutlierParams>,
+    ) -> CallToolResult {
+        reply(
+            self.gated_write(&ctx, move |lib, config, cancel| {
+                let decision = lib.write(|tx| {
+                    cancel.check()?;
+                    let person_id = ops::find_person(tx.library(), &p.person)?
+                        .map(|person| person.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let decision = ops::SampleOutlierDecision {
+                        person_id,
+                        sample_id: p.sample_id.clone(),
+                        revision: p.revision.clone(),
+                    };
+                    ops::keep_sample_outlier(tx, &decision, &config)?;
+                    Ok(decision)
+                })?;
+                Ok(json!({"kept": decision}))
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Reopen one kept identification (passing meeting_id and speaker_id), one kept sample outlier (passing sample_id), or all kept checks for a person on the active embedding model (passing all: true), returning them to recheck_identifications.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn reopen_identification(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<ReopenIdentificationParams>,
+    ) -> CallToolResult {
+        reply(
+            self.gated_write(&ctx, move |lib, config, cancel| {
+                let has_meeting_pair = p.meeting_id.is_some() || p.speaker_id.is_some();
+                let has_sample = p.sample_id.is_some();
+                let mode_count =
+                    usize::from(p.all) + usize::from(has_meeting_pair) + usize::from(has_sample);
+                if mode_count != 1 {
+                    return Err(Error::InvalidInput(
+                        "pass meeting_id and speaker_id, or sample_id, or all: true (exactly one)"
+                            .into(),
+                    ));
+                }
+                if has_meeting_pair && (p.meeting_id.is_none() || p.speaker_id.is_none()) {
+                    return Err(Error::InvalidInput(
+                        "give both meeting_id and speaker_id".into(),
+                    ));
+                }
+                let mid = p.meeting_id.as_deref().map(MeetingId::parse).transpose()?;
+                let sid = p
+                    .speaker_id
+                    .as_deref()
+                    .map(|s| s.parse::<SpeakerId>())
+                    .transpose()?;
+                let model = &config.profile.speaker_embedding;
+                let (person_id, reopened) = lib.write(|tx| {
+                    cancel.check()?;
+                    let person_id = ops::find_person(tx.library(), &p.person)?
+                        .map(|person| person.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    let reopened = if let Some(sample_id) = p.sample_id.as_deref() {
+                        ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
+                    } else {
+                        ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
+                    };
+                    Ok((person_id, reopened))
+                })?;
+                Ok(json!({
+                    "person_id": person_id,
+                    "meeting_id": mid,
+                    "speaker_id": sid,
+                    "sample_id": p.sample_id,
+                    "reopened": reopened,
+                }))
+            })
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Preview or remove one stored voice sample from a local person by its sample_id (from list_person_samples or recheck_identifications). Set confirm to true to permanently delete the sample and queue background reevaluation.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn remove_voice_sample(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<RemoveVoiceSampleParams>,
+    ) -> CallToolResult {
+        reply(self.remove_sample(&ctx, p).await)
     }
 
     #[tool(
@@ -1763,7 +1945,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reject a local voice suggestion or automatic assignment for a meeting speaker and save the rejection so that person is no longer offered for that speaker. A confirmed speaker can be changed with name_speaker.",
+        description = "Reject a local voice suggestion or automatic assignment for a meeting speaker and save the rejection so that person is no longer offered for that speaker. A confirmed speaker can be unconfirmed with unconfirm_speaker or changed with name_speaker.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1777,6 +1959,23 @@ impl Server {
         Parameters(p): Parameters<RejectSpeakerParams>,
     ) -> CallToolResult {
         reply(self.reject(&ctx, p).await)
+    }
+
+    #[tool(
+        description = "Preview or remove a confirmed speaker assignment (not this person). Set confirm to true to permanently drop that speaker's voice samples and kept-check records from the previous person, add the rejection, re-resolve, and queue background reevaluation. Pass revision (from get_meeting) or fence to refuse stale writes.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn unconfirm_speaker(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<UnconfirmSpeakerParams>,
+    ) -> CallToolResult {
+        reply(self.unconfirm(&ctx, p).await)
     }
 
     #[tool(
@@ -2167,6 +2366,105 @@ impl Server {
         }
         self.kick_agent().await;
         Ok(value)
+    }
+
+    async fn unconfirm(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        p: UnconfirmSpeakerParams,
+    ) -> Result<Value> {
+        let id = meeting_id(&p.meeting_id)?;
+        let speaker = speaker_id(&p.speaker_id)?;
+        let fence = p.fence.map(|f| ops::SpeakerFence {
+            speaker_namespace: f.speaker_namespace,
+            grouping_revision: f.grouping_revision,
+        });
+        if !p.confirm {
+            let meeting = id.clone();
+            return self
+                .gated(ctx, move |lib, _| {
+                    let preview = ops::check_unconfirm_request(
+                        &lib,
+                        &meeting,
+                        speaker,
+                        p.person.as_deref(),
+                        fence.as_ref(),
+                        p.revision.as_deref(),
+                    )?;
+                    let mut value = crate::to_value(&preview)?;
+                    value["preview"] = json!(true);
+                    Ok(value)
+                })
+                .await;
+        }
+        let meeting = id.clone();
+        let (outcome, search_config) = self
+            .gated_write(ctx, move |lib, config, cancel| {
+                let model = &config.profile.speaker_embedding;
+                let outcome = ops::with_index_checked(
+                    &lib,
+                    || cancel.check(),
+                    |tx, index| {
+                        ops::unconfirm_speaker_checked(
+                            tx,
+                            index,
+                            &meeting,
+                            speaker,
+                            p.person.as_deref(),
+                            fence.as_ref(),
+                            p.revision.as_deref(),
+                            model,
+                            config.thresholds(model).as_ref(),
+                        )
+                    },
+                )?;
+                Ok((outcome, config))
+            })
+            .await?;
+        let mut value = crate::to_value(&outcome)?;
+        value["meeting_id"] = json!(id);
+        if let Some(target) = outcome.retention {
+            if let Some(code) = self
+                .refresh_vectors(vec![target.revision().clone()], search_config)
+                .await
+            {
+                value["vectors_error"] = code.into();
+            }
+            self.report_retention(target, &mut value).await?;
+        }
+        self.kick_agent().await;
+        Ok(value)
+    }
+
+    async fn remove_sample(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        p: RemoveVoiceSampleParams,
+    ) -> Result<Value> {
+        if !p.confirm {
+            return self
+                .gated(ctx, move |lib, _| {
+                    crate::cmd::identity_checks::remove_sample_preview(
+                        &lib,
+                        &p.person,
+                        &p.sample_id,
+                    )
+                })
+                .await;
+        }
+        let outcome = self
+            .gated_write(ctx, move |lib, _, cancel| {
+                lib.write(|tx| {
+                    cancel.check()?;
+                    let person_id = ops::find_person(tx.library(), &p.person)?
+                        .map(|person| person.id)
+                        .ok_or_else(|| Error::NotFound(format!("person {}", p.person.trim())))?;
+                    ops::remove_voice_sample(tx, &person_id, &p.sample_id)
+                })
+            })
+            .await?;
+        self.kick_agent().await;
+        crate::to_value(&outcome)
     }
 
     /// Forgets a person and their cached photos in one admitted write.
@@ -3141,16 +3439,38 @@ mod tests {
             if tool.annotations.and_then(|a| a.destructive_hint) == Some(true)
                 && tool.name != "undo_live_speaker_name"
             {
-                assert_eq!(
-                    schema["properties"]["confirm"]["type"], "boolean",
-                    "{}",
-                    tool.name
-                );
-                assert_eq!(
-                    schema["properties"]["confirm"]["default"], false,
-                    "{}",
-                    tool.name
-                );
+                if tool.name == "edit_meeting_session" {
+                    let variants = schema["$defs"]["SessionEdit"]["oneOf"]
+                        .as_array()
+                        .expect("edit_meeting_session SessionEdit oneOf variants");
+                    for action in ["unconfirm", "remove_sample"] {
+                        let variant = variants
+                            .iter()
+                            .find(|v| v["properties"]["action"]["const"] == action)
+                            .unwrap_or_else(|| {
+                                panic!("edit_meeting_session missing {action} variant")
+                            });
+                        assert_eq!(
+                            variant["properties"]["confirm"]["type"], "boolean",
+                            "edit_meeting_session.{action}"
+                        );
+                        assert_eq!(
+                            variant["properties"]["confirm"]["default"], false,
+                            "edit_meeting_session.{action}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        schema["properties"]["confirm"]["type"], "boolean",
+                        "{}",
+                        tool.name
+                    );
+                    assert_eq!(
+                        schema["properties"]["confirm"]["default"], false,
+                        "{}",
+                        tool.name
+                    );
+                }
             }
             if tool.name == "enable_consent_reminder" {
                 assert!(schema["properties"].get("enabled").is_none());

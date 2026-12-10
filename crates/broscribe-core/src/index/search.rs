@@ -2126,6 +2126,61 @@ impl Index {
         Ok(out)
     }
 
+    pub(crate) fn identity_check_evidence_for_person(
+        &self,
+        person: &PersonId,
+        pending: &BTreeSet<MeetingId>,
+    ) -> Result<Vec<CheckEvidence>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT meeting_id, check_evidence FROM speakers
+                 WHERE person_id = ?1 AND check_evidence IS NOT NULL",
+            )
+            .map_err(db)?;
+        let mut rows = stmt.query([person.as_str()]).map_err(db)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db)? {
+            if !pending.is_empty()
+                && pending.contains(&meeting_id(&row.get::<_, String>(0).map_err(db)?)?)
+            {
+                continue;
+            }
+            out.push(projection_from_json(&row.get::<_, String>(1).map_err(db)?)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn meeting_title(&self, id: &MeetingId) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT title FROM meetings WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(db)
+            .map(Option::flatten)
+    }
+
+    pub fn has_auto_speaker_for_person(
+        &self,
+        meeting_id: &MeetingId,
+        person_id: &PersonId,
+    ) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM speakers
+                 WHERE meeting_id = ?1 AND person_id = ?2 AND assignment = 'auto'
+                 LIMIT 1",
+                [meeting_id.as_str(), person_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(db)
+            .map(|row| row.is_some())
+    }
+
     pub(crate) fn live_review_or_naming_ids(&self) -> Result<Vec<MeetingId>> {
         self.review_meeting_ids(
             "SELECT id FROM meetings WHERE has_live_review = 1 OR has_live_naming = 1",

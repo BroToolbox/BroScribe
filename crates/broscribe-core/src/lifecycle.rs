@@ -1594,7 +1594,7 @@ struct DeletionMarker {
 }
 
 /// `people/<id>/` folders (with or without `person.md`), sorted.
-fn person_ids(lib: &Library) -> Result<Vec<PersonId>> {
+pub(crate) fn person_ids(lib: &Library) -> Result<Vec<PersonId>> {
     let mut ids = Vec::new();
     for entry in cleanup::entries(&lib.people_dir())? {
         let name = entry.file_name();

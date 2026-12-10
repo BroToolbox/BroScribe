@@ -330,6 +330,8 @@ pub struct SpeakerRow {
     /// The named person, else `Voice N`.
     pub label: String,
     pub assignment: Assignment,
+    /// Confirmed person ID, when `assignment == Assignment::Confirmed`.
+    pub confirmed_person: Option<PersonId>,
     /// The group's total for a merged group.
     pub talk_s: f64,
     pub proposal: Option<Proposal>,
@@ -408,6 +410,9 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                 id: s.id,
                 label: speaker_label(meeting, s.id, people),
                 assignment: state.assignment,
+                confirmed_person: (state.assignment == Assignment::Confirmed)
+                    .then(|| state.person_id.clone())
+                    .flatten(),
                 talk_s: ops::effective_talk_s(meeting, s.id),
                 proposal,
                 live_source: s
@@ -1454,6 +1459,89 @@ fn queue_vector_refresh(
     Ok(true)
 }
 
+/// Renames a confirmed speaker from Review › To double-check while checking
+/// that the analysis namespace, grouping overlay and confirmation still match
+/// what was shown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rename_confirmed_with_history(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: &PersonId,
+    fence: &SpeakerFence,
+    person_ref: &str,
+    model: &str,
+) -> Result<(Naming, Option<ops::ReviewEdit>)> {
+    name_with_history_checked(
+        lib,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        model,
+        None,
+        fence,
+        true,
+        |_, meeting| {
+            let effective = ops::effective_speaker(meeting, speaker_id);
+            let still_confirmed = meeting.speaker(effective).is_some_and(|speaker| {
+                speaker.assignment == Assignment::Confirmed
+                    && speaker.person_id.as_ref() == Some(expected_person)
+            });
+            if !still_confirmed {
+                return Err(Error::InvalidInput(
+                    "The identification changed. Check it again.".into(),
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Unconfirms a confirmed speaker ("not this person"), capturing an Undo
+/// receipt and queuing vector refresh / retention as needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unconfirm_with_history(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: &PersonId,
+    fence: &SpeakerFence,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    cli: &crate::jobs::CliRunner,
+) -> Result<(
+    ops::UnconfirmOutcome,
+    Option<String>,
+    Option<ops::ReviewEdit>,
+)> {
+    let (outcome, edit) = ops::with_index(lib, |tx, index| {
+        ops::record_review_edit(tx, index, model, |tx, index| {
+            let outcome = ops::unconfirm_speaker_checked(
+                tx,
+                index,
+                meeting_id,
+                speaker_id,
+                Some(expected_person.as_str()),
+                Some(fence),
+                None,
+                model,
+                thresholds,
+            )?;
+            queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
+            Ok(outcome)
+        })
+    })?;
+    if let Some(target) = &outcome.retention {
+        super::apply_retention_after_edit(cli, [target.revision()]);
+    }
+    let after_name = outcome.after.person_id.as_ref().and_then(|id| {
+        lib.people_lookup()
+            .ok()
+            .map(|lookup| person_name(&lookup, id))
+    });
+    Ok((outcome, after_name, edit))
+}
+
 /// Rejects the speaker's current suggestion or auto-name, refused (nothing
 /// changed) when it or the speakers' grouping (`fence`) changed since it was
 /// shown. The caller kicks the worker for the recheck and any vector refresh.
@@ -1718,15 +1806,17 @@ enum SpeakerControl {
     Name,
     Accept,
     Reject,
+    Unconfirm,
     Review,
     More,
     Details,
 }
 
-const SPEAKER_CONTROLS: [SpeakerControl; 6] = [
+const SPEAKER_CONTROLS: [SpeakerControl; 7] = [
     SpeakerControl::Name,
     SpeakerControl::Accept,
     SpeakerControl::Reject,
+    SpeakerControl::Unconfirm,
     SpeakerControl::Review,
     SpeakerControl::More,
     SpeakerControl::Details,
@@ -4195,6 +4285,9 @@ impl MeetingView {
         let target = if let Some(row) = data.speakers.iter().find(|row| row.id == restore.speaker) {
             let present = match restore.control {
                 SpeakerControl::Accept | SpeakerControl::Reject => row.proposal.is_some(),
+                SpeakerControl::Unconfirm => {
+                    row.assignment == Assignment::Confirmed && row.confirmed_person.is_some()
+                }
                 SpeakerControl::Review => {
                     row.review_dismissed || row.assignment == Assignment::None
                 }
@@ -4464,6 +4557,70 @@ impl MeetingView {
                     Notice::Info(rejected)
                 }
                 Err(e) => Notice::Error(identity_failure("Couldn't reject the suggestion.", &e)),
+            },
+        );
+    }
+
+    pub fn unconfirm_speaker(
+        &mut self,
+        speaker_id: SpeakerId,
+        person: PersonId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.shown_fence() else {
+            return;
+        };
+        let Some(name) = self.data.as_ref().and_then(|data| {
+            let row = data.speakers.iter().find(|row| row.id == speaker_id)?;
+            (row.confirmed_person.as_ref() == Some(&person)).then(|| row.label.clone())
+        }) else {
+            return;
+        };
+        let (model, thresholds) = self.model_and_thresholds(cx);
+        let id = self.meeting_id.clone();
+        let cli = self.state.read(cx).cli().clone();
+        self.run_write_then(
+            EditTarget::Speaker(speaker_id),
+            "Wait until the confirmation is removed.",
+            window,
+            cx,
+            move |lib| {
+                unconfirm_with_history(
+                    lib,
+                    &id,
+                    speaker_id,
+                    &person,
+                    &fence,
+                    &model,
+                    thresholds.as_ref(),
+                    &cli,
+                )
+            },
+            move |view, result, _, cx| match result {
+                Ok((outcome, after_name, edit)) => {
+                    view.remember_identity(
+                        EditTarget::Speaker(speaker_id),
+                        "Removed identification",
+                        edit,
+                    );
+                    view.state.update(cx, |s, cx| {
+                        s.recheck_requested(outcome.learning, cx);
+                        s.refresh_review_count(cx);
+                    });
+                    let voice = voice_label(outcome.speaker_id);
+                    let status = match (outcome.after.assignment, after_name) {
+                        (Assignment::Suggested, Some(other)) => {
+                            format!("{voice} is no longer {name}. Suggested as {other}.")
+                        }
+                        (Assignment::Auto, Some(other)) => {
+                            format!("{voice} is no longer {name}. Named automatically as {other}.")
+                        }
+                        _ => format!("{voice} is no longer {name}. Returned to Review."),
+                    };
+                    Notice::Info(status)
+                }
+                Err(e) => Notice::Error(identity_failure("Couldn't remove the confirmation.", &e)),
             },
         );
     }

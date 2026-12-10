@@ -251,6 +251,8 @@ impl PeopleView {
                 match result {
                     Ok((naming, edit)) => {
                         view.own_voice = None;
+                        view.undo = None;
+                        view.identity_undo = None;
                         view.own_voice_undo = edit.map(|edit| VoiceUndo::Ready(Box::new(edit)));
                         view.message = Some(
                             format!(
