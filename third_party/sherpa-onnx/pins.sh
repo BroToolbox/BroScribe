@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared sherpa-onnx pins, sourced (never executed) by fetch.sh,
 # scripts/build-target.sh and scripts/bundle-macos.sh so the archive names,
 # checksums, byte sizes and the verified-folder marker have one definition.
@@ -72,6 +73,7 @@ sherpa_check_lock() {
     return 1
   fi
   locked="$(awk '
+    /^\[\[package\]\]$/ { want = 0; next }
     $0 == "name = \"sherpa-onnx-sys\"" { want = 1; next }
     want && $1 == "version" { gsub(/"/, "", $3); print $3; want = 0 }
   ' "$lock")"

@@ -24,25 +24,50 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_only_artifact_actions_pinned_by_full_sha(self):
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
-        self.assertEqual(2, len(actions))
-        for action, name in zip(actions, ("upload-artifact", "download-artifact"), strict=True):
-            self.assertRegex(action, rf"^actions/{name}@[0-9a-f]{{40}}$")
+        self.assertGreaterEqual(len(actions), 3)
+        allowed = {"upload-artifact", "download-artifact", "attest-build-provenance"}
+        seen = set()
+        for action in actions:
+            match = re.fullmatch(r"actions/([a-z-]+)@[0-9a-f]{40}", action)
+            self.assertIsNotNone(match, f"unpinned or non-GitHub action: {action}")
+            self.assertIn(match.group(1), allowed)
+            seen.add(match.group(1))
+        self.assertEqual(allowed, seen)
         self.assertIn('RUST_TOOLCHAIN: "1.100.0"', self.header)
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["preflight"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["draft"])
+        self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
+        self.assertNotIn("private-signer-linux-x86_64", self.workflow)
+        self.assertIn("name: release-symbols-${{ matrix.platform }}", self.jobs["build"])
+        self.assertIn("if-no-files-found: error", self.jobs["build"].split("Upload workflow debug symbols", 1)[1].split("Upload workflow SPDX SBOM", 1)[0])
         self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["build"])
-        self.assertIn('--locked --workspace --all-targets -- -D warnings', self.jobs["build"])
-        self.assertEqual({"macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"},
-                         set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["build"])))
+        self.assertIn('fetch.sh --target "$SHERPA_TARGET"', self.jobs["verify"])
+        self.assertIn('--locked --workspace --all-targets -- -D warnings', self.jobs["verify"])
+        expected_runners = {"macos-15", "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"}
+        self.assertEqual(expected_runners, set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["build"])))
+        self.assertEqual(expected_runners, set(re.findall(r"(?m)^\s+runner:\s*(\S+)", self.jobs["verify"])))
 
     def test_build_is_read_only_and_publishing_is_tag_only_and_draft(self):
         self.assertIn("permissions: {}", self.header)
         self.assertIn("tags: ['v*']", self.header)
         self.assertIn("workflow_dispatch:", self.header)
         self.assertEqual(["draft"], [name for name, body in self.jobs.items() if "contents: write" in body])
+        self.assertIn("contents: read", self.jobs["preflight"])
         self.assertIn("contents: read", self.jobs["build"])
+        self.assertIn("contents: read", self.jobs["verify"])
+        self.assertIn("needs: preflight", self.jobs["build"])
+        self.assertIn("needs: preflight", self.jobs["verify"])
         self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')", self.jobs["draft"])
-        self.assertIn("needs: build", self.jobs["draft"])
+        self.assertIn("needs: [preflight, build, verify]", self.jobs["draft"])
+        self.assertIn("runs-on: ubuntu-24.04", self.jobs["draft"])
+        self.assertIn("timeout-minutes: 20", self.jobs["draft"])
+        self.assertIn("environment: update-signing", self.jobs["draft"])
+        self.assertIn("'release-signing'", self.jobs["build"])
         self.assertIn("--verify-tag --draft", self.jobs["draft"])
+        self.assertNotIn("secrets.", self.jobs["preflight"])
+        self.assertNotIn("secrets.", self.jobs["verify"])
         self.assertNotIn("secrets.UPDATE_SIGNING_KEY", self.jobs["build"])
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", self.jobs["draft"]), ["UPDATE_SIGNING_KEY"])
 
@@ -51,18 +76,28 @@ class ReleaseWorkflow(unittest.TestCase):
         preparation, signing = draft.split("      - name: Sign and verify the update envelope", 1)
         signing, publication = signing.split("      - name: Stage draft for owner review", 1)
         self.assertIn("actions/download-artifact@", preparation)
-        self.assertIn("manifest --packages artifacts --tag", preparation)
+        self.assertIn("pattern: macos-arm64-*", preparation)
+        self.assertIn("pattern: linux-*", preparation)
+        self.assertIn("pattern: windows-x64-*", preparation)
+        self.assertIn("cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign", preparation)
+        self.assertIn("--packages artifacts", preparation)
+        self.assertIn("--expected-commit \"$GITHUB_SHA\"", preparation)
+        self.assertIn("--release-notes-file \"$RUNNER_TEMP/changelog-notes.md\"", preparation)
         self.assertIn("umask 077", signing)
         self.assertIn('UPDATE_SIGNING_KEY is absent', signing)
         self.assertIn('rm -f -- "$work/seed"', signing)
         self.assertIn('update sign-manifest --key-file "$work/seed"', signing)
         self.assertIn('update verify-manifest --envelope-stdin', signing)
+        self.assertIn("actions/attest-build-provenance@", signing)
         self.assertLess(signing.index("verify-manifest"), signing.index("broscribe-update.json"))
         # Both gates name the exact asset set instead of counting files.
         gate = 'python3 scripts/release-metadata.py assets --tag "$GITHUB_REF_NAME"'
         self.assertIn(gate + ' "${assets[@]}"', preparation)
         self.assertIn(gate + ' ${envelope[@]+"${envelope[@]}"} "${assets[@]}"', publication)
         self.assertIn('envelope=(--envelope)', publication)
+        self.assertIn("gh release delete-asset", publication)
+        self.assertIn("require_draft_state", publication)
+        self.assertIn("Downloaded staged digest mismatch", publication)
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
         self.assertLess(publication.index("release-metadata.py assets"), publication.index("gh release create"))
@@ -100,7 +135,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('timeout-minutes:', refresh)
         self.assertIn(
             "    if: github.repository == 'BroToolbox/BroScribe' && "
-            "(github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)\n",
+            "(github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))\n",
             refresh,
         )
         self.assertIn("gh api \"repos/$GH_REPO/releases/latest\"", refresh)
@@ -136,8 +171,34 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("scripts/bundle-macos.sh --build-unsigned", unsigned)
         self.assertNotRegex(unsigned, r"secrets\.(MACOS|NOTARY)_")
         self.assertNotIn("scripts/bundle-macos.sh", signing)
-        self.assertIn('BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY" scripts/sign-macos.sh', signing)
+        self.assertIn('BROSCRIBE_SIGN_IDENTITY="$MACOS_SIGN_IDENTITY"', signing)
+        self.assertIn('scripts/sign-macos.sh', signing)
         self.assertLess(signing.index("security import"), signing.index("scripts/notarize-macos.sh"))
+
+    def test_ci_workflow_invariants_and_merge_gate(self):
+        ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual([], re.findall(r"(?m)^\s+uses:\s*\S+", ci))
+        self.assertNotIn("paths-ignore:", ci)
+        self.assertIn("permissions: {}", ci)
+        self.assertIn("PYTHONUTF8: \"1\"", ci)
+        self.assertIn("python3 scripts/check-repo-hygiene.py", ci)
+        self.assertIn("shellcheck -x -P SCRIPTDIR", ci)
+        self.assertIn("name: BroScribe CI", ci)
+        self.assertIn("needs: [supply-chain, macos, linux, windows]", ci)
+        self.assertEqual(3, ci.count("    needs: supply-chain\n"))
+        self.assertIn('feature "(test-no-fsync|test-support)"', ci)
+        self.assertIn("build --locked -p broscribe-app --bin broscribe-app", ci)
+        docker_script = (REPO / "scripts/docker-linux-test.sh").read_text(encoding="utf-8")
+        self.assertIn("cargo build --locked -p broscribe-app --bin broscribe-app", docker_script)
+        self.assertIn("APT::Update::Error-Mode=any", docker_script)
+
+    def test_refresh_uses_minimal_update_signer_and_protected_environment(self):
+        refresh = (REPO / ".github/workflows/refresh-update.yml").read_text(encoding="utf-8")
+        self.assertIn("environment: update-signing", refresh)
+        self.assertIn("scripts/check-publish-age.py Cargo.lock", refresh)
+        self.assertIn("-p broscribe-updates --bin broscribe-update-sign", refresh)
+        self.assertNotIn("third_party/sherpa-onnx/fetch.sh", refresh)
+        self.assertIn("--retries 3", refresh)
 
     def test_only_macos_secret_setup_uses_a_private_umask(self):
         signing = self.jobs["build"].split("      - name: Sign, optionally notarize, and verify macOS", 1)[1]
@@ -163,6 +224,10 @@ class ReleaseWorkflow(unittest.TestCase):
         # Release lane: the shipped libraries and executables only.
         self.assertEqual(builds, ["clippy", "test", "build"])
         self.assertIn("x86_64-pc-windows-msvc build --locked --workspace --release\n", ci)
+        self.assertIn("CMAKE_GENERATOR=Ninja", ci_setup)
+        self.assertIn("bin/rust-lld.exe", ci)
+        self.assertIn("bin/rust-lld.exe", self.jobs["build"])
+        self.assertIn("bin/rust-lld.exe", self.jobs["verify"])
         self.assertNotIn("CARGO_BUILD_JOBS", ci.split("\n  merge-gate:\n", 1)[0])
 
     def test_windows_timestamp_is_optional_and_a_missing_requested_timestamp_fails(self):
@@ -174,6 +239,313 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("Set-AuthenticodeSignature -FilePath $path -Certificate $certificate -HashAlgorithm SHA256 @timestamp",
                       signing)
         self.assertIn("$timestamp.Count -and !$signed.TimeStamperCertificate", signing)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
+    def test_draft_staging_handles_lost_delete_response_double_fault_create_and_digest_retry(self):
+        stage_section = self.jobs["draft"].split("      - name: Stage draft for owner review", 1)[1]
+        script = textwrap.dedent(stage_section.split("run: |\n", 1)[1])
+
+        def run_scenario(state: dict) -> tuple[int, str, dict]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                runner_temp = root / "temp"
+                runner_temp.mkdir()
+                (runner_temp / "changelog-notes.md").write_text("- Synthetic release note\n", encoding="utf-8")
+                (runner_temp / "broscribe-update.json").write_text('{"signed":true}\n', encoding="utf-8")
+                # Build exact 12-asset adhoc layout matching release-metadata.py assets gate.
+                folders = {
+                    "macos-arm64-adhoc": [
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.zip",
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.zip.sha256",
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.provenance.json",
+                    ],
+                    "linux-x86_64": [
+                        "BroScribe-1.2.3-42-linux-x86_64.tar.gz",
+                        "BroScribe-1.2.3-42-linux-x86_64.tar.gz.sha256",
+                        "BroScribe-1.2.3-42-linux-x86_64.provenance.json",
+                    ],
+                    "linux-aarch64": [
+                        "BroScribe-1.2.3-42-linux-aarch64.tar.gz",
+                        "BroScribe-1.2.3-42-linux-aarch64.tar.gz.sha256",
+                        "BroScribe-1.2.3-42-linux-aarch64.provenance.json",
+                    ],
+                    "windows-x64-unsigned": [
+                        "BroScribe-1.2.3-42-windows-x64.zip",
+                        "BroScribe-1.2.3-42-windows-x64.zip.sha256",
+                        "BroScribe-1.2.3-42-windows-x64.provenance.json",
+                    ],
+                }
+                for folder, names in folders.items():
+                    (root / "artifacts" / folder).mkdir(parents=True)
+                    for name in names:
+                        (root / "artifacts" / folder / name).write_text(f"payload:{name}\n", encoding="utf-8")
+                (root / "scripts").symlink_to(REPO / "scripts")
+                state_file = root / "state.json"
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (bin_dir / "sleep").chmod(0o755)
+                (bin_dir / "gh").write_text(
+                    f"#!{sys.executable}\n"
+                    "import base64, hashlib, json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "sf = Path(os.environ['STUB_STATE'])\n"
+                    "st = json.loads(sf.read_text())\n"
+                    "args = sys.argv[1:]\n"
+                    "st.setdefault('calls', []).append(args)\n"
+                    "if args and args[0] == 'api':\n"
+                    "    mode = st.get('api_modes', []).pop(0) if st.get('api_modes') else None\n"
+                    "    if mode == '500':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.stderr.write('HTTP 500 internal error\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    if mode == 'garbage':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print('{not-json')\n"
+                    "        sys.exit(0)\n"
+                    "    if mode == 'duplicate':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': True, 'assets': []}], "
+                    "[{'tag_name': 'v1.2.3', 'draft': True, 'assets': []}]]))\n"
+                    "        sys.exit(0)\n"
+                    "    if mode == 'published':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': False, 'assets': []}]]))\n"
+                    "        sys.exit(0)\n"
+                    "    if mode == 'missing' or not st.get('exists', True):\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print('[[]]')\n"
+                    "        sys.exit(0)\n"
+                    "    assets = []\n"
+                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
+                    "        raw = base64.b64decode(b64)\n"
+                    "        entry = {'name': name, 'size': len(raw)}\n"
+                    "        if not st.get('omit_digest'):\n"
+                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
+                    "        assets.append(entry)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': st.get('is_draft', True), 'assets': assets}]]))\n"
+                    "    sys.exit(0)\n"
+                    "cmd = args[1] if len(args) > 1 else ''\n"
+                    "if cmd == 'view':\n"
+                    "    assets = []\n"
+                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
+                    "        raw = base64.b64decode(b64)\n"
+                    "        entry = {'name': name, 'size': len(raw)}\n"
+                    "        if not st.get('omit_digest'):\n"
+                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
+                    "        assets.append(entry)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    print(json.dumps({'isDraft': st.get('is_draft', True), 'assets': assets}))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'edit':\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'delete-asset':\n"
+                    "    st['delete_count'] = st.get('delete_count', 0) + 1\n"
+                    "    name = args[3]\n"
+                    "    outcome = st.get('delete_outcomes', []).pop(0) if st.get('delete_outcomes') else ('lost_deleted' if st.pop('delete_lost_response', False) else 'ok')\n"
+                    "    if outcome in ('ok', 'lost_deleted'):\n"
+                    "        st.get('assets', {}).pop(name, None)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0 if outcome == 'ok' else 1)\n"
+                    "if cmd == 'create':\n"
+                    "    st['create_count'] = st.get('create_count', 0) + 1\n"
+                    "    outcome = st.get('create_outcomes', ['ok']).pop(0) if st.get('create_outcomes') else 'ok'\n"
+                    "    if outcome in ('ok', 'lost_created'):\n"
+                    "        st['exists'] = True\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0 if outcome == 'ok' else 1)\n"
+                    "if cmd == 'upload':\n"
+                    "    st['upload_count'] = st.get('upload_count', 0) + 1\n"
+                    "    outcome = st.get('upload_outcomes', ['ok']).pop(0) if st.get('upload_outcomes') else 'ok'\n"
+                    "    if outcome != 'ok':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.exit(1)\n"
+                    "    for p in args[3:]:\n"
+                    "        if p == '--clobber': continue\n"
+                    "        path = Path(p)\n"
+                    "        st.setdefault('assets', {})[path.name] = base64.b64encode(path.read_bytes()).decode()\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'download':\n"
+                    "    name = args[args.index('--pattern') + 1]\n"
+                    "    out_dir = Path(args[args.index('--dir') + 1])\n"
+                    "    if st.get('download_failures', 0) > 0:\n"
+                    "        st['download_failures'] -= 1\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.exit(1)\n"
+                    "    raw = base64.b64decode(st['assets'][name])\n"
+                    "    if st.get('tamper_download') == name:\n"
+                    "        raw = b'X' * len(raw)\n"
+                    "    (out_dir / name).write_bytes(raw)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                (bin_dir / "gh").chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_REF_NAME": "v1.2.3",
+                    "GH_TOKEN": "synthetic",
+                    "GH_REPO": "BroToolbox/BroScribe",
+                    "UPDATE_SIGNED": "true",
+                    "STUB_STATE": str(state_file),
+                }
+                res = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                return res.returncode, res.stdout + res.stderr, json.loads(state_file.read_text())
+
+        # 1. Stale asset deleted on server with lost response + missing remote digest + flaky fallback download.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_lost_response": True,
+            "omit_digest": True,
+            "download_failures": 1,
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("stale-old.zip", final["assets"])
+        self.assertIn("verified 13 staged release assets", out)
+
+        # 2. Missing remote digest with tampered fallback download fails closed.
+        rc, out, _ = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "assets": {},
+            "omit_digest": True,
+            "tamper_download": "broscribe-update.json",
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Downloaded staged digest mismatch", out)
+
+        # 3. Double fault on create (create loses response, follow-up REST lookup returns 500) must NOT retry create.
+        rc, out, final = run_scenario({
+            "exists": False,
+            "api_modes": ["missing", "500", "500", "500"],
+            "create_outcomes": ["lost_created"],
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(final.get("create_count"), 1, out)
+
+        # 4. Create loses response but follow-up REST lookup confirms draft exists -> recovers without second create.
+        rc, out, final = run_scenario({
+            "exists": False,
+            "create_outcomes": ["lost_created"],
+            "assets": {},
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(final.get("create_count"), 1, out)
+        self.assertIn("verified 13 staged release assets", out)
+
+        # 5. Create fails and follow-up REST lookup confirms release still absent -> retries create and succeeds.
+        rc, out, final = run_scenario({
+            "exists": False,
+            "create_outcomes": ["failed_not_created", "ok"],
+            "assets": {},
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(final.get("create_count"), 2, out)
+        self.assertIn("verified 13 staged release assets", out)
+
+        # 6. Duplicate drafts on initial lookup fail closed cleanly without FileNotFoundError or create.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "api_modes": ["duplicate"],
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Multiple draft releases exist", out)
+        self.assertNotIn("FileNotFoundError", out)
+        self.assertEqual(final.get("create_count", 0), 0)
+
+        # 7. Duplicate drafts or malformed JSON during create retry must NOT reuse stale 'missing' state.
+        for bad_mode in ("duplicate", "garbage"):
+            with self.subTest(bad_mode=bad_mode):
+                rc, out, final = run_scenario({
+                    "exists": False,
+                    "api_modes": ["missing", bad_mode],
+                    "create_outcomes": ["lost_created"],
+                    "assets": {},
+                })
+                self.assertNotEqual(rc, 0, out)
+                self.assertEqual(final.get("create_count"), 1, out)
+
+        # 8. Owner publishes draft mid-staging before delete recheck -> refuses with no second delete or upload.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "published"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_outcomes": ["failed_still_present"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 9. Already-published release on initial lookup is refused untouched.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": False,
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify an already published release", out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 10. Failed delete followed by API 500 lookup aborts immediately without retrying delete.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "500", "500", "500"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_outcomes": ["failed_still_present"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 11. Failed delete followed by missing-release lookup aborts immediately without retrying delete or upload.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "missing"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_outcomes": ["failed_still_present"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'missing'", out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 12. Pre-upload draft gate refuses when release is published after edit (no stale assets).
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, "published"],
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 13. Failed upload attempt 1 followed by publication refuses upload retry (upload_count == 1).
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "published"],
+            "assets": {},
+            "upload_outcomes": ["fail", "ok"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("upload_count"), 1, out)
 
 
 refresh = load_script("refresh-update.py")
@@ -212,6 +584,16 @@ class RefreshUpdate(unittest.TestCase):
                 run.assert_called_once_with(command, input=baseline.read_bytes(),
                                             stdout=subprocess.DEVNULL, check=True)
 
+    def test_refresh_preserves_release_notes_across_refreshes(self):
+        old = {"format": "broscribe-release-manifest", "schema": 1, "build": 42,
+               "published_at": "2026-11-01T00:00:00Z", "expires_at": "2027-01-30T00:00:00Z",
+               "release_notes": "## Added\n- Feature X"}
+        fresh = {**old, "published_at": "2026-12-01T00:00:00Z", "expires_at": "2027-03-01T00:00:00Z"}
+        refresh.check_previous(old, fresh)
+        changed = {**fresh, "release_notes": "tampered"}
+        with self.assertRaisesRegex(ValueError, "different release artifacts"):
+            refresh.check_previous(old, changed)
+
     def test_failed_upload_or_changed_download_restores_the_backup_and_fails(self):
         for failure in ("upload", "download", None):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as folder:
@@ -232,7 +614,8 @@ class RefreshUpdate(unittest.TestCase):
                         if failure == "upload" and uploaded == [signed]:
                             raise subprocess.CalledProcessError(1, command)
                     else:
-                        public = Path(command[-1]) / refresh.ENVELOPE
+                        self.assertIn("--clobber", command)
+                        public = Path(command[command.index("--dir") + 1]) / refresh.ENVELOPE
                         asset = backup if failure == "download" else uploaded[-1]
                         public.write_bytes(asset.read_bytes())
 
@@ -246,3 +629,32 @@ class RefreshUpdate(unittest.TestCase):
                             refresh.publish_envelope("v1.2.3", CLI, signed, backup)
                         self.assertEqual([signed, backup], uploaded)
                         self.assertEqual((backup.read_bytes(), True), verified[-1])
+
+    def test_publish_envelope_retries_transient_upload_and_download_failures(self):
+        for transient in ("upload", "download"):
+            with self.subTest(transient=transient), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                backup = root / "previous" / refresh.ENVELOPE
+                backup.parent.mkdir()
+                backup.write_bytes(envelope("2000-01-01T00:00:00Z"))
+                signed = root / refresh.ENVELOPE
+                signed.write_bytes(envelope("2026-11-26T00:00:00Z"))
+                counts = {"upload": 0, "download": 0}
+
+                def run(command, *, input=None, **_):
+                    if input is not None:
+                        return
+                    if command[2] == "upload":
+                        counts["upload"] += 1
+                        if transient == "upload" and counts["upload"] == 1:
+                            raise subprocess.CalledProcessError(1, command)
+                    elif command[2] == "download":
+                        counts["download"] += 1
+                        if transient == "download" and counts["download"] == 1:
+                            raise subprocess.CalledProcessError(1, command)
+                        public = Path(command[command.index("--dir") + 1]) / refresh.ENVELOPE
+                        public.write_bytes(signed.read_bytes())
+
+                with patch.object(refresh.time, "sleep"), patch.object(refresh.subprocess, "run", side_effect=run):
+                    refresh.publish_envelope("v1.2.3", CLI, signed, backup, retries=3)
+                self.assertEqual(counts[transient], 2)

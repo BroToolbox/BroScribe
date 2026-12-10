@@ -394,7 +394,7 @@ def macos_update_artifact(artifact: Path, record: dict, url: str) -> dict:
 
 
 def manifest_document(record: dict, artifacts: list[dict], channel: str, expires_days: int,
-                      now: datetime) -> dict:
+                      now: datetime, release_notes: str | None = None) -> dict:
     version, build = record.get("version"), record.get("build")
     if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
         raise MetadataError(f"version {version!r} is not MAJOR.MINOR.PATCH")
@@ -413,17 +413,21 @@ def manifest_document(record: dict, artifacts: list[dict], channel: str, expires
     if not 1 <= expires_days <= MAX_EXPIRY_DAYS:
         raise MetadataError(f"the manifest must expire within 1-{MAX_EXPIRY_DAYS} days")
     published = now.replace(microsecond=0)
-    return {
+    doc = {
         "format": MANIFEST_FORMAT, "schema": 1, "product": product, "channel": channel,
         "version": version, "build": build, "published_at": rfc3339(published),
         "expires_at": rfc3339(published + timedelta(days=expires_days)), "artifacts": artifacts,
     }
+    if release_notes:
+        doc["release_notes"] = release_notes
+    return doc
 
 
 def release_manifest(artifact: Path, record: dict, url: str, channel: str, expires_days: int,
-                     now: datetime) -> dict:
+                     now: datetime, release_notes: str | None = None) -> dict:
     check_artifact_url(url, artifact.name)
-    return manifest_document(record, [macos_update_artifact(artifact, record, url)], channel, expires_days, now)
+    return manifest_document(record, [macos_update_artifact(artifact, record, url)], channel, expires_days, now,
+                             release_notes=release_notes)
 
 
 MACOS_TEAM = "3CHB92P2NM"
@@ -519,11 +523,18 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool) -> list[str]
         if label == "macos-arm64" and parent != ("macos-arm64-adhoc" if package.endswith("-adhoc")
                                                  else "macos-arm64-notarized"):
             raise MetadataError(f"{parent} disagrees with its macOS assets ({package})")
+        if label == "windows-x64" and parent not in (
+                "windows-x64-unsigned", "windows-x64-authenticode-untimestamped",
+                "windows-x64-authenticode-timestamped"):
+            raise MetadataError(f"{parent} is not a recognized Windows signing folder")
     return names
 
 
 def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int = 90, *,
-                      allow_legacy_layout: bool = False) -> dict:
+                      allow_legacy_layout: bool = False, release_notes: str | None = None,
+                      expected_commit: str | None = None,
+                      expected_build: int | None = None,
+                      expected_cargo_lock_sha256: str | None = None) -> dict:
     """Build the stable feed from the four separately verified CI packages."""
     if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
         raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
@@ -556,15 +567,58 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
             raise MetadataError(f"expected release asset {expected}")
         url = f"{RELEASE_ASSETS}/{tag}/{artifact.name}"
         if mac:
-            problems = load_sibling("verify-macos-artifact.py").check_checksum(artifact, None)
+            mac_verifier = load_sibling("verify-macos-artifact.py")
+            problems = mac_verifier.check_checksum(artifact, None)
             if problems:
                 raise MetadataError("; ".join(problems))
+            entry = record.get("artifact")
+            if (not isinstance(entry, dict)
+                    or entry.get("name") != artifact.name
+                    or entry.get("size") != artifact.stat().st_size
+                    or not is_hex(entry.get("sha256"), 64)
+                    or sha256_file(artifact) != entry["sha256"]):
+                raise MetadataError(f"{artifact.name} disagrees with provenance artifact metadata")
+            with zipfile.ZipFile(artifact) as zip_handle:
+                try:
+                    embedded = json.loads(zip_handle.read("BroScribe.app/Contents/Resources/build-info.json"))
+                except (KeyError, ValueError) as error:
+                    raise MetadataError(f"{artifact.name} is missing a valid embedded build-info.json: {error}") from None
+            if (embedded.get("version") != record.get("version")
+                    or embedded.get("build") != record.get("build")
+                    or embedded.get("target") != record.get("target")
+                    or embedded.get("git") != record.get("git")
+                    or embedded.get("cargo_lock_sha256") != record.get("cargo_lock_sha256")):
+                raise MetadataError(f"{artifact.name} embedded build-info.json disagrees with provenance")
             if adhoc:
                 continue  # The verified preview is useful as a manual download only.
+            dmg = artifact.with_suffix(".dmg")
+            if not dmg.is_file():
+                raise MetadataError(f"notarized macOS package is missing {dmg.name}")
+            dmg_problems = mac_verifier.check_checksum(dmg, None)
+            if dmg_problems:
+                raise MetadataError("; ".join(dmg_problems))
+            disk_image = record.get("disk_image")
+            if not isinstance(disk_image, dict):
+                raise MetadataError(f"{artifact.name} provenance is missing disk_image metadata")
+            if (disk_image.get("name") != dmg.name
+                    or disk_image.get("size") != dmg.stat().st_size
+                    or not is_hex(disk_image.get("sha256"), 64)
+                    or sha256_file(dmg) != disk_image["sha256"]):
+                raise MetadataError(f"{dmg.name} disagrees with provenance disk_image")
             if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
+            dmg_meta_problems = disk_image_problems(disk_image, record.get("signing"), MACOS_TEAM)
+            if dmg_meta_problems:
+                raise MetadataError("; ".join(dmg_meta_problems))
             artifacts.append(macos_update_artifact(artifact, record, url))
             continue
+        if label == "windows-x64" and folder.name.startswith("windows-x64-"):
+            expected_status = folder.name.removeprefix("windows-x64-")
+            actual_status = record.get("signing", {}).get("status") if isinstance(record.get("signing"), dict) else None
+            if actual_status != expected_status:
+                raise MetadataError(
+                    f"{folder.name} disagrees with Windows provenance signing status ({actual_status})"
+                )
         verifier = load_sibling("verify-desktop-artifact.py")
         verifier.verify(artifact, allow_legacy_layout=allow_legacy_layout)
         entry = record["artifact"]
@@ -578,20 +632,39 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
     identity = lambda record: (record["build"], record["git"]["commit"], record["cargo_lock_sha256"])
     if any(identity(record) != identity(first) for record in records[1:]):
         raise MetadataError("verified packages are from different builds, commits or lockfiles")
-    return manifest_document(first, artifacts, "stable", expires_days, now)
+    if expected_commit is not None and first["git"]["commit"] != expected_commit:
+        raise MetadataError(f"verified packages are for commit {first['git']['commit']}, expected {expected_commit}")
+    if expected_build is not None and first["build"] != expected_build:
+        raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
+    if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
+        raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
+    return manifest_document(first, artifacts, "stable", expires_days, now, release_notes=release_notes)
 
 
 def write_manifest(args) -> None:
     now = datetime.now(timezone.utc)
+    notes_file = getattr(args, "release_notes_file", None)
+    if notes_file is not None:
+        notes = notes_file.read_text(encoding="utf-8").strip() or None
+    else:
+        notes = getattr(args, "release_notes", None) or None
+    expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
     if args.packages is not None:
         if args.tag is None or args.provenance is not None or args.url is not None or args.channel != "stable":
             raise MetadataError("--packages requires --tag and the stable channel")
-        manifest = combined_manifest(args.packages, args.tag, now, args.expires_days)
+        manifest = combined_manifest(
+            args.packages, args.tag, now, args.expires_days,
+            release_notes=notes,
+            expected_commit=getattr(args, "expected_commit", None),
+            expected_build=getattr(args, "expected_build", None),
+            expected_cargo_lock_sha256=expected_lock,
+        )
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
             raise MetadataError("--artifact requires --provenance and --url")
-        record = json.loads(args.provenance.read_text())
-        manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now)
+        record = json.loads(args.provenance.read_text(encoding="utf-8"))
+        manifest = release_manifest(args.artifact, record, args.url, args.channel, args.expires_days, now,
+                                    release_notes=notes)
     args.out.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
 
 
@@ -694,6 +767,12 @@ def main(argv: list[str] | None = None) -> int:
     manifest.add_argument("--url")
     manifest.add_argument("--channel", default="stable")
     manifest.add_argument("--expires-days", type=int, default=90)
+    notes_group = manifest.add_mutually_exclusive_group()
+    notes_group.add_argument("--release-notes")
+    notes_group.add_argument("--release-notes-file", type=Path)
+    manifest.add_argument("--expected-commit")
+    manifest.add_argument("--expected-build", type=int)
+    manifest.add_argument("--expected-cargo-lock", type=Path)
     manifest.add_argument("--out", type=Path, required=True)
 
     envelope = sub.add_parser("envelope")

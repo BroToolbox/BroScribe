@@ -327,6 +327,92 @@ class GenerateTests(unittest.TestCase):
                                      "--metadata", str(metadata)])
             self.assertEqual(code, 2)
 
+    def test_spdx_sbom_output_and_stale_reviewed_text_rejection(self):
+        ws = Workspace(self)
+        alpha = ws.crate("alpha", "MIT/Apache-2.0", {"LICENSE": MIT_TEXT}, version="1.0.0")
+        ws.depend(ws.app, alpha)
+        # Ensure a stray fonts/ folder beside NATIVE_LICENSES.toml does not crash native_components.
+        stray_fonts = ws.root / "fonts"
+        stray_fonts.mkdir()
+        (stray_fonts / "stray.ttf").write_bytes(b"font")
+        with tempfile.TemporaryDirectory() as out_dir:
+            out = Path(out_dir)
+            sbom_path = out / "broscribe.spdx.json"
+            code, messages = notices.generate(
+                ws.metadata(), "aarch64-apple-darwin", out,
+                notices.Policy.load(ws.policy), ws.native, None, True, APACHE,
+                sbom_spdx=sbom_path,
+            )
+            self.assertEqual(code, 0, messages)
+            sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+            self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
+            alpha_pkg = next(p for p in sbom["packages"] if p["name"] == "alpha" and p["versionInfo"] == "1.0.0")
+            self.assertEqual(alpha_pkg["licenseDeclared"], "MIT OR Apache-2.0")
+            # Add a stale [[text]] entry for alpha 0.9.0 when only alpha 1.0.0 is present.
+            review = ws.root / "alpha.txt"
+            review.write_text(MIT_TEXT, encoding="utf-8")
+            sha = hashlib.sha256(MIT_TEXT.encode("utf-8")).hexdigest()
+            ws.policy.write_text(
+                ws.policy.read_text(encoding="utf-8")
+                + f'\n[[text]]\nname = "alpha"\nversion = "0.9.0"\nlicense = "MIT"\n'
+                  f'file = "{review.name}"\nsha256 = "{sha}"\nevidence = "stale"\n',
+                encoding="utf-8",
+            )
+            code, messages = notices.generate(
+                ws.metadata(), "aarch64-apple-darwin", out,
+                notices.Policy.load(ws.policy), ws.native, None, True, APACHE,
+            )
+            self.assertEqual(code, 1)
+            self.assertTrue(any("stale reviewed [[text]]" in m for m in messages), messages)
+
+    def test_spdx_sbom_emits_extracted_licensing_infos_for_license_refs(self):
+        inventory = {
+            "target": "x86_64-unknown-linux-gnu",
+            "packages": [
+                {
+                    "name": "gpui-pre",
+                    "version": "0.3.12",
+                    "source_url": "path+gpui-pre@0.3.12",
+                    "license": "Apache-2.0",
+                    "declared_license": "Apache-2.0",
+                },
+                {
+                    "name": "serde",
+                    "version": "1.0.228",
+                    "source_url": "https://crates.io/crates/serde/1.0.228",
+                    "license": "MIT",
+                    "declared_license": "MIT OR Apache-2.0",
+                },
+            ],
+            "native": [{
+                "library": "libutf8proc.a",
+                "project": "utf8proc",
+                "source": "https://example.invalid/utf8proc",
+                "license": "MIT AND LicenseRef-utf8proc-Unicode-data",
+                "sha256": "a" * 64,
+            }],
+            "embedded": [{
+                "file": "fonts/Inter-Regular.ttf",
+                "project": "Inter",
+                "source": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip (SHA-256 0000), extras/ttf/Inter-Regular.ttf",
+                "license": "OFL-1.1",
+                "sha256": "b" * 64,
+            }],
+        }
+        sbom = notices.render_spdx_sbom(
+            inventory, "0.4.0",
+            extracted_licenses={"LicenseRef-utf8proc-Unicode-data": "Unicode Data Files License text"},
+        )
+        by_name = {pkg["name"]: pkg for pkg in sbom["packages"]}
+        self.assertEqual(by_name["gpui-pre"]["downloadLocation"], "NOASSERTION")
+        self.assertEqual(by_name["serde"]["downloadLocation"], "https://crates.io/crates/serde/1.0.228")
+        self.assertEqual(by_name["fonts/Inter-Regular.ttf"]["downloadLocation"], "NOASSERTION")
+        self.assertIn("Inter-4.1.zip", by_name["fonts/Inter-Regular.ttf"]["comment"])
+        infos = sbom.get("hasExtractedLicensingInfos", [])
+        self.assertEqual(len(infos), 1)
+        self.assertEqual(infos[0]["licenseId"], "LicenseRef-utf8proc-Unicode-data")
+        self.assertIn("Unicode Data Files License text", infos[0]["extractedText"])
+
 
 if __name__ == "__main__":
     unittest.main()

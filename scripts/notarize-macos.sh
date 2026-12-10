@@ -44,7 +44,7 @@
 #   BROSCRIBE_UPDATE_TRUSTED_KEYS  public keys installations pin
 #                                  (`[updates] trusted_keys`), comma-separated
 #   BROSCRIBE_UPDATE_CHANNEL       default stable
-#   BROSCRIBE_UPDATE_EXPIRES_DAYS  default 30
+#   BROSCRIBE_UPDATE_EXPIRES_DAYS  default 90
 # After every stapling, signature, provenance and artifact check passed it
 # writes dist/<name>.manifest.json and dist/<name>.update-envelope.json,
 # signed by the stapled app's own `broscribe update sign-manifest`; private
@@ -78,7 +78,7 @@ update_url_base="${BROSCRIBE_UPDATE_URL_BASE:-}"
 release_keys="${BROSCRIBE_RELEASE_KEYS:-}"
 trusted_keys="${BROSCRIBE_UPDATE_TRUSTED_KEYS:-}"
 update_channel="${BROSCRIBE_UPDATE_CHANNEL:-stable}"
-update_expires_days="${BROSCRIBE_UPDATE_EXPIRES_DAYS:-30}"
+update_expires_days="${BROSCRIBE_UPDATE_EXPIRES_DAYS:-90}"
 cli="$app/Contents/MacOS/broscribe"
 if [[ -n "$update_url_base$release_keys$trusted_keys" ]]; then
     if [[ -z "$update_url_base" || -z "$release_keys" || -z "$trusted_keys" ]]; then
@@ -122,22 +122,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$work/submission.zip"
+ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent "$app" "$work/submission.zip"
 
 notarize_and_log "$work/submission.zip" notarization notarization \
     "$work" "$dist" "$repo" "$target_dir" "$notary_wall" "$notary_timeout" "${notary_auth[@]}"
 submission="$NOTARY_SUBMISSION"
 status="$NOTARY_STATUS"
 
-xcrun stapler staple "$app"
+staple_with_retry "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"
 
 # The downloadable artifact is made from the stapled app, never the submission.
-# No resource forks, extended attributes or ACLs: the zip must hold only the
-# app's own files (no AppleDouble ._* entries), which the updater requires.
+# No resource forks, extended attributes, quarantine or ACLs: the zip must hold
+# only the app's own files (no AppleDouble ._* entries), which the updater requires.
 rm -f "${release_files[@]}"
-ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$work/$name.zip"
+ditto -c -k --norsrc --noextattr --noqtn --noacl --keepParent "$app" "$work/$name.zip"
 release_pending=true
 mv "$work/$name.zip" "$artifact"
 

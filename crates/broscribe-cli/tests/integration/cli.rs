@@ -4369,7 +4369,7 @@ fn confirm_embedding_child_abort_never_partially_confirms() {
         })
         .unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "confirm_aborting_embedding_child"])
+        .args(["--exact", "cli::confirm_aborting_embedding_child"])
         .env("BROSCRIBE_CONFIRM_ABORT_TEST", f.tmp.path())
         .status()
         .unwrap();

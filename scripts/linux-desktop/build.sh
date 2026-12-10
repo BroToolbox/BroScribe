@@ -42,6 +42,8 @@ docker run --rm --platform linux/arm64 --user 0:0 \
   -e "RUSTUP_TOOLCHAIN=$toolchain" -e RUSTUP_AUTO_INSTALL=0 \
   -e CARGO_TARGET_DIR=/target -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" \
   -e CARGO_INCREMENTAL=0 \
+  -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+  -e "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" \
   -e SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-linux-aarch64 \
   -v "$root:/src:ro" -v broscribe-linux-cargo:/usr/local/cargo/registry \
   -v broscribe-linux-target:/target -w /src "$tag" \

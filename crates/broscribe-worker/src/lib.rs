@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod entry;
 pub mod speakers;
 
 /// One track's buffered audio and where it sits on the journal clock.

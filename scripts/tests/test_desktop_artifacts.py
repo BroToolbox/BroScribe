@@ -1,6 +1,7 @@
 """Offline archive, privacy, relocation and provenance regressions."""
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path, PureWindowsPath
 import json
 import os
@@ -47,10 +48,16 @@ def elf(machine, runpath=b"$ORIGIN", dependency=b"libc.so.6"):
 
 
 def pe(machine=0x8664):
-    header = bytearray(128)
+    opt_size = 240
+    header = bytearray(0x200)
     header[:2] = b"MZ"
-    struct.pack_into("<I", header, 60, 64)
-    struct.pack_into("<4sHHIIIHHH", header, 64, b"PE\0\0", machine, 1, 0, 0, 0, 2, 2, 0x20B)
+    struct.pack_into("<I", header, 60, 0x80)
+    struct.pack_into("<4sHHIIIHH", header, 0x80, b"PE\0\0", machine, 1, 0, 0, 0, opt_size, 2)
+    opt = 0x80 + 24
+    struct.pack_into("<H", header, opt, 0x20B)
+    struct.pack_into("<I", header, opt + 108, 16)
+    sect = opt + opt_size
+    struct.pack_into("<8sIIII", header, sect, b".rdata\0\0", 0x100, 0x2000, 0x100, 0x100)
     return bytes(header)
 
 
@@ -162,16 +169,24 @@ class DesktopArtifacts(unittest.TestCase):
         build = json_object(info.read_bytes())
         info.write_bytes(json_bytes(build | {name: desktop[name] for name in ("git", "cargo_lock_sha256")}))
         zip_path = zip_app(app, folder / "BroScribe-1.2.3-42-macos-arm64.zip")
-        record = metadata.provenance(zip_path, app, SIGNING | {"team_identifier": metadata.MACOS_TEAM},
-                                     "synthetic-id", "Accepted", folder)
+        disk_image = zip_path.with_suffix(".dmg")
+        disk_image.write_bytes(b"synthetic disk image")
+        disk_image_sha = metadata.sha256_file(disk_image)
+        disk_image_sidecar = disk_image.with_name(disk_image.name + ".sha256")
+        disk_image_sidecar.write_text(f"{disk_image_sha}  {disk_image.name}\n")
+        signing = SIGNING | {"team_identifier": metadata.MACOS_TEAM}
+        record = metadata.provenance(zip_path, app, signing, "synthetic-id", "Accepted", folder)
+        dmg_report = {
+            "format": "ULFO", "filesystem": "APFS",
+            "signing": {"authorities": signing["authorities"], "team_identifier": metadata.MACOS_TEAM},
+            "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
+                             "status": "Accepted", "stapled": True},
+        }
+        record["disk_image"] = metadata.disk_image_record(disk_image, zip_path, dmg_report, signing)
         prov_path = zip_path.with_suffix(".provenance.json")
         prov_path.write_bytes(json_bytes(record))
         mac_sidecar = zip_path.with_name(zip_path.name + ".sha256")
         mac_sidecar.write_text(f'{record["artifact"]["sha256"]}  {zip_path.name}\n')
-        disk_image = zip_path.with_suffix(".dmg")
-        disk_image.write_bytes(b"synthetic disk image")
-        disk_image_sidecar = disk_image.with_name(disk_image.name + ".sha256")
-        disk_image_sidecar.write_text(f"{metadata.sha256_file(disk_image)}  {disk_image.name}\n")
         envelope = metadata.combined_manifest(packages, "v1.2.3", NOW)
         self.assertEqual([entry["archive"] for entry in envelope["artifacts"]], ["zip", "tar.gz", "tar.gz", "zip"])
         # The disk image is for first installs only: the updater installs the ZIP.
@@ -234,9 +249,12 @@ class DesktopArtifacts(unittest.TestCase):
         disk_image_sidecar.unlink()
         adhoc_sidecar = adhoc_zip.with_name(adhoc_zip.name + ".sha256")
         adhoc_sidecar.write_text(f'{record["artifact"]["sha256"]}  {adhoc_zip.name}\n')
-        zip_path.with_name(zip_path.stem + "-adhoc.provenance.json").write_bytes(json_bytes(
-            record | {"signing": {"kind": "ad-hoc"}, "notarization": {"stapled": False}}
-        ))
+        adhoc_prov = zip_path.with_name(zip_path.stem + "-adhoc.provenance.json")
+        adhoc_record = deepcopy(record)
+        adhoc_record["artifact"]["name"] = adhoc_zip.name
+        adhoc_record["signing"] = {"kind": "ad-hoc"}
+        adhoc_record["notarization"] = {"stapled": False}
+        adhoc_prov.write_bytes(json_bytes(adhoc_record))
         folder.rename(adhoc)
         adhoc_downloads = self.root / "adhoc-downloads"
         adhoc_downloads.mkdir()
@@ -465,7 +483,7 @@ class DesktopArtifacts(unittest.TestCase):
                 rustflags = tomllib.loads(self.rustflags_config)["target"][WINDOWS]["rustflags"]
                 for _, root in build_root_spellings(roots):
                     self.assertIn(f"--remap-path-prefix={root}=/{_}", rustflags)
-                self.assertEqual(rustflags[-1], "-Clink-arg=/PDBALTPATH:%_PDB%")
+                self.assertEqual(rustflags[-2:], ["-Clink-arg=/PDBALTPATH:%_PDB%", "-Clink-arg=/Brepro"])
                 linker = tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"]
                 self.assertEqual(linker, str(self.msvc / "link.exe"))
                 forwarded = run.call_args.kwargs["env"]
@@ -476,6 +494,34 @@ class DesktopArtifacts(unittest.TestCase):
         coreutils = self.root / "Git/usr/bin/link.exe"
         with patch.object(package.shutil, "which", return_value=str(coreutils)), patch.object(package, "run") as run:
             with self.assertRaisesRegex(ValueError, "MSVC tools"):
+                package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
+        run.assert_not_called()
+        # An explicit MSVC-compatible linker (such as Rust's bundled rust-lld.exe)
+        # is honored once MSVC tools are verified on PATH, and a missing path fails.
+        rust_lld = self.root / "rust/bin/rust-lld.exe"
+        rust_lld.parent.mkdir(parents=True)
+        rust_lld.touch()
+        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(rust_lld)}, clear=True), \
+                patch.object(package.shutil, "which", return_value=str(self.msvc / "link.exe")), \
+                patch.object(package, "run", side_effect=self.read_rustflags):
+            package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
+        self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(rust_lld))
+        # A PATH-resolved linker name is also accepted; a missing path fails.
+        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": "lld-link.exe"}, clear=True), \
+                patch.object(package.shutil, "which", side_effect=lambda name: {
+                    "link.exe": str(self.msvc / "link.exe"),
+                    "lld-link.exe": str(rust_lld),
+                }.get(name)), \
+                patch.object(package, "run", side_effect=self.read_rustflags):
+            package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
+        self.assertEqual(tomllib.loads(self.rustflags_config)["target"][WINDOWS]["linker"], str(rust_lld))
+        with patch.dict(os.environ, {"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(self.root / "missing.exe")},
+                        clear=True), \
+                patch.object(package.shutil, "which", side_effect=lambda name: {
+                    "link.exe": str(self.msvc / "link.exe"),
+                }.get(name)), \
+                patch.object(package, "run") as run:
+            with self.assertRaisesRegex(ValueError, "configured Windows linker does not exist"):
                 package.build_native(WINDOWS, roots["__build_target__"], roots, bash)
         run.assert_not_called()
 
@@ -702,3 +748,387 @@ class DesktopArtifacts(unittest.TestCase):
         obsolete = subprocess.run([*command, "--upgrade"], env=env, capture_output=True, text=True)
         self.assertEqual(2, obsolete.returncode)
         self.assertIn("Usage: install.sh", obsolete.stderr)
+
+    def test_pe_import_directory_delay_load_truncation_and_signing_checks(self):
+        def make_pe_with_dll(dll_name: bytes, *, delay_dll: bytes | None = None,
+                             delay_attrs: int = 1,
+                             with_security: bool = False, terminate: bool = True) -> bytes:
+            buf = bytearray(0x500)
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 60, 0x80)
+            opt_size = 240
+            struct.pack_into("<4sHHIIIHH", buf, 0x80, b"PE\0\0", 0x8664, 1, 0, 0, 0, opt_size, 2)
+            opt = 0x80 + 24
+            struct.pack_into("<H", buf, opt, 0x20B)
+            struct.pack_into("<I", buf, opt + 108, 16)
+            # Import directory at RVA 0x2000, size 40 (or 20 when unterminated)
+            struct.pack_into("<II", buf, opt + 112 + 8, 0x2000, 40 if terminate else 20)
+            if delay_dll is not None:
+                struct.pack_into("<II", buf, opt + 112 + 13 * 8, 0x2100, 64)
+            if with_security:
+                struct.pack_into("<II", buf, opt + 112 + 4 * 8, 0x480, 32)
+                struct.pack_into("<IHH", buf, 0x480, 32, 0x0200, 0x0002)
+            sect = opt + opt_size
+            struct.pack_into("<8sIIII", buf, sect, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x200)
+            struct.pack_into("<IIIII", buf, 0x200, 0x2080, 0, 0, 0x2040, 0x2090)
+            buf[0x240:0x240 + len(dll_name) + 1] = dll_name + b"\0"
+            if delay_dll is not None:
+                struct.pack_into("<IIIIIIII", buf, 0x300, delay_attrs, 0x2180, 0x2190, 0x21A0, 0x21B0, 0, 0, 0)
+                buf[0x380:0x380 + len(delay_dll) + 1] = delay_dll + b"\0"
+            return bytes(buf)
+
+        self.assertFalse(verify.check_pe(make_pe_with_dll(b"KERNEL32.dll")))
+        self.assertTrue(verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", with_security=True)))
+        for bad in (b"VCRUNTIME140.dll", b"sherpa-onnx-c-api.dll", b"onnxruntime.dll", b"ucrtbase.dll"):
+            with self.subTest(dll=bad):
+                with self.assertRaisesRegex(ValueError, "unshipped runtime DLL"):
+                    verify.check_pe(make_pe_with_dll(bad))
+        with self.assertRaisesRegex(ValueError, "unshipped runtime DLL"):
+            verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", delay_dll=b"VCRUNTIME140.dll"))
+        with self.assertRaisesRegex(ValueError, "non-RVA PE delay-load"):
+            verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", delay_dll=b"KERNEL32.dll", delay_attrs=0))
+        with self.assertRaisesRegex(ValueError, "unterminated PE import directory"):
+            verify.check_pe(make_pe_with_dll(b"KERNEL32.dll", terminate=False))
+        # Minimal 2-byte optional header and truncated 240-byte optional header must both fail.
+        for opt_size in (2, 240):
+            trunc = bytearray(154)
+            trunc[0:2] = b"MZ"
+            struct.pack_into("<I", trunc, 60, 0x80)
+            struct.pack_into("<4sHHIIIHH", trunc, 0x80, b"PE\0\0", 0x8664, 1, 0, 0, 0, opt_size, 2)
+            struct.pack_into("<H", trunc, 0x80 + 24, 0x20B)
+            with self.assertRaisesRegex(ValueError, "truncated PE optional header"):
+                verify.check_pe(bytes(trunc))
+        # Windows signing provenance must match actual PE security directories bidirectionally.
+        with self.assertRaisesRegex(ValueError, "missing or invalid signing metadata"):
+            verify.validate_windows_signing(None, {"broscribe.exe": False})
+        verify.validate_windows_signing({"status": "unsigned"}, {"broscribe.exe": False})
+        with self.assertRaisesRegex(ValueError, "carry a PE security directory"):
+            verify.validate_windows_signing({"status": "unsigned"}, {"broscribe.exe": True})
+        with self.assertRaisesRegex(ValueError, "only status"):
+            verify.validate_windows_signing({"status": "unsigned", "extra": "x"}, {"broscribe.exe": False})
+        with self.assertRaisesRegex(ValueError, "lack a PE security directory"):
+            verify.validate_windows_signing(
+                {"status": "authenticode-timestamped", "thumbprint": "AA", "subject": "CN=X",
+                 "timestamp_server": "https://ts.invalid"},
+                {"broscribe.exe": False},
+            )
+        verify.validate_windows_signing(
+            {"status": "authenticode-timestamped", "thumbprint": "AA", "subject": "CN=X",
+             "timestamp_server": "https://ts.invalid"},
+            {"broscribe.exe": True},
+            check_authenticode=False,
+        )
+        # Authenticode verification distinguishes timestamped vs untimestamped and checks thumbprint/status.
+        sample_zip = self.root / "signed-sample.zip"
+        with zipfile.ZipFile(sample_zip, "w") as zf:
+            for name in BINARIES:
+                zf.writestr(f"{verify.ROOT}{name}.exe", make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+        ts_signing = {
+            "status": "authenticode-timestamped", "thumbprint": "AABBCC",
+            "subject": "CN=Synthetic", "timestamp_server": "https://ts.invalid",
+        }
+        unts_signing = {
+            "status": "authenticode-untimestamped", "thumbprint": "AABBCC", "subject": "CN=Synthetic",
+        }
+        def ps_rows(status="Valid", thumbprint="aabbcc", has_timestamp=True):
+            return json.dumps([
+                {"name": f"{name}.exe", "status": status, "thumbprint": thumbprint, "has_timestamp": has_timestamp}
+                for name in BINARIES
+            ])
+        with patch.object(verify.shutil, "which", return_value="/synthetic/pwsh"):
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(has_timestamp=True), "")):
+                verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(has_timestamp=False), "")):
+                with self.assertRaisesRegex(ValueError, "not timestamped"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+                verify.validate_windows_signing(unts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(has_timestamp=True), "")):
+                with self.assertRaisesRegex(ValueError, "carries a timestamp"):
+                    verify.validate_windows_signing(unts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(thumbprint="DEAD"), "")):
+                with self.assertRaisesRegex(ValueError, "thumbprint disagrees"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              return_value=subprocess.CompletedProcess(["pwsh"], 0, ps_rows(status="HashMismatch"), "")):
+                with self.assertRaisesRegex(ValueError, "HashMismatch"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+            with patch.object(verify.subprocess, "run",
+                              side_effect=subprocess.TimeoutExpired(["pwsh"], 120)):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
+                                                    artifact=sample_zip, check_authenticode=True)
+        # Malformed non-zero PE security directories must fail closed rather than look unsigned.
+        for cert_off, cert_sz in ((0x480, 4), (0x4F0, 64), (0, 32), (0x484, 32)):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll"))
+            struct.pack_into("<II", malformed, 0x80 + 24 + 112 + 4 * 8, cert_off, cert_sz)
+            with self.subTest(cert_off=cert_off, cert_sz=cert_sz):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
+        for bad_dw_len in (0, 4, 40):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+            struct.pack_into("<I", malformed, 0x480, bad_dw_len)
+            with self.subTest(bad_dw_len=bad_dw_len):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
+        # Unpadded final WIN_CERTIFICATE entry and wrong revision/type must also fail closed.
+        for label, cert_sz, dw_len, w_rev, w_type in (
+            ("unpadded-final", 25, 25, 0x0200, 0x0002),
+            ("bad-revision", 32, 32, 0x0100, 0x0002),
+            ("bad-cert-type", 32, 32, 0x0200, 0x0001),
+        ):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+            struct.pack_into("<II", malformed, 0x80 + 24 + 112 + 4 * 8, 0x480, cert_sz)
+            struct.pack_into("<IHH", malformed, 0x480, dw_len, w_rev, w_type)
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
+
+    def test_legacy_v0_4_0_windows_provenance_without_signing_key(self):
+        build, files = self.fixture(WINDOWS)
+        artifact = self.emit(build, files)
+        prov = artifact.with_name(artifact.name.removesuffix(".zip") + ".provenance.json")
+        record = json_object(prov.read_bytes())
+        record.pop("signing")
+        prov.write_bytes(json_bytes(record))
+        # Current drafts require explicit signing metadata; legacy refresh allows absent signing for unsigned PEs.
+        with self.assertRaisesRegex(ValueError, "missing or invalid signing metadata"):
+            verify.verify(artifact, prov)
+        verify.verify(artifact, prov, allow_legacy_layout=True)
+        # Explicit null signing is still rejected even in legacy mode.
+        prov.write_bytes(json_bytes(record | {"signing": None}))
+        with self.assertRaisesRegex(ValueError, "missing or invalid signing metadata"):
+            verify.verify(artifact, prov, allow_legacy_layout=True)
+
+    def test_elf_max_glibc_handles_two_and_three_component_versions(self):
+        binary = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39.0\0GLIBC_2.39")
+        verify.elf_runpath(binary, 62, max_glibc=verify.parse_glibc("2.39"))
+        newer = elf(62, b"$ORIGIN", b"libc.so.6\0GLIBC_2.39\0GLIBC_2.40")
+        verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.40"))
+        with self.assertRaisesRegex(ValueError, "GLIBC_2.40"):
+            verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.39"))
+
+    def test_stage_debug_symbols_validates_format_and_preserves_dist_on_failure(self):
+        def make_pdb(block_size: int = 4096, num_blocks: int = 3, *,
+                     num_dir_bytes: int = 64, truncate_to: int | None = None) -> bytes:
+            buf = bytearray(block_size * num_blocks)
+            buf[:32] = package.MSF7_MAGIC
+            struct.pack_into("<IIII", buf, 32, block_size, 1, num_blocks, num_dir_bytes)
+            return bytes(buf[:truncate_to]) if truncate_to is not None else bytes(buf)
+
+        def make_elf_debug(*, include_debug_line: bool = True, line_type: int = 1, line_size: int = 16) -> bytes:
+            # Minimal ELF64 with section headers: 0=NULL, 1=.shstrtab, [2=.debug_line]
+            shstr = b"\0.shstrtab\0.debug_line\0"
+            shstr_off = 64
+            line_off = shstr_off + len(shstr)
+            sh_off = (line_off + line_size + 7) & ~7
+            shnum = 3 if include_debug_line else 2
+            buf = bytearray(sh_off + shnum * 64)
+            buf[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", buf, 40, sh_off)
+            struct.pack_into("<HHH", buf, 58, 64, shnum, 1)
+            buf[shstr_off:shstr_off + len(shstr)] = shstr
+            if include_debug_line and line_size > 0:
+                buf[line_off:line_off + line_size] = b"\x01" * line_size
+            # Section 1: .shstrtab (SHT_STRTAB=3)
+            struct.pack_into("<IIQQQQ", buf, sh_off + 64, 1, 3, 0, 0, shstr_off, len(shstr))
+            if include_debug_line:
+                # Section 2: .debug_line
+                struct.pack_into("<IIQQQQ", buf, sh_off + 128, 11, line_type, 0, 0, line_off, line_size)
+            return bytes(buf)
+
+        for target, ext, valid_bytes in (
+            (LINUX[0], ".debug", make_elf_debug()),
+            (WINDOWS, ".pdb", make_pdb()),
+        ):
+            with self.subTest(target=target):
+                sym_src = self.root / f"syms-{target}"
+                sym_src.mkdir()
+                build = {"version": "1.2.3", "build": 42, "target": target}
+                for name in BINARIES[:-1]:
+                    (sym_src / f"{name}{ext}").write_bytes(valid_bytes)
+                with self.assertRaisesRegex(ValueError, f"missing {ext} debug symbols.*{BINARIES[-1]}"):
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                # Empty / bogus symbol file must be rejected.
+                last = sym_src / f"{BINARIES[-1].replace('-', '_')}{ext}"
+                last.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "invalid or empty"):
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                if ext == ".debug":
+                    last.write_bytes(make_elf_debug(include_debug_line=False))
+                    with self.assertRaisesRegex(ValueError, "missing DWARF .debug_line"):
+                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                    last.write_bytes(make_elf_debug(line_type=8))
+                    with self.assertRaisesRegex(ValueError, "empty or non-PROGBITS"):
+                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                else:
+                    for bad_pdb in (
+                        make_pdb(block_size=4096, num_blocks=16, truncate_to=56),
+                        make_pdb(block_size=4096, num_blocks=16, truncate_to=8192),
+                        make_pdb(block_size=4096, num_blocks=2),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=0),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=3 * 4096 + 1),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=1048576),
+                    ):
+                        last.write_bytes(bad_pdb)
+                        with self.assertRaisesRegex(ValueError, "truncated or malformed Windows PDB"):
+                            package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                    # Exact directory-size boundary (num_dir_bytes == size) is accepted.
+                    last.write_bytes(make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=3 * 4096))
+                    package.stage_debug_symbols(sym_src, self.work / f"stage-{target}-exact", build)
+                last.write_bytes(valid_bytes)
+                archive_path = package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                self.assertTrue(archive_path.name.endswith("-symbols.zip"))
+                with zipfile.ZipFile(archive_path) as zf:
+                    self.assertEqual(len(zf.namelist()), len(BINARIES))
+        # Conflicting file at dist/symbols must fail BEFORE any release files move into dist.
+        blocked_dist = self.root / "blocked-dist"
+        blocked_dist.mkdir()
+        (blocked_dist / "symbols").write_bytes(b"blocker")
+        build, files = self.fixture(WINDOWS)
+        staged = self.work / "stage-x86_64-pc-windows-msvc" / "BroScribe-1.2.3-42-windows-x64-symbols.zip"
+        with self.assertRaises(FileExistsError):
+            package.write_release(blocked_dist, self.work, build, files, [], symbols_archive=staged)
+        self.assertEqual([p.name for p in blocked_dist.iterdir()], ["symbols"])
+
+    def test_combined_manifest_binds_commit_build_lock_dmg_and_release_notes_file(self):
+        from test_release_metadata import NOW, SIGNING, make_bundle, zip_app
+
+        metadata = load_script("release-metadata.py")
+        packages = self.root / "bound-packages"
+        packages.mkdir()
+        desktop = None
+        for target in (*LINUX, WINDOWS):
+            build, files = self.fixture(target)
+            label = TARGETS[target][1]
+            folder = packages / (label if target != WINDOWS else label + "-unsigned")
+            folder.mkdir()
+            archive = package.write_release(folder, self.work, build, files, [])
+            desktop = json_object(archive.with_name(
+                archive.name.removesuffix(".zip").removesuffix(".tar.gz") + ".provenance.json"
+            ).read_bytes())
+        folder = packages / "macos-arm64-notarized"
+        folder.mkdir()
+        app = make_bundle(self.root, build=42, version="1.2.3")
+        info = app / "Contents/Resources/build-info.json"
+        build = json_object(info.read_bytes())
+        info.write_bytes(json_bytes(build | {name: desktop[name] for name in ("git", "cargo_lock_sha256")}))
+        zip_path = zip_app(app, folder / "BroScribe-1.2.3-42-macos-arm64.zip")
+        dmg = zip_path.with_suffix(".dmg")
+        dmg.write_bytes(b"synthetic disk image")
+        dmg_sha = metadata.sha256_file(dmg)
+        dmg.with_name(dmg.name + ".sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
+        signing = SIGNING | {"team_identifier": metadata.MACOS_TEAM}
+        record = metadata.provenance(zip_path, app, signing, "synthetic-id", "Accepted", folder)
+        dmg_report = {
+            "format": "ULFO", "filesystem": "APFS",
+            "signing": {"authorities": signing["authorities"], "team_identifier": metadata.MACOS_TEAM},
+            "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
+                             "status": "Accepted", "stapled": True},
+        }
+        record["disk_image"] = metadata.disk_image_record(dmg, zip_path, dmg_report, signing)
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
+        zip_path.with_name(zip_path.name + ".sha256").write_text(
+            f'{record["artifact"]["sha256"]}  {zip_path.name}\n'
+        )
+        notes_file = self.root / "notes.md"
+        notes_file.write_text("--leading-dash-section\n- Fix A\n", encoding="utf-8")
+        out_manifest = self.root / "manifest.json"
+        lock_file = self.root / "Cargo.lock"
+        lock_file.write_bytes(b"lock")
+        # Matching commit/build + --release-notes-file with leading dashes passes.
+        rc = metadata.main([
+            "manifest", "--packages", str(packages), "--tag", "v1.2.3",
+            "--expected-commit", desktop["git"]["commit"],
+            "--expected-build", "42",
+            "--release-notes-file", str(notes_file),
+            "--out", str(out_manifest),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out_manifest.read_text())["release_notes"], "--leading-dash-section\n- Fix A")
+        # Mismatched commit, build, lockfile, Windows signing folder, missing/mismatched disk_image, or tampered DMG fail closed.
+        with self.assertRaisesRegex(metadata.MetadataError, "expected commit|for commit"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_commit="0" * 40)
+        with self.assertRaisesRegex(metadata.MetadataError, "for build"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_build=99)
+        with self.assertRaisesRegex(metadata.MetadataError, "Cargo.lock SHA-256"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW, expected_cargo_lock_sha256="0" * 64)
+        win_folder = packages / "windows-x64-unsigned"
+        win_folder.rename(packages / "windows-x64-authenticode-timestamped")
+        with self.assertRaisesRegex(metadata.MetadataError, "disagrees with Windows provenance signing status"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        (packages / "windows-x64-authenticode-timestamped").rename(win_folder)
+        no_dmg_prov = deepcopy(record)
+        no_dmg_prov.pop("disk_image")
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(no_dmg_prov))
+        with self.assertRaisesRegex(metadata.MetadataError, "missing disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        bad_size_prov = deepcopy(record)
+        bad_size_prov["disk_image"]["size"] += 1
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(bad_size_prov))
+        with self.assertRaisesRegex(metadata.MetadataError, "disagrees with provenance disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        unstapled_dmg_prov = deepcopy(record)
+        unstapled_dmg_prov["disk_image"]["notarization"]["stapled"] = False
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(unstapled_dmg_prov))
+        with self.assertRaisesRegex(metadata.MetadataError, "notarized and stapled"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
+        dmg.write_bytes(b"tampered disk image")
+        with self.assertRaisesRegex(metadata.MetadataError, "does not match"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        tampered_sha = hashlib.sha256(b"tampered disk image").hexdigest()
+        dmg.with_name(f"{dmg.name}.sha256").write_text(f"{tampered_sha}  {dmg.name}\n")
+        with self.assertRaisesRegex(metadata.MetadataError, "disagrees with provenance disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        # Tampered embedded build-info.json inside macOS ZIP must fail even if external provenance matches.
+        dmg.write_bytes(b"synthetic disk image")
+        dmg.with_name(f"{dmg.name}.sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
+        info.write_bytes(json_bytes(build | {"git": {"commit": "f" * 40, "dirty": False},
+                                             "cargo_lock_sha256": desktop["cargo_lock_sha256"]}))
+        zip_app(app, zip_path)
+        new_zip_sha = metadata.sha256_file(zip_path)
+        zip_path.with_name(zip_path.name + ".sha256").write_text(f"{new_zip_sha}  {zip_path.name}\n")
+        tampered_rec = deepcopy(record)
+        tampered_rec["artifact"]["sha256"] = new_zip_sha
+        tampered_rec["artifact"]["size"] = zip_path.stat().st_size
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(tampered_rec))
+        with self.assertRaisesRegex(metadata.MetadataError, "embedded build-info.json disagrees"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+
+    def test_prepare_linux_binaries_extracts_strips_and_adds_debuglink(self):
+        rel = self.root / "rel"
+        stripped = self.root / "stripped"
+        syms = self.root / "syms"
+        rel.mkdir()
+        for name in BINARIES:
+            (rel / name).write_bytes(b"elf")
+        calls = []
+
+        def fake_run(*cmd, **kwargs):
+            calls.append((cmd, kwargs.get("cwd")))
+            if "--only-keep-debug" in cmd:
+                Path(cmd[-1]).write_bytes(b"debug")
+            elif "--strip-debug" in cmd:
+                Path(cmd[-1]).write_bytes(b"stripped")
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(package.shutil, "which", return_value="/usr/bin/objcopy"):
+            with patch.object(package, "run", side_effect=fake_run):
+                package.prepare_linux_binaries(rel, stripped, syms)
+        self.assertEqual(len(calls), len(BINARIES) * 3)
+        for idx, name in enumerate(BINARIES):
+            keep, strip, link = calls[idx * 3:(idx + 1) * 3]
+            self.assertEqual(keep[0][1], "--only-keep-debug")
+            self.assertEqual(strip[0][1], "--strip-debug")
+            self.assertEqual(link[0][1], f"--add-gnu-debuglink={name}.debug")
+            self.assertEqual(link[1], syms)

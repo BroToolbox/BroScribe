@@ -5,8 +5,17 @@ set -euo pipefail
 umask 022
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=common.sh
+source "$repo/scripts/common.sh"
 if [[ "$(uname -s)" != Darwin ]]; then echo 'sign-macos.sh: macOS only' >&2; exit 1; fi
-if (( $# != 1 )); then echo 'Usage: sign-macos.sh BroScribe.app' >&2; exit 2; fi
+skip_pre_verify=false
+while (( $# > 1 )); do
+    case "$1" in
+        --skip-pre-verify) skip_pre_verify=true; shift ;;
+        *) echo 'Usage: sign-macos.sh [--skip-pre-verify] BroScribe.app' >&2; exit 2 ;;
+    esac
+done
+if (( $# != 1 )); then echo 'Usage: sign-macos.sh [--skip-pre-verify] BroScribe.app' >&2; exit 2; fi
 app="$1"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(dirname "$app")}"
 helper="$app/Contents/Library/LoginItems/BroScribe Agent.app"
@@ -29,7 +38,9 @@ if [[ "$identity" == 'Developer ID Application:'* ]]; then
     require_clean_build
     verify+=(--require-complete-licences)
 fi
-"${verify[@]}"
+if [[ "$skip_pre_verify" != true ]]; then
+    "${verify[@]}"
+fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/broscribe-sign.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -48,7 +59,14 @@ cat > "$entitlements" <<'PLIST'
 PLIST
 timestamp=(--timestamp)
 if [[ "$identity" == "-" ]]; then timestamp=(--timestamp=none); fi
-sign=(codesign --force --sign "$identity" --options runtime --entitlements "$entitlements" "${timestamp[@]}")
+run_codesign() {
+    if [[ "$identity" == "-" ]]; then
+        codesign "$@"
+    else
+        retry_cmd "${BROSCRIBE_CODESIGN_ATTEMPTS:-3}" "${BROSCRIBE_CODESIGN_BACKOFF:-5}" codesign "$@"
+    fi
+}
+sign=(run_codesign --force --sign "$identity" --options runtime --entitlements "$entitlements" "${timestamp[@]}")
 # Inside out, no --deep signing: sign every nested executable and then each bundle.
 for binary in broscribe-worker broscribe; do
     "${sign[@]}" "$app/Contents/MacOS/$binary"
@@ -56,7 +74,7 @@ done
 # The update runner needs no protected resource: same signer and hardened
 # runtime, no entitlements. Its signature is embedded, so the copy it runs
 # from outside the app keeps it.
-codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
+run_codesign --force --sign "$identity" --options runtime "${timestamp[@]}" \
     "$app/Contents/MacOS/broscribe-update-runner"
 "${sign[@]}" "$helper"
 "${sign[@]}" "$app"
@@ -85,6 +103,13 @@ if [[ "$identity" != "-" ]]; then
     elif [[ "$distribution" == true ]]; then
         echo "sign-macos.sh: expected a Developer ID Application signature" >&2
         exit 1
+    fi
+    if [[ -n "${BROSCRIBE_EXPECTED_TEAM_ID:-}" ]]; then
+        actual_team="$(sed -n 's/^TeamIdentifier=//p' <<<"$signature" | head -n 1)"
+        if [[ "$actual_team" != "$BROSCRIBE_EXPECTED_TEAM_ID" ]]; then
+            echo "sign-macos.sh: signed by team '${actual_team}', expected '${BROSCRIBE_EXPECTED_TEAM_ID}'" >&2
+            exit 1
+        fi
     fi
 fi
 # Verify the metadata added by codesign as well.

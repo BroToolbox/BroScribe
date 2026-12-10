@@ -101,7 +101,14 @@ git_dirty="$(git_tree_dirty "$repo")" || {
     echo "bundle-macos.sh: cannot tell whether the working tree matches $git_commit" >&2
     exit 1
 }
-build_number="${BROSCRIBE_BUILD_NUMBER:-$(git rev-list --count HEAD)}"
+if [[ -n "${BROSCRIBE_BUILD_NUMBER:-}" ]]; then
+    build_number="$BROSCRIBE_BUILD_NUMBER"
+elif [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+    echo "bundle-macos.sh: shallow clone cannot compute a monotonic build number; set BROSCRIBE_BUILD_NUMBER" >&2
+    exit 1
+else
+    build_number="$(git rev-list --count HEAD)"
+fi
 if [[ ! "$build_number" =~ ^[1-9][0-9]{0,8}$ ]]; then
     echo "bundle-macos.sh: build number must be an integer from 1 to 999999999 (at most 9 digits), got '$build_number'" >&2
     exit 1
@@ -357,7 +364,7 @@ symbols_ok=true
 
 if [[ "$build_unsigned" == true ]]; then
     echo "$app (version $version, build $build_number, awaiting bundle signing)"
-elif ! "$repo/scripts/sign-macos.sh" "$app"; then
+elif ! "$repo/scripts/sign-macos.sh" --skip-pre-verify "$app"; then
     rm -rf "$app"
     exit 1
 fi
