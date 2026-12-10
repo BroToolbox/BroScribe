@@ -712,9 +712,9 @@ struct AddPersonParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CheckReviewNoteParams {
     meeting_id: String,
-    /// One-based position from get_meeting.
+    /// One-based stored position from list_meeting_review_notes or get_meeting.review_note_positions.
     position: usize,
-    /// The revision for this position from get_meeting.review_note_revisions.
+    /// The revision paired with that position in the same response.
     revision: String,
 }
 
@@ -1623,7 +1623,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Mark the saved meeting review note at a displayed position and revision as checked.",
+        description = "Mark a saved review note as checked by its stored position and revision. For voice conflicts, name the speaker or use dismiss_speaker_review.",
         annotations(read_only_hint = false, open_world_hint = false)
     )]
     async fn check_review_note(
@@ -2888,9 +2888,16 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
                 "suggested_score": suggestion.map(|g| g.score),
                 "live_promotion": s.live_promotion,
                 "live_suggestion_lines": s.live_suggestion_lines,
-                "identity_conflict": s.identity_conflict,
+                "identity_conflict": ops::visible_identity_conflict(m, s),
             })
         })
+        .collect();
+    let (review_note_positions, review_notes): (Vec<_>, Vec<_>) =
+        ops::visible_review_notes(m, people).unzip();
+    let review_note_revisions: Vec<_> = review_note_positions
+        .iter()
+        .zip(&review_notes)
+        .map(|(position, note)| position.map(|_| ops::review_note_revision(note)))
         .collect();
     Ok(json!({
         "meeting_id": m.id,
@@ -2909,9 +2916,10 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
         "recording": m.recording.as_ref().map(|r| json!({ "state": r.state, "handling": r.handling })),
         "status": m.processing.status,
         "models": m.models,
-        "review_notes": m.review_notes,
+        "review_notes": review_notes,
         "live_attributions": m.live_attributions,
-        "review_note_revisions": m.review_notes.iter().map(ops::review_note_revision).collect::<Vec<_>>(),
+        "review_note_positions": review_note_positions,
+        "review_note_revisions": review_note_revisions,
         "enrichment": query::enrichment_view(m),
         "transcript_uri": transcript_uri(&m.id),
     }))

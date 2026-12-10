@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use super::{attribution::person_label, save_and_index};
 use crate::index::Index;
-use crate::schema::{Action, ActionOwner, Meeting, ReviewNote};
+use crate::schema::{Action, ActionOwner, Meeting, ReviewNote, ReviewSource};
 use crate::{Error, MeetingId, PersonId, Result, WriteTx};
 
 /// A text and source fence that can travel in argv without carrying the note.
@@ -38,6 +38,12 @@ pub fn dismiss_review_note(
             code: "review_note_changed",
             message: "The review note changed. Reload and try again.".into(),
         })?;
+    if meeting.review_notes[i].source == ReviewSource::SpeakerIdentity {
+        return Err(Error::Service {
+            code: "speaker_identity_note",
+            message: "Name this voice or dismiss it from review (Can't tell, speakers dismiss, or dismiss_speaker_review).".into(),
+        });
+    }
     meeting.review_notes.remove(i);
     save_and_index(tx, index, &mut meeting)
 }

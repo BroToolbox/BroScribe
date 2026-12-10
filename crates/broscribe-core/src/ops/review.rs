@@ -20,7 +20,7 @@ use super::{
 };
 use crate::index::Index;
 use crate::schema::{self, Assignment, Meeting, Segment};
-use crate::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
+use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 
 // ---- voice samples ----
 
@@ -83,17 +83,30 @@ fn rank_samples((a, b): (f64, f64), (c, d): (f64, f64)) -> std::cmp::Ordering {
 /// worth playing to recognise the voice, best first: the shown speaker's
 /// segments (every group member's included) minus lines a line correction
 /// attributes to someone else, each capped to [`MAX_SAMPLE_S`] from its
-/// start; capped lines that other shown speakers overlap (any track: the
-/// tracks play mixed) by more than 30 % are left out unless that leaves
-/// none. Longest first (ties: earlier), at most [`MAX_SAMPLES`]. Length
-/// only ranks: a speaker with only short lines still gets them. Without a
-/// transcript, use saved clean diarization ranges as clips with empty text.
+/// start; capped lines that other speech, including unassigned speech,
+/// overlaps by more than 30 % are left out unless that leaves none. The
+/// tracks play mixed, so overlap on any track counts. Longest first (ties:
+/// earlier), at most [`MAX_SAMPLES`]. Length only ranks: a speaker with
+/// only short lines still gets them. Without a transcript, use saved clean
+/// diarization ranges as clips with empty text.
 pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
+    voice_lines(meeting, shown, false)
+}
+
+/// [`sample_clips`] without falling back to overlapped lines or diarization ranges.
+pub(super) fn clean_sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
+    voice_lines(meeting, shown, true)
+}
+
+fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<SampleClip> {
     let shown = effective_speaker(meeting, shown);
     let Some(speaker) = meeting.speaker(shown) else {
         return Vec::new();
     };
     if first_speaker_segment(meeting, shown).is_none() {
+        if clean_only {
+            return Vec::new();
+        }
         let mut ranges: Vec<_> = diarized_sample_ranges(meeting, shown).collect();
         ranges.sort_by(|&a, &b| rank_samples(a, b));
         ranges.dedup();
@@ -119,11 +132,20 @@ pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
         .map(|(s, _)| s)
         .filter(|s| s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start)
         .collect();
+    // Competing speech: every other line, and the speech diarization saved
+    // for other speakers, which can have no transcript line at all.
     let others: Vec<(f64, f64)> = meeting
         .segments
         .iter()
-        .filter(|s| shown_of(s).is_some_and(|id| id != shown))
+        .filter(|s| shown_of(s) != Some(shown))
         .map(|s| (s.start, s.end))
+        .chain(
+            meeting
+                .speakers
+                .iter()
+                .filter(|s| effective_speaker(meeting, s.id) != shown)
+                .flat_map(|s| s.clean_speech.iter().map(|&[a, b]| (a, b))),
+        )
         .collect();
     let clear: Vec<&Segment> = own
         .iter()
@@ -133,7 +155,11 @@ pub fn sample_clips(meeting: &Meeting, shown: SpeakerId) -> Vec<SampleClip> {
             covered(&others, a, b) <= MAX_OVERLAP_SHARE * (b - a)
         })
         .collect();
-    let mut picked = if clear.is_empty() { own } else { clear };
+    let mut picked = if clear.is_empty() && !clean_only {
+        own
+    } else {
+        clear
+    };
     picked.sort_by(|x, y| rank_samples(capped(x), capped(y)));
     picked.truncate(MAX_SAMPLES);
     picked
@@ -232,7 +258,7 @@ pub fn dismiss_review(
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
 ) -> Result<DismissOutcome> {
-    set_dismissed(tx, index, meeting_id, speaker_id, fence, true)
+    set_dismissed(tx, index, meeting_id, speaker_id, fence, Dismissal::Set)
 }
 
 /// Undoes [`dismiss_review`]: clears the flag on every speaker of the
@@ -245,7 +271,33 @@ pub fn restore_review(
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
 ) -> Result<DismissOutcome> {
-    set_dismissed(tx, index, meeting_id, speaker_id, fence, false)
+    set_dismissed(tx, index, meeting_id, speaker_id, fence, Dismissal::Clear)
+}
+
+/// Replays the saved per-member flags for the whole group under the same
+/// fence and write checks as [`restore_review`].
+pub fn restore_review_dismissals(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    fence: &SpeakerFence,
+    members: &[(SpeakerId, Option<DateTime<FixedOffset>>)],
+) -> Result<DismissOutcome> {
+    set_dismissed(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        fence,
+        Dismissal::Replay(members),
+    )
+}
+
+enum Dismissal<'a> {
+    Set,
+    Clear,
+    Replay(&'a [(SpeakerId, Option<DateTime<FixedOffset>>)]),
 }
 
 fn set_dismissed(
@@ -254,7 +306,7 @@ fn set_dismissed(
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
-    dismiss: bool,
+    dismissal: Dismissal<'_>,
 ) -> Result<DismissOutcome> {
     let mut meeting = writable_meeting(tx, meeting_id)?;
     check_speaker_fence(&meeting, fence)?;
@@ -263,21 +315,37 @@ fn set_dismissed(
     }
     let shown = effective_speaker(&meeting, speaker_id);
     let speakers = shown_group(&meeting, shown);
+    let mismatched_group =
+        || Error::InvalidInput("Dismissal history does not match the speaker group.".into());
+    if let Dismissal::Replay(members) = dismissal
+        && members.len() != speakers.len()
+    {
+        return Err(mismatched_group());
+    }
     let at = schema::now();
     let mut changed = false;
     for id in &speakers {
         let s = meeting
             .speaker_mut(*id)
             .ok_or_else(|| speaker_not_found(meeting_id, *id))?;
-        if dismiss && s.review_dismissed_at.is_none() {
-            s.review_dismissed_at = Some(at);
-            changed = true;
-        } else if !dismiss && s.review_dismissed_at.is_some() {
-            s.review_dismissed_at = None;
+        let next = match dismissal {
+            Dismissal::Set => s.review_dismissed_at.or(Some(at)),
+            Dismissal::Clear => None,
+            Dismissal::Replay(members) => {
+                members
+                    .iter()
+                    .find(|(member, _)| member == id)
+                    .ok_or_else(mismatched_group)?
+                    .1
+            }
+        };
+        if s.review_dismissed_at != next {
+            s.review_dismissed_at = next;
             changed = true;
         }
     }
     if changed {
+        super::refresh_identity_conflict_notes(tx.library(), &mut meeting)?;
         save_and_index(tx, index, &mut meeting)?;
     }
     Ok(DismissOutcome {
@@ -285,7 +353,7 @@ fn set_dismissed(
         speaker_id: shown,
         redirected_from: (shown != speaker_id).then_some(speaker_id),
         speakers,
-        dismissed: dismiss,
+        dismissed: review_dismissed(&meeting, shown),
         changed,
     })
 }

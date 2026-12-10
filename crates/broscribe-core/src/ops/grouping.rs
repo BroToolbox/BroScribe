@@ -523,9 +523,7 @@ pub fn check_speaker_revision(meeting: &Meeting, speaker: SpeakerId, expected: &
     }
     Err(Error::Service {
         code: "speaker_changed",
-        message:
-            "The speaker or suggestion changed. Read the meeting again before naming the speaker."
-                .into(),
+        message: "The speaker or suggestion changed. Read the meeting again, then decide.".into(),
     })
 }
 
@@ -793,9 +791,8 @@ pub struct UngroupOutcome {
 }
 
 /// Unmerge: removes group `group_id` (e.g. `G2`, case-insensitive) of a
-/// `done` meeting. Its speakers show their own, unchanged state again
-/// (nothing is re-resolved or restored: grouping never changed it), and
-/// every pair inside the group is remembered in `not_same`. Fenced by
+/// `done` meeting. Its speakers are checked against their own current lines,
+/// and every pair inside the group is remembered in `not_same`. Fenced by
 /// `fence`; refused while a job works on the meeting. The enrichment is
 /// marked stale.
 pub fn ungroup_speakers(
@@ -943,6 +940,7 @@ pub fn auto_group_meeting(
     if (meeting.speaker_groups.clone(), meeting.review_notes.clone()) != before
         || !renamed.is_empty()
     {
+        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
         mark_grouping_stale(&mut meeting);
         save_and_index(tx, index, &mut meeting)?;
         super::sync_weak_samples(tx, &meeting, &renamed)?;

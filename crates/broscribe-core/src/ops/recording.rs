@@ -12,7 +12,8 @@ use crate::queue::{
 };
 use crate::retention::{self, PLAYBACK_CACHE_DIR, PLAYBACK_WAV_SUFFIX, RetentionStatus};
 use crate::schema::{
-    self, Meeting, Recording, RecordingState, RetentionOverride, VoiceprintKind, VoiceprintSource,
+    self, Assignment, Meeting, Recording, RecordingState, RetentionOverride, VoiceprintKind,
+    VoiceprintSource,
 };
 use crate::{Error, Library, MeetingId, PersonId, Result};
 
@@ -489,7 +490,7 @@ fn find_playback_cache<T>(
 // ---- progress events ----
 
 /// Where a voice sample's audio lives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ClipSource {
     /// A meeting's recording; `sha256` pins the recording the sample came
     /// from, when known.
@@ -615,26 +616,151 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
     }
 }
 
-/// Where a voiceprint's audio can be replayed from.
-pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
-    let valid = src.start >= 0.0 && src.end > src.start;
-    if !valid {
-        return None;
+/// A stored sample with a valid clip for the merge preview, confirmed first.
+/// This checks metadata only; [`locate_clip`] checks availability.
+pub fn reference_sample(
+    prints: &schema::Voiceprints,
+    person: &PersonId,
+    model: Option<&str>,
+) -> Option<VoiceprintSource> {
+    prints
+        .embeddings
+        .iter()
+        .filter(|print| {
+            model.is_none_or(|model| print.model == model)
+                && clip_of(person, &print.source).is_some()
+        })
+        .max_by_key(|print| print.strength == schema::Strength::Confirmed)
+        .map(|print| print.source.clone())
+}
+
+/// Meetings [`reference_clip`] reads at most, newest first.
+const REFERENCE_MEETINGS: usize = 10;
+
+/// A currently available clip of the person's known voice, skipping
+/// `exclude_meetings`. In order:
+///
+/// 1. their newest enrollment recording on disk (one person speaking);
+/// 2. else their best clean line in another meeting: of the newest 10
+///    meetings their confirmed voice samples come from, the first with an
+///    available recording where a shown speaker is still confirmed as them
+///    yields the first of that speaker's
+///    [`sample_clips`](super::sample_clips) from a transcript line with at
+///    most 30 % overlap from other speech (any track, as playback mixes them);
+/// 3. else `None`.
+///
+/// Capped to [`super::MAX_SAMPLE_S`]. Reads the library and audio paths on
+/// disk, so call on a background executor.
+pub fn reference_clip(
+    lib: &Library,
+    cache_dir: &Path,
+    person: &PersonId,
+    exclude_meetings: &[MeetingId],
+) -> Option<Clip> {
+    let found = |clip: &Clip| {
+        matches!(
+            locate_clip(lib, cache_dir, &clip.source),
+            Ok(ClipFiles::Found { .. })
+        )
+    };
+    let prints = lib.load_voiceprints(person).ok()?;
+    // Newest first by when each sample was saved: a profile merge appends
+    // the other profile's older samples after the newer ones.
+    let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
+    newest.sort_by_key(|print| std::cmp::Reverse(print.created_at));
+    // Never a meeting under review: setup can enroll someone from a stretch
+    // of a meeting, and that stretch must not be compared with itself.
+    let outside = |print: &&&schema::Voiceprint| {
+        print
+            .source
+            .meeting_id
+            .as_ref()
+            .is_none_or(|id| !exclude_meetings.contains(id))
+    };
+    let enrollment = newest
+        .iter()
+        .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
+        .filter(outside)
+        .filter_map(|print| clip_of(person, &print.source))
+        .find(found);
+    if let Some(clip) = enrollment {
+        return Some(Clip {
+            end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
+            ..clip
+        });
     }
-    let source = match (src.kind, &src.meeting_id, &src.sha256) {
-        (_, Some(meeting_id), sha256) => ClipSource::Meeting {
+    // Meetings where someone confirmed this voice, newest sample first: an
+    // automatic name alone never makes a meeting a source.
+    let mut meetings: Vec<&MeetingId> = Vec::new();
+    for print in &newest {
+        if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
+            print.strength == schema::Strength::Confirmed
+                && !exclude_meetings.contains(id)
+                && !meetings.contains(id)
+        }) {
+            meetings.push(id);
+        }
+    }
+    meetings
+        .into_iter()
+        .take(REFERENCE_MEETINGS)
+        .find_map(|id| {
+            let meeting = lib.load_meeting(id).ok()?;
+            let source = ClipSource::Meeting {
+                meeting_id: meeting.id.clone(),
+                sha256: Some(meeting.recording.as_ref()?.sha256.clone()),
+            };
+            let line = super::effective_speakers(&meeting)
+                .filter(|s| {
+                    s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(person)
+                })
+                .find_map(|s| {
+                    super::review::clean_sample_clips(&meeting, s.id)
+                        .into_iter()
+                        .next()
+                })?;
+            let clip = Clip {
+                source,
+                start_s: line.start,
+                end_s: line.end,
+            };
+            found(&clip).then_some(clip)
+        })
+}
+
+fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> {
+    match (src.kind, &src.meeting_id, &src.sha256) {
+        (_, Some(meeting_id), sha256) => Some(ClipSource::Meeting {
             meeting_id: meeting_id.clone(),
             sha256: sha256.clone(),
-        },
-        (VoiceprintKind::Enrollment, None, Some(sha256)) => ClipSource::Enrollment {
+        }),
+        (VoiceprintKind::Enrollment, None, Some(sha256)) => Some(ClipSource::Enrollment {
             person_id: person.clone(),
             sha256: sha256.clone(),
-        },
-        _ => return None,
-    };
+        }),
+        _ => None,
+    }
+}
+
+/// Where a voiceprint's audio can be replayed from: its longest contributing
+/// range ([`VoiceprintSource::audio_ranges`]), never the span across ranges,
+/// which can hold other speakers.
+pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
+    let source = clip_source(person, src)?;
+    let (start_s, end_s) = longest(
+        src.audio_ranges()
+            .map(|[start, end]| (f64::from(start), f64::from(end))),
+    )?;
     Some(Clip {
         source,
-        start_s: src.start,
-        end_s: src.end,
+        start_s,
+        end_s,
     })
+}
+
+/// The longest valid range (ties: the earlier one).
+fn longest(ranges: impl Iterator<Item = (f64, f64)>) -> Option<(f64, f64)> {
+    ranges
+        .filter(|&(start, end)| start.is_finite() && end.is_finite() && start >= 0.0 && end > start)
+        .min_by(|&(a, b), &(c, d)| (d - c).total_cmp(&(b - a)).then_with(|| a.total_cmp(&c)))
 }

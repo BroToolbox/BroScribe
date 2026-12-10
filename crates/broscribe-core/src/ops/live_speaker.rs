@@ -395,8 +395,8 @@ pub(super) fn forget_live_promotion(meeting: &mut Meeting, id: &PersonId) {
     }
 }
 
-/// A saved transcript edit takes effect immediately. It may invalidate a
-/// recording-time name, but doesn't turn any pending suggestion into a name.
+/// Recheck shown speakers after a transcript edit or a change to grouping.
+/// This can retract names and samples immediately.
 pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let mut retracted = Vec::new();

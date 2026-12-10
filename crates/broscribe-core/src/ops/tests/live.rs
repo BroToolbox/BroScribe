@@ -397,6 +397,34 @@ fn conflicting_live_or_saved_line_names_block_automatic_voice_naming() {
 }
 
 #[test]
+fn identity_conflict_messages_distinguish_people_with_the_same_name() {
+    let mut a = Person::new(pid(ANA), "Rina Example");
+    a.emails = vec!["shared@example.test".into(), "rina@example.test".into()];
+    let mut b = Person::new(pid(BIA), "Rina Example");
+    b.emails = vec!["SHARED@example.test".into()];
+    let (_tmp, lib) = setup(vec![(a, vec![]), (b, vec![])], vec![]);
+    let mut m = speaker_lines(&[BIA, BIA]);
+    m.speakers[0].identity_conflict =
+        UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
+    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
+    let note = &m.review_notes[0].text;
+    assert!(note.contains("Rina Example (rina@example.test)"), "{note}");
+    assert!(note.contains("Rina Example (profile b2b2b2)"), "{note}");
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+    assert_eq!(
+        review_queue(&lib, None).unwrap()[0]
+            .identity_conflict
+            .as_deref(),
+        Some(note.as_str()),
+    );
+}
+
+#[test]
 fn undo_fence_follows_live_lines_through_a_speaker_split() {
     let mut old = speaker_lines(&[ANA, ANA, ANA, ANA]);
     old.speakers[0].live_speaker_override = true;

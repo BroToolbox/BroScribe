@@ -64,7 +64,7 @@ use crate::ui::format::voice_label;
 use crate::ui::kit::DialogBody as _;
 use crate::ui::kit::{self, OpensContextMenu as _, OpensMenu as _, StatusKind, button};
 use broscribe_platform::SystemSettingsOpener as _;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -358,6 +358,29 @@ fn speaker_label(meeting: &Meeting, id: SpeakerId, people: &PeopleLookup) -> Str
         .map_or_else(|| voice_label(id), str::to_owned)
 }
 
+/// The names the conflict message and its card show, two people who share
+/// a display name told apart ([`ops::identity_conflict_labels`]).
+fn identity_conflict_names(
+    conflict: &ops::IdentityConflict,
+    people: &PeopleLookup,
+) -> BTreeMap<PersonId, String> {
+    ops::identity_conflict_labels(conflict.people(), people)
+}
+
+/// The conflict shown for `speaker`: none for a grouped member or a voice
+/// dismissed with "Can't tell" ([`ops::visible_identity_conflict`]).
+fn visible_conflict(meeting: &Meeting, speaker: SpeakerId) -> Option<&ops::IdentityConflict> {
+    ops::visible_identity_conflict(meeting, meeting.speaker(speaker)?)
+}
+
+fn voice_review_rows(
+    data: &MeetingData,
+) -> impl Iterator<Item = (&SpeakerRow, &ops::IdentityConflict)> {
+    data.speakers
+        .iter()
+        .filter_map(|row| Some((row, visible_conflict(&data.meeting, row.id)?)))
+}
+
 pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow> {
     let mut rows: Vec<SpeakerRow> = ops::effective_speakers(meeting)
         .map(|s| {
@@ -391,15 +414,8 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                     .live_suggestion_lines
                     .or_else(|| s.live_promotion.as_ref().map(|p| p.line_count))
                     .map(live_name_source),
-                identity_conflict: s.identity_conflict.as_ref().map(|conflict| {
-                    let names = conflict
-                        .lines
-                        .iter()
-                        .map(|line| &line.person_id)
-                        .chain(conflict.candidate.iter())
-                        .map(|id| (id.clone(), person_name(people, id)))
-                        .collect();
-                    conflict.message(s.id, &names)
+                identity_conflict: visible_conflict(meeting, s.id).map(|conflict| {
+                    conflict.message(s.id, &identity_conflict_names(conflict, people))
                 }),
                 merged,
                 review_dismissed: ops::review_dismissed(meeting, s.id),
@@ -945,6 +961,39 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
+    /// The known voice ([`ops::reference_clip`]) of each person a shown
+    /// speaker's proposal or identity conflict names, so the meeting's voice
+    /// can be compared with theirs. A person without one has no entry.
+    pub reference_voices: BTreeMap<PersonId, ops::Clip>,
+}
+
+/// [`MeetingData::reference_voices`] of each person named by a shown
+/// speaker's proposal or identity conflict.
+fn reference_voices(
+    lib: &Library,
+    cache_dir: &Path,
+    meeting: &Meeting,
+    rows: &[SpeakerRow],
+) -> BTreeMap<PersonId, ops::Clip> {
+    let mut people = BTreeSet::new();
+    for row in rows {
+        if !row.review_dismissed {
+            people.extend(row.proposal.as_ref().map(|p| &p.person_id));
+        }
+        if let Some(conflict) = visible_conflict(meeting, row.id) {
+            people.extend(conflict.people());
+        }
+    }
+    let exclude = std::slice::from_ref(&meeting.id);
+    people
+        .into_iter()
+        .filter_map(|person| {
+            Some((
+                person.clone(),
+                ops::reference_clip(lib, cache_dir, person, exclude)?,
+            ))
+        })
+        .collect()
 }
 
 /// What the recording's retention plan says (the removal plan `retention
@@ -1071,16 +1120,19 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
         .collect();
     let finished = meeting.processing.status == ProcessingStatus::Done;
     let playable = matches!(audio, AudioSource::Available { .. });
-    let (speakers_without_evidence, speakers) = speaker_rows(&meeting, &people)
+    let (speakers_without_evidence, speakers): (Vec<_>, Vec<_>) = speaker_rows(&meeting, &people)
         .into_iter()
         .partition(|row| {
             finished
                 && !row.review_dismissed
+                && row.identity_conflict.is_none()
                 && matches!(row.assignment, Assignment::None | Assignment::Suggested)
                 && row.transcript_segment.is_none()
                 && (!playable || row.samples.is_empty())
         });
+    let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
     Ok(MeetingData {
+        reference_voices,
         library_tags,
         app_name: meeting.app.clone(),
         missing_folder,
@@ -1592,8 +1644,6 @@ pub fn live_review_text(item: &LiveReviewItem, name: Option<&str>) -> (String, S
     )
 }
 
-/// The review notes the banner lists: a live-preview note is left out while
-/// the structured review below lists the same decisions.
 fn speakers_to_name(data: &MeetingData) -> usize {
     data.speakers
         .iter()
@@ -1607,8 +1657,9 @@ fn speakers_to_name(data: &MeetingData) -> usize {
 fn initial_tab(data: &MeetingData) -> MeetingTab {
     let meeting = &data.meeting;
     if meeting.enrichment.is_some()
-        || !meeting.review_notes.is_empty()
+        || !banner_notes(meeting, &data.live_review).is_empty()
         || !data.live_review.is_empty()
+        || voice_review_rows(data).next().is_some()
         || speakers_to_name(data) > 0
         || !meeting.bookmarks.is_empty()
         || !meeting.notes.is_empty()
@@ -1619,10 +1670,13 @@ fn initial_tab(data: &MeetingData) -> MeetingTab {
     }
 }
 
+/// The review notes the banner lists: a live-preview note is left out while
+/// the structured review below lists the same decisions.
 fn banner_notes<'a>(meeting: &'a Meeting, live_review: &[LiveReviewItem]) -> Vec<&'a ReviewNote> {
     review_notice(meeting)
         .into_iter()
         .flatten()
+        .filter(|note| note.source != ReviewSource::SpeakerIdentity)
         .filter(|n| live_review.is_empty() || n.source != ReviewSource::LivePreview)
         .collect()
 }
@@ -1749,6 +1803,8 @@ enum NamingTarget {
 struct NamingSession {
     target: NamingTarget,
     speaker_anchor: Option<ElementId>,
+    /// The review card's speaker revision when the picker opened.
+    conflict_revision: Option<String>,
     /// The meeting's speakers when the picker opened: a reanalysis may give
     /// the speaker number to another voice, a regrouping may show it as
     /// another speaker.
@@ -1780,10 +1836,48 @@ fn sample_key(speaker: SpeakerId) -> SharedString {
     format!("speaker-{speaker}").into()
 }
 
+struct VoiceReviewFocus {
+    row: gpui::FocusHandle,
+    naming: gpui::FocusHandle,
+}
+
+fn voice_review_naming_id(speaker: SpeakerId) -> (&'static str, usize) {
+    ("voice-review-other", speaker.number() as usize)
+}
+
+fn voice_review_line_key(speaker: SpeakerId) -> SharedString {
+    format!("{VOICE_REVIEW_LINE_PREFIX}{speaker}").into()
+}
+
+const VOICE_REVIEW_LINE_PREFIX: &str = "voice-review-line-";
+
+/// The line a voice card plays: the first playable line naming someone other
+/// than the candidate, or any playable line when the candidate was ruled out.
+fn disputed_voice_line(conflict: &ops::IdentityConflict) -> Option<(u32, std::ops::Range<f64>)> {
+    disputed_voice_lines(conflict).find(|(_, span)| span.start >= 0. && span.end > span.start)
+}
+
+fn disputed_voice_lines(
+    conflict: &ops::IdentityConflict,
+) -> impl Iterator<Item = (u32, std::ops::Range<f64>)> + '_ {
+    conflict
+        .lines
+        .iter()
+        .filter(|line| conflict.rejected || conflict.candidate.as_ref() != Some(&line.person_id))
+        .map(|line| (line.segment_id, line.start..line.end))
+}
+
 /// The player key of a live decision's stretch of the recording.
 fn live_review_key(decision: u64) -> SharedString {
     format!("live-review-{decision}").into()
 }
+
+/// The player key of a person's known voice ([`MeetingData::reference_voices`]).
+fn reference_voice_key(person: &PersonId) -> SharedString {
+    format!("{REFERENCE_VOICE_PREFIX}{person}").into()
+}
+
+const REFERENCE_VOICE_PREFIX: &str = "reference-voice-";
 
 /// The voice samples of the speaker shown as `speaker` (`ops::sample_clips`,
 /// rank order); empty before the meeting loads.
@@ -1803,7 +1897,17 @@ fn samples_of(view: &mut MeetingView) -> &mut SamplePlayback {
 fn naming_still_valid(session: &NamingSession, data: &MeetingData) -> bool {
     session.fence == SpeakerFence::of(&data.meeting)
         && match &session.target {
-            NamingTarget::Speaker(speaker) => data.speakers.iter().any(|row| row.id == *speaker),
+            NamingTarget::Speaker(speaker) => {
+                if let Some(revision) = &session.conflict_revision {
+                    visible_conflict(&data.meeting, *speaker).is_some()
+                        && ops::check_speaker_revision(&data.meeting, *speaker, revision).is_ok()
+                } else {
+                    data.speakers
+                        .iter()
+                        .chain(&data.speakers_without_evidence)
+                        .any(|row| row.id == *speaker)
+                }
+            }
             NamingTarget::Line { segment_ids, .. } => data
                 .lines
                 .iter()
@@ -1890,6 +1994,8 @@ pub struct MeetingView {
     new_review_notes: usize,
     review_announcement: usize,
     review_focus: gpui::FocusHandle,
+    voice_review_focus: HashMap<SpeakerId, VoiceReviewFocus>,
+    voice_review_edit: Option<SpeakerId>,
     live_row_focus: HashMap<u64, gpui::FocusHandle>,
     live_first_focus: HashMap<u64, gpui::FocusHandle>,
     settled_live_focus: Option<(u64, Option<u64>)>,
@@ -2147,6 +2253,8 @@ impl MeetingView {
             new_review_notes: 0,
             review_announcement: 0,
             review_focus: cx.focus_handle(),
+            voice_review_focus: HashMap::new(),
+            voice_review_edit: None,
             live_row_focus: HashMap::new(),
             live_first_focus: HashMap::new(),
             settled_live_focus: None,
@@ -2665,12 +2773,37 @@ impl MeetingView {
         }
         self.load_error = None;
         self.meeting_not_found = false;
-        if self
+        let review_voices: BTreeSet<_> = voice_review_rows(&data).map(|(row, _)| row.id).collect();
+        if let Some(session) = self
             .naming
             .as_ref()
-            .is_some_and(|n| !naming_still_valid(n, &data))
+            .filter(|n| !naming_still_valid(n, &data))
         {
+            // A card's picker closed by a change made elsewhere says so and
+            // gives focus back to its opener, or to Needs review without one.
+            let card = session.conflict_revision.as_ref().and(session.speaker());
+            if card.is_some() {
+                session.popover.dismiss(window, cx);
+            }
             self.end_naming(cx);
+            if let Some(speaker) = card {
+                let visible = review_voices.contains(&speaker);
+                // A refused write already said why; keep its words.
+                let target = EditTarget::Speaker(speaker);
+                if !matches!(self.edit_status.get(&target), Some(Notice::Error(_))) {
+                    let message = if visible {
+                        "The voice changed. Choose again."
+                    } else {
+                        "The voice changed and is no longer in Voices to check."
+                    };
+                    self.edit_status
+                        .insert(target, Notice::Error(message.into()));
+                }
+                self.voice_review_edit = Some(speaker);
+                if !visible {
+                    self.review_focus.focus(window, cx);
+                }
+            }
         }
         // Every reload recomputes the closest voices from the speaker as read now.
         if let Some(session) = &self.naming {
@@ -2720,9 +2853,37 @@ impl MeetingView {
         }
         if !playable {
             self.stop_owned_playback(cx);
-            self.samples.stop(&self.state, cx);
             self.playback.pending_start = None;
             self.playback.cache_changed = false;
+        }
+        if let Some(key) = self.samples.active() {
+            let stop = if let Some(person) = key
+                .strip_prefix(REFERENCE_VOICE_PREFIX)
+                .and_then(|id| PersonId::parse(id).ok())
+            {
+                let now = data.reference_voices.get(&person);
+                now.is_none()
+                    || self
+                        .data
+                        .as_ref()
+                        .and_then(|old| old.reference_voices.get(&person))
+                        != now
+            } else if let Some(speaker) = key.strip_prefix(VOICE_REVIEW_LINE_PREFIX) {
+                // The card's line, now and as shown: a changed line is other audio.
+                let line = |data: &MeetingData| {
+                    let speaker = SpeakerId::parse(speaker).ok()?;
+                    voice_review_rows(data)
+                        .find(|(row, _)| row.id == speaker)
+                        .and_then(|(_, conflict)| disputed_voice_line(conflict))
+                };
+                let now = line(&data);
+                !playable || now.is_none() || self.data.as_ref().and_then(line) != now
+            } else {
+                !playable
+            };
+            if stop {
+                self.samples.stop(&self.state, cx);
+            }
         }
         // The current sample follows its clip; a clip that is no longer a
         // candidate stops (its text would describe another clip).
@@ -2738,10 +2899,12 @@ impl MeetingView {
         }
         if let Some(old) = &self.data {
             let previous = banner_notes(&old.meeting, &old.live_review);
+            let previous_voices = voice_review_rows(old).map(|(row, _)| row.id).collect();
             self.new_review_notes = banner_notes(&data.meeting, &data.live_review)
                 .into_iter()
                 .filter(|note| !previous.contains(note))
-                .count();
+                .count()
+                + review_voices.difference(&previous_voices).count();
             if self.new_review_notes > 0 {
                 self.review_announcement += 1;
             }
@@ -2855,6 +3018,30 @@ impl MeetingView {
             .retain(|id, _| data.live_review.iter().any(|item| item.decision == *id));
         self.live_first_focus
             .retain(|id, _| data.live_review.iter().any(|item| item.decision == *id));
+        self.voice_review_focus.retain(|speaker, focus| {
+            let visible = review_voices.contains(speaker);
+            if !visible && focus.row.contains_focused(window, cx) {
+                let fallback = if self.voice_review_edit.is_some()
+                    || !review_voices.is_empty()
+                    || !data.live_review.is_empty()
+                    || !banner_notes(&data.meeting, &data.live_review).is_empty()
+                {
+                    &self.review_focus
+                } else {
+                    &self.about_section_focus[about::Section::Speakers as usize]
+                };
+                fallback.focus(window, cx);
+            }
+            visible
+        });
+        for speaker in review_voices {
+            self.voice_review_focus
+                .entry(speaker)
+                .or_insert_with(|| VoiceReviewFocus {
+                    row: cx.focus_handle(),
+                    naming: cx.focus_handle(),
+                });
+        }
         self.edit_status.retain(|target, _| match target {
             EditTarget::Line(ids) => data.lines.iter().any(|line| &line.segment_ids == ids),
             _ => true,
@@ -3417,7 +3604,7 @@ impl MeetingView {
     /// playback bar at its position: the player has one owner at a time.
     pub fn toggle_sample(&mut self, speaker: SpeakerId, cx: &mut Context<Self>) {
         let key = sample_key(speaker);
-        if self.samples.is_playing(&key) {
+        if self.sample_playing(speaker) {
             self.samples.stop(&self.state, cx);
             cx.notify();
             return;
@@ -3428,6 +3615,32 @@ impl MeetingView {
         self.sample_cursor
             .select(&key, speaker_clips(self.data.as_ref(), speaker));
         self.play_sample(key, clip, cx);
+    }
+
+    fn toggle_voice_review_line(&mut self, speaker: SpeakerId, cx: &mut Context<Self>) {
+        let Some((_, span)) = self
+            .data
+            .as_ref()
+            .and_then(|data| visible_conflict(&data.meeting, speaker))
+            .and_then(disputed_voice_line)
+        else {
+            return;
+        };
+        let Some(source) = self.sample_source() else {
+            return;
+        };
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            voice_review_line_key(speaker),
+            Clip {
+                source,
+                start_s: span.start,
+                end_s: span.end.min(span.start + ops::MAX_SAMPLE_S),
+            },
+            &self.state,
+            cx,
+            samples_of,
+        );
     }
 
     /// Steps `speaker` to their next (or previous) sample and plays it.
@@ -3444,20 +3657,46 @@ impl MeetingView {
         self.play_sample(key, clip, cx);
     }
 
-    fn play_sample(&mut self, key: SharedString, clip: Clip, cx: &mut Context<Self>) {
+    fn prepare_sample_player(&mut self, cx: &mut Context<Self>) {
         if self.playback.loaded || self.playback.preparing || self.playback.pending_start.is_some()
         {
             self.stop_owned_playback(cx);
             self.playback.pending_start = None;
         }
         self.ensure_player(cx);
+    }
+
+    fn play_sample(&mut self, key: SharedString, clip: Clip, cx: &mut Context<Self>) {
+        self.prepare_sample_player(cx);
         let state = self.state.clone();
         self.samples.play(key, clip, &state, cx, samples_of);
     }
 
-    /// Whether `speaker`'s sample plays.
+    /// Whether `speaker`'s sample plays or is loading (its button stops it).
     pub fn sample_playing(&self, speaker: SpeakerId) -> bool {
-        self.samples.is_playing(&sample_key(speaker))
+        let key = sample_key(speaker);
+        self.samples.is_playing(&key) || self.samples.is_pending(&key)
+    }
+
+    /// Plays (or stops) `person`'s known voice, to
+    /// compare it with a speaker of this meeting. Nothing without one.
+    pub fn toggle_reference_voice(&mut self, person: &PersonId, cx: &mut Context<Self>) {
+        let Some(clip) = self
+            .data
+            .as_ref()
+            .and_then(|data| data.reference_voices.get(person))
+            .cloned()
+        else {
+            return;
+        };
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            reference_voice_key(person),
+            clip,
+            &self.state,
+            cx,
+            samples_of,
+        );
     }
 
     fn stop_tick(&mut self) {
@@ -3827,6 +4066,15 @@ impl MeetingView {
             EditTarget::Speaker(speaker) => self.speaker_focus_return(*speaker, window, cx),
             _ => None,
         };
+        self.voice_review_edit = match &target {
+            EditTarget::Speaker(speaker)
+                if self.voice_review_focus.contains_key(speaker)
+                    || self.voice_review_edit == Some(*speaker) =>
+            {
+                Some(*speaker)
+            }
+            _ => None,
+        };
         self.busy = Some((target.clone(), wait));
         let previous_notice = self.edit_status.remove(&target);
         let previous_undo = self.undo.take();
@@ -4041,18 +4289,7 @@ impl MeetingView {
                         return Notice::Error(identity_failure("Couldn't name the speaker.", &e));
                     }
                 };
-                if view.naming_is(generation) {
-                    if let Some(session) = view
-                        .naming
-                        .as_ref()
-                        .filter(|session| session.speaker_anchor.is_some())
-                    {
-                        session.popover.dismiss_to(&view.title_focus, window, cx);
-                        view.end_naming(cx);
-                    } else {
-                        view.dismiss_naming(window, cx);
-                    }
-                }
+                view.finish_speaker_naming(speaker_id, generation, window, cx);
                 view.remember_identity(history_target, "Identification", edit);
                 let message = view.named_speaker_message(&naming);
                 view.state
@@ -4060,6 +4297,35 @@ impl MeetingView {
                 Notice::Info(message)
             },
         );
+    }
+
+    fn finish_speaker_naming(
+        &mut self,
+        speaker: SpeakerId,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.naming.as_ref().filter(|n| n.generation == generation) else {
+            return;
+        };
+        if let Some(anchor) = &session.speaker_anchor {
+            let focus = if *anchor == voice_review_naming_id(speaker).into() {
+                &self.review_focus
+            } else {
+                &self.title_focus
+            };
+            session.popover.dismiss_to(focus, window, cx);
+            self.end_naming(cx);
+        } else {
+            self.dismiss_naming(window, cx);
+        }
+    }
+
+    fn shown_conflict_revision(&self, speaker: SpeakerId) -> Option<String> {
+        self.voice_review_focus.get(&speaker)?;
+        let meeting = &self.data.as_ref()?.meeting;
+        Some(ops::speaker_revision(meeting, meeting.speaker(speaker)?))
     }
 
     /// The fence of the speakers the view shows now, if loaded.
@@ -4074,14 +4340,48 @@ impl MeetingView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_speaker(
+            speaker_id,
+            PersonChoice::Existing(person),
+            None,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_speaker(
+        &mut self,
+        speaker_id: SpeakerId,
+        choice: PersonChoice,
+        conflict_revision: Option<String>,
+        picker_generation: Option<u64>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(fence) = self.shown_fence() else {
             return;
         };
         let model = self.model_and_thresholds(cx).0;
         let id = self.meeting_id.clone();
+        let proposal = match &choice {
+            PersonChoice::Existing(person) if conflict_revision.is_none() => Some(person.clone()),
+            _ => None,
+        };
+        let (wait, failed) = if proposal.is_some() {
+            (
+                "Wait until the suggestion is accepted.",
+                "Couldn't accept the suggestion.",
+            )
+        } else {
+            (
+                "Wait until the speaker is named.",
+                "Couldn't name the speaker.",
+            )
+        };
         self.run_write_then(
             EditTarget::Speaker(speaker_id),
-            "Wait until the suggestion is accepted.",
+            wait,
             window,
             cx,
             move |lib| {
@@ -4089,23 +4389,26 @@ impl MeetingView {
                     lib,
                     &id,
                     speaker_id,
-                    person.as_str(),
+                    choice.person_ref(),
                     &model,
-                    Some(&person),
+                    proposal.as_ref(),
                     &fence,
-                    None,
+                    conflict_revision.as_deref(),
                     true,
                 )
             },
-            move |view, result, _, cx| match result {
+            move |view, result, window, cx| match result {
                 Ok((naming, edit)) => {
+                    if let Some(generation) = picker_generation {
+                        view.finish_speaker_naming(speaker_id, generation, window, cx);
+                    }
                     view.remember_identity(EditTarget::Speaker(speaker_id), "Identification", edit);
                     let message = view.named_speaker_message(&naming);
                     view.state
                         .update(cx, |s, cx| s.recheck_requested(naming.learning, cx));
                     Notice::Info(message)
                 }
-                Err(e) => Notice::Error(identity_failure("Couldn't accept the suggestion.", &e)),
+                Err(e) => Notice::Error(identity_failure(failed, &e)),
             },
         );
     }
@@ -4175,15 +4478,18 @@ impl MeetingView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((fence, label)) = self.data.as_ref().map(|d| {
+        let Some((fence, label, revision)) = self.data.as_ref().map(|d| {
             (
                 SpeakerFence::of(&d.meeting),
                 speaker_label(&d.meeting, speaker, &d.people),
+                d.meeting
+                    .speaker(speaker)
+                    .map(|s| ops::speaker_revision(&d.meeting, s)),
             )
         }) else {
             return;
         };
-        self.write_dismissed(speaker, label, fence, dismissed, window, cx);
+        self.write_dismissed(speaker, label, fence, revision, dismissed, window, cx);
     }
 
     /// Undoes the last "Can't tell" while it is offered.
@@ -4199,16 +4505,26 @@ impl MeetingView {
             {
                 self.replay_edit(false, window, cx);
             } else {
-                self.write_dismissed(undo.speaker, undo.label, undo.fence, false, window, cx);
+                self.write_dismissed(
+                    undo.speaker,
+                    undo.label,
+                    undo.fence,
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_dismissed(
         &mut self,
         speaker: SpeakerId,
         label: String,
         fence: SpeakerFence,
+        revision: Option<String>,
         dismissed: bool,
         window: &Window,
         cx: &mut Context<Self>,
@@ -4238,7 +4554,7 @@ impl MeetingView {
             cx,
             move |lib, scope| {
                 scope.record(lib, &id, || {
-                    set_review_dismissed(lib, &id, speaker, &fence, dismissed)
+                    set_review_dismissed(lib, &id, speaker, &fence, revision.as_deref(), dismissed)
                 })
             },
             move |view, result, _, cx| match result {
@@ -4777,6 +5093,23 @@ impl MeetingView {
         self.start_naming_at(speaker_id, None, window, cx);
     }
 
+    fn start_voice_review_naming(
+        &mut self,
+        speaker: SpeakerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(focus) = self.voice_review_focus.get(&speaker) else {
+            return;
+        };
+        self.start_naming_at(
+            speaker,
+            Some((voice_review_naming_id(speaker).into(), focus.naming.clone())),
+            window,
+            cx,
+        );
+    }
+
     fn start_naming_at(
         &mut self,
         speaker_id: SpeakerId,
@@ -4784,11 +5117,12 @@ impl MeetingView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self
-            .data
-            .as_ref()
-            .and_then(|d| d.speakers.iter().find(|row| row.id == speaker_id))
-        else {
+        let Some(row) = self.data.as_ref().and_then(|data| {
+            data.speakers
+                .iter()
+                .chain(&data.speakers_without_evidence)
+                .find(|row| row.id == speaker_id)
+        }) else {
             return;
         };
         let label = format!("Name for {}", row.label);
@@ -4850,6 +5184,18 @@ impl MeetingView {
         let Some(data) = self.data.as_ref() else {
             return;
         };
+        let speaker_anchor = anchor.as_ref().map(|(id, _)| id.clone());
+        let conflict_revision = match (&target, &speaker_anchor) {
+            (NamingTarget::Speaker(speaker), Some(anchor))
+                if *anchor == voice_review_naming_id(*speaker).into() =>
+            {
+                let Some(revision) = self.shown_conflict_revision(*speaker) else {
+                    return;
+                };
+                Some(revision)
+            }
+            _ => None,
+        };
         let fence = SpeakerFence::of(&data.meeting);
         let voice = match &target {
             NamingTarget::Speaker(speaker) => Some(*speaker),
@@ -4859,7 +5205,6 @@ impl MeetingView {
         .map(std::sync::Arc::new);
         self.naming_generation += 1;
         let generation = self.naming_generation;
-        let speaker_anchor = anchor.as_ref().map(|(id, _)| id.clone());
         let opener = anchor
             .map(|(_, focus)| focus)
             .unwrap_or_else(|| match &target {
@@ -4907,6 +5252,7 @@ impl MeetingView {
         self.naming = Some(NamingSession {
             target,
             speaker_anchor,
+            conflict_revision,
             fence,
             generation,
             picker,
@@ -4984,6 +5330,19 @@ impl MeetingView {
             self.end_naming(cx);
             return;
         }
+        if let (NamingTarget::Speaker(speaker), Some(revision)) =
+            (&session.target, &session.conflict_revision)
+        {
+            self.confirm_speaker(
+                *speaker,
+                choice,
+                Some(revision.clone()),
+                Some(generation),
+                window,
+                cx,
+            );
+            return;
+        }
         let fence = session.fence.clone();
         match session.target.clone() {
             NamingTarget::Speaker(speaker) => {
@@ -5051,29 +5410,27 @@ impl MeetingView {
 
     /// Shows the transcript at the first line a live decision touches.
     pub fn show_live_review(&mut self, decision: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((ix, segment)) = self
+        let Some(segment) = self
             .live_review_segments
             .get(&decision)
             .and_then(|segments| {
-                self.data
-                    .as_ref()?
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .find_map(|(ix, line)| {
-                        line.segment_ids
-                            .iter()
-                            .find(|id| segments.contains(id))
-                            .map(|id| (ix, *id))
-                    })
+                self.data.as_ref()?.lines.iter().find_map(|line| {
+                    line.segment_ids
+                        .iter()
+                        .find(|id| segments.contains(id))
+                        .copied()
+                })
             })
         else {
             return;
         };
+        self.show_review_segment(segment, window, cx);
+    }
+
+    fn show_review_segment(&mut self, segment: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.set_tab(MeetingTab::Transcript, cx);
-        self.following_transcript = false;
         self.reviewed_line = Some(segment);
-        self.select_transcript_row(ix, window, cx);
+        self.reveal_transcript_segment(segment, true, window, cx);
     }
 
     /// The user's explicit correction of the lines a live decision touches:
@@ -5371,9 +5728,10 @@ impl MeetingView {
             |this, result, window, cx| match result {
                 Ok(()) => {
                     if this.data.as_ref().is_some_and(|data| {
-                        data.meeting.review_notes.len() > 1
+                        banner_notes(&data.meeting, &data.live_review).len() > 1
                             || speakers_to_name(data) > 0
                             || !data.live_review.is_empty()
+                            || voice_review_rows(data).next().is_some()
                     }) {
                         this.review_focus.focus(window, cx);
                     } else {
@@ -7238,6 +7596,96 @@ mod tests {
     }
 
     #[gpui::test]
+    fn who_spoke_plays_only_proposals_with_a_known_voice_sample(cx: &mut TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+        use broscribe_core::schema::Suggestion;
+        use broscribe_platform::fakes::FakeAudioPlayer;
+        use gpui::VisualTestContext;
+
+        let (window, app, lib, s, dir) = open_edited(cx, |meeting, s| {
+            let speaker = meeting.speaker_mut(sid(3)).unwrap();
+            speaker.assignment = Assignment::Suggested;
+            speaker.suggestion = Some(Suggestion {
+                person_id: s.ana.clone(),
+                score: 0.7,
+            });
+        });
+        fixtures::enroll_replayable(&lib, &s.jose, &fixtures::voice(1.0));
+        fixtures::enroll(&lib, &s.ana, &fixtures::voice(0.6));
+        let data = load_meeting_data(&lib, &s.meeting, dir.path()).unwrap();
+        assert_eq!(data.reference_voices.keys().collect::<Vec<_>>(), [&s.jose]);
+        let clip = &data.reference_voices[&s.jose];
+        assert!(
+            matches!(&clip.source, ops::ClipSource::Enrollment { person_id, .. } if person_id == &s.jose)
+        );
+        assert_eq!((clip.start_s, clip.end_s), (1.0, 2.0));
+
+        app.update(cx, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        speakers_tab(&window, cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1040.), px(900.)));
+        let play = "speaker-reference-voice-2";
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find(play)),
+            (
+                "Button",
+                "Play José Pereira's voice, a saved sample of their known voice"
+            )
+        );
+        tree.find("speaker-accept-3");
+        assert!(tree.all("speaker-reference-voice-3").is_empty());
+
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 1.0 }
+        );
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find(play)),
+            ("Button", "Stop José Pereira's voice")
+        );
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx)
+            })
+            .unwrap();
+        app.update(cx, |state, _| {
+            assert!(!state.player_mut().unwrap().is_playing())
+        });
+
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(matches!(
+            player_state(&app, &mut visual),
+            PlayerState::Playing { .. }
+        ));
+        window
+            .update(&mut visual, |view, window, cx| {
+                view.set_dismissed(sid(2), true, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.update(draw_and_read).all(play).is_empty());
+        assert!(!matches!(
+            player_state(&app, &mut visual),
+            PlayerState::Playing { .. }
+        ));
+    }
+
+    #[gpui::test]
     fn r43_open_meeting_refuses_a_replaced_playback_cache(cx: &mut TestAppContext) {
         refuses_a_replaced_playback_cache(cx, CacheReplacement::BeforePlay);
     }
@@ -8081,6 +8529,26 @@ mod tests {
     }
 
     #[test]
+    fn conflict_card_names_tell_apart_people_who_share_a_name() {
+        let mut first = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana");
+        first.emails = vec!["ana@one.test".into()];
+        let mut second = Person::new(PersonId::parse("p-b2b2b2").unwrap(), "Ana");
+        second.needs_review = true;
+        let conflict: ops::IdentityConflict = serde_json::from_value(json!({
+            "candidate": first.id,
+            "lines": [{ "segment_id": 1, "person_id": second.id, "start": 1.0, "end": 2.0 }],
+            "rejected": false,
+        }))
+        .unwrap();
+        let names = identity_conflict_names(
+            &conflict,
+            &PeopleLookup::new([first.clone(), second.clone()]),
+        );
+        assert_eq!(names[&first.id], "Ana (ana@one.test)");
+        assert_eq!(names[&second.id], "Ana (from captions)");
+    }
+
+    #[test]
     fn grouping_changes_report_the_saved_result() {
         let merge = GroupingChange::Merge {
             kept: sid(2),
@@ -8902,6 +9370,1039 @@ mod tests {
         );
         assert_eq!(calls(dir.path()).len(), 1);
         assert!(audio.iter().all(|path| path.is_file()));
+    }
+
+    fn identity_conflict_meeting(meeting: &mut Meeting, fixture: &Synthetic) {
+        let lines: Vec<_> = [(4, 25., 28.), (5, 35., 38.)]
+            .into_iter()
+            .map(|(id, start, end)| {
+                let mut segment = meeting.segments[0].clone();
+                segment.id = id;
+                segment.start = start;
+                segment.end = end;
+                meeting.segments.push(segment);
+                json!({ "segment_id": id, "person_id": fixture.ana, "start": start, "end": end })
+            })
+            .collect();
+        let conflict: ops::IdentityConflict = serde_json::from_value(json!({
+            "candidate": fixture.jose,
+            "lines": lines,
+            "rejected": false,
+        }))
+        .unwrap();
+        for speaker in &mut meeting.speakers {
+            speaker.identity_conflict = Some(conflict.clone());
+        }
+        meeting.speakers[1].review_dismissed_at = Some(broscribe_core::schema::now());
+        meeting
+            .speaker_groups
+            .push(broscribe_core::schema::SpeakerGroup::new(
+                sid(1),
+                [sid(3)],
+                GroupOrigin::User,
+            ));
+        meeting.set_review_notes(
+            ReviewSource::SpeakerIdentity,
+            ["Replaced identity note".into()],
+        );
+        meeting.set_review_notes(ReviewSource::Enrichment, ["Another review note".into()]);
+    }
+
+    #[gpui::test]
+    fn voice_review_card_shows_actions_for_only_the_open_conflict(cx: &mut TestAppContext) {
+        use crate::views::retention_fixtures::due_recording;
+
+        let (view, visual, app, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            let lines = &mut meeting.speakers[0]
+                .identity_conflict
+                .as_mut()
+                .unwrap()
+                .lines;
+            let mut invalid = lines[1].clone();
+            invalid.start = 29.;
+            invalid.end = invalid.start;
+            lines[0].person_id = fixture.jose.clone();
+            lines.insert(1, invalid);
+        });
+        due_recording(&lib, &fixture.meeting);
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Speakers, cx);
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+        view.update(visual, |view, cx| {
+            let data = view.data.as_mut().unwrap();
+            let row = data.speakers.iter().find(|row| row.id == sid(1)).unwrap();
+            assert_eq!(
+                view.sample_cursor
+                    .step(&sample_key(row.id), &row.samples, true),
+                Some(1)
+            );
+            for person in [&fixture.ana, &fixture.jose] {
+                data.reference_voices.insert(
+                    person.clone(),
+                    Clip {
+                        source: ClipSource::Meeting {
+                            meeting_id: fixture.meeting.clone(),
+                            sha256: None,
+                        },
+                        start_s: 5.,
+                        end_s: 8.,
+                    },
+                );
+            }
+            cx.notify();
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("voice-review")),
+            ("List", "Voices to check")
+        );
+        let card = tree.find("voice-review-card-1");
+        assert_eq!(tree.read(card), ("ListItem", "Voice 1"));
+        let sample = tree.find("voice-review-sample-line-1");
+        assert!(tree.subtree(card).contains(&sample));
+        let (role, caption) = tree.read(sample);
+        assert_eq!(role, "Status");
+        assert!(caption.starts_with("Sample 2 of "), "{caption}");
+        for id in ["voice-review-card-2", "voice-review-card-3"] {
+            assert!(tree.all(id).is_empty(), "{id}");
+        }
+        let button_names: Vec<_> = tree
+            .subtree(card)
+            .into_iter()
+            .filter_map(|ix| {
+                let (role, name) = tree.read(ix);
+                (role == "Button").then_some(name)
+            })
+            .collect();
+        let expected = [
+            "Play sample: listen to Voice 1 from this meeting",
+            "Previous sample · Voice 1",
+            "Next sample · Voice 1",
+            "Play the line at 00:00:35: Voice 1 from this meeting",
+            &format!("Show in transcript: Voice 1 at {}", spoken_position(35.)),
+            "Play José Pereira's voice, a saved sample of their known voice",
+            "Play Ana Silva's voice, a saved sample of their known voice",
+            "Name as José Pereira: name Voice 1 as José Pereira",
+            "Name as Ana Silva: name Voice 1 as Ana Silva",
+            "Someone else…: name Voice 1 as someone else",
+            "Can't tell: dismiss Voice 1 from review without naming it",
+        ];
+        assert_eq!(button_names.len(), expected.len(), "{button_names:?}");
+        for name in expected {
+            assert!(button_names.contains(&name), "{name}: {button_names:?}");
+        }
+        assert!(tree.all("overview-review-note-0").is_empty());
+        assert_eq!(
+            tree.read(tree.find("overview-review-note-1")),
+            ("Note", "Another review note")
+        );
+        assert!(tree.all("speaker-conflict-reference-0").iter().any(|&ix| {
+            tree.read(ix)
+                == (
+                    "Button",
+                    "Play José Pereira's voice, a saved sample of their known voice",
+                )
+        }));
+        crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
+        for name in expected {
+            assert!(
+                crate::ui::kit::tab_to(visual, name),
+                "Tab reaches {name} at 200%"
+            );
+        }
+        assert!(kit::tab_to(visual, "Play the line at 00:00:35"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, visual),
+            PlayerState::Playing { position_s: 35. }
+        );
+        assert!(kit::tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(5));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_undo_restores_a_group_with_a_previously_dismissed_member(
+        cx: &mut TestAppContext,
+    ) {
+        let earlier = broscribe_core::schema::now() - chrono::Duration::minutes(1);
+        let (view, visual, _, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            meeting.speaker_mut(sid(3)).unwrap().review_dismissed_at = Some(earlier);
+        });
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        let card = "voice-review-card-1";
+        let draw = crate::ui::a11y_tree::draw_and_read;
+        assert!(!visual.update(draw).all(card).is_empty());
+
+        assert!(kit::tab_to(
+            visual,
+            "Can't tell: dismiss Voice 1 from review"
+        ));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(visual.update(draw).all(card).is_empty());
+
+        assert!(kit::tab_to(
+            visual,
+            "Undo: return Voice 1 to the review queue"
+        ));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(!visual.update(draw).all(card).is_empty());
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.speaker(sid(1)).unwrap().review_dismissed_at, None);
+        assert_eq!(
+            meeting.speaker(sid(3)).unwrap().review_dismissed_at,
+            Some(earlier)
+        );
+        assert!(meeting.review_notes.iter().any(|note| {
+            note.source == ReviewSource::SpeakerIdentity && note.text.starts_with("Review Voice 1")
+        }));
+    }
+
+    #[gpui::test]
+    fn reference_voice_failure_appears_on_the_card_and_speaker_row(cx: &mut TestAppContext) {
+        use crate::ui::{a11y_tree::draw_and_read, kit::tab_to};
+        use broscribe_platform::fakes::FakeAudioPlayer;
+
+        let (view, visual, app, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Speakers, cx);
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx);
+            let key = reference_voice_key(&fixture.jose);
+            assert!(view.samples.is_pending(&key));
+            view.toggle_reference_voice(&fixture.jose, cx);
+            assert!(
+                view.samples.active().is_none(),
+                "a second click cancels the load"
+            );
+        });
+        let source = &lib.load_voiceprints(&fixture.jose).unwrap().embeddings[0].source;
+        let wav = lib
+            .person_dir(&fixture.jose)
+            .join(ops::ENROLLMENT_DIR)
+            .join(format!("{}.wav", source.sha256.as_ref().unwrap()));
+        std::fs::remove_file(wav).unwrap();
+        assert!(tab_to(visual, "Play José Pereira's voice"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        for id in [
+            "voice-review-reference-status-1",
+            "speaker-reference-status-1",
+        ] {
+            assert_eq!(
+                tree.read(tree.find(id)),
+                ("Alert", "The voice reading was deleted.")
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn reference_voice_survives_unrelated_reloads_and_stops_when_its_clip_changes(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::retention_fixtures::due_recording;
+        use broscribe_platform::fakes::FakeAudioPlayer;
+
+        let (view, visual, app, lib, fixture, dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        due_recording(&lib, &fixture.meeting);
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        let reload = |visual: &mut gpui::VisualTestContext| {
+            view.update_in(visual, |view, window, cx| view.reload(window, cx));
+            visual.run_until_parked();
+        };
+        reload(visual);
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx)
+        });
+        visual.run_until_parked();
+        let playing = |visual: &mut gpui::VisualTestContext| {
+            app.update(visual, |state, _| state.player_mut().unwrap().is_playing())
+        };
+        assert!(playing(visual));
+        lib.write(|tx| {
+            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
+            meeting.recording.as_mut().unwrap().state = RecordingState::Deleted;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        reload(visual);
+        view.read_with(visual, |view, _| {
+            assert!(matches!(view.data().unwrap().audio, AudioSource::Deleted));
+        });
+        assert!(playing(visual));
+
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(&fixture.jose)?;
+            prints.embeddings[0].source.end = 3.;
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+        reload(visual);
+        let key = reference_voice_key(&fixture.jose);
+        view.read_with(visual, |view, _| {
+            assert_eq!(
+                view.data().unwrap().reference_voices[&fixture.jose].end_s,
+                3.
+            );
+            assert!(view.samples.active().is_none());
+        });
+        assert!(!playing(visual));
+
+        // Even a pending start is cancelled when a new source replaces the clip.
+        let mut data = load_meeting_data(&lib, &fixture.meeting, dir.path()).unwrap();
+        data.reference_voices.get_mut(&fixture.jose).unwrap().source = ClipSource::Enrollment {
+            person_id: fixture.jose.clone(),
+            sha256: broscribe_core::schema::sha256_hex(b"new voice reading"),
+        };
+        view.update_in(visual, |view, window, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx);
+            assert!(view.samples.is_pending(&key));
+            view.apply_load(view.load_generation, Ok(data), window, cx);
+            assert!(view.samples.active().is_none());
+        });
+        visual.run_until_parked();
+        assert!(!playing(visual));
+        reload(visual);
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx)
+        });
+        visual.run_until_parked();
+        assert!(playing(visual));
+
+        lib.write(|tx| {
+            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
+            for speaker in &mut meeting.speakers {
+                speaker.identity_conflict = None;
+                speaker.suggestion = None;
+                if speaker.assignment == Assignment::Suggested {
+                    speaker.assignment = Assignment::None;
+                }
+            }
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        reload(visual);
+        view.read_with(visual, |view, _| {
+            assert!(
+                !view
+                    .data()
+                    .unwrap()
+                    .reference_voices
+                    .contains_key(&fixture.jose)
+            );
+            assert!(view.samples.active().is_none());
+        });
+        assert!(!playing(visual));
+    }
+
+    #[gpui::test]
+    fn voice_review_keyboard_actions_work_without_audio_and_offer_undo(cx: &mut TestAppContext) {
+        use crate::ui::kit::tab_to;
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        let draw = crate::ui::a11y_tree::draw_and_read;
+        let tree = visual.update(draw);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.starts_with("Play sample: listen to Voice 1"))
+        );
+        // The card says why it can't play, and its heading sits outside the list.
+        assert_eq!(
+            tree.read(tree.find("voice-review-no-audio-1")).1,
+            "No recording to play."
+        );
+        assert!(
+            !tree
+                .subtree(tree.find("voice-review"))
+                .into_iter()
+                .any(|ix| tree.nodes[ix].name == "Voices to check" && tree.read(ix).0 == "Heading")
+        );
+        assert!(tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        visual.update(draw);
+        view.update_in(visual, |view, window, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(4));
+            let line = view.focused_transcript_row(window).unwrap();
+            assert!(view.data().unwrap().lines[line].segment_ids.contains(&4));
+        });
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        visual.update(draw);
+        assert!(tab_to(visual, "Can't tell: dismiss Voice 1"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(visual.update(draw).all("voice-review-card-1").is_empty());
+        view.update_in(visual, |view, window, _| {
+            assert!(view.review_focus.is_focused(window))
+        });
+        assert!(ops::review_dismissed(
+            &lib.load_meeting(&fixture.meeting).unwrap(),
+            sid(1)
+        ));
+        assert!(tab_to(visual, "Undo: return Voice 1"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(!visual.update(draw).all("voice-review-card-1").is_empty());
+        assert!(!ops::review_dismissed(
+            &lib.load_meeting(&fixture.meeting).unwrap(),
+            sid(1)
+        ));
+
+        assert!(tab_to(visual, "Someone else…: name Voice 1"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(
+                view.naming.as_ref().and_then(NamingSession::speaker),
+                Some(sid(1))
+            );
+        });
+        press_key(visual, "escape");
+        visual.run_until_parked();
+        assert!(tab_to(visual, "Name as Ana Silva: name Voice 1"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(visual.update(draw).all("voice-review-card-1").is_empty());
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        let speaker = meeting.speaker(sid(1)).unwrap();
+        assert_eq!(speaker.assignment, Assignment::Confirmed);
+        assert_eq!(speaker.person_id.as_ref(), Some(&fixture.ana));
+    }
+
+    fn open_voice_review_picker_with_keyboard(visual: &mut gpui::VisualTestContext) {
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(kit::tab_to(
+            visual,
+            tree.read(tree.find("voice-review-other-1")).1
+        ));
+        press_key(visual, "enter");
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_names_from_overview_and_returns_focus(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Overview, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        visual.simulate_input("Caption Person");
+        press_key(visual, "enter");
+        visual.run_until_parked();
+
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(
+            meeting.speaker(sid(1)).unwrap().person_id.as_ref(),
+            Some(&fixture.placeholder)
+        );
+        visual.update(crate::ui::a11y_tree::draw_and_read);
+        view.update_in(visual, |view, window, _| {
+            assert!(view.picker().is_none());
+            assert!(view.review_focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_cannot_overwrite_an_intervening_name(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        visual.simulate_input("Caption Person");
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                sid(1),
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        press_key(visual, "enter");
+        visual.run_until_parked();
+
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(
+            meeting.speaker(sid(1)).unwrap().person_id.as_ref(),
+            Some(&fixture.ana)
+        );
+        view.read_with(visual, |view, _| {
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Speaker(sid(1))),
+                Some(Notice::Error(message)) if message.contains("speaker or suggestion changed")
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_plays_the_only_line_when_it_was_renamed(cx: &mut TestAppContext) {
+        let (view, visual, app, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            meeting.segments.truncate(1);
+            meeting.segments[0].start = 5.;
+            meeting.segments[0].end = 25.;
+            meeting.speakers.truncate(1);
+            meeting.speakers[0].person_id = Some(fixture.jose.clone());
+            meeting.speakers[0].assignment = Assignment::Auto;
+        });
+        crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+        ops::with_index(&lib, |tx, index| {
+            let meeting = tx.load_meeting(&fixture.meeting)?;
+            ops::set_utterance_people(
+                tx,
+                index,
+                &fixture.meeting,
+                &[ops::segment_fingerprint(&meeting.segments[0])],
+                Some(fixture.ana.as_str()),
+                "fake",
+            )
+        })
+        .unwrap();
+        app.update(visual, |app, _| {
+            app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("overview-new-review-notes-1")),
+            ("Status", "1 new review note")
+        );
+        assert_eq!(
+            tree.read(tree.find("voice-review-play-line-1")),
+            (
+                "Button",
+                "Play the line at 00:00:05: Voice 1 from this meeting"
+            )
+        );
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("overview-new-review-notes-1").is_empty());
+        view.read_with(visual, |view, _| assert_eq!(view.review_announcement, 1));
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_voice_review_line(sid(1), cx);
+                assert!(view.samples.is_pending(&voice_review_line_key(sid(1))));
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("voice-review-play-line-1")),
+                (
+                    "Button",
+                    "Stop the line at 00:00:05: Voice 1 from this meeting"
+                ),
+            );
+            view.update(cx, |view, cx| {
+                view.toggle_voice_review_line(sid(1), cx);
+                assert!(view.samples.active().is_none());
+            });
+        });
+        visual.run_until_parked();
+        assert!(!matches!(
+            player_state(&app, visual),
+            PlayerState::Playing { .. }
+        ));
+        assert!(kit::tab_to(visual, "Play the line at 00:00:05"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, visual),
+            PlayerState::Playing { position_s: 5. }
+        );
+        // An unrelated reload keeps the card, its line and its playback.
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.samples.is_playing(&voice_review_line_key(sid(1))))
+        });
+        visual.executor().advance_clock(Duration::from_secs(14));
+        visual.run_until_parked();
+        assert!(app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        assert!(!app.update(visual, |app, _| app.player_mut().unwrap().is_playing()));
+    }
+
+    #[gpui::test]
+    fn voice_review_card_excludes_confirmed_sample_from_the_same_meeting(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            meeting.segments.truncate(1);
+            meeting.segments[0].start = 5.;
+            meeting.segments[0].end = 25.;
+            meeting.speakers.truncate(1);
+            meeting.speakers[0].person_id = Some(fixture.jose.clone());
+            meeting.speakers[0].assignment = Assignment::Auto;
+            // Ana speaks, confirmed, only in this meeting.
+            let mut ana = Speaker::new(SpeakerId::new(2).unwrap(), "t0");
+            ana.person_id = Some(fixture.ana.clone());
+            ana.assignment = Assignment::Confirmed;
+            meeting.speakers.push(ana);
+            let mut line = meeting.segments[0].clone();
+            line.id = 2;
+            line.speaker = Some(SpeakerId::new(2).unwrap());
+            (line.start, line.end) = (30., 33.);
+            meeting.segments.push(line);
+        });
+        crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+        ops::with_index(&lib, |tx, index| {
+            let meeting = tx.load_meeting(&fixture.meeting)?;
+            let line = ops::segment_fingerprint(&meeting.segments[0]);
+            ops::set_utterance_people(
+                tx,
+                index,
+                &fixture.meeting,
+                std::slice::from_ref(&line),
+                Some(fixture.ana.as_str()),
+                "fake",
+            )
+        })
+        .unwrap();
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        fixtures::confirmed_in(&lib, &fixture.ana, &fixture.meeting);
+        assert!(ops::reference_clip(&lib, _dir.path(), &fixture.ana, &[]).is_some());
+
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+
+        view.read_with(visual, |view, _| {
+            let voices = &view.data().unwrap().reference_voices;
+            assert!(voices.contains_key(&fixture.jose));
+            assert!(!voices.contains_key(&fixture.ana));
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.nodes.iter().any(|node| {
+            node.name == "Play José Pereira's voice, a saved sample of their known voice"
+        }));
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|node| node.name.contains("Play Ana Silva's voice"))
+        );
+        assert_eq!(
+            tree.read(tree.find("voice-review-no-reference-1")),
+            ("Label", "No saved voice of Ana Silva from other meetings.")
+        );
+        assert!(tree.all("voice-review-no-reference-0").is_empty());
+    }
+
+    #[gpui::test]
+    fn voice_review_line_stops_when_dismissed_while_pending_or_playing(cx: &mut TestAppContext) {
+        for pending in [true, false] {
+            let (view, visual, app, lib, fixture, dir) =
+                open_edited_rooted(cx, |meeting, fixture| {
+                    identity_conflict_meeting(meeting, fixture);
+                    meeting.speaker_groups.clear();
+                    meeting.speakers.truncate(1);
+                });
+            crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+            app.update(visual, |app, _| {
+                app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                    60.,
+                )));
+            });
+            view.update_in(visual, |view, window, cx| view.reload(window, cx));
+            visual.run_until_parked();
+
+            if pending {
+                let fence = SpeakerFence::of(&lib.load_meeting(&fixture.meeting).unwrap());
+                set_review_dismissed(&lib, &fixture.meeting, sid(1), &fence, None, true).unwrap();
+                let data = load_meeting_data(&lib, &fixture.meeting, dir.path());
+                view.update_in(visual, |view, window, cx| {
+                    view.toggle_voice_review_line(sid(1), cx);
+                    assert!(view.samples.is_pending(&voice_review_line_key(sid(1))));
+                    view.apply_load(view.load_generation, data, window, cx);
+                });
+            } else {
+                view.update(visual, |view, cx| view.toggle_voice_review_line(sid(1), cx));
+                visual.run_until_parked();
+                assert!(matches!(
+                    player_state(&app, visual),
+                    PlayerState::Playing { .. }
+                ));
+                view.update_in(visual, |view, window, cx| {
+                    view.set_dismissed(sid(1), true, window, cx);
+                });
+            }
+            visual.run_until_parked();
+            view.read_with(visual, |view, _| {
+                assert!(!view.voice_review_focus.contains_key(&sid(1)));
+                assert!(view.samples.active().is_none(), "pending = {pending}");
+            });
+            assert!(!matches!(
+                player_state(&app, visual),
+                PlayerState::Playing { .. }
+            ));
+        }
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_closes_when_reload_removes_its_card(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        view.read_with(visual, |view, _| assert!(view.picker().is_some()));
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                sid(1),
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes.iter().any(|node| {
+                node.name == "The voice changed and is no longer in Voices to check."
+            })
+        );
+        view.update_in(visual, |view, window, cx| {
+            assert!(!view.voice_review_focus.contains_key(&sid(1)));
+            assert!(view.picker().is_none());
+            assert!(view.review_focus.is_focused(window));
+            view.start_voice_review_naming(sid(1), window, cx);
+            assert!(view.picker().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_closes_when_reload_changes_its_conflict(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&fixture.meeting)?;
+            meeting.speakers[0]
+                .identity_conflict
+                .as_mut()
+                .unwrap()
+                .rejected = true;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.voice_review_focus.contains_key(&sid(1)));
+            assert!(view.picker().is_none());
+        });
+        // The card says why its picker closed and gives focus back to it.
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|node| node.name == "The voice changed. Choose again.")
+        );
+        view.update_in(visual, |view, window, _| {
+            assert!(view.voice_review_focus[&sid(1)].naming.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_card_with_only_a_rejection_links_to_the_first_line(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            let conflict = meeting.speakers[0].identity_conflict.as_mut().unwrap();
+            conflict.lines.clear();
+            conflict.rejected = true;
+        });
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("voice-review-name-0").is_empty());
+        assert_eq!(
+            tree.read(tree.find("voice-review-show-1")).1,
+            format!("Show in transcript: Voice 1 at {}", spoken_position(5.)),
+        );
+    }
+
+    #[gpui::test]
+    fn voice_review_card_keeps_a_rejected_voice_without_evidence(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            meeting.segments.clear();
+            meeting.speakers.truncate(1);
+            meeting.speaker_groups.clear();
+            let speaker = &mut meeting.speakers[0];
+            speaker.person_id = None;
+            speaker.assignment = Assignment::None;
+            let conflict = speaker.identity_conflict.as_mut().unwrap();
+            conflict.lines.clear();
+            conflict.rejected = true;
+        });
+        view.update(visual, |view, cx| {
+            let data = view.data().unwrap();
+            assert!(data.speakers_without_evidence.is_empty());
+            let row = &data.speakers[0];
+            assert!(row.transcript_segment.is_none() && row.samples.is_empty());
+            view.set_tab(MeetingTab::Speakers, cx);
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("voice-review-card-1")),
+            ("ListItem", "Voice 1")
+        );
+        tree.find("speaker-1");
+        assert!(tree.all("voice-review-show-1").is_empty());
+        assert!(tree.all("voice-review-play-line-1").is_empty());
+    }
+
+    /// A card for the first speaker of [`identity_conflict_meeting`] alone,
+    /// with a recording and the fake player.
+    fn open_voice_review_card(
+        cx: &mut TestAppContext,
+        edit: impl FnOnce(&mut ops::IdentityConflict, &Synthetic),
+    ) -> (
+        Entity<MeetingView>,
+        &mut gpui::VisualTestContext,
+        Entity<AppState>,
+        Library,
+        Synthetic,
+        tempfile::TempDir,
+    ) {
+        let (view, visual, app, lib, fixture, dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            meeting.speaker_groups.clear();
+            meeting.speakers.truncate(1);
+            edit(
+                meeting.speakers[0].identity_conflict.as_mut().unwrap(),
+                fixture,
+            );
+        });
+        crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+        app.update(visual, |app, _| {
+            app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        (view, visual, app, lib, fixture, dir)
+    }
+
+    #[gpui::test]
+    fn voice_review_card_plays_and_shows_a_line_naming_the_ruled_out_candidate(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, visual, app, _lib, _fixture, _dir) =
+            open_voice_review_card(cx, |conflict, fixture| {
+                conflict.candidate = Some(fixture.ana.clone());
+                conflict.rejected = true;
+            });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        let (_, message) = tree.read(tree.find("voice-review-message-1"));
+        assert!(message.contains("You ruled out Ana Silva"), "{message}");
+        assert!(kit::tab_to(visual, "Play the line at 00:00:25"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, visual),
+            PlayerState::Playing { position_s: 25. }
+        );
+        assert!(kit::tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(4));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_card_shows_a_zero_length_line(cx: &mut TestAppContext) {
+        let (_, visual, _, _, _, _dir) = open_voice_review_card(cx, |conflict, _| {
+            conflict.lines.truncate(1);
+            conflict.lines[0].end = conflict.lines[0].start;
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("voice-review-play-line-1").is_empty());
+        assert_eq!(
+            tree.read(tree.find("voice-review-show-1")).1,
+            format!("Show in transcript: Voice 1 at {}", spoken_position(25.)),
+        );
+    }
+
+    #[gpui::test]
+    fn voice_review_card_jumps_to_the_zero_length_disputed_line(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_voice_review_card(cx, |conflict, fixture| {
+            conflict.lines[0].person_id = fixture.jose.clone();
+            conflict.lines[1].end = conflict.lines[1].start;
+        });
+        let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+        assert!(tree.all("voice-review-play-line-1").is_empty());
+        assert!(kit::tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(5));
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_cant_tell_is_refused_after_an_outside_confirmation(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) = open_voice_review_card(cx, |_, _| {});
+        // Another surface (CLI, MCP) confirms the voice while the card shows.
+        ops::with_index(&lib, |tx, index| {
+            ops::name_speaker(
+                tx,
+                index,
+                &fixture.meeting,
+                sid(1),
+                fixture.ana.as_str(),
+                Vec::new(),
+                "fake",
+            )
+        })
+        .unwrap();
+        view.update_in(visual, |view, window, cx| {
+            view.set_dismissed(sid(1), true, window, cx)
+        });
+        visual.run_until_parked();
+        let speaker = lib.load_meeting(&fixture.meeting).unwrap().speakers[0].clone();
+        assert_eq!(speaker.person_id.as_ref(), Some(&fixture.ana));
+        assert_eq!(speaker.assignment, Assignment::Confirmed);
+        assert!(speaker.review_dismissed_at.is_none());
+        view.update_in(visual, |view, window, cx| {
+            assert!(matches!(
+                view.edit_status.get(&EditTarget::Speaker(sid(1))),
+                Some(Notice::Error(message)) if message.contains("speaker or suggestion changed")
+            ));
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            let row = &view.data().unwrap().speakers[0];
+            assert!(!row.review_dismissed);
+            assert_eq!(row.assignment, Assignment::Confirmed);
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_line_stops_when_reload_changes_it(cx: &mut TestAppContext) {
+        for pending in [true, false] {
+            let (view, visual, app, lib, fixture, dir) = open_voice_review_card(cx, |_, _| {});
+            // Another surface corrects the line being played: the card now
+            // names the next one.
+            lib.write(|tx| {
+                let mut meeting = tx.load_meeting(&fixture.meeting)?;
+                meeting.speakers[0]
+                    .identity_conflict
+                    .as_mut()
+                    .unwrap()
+                    .lines
+                    .remove(0);
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+            let data = load_meeting_data(&lib, &fixture.meeting, dir.path());
+            view.update(visual, |view, cx| view.toggle_voice_review_line(sid(1), cx));
+            if !pending {
+                visual.run_until_parked();
+                assert_eq!(
+                    player_state(&app, visual),
+                    PlayerState::Playing { position_s: 25. }
+                );
+            }
+            view.update_in(visual, |view, window, cx| {
+                assert!(view.voice_review_focus.contains_key(&sid(1)));
+                view.apply_load(view.load_generation, data, window, cx);
+                assert!(view.samples.active().is_none(), "pending = {pending}");
+            });
+            visual.run_until_parked();
+            assert!(!matches!(
+                player_state(&app, visual),
+                PlayerState::Playing { .. }
+            ));
+            let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
+            assert_eq!(
+                tree.read(tree.find("voice-review-play-line-1")).1,
+                "Play the line at 00:00:35: Voice 1 from this meeting"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn voice_review_second_press_on_a_loading_sample_stops_it(cx: &mut TestAppContext) {
+        let (view, visual, app, _, _, _dir) = open_voice_review_card(cx, |_, _| {});
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_tab(MeetingTab::Speakers, cx);
+                view.toggle_sample(sid(1), cx);
+                assert!(view.samples.is_pending(&sample_key(sid(1))));
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            let stop = |name: &str| tree.nodes.iter().any(|node| node.name == name);
+            assert!(stop("Stop: Voice 1 sample from this meeting"), "{tree:?}");
+            assert!(stop("Stop · Voice 1"), "Who spoke: {tree:?}");
+            view.update(cx, |view, cx| {
+                view.toggle_sample(sid(1), cx);
+                assert!(view.samples.active().is_none());
+            });
+        });
+        visual.run_until_parked();
+        assert!(!matches!(
+            player_state(&app, visual),
+            PlayerState::Playing { .. }
+        ));
+    }
+
+    #[gpui::test]
+    fn voice_review_stale_identity_note_does_not_choose_overview(cx: &mut TestAppContext) {
+        let (view, visual, _, _, _, _dir) = open_edited_rooted(cx, |meeting, _| {
+            meeting.enrichment = None;
+            meeting.bookmarks.clear();
+            meeting.notes.clear();
+            for speaker in &mut meeting.speakers {
+                speaker.identity_conflict = None;
+                speaker.review_dismissed_at = Some(broscribe_core::schema::now());
+            }
+            meeting.review_notes.clear();
+            meeting.set_review_notes(ReviewSource::SpeakerIdentity, ["Review Voice 1.".into()]);
+        });
+        view.read_with(visual, |view, _| {
+            assert_eq!(initial_tab(view.data().unwrap()), MeetingTab::Transcript);
+        });
     }
 
     // ---- named text (U08) ----

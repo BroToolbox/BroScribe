@@ -846,11 +846,11 @@ impl MeetingView {
                 },
             )
         });
-        if let Some(proposal) = row
+        let proposal = row
             .proposal
             .as_ref()
-            .filter(|_| decision != Decision::Dismissed)
-        {
+            .filter(|_| decision != Decision::Dismissed);
+        if let Some(proposal) = proposal {
             let accept = proposal.person_id.clone();
             let reject = accept.clone();
             let accept_name = if decision == Decision::Automatic {
@@ -908,7 +908,17 @@ impl MeetingView {
                     )),
                     &Reject,
                     &reject_tip,
-                ));
+                ))
+                .children(
+                    self.reference_voice_button(
+                        ("speaker-reference-voice", id),
+                        data,
+                        &proposal.person_id,
+                        &proposal.name,
+                        cx,
+                    )
+                    .map(|button| button.tab_stop(selected)),
+                );
         }
         if decision != Decision::Dismissed {
             let named = matches!(decision, Decision::Confirmed | Decision::Automatic);
@@ -1086,6 +1096,7 @@ impl MeetingView {
         } else {
             (details.into_any_element(), Some(controls))
         };
+        let conflict = visible_conflict(&data.meeting, speaker);
         let base = div()
             .id(("speaker", id))
             .role(Role::ListItem)
@@ -1164,7 +1175,38 @@ impl MeetingView {
                     .text_role(TextRole::Caption)
                     .text_color(caption)
             }))
+            .children(conflict.and_then(|conflict| {
+                let names = identity_conflict_names(conflict, &data.people);
+                let mut buttons = conflict
+                    .people()
+                    .enumerate()
+                    .filter_map(|(ix, person)| {
+                        self.reference_voice_button(
+                            ("speaker-conflict-reference", ix),
+                            data,
+                            person,
+                            &names[person],
+                            cx,
+                        )
+                        .map(|button| button.tab_stop(selected))
+                    })
+                    .peekable();
+                buttons
+                    .peek()
+                    .is_some()
+                    .then(|| div().flex().flex_wrap().gap(kit::SPACE_2).children(buttons))
+            }))
             .children(controls)
+            .children(
+                self.reference_voice_status(
+                    ("speaker-reference-status", id),
+                    conflict
+                        .into_iter()
+                        .flat_map(|conflict| conflict.people())
+                        .chain(proposal.map(|proposal| &proposal.person_id)),
+                    cx,
+                ),
+            )
             .when(playable && row.samples.is_empty(), |row| {
                 row.child(
                     text_line(

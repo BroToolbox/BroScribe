@@ -470,9 +470,12 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                 "review_dismissed": ops::review_dismissed(&m, s.id),
                 "live_promotion": s.live_promotion,
                 "live_suggestion_lines": s.live_suggestion_lines,
-                "identity_conflict": s.identity_conflict,
+                "identity_conflict": ops::visible_identity_conflict(&m, s),
             })
         })
+        .collect();
+    let review_notes: Vec<_> = ops::visible_review_notes(&m, &people)
+        .map(|(_, note)| note)
         .collect();
     let value = json!({
         "id": m.id,
@@ -497,7 +500,7 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
         "segments": m.segments.len(),
         "models": m.models,
         "processing": m.processing,
-        "review_notes": m.review_notes,
+        "review_notes": review_notes,
         "live_attributions": m.live_attributions,
         "enrichment": enrichment_view(&m),
         "path": dir,
@@ -610,9 +613,9 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
                 group_origin(&g.origin)
             )?;
         }
-        if !m.review_notes.is_empty() {
+        if !review_notes.is_empty() {
             writeln!(out, "needs review:")?;
-            for n in &m.review_notes {
+            for n in &review_notes {
                 writeln!(out, "  {}", n.text)?;
             }
         }

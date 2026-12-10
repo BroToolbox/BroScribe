@@ -288,7 +288,7 @@ impl SampleControls<'_> {
         let speaker = self.speaker;
         let play_id = format!("sample-play-{}", self.key);
         let len = self.clips.len();
-        let playing = playback.is_playing(self.key);
+        let playing = playback.is_playing(self.key) || playback.is_pending(self.key);
         let reason = if self.playable {
             format!("No clear stretch of speech to play for {speaker}")
         } else {
@@ -472,15 +472,23 @@ impl SampleControls<'_> {
 
 /// Dismisses `speaker` (any id of its group) from review without naming it
 /// (`dismissed`), or restores it to the queue; refused when the meeting is
-/// not done and idle or its speakers changed since `fence` was read.
+/// not done and idle, its speakers changed since `fence` was read, or the
+/// speaker changed since `revision` (`ops::speaker_revision`) was read.
 pub fn set_review_dismissed(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker: SpeakerId,
     fence: &SpeakerFence,
+    revision: Option<&str>,
     dismissed: bool,
 ) -> Result<DismissOutcome> {
     ops::with_index(lib, |tx, index| {
+        if let Some(revision) = revision {
+            // The fence first: its refusal names a regrouping or reanalysis.
+            let meeting = tx.load_meeting(meeting_id)?;
+            ops::check_speaker_fence(&meeting, fence)?;
+            ops::check_speaker_revision(&meeting, speaker, revision)?;
+        }
         if dismissed {
             ops::dismiss_review(tx, index, meeting_id, speaker, fence)
         } else {
