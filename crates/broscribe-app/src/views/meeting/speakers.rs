@@ -908,7 +908,17 @@ impl MeetingView {
                     )),
                     &Reject,
                     &reject_tip,
-                ));
+                ))
+                .children(
+                    self.reference_voice_button(
+                        ("speaker-reference-voice", id),
+                        data,
+                        &proposal.person_id,
+                        &proposal.name,
+                        cx,
+                    )
+                    .map(|button| button.small().ghost().tab_stop(selected)),
+                );
         }
         if decision != Decision::Dismissed {
             let named = matches!(decision, Decision::Confirmed | Decision::Automatic);

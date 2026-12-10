@@ -1820,6 +1820,11 @@ fn live_review_key(decision: u64) -> SharedString {
     format!("live-review-{decision}").into()
 }
 
+/// The player key of a person's known voice ([`MeetingData::reference_voices`]).
+fn reference_voice_key(person: &PersonId) -> SharedString {
+    format!("reference-voice-{person}").into()
+}
+
 /// The voice samples of the speaker shown as `speaker` (`ops::sample_clips`,
 /// rank order); empty before the meeting loads.
 fn speaker_clips(data: Option<&MeetingData>, speaker: SpeakerId) -> &[SampleClip] {
@@ -3493,6 +3498,26 @@ impl MeetingView {
     /// Whether `speaker`'s sample plays.
     pub fn sample_playing(&self, speaker: SpeakerId) -> bool {
         self.samples.is_playing(&sample_key(speaker))
+    }
+
+    /// Plays (or stops) the stored sample of `person`'s known voice, to
+    /// compare it with a speaker of this meeting. Nothing without one.
+    pub fn toggle_reference_voice(&mut self, person: &PersonId, cx: &mut Context<Self>) {
+        let key = reference_voice_key(person);
+        if self.samples.is_playing(&key) {
+            self.samples.stop(&self.state, cx);
+            cx.notify();
+            return;
+        }
+        let Some(clip) = self
+            .data
+            .as_ref()
+            .and_then(|data| data.reference_voices.get(person))
+            .cloned()
+        else {
+            return;
+        };
+        self.play_sample(key, clip, cx);
     }
 
     fn stop_tick(&mut self) {

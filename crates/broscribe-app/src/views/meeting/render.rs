@@ -11,6 +11,40 @@ impl MeetingView {
         crate::ui::kit::badge(crate::ui::kit::BadgeTone::Neutral, text, cx)
     }
 
+    /// "Play {name}'s voice": the stored sample of `person`'s known voice
+    /// ([`MeetingData::reference_voices`]), to compare with this meeting's
+    /// speaker. `None` when there is no replayable sample of them.
+    pub(super) fn reference_voice_button(
+        &self,
+        id: impl Into<ElementId>,
+        data: &MeetingData,
+        person: &PersonId,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> Option<kit::Button> {
+        data.reference_voices.get(person)?;
+        let playing = self.samples.is_playing(&reference_voice_key(person));
+        let target = person.clone();
+        Some(
+            button(
+                id,
+                if playing {
+                    "Stop".to_owned()
+                } else {
+                    format!("Play {name}'s voice")
+                },
+                true,
+                cx,
+                move |this, _, cx| this.toggle_reference_voice(&target, cx),
+            )
+            .accessibility_label(if playing {
+                format!("Stop {name}'s known voice")
+            } else {
+                format!("Play a saved sample of {name}'s known voice")
+            }),
+        )
+    }
+
     /// The names given during the recording that were not applied: each
     /// with who and where, why, Play (that stretch of the recording), Show
     /// in the transcript, and the user's explicit decision: name the lines
