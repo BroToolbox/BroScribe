@@ -330,14 +330,27 @@ class Workflow(unittest.TestCase):
 
     def test_least_privilege(self):
         self.assertRegex(self.header, r"(?m)^permissions: \{\}$")
-        self.assertEqual(["capture", "publish"], list(self.jobs))
+        self.assertEqual(["capture", "comment", "publish"], list(self.jobs))
         self.assertIn("    permissions:\n      contents: read\n", self.jobs["capture"])
         self.assertNotIn("write", self.jobs["capture"])
+        self.assertIn(
+            "    permissions:\n      contents: read\n      pull-requests: write\n",
+            self.jobs["comment"],
+        )
+        self.assertNotIn("contents: write", self.jobs["comment"])
         self.assertIn("    permissions:\n      contents: write\n", self.jobs["publish"])
         self.assertEqual(1, len(re.findall(r"(?m)^ +contents: write$", self.workflow)))
+        self.assertEqual(1, len(re.findall(r"(?m)^ +pull-requests: write$", self.workflow)))
         self.assertNotIn("secrets.", self.workflow)
 
-    def test_publish_guard_is_exact(self):
+    def test_publish_and_comment_guards_are_exact(self):
+        self.assertIn(
+            "    if: github.event_name == 'pull_request' && "
+            "github.event.pull_request.head.repo.full_name == github.repository\n",
+            self.jobs["comment"],
+        )
+        self.assertIn("    needs: capture\n", self.jobs["comment"])
+        self.assertIn("    timeout-minutes: 5\n", self.jobs["comment"])
         self.assertIn(
             "    if: github.repository == 'BroToolbox/BroScribe' && github.ref == 'refs/heads/main' && "
             "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')\n",
@@ -354,8 +367,8 @@ class Workflow(unittest.TestCase):
         pins = dict(re.findall(r"uses: (actions/[a-z-]+)@([0-9a-f]{40})\n", release))
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", self.workflow)
         upload = f"actions/upload-artifact@{pins['actions/upload-artifact']}"
-        self.assertEqual([upload, upload, f"actions/download-artifact@{pins['actions/download-artifact']}"],
-                         actions)
+        download = f"actions/download-artifact@{pins['actions/download-artifact']}"
+        self.assertEqual([upload, upload, download, download], actions)
         for forbidden in ("actions/checkout", "actions/cache", "cache:"):
             self.assertNotIn(forbidden, self.workflow)
 
@@ -363,13 +376,17 @@ class Workflow(unittest.TestCase):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         marker = "      - name: Check out the exact commit\n"
         ci_checkout = ci.split(marker, 2)[1].split("      - name:", 1)[0]
-        for job in ("capture", "publish"):
+        for job in ("capture", "comment", "publish"):
             self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
+        for section in (
+            self.jobs["comment"].split("      - name: Post or update the PR screenshot summary", 1)[1],
+            self.jobs["publish"].split("      - name: Replace the screenshots branch", 1)[1],
+        ):
+            self.assertIn('echo "::add-mask::${auth}"', section)
+            self.assertIn('export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"', section)
+            self.assertNotIn("git config", section.replace("git config core.autocrlf", ""))
+            self.assertNotRegex(section, r"https://[^\s\"]*@")
         publish = self.jobs["publish"].split("      - name: Replace the screenshots branch", 1)[1]
-        self.assertIn('echo "::add-mask::${auth}"', publish)
-        self.assertIn('export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"', publish)
-        self.assertNotIn("git config", publish.replace("git config core.autocrlf", ""))
-        self.assertNotRegex(publish, r"https://[^\s\"]*@")
         self.assertNotIn("${{ github.token }}@", self.workflow)
         self.assertIn('--force-with-lease="refs/heads/screenshots:${tip}"', publish)
 
@@ -389,13 +406,14 @@ class Workflow(unittest.TestCase):
         self.assertEqual(sorted(shots.EXPECTED_FILES), sorted(paths))
         self.assertIn("if-no-files-found: error", upload)
         self.assertIn("name: screenshots\n", upload)
-        download = self.jobs["publish"].split("      - name: Download this run's screenshots\n", 1)[1]
-        self.assertIn("path: ${{ runner.temp }}/screenshots-artifact\n", download)
-        self.assertEqual(1, self.workflow.count("actions/download-artifact@"))
-        self.assertIn("          name: screenshots\n", download.split("      - name:", 1)[0])
-        validate = self.jobs["publish"].split("      - name: Validate the artifact as data\n", 1)[1]
-        self.assertIn('shots.py validate "$RUNNER_TEMP/screenshots-artifact" --commit "$GITHUB_SHA"',
-                      validate.split("      - name:", 1)[0])
+        self.assertEqual(2, self.workflow.count("actions/download-artifact@"))
+        for job in ("comment", "publish"):
+            download = self.jobs[job].split("      - name: Download this run's screenshots\n", 1)[1]
+            self.assertIn("path: ${{ runner.temp }}/screenshots-artifact\n", download)
+            self.assertIn("          name: screenshots\n", download.split("      - name:", 1)[0])
+            validate = self.jobs[job].split("      - name: Validate the artifact as data\n", 1)[1]
+            self.assertIn('shots.py validate "$RUNNER_TEMP/screenshots-artifact" --commit "$GITHUB_SHA"',
+                          validate.split("      - name:", 1)[0])
 
     def test_diagnostics_are_uploaded_only_on_failure_and_never_published(self):
         step = self.jobs["capture"].split("      - name: Upload the failure diagnostics\n", 1)[1]
@@ -412,6 +430,7 @@ class Workflow(unittest.TestCase):
         capture = self.jobs["capture"].split("      - name: Capture the screenshots", 1)[1]
         self.assertIn('"$RUNNER_TEMP/screenshots" "$RUNNER_TEMP/screenshots-diagnostics"',
                       capture.split("      - name:", 1)[0])
+        self.assertNotIn("screenshots-diagnostics", self.jobs["comment"])
         self.assertNotIn("screenshots-diagnostics", self.jobs["publish"])
 
     def test_build_script_extracts_image_and_packages_from_docker_linux_test(self):
@@ -643,6 +662,241 @@ class PublishStep(unittest.TestCase):
         tip = self.branch()[0]
         self.publish(first, 20, succeed=False)
         self.assertEqual(tip, self.branch()[0])
+
+
+class PrComment(unittest.TestCase):
+    def manifest(self, shade, commit=COMMIT):
+        with tempfile.TemporaryDirectory() as folder:
+            write_artifact(Path(folder), commit=commit, shade=shade)
+            return json.loads((Path(folder) / "manifest.json").read_text())
+
+    def test_reports_unchanged_changed_and_missing_baseline(self):
+        base = self.manifest(10, commit="b" * 40)
+        same = self.manifest(10, commit=COMMIT)
+        unchanged = shots.pr_comment(
+            same,
+            base,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+            artifact_url="https://github.com/BroToolbox/BroScribe/actions/runs/42/artifacts/99",
+        )
+        self.assertTrue(unchanged.startswith(shots.PR_COMMENT_MARKER + "\n"))
+        self.assertIn("no visual changes", unchanged)
+        self.assertIn("`aaaaaaa`", unchanged)
+        self.assertIn("`bbbbbbb`", unchanged)
+        self.assertIn("[Download screenshots artifact](https://github.com/BroToolbox/BroScribe/actions/runs/42/artifacts/99)", unchanged)
+        self.assertEqual(4, unchanged.count("| Unchanged |"))
+
+        partial = json.loads(json.dumps(same))
+        partial["images"]["meeting-dark.png"]["pixels_sha256"] = "1" * 64
+        changed = shots.pr_comment(
+            partial,
+            base,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+        )
+        self.assertIn("1 of 4 screens changed", changed)
+        self.assertIn("| Meeting (dark) | `meeting-dark.png` | Changed |", changed)
+        self.assertEqual(3, changed.count("| Unchanged |"))
+        self.assertIn("[View workflow run and screenshots artifact](https://github.com/BroToolbox/BroScribe/actions/runs/42)", changed)
+
+        first = shots.pr_comment(
+            same,
+            None,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+        )
+        self.assertIn("no published baseline", first)
+        self.assertEqual(4, first.count("| New |"))
+
+    def test_rejects_bad_commit_and_unsafe_urls(self):
+        same = self.manifest(10)
+        with self.assertRaisesRegex(shots.Invalid, "40 lowercase hex"):
+            shots.pr_comment(same, None, commit="HEAD", run_url="https://example.invalid/run")
+        for bad_url in ("javascript:alert(1)", "https://example.invalid/a)b", "https://example.invalid/a b"):
+            with self.subTest(bad_url), self.assertRaises(shots.Invalid):
+                shots.pr_comment(same, None, commit=COMMIT, run_url=bad_url)
+            with self.subTest(("artifact", bad_url)), self.assertRaises(shots.Invalid):
+                shots.pr_comment(same, None, commit=COMMIT, run_url="https://example.invalid/run", artifact_url=bad_url)
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("bash"), "git and bash are required")
+class CommentStep(unittest.TestCase):
+    """Run the PR comment step's script against a local bare repository and stub gh CLI."""
+
+    def setUp(self):
+        workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
+        comment_job = workflow.split("\n  comment:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        step = comment_job.split("      - name: Post or update the PR screenshot summary\n", 1)[1]
+        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.server = self.root / "server"
+        self.remote = self.server / "owner/repo.git"
+        self.git("init", "--quiet", "--bare", "--initial-branch=main", str(self.remote))
+        self.git("-C", str(self.remote), "config", "uploadpack.allowAnySHA1InWant", "true")
+        self.source = self.root / "source"
+        self.git("init", "--quiet", "--initial-branch=main", str(self.source))
+        (self.source / "scripts/linux-desktop").mkdir(parents=True)
+        shutil.copy(HARNESS / "shots.py", self.source / "scripts/linux-desktop/shots.py")
+        self.git("add", "--all", cwd=self.source)
+        self.git("commit", "--quiet", "-m", "init", cwd=self.source)
+        self.git("push", "--quiet", str(self.remote), "HEAD:refs/heads/main", cwd=self.source)
+        self.base_commit = self.git("rev-parse", "HEAD", cwd=self.source)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args, cwd=None):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Synthetic", "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+               "GIT_COMMITTER_NAME": "Synthetic", "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def publish_baseline(self, shade=10):
+        branch = self.root / "screenshots-branch"
+        if branch.exists():
+            shutil.rmtree(branch)
+        self.git("init", "--quiet", str(branch))
+        write_artifact(branch, commit=self.base_commit, shade=shade)
+        self.git("add", "--all", cwd=branch)
+        self.git("commit", "--quiet", "-m", "baseline", cwd=branch)
+        self.git("push", "--quiet", "--force", str(self.remote), "HEAD:refs/heads/screenshots", cwd=branch)
+
+    def run_comment(self, *, pr_head, api_head, shade, existing_comments=None, artifact_id="777", succeed=True):
+        self.runs = getattr(self, "runs", 0) + 1
+        run = self.root / f"run-{self.runs}"
+        checkout = run / "checkout"
+        checkout.mkdir(parents=True)
+        self.git("init", "--quiet", cwd=checkout)
+        self.git("remote", "add", "origin", f"file://{self.server}/owner/repo.git", cwd=checkout)
+        self.git("fetch", "--quiet", "--no-tags", "--depth=1", "origin", self.base_commit, cwd=checkout)
+        self.git("checkout", "--quiet", "--detach", "FETCH_HEAD", cwd=checkout)
+        write_artifact(run / "screenshots-artifact", commit=self.base_commit, shade=shade)
+
+        state_file = run / "gh-state.json"
+        state_file.write_text(
+            json.dumps({"head_sha": api_head, "comments": existing_comments or [], "calls": []}),
+            encoding="utf-8",
+        )
+        stub_dir = run / "bin"
+        stub_dir.mkdir()
+        gh_stub = stub_dir / "gh"
+        gh_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "state_path = Path(os.environ['GH_STUB_STATE'])\n"
+            "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == 'api', args\n"
+            "method = 'GET'\n"
+            "body_text = None\n"
+            "jq = None\n"
+            "endpoint = None\n"
+            "i = 1\n"
+            "while i < len(args):\n"
+            "    if args[i] == '-X':\n"
+            "        method = args[i + 1]; i += 2\n"
+            "    elif args[i] == '-F':\n"
+            "        k, v = args[i + 1].split('=', 1)\n"
+            "        if k == 'body' and v.startswith('@'):\n"
+            "            body_text = Path(v[1:]).read_text(encoding='utf-8')\n"
+            "        i += 2\n"
+            "    elif args[i] == '--jq':\n"
+            "        jq = args[i + 1]; i += 2\n"
+            "    elif args[i] in ('--paginate', '--slurp'):\n"
+            "        i += 1\n"
+            "    else:\n"
+            "        endpoint = args[i]; i += 1\n"
+            "state['calls'].append({'method': method, 'endpoint': endpoint, 'body': body_text})\n"
+            "if method == 'GET' and '/pulls/' in endpoint:\n"
+            "    print(state['head_sha'] if jq == '.head.sha' else json.dumps({'head': {'sha': state['head_sha']}}))\n"
+            "elif method == 'GET' and '/comments' in endpoint:\n"
+            "    print(json.dumps([state['comments']]))\n"
+            "elif method in ('POST', 'PATCH'):\n"
+            "    print(json.dumps({'id': 999}))\n"
+            "state_path.write_text(json.dumps(state), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        gh_stub.chmod(0o755)
+        summary = run / "summary.md"
+        env = {
+            **os.environ,
+            "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_STUB_STATE": str(state_file),
+            "GH_TOKEN": "synthetic-gh-token",
+            "READ_TOKEN": "synthetic-read-token",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "12345",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RUNNER_TEMP": str(run),
+            "PR_NUMBER": "20",
+            "PR_HEAD_SHA": pr_head,
+            "ARTIFACT_ID": artifact_id,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        result = subprocess.run(["bash", "-c", self.script], cwd=checkout, env=env, capture_output=True, text=True)
+        if succeed:
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("synthetic-gh-token", result.stdout + result.stderr)
+        self.assertNotIn("synthetic-read-token", result.stdout + result.stderr)
+        return result.stdout + result.stderr, json.loads(state_file.read_text(encoding="utf-8")), summary
+
+    def test_posts_new_comment_and_updates_sticky_bot_comment_in_place(self):
+        self.publish_baseline(shade=10)
+        head = "c" * 40
+        out, state, summary = self.run_comment(
+            pr_head=head,
+            api_head=head,
+            shade=25,
+            existing_comments=[
+                {"id": 11, "user": {"login": "contributor"}, "body": shots.PR_COMMENT_MARKER + "\nfake"},
+            ],
+        )
+        self.assertIn("Posted screenshot summary comment on PR #20", out)
+        writes = [c for c in state["calls"] if c["method"] in ("POST", "PATCH")]
+        self.assertEqual(1, len(writes))
+        self.assertEqual("POST", writes[0]["method"])
+        self.assertEqual("repos/owner/repo/issues/20/comments", writes[0]["endpoint"])
+        self.assertIn("4 of 4 screens changed", writes[0]["body"])
+        self.assertIn("https://github.com/owner/repo/actions/runs/12345/artifacts/777", writes[0]["body"])
+        self.assertEqual(writes[0]["body"], summary.read_text(encoding="utf-8"))
+
+        # Subsequent push updates the existing github-actions[bot] sticky comment instead of creating another.
+        out2, state2, _ = self.run_comment(
+            pr_head=head,
+            api_head=head,
+            shade=10,
+            existing_comments=[
+                {"id": 42, "user": {"login": "github-actions[bot]"}, "body": shots.PR_COMMENT_MARKER + "\nold"},
+            ],
+        )
+        self.assertIn("Updated screenshot summary comment 42 on PR #20", out2)
+        writes2 = [c for c in state2["calls"] if c["method"] in ("POST", "PATCH")]
+        self.assertEqual(1, len(writes2))
+        self.assertEqual("PATCH", writes2[0]["method"])
+        self.assertEqual("repos/owner/repo/issues/comments/42", writes2[0]["endpoint"])
+        self.assertIn("no visual changes", writes2[0]["body"])
+
+    def test_skips_stale_pr_head_without_posting(self):
+        out, state, summary = self.run_comment(pr_head="c" * 40, api_head="d" * 40, shade=10)
+        self.assertIn("skipping summary", out)
+        self.assertEqual([], [c for c in state["calls"] if c["method"] in ("POST", "PATCH")])
+        self.assertFalse(summary.exists())
+
+    def test_handles_missing_screenshots_branch_and_empty_artifact_id(self):
+        head = "e" * 40
+        _, state, _ = self.run_comment(pr_head=head, api_head=head, shade=10, artifact_id="")
+        writes = [c for c in state["calls"] if c["method"] == "POST"]
+        self.assertEqual(1, len(writes))
+        self.assertIn("no published baseline", writes[0]["body"])
+        self.assertIn("https://github.com/owner/repo/actions/runs/12345)", writes[0]["body"])
 
 
 if __name__ == "__main__":
