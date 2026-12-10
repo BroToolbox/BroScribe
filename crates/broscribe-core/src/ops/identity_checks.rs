@@ -2095,15 +2095,6 @@ pub fn remove_voice_sample_preview(
     })
 }
 
-/// Remove a single stored voice sample from `person_id` by sample ID and
-/// request background reevaluation for its embedding model.
-///
-/// Refuses to remove a live unconfirmed `auto` sample whose meeting speaker is
-/// still automatically named as `person_id` (reconciliation would recreate it;
-/// reject the automatic name in that meeting instead). Removing an enrollment
-/// sample keeps its underlying `enrollment/<sha>.wav` file on disk so session
-/// Undo can restore playable audio and other models can still reference it;
-/// `Forget voice` deletes enrollment audio via the provenance ledger.
 #[cfg(test)]
 type RemoveSampleHook = Box<dyn FnOnce() -> Result<()>>;
 
@@ -2113,6 +2104,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Remove a single stored voice sample from `person_id` by sample ID and
+/// request background reevaluation for its embedding model.
+///
+/// Refuses to remove a live unconfirmed `auto` sample whose meeting speaker is
+/// still automatically named as `person_id` (reconciliation would recreate it;
+/// reject the automatic name in that meeting instead). Removing an enrollment
+/// sample keeps its underlying `enrollment/<sha>.wav` file on disk so session
+/// Undo can restore playable audio and other models can still reference it;
+/// `Forget voice` deletes enrollment audio via the provenance ledger.
 pub fn remove_voice_sample(
     tx: &mut WriteTx<'_>,
     person_id: &PersonId,
@@ -2130,8 +2130,10 @@ pub fn remove_voice_sample(
 
     let learning = learning::request(tx, &removed.model, removed.source.meeting_id.as_ref())?;
     // Update `identity-checks.json` before saving `voiceprints.json` so a
-    // failure between the two writes leaves the sample present (and rolls back
-    // the kept record best-effort), ensuring retry and session Undo remain usable.
+    // pre-rename failure leaves the sample present (and rolls back the kept
+    // record best-effort), while a post-rename directory-sync failure that
+    // already published the deletion preserves both files and returns a usable
+    // session Undo receipt.
     if let Some((before_kept, after_kept)) = updated_kept {
         if let Some(edit) = &mut tx.review_edit {
             edit.person(&lib, person_id)?;
@@ -2145,11 +2147,40 @@ pub fn remove_voice_sample(
             return Err(error);
         }
         if let Err(error) = tx.save_voiceprints(&vps) {
-            let _ = write_kept(tx, person_id, &before_kept);
+            let already_deleted = lib.load_voiceprints(person_id).is_ok_and(|saved| {
+                saved.person_id == *person_id
+                    && !saved.embeddings.iter().any(|e| e.id == removed.id)
+            });
+            if already_deleted {
+                if let Err(sync_err) = fsutil::sync_dir(&lib.person_dir(person_id)) {
+                    tracing::warn!(
+                        person = %person_id,
+                        sample = %removed.id,
+                        error = %sync_err,
+                        "voiceprints replacement succeeded but directory sync failed"
+                    );
+                }
+            } else {
+                let _ = write_kept(tx, person_id, &before_kept);
+                return Err(error);
+            }
+        }
+    } else if let Err(error) = tx.save_voiceprints(&vps) {
+        let already_deleted = lib.load_voiceprints(person_id).is_ok_and(|saved| {
+            saved.person_id == *person_id && !saved.embeddings.iter().any(|e| e.id == removed.id)
+        });
+        if already_deleted {
+            if let Err(sync_err) = fsutil::sync_dir(&lib.person_dir(person_id)) {
+                tracing::warn!(
+                    person = %person_id,
+                    sample = %removed.id,
+                    error = %sync_err,
+                    "voiceprints replacement succeeded but directory sync failed"
+                );
+            }
+        } else {
             return Err(error);
         }
-    } else {
-        tx.save_voiceprints(&vps)?;
     }
     Ok(RemoveSampleOutcome {
         person_id: person_id.clone(),

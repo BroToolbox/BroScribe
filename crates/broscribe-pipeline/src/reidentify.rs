@@ -93,6 +93,7 @@ pub fn run(
         evidence: None,
         meetings: None,
         tried_deferred: HashSet::new(),
+        checked_pending_unconfirms: false,
         changed: Vec::new(),
         publications: Vec::new(),
     };
@@ -143,6 +144,9 @@ struct Run<'l> {
     meetings: Option<reresolve::Meetings<'l>>,
     /// Deferred meetings this run already retried (or deferred).
     tried_deferred: HashSet<MeetingId>,
+    /// Pending unconfirms are drained at most once per run so a persistently
+    /// failing marker never stalls the sweep.
+    checked_pending_unconfirms: bool,
     changed: Vec<MeetingId>,
     publications: Vec<TranscriptRevision>,
 }
@@ -151,6 +155,20 @@ impl Run<'_> {
     /// One short write: reads the job's input, does one thing and saves it.
     fn step(&mut self, tx: &mut WriteTx<'_>, lease: &LeaseHandle, data_dir: &Path) -> Result<Step> {
         let lib = tx.library().clone();
+        // 1a. Drain pending unconfirm cleanups once per run BEFORE reading the
+        // job input so any refreshed learning generation, source meeting, or
+        // source publication is visible to this step, and a persistently
+        // failing marker can never hot-loop or starve the sweep.
+        if !self.checked_pending_unconfirms {
+            self.checked_pending_unconfirms = true;
+            if broscribe_core::ops::has_pending_unconfirms(&lib) {
+                let mut index = Index::open(tx.root())?;
+                let drained = broscribe_core::ops::finish_pending_unconfirms(tx, &mut index)?;
+                self.evidence = None;
+                self.changed.extend(drained.meetings);
+                self.publications.extend(drained.publications);
+            }
+        }
         let job = Queue::open(tx.root())?.get(lease.id())?;
         let mut input = ReidentifyInput::of(&job).ok_or_else(|| {
             Error::InvalidInput(format!("job {} has an invalid reidentify input", job.id))
@@ -166,21 +184,9 @@ impl Run<'_> {
             .as_ref()
             .map_or(input.processed, |p| p.generation);
 
-        // 1. Interrupted publications and pending unconfirm cleanups, before
-        // anything may end the job: their changes may already be in
-        // `meeting.json`, and a model switch makes further work moot, never
-        // the repair of what was written.
-        if broscribe_core::ops::has_pending_unconfirms(&lib) {
-            let mut index = Index::open(tx.root())?;
-            let drained = broscribe_core::ops::finish_pending_unconfirms(tx, &mut index)?;
-            if !drained.is_empty() {
-                self.evidence = None;
-                for revision in drained {
-                    self.changed.push(revision.meeting().clone());
-                    self.publications.push(revision);
-                }
-            }
-        }
+        // 1b. An interrupted publication, before anything may end the job:
+        // its changes may already be in `meeting.json`, and a model switch
+        // makes further work moot, never the repair of what was written.
         if let Some(mut flight) = input.in_flight.take() {
             if flight.search_confirmation.as_deref() != Some(&search_confirmation) {
                 // A request made since the interrupted publication can

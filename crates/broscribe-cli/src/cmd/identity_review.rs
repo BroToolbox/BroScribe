@@ -472,20 +472,14 @@ fn session_command(
                     fence,
                     revision,
                 } => {
-                    ops::check_unconfirm_request(
-                        tx.library(),
-                        &meeting,
-                        speaker,
-                        person.as_deref(),
-                        fence.as_ref(),
-                        revision.as_deref(),
-                    )?;
-                    let outcome = ops::unconfirm_speaker(
+                    let outcome = ops::unconfirm_speaker_checked(
                         tx,
                         index,
                         &meeting,
                         speaker,
                         person.as_deref(),
+                        fence.as_ref(),
+                        revision.as_deref(),
                         model,
                         thresholds.as_ref(),
                     )?;

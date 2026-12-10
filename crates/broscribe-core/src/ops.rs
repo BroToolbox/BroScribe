@@ -1847,6 +1847,18 @@ struct PendingUnconfirm {
     original_fence: SpeakerFence,
     original_revisions: BTreeMap<SpeakerId, String>,
     separated: Vec<Separation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<TranscriptRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_confirmation: Option<String>,
+}
+
+/// Meetings and retention-approved publications repaired by
+/// [`finish_pending_unconfirms`].
+#[derive(Clone, Debug, Default)]
+pub struct DrainedUnconfirms {
+    pub meetings: Vec<MeetingId>,
+    pub publications: Vec<TranscriptRevision>,
 }
 
 fn pending_unconfirm_path(lib: &Library) -> PathBuf {
@@ -2138,7 +2150,7 @@ fn resume_pending_unconfirm(
     pending_map: &mut BTreeMap<String, PendingUnconfirm>,
     pending_key: &str,
     resave_meeting: bool,
-) -> Result<(usize, TranscriptRevision, LearningRequest)> {
+) -> Result<(usize, Option<TranscriptRevision>, LearningRequest)> {
     let lib = tx.library().clone();
     let previous = &pending.previous_person_id;
     let previous_active = lib.person_dir(previous).join(paths::PERSON_MD).is_file();
@@ -2177,17 +2189,37 @@ fn resume_pending_unconfirm(
         .unwrap_or_default();
     let staged_weak = stage_weak_samples_with_base(&lib, meeting, &changes, &base_overrides)?;
     let revision = TranscriptRevision::capture(meeting)?;
-    let recheck_model = pending.model.as_str();
-    let learning = learning::request_for_publication(tx, recheck_model, &revision)?;
-    dropped_models.remove(recheck_model);
-    if !dropped_models.is_empty() {
-        learning::request_all(tx, dropped_models)?;
-    }
+    // Authorize retention and carry Search approval only when the canonical
+    // meeting still matches the original unconfirm publication (matching
+    // `reresolve::repair_publication`). Otherwise force local-only Search
+    // recovery (`""`) and withhold retention so recovery never approves a later
+    // edit or sends windows to a newly enabled remote Search provider.
+    let target = pending
+        .publication
+        .as_ref()
+        .and_then(TranscriptRevision::retention_target);
+    let matches_original = match (&pending.publication, &target) {
+        (_, Some(target)) => target.matches(meeting)?,
+        (Some(published), None) => published.matches(meeting)?,
+        (None, None) => false,
+    };
+    let retained_publication = target
+        .filter(|_| matches_original)
+        .map(|target| target.revision().clone());
+    let approval = pending
+        .search_confirmation
+        .as_deref()
+        .filter(|_| matches_original)
+        .unwrap_or_default();
+
+    // Perform all fallible meeting/index/profile writes BEFORE refreshing
+    // learning requests so a persistently failing write cannot repeatedly bump
+    // the background `reidentify` generation.
     if resave_meeting {
         tx.save_meeting(meeting)?;
     }
     if !pending.separated.is_empty() {
-        crate::queue::request_vectors_for_publication(tx, &revision, None)?;
+        crate::queue::request_vectors_for_publication(tx, &revision, Some(approval))?;
     }
     let samples_removed = finish_unconfirm_cleanup(
         tx,
@@ -2199,11 +2231,27 @@ fn resume_pending_unconfirm(
         pending_map,
         pending_key,
     )?;
-    Ok((samples_removed, revision, learning))
+
+    let saved_search = tx.learning_search_confirmation.clone();
+    tx.learning_search_confirmation = Some(approval.to_owned());
+    let recheck_model = pending.model.as_str();
+    let learning_res = (|| -> Result<LearningRequest> {
+        let learning = learning::request_for_publication(tx, recheck_model, &revision)?;
+        dropped_models.remove(recheck_model);
+        if !dropped_models.is_empty() {
+            learning::request_all(tx, dropped_models)?;
+        }
+        Ok(learning)
+    })();
+    tx.learning_search_confirmation = saved_search;
+    let learning = learning_res?;
+    Ok((samples_removed, retained_publication, learning))
 }
 
 /// Applies profile-only cleanup for a published unconfirm whose meeting was
 /// later deleted or reanalysed into a new speaker namespace before drain ran.
+/// Checks each sample's source `(meeting_id, speaker_namespace)` so a newer
+/// confirmation that reused a deterministic voiceprint ID is never deleted.
 fn cleanup_orphaned_pending_samples(
     tx: &mut WriteTx<'_>,
     pending: &PendingUnconfirm,
@@ -2218,15 +2266,26 @@ fn cleanup_orphaned_pending_samples(
     let mut vps = lib.load_voiceprints(previous)?;
     validate_voiceprints_owner(previous, &vps)?;
     let before_len = vps.embeddings.len();
-    let mut dropped_models = pending.dropped_models.clone();
+    let mut dropped_models = BTreeSet::new();
     vps.embeddings.retain(|e| {
-        let drop_it = pending.removed_sample_ids.contains(&e.id);
-        if drop_it {
+        let is_original_orphan = pending.removed_sample_ids.contains(&e.id)
+            && e.source.meeting_id.as_ref() == Some(&pending.meeting_id)
+            && e.source.speaker_namespace == pending.speaker_namespace;
+        if is_original_orphan {
             dropped_models.insert(e.model.clone());
         }
-        !drop_it
+        !is_original_orphan
     });
     let samples_changed = vps.embeddings.len() != before_len;
+    // Preserve kept-sample entries for any sample ID still present in `vps`
+    // (for example a replacement sample upserted under a new namespace).
+    let surviving_ids: BTreeSet<&str> = vps.embeddings.iter().map(|e| e.id.as_str()).collect();
+    let stale_kept_ids: BTreeSet<String> = pending
+        .removed_sample_ids
+        .iter()
+        .filter(|id| !surviving_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
     let speaker_prefixes: Vec<String> = if clear_speaker_prefixes {
         pending
             .affected_speakers
@@ -2240,18 +2299,18 @@ fn cleanup_orphaned_pending_samples(
         let before = kept.len();
         kept.retain(|k, _| {
             !speaker_prefixes.iter().any(|p| k.starts_with(p))
-                && !identity_checks::sample_key_matches(k, &pending.removed_sample_ids)
+                && !identity_checks::sample_key_matches(k, &stale_kept_ids)
         });
         (kept.len() != before).then_some(kept)
     });
-    if !dropped_models.is_empty() && (samples_changed || updated_kept.is_some()) {
-        learning::request_all(tx, dropped_models)?;
-    }
     if let Some(kept) = updated_kept {
         identity_checks::write_kept(tx, previous, &kept)?;
     }
     if samples_changed {
         tx.save_voiceprints(&vps)?;
+        if !dropped_models.is_empty() {
+            learning::request_all(tx, dropped_models)?;
+        }
     }
     Ok(())
 }
@@ -2288,10 +2347,10 @@ fn drain_pending_unconfirms(
     index: &mut Index,
     filter: PendingDrainFilter<'_>,
     strict: bool,
-) -> Result<Vec<TranscriptRevision>> {
+) -> Result<DrainedUnconfirms> {
     let lib = tx.library().clone();
     if !has_pending_unconfirms(&lib) {
-        return Ok(Vec::new());
+        return Ok(DrainedUnconfirms::default());
     }
     let mut pending_map = match read_pending_unconfirms_strict(&lib) {
         Ok(map) => map,
@@ -2302,7 +2361,7 @@ fn drain_pending_unconfirms(
                 "clearing malformed pending unconfirm journal"
             );
             let _ = write_pending_unconfirms(tx, &BTreeMap::new());
-            return Ok(Vec::new());
+            return Ok(DrainedUnconfirms::default());
         }
         Err(error) => {
             if strict {
@@ -2313,7 +2372,7 @@ fn drain_pending_unconfirms(
                 error = %error,
                 "preserving pending unconfirm journal after read error"
             );
-            return Ok(Vec::new());
+            return Ok(DrainedUnconfirms::default());
         }
     };
     let keys: Vec<String> = pending_map
@@ -2322,16 +2381,16 @@ fn drain_pending_unconfirms(
         .map(|(k, _)| k.clone())
         .collect();
     if keys.is_empty() {
-        return Ok(Vec::new());
+        return Ok(DrainedUnconfirms::default());
     }
     let saved_edit = tx.review_edit.take();
-    let result = (|| -> Result<Vec<TranscriptRevision>> {
-        let mut drained = Vec::new();
+    let result = (|| -> Result<DrainedUnconfirms> {
+        let mut drained = DrainedUnconfirms::default();
         for key in keys {
             let Some(pending) = pending_map.get(&key).cloned() else {
                 continue;
             };
-            let entry_result: Result<Option<TranscriptRevision>> = (|| {
+            let entry_result: Result<Option<(MeetingId, Option<TranscriptRevision>)>> = (|| {
                 let meeting = match lib.load_meeting(&pending.meeting_id) {
                     Ok(meeting) => meeting,
                     Err(Error::NotFound(_)) => {
@@ -2377,7 +2436,7 @@ fn drain_pending_unconfirms(
                 let speaker_confirmed_elsewhere = meeting
                     .speaker(pending.speaker_id)
                     .is_some_and(|speaker| speaker.assignment == Assignment::Confirmed);
-                let (_, revision, _) = resume_pending_unconfirm(
+                let (_, retained, _) = resume_pending_unconfirm(
                     tx,
                     index,
                     &meeting,
@@ -2386,10 +2445,16 @@ fn drain_pending_unconfirms(
                     &key,
                     !speaker_confirmed_elsewhere,
                 )?;
-                Ok(Some(revision))
-            })();
+                Ok(Some((meeting.id.clone(), retained)))
+            })(
+            );
             match entry_result {
-                Ok(Some(revision)) => drained.push(revision),
+                Ok(Some((meeting_id, retained))) => {
+                    drained.meetings.push(meeting_id);
+                    if let Some(revision) = retained {
+                        drained.publications.push(revision);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     if strict {
@@ -2414,11 +2479,11 @@ fn drain_pending_unconfirms(
 /// Finishes any interrupted unconfirm cleanups recorded in
 /// `people/.unconfirm-pending.json` (best-effort per marker so one damaged
 /// meeting or profile never stalls background `reidentify` for the rest of the
-/// library). Returns the published revisions repaired.
+/// library). Returns repaired meeting IDs and retention-approved publications.
 pub fn finish_pending_unconfirms(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
-) -> Result<Vec<TranscriptRevision>> {
+) -> Result<DrainedUnconfirms> {
     drain_pending_unconfirms(tx, index, PendingDrainFilter::All, false)
 }
 
@@ -2426,7 +2491,7 @@ fn finish_pending_unconfirms_for_meeting(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     meeting_id: &MeetingId,
-) -> Result<Vec<TranscriptRevision>> {
+) -> Result<DrainedUnconfirms> {
     drain_pending_unconfirms(tx, index, PendingDrainFilter::Meeting(meeting_id), false)
 }
 
@@ -2434,7 +2499,7 @@ pub(super) fn finish_pending_unconfirms_for_people(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
     people: &[&PersonId],
-) -> Result<Vec<TranscriptRevision>> {
+) -> Result<DrainedUnconfirms> {
     drain_pending_unconfirms(tx, index, PendingDrainFilter::People(people), true)
 }
 
@@ -2541,6 +2606,43 @@ pub fn check_unconfirm_request(
     )))
 }
 
+/// Validates `fence`, `revision` and `expected_person` under the writer lock
+/// and then runs [`unconfirm_speaker`], ensuring a fenced retry resumes the
+/// exact pending marker that passed validation even when multiple markers
+/// coexist for the same speaker and `expected_person` is omitted.
+#[allow(clippy::too_many_arguments)]
+pub fn unconfirm_speaker_checked(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: Option<&str>,
+    fence: Option<&SpeakerFence>,
+    revision: Option<&str>,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<UnconfirmOutcome> {
+    check_unconfirm_request(
+        tx.library(),
+        meeting_id,
+        speaker_id,
+        expected_person,
+        fence,
+        revision,
+    )?;
+    unconfirm_speaker_inner(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        expected_person,
+        fence,
+        revision,
+        model,
+        thresholds,
+    )
+}
+
 /// Removes a confirmed speaker assignment ("not this person"), remembers the
 /// previous person as rejected for that speaker, drops that speaker's learned
 /// samples (confirmed and weak, every model) and any kept-check record from
@@ -2559,6 +2661,31 @@ pub fn unconfirm_speaker(
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     expected_person: Option<&str>,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+) -> Result<UnconfirmOutcome> {
+    unconfirm_speaker_inner(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        expected_person,
+        None,
+        None,
+        model,
+        thresholds,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unconfirm_speaker_inner(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: Option<&str>,
+    fence: Option<&SpeakerFence>,
+    revision: Option<&str>,
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<UnconfirmOutcome> {
@@ -2610,8 +2737,8 @@ pub fn unconfirm_speaker(
                 &meeting,
                 requested,
                 expected_pid.as_ref(),
-                None,
-                None,
+                fence,
+                revision,
             ) else {
                 return Err(Error::InvalidInput(format!(
                     "{meeting_id} {speaker_id} is not confirmed"
@@ -2629,7 +2756,7 @@ pub fn unconfirm_speaker(
             if let Some(edit) = &mut tx.review_edit {
                 edit.incomplete_baseline = true;
             }
-            let (samples_removed, revision, learning) = resume_pending_unconfirm(
+            let (samples_removed, retained, learning) = resume_pending_unconfirm(
                 tx,
                 index,
                 &meeting,
@@ -2644,7 +2771,9 @@ pub fn unconfirm_speaker(
                     .ok_or_else(|| speaker_not_found(meeting_id, pending.speaker_id))?,
             );
             return Ok(UnconfirmOutcome {
-                retention: revision.retention_target(),
+                retention: retained
+                    .as_ref()
+                    .and_then(TranscriptRevision::retention_target),
                 previous_person_id: pending.previous_person_id,
                 speaker_id: pending.speaker_id,
                 redirected_from: (pending.speaker_id != requested).then_some(requested),
@@ -2818,6 +2947,8 @@ pub fn unconfirm_speaker(
             original_fence,
             original_revisions,
             separated: separated.clone(),
+            publication: Some(revision.clone()),
+            search_confirmation: tx.learning_search_confirmation.clone(),
         },
     );
     write_pending_unconfirms(tx, &pending_map)?;
@@ -4800,23 +4931,28 @@ fn drop_meeting_samples(
 }
 
 /// Deterministic weak-sample ID for `speaker` only when no other speaker in
-/// `meeting` shares the exact same time span (two speakers on different tracks
-/// can coincide, so an ID-less legacy auto sample cannot be attributed safely
-/// by span alone when another speaker has the same span).
+/// `meeting` produces the exact same `weak_sample` ID (two speakers on
+/// different tracks can share centroid ranges or millisecond-rounded spans,
+/// making an ID-less legacy auto sample ambiguous).
 fn unique_weak_sample_id(
     meeting: &Meeting,
     speaker: SpeakerId,
     person: &PersonId,
 ) -> Result<Option<String>> {
-    let span = speaker_span(meeting, speaker);
-    let ambiguous = meeting
-        .speakers
-        .iter()
-        .any(|s| s.id != speaker && speaker_span(meeting, s.id) == span);
-    if ambiguous {
+    let Some(target) = weak_sample(meeting, speaker, person)? else {
         return Ok(None);
+    };
+    for other in &meeting.speakers {
+        if other.id == speaker {
+            continue;
+        }
+        if weak_sample(meeting, other.id, person)?
+            .is_some_and(|other_sample| other_sample.id == target.id)
+        {
+            return Ok(None);
+        }
     }
-    Ok(weak_sample(meeting, speaker, person)?.map(|v| v.id))
+    Ok(Some(target.id))
 }
 
 fn drop_meeting_samples_detailed(

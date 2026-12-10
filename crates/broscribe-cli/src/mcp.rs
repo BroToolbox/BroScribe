@@ -2359,20 +2359,14 @@ impl Server {
                     &lib,
                     || cancel.check(),
                     |tx, index| {
-                        ops::check_unconfirm_request(
-                            tx.library(),
-                            &meeting,
-                            speaker,
-                            p.person.as_deref(),
-                            fence.as_ref(),
-                            p.revision.as_deref(),
-                        )?;
-                        ops::unconfirm_speaker(
+                        ops::unconfirm_speaker_checked(
                             tx,
                             index,
                             &meeting,
                             speaker,
                             p.person.as_deref(),
+                            fence.as_ref(),
+                            p.revision.as_deref(),
                             model,
                             config.thresholds(model).as_ref(),
                         )

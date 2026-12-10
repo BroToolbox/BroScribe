@@ -6169,7 +6169,8 @@ fn pending_unconfirm_io_error_preserves_journal_instead_of_erasing_it() {
 
     // Best-effort global drain also preserves the journal instead of unlinking it.
     let drained = with_index(&lib, finish_pending_unconfirms).unwrap();
-    assert!(drained.is_empty());
+    assert!(drained.meetings.is_empty());
+    assert!(drained.publications.is_empty());
     assert!(
         pending_path.exists(),
         "I/O read error must never unlink a valid pending unconfirm journal"
@@ -6278,10 +6279,9 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
     .unwrap();
 
     // 3. Global drain isolates Cai's failure (keeps MB/S1/Cai marker), finishes
-    // MA cleanly, and queues a revision-bound refresh-vectors job for MA!
+    // MA cleanly, and queues a local-only revision-bound refresh-vectors job for MA!
     let drained = with_index(&lib, finish_pending_unconfirms).unwrap();
-    assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].meeting(), &mid(MA));
+    assert_eq!(drained.meetings, vec![mid(MA)]);
     assert!(
         lib.load_voiceprints(&ana)
             .unwrap()
@@ -6293,11 +6293,14 @@ fn unconfirm_auto_drain_queues_vector_refresh_for_separated_members_and_isolates
         .unwrap()
         .list(crate::queue::VECTORS_KIND)
         .unwrap();
-    assert!(
-        vector_jobs
-            .iter()
-            .any(|job| job.input["meeting_id"] == mid(MA).as_str()),
-        "auto-drain of separated unconfirm must queue refresh-vectors for MA: {vector_jobs:?}"
+    let ma_vec_job = vector_jobs
+        .iter()
+        .find(|job| job.input["meeting_id"] == mid(MA).as_str())
+        .expect("auto-drain of separated unconfirm must queue refresh-vectors for MA");
+    assert_eq!(
+        ma_vec_job.input["search_confirmation"],
+        serde_json::json!(""),
+        "recovered vector refresh without recorded Search approval must stay strictly local-only"
     );
     assert!(
         has_pending_unconfirms(&lib),
@@ -6557,5 +6560,407 @@ fn pending_unconfirm_cleans_orphaned_samples_when_meeting_deleted_or_reanalysed(
     assert!(
         lib.load_voiceprints(&ana).unwrap().embeddings.is_empty(),
         "orphaned samples from deleted/reanalysed meetings must still be removed"
+    );
+}
+
+#[test]
+fn unconfirm_drain_withholds_retention_when_speaker_was_edited_after_interruption() {
+    let ana = pid(ANA);
+    let bia = pid(BIA);
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(ana.clone(), "Ana Example"), vec![]),
+            (Person::new(bia.clone(), "Bia Example"), vec![]),
+        ],
+        vec![meeting(MA, 2, vec![spk(1, Some(basis(1)))])],
+    );
+    with_index(&lib, |tx, index| {
+        name_speaker(tx, index, &mid(MA), sid(1), ANA, vec![], MODEL)
+    })
+    .unwrap();
+
+    super::AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(|| {
+            Err(Error::Internal("interrupted after meeting save".into()))
+        }));
+    });
+    let _ = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap_err();
+    assert!(has_pending_unconfirms(&lib));
+
+    // Simulate a subsequent edit confirming MA/S1 as Bia on disk before drain runs.
+    let mut edited = lib.load_meeting(&mid(MA)).unwrap();
+    let sp = edited.speaker_mut(sid(1)).unwrap();
+    sp.assignment = Assignment::Confirmed;
+    sp.person_id = Some(bia.clone());
+    lib.write(|tx| tx.save_meeting(&edited)).unwrap();
+
+    // Drain finishes Ana's profile cleanup, but MUST NOT emit a retention
+    // publication authorizing deletion for the later Bia confirmation.
+    let drained = with_index(&lib, finish_pending_unconfirms).unwrap();
+    assert_eq!(drained.meetings, vec![mid(MA)]);
+    assert!(
+        drained.publications.is_empty(),
+        "recovery must withhold retention once canonical speaker assignments diverged: {:?}",
+        drained.publications
+    );
+    assert!(lib.load_voiceprints(&ana).unwrap().embeddings.is_empty());
+    assert!(!has_pending_unconfirms(&lib));
+}
+
+#[test]
+fn remove_voice_sample_survives_post_rename_dir_sync_failure_with_undo() {
+    let ana = pid(ANA);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![],
+    );
+    let mk = |id: &str, sha: &str, v: &[f32]| Voiceprint {
+        id: id.into(),
+        model: MODEL.into(),
+        dim: v.len(),
+        vector_b64: schema::encode_vector(v),
+        source: VoiceprintSource {
+            kind: VoiceprintKind::Enrollment,
+            meeting_id: None,
+            sha256: Some(sha.repeat(32)),
+            start: 0.0,
+            end: 4.0,
+            ranges: Vec::new(),
+            speaker_id: None,
+            speaker_namespace: String::new(),
+            line: None,
+        },
+        device: None,
+        strength: Strength::Confirmed,
+        created_at: schema::now(),
+    };
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &ana,
+            vec![
+                mk("vp-sync-out", "a1", &basis(1)),
+                mk("vp-sync-r1", "a2", &basis(0)),
+                mk("vp-sync-r2", "a3", &basis(0)),
+                mk("vp-sync-r3", "a4", &basis(0)),
+            ],
+        )
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let outlier = identity_checks(&lib, Some(&ana), &config)
+        .unwrap()
+        .sample_outliers
+        .into_iter()
+        .find(|s| s.sample_id == "vp-sync-out")
+        .unwrap();
+    lib.write(|tx| keep_sample_outlier(tx, &outlier.decision(), &config))
+        .unwrap();
+    let kept_path = lib.person_dir(&ana).join("identity-checks.json");
+    assert!(kept_path.exists());
+
+    // Inject a post-rename directory sync error on `voiceprints.json`.
+    crate::fsutil::FAIL_DIR_SYNC_FOR.set(Some(crate::paths::VOICEPRINTS_JSON));
+    let (outcome, edit) = with_index(&lib, |tx, index| {
+        record_review_edit(tx, index, MODEL, |tx, _| {
+            remove_voice_sample(tx, &ana, "vp-sync-out")
+        })
+    })
+    .unwrap();
+    assert_eq!(outcome.sample_id, "vp-sync-out");
+    assert!(
+        !kept_path.exists(),
+        "kept record must stay cleared once deletion is visible"
+    );
+    assert!(
+        !lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == "vp-sync-out")
+    );
+
+    // Session Undo still restores BOTH the sample and its kept entry, and Redo removes both.
+    let mut edit = edit.expect("post-rename sync error must still yield a working Undo receipt");
+    edit.replay(&lib, false).unwrap();
+    assert!(
+        lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == "vp-sync-out")
+    );
+    assert!(kept_path.exists());
+    edit.replay(&lib, true).unwrap();
+    assert!(!kept_path.exists());
+    assert!(
+        !lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == "vp-sync-out")
+    );
+}
+
+#[test]
+fn unconfirm_checked_resumes_exact_marker_selected_by_fence_and_revision_without_person() {
+    let ana = pid(ANA);
+    let bia = pid(BIA);
+    let cai = pid(CAI);
+    let (_tmp, lib) = setup(
+        vec![
+            (Person::new(ana.clone(), "Ana Example"), vec![]),
+            (Person::new(bia.clone(), "Bia Example"), vec![]),
+            (Person::new(cai.clone(), "Cai Example"), vec![]),
+        ],
+        vec![meeting(MA, 2, vec![spk(1, Some(basis(1)))])],
+    );
+    with_index(&lib, |tx, index| {
+        name_speaker(tx, index, &mid(MA), sid(1), ANA, vec![], MODEL)
+    })
+    .unwrap();
+
+    // 1. Interrupted unconfirm of Ana leaves marker MA/S1/Ana, then corrupt Ana's
+    // owner so MA/S1/Ana stays preserved on disk.
+    super::AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(|| {
+            Err(Error::Internal("interrupted ana unconfirm".into()))
+        }));
+    });
+    let _ = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap_err();
+    let mut bad_ana = lib.load_voiceprints(&ana).unwrap();
+    bad_ana.person_id = cai.clone();
+    fsutil::write_json_atomic(
+        &lib.person_dir(&ana).join(crate::paths::VOICEPRINTS_JSON),
+        &bad_ana,
+    )
+    .unwrap();
+
+    // 2. Confirm MA/S1 as Bia, capture Bia's exact fence + revision, then interrupt
+    // unconfirm of Bia so BOTH MA/S1/Ana (broken) and MA/S1/Bia (healthy) coexist.
+    with_index(&lib, |tx, index| {
+        name_speaker(tx, index, &mid(MA), sid(1), BIA, vec![], MODEL)
+    })
+    .unwrap();
+    let before_bia = lib.load_meeting(&mid(MA)).unwrap();
+    let bia_fence = SpeakerFence::of(&before_bia);
+    let bia_rev = speaker_revision(&before_bia, before_bia.speaker(sid(1)).unwrap());
+
+    super::AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(|| {
+            Err(Error::Internal("interrupted bia unconfirm".into()))
+        }));
+    });
+    let _ = with_index(&lib, |tx, index| {
+        unconfirm_speaker_checked(
+            tx,
+            index,
+            &mid(MA),
+            sid(1),
+            None,
+            Some(&bia_fence),
+            Some(&bia_rev),
+            MODEL,
+            None,
+        )
+    })
+    .unwrap_err();
+
+    // 3. Fenced retry WITHOUT `person` MUST resume Bia's healthy marker (not Ana's
+    // broken alphabetically-earlier marker!).
+    let resumed = with_index(&lib, |tx, index| {
+        unconfirm_speaker_checked(
+            tx,
+            index,
+            &mid(MA),
+            sid(1),
+            None,
+            Some(&bia_fence),
+            Some(&bia_rev),
+            MODEL,
+            None,
+        )
+    })
+    .unwrap();
+    assert_eq!(resumed.previous_person_id, bia);
+    assert_eq!(resumed.samples_removed, 1);
+    assert!(lib.load_voiceprints(&bia).unwrap().embeddings.is_empty());
+    assert!(
+        has_pending_unconfirms(&lib),
+        "Ana's unrelated broken marker must remain untouched"
+    );
+}
+
+#[test]
+fn orphan_cleanup_preserves_replacement_sample_and_kept_decision_in_new_namespace() {
+    let ana = pid(ANA);
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![
+            meeting(MA, 2, vec![spk(1, Some(basis(1)))]),
+            meeting(MB, 3, vec![spk(1, Some(basis(0)))]),
+            meeting(MC, 4, vec![spk(1, Some(basis(0)))]),
+            meeting(MD, 5, vec![spk(1, Some(basis(0)))]),
+        ],
+    );
+    for id in [MA, MB, MC, MD] {
+        with_index(&lib, |tx, index| {
+            name_speaker(tx, index, &mid(id), sid(1), ANA, vec![], MODEL)
+        })
+        .unwrap();
+    }
+
+    // Interrupt unconfirm of Ana on MA (in original namespace).
+    super::AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(|| {
+            Err(Error::Internal("interrupted after meeting save".into()))
+        }));
+    });
+    let _ = with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap_err();
+
+    // Reanalyse MA into a new speaker namespace AND upsert a fresh confirmation
+    // sample under the exact same deterministic voiceprint ID + keep it as an outlier.
+    let mut ma = lib.load_meeting(&mid(MA)).unwrap();
+    ma.speaker_namespace = "reanalysed-ns-2".into();
+    let replacement_id = lib
+        .load_voiceprints(&ana)
+        .unwrap()
+        .embeddings
+        .iter()
+        .find(|e| e.source.meeting_id.as_ref() == Some(&mid(MA)))
+        .unwrap()
+        .id
+        .clone();
+    lib.write(|tx| {
+        tx.save_meeting(&ma)?;
+        let mut vps = tx.library().load_voiceprints(&ana)?;
+        for e in &mut vps.embeddings {
+            if e.id == replacement_id {
+                e.source.speaker_namespace = "reanalysed-ns-2".into();
+            }
+        }
+        tx.save_voiceprints(&vps)
+    })
+    .unwrap();
+    let mut config = Config::default();
+    config.profile.speaker_embedding = MODEL.into();
+    let outlier = identity_checks(&lib, Some(&ana), &config)
+        .unwrap()
+        .sample_outliers
+        .into_iter()
+        .find(|s| s.sample_id == replacement_id)
+        .expect("replacement sample still surfaces as outlier");
+    lib.write(|tx| keep_sample_outlier(tx, &outlier.decision(), &config))
+        .unwrap();
+    let kept_path = lib.person_dir(&ana).join("identity-checks.json");
+    assert!(kept_path.exists());
+
+    // Draining the stale old-namespace marker must NOT delete the replacement
+    // sample or clear its kept decision!
+    with_index(&lib, finish_pending_unconfirms).unwrap();
+    assert!(!has_pending_unconfirms(&lib));
+    assert!(
+        lib.load_voiceprints(&ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == replacement_id && e.source.speaker_namespace == "reanalysed-ns-2"),
+        "orphan cleanup must preserve replacement sample in the newer namespace"
+    );
+    assert!(
+        kept_path.exists(),
+        "orphan cleanup must preserve kept-sample decision for the surviving replacement sample"
+    );
+}
+
+#[test]
+fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_distinct_spans() {
+    let ana = pid(ANA);
+    let mut m = meeting(MA, 2, vec![spk(1, Some(basis(1))), spk(2, Some(basis(2)))]);
+    m.speakers[0].track = "t0".into();
+    m.speakers[0].assignment = Assignment::Confirmed;
+    m.speakers[0].person_id = Some(ana.clone());
+    m.speakers[0].centroid.as_mut().unwrap().ranges = vec![[1.0, 3.0]];
+    m.speakers[1].track = "t1".into();
+    m.speakers[1].assignment = Assignment::Auto;
+    m.speakers[1].person_id = Some(ana.clone());
+    m.speakers[1].centroid.as_mut().unwrap().ranges = vec![[1.0, 3.0]];
+    // Distinct transcript segment spans, yet identical centroid ranges -> same weak_sample ID!
+    m.segments = vec![
+        Segment {
+            id: 1,
+            track: "t0".into(),
+            speaker: Some(sid(1)),
+            start: 0.0,
+            end: 4.0,
+            text: "Mic span 0..4".into(),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        },
+        Segment {
+            id: 2,
+            track: "t1".into(),
+            speaker: Some(sid(2)),
+            start: 1.0,
+            end: 5.0,
+            text: "Sys span 1..5".into(),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        },
+    ];
+    let (_tmp, lib) = setup(
+        vec![(Person::new(ana.clone(), "Ana Example"), vec![])],
+        vec![m],
+    );
+    let loaded = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(
+        weak_sample(&loaded, sid(1), &ana).unwrap().unwrap().id,
+        weak_sample(&loaded, sid(2), &ana).unwrap().unwrap().id
+    );
+    let explicit_s1 = {
+        let mut p = new_voiceprint(
+            &ana,
+            MODEL,
+            &loaded,
+            &basis(1),
+            0.0,
+            4.0,
+            VoiceprintKind::Confirmation,
+            Strength::Confirmed,
+        );
+        p.source.set_speaker(&loaded, sid(1));
+        p
+    };
+    let mut colliding_auto = weak_sample(&loaded, sid(2), &ana).unwrap().unwrap();
+    colliding_auto.source.speaker_id = None;
+    let colliding_id = colliding_auto.id.clone();
+    lib.write(|tx| tx.upsert_voiceprints(&ana, vec![explicit_s1.clone(), colliding_auto]))
+        .unwrap();
+
+    with_index(&lib, |tx, index| {
+        unconfirm_speaker(tx, index, &mid(MA), sid(1), Some(ANA), MODEL, None)
+    })
+    .unwrap();
+
+    let remaining: Vec<String> = lib
+        .load_voiceprints(&ana)
+        .unwrap()
+        .embeddings
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert!(!remaining.contains(&explicit_s1.id));
+    assert!(
+        remaining.contains(&colliding_id),
+        "legacy auto sample whose weak_sample ID collides via centroid ranges must be preserved: {remaining:?}"
     );
 }

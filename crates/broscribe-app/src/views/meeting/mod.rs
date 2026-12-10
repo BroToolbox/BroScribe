@@ -1464,20 +1464,14 @@ pub(crate) fn unconfirm_with_history(
 )> {
     let ((outcome, publication), edit) = ops::with_index(lib, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
-            ops::check_unconfirm_request(
-                tx.library(),
-                meeting_id,
-                speaker_id,
-                Some(expected_person.as_str()),
-                Some(fence),
-                None,
-            )?;
-            let outcome = ops::unconfirm_speaker(
+            let outcome = ops::unconfirm_speaker_checked(
                 tx,
                 index,
                 meeting_id,
                 speaker_id,
                 Some(expected_person.as_str()),
+                Some(fence),
+                None,
                 model,
                 thresholds,
             )?;
