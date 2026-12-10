@@ -7395,6 +7395,74 @@ mod tests {
     }
 
     #[gpui::test]
+    fn who_spoke_plays_only_proposals_with_a_known_voice_sample(cx: &mut TestAppContext) {
+        use crate::ui::a11y_tree::draw_and_read;
+        use broscribe_core::schema::Suggestion;
+        use broscribe_platform::fakes::FakeAudioPlayer;
+        use gpui::VisualTestContext;
+
+        let (window, app, lib, s, dir) = open_edited(cx, |meeting, s| {
+            let speaker = meeting.speaker_mut(sid(3)).unwrap();
+            speaker.assignment = Assignment::Suggested;
+            speaker.suggestion = Some(Suggestion {
+                person_id: s.ana.clone(),
+                score: 0.7,
+            });
+        });
+        fixtures::enroll_replayable(&lib, &s.jose, &fixtures::voice(1.0));
+        fixtures::enroll(&lib, &s.ana, &fixtures::voice(0.6));
+        let data = load_meeting_data(&lib, &s.meeting, dir.path()).unwrap();
+        assert_eq!(data.reference_voices.keys().collect::<Vec<_>>(), [&s.jose]);
+        let clip = &data.reference_voices[&s.jose];
+        assert!(
+            matches!(&clip.source, ops::ClipSource::Enrollment { person_id, .. } if person_id == &s.jose)
+        );
+        assert_eq!((clip.start_s, clip.end_s), (1.0, 2.0));
+
+        app.update(cx, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        speakers_tab(&window, cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1040.), px(900.)));
+        let play = "speaker-reference-voice-2";
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find(play)),
+            (
+                "Button",
+                "Play a saved sample of José Pereira's known voice"
+            )
+        );
+        tree.find("speaker-accept-3");
+        assert!(tree.all("speaker-reference-voice-3").is_empty());
+
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, cx),
+            PlayerState::Playing { position_s: 1.0 }
+        );
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find(play)),
+            ("Button", "Stop José Pereira's known voice")
+        );
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx)
+            })
+            .unwrap();
+        app.update(cx, |state, _| {
+            assert!(!state.player_mut().unwrap().is_playing())
+        });
+    }
+
+    #[gpui::test]
     fn r43_open_meeting_refuses_a_replaced_playback_cache(cx: &mut TestAppContext) {
         refuses_a_replaced_playback_cache(cx, CacheReplacement::BeforePlay);
     }

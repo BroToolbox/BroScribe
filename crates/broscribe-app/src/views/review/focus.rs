@@ -38,6 +38,7 @@ use super::*;
 
 /// Most people offered as one-key choices.
 pub const OPTION_KEYS: usize = 3;
+const REFERENCE_PREFIX: &str = "identify-reference/";
 
 /// How a voice left the queue while the mode was open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +491,78 @@ impl ReviewView {
         options(&row.entry.item, row.entry.live_suggestion_lines, &closest)
     }
 
+    pub(super) fn load_focus_references(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let key = row.key();
+        let people = self
+            .focus_options(row, cx)
+            .into_iter()
+            .map(|option| option.person)
+            .collect::<Vec<_>>();
+        let Some(naming) = self.naming.as_mut().filter(|naming| naming.key == key) else {
+            return;
+        };
+        let state = self.state.read(cx);
+        let revision = state.people_revision();
+        let request = (revision, people);
+        if naming.reference_request == request {
+            return;
+        }
+        let revision_changed = naming.reference_request.0 != revision;
+        let stop = self
+            .playback
+            .active()
+            .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
+            .is_some_and(|active| {
+                revision_changed || !request.1.iter().any(|person| person.as_str() == active)
+            });
+        if revision_changed {
+            naming.reference_voices.clear();
+        } else {
+            naming
+                .reference_voices
+                .retain(|person, _| request.1.contains(person));
+        }
+        let people = request.1.clone();
+        naming.reference_request = request;
+        let lib = state.library().clone();
+        let task = cx.background_executor().spawn(async move {
+            people
+                .into_iter()
+                .filter_map(|person| {
+                    let prints = lib.load_voiceprints(&person).ok()?;
+                    let sample = ops::reference_sample(&prints, &person, None)?;
+                    let clip = ops::clip_of(&person, &sample)?;
+                    Some((person, clip))
+                })
+                .collect()
+        });
+        naming.reference_load = Some(cx.spawn(async move |this, cx| {
+            let voices = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(naming) = &mut view.naming {
+                    naming.reference_voices = voices;
+                    cx.notify();
+                }
+            });
+        }));
+        if stop {
+            self.stop_focus_reference(cx);
+        }
+    }
+
+    pub(super) fn stop_focus_reference(&mut self, cx: &mut Context<Self>) {
+        if self
+            .playback
+            .active()
+            .is_some_and(|key| key.starts_with(REFERENCE_PREFIX))
+        {
+            self.playback.stop(&self.state, cx);
+        }
+    }
+
     pub(super) fn focus_includes(&self, key: &RowKey, meeting: &MeetingId) -> bool {
         self.focus
             .as_ref()
@@ -677,6 +750,7 @@ impl ReviewView {
     }
 
     fn focus_skip(&mut self, cx: &mut Context<Self>) {
+        self.stop_focus_reference(cx);
         self.snapshot_generation += 1;
         self.staged_name = None;
         self.clear_focus_selection();
@@ -911,6 +985,7 @@ mod tests {
     fn keys_map_to_focus_actions_and_chords_pass_through() {
         let k = |s: &'static str| focus_key(&Keystroke::parse(s).unwrap());
         assert_eq!(k("1"), Some(FocusKey::Option(0)));
+        assert_eq!(k("2"), Some(FocusKey::Option(1)));
         assert_eq!(k("3"), Some(FocusKey::Option(2)));
         assert_eq!(k("4"), None);
         assert_eq!(k("enter"), Some(FocusKey::Confirm));
@@ -923,7 +998,7 @@ mod tests {
     }
 
     mod flow {
-        use super::super::super::tests::{dismissed_at, named, open_review};
+        use super::super::super::tests::{dismissed_at, named, open_review, with_audio};
         use super::*;
         use crate::views::person_picker::fixtures::{self, sid};
         use gpui::{TestAppContext, VisualTestContext};
@@ -1108,6 +1183,75 @@ mod tests {
             assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
             press(&window, cx, "enter");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(first)));
+        }
+
+        #[gpui::test]
+        fn identify_plays_a_choices_known_voice_without_choosing_it(cx: &mut TestAppContext) {
+            use crate::ui::{a11y_tree::draw_and_read, kit::dialog_gate::click};
+            use broscribe_platform::{PlayerState, fakes::FakeAudioPlayer};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, s) = fixtures::state(cx, dir.path());
+            with_audio(&lib, &s);
+            lib.write(|tx| {
+                let mut meeting = tx.library().load_meeting(&s.meeting)?;
+                fixtures::set_voice(&mut meeting, 1, &fixtures::voice(1.0));
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+            fixtures::enroll_replayable(&lib, &s.jose, &fixtures::voice(1.0));
+            fixtures::enroll(&lib, &s.ana, &fixtures::voice(0.6));
+            app.update(cx, |state, cx| {
+                state.set_player(Box::new(FakeAudioPlayer::new(60.0)));
+                state.open_identify(None, cx);
+            });
+            let (view, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+                cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+            });
+            let press = |visual: &mut VisualTestContext, key| {
+                visual.update(|window, cx| {
+                    view.update(cx, |view, cx| view.focus_handle.focus(window, cx));
+                });
+                visual.simulate_keystrokes(key);
+            };
+            press(visual, "space");
+            let player = |cx: &mut VisualTestContext| {
+                app.update(cx, |state, _| state.player_mut().unwrap().poll())
+            };
+            assert_eq!(player(visual), PlayerState::Playing { position_s: 20.0 });
+
+            let play = format!("identify-reference/{}", s.jose);
+            let silent = format!("identify-reference/{}", s.ana);
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.read(tree.find(&play)),
+                ("Button", "Play José Pereira's voice")
+            );
+            assert!(
+                tree.nodes[tree.find("identify-option-1")]
+                    .name
+                    .starts_with("Ana Silva")
+            );
+            assert!(tree.all(&silent).is_empty());
+
+            assert!(kit::tab_to(visual, "Play José Pereira's voice"));
+            click(visual, &play, Role::Button);
+            assert_eq!(player(visual), PlayerState::Playing { position_s: 1.0 });
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.read(tree.find(&play)),
+                ("Button", "Stop José Pereira's voice")
+            );
+            view.read_with(visual, |view, _| assert!(view.staged_name.is_none()));
+
+            click(visual, &play, Role::Button);
+            app.update(visual, |state, _| {
+                assert!(!state.player_mut().unwrap().is_playing())
+            });
+            click(visual, "identify-option-0", Role::Button);
+            assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
+            press(visual, "enter");
+            assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(s.jose)));
         }
 
         #[gpui::test]

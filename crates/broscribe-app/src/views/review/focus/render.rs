@@ -16,6 +16,68 @@ fn key_hint(key: &'static str) -> Option<Kbd> {
 }
 
 impl ReviewView {
+    fn focus_reference_button(
+        &self,
+        option: &FocusOption,
+        row: &RowKey,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let naming = self.naming.as_ref().filter(|naming| &naming.key == row)?;
+        naming.reference_voices.get(&option.person)?;
+        let person = option.person.clone();
+        let generation = naming.generation;
+        let key = SharedString::from(format!("{REFERENCE_PREFIX}{person}"));
+        let play_key = key.clone();
+        let playing = self.playback.is_playing(&key);
+        let name = &option.name;
+        let label = format!("Play {name}'s voice");
+        let play = kit::design_button(
+            key.clone(),
+            if playing {
+                "Stop".to_owned()
+            } else {
+                label.clone()
+            },
+            kit::ActionStyle {
+                size: kit::ActionSize::Small,
+                disabled_reason: (!enabled)
+                    .then(|| "This voice is temporarily unavailable.".into()),
+                ..Default::default()
+            },
+            cx,
+            move |this: &mut Self, _, cx| {
+                if let Some(clip) = this
+                    .naming
+                    .as_ref()
+                    .filter(|naming| naming.generation == generation)
+                    .and_then(|naming| naming.reference_voices.get(&person))
+                    .cloned()
+                {
+                    let state = this.state.clone();
+                    this.playback
+                        .toggle(play_key.clone(), clip, &state, cx, playback_of);
+                }
+            },
+        )
+        .tab_stop(true)
+        .accessibility_label(if playing {
+            format!("Stop {name}'s voice")
+        } else {
+            label
+        });
+        Some(div().min_w_0().child(kit::focus_target(play)).children(
+            self.playback.status_of(&key).map(|status| {
+                kit::status_line(
+                    SharedString::from(format!("{key}/status")),
+                    StatusKind::Info,
+                    status.to_owned(),
+                    cx,
+                )
+            }),
+        ))
+    }
+
     fn identify_progress(
         &self,
         key: &RowKey,
@@ -489,7 +551,7 @@ impl ReviewView {
             };
             let who = option.name.clone();
             let choice = option.clone();
-            kit::disable_with_reason(
+            let choose = kit::disable_with_reason(
                 Button::new(("identify-option", oi))
                     .ghost()
                     .outline()
@@ -546,7 +608,14 @@ impl ReviewView {
                                 .text_color(theme.muted_foreground),
                             ),
                     ),
-            )
+            );
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(kit::SPACE_1)
+                .child(kit::focus_target(choose))
+                .children(self.focus_reference_button(option, &key, enabled, cx))
         });
         let choose_heading = if options.is_empty() {
             "Search or add a person"
@@ -855,7 +924,7 @@ impl ReviewView {
                                     },
                                 )
                                 .gap(kit::SPACE_2)
-                                .children(option_rows.into_iter().map(kit::focus_target)),
+                                .children(option_rows),
                         )
                     })
                     .children(early_search.map(kit::focus_target))

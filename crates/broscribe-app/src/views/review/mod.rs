@@ -596,6 +596,9 @@ struct NamingSession {
     generation: u64,
     picker: Entity<PersonPicker>,
     popover: Option<crate::ui::naming_popover::NamingPopover>,
+    reference_request: (u64, Vec<PersonId>),
+    reference_voices: HashMap<PersonId, ops::Clip>,
+    reference_load: Option<gpui::Task<()>>,
     _subscription: Subscription,
     _voice_observer: Option<Subscription>,
 }
@@ -1610,7 +1613,12 @@ impl ReviewView {
             // a list box whose selection the wheel moved away).
             self.reveal_selection = true;
         }
-        let voice_observer = (!focus_search).then(|| cx.observe(&picker, |_, _, cx| cx.notify()));
+        let voice_observer = (!focus_search).then(|| {
+            cx.observe(&picker, |this, _, cx| {
+                this.load_focus_references(cx);
+                cx.notify();
+            })
+        });
         self.naming = Some(NamingSession {
             key,
             fence,
@@ -1619,9 +1627,15 @@ impl ReviewView {
             generation,
             picker,
             popover,
+            reference_request: Default::default(),
+            reference_voices: HashMap::new(),
+            reference_load: None,
             _subscription: subscription,
             _voice_observer: voice_observer,
         });
+        if !focus_search {
+            self.load_focus_references(cx);
+        }
         cx.notify();
     }
 
@@ -1719,6 +1733,7 @@ impl ReviewView {
         if self.naming.take().is_none() {
             return false;
         }
+        self.stop_focus_reference(cx);
         self.naming_generation += 1;
         cx.notify();
         true

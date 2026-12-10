@@ -1740,6 +1740,30 @@ pub(crate) mod fixtures {
         lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
     }
 
+    /// Gives `person` a kept recording that the fake player can open.
+    pub fn enroll_replayable(lib: &Library, person: &PersonId, vector: &[f32]) {
+        enroll(lib, person, vector);
+        let sha = broscribe_core::schema::sha256_hex(b"synthetic enrollment");
+        let enrollment = lib
+            .person_dir(person)
+            .join(broscribe_core::ops::ENROLLMENT_DIR);
+        std::fs::create_dir_all(&enrollment).unwrap();
+        std::fs::write(
+            enrollment.join(format!("{sha}.wav")),
+            b"synthetic enrollment",
+        )
+        .unwrap();
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(person)?;
+            let source = &mut prints.embeddings[0].source;
+            source.sha256 = Some(sha);
+            source.start = 1.0;
+            source.end = 2.0;
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+    }
+
     /// Gives speaker `n` of `m` the centroid `vector` (default model).
     pub fn set_voice(m: &mut Meeting, n: u32, vector: &[f32]) {
         m.speaker_mut(sid(n)).unwrap().centroid = Some(broscribe_core::schema::Centroid::new(
