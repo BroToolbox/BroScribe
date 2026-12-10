@@ -365,6 +365,28 @@ class GenerateTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertTrue(any("stale reviewed [[text]]" in m for m in messages), messages)
 
+    def test_spdx_sbom_emits_extracted_licensing_infos_for_license_refs(self):
+        inventory = {
+            "target": "x86_64-unknown-linux-gnu",
+            "packages": [],
+            "native": [{
+                "library": "libutf8proc.a",
+                "project": "utf8proc",
+                "source": "https://example.invalid/utf8proc",
+                "license": "MIT AND LicenseRef-utf8proc-Unicode-data",
+                "sha256": "a" * 64,
+            }],
+            "embedded": [],
+        }
+        sbom = notices.render_spdx_sbom(
+            inventory, "0.4.0",
+            extracted_licenses={"LicenseRef-utf8proc-Unicode-data": "Unicode Data Files License text"},
+        )
+        infos = sbom.get("hasExtractedLicensingInfos", [])
+        self.assertEqual(len(infos), 1)
+        self.assertEqual(infos[0]["licenseId"], "LicenseRef-utf8proc-Unicode-data")
+        self.assertIn("Unicode Data Files License text", infos[0]["extractedText"])
+
 
 if __name__ == "__main__":
     unittest.main()

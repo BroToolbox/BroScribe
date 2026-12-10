@@ -19,7 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 FORBIDDEN_SUFFIXES = frozenset({".p12", ".pfx", ".p8", ".key", ".keystore"})
 PRIVATE_KEY_HEADER = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----"
 )
 # Exact allowlist of files that intentionally embed synthetic PEM header text
 # (this scanner itself and its unit test). Never exempt whole directories.

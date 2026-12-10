@@ -174,11 +174,15 @@ class DesktopArtifacts(unittest.TestCase):
         disk_image_sha = metadata.sha256_file(disk_image)
         disk_image_sidecar = disk_image.with_name(disk_image.name + ".sha256")
         disk_image_sidecar.write_text(f"{disk_image_sha}  {disk_image.name}\n")
-        record = metadata.provenance(zip_path, app, SIGNING | {"team_identifier": metadata.MACOS_TEAM},
-                                     "synthetic-id", "Accepted", folder)
-        record["disk_image"] = {
-            "name": disk_image.name, "size": disk_image.stat().st_size, "sha256": disk_image_sha,
+        signing = SIGNING | {"team_identifier": metadata.MACOS_TEAM}
+        record = metadata.provenance(zip_path, app, signing, "synthetic-id", "Accepted", folder)
+        dmg_report = {
+            "format": "ULFO", "filesystem": "APFS",
+            "signing": {"authorities": signing["authorities"], "team_identifier": metadata.MACOS_TEAM},
+            "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
+                             "status": "Accepted", "stapled": True},
         }
+        record["disk_image"] = metadata.disk_image_record(disk_image, zip_path, dmg_report, signing)
         prov_path = zip_path.with_suffix(".provenance.json")
         prov_path.write_bytes(json_bytes(record))
         mac_sidecar = zip_path.with_name(zip_path.name + ".sha256")
@@ -763,6 +767,7 @@ class DesktopArtifacts(unittest.TestCase):
                 struct.pack_into("<II", buf, opt + 112 + 13 * 8, 0x2100, 64)
             if with_security:
                 struct.pack_into("<II", buf, opt + 112 + 4 * 8, 0x480, 32)
+                struct.pack_into("<IHH", buf, 0x480, 32, 0x0200, 0x0002)
             sect = opt + opt_size
             struct.pack_into("<8sIIII", buf, sect, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x200)
             struct.pack_into("<IIIII", buf, 0x200, 0x2080, 0, 0, 0x2040, 0x2090)
@@ -863,10 +868,16 @@ class DesktopArtifacts(unittest.TestCase):
                     verify.validate_windows_signing(ts_signing, {f"{n}.exe": True for n in BINARIES},
                                                     artifact=sample_zip, check_authenticode=True)
         # Malformed non-zero PE security directories must fail closed rather than look unsigned.
-        for cert_off, cert_sz in ((0x480, 4), (0x4F0, 64), (0, 32)):
+        for cert_off, cert_sz in ((0x480, 4), (0x4F0, 64), (0, 32), (0x484, 32)):
             malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll"))
             struct.pack_into("<II", malformed, 0x80 + 24 + 112 + 4 * 8, cert_off, cert_sz)
             with self.subTest(cert_off=cert_off, cert_sz=cert_sz):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
+        for bad_dw_len in (0, 4, 40):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+            struct.pack_into("<I", malformed, 0x480, bad_dw_len)
+            with self.subTest(bad_dw_len=bad_dw_len):
                 with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
                     verify.check_pe(bytes(malformed))
 
@@ -895,11 +906,11 @@ class DesktopArtifacts(unittest.TestCase):
             verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.39"))
 
     def test_stage_debug_symbols_validates_format_and_preserves_dist_on_failure(self):
-        def make_pdb() -> bytes:
-            buf = bytearray(64)
+        def make_pdb(block_size: int = 4096, num_blocks: int = 3, *, truncate_to: int | None = None) -> bytes:
+            buf = bytearray(block_size * num_blocks)
             buf[:32] = package.MSF7_MAGIC
-            struct.pack_into("<I", buf, 32, 4096)
-            return bytes(buf)
+            struct.pack_into("<IIII", buf, 32, block_size, 1, num_blocks, 64)
+            return bytes(buf[:truncate_to]) if truncate_to is not None else bytes(buf)
 
         def make_elf_debug(*, include_debug_line: bool = True, line_type: int = 1, line_size: int = 16) -> bytes:
             # Minimal ELF64 with section headers: 0=NULL, 1=.shstrtab, [2=.debug_line]
@@ -946,8 +957,13 @@ class DesktopArtifacts(unittest.TestCase):
                     last.write_bytes(make_elf_debug(line_type=8))
                     with self.assertRaisesRegex(ValueError, "empty or non-PROGBITS"):
                         package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                else:
+                    last.write_bytes(make_pdb(block_size=4096, num_blocks=16, truncate_to=56))
+                    with self.assertRaisesRegex(ValueError, "truncated or malformed Windows PDB"):
+                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 last.write_bytes(valid_bytes)
                 archive_path = package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                self.assertTrue(archive_path.name.endswith("-symbols.zip"))
                 with zipfile.ZipFile(archive_path) as zf:
                     self.assertEqual(len(zf.namelist()), len(BINARIES))
         # Conflicting file at dist/symbols must fail BEFORE any release files move into dist.
@@ -955,7 +971,7 @@ class DesktopArtifacts(unittest.TestCase):
         blocked_dist.mkdir()
         (blocked_dist / "symbols").write_bytes(b"blocker")
         build, files = self.fixture(WINDOWS)
-        staged = self.work / "stage-x86_64-pc-windows-msvc" / "BroScribe-1.2.3-42-windows-x64.zip"
+        staged = self.work / "stage-x86_64-pc-windows-msvc" / "BroScribe-1.2.3-42-windows-x64-symbols.zip"
         with self.assertRaises(FileExistsError):
             package.write_release(blocked_dist, self.work, build, files, [], symbols_archive=staged)
         self.assertEqual([p.name for p in blocked_dist.iterdir()], ["symbols"])
@@ -987,9 +1003,15 @@ class DesktopArtifacts(unittest.TestCase):
         dmg.write_bytes(b"synthetic disk image")
         dmg_sha = metadata.sha256_file(dmg)
         dmg.with_name(dmg.name + ".sha256").write_text(f"{dmg_sha}  {dmg.name}\n")
-        record = metadata.provenance(zip_path, app, SIGNING | {"team_identifier": metadata.MACOS_TEAM},
-                                     "synthetic-id", "Accepted", folder)
-        record["disk_image"] = {"name": dmg.name, "size": dmg.stat().st_size, "sha256": dmg_sha}
+        signing = SIGNING | {"team_identifier": metadata.MACOS_TEAM}
+        record = metadata.provenance(zip_path, app, signing, "synthetic-id", "Accepted", folder)
+        dmg_report = {
+            "format": "ULFO", "filesystem": "APFS",
+            "signing": {"authorities": signing["authorities"], "team_identifier": metadata.MACOS_TEAM},
+            "notarization": {"submission_id": "00000000-0000-0000-0000-000000000001",
+                             "status": "Accepted", "stapled": True},
+        }
+        record["disk_image"] = metadata.disk_image_record(dmg, zip_path, dmg_report, signing)
         zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
         zip_path.with_name(zip_path.name + ".sha256").write_text(
             f'{record["artifact"]["sha256"]}  {zip_path.name}\n'

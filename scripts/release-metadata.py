@@ -578,9 +578,9 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                     or not is_hex(entry.get("sha256"), 64)
                     or sha256_file(artifact) != entry["sha256"]):
                 raise MetadataError(f"{artifact.name} disagrees with provenance artifact metadata")
-            with zipfile.ZipFile(artifact) as archive:
+            with zipfile.ZipFile(artifact) as zip_handle:
                 try:
-                    embedded = json.loads(archive.read("BroScribe.app/Contents/Resources/build-info.json"))
+                    embedded = json.loads(zip_handle.read("BroScribe.app/Contents/Resources/build-info.json"))
                 except (KeyError, ValueError) as error:
                     raise MetadataError(f"{artifact.name} is missing a valid embedded build-info.json: {error}") from None
             if (embedded.get("version") != record.get("version")
@@ -607,6 +607,9 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                 raise MetadataError(f"{dmg.name} disagrees with provenance disk_image")
             if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
+            dmg_meta_problems = disk_image_problems(disk_image, record.get("signing"), MACOS_TEAM)
+            if dmg_meta_problems:
+                raise MetadataError("; ".join(dmg_meta_problems))
             artifacts.append(macos_update_artifact(artifact, record, url))
             continue
         if label == "windows-x64" and folder.name.startswith("windows-x64-"):

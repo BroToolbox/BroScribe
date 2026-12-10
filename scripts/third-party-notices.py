@@ -453,11 +453,8 @@ def embedded_assets(manifest: Path, policy: Policy) -> list[dict]:
     except (OSError, tomllib.TOMLDecodeError) as error:
         raise InputError(f"cannot read {manifest}: {error}") from None
     out = []
-    declared_files: set[str] = set()
     for asset in data.get("asset", []):
         name = asset.get("file", "")
-        if name:
-            declared_files.add(name)
         record = {"file": name, "project": asset.get("project", ""), "source": asset.get("source", "")}
         path = manifest.parent / name
         problem = None
@@ -565,7 +562,8 @@ def run_cargo_metadata(triple: str) -> dict:
     return json.loads(output)
 
 
-def render_spdx_sbom(inventory: dict, version: str) -> dict:
+def render_spdx_sbom(inventory: dict, version: str,
+                     extracted_licenses: dict[str, str] | None = None) -> dict:
     """Render an SPDX 2.3 JSON SBOM from the verified third-party inventory."""
     triple = inventory["target"]
     root_id = "SPDXRef-BroScribe"
@@ -656,7 +654,7 @@ def render_spdx_sbom(inventory: dict, version: str) -> dict:
             "relatedSpdxElement": spdx_id,
         })
     digest = sha256_bytes(json.dumps(inventory, sort_keys=True).encode("utf-8"))
-    return {
+    doc = {
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": "SPDXRef-DOCUMENT",
@@ -669,6 +667,23 @@ def render_spdx_sbom(inventory: dict, version: str) -> dict:
         "packages": packages,
         "relationships": relationships,
     }
+    referenced = sorted({
+        ref
+        for pkg in packages
+        for field in (pkg.get("licenseConcluded", ""), pkg.get("licenseDeclared", ""))
+        for ref in re.findall(r"LicenseRef-[A-Za-z0-9.-]+", field)
+    })
+    if referenced:
+        texts = extracted_licenses or {}
+        doc["hasExtractedLicensingInfos"] = [
+            {
+                "licenseId": ref,
+                "name": ref,
+                "extractedText": texts.get(ref) or f"See THIRD_PARTY_NOTICES.txt for {ref}.",
+            }
+            for ref in referenced
+        ]
+    return doc
 
 
 def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_manifest: Path,
@@ -732,7 +747,22 @@ def generate(metadata: dict, triple: str, out_dir: Path, policy: Policy, native_
         json.dumps(inventory, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if sbom_spdx is not None:
         app_pkg = next((p for p in metadata.get("packages", []) if p.get("name") == "broscribe-app"), {})
-        sbom = render_spdx_sbom(inventory, app_pkg.get("version", "0.0.0"))
+        extracted: dict[str, str] = {}
+        for item in (*natives, *assets):
+            lic = item.get("license") or ""
+            refs = re.findall(r"LicenseRef-[A-Za-z0-9.-]+", lic)
+            if refs and item.get("_texts"):
+                combined = "\n\n".join(t.text.strip() for t in item["_texts"] if t.text.strip())
+                for ref in refs:
+                    extracted.setdefault(ref, combined)
+        for r in results:
+            lic = " AND ".join(r.chosen) if r.chosen else ""
+            refs = re.findall(r"LicenseRef-[A-Za-z0-9.-]+", lic)
+            if refs and r.files:
+                combined = "\n\n".join(f.text.strip() for f in r.files if f.text.strip())
+                for ref in refs:
+                    extracted.setdefault(ref, combined)
+        sbom = render_spdx_sbom(inventory, app_pkg.get("version", "0.0.0"), extracted_licenses=extracted)
         sbom_spdx.parent.mkdir(parents=True, exist_ok=True)
         sbom_spdx.write_text(json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0, unresolved

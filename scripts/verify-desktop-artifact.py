@@ -194,7 +194,25 @@ def check_pe(data: bytes) -> bool:
     if num_rva >= 5:
         cert_offset, cert_size = struct.unpack_from("<II", data, opt_start + 112 + 4 * 8)
         if cert_offset != 0 or cert_size != 0:
-            if cert_offset == 0 or cert_size < 8 or cert_offset + cert_size > len(data):
+            if cert_offset == 0 or cert_offset % 8 != 0 or cert_size < 8 or cert_offset + cert_size > len(data):
+                raise ValueError("malformed PE security directory")
+            pos = 0
+            entries = 0
+            while pos < cert_size:
+                if pos + 8 > cert_size:
+                    raise ValueError("malformed PE security directory")
+                dw_len = struct.unpack_from("<I", data, cert_offset + pos)[0]
+                if dw_len < 8 or pos + dw_len > cert_size:
+                    raise ValueError("malformed PE security directory")
+                entries += 1
+                if pos + dw_len == cert_size:
+                    pos = cert_size
+                    break
+                padded = (dw_len + 7) & ~7
+                if pos + padded > cert_size:
+                    raise ValueError("malformed PE security directory")
+                pos += padded
+            if entries == 0 or pos != cert_size:
                 raise ValueError("malformed PE security directory")
             return True
     return False

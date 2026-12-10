@@ -861,6 +861,7 @@ class RefreshMainTests(unittest.TestCase):
         self.assertEqual([entry["url"].rsplit("/", 1)[1] for entry in manifest["artifacts"]
                           if entry["target"] == "aarch64-apple-darwin"], [f"{self.stem}.zip"])
         self.assertTrue(tools.attached)
+        self.assertTrue(any(call[0] == "spctl" for call in tools.calls))
 
     def test_legacy_v0_4_0_windows_provenance_without_signing_refreshes(self):
         win_prov = self.published / "windows-x64" / f"BroScribe-{self.VERSION}-{self.BUILD}-windows-x64.provenance.json"

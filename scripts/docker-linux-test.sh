@@ -12,8 +12,8 @@
 # reject Metal in the workspace feature tree (except wgpu's own inert
 # "metal" feature, below), then warning-free Clippy, `cargo test` (which builds
 # and links workspace tests and examples with lld), a `broscribe-app` binary
-# link check (full workspace), and the third-party licence inventory. Linux
-# builds the portable CPU baseline.
+# link check (whenever `broscribe-app` is selected), and the third-party licence
+# inventory (full workspace). Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
 # volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
@@ -75,17 +75,17 @@ if [[ $# -gt 0 ]]; then
         full_workspace=true
         link_app_bin=true
         ;;
-      -p=broscribe-app|--package=broscribe-app)
+      -pbroscribe-app|-pbroscribe-app@*|-p=broscribe-app|-p=broscribe-app@*|--package=broscribe-app|--package=broscribe-app@*)
         link_app_bin=true
         ;;
-      --exclude=broscribe-app)
+      --exclude=broscribe-app|--exclude=broscribe-app@*)
         app_excluded=true
         ;;
     esac
-    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && [[ "$arg" == "broscribe-app" ]]; then
+    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && [[ "$arg" == "broscribe-app" || "$arg" == broscribe-app@* ]]; then
       link_app_bin=true
     fi
-    if [[ "$prev" == "--exclude" ]] && [[ "$arg" == "broscribe-app" ]]; then
+    if [[ "$prev" == "--exclude" ]] && [[ "$arg" == "broscribe-app" || "$arg" == broscribe-app@* ]]; then
       app_excluded=true
     fi
     prev="$arg"

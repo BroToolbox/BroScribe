@@ -306,12 +306,16 @@ MSF7_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
 
 
 def _validate_pdb(path: Path) -> None:
-    data = path.read_bytes()
-    if len(data) < 56 or not data.startswith(MSF7_MAGIC):
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        header = handle.read(56)
+    if len(header) < 56 or not header.startswith(MSF7_MAGIC):
         raise ValueError(f"invalid or empty Windows PDB symbol file: {path.name}")
-    block_size = struct.unpack_from("<I", data, 32)[0]
+    block_size, _free_block_map, num_blocks, num_dir_bytes = struct.unpack_from("<IIII", header, 32)
     if block_size not in (512, 1024, 2048, 4096, 8192, 16384, 32768):
         raise ValueError(f"invalid MSF block size in Windows PDB symbol file: {path.name}")
+    if num_blocks < 3 or num_dir_bytes == 0 or size != num_blocks * block_size:
+        raise ValueError(f"truncated or malformed Windows PDB symbol file: {path.name}")
 
 
 def _validate_elf_debug(path: Path) -> None:
@@ -366,7 +370,7 @@ def stage_debug_symbols(symbols_source_dir: Path, stage_dir: Path, build: dict) 
             f"missing {ext} debug symbols for shipping binaries: {', '.join(missing)}"
         )
     stage_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = stage_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}.zip"
+    archive_path = stage_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}-symbols.zip"
     with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(found, key=lambda p: p.name):
             info = zipfile.ZipInfo(path.name)

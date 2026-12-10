@@ -949,9 +949,10 @@ jobs:
           lookup_tag_release() {
             local out_json="$1" err_file="$2"
             local raw_pages="$RUNNER_TEMP/releases-pages.json"
+            rm -f -- "$out_json"
             for view_attempt in 1 2 3; do
               if gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" > "$raw_pages" 2> "$err_file"; then
-                python3 - "$raw_pages" "$GITHUB_REF_NAME" "$out_json" <<'PY'
+                python3 - "$raw_pages" "$GITHUB_REF_NAME" "$out_json" <<'PY' || return 1
           import json
           from pathlib import Path
           import sys
@@ -1019,16 +1020,23 @@ jobs:
                 if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
                   break
                 fi
-                # If GitHub deleted the asset but the runner lost the response, confirm it is absent.
+                # If GitHub deleted the asset but the runner lost the response, confirm the
+                # release is still a draft and the asset is absent.
                 recheck_gone=false
                 if lookup_tag_release "$RUNNER_TEMP/recheck-assets.json" "$existing_err"; then
-                  if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
+                  recheck_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNNER_TEMP/recheck-assets.json")"
+                  if [[ "$recheck_state" == "published" ]]; then
+                    echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
+                    exit 1
+                  fi
+                  if [[ "$recheck_state" == "draft" ]] && python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
           import json
           from pathlib import Path
           import sys
 
-          names = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
-          raise SystemExit(0 if sys.argv[2] not in names else 1)
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          names = {a["name"] for a in data.get("assets", [])}
+          raise SystemExit(0 if data.get("state") == "draft" and sys.argv[2] not in names else 1)
           PY
                   then
                     recheck_gone=true
@@ -1068,6 +1076,15 @@ jobs:
           fi
 
           for attempt in 1 2 3; do
+            if ! lookup_tag_release "$RUNNER_TEMP/pre-upload.json" "$existing_err"; then
+              [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+              exit 1
+            fi
+            upload_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNNER_TEMP/pre-upload.json")"
+            if [[ "$upload_state" != "draft" ]]; then
+              echo "Refusing to upload to non-draft release state '$upload_state' for $GITHUB_REF_NAME." >&2
+              exit 1
+            fi
             if gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
               break
             fi

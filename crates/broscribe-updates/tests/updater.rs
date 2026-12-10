@@ -2759,6 +2759,36 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
         .unwrap()
         .write_all(manifest.as_bytes())
         .unwrap();
+    let assert_rejects_unpinned = |envelope_bytes: &[u8]| {
+        for extra in [&[][..], &["--allow-expired"][..]] {
+            let mut verify_child = Command::new(bin)
+                .args(["update", "verify-manifest", "--envelope-stdin"])
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            verify_child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(envelope_bytes)
+                .unwrap();
+            let verified = verify_child.wait_with_output().unwrap();
+            let verify_stderr = String::from_utf8_lossy(&verified.stderr);
+            assert!(
+                !verified.status.success(),
+                "verify-manifest should reject unpinned envelope (extra={extra:?})"
+            );
+            assert!(
+                !verify_stderr.contains("usage:")
+                    && verify_stderr.contains("not signed by any pinned release key"),
+                "verify-manifest should reject signature, got (extra={extra:?}): {verify_stderr}"
+            );
+        }
+    };
+
     let signed = sign_child.wait_with_output().unwrap();
     #[cfg(unix)]
     {
@@ -2775,34 +2805,7 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
         let envelope_json: serde_json::Value = serde_json::from_slice(&signed.stdout).unwrap();
         assert_eq!(envelope_json["format"], "broscribe-update-envelope");
         assert_eq!(envelope_json["manifest"], manifest);
-
-        // Verification against compiled release anchors must fail closed for the unpinned synthetic seed.
-        for extra in [&[][..], &["--allow-expired"][..]] {
-            let mut verify_child = Command::new(bin)
-                .args(["update", "verify-manifest", "--envelope-stdin"])
-                .args(extra)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            verify_child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&signed.stdout)
-                .unwrap();
-            let verified = verify_child.wait_with_output().unwrap();
-            let verify_stderr = String::from_utf8_lossy(&verified.stderr);
-            assert!(
-                !verified.status.success(),
-                "verify-manifest should reject unpinned key (extra={extra:?})"
-            );
-            assert!(
-                !verify_stderr.contains("usage:"),
-                "verify-manifest should reject signature, not usage (extra={extra:?}): {verify_stderr}"
-            );
-        }
+        assert_rejects_unpinned(&signed.stdout);
     }
     #[cfg(not(unix))]
     {
@@ -2822,31 +2825,6 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
             "signatures": [{"key_id": "0000000000000000", "ed25519": "00".repeat(64)}]
         })
         .to_string();
-        for extra in [&[][..], &["--allow-expired"][..]] {
-            let mut verify_child = Command::new(bin)
-                .args(["update", "verify-manifest", "--envelope-stdin"])
-                .args(extra)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            verify_child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(forged.as_bytes())
-                .unwrap();
-            let verified = verify_child.wait_with_output().unwrap();
-            let verify_stderr = String::from_utf8_lossy(&verified.stderr);
-            assert!(
-                !verified.status.success(),
-                "verify-manifest should reject forged envelope (extra={extra:?})"
-            );
-            assert!(
-                !verify_stderr.contains("usage:"),
-                "verify-manifest should reject signature, not usage (extra={extra:?}): {verify_stderr}"
-            );
-        }
+        assert_rejects_unpinned(forged.as_bytes());
     }
 }

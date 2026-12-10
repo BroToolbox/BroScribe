@@ -102,11 +102,36 @@ fi
 
 if [[ ! -f "$ARCHIVE" ]]; then
   part="$(mktemp "${ARCHIVE}.part.XXXXXX")"
-  curl --fail --location --silent --show-error \
-    --proto '=https' --proto-redir '=https' --tlsv1.2 \
-    --retry 3 --retry-delay 2 --retry-max-time 60 --retry-connrefused \
-    --connect-timeout 30 --max-time "$max_seconds" --max-filesize "$SIZE" \
-    --output "$part" "$URL"
+  deadline=$((SECONDS + max_seconds))
+  attempt=1
+  while true; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "fetch.sh: download timed out after ${max_seconds}s" >&2
+      exit 1
+    fi
+    connect_timeout=$(( remaining < 30 ? remaining : 30 ))
+    rc=0
+    if curl --fail --location --silent --show-error \
+      --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      --connect-timeout "$connect_timeout" --max-time "$remaining" --max-filesize "$SIZE" \
+      --output "$part" "$URL"; then
+      break
+    else
+      rc=$?
+    fi
+    if (( attempt >= 4 )); then
+      exit "$rc"
+    fi
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      exit "$rc"
+    fi
+    delay=$((2 * attempt))
+    (( delay > remaining )) && delay=$remaining
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
   if ! archive_matches "$part"; then
     echo "downloaded ${ARCHIVE} does not match its pinned size (${SIZE} bytes) and SHA-256; discarded" >&2
     exit 1

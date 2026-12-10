@@ -286,14 +286,6 @@ class ReleaseWorkflow(unittest.TestCase):
                 bin_dir.mkdir()
                 (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (bin_dir / "sleep").chmod(0o755)
-                (bin_dir / "jq").write_text(
-                    f"#!{sys.executable}\n"
-                    "import json, sys\n"
-                    "data = json.loads(open(sys.argv[3]).read())\n"
-                    "print('true' if data.get('isDraft') else 'false')\n",
-                    encoding="utf-8",
-                )
-                (bin_dir / "jq").chmod(0o755)
                 (bin_dir / "gh").write_text(
                     f"#!{sys.executable}\n"
                     "import base64, hashlib, json, os, sys\n"
@@ -308,6 +300,19 @@ class ReleaseWorkflow(unittest.TestCase):
                     "        sf.write_text(json.dumps(st))\n"
                     "        sys.stderr.write('HTTP 500 internal error\\n')\n"
                     "        sys.exit(1)\n"
+                    "    if mode == 'garbage':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print('{not-json')\n"
+                    "        sys.exit(0)\n"
+                    "    if mode == 'duplicate':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': True, 'assets': []}], "
+                    "[{'tag_name': 'v1.2.3', 'draft': True, 'assets': []}]]))\n"
+                    "        sys.exit(0)\n"
+                    "    if mode == 'published':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        print(json.dumps([[{'tag_name': 'v1.2.3', 'draft': False, 'assets': []}]]))\n"
+                    "        sys.exit(0)\n"
                     "    if mode == 'missing' or not st.get('exists', True):\n"
                     "        sf.write_text(json.dumps(st))\n"
                     "        print('[[]]')\n"
@@ -440,6 +445,51 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(final.get("create_count"), 2, out)
         self.assertIn("verified 13 staged release assets", out)
+
+        # 6. Duplicate drafts on initial lookup fail closed cleanly without FileNotFoundError or create.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "api_modes": ["duplicate"],
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Multiple draft releases exist", out)
+        self.assertNotIn("FileNotFoundError", out)
+        self.assertEqual(final.get("create_count", 0), 0)
+
+        # 7. Duplicate drafts or malformed JSON during create retry must NOT reuse stale 'missing' state.
+        for bad_mode in ("duplicate", "garbage"):
+            with self.subTest(bad_mode=bad_mode):
+                rc, out, final = run_scenario({
+                    "exists": False,
+                    "api_modes": ["missing", bad_mode],
+                    "create_outcomes": ["lost_created"],
+                    "assets": {},
+                })
+                self.assertNotEqual(rc, 0, out)
+                self.assertEqual(final.get("create_count"), 1, out)
+
+        # 8. Owner publishes draft mid-staging before delete recheck -> must refuse upload to published release.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, "published"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_lost_response": True,
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify an already published release", out)
+        self.assertFalse(any(call[:2] == ["release", "upload"] for call in final.get("calls", [])))
+
+        # 9. Already-published release on initial lookup is refused untouched.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": False,
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify an already published release", out)
+        self.assertFalse(any(call[:2] == ["release", "upload"] for call in final.get("calls", [])))
 
 
 refresh = load_script("refresh-update.py")

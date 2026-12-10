@@ -258,17 +258,19 @@ class PublishAgeTests(unittest.TestCase):
             (root / ".env.example").write_text("TOKEN=", encoding="utf-8")
             (root / "cert.p12").write_bytes(b"der")
             (root / "leak.txt").write_text("-----BEGIN PRIVATE KEY-----\nabc\n", encoding="utf-8")
+            (root / "pgp.asc").write_text("-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n", encoding="utf-8")
             (root / "tests").mkdir()
             (root / "tests" / "leak.txt").write_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n", encoding="utf-8")
             problems = hygiene.check_files(
                 root,
-                ["notes.private.md", ".env", ".env.example", "cert.p12", "leak.txt", "tests/leak.txt"],
+                ["notes.private.md", ".env", ".env.example", "cert.p12", "leak.txt", "pgp.asc", "tests/leak.txt"],
             )
-            self.assertEqual(len(problems), 5, problems)
+            self.assertEqual(len(problems), 6, problems)
             self.assertTrue(any("notes.private.md" in p for p in problems))
             self.assertTrue(any(".env:" in p for p in problems))
             self.assertTrue(any("cert.p12" in p for p in problems))
             self.assertTrue(any("leak.txt" in p for p in problems))
+            self.assertTrue(any("pgp.asc" in p for p in problems))
             self.assertTrue(any("tests/leak.txt" in p for p in problems))
 
     def test_index_download_supports_proxy_env_and_redirects(self):
