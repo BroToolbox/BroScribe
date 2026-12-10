@@ -1,10 +1,13 @@
 # README screenshots. Not a required check (docs/release.md).
 #
 # `capture` builds the app in the pinned Linux desktop image and photographs
-# four screens of an invented library (scripts/linux-desktop/screenshots.sh)
+# ten screens of an invented library (scripts/linux-desktop/screenshots.sh)
 # with a read-only token. Pull requests that touch the UI get the images as
-# an artifact for review. On `main`, `publish` replaces the generated
-# `screenshots` branch when the pixels changed; the README links to it.
+# an artifact for review, and `comment` posts or updates a sticky PR summary
+# listing which screens changed pixels plus a direct link to that artifact
+# (same-repo PRs only; forks stay read-only and skip `comment`). On `main`,
+# `publish` replaces the generated `screenshots` branch when the pixels
+# changed; the README links to it.
 #
 # Supply-chain rules (as ci.yml and release.yml):
 # - Checkout is a plain `git fetch` of the exact commit; the job token reaches
@@ -12,11 +15,13 @@
 #   git config. No caches.
 # - The only actions are GitHub's upload-artifact and download-artifact, pinned
 #   by full commit SHA (the same pins as release.yml).
-# - Only `publish` has `contents: write`. It runs only for pushes and manual
-#   runs on main in this repository, validates the artifact as data and never
-#   runs code from it.
+# - Only `publish` has `contents: write` (pushes and manual runs on main in
+#   this repository). Only `comment` has `pull-requests: write` (same-repo pull
+#   requests only, under the `pull_request` trigger). Both validate the artifact
+#   as data and never run code from it.
 # - A failed capture uploads its logs and AT-SPI dumps (invented data only)
-#   as a separate short-lived artifact; `publish` never downloads it.
+#   as a separate short-lived artifact; neither `comment` nor `publish` ever
+#   downloads it.
 name: screenshots
 
 on:
@@ -70,6 +75,8 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Check out the exact commit
         env:
@@ -107,13 +114,20 @@ jobs:
         run: scripts/linux-desktop/screenshots.sh "$RUNNER_TEMP/screenshots" "$RUNNER_TEMP/screenshots-diagnostics"
 
       - name: Upload the screenshots
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: screenshots
           path: |
             ${{ runner.temp }}/screenshots/library.png
+            ${{ runner.temp }}/screenshots/meetings.png
             ${{ runner.temp }}/screenshots/meeting.png
             ${{ runner.temp }}/screenshots/meeting-dark.png
+            ${{ runner.temp }}/screenshots/people.png
+            ${{ runner.temp }}/screenshots/review.png
+            ${{ runner.temp }}/screenshots/search.png
+            ${{ runner.temp }}/screenshots/actions.png
+            ${{ runner.temp }}/screenshots/settings.png
             ${{ runner.temp }}/screenshots/recording.png
             ${{ runner.temp }}/screenshots/manifest.json
           if-no-files-found: error
@@ -128,6 +142,136 @@ jobs:
           path: ${{ runner.temp }}/screenshots-diagnostics
           if-no-files-found: ignore
           retention-days: 3
+
+  comment:
+    name: Comment PR screenshot summary
+    needs: capture
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the exact commit
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: Download this run's screenshots
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/screenshots-artifact
+
+      - name: Validate the artifact as data
+        run: python3 scripts/linux-desktop/shots.py validate "$RUNNER_TEMP/screenshots-artifact" --commit "$GITHUB_SHA"
+
+      - name: Post or update the PR screenshot summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          READ_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ARTIFACT_ID: ${{ needs.capture.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "invalid PR_NUMBER" >&2; exit 1; }
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid PR_HEAD_SHA" >&2; exit 1; }
+          [[ -z "$ARTIFACT_ID" || "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "invalid ARTIFACT_ID" >&2; exit 1; }
+          auth="$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          unset READ_TOKEN
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}"
+          current_head=""
+          for attempt in 1 2 3; do
+            if current_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          if [[ "$current_head" != "$PR_HEAD_SHA" ]]; then
+            echo "PR #${PR_NUMBER} is now at ${current_head}; skipping summary for ${PR_HEAD_SHA}."
+            exit 0
+          fi
+          tip="$(git ls-remote origin refs/heads/screenshots | cut -f1)"
+          published="$RUNNER_TEMP/published-manifest.json"
+          rm -f "$published"
+          if [[ -n "$tip" ]]; then
+            git fetch --quiet --no-tags --depth=1 origin "$tip"
+            git show "$tip:manifest.json" > "$published" 2>/dev/null || rm -f "$published"
+          fi
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          artifact_url=""
+          if [[ -n "$ARTIFACT_ID" ]]; then
+            artifact_url="${run_url}/artifacts/${ARTIFACT_ID}"
+          fi
+          body="$RUNNER_TEMP/pr-comment.md"
+          python3 scripts/linux-desktop/shots.py pr-comment \
+            "$RUNNER_TEMP/screenshots-artifact/manifest.json" "$published" \
+            --commit "$PR_HEAD_SHA" \
+            --run-url "$run_url" \
+            --artifact-url "$artifact_url" > "$body"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "$body" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          comments_json=""
+          for attempt in 1 2 3; do
+            if comments_json="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100")"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          comment_id="$(
+            printf '%s' "$comments_json" | python3 -c '
+          import json, sys
+          marker = "<!-- broscribe-screenshots-pr-comment -->"
+          pages = json.load(sys.stdin)
+          comments = [c for page in pages for c in (page if isinstance(page, list) else [])]
+          for comment in reversed(comments):
+              user = (comment.get("user") or {}).get("login")
+              body = comment.get("body") or ""
+              if user == "github-actions[bot]" and marker in body:
+                  print(comment["id"])
+                  break
+          '
+          )"
+          if [[ -n "$comment_id" ]]; then
+            [[ "$comment_id" =~ ^[0-9]+$ ]] || { echo "invalid comment_id" >&2; exit 1; }
+            for attempt in 1 2 3; do
+              if gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F "body=@${body}" >/dev/null; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            echo "Updated screenshot summary comment ${comment_id} on PR #${PR_NUMBER}."
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${body}" >/dev/null
+            echo "Posted screenshot summary comment on PR #${PR_NUMBER}."
+          fi
 
   publish:
     name: Publish the screenshots branch
@@ -249,7 +393,10 @@ jobs:
 
           branch="$RUNNER_TEMP/screenshots-branch"
           git init --quiet "$branch"
-          for file in library.png meeting.png meeting-dark.png recording.png manifest.json; do
+          for file in \
+            library.png meetings.png meeting.png meeting-dark.png \
+            people.png review.png search.png actions.png settings.png recording.png \
+            manifest.json; do
             cp "$artifact/$file" "$branch/$file"
           done
           cat > "$branch/README.md" <<EOF

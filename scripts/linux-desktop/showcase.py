@@ -26,6 +26,21 @@ PEOPLE = {
     "rosa": ("p-5a000a", "Rosa Achterberg"),
 }
 
+# Fictional club roles shown in People's detail pane (kept separate from PEOPLE
+# so callers unpacking `(person_id, name)` stay compatible).
+PERSON_NOTES = {
+    "ana": "Events lead, Moonberry Astronomy Club.",
+    "bea": "Venue and volunteer coordinator.",
+    "cleo": "Kids' telescope workshop coordinator.",
+    "dev": "Website and sign-up forms.",
+    "elif": "Club treasurer and grant applications.",
+    "felix": "Observatory optics and telescope maintenance.",
+    "mina": "Monthly newsletter editor.",
+    "theo": "Weekend stargazing volunteer.",
+    "priya": "Community outreach at Lumen & Lathe Optics.",
+    "rosa": "Year five teacher, Juniper Lane Primary.",
+}
+
 
 def action(text, at_s, owner, due=None):
     return {"text": text, "at_s": at_s, "owner_speaker": owner, "owner_name": None,
@@ -133,6 +148,7 @@ MEETINGS = [
         "id": "m-5b0004", "start": "2026-11-23T13:30:00+00:00", "minutes": 44,
         "title": "Sponsor call: Lumen & Lathe Optics", "app": "zoom", "tags": ["sponsors"],
         "people": ["ana", "bea", "priya"],
+        "review": {"S3": {"assignment": "suggested", "person": "priya", "score": 0.78}},
         "lines": [
             (6, "S3", "We loved last year's event and we'd like to sponsor Observatory Night again."),
             (15, "S1", "That's wonderful news. This year we're adding a second kids' workshop."),
@@ -244,6 +260,7 @@ MEETINGS = [
         "id": "m-5b000b", "start": "2026-11-18T13:00:00+00:00", "minutes": 29,
         "title": "School outreach: Juniper Lane Primary", "app": "teams", "tags": ["outreach"],
         "people": ["cleo", "rosa"],
+        "review": {"S2": {"assignment": "none"}},
         "lines": [
             (6, "S2", "Year five is studying the solar system next term, and the class would love a visit."),
             (15, "S1", "We can bring the planet scale model and run the cardboard telescope workshop."),

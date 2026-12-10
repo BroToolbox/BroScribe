@@ -46,12 +46,21 @@ workflow itself, and on `workflow_dispatch`; never on
 `pull_request_target`. Its top-level permissions are empty. The `capture` job
 (`ubuntu-24.04-arm`, `contents: read`) checks out the exact commit as CI does
 and runs `scripts/linux-desktop/screenshots.sh`: the pinned desktop image, the
-app built from that commit, and four screens of invented data captured without
-network. It uploads only the four PNGs and `manifest.json`; on a pull request
-that artifact shows reviewers the UI change. When the capture fails, its logs
+app built from that commit, and ten screens of invented data captured without
+network (Today, Meetings, Meeting light/dark, People, Review, Search, Actions,
+Settings Privacy and Recording controls). It uploads only those ten PNGs and
+`manifest.json`; on a pull request
+that artifact shows reviewers the UI change. On same-repo pull requests, a
+separate `comment` job (`ubuntu-24.04`, `contents: read` and
+`pull-requests: write` only, never `contents: write`) downloads that artifact,
+validates it as data, compares its pixel hashes against the published
+`screenshots` branch, and posts or updates a single sticky PR comment listing
+which screens changed plus a direct link to the artifact (skipping stale runs
+if a newer commit has already been pushed). Pull requests from forks stay
+read-only and skip `comment`. When the capture fails, its logs
 and AT-SPI dumps (invented data only) go to a separate
-`screenshots-diagnostics` artifact kept for three days, which `publish` never
-downloads. Runs on `main` share one concurrency group: a newer run never
+`screenshots-diagnostics` artifact kept for three days, which neither
+`comment` nor `publish` ever downloads. Runs on `main` share one concurrency group: a newer run never
 cancels the active one, though a newer pending run may replace an older
 pending run. Any other ref gets its own concurrency group and cancels its
 older runs. The `publish` job, the only one

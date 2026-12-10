@@ -5,10 +5,11 @@
 #
 # Builds the pinned XFCE image and the debug binaries (build.sh), then runs
 # the screenshot desktop in a fresh, uniquely named container without
-# network or capabilities. <out-dir> receives exactly library.png,
-# meeting.png, meeting-dark.png, recording.png and manifest.json; logs and
-# AT-SPI dumps go to <diagnostics-dir> (default <out-dir>.diagnostics) and
-# are never published (CI uploads them only when a run fails).
+# network or capabilities. <out-dir> receives the ten PNG screenshots
+# (library, meetings, meeting, meeting-dark, people, review, search, actions,
+# settings, recording) and manifest.json; logs and AT-SPI dumps go to
+# <diagnostics-dir> (default <out-dir>.diagnostics) and are never published
+# (CI uploads them only when a run fails).
 # CARGO_BUILD_JOBS defaults to 2. Needs Docker and GNU `timeout`.
 set -euo pipefail
 command -v timeout > /dev/null || { echo "GNU timeout is required" >&2; exit 1; }
@@ -84,7 +85,10 @@ if ((status != 0)); then
   exit "$status"
 fi
 mkdir -p "$out"
-for file in library.png meeting.png meeting-dark.png recording.png manifest.json; do
+for file in \
+  library.png meetings.png meeting.png meeting-dark.png \
+  people.png review.png search.png actions.png settings.png recording.png \
+  manifest.json; do
   cp "$evidence/out/$file" "$out/$file"
 done
 python3 "$harness/shots.py" validate "$out" --commit "$commit"
