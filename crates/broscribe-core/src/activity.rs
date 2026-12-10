@@ -1,6 +1,6 @@
 //! Background activity projected from the durable queue and cleanup receipts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, FixedOffset, TimeDelta};
@@ -16,7 +16,7 @@ use crate::queue::{
     MAX_ATTEMPTS, PLAYBACK_KIND, Queue, QueueSnapshot, RECORD_FINAL_KIND, RECORD_PROVISIONAL_KIND,
     REPROCESS_KIND, REVOKED, TEMPLATE_KIND, VECTORS_KIND, kind_label,
 };
-use crate::schema::Meeting;
+use crate::schema::{Meeting, ProcessingStatus};
 use crate::{Library, MeetingId, Result};
 
 pub const SCHEDULED_STORAGE_ROW: &str = "scheduled-storage";
@@ -78,6 +78,15 @@ impl ActivityKind {
             Self::VoiceLearning => "Voice learning failed".into(),
             Self::SearchRefresh => "Search refresh failed".into(),
             Self::Other => "Background job failed".into(),
+        }
+    }
+
+    /// Title of a terminal failure for a specific queue job kind.
+    pub fn failed_label_for_job(self, job_kind: &str, label: &str) -> String {
+        if job_kind == RECORD_PROVISIONAL_KIND {
+            "Draft transcript failed".into()
+        } else {
+            self.failed_label(label)
         }
     }
     /// The title of a completed job, retaining the target when the running
@@ -142,6 +151,8 @@ pub enum ActivityVerb {
     Cancel,
     Retry,
     Open,
+    Discard,
+    Dismiss,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +202,10 @@ pub struct ActivityItem {
     pub kind: ActivityKind,
     pub label: String,
     pub meeting: Option<ActivityMeeting>,
+    /// Human-readable target (e.g. a recording title or start time) when no
+    /// saved meeting exists yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub state: ActivityState,
     pub progress: ActivityProgress,
     /// The first claim, or the time the request entered the queue.
@@ -198,6 +213,14 @@ pub struct ActivityItem {
     /// The queue failure represented by this row, for in-app dismissal.
     #[serde(skip)]
     pub failure_attempt: Option<String>,
+    /// Whether this failed job needs a missing model (used by the app to offer
+    /// Open model settings even after restarting).
+    #[serde(skip)]
+    pub needs_model: bool,
+    /// Whether this failed job holds the user's only copy of a moved file and
+    /// therefore must not offer Dismissal (durable or in-memory).
+    #[serde(skip)]
+    pub holds_only_copy: bool,
     pub actions: Vec<ActivityAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<FixedOffset>>,
@@ -267,6 +290,131 @@ pub fn final_save_recovery(error: Option<&str>) -> Option<(&'static str, &'stati
     Some((prefix, instruction))
 }
 
+/// Whether a job's stored error indicates a missing model.
+pub fn error_needs_model(error: Option<&str>) -> bool {
+    let Some(error) = error.map(str::trim) else {
+        return false;
+    };
+    error.starts_with("model missing:") || error == "model_missing"
+}
+
+/// Plain, path-free cause for a failed queue job's stored error.
+pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str> {
+    const RECORDING_FOLDER_CONFLICT: &str = "A meeting folder already uses this recording's ID. Move the conflicting folder out of the library, then try saving again.";
+    const RECORDING_REFERENCE_UNMATCHED: &str =
+        "Restore the older recording job's original meeting reference, then try saving again.";
+
+    let error = error?.trim();
+    if error.is_empty() {
+        return None;
+    }
+    if error.starts_with(RECORDING_FOLDER_CONFLICT) {
+        return Some(RECORDING_FOLDER_CONFLICT);
+    }
+    if error.starts_with(RECORDING_REFERENCE_UNMATCHED) {
+        return Some(RECORDING_REFERENCE_UNMATCHED);
+    }
+    match error {
+        "worker crashed" | "worker exited without completing the job" => {
+            return Some("The background worker stopped unexpectedly.");
+        }
+        "worker exhausted its attempts" => {
+            return Some("Every attempt stopped unexpectedly.");
+        }
+        "interrupted" => {
+            return Some("The job was interrupted before it finished.");
+        }
+        _ => {}
+    }
+    if let Some(rest) = error.strip_prefix("consent required: ") {
+        return Some(match rest.trim() {
+            crate::publication::PROVIDER_APPROVAL_CHANGED => {
+                crate::publication::PROVIDER_APPROVAL_CHANGED
+            }
+            crate::publication::SEARCH_APPROVAL_CHANGED => {
+                crate::publication::SEARCH_APPROVAL_CHANGED
+            }
+            _ => "The provider isn't turned on.",
+        });
+    }
+    let transcription = matches!(
+        kind,
+        RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND | REPROCESS_KIND
+    );
+    let prefix = error
+        .split_once(':')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or(error);
+    match prefix {
+        "model missing" | "model_missing" => Some("A model it needs isn't installed."),
+        "schema error" | "decode error" | "schema" | "decode" => {
+            Some("Its saved data couldn't be read.")
+        }
+        "inference error" | "inference" => Some("A model on this computer couldn't finish."),
+        "library busy" | "library_busy" | "busy" => Some("BroScribe is busy with the library."),
+        "lease lost" | "lease_lost" => Some("Another BroScribe process took over this work."),
+        "daemon unavailable" => Some("BroScribe Agent isn't running."),
+        "sign-in required" => Some("You need to sign in again."),
+        "not configured" => Some("It isn't set up yet."),
+        "unsupported" => Some("This isn't supported here."),
+        "invalid manifest" => Some("The import manifest couldn't be read."),
+        "not found" | "not_found" => Some(if transcription {
+            "Part of the recording is missing."
+        } else {
+            "A required file or item is missing."
+        }),
+        "io" => Some("BroScribe couldn't read or write a file."),
+        _ => {
+            let (_, number) = error.trim_end_matches(')').rsplit_once("(os error ")?;
+            let number: i32 = number.trim().parse().ok()?;
+            match std::io::Error::from_raw_os_error(number).kind() {
+                std::io::ErrorKind::NotFound => Some(if transcription {
+                    "Part of the recording is missing."
+                } else {
+                    "A required file or item is missing."
+                }),
+                std::io::ErrorKind::PermissionDenied => {
+                    Some("BroScribe isn't allowed to open a required file.")
+                }
+                _ => Some("BroScribe couldn't read or write a file."),
+            }
+        }
+    }
+}
+
+/// Daemon-owned state of a stopped recording session, consulted lazily when
+/// projecting failed recording jobs into Activity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordingSessionState {
+    pub retryable: bool,
+    pub discardable: bool,
+    pub title: Option<String>,
+    pub issue_code: Option<String>,
+    pub issue_corrupt: bool,
+    pub frozen_journal_folder: Option<PathBuf>,
+}
+
+/// Result of consulting the matching agent about a failed recording session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingSessionLookup {
+    /// The agent is disconnected, unreachable, or serving another library.
+    Unavailable,
+    /// The matching agent answered and the session is still in its stopped list.
+    Stopped(RecordingSessionState),
+    /// The matching agent answered and the session is no longer in its stopped list.
+    Gone,
+}
+
+/// Diagnostic details and discard metadata for a failed queue job. Never
+/// rendered inline in the Activity row; used by Copy details and the
+/// Discard recording confirmation dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobFailureDetails {
+    pub text: String,
+    pub discard_name: Option<String>,
+    pub frozen_journal_folder: Option<PathBuf>,
+}
+
 fn state(job: &Job, held: bool) -> ActivityState {
     if matches!(job.error.as_deref(), Some(GENERATION_CANCELLED | REVOKED)) {
         return ActivityState::Stopped;
@@ -289,7 +437,7 @@ fn retry(
     job: &Job,
     meeting: Option<&Meeting>,
     state: ActivityState,
-    recording_retryable: &mut impl FnMut(&str) -> bool,
+    recording_session: Option<&RecordingSessionState>,
 ) -> Option<ActivityAction> {
     if !lib.can_run_job(job)
         || !matches!(state, ActivityState::Failed | ActivityState::Stopped)
@@ -301,7 +449,8 @@ fn retry(
     let id = meeting.map(|m| m.id.as_str());
     let mut args = match job.kind.as_str() {
         RECORD_FINAL_KIND if state == ActivityState::Failed => {
-            let session = input("session_id").filter(|session| recording_retryable(session))?;
+            let session = input("session_id")
+                .filter(|_| recording_session.is_some_and(|session| session.retryable))?;
             vec!["record", "retry", "--session", session]
         }
         PLAYBACK_KIND => {
@@ -349,6 +498,15 @@ pub struct ActivitySnapshot {
     pub generation_failures: HashMap<String, String>,
     /// Local details for pending removals, by row ID.
     pub cleanup_details: HashMap<String, CleanupDetails>,
+    /// Local diagnostic details and discard metadata for failed queue jobs, by row ID.
+    pub job_details: HashMap<String, JobFailureDetails>,
+    /// Failed queue jobs intentionally hidden by this snapshot (durably
+    /// dismissed or superseded draft jobs), mapped to their current failure
+    /// attempt token so live event views never resurrect them.
+    pub suppressed_failures: HashMap<String, Option<String>>,
+    /// Source paths of durably dismissed failed import jobs and their start
+    /// times, so local import-sheet rows for the same failed run stay hidden.
+    pub suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>>,
 }
 
 pub const UNREADABLE_CLEANUP_LIST_ROW: &str = "cleanup-list-unreadable";
@@ -675,6 +833,7 @@ impl CleanupReceipt {
             kind: ActivityKind::Other,
             label,
             meeting: None,
+            target: None,
             state: if problem {
                 ActivityState::DoneWithProblems
             } else {
@@ -686,6 +845,8 @@ impl CleanupReceipt {
             },
             started_at: record.at,
             failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
             actions: problem
                 .then(|| {
                     ActivityAction::cli(
@@ -715,7 +876,7 @@ pub fn snapshot(
     probe: &dyn ProcessProbe,
     at: DateTime<FixedOffset>,
 ) -> Result<ActivitySnapshot> {
-    snapshot_with_recording_retries(lib, probe, at, |_| false)
+    snapshot_with_recording_sessions(lib, probe, at, |_| RecordingSessionLookup::Unavailable)
 }
 
 /// Final-recording retries require the matching agent's stopped-session state.
@@ -724,7 +885,29 @@ pub fn snapshot_with_recording_retries(
     lib: &Library,
     probe: &dyn ProcessProbe,
     at: DateTime<FixedOffset>,
-    recording_retryable: impl FnMut(&str) -> bool,
+    mut recording_retryable: impl FnMut(&str) -> bool,
+) -> Result<ActivitySnapshot> {
+    snapshot_with_recording_sessions(lib, probe, at, |session| {
+        if recording_retryable(session) {
+            RecordingSessionLookup::Stopped(RecordingSessionState {
+                retryable: true,
+                ..RecordingSessionState::default()
+            })
+        } else {
+            RecordingSessionLookup::Unavailable
+        }
+    })
+}
+
+/// Like [`snapshot_with_recording_retries`], also carrying the matching agent's
+/// connection state and stopped-recording metadata (title, discardability, and
+/// journal issues) for failed recording jobs. The callback is invoked lazily
+/// only when a failed final recording job needs it.
+pub fn snapshot_with_recording_sessions(
+    lib: &Library,
+    probe: &dyn ProcessProbe,
+    at: DateTime<FixedOffset>,
+    recording_session: impl FnMut(&str) -> RecordingSessionLookup,
 ) -> Result<ActivitySnapshot> {
     let queue = Queue::open_existing(lib.root()).and_then(|queue| {
         queue
@@ -733,7 +916,7 @@ pub fn snapshot_with_recording_retries(
     });
     let mut activity = match queue {
         Ok(Some((queue, snapshot))) => {
-            queue_activity(lib, &queue, snapshot, probe, at, recording_retryable)
+            queue_activity(lib, &queue, snapshot, probe, at, recording_session)
         }
         Ok(None) => ActivitySnapshot::default(),
         Err(error) => {
@@ -744,6 +927,7 @@ pub fn snapshot_with_recording_retries(
                     kind: ActivityKind::Other,
                     label: "Couldn't read the job queue".into(),
                     meeting: None,
+                    target: None,
                     state: ActivityState::Failed,
                     progress: ActivityProgress {
                         fraction: None,
@@ -751,6 +935,8 @@ pub fn snapshot_with_recording_retries(
                     },
                     started_at: Default::default(),
                     failure_attempt: None,
+                    needs_model: false,
+                    holds_only_copy: false,
                     actions: vec![ActivityAction::app(ActivityVerb::Retry)],
                     expires_at: None,
                     related_meetings: Vec::new(),
@@ -782,6 +968,7 @@ pub fn snapshot_with_recording_retries(
             kind: ActivityKind::Other,
             label: crate::maintenance::CLAIMS_READ_WARNING.into(),
             meeting: None,
+            target: None,
             state: ActivityState::Failed,
             progress: ActivityProgress {
                 fraction: None,
@@ -789,6 +976,8 @@ pub fn snapshot_with_recording_retries(
             },
             started_at: Default::default(),
             failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
             actions: Vec::new(),
             expires_at: None,
             related_meetings: Vec::new(),
@@ -805,6 +994,7 @@ pub fn snapshot_with_recording_retries(
             kind: ActivityKind::Other,
             label: "Opened a copy of this profile".into(),
             meeting: None,
+            target: None,
             state: ActivityState::DoneRecently,
             progress: ActivityProgress {
                 fraction: None,
@@ -812,6 +1002,8 @@ pub fn snapshot_with_recording_retries(
             },
             started_at: copied_at,
             failure_attempt: None,
+            needs_model: false,
+            holds_only_copy: false,
             actions: Vec::new(),
             expires_at: Some(expires_at),
             related_meetings: Vec::new(),
@@ -836,6 +1028,7 @@ fn older_storage(lib: &Library, snapshot: &mut ActivitySnapshot) -> Result<()> {
         kind: ActivityKind::Other,
         label: "Older recordings".into(),
         meeting: None,
+        target: None,
         state: ActivityState::DoneWithProblems,
         progress: ActivityProgress {
             fraction: None,
@@ -843,6 +1036,8 @@ fn older_storage(lib: &Library, snapshot: &mut ActivitySnapshot) -> Result<()> {
         },
         started_at: Default::default(),
         failure_attempt: None,
+        needs_model: false,
+        holds_only_copy: false,
         actions: vec![ActivityAction::cli(
             ActivityVerb::Cancel,
             ["cleanup", "dismiss", older::ROW],
@@ -901,29 +1096,132 @@ pub(crate) fn lock_activity_dir(path: &std::path::Path) -> Result<std::fs::File>
     Ok(file)
 }
 
+fn recording_session_id(job: &Job) -> Option<&str> {
+    job.input
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| match job.kind.as_str() {
+            RECORD_FINAL_KIND if !job.key.is_empty() => Some(job.key.as_str()),
+            RECORD_PROVISIONAL_KIND => job
+                .key
+                .split_once('@')
+                .map(|(session, _)| session)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        })
+}
+
+fn journal_issue_cause(info: &RecordingSessionState) -> Option<&'static str> {
+    match info.issue_code.as_deref() {
+        Some("journal_library_unknown") => Some(
+            "This recording was made before BroScribe tracked its library. Open the recording panel to save it in this library or discard it.",
+        ),
+        Some("journal_library_mismatch") => {
+            Some("This recording belongs to another library. Open that library to recover it.")
+        }
+        Some(_) | None if info.issue_corrupt => Some(
+            "The recording's capture files are damaged and couldn't be recovered automatically.",
+        ),
+        _ => None,
+    }
+}
+
+fn job_failure_details(
+    job: &Job,
+    meeting_id: Option<&MeetingId>,
+    session_id: Option<&str>,
+    cause: &str,
+    kept_file_name: Option<&str>,
+    discard_name: Option<String>,
+    frozen_journal_folder: Option<PathBuf>,
+) -> JobFailureDetails {
+    let mut lines = vec![
+        format!("Job: {}", job.id),
+        format!("Kind: {}", job.kind),
+        format!("Attempts: {}", job.attempts),
+        format!("Updated: {}", job.updated_at.to_rfc3339()),
+    ];
+    if let Some(id) = meeting_id {
+        lines.push(format!("Meeting: {id}"));
+    }
+    if let Some(session) = session_id {
+        lines.push(format!("Session: {session}"));
+    }
+    if let Some(name) = kept_file_name {
+        lines.push(format!("Kept file: {name}"));
+    }
+    let cause = cause.trim();
+    if !cause.is_empty() {
+        lines.push(format!("Cause: {cause}"));
+    }
+    JobFailureDetails {
+        text: lines.join("\n"),
+        discard_name,
+        frozen_journal_folder,
+    }
+}
+
 fn queue_activity(
     lib: &Library,
     queue: &Queue,
     snapshot: QueueSnapshot,
     probe: &dyn ProcessProbe,
     at: DateTime<FixedOffset>,
-    mut recording_retryable: impl FnMut(&str) -> bool,
+    mut recording_session: impl FnMut(&str) -> RecordingSessionLookup,
 ) -> ActivitySnapshot {
     let ranks = snapshot.ranks();
     let stale_after = TimeDelta::from_std(queue.stale_after()).unwrap_or(TimeDelta::MAX);
+    // Sessions that already have a non-revoked final recording job supersede
+    // any failed mid-recording draft (`record-provisional`) jobs.
+    let final_sessions: HashSet<String> = snapshot
+        .jobs
+        .iter()
+        .filter(|job| job.kind == RECORD_FINAL_KIND && job.error.as_deref() != Some(REVOKED))
+        .filter_map(recording_session_id)
+        .map(str::to_owned)
+        .collect();
     let mut next_lease_check = None;
     let mut lookup = None;
     let mut meetings = HashMap::new();
     let mut items = Vec::new();
     let mut generation_failures = HashMap::new();
+    let mut job_details = HashMap::new();
+    let mut suppressed_failures = HashMap::new();
+    let mut suppressed_import_paths: HashMap<PathBuf, DateTime<FixedOffset>> = HashMap::new();
     for job in snapshot.jobs {
         let holder = queue.holder(&job, probe, at);
         let held = holder.running();
         let state = state(&job, held);
+        if state == ActivityState::Failed && job.failure_dismissed() {
+            suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
+            if job.kind == IMPORT_KIND
+                && let Some(path) = job.input["path"].as_str().map(PathBuf::from)
+            {
+                let started_at = job.started_at.unwrap_or(job.created_at);
+                suppressed_import_paths
+                    .entry(path)
+                    .and_modify(|existing| *existing = (*existing).max(started_at))
+                    .or_insert(started_at);
+            }
+            continue;
+        }
         let expires_at = matches!(state, ActivityState::Stopped | ActivityState::DoneRecently)
             .then(|| job.updated_at.checked_add_signed(RECENT_FOR))
             .flatten();
         if expires_at.is_some_and(|expires| expires <= at) {
+            continue;
+        }
+        let session_id = recording_session_id(&job).map(str::to_owned);
+        let holds_only_copy = state == ActivityState::Failed && queue.holds_only_copy(&job);
+        if job.kind == RECORD_PROVISIONAL_KIND
+            && state == ActivityState::Failed
+            && !holds_only_copy
+            && session_id
+                .as_deref()
+                .is_some_and(|session| final_sessions.contains(session))
+        {
+            suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
             continue;
         }
         if let Some(check) = job
@@ -954,6 +1252,45 @@ fn queue_activity(
                 })
                 .as_ref()
         });
+        if job.kind == RECORD_PROVISIONAL_KIND
+            && state == ActivityState::Failed
+            && !holds_only_copy
+            && meeting.is_some_and(|m| m.processing.status == ProcessingStatus::Done)
+        {
+            suppressed_failures.insert(job.id.to_string(), job.failure_attempt());
+            continue;
+        }
+        let session_lookup = if job.kind == RECORD_FINAL_KIND && state == ActivityState::Failed {
+            session_id
+                .as_deref()
+                .map(&mut recording_session)
+                .unwrap_or(RecordingSessionLookup::Unavailable)
+        } else {
+            RecordingSessionLookup::Unavailable
+        };
+        let session_gone = matches!(session_lookup, RecordingSessionLookup::Gone);
+        let session_info = match session_lookup {
+            RecordingSessionLookup::Stopped(info) => Some(info),
+            RecordingSessionLookup::Unavailable | RecordingSessionLookup::Gone => None,
+        };
+        let target = if meeting.is_none() {
+            session_info
+                .as_ref()
+                .and_then(|info| info.title.as_deref())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    matches!(
+                        job.kind.as_str(),
+                        RECORD_FINAL_KIND | RECORD_PROVISIONAL_KIND
+                    )
+                    .then(|| session_id.as_deref().map(unnamed_recording))
+                    .flatten()
+                })
+        } else {
+            None
+        };
         let mut actions = Vec::new();
         let local = lib.can_run_job(&job);
         if local
@@ -971,13 +1308,37 @@ fn queue_activity(
                 ["queue", "cancel", job.id.as_str(), "--run", run],
             ));
         }
-        if !held && let Some(action) = retry(lib, &job, meeting, state, &mut recording_retryable) {
+        if !held && let Some(action) = retry(lib, &job, meeting, state, session_info.as_ref()) {
             actions.push(action);
         }
         if let Some(meeting) = meeting {
             actions.push(ActivityAction::cli(
                 ActivityVerb::Open,
                 ["show", meeting.id.as_str()],
+            ));
+        }
+        if local
+            && !held
+            && job.kind == RECORD_FINAL_KIND
+            && state == ActivityState::Failed
+            && session_info.as_ref().is_some_and(|info| info.discardable)
+            && let Some(session) = session_id.as_deref()
+        {
+            actions.push(ActivityAction::cli(
+                ActivityVerb::Discard,
+                ["record", "discard", "--session", session],
+            ));
+        }
+        let failure_attempt = job.failure_attempt();
+        if local
+            && !held
+            && state == ActivityState::Failed
+            && !holds_only_copy
+            && let Some(attempt) = failure_attempt.as_deref()
+        {
+            actions.push(ActivityAction::cli(
+                ActivityVerb::Dismiss,
+                ["queue", "dismiss", job.id.as_str(), "--attempt", attempt],
             ));
         }
         let learning = (job.kind == REIDENTIFY_KIND)
@@ -989,6 +1350,9 @@ fn queue_activity(
             ActivityState::DoneRecently => Some(1.0),
             _ => None,
         };
+        let final_save = (job.kind == RECORD_FINAL_KIND)
+            .then(|| final_save_recovery(job.error.as_deref()))
+            .flatten();
         let words = match state {
             ActivityState::Running => fraction.map_or_else(
                 || "In progress".to_owned(),
@@ -1003,7 +1367,28 @@ fn queue_activity(
                 Some(n) if n > 1 => format!("Queued · {n} jobs ahead"),
                 _ => "Queued".into(),
             },
-            ActivityState::Failed => "Failed".into(),
+            ActivityState::Failed => {
+                if final_save.is_some() {
+                    "Failed".into()
+                } else if holds_only_copy {
+                    "BroScribe kept the moved file in the library folder so nothing was lost. Move it out of the library folder before dismissing this item.".into()
+                } else if let Some(issue) = session_info.as_ref().and_then(journal_issue_cause) {
+                    issue.to_owned()
+                } else {
+                    let base = failed_job_cause(&job.kind, job.error.as_deref());
+                    let missing_capture = local && job.kind == RECORD_FINAL_KIND && session_gone;
+                    match (base, missing_capture) {
+                        (Some(cause), true) => format!(
+                            "{cause} The original recording capture is no longer available to retry."
+                        ),
+                        (None, true) => {
+                            "The original recording capture is no longer available to retry.".into()
+                        }
+                        (Some(cause), false) => cause.to_owned(),
+                        (None, false) => "Failed".into(),
+                    }
+                }
+            }
             ActivityState::DoneWithProblems => "Finished with problems".into(),
             ActivityState::Stopped => "Stopped".into(),
             ActivityState::DoneRecently => "Done".into(),
@@ -1021,26 +1406,66 @@ fn queue_activity(
                 if lines.is_empty() {
                     words
                 } else {
-                    format!("{words}. {}", lines.join(" "))
+                    let prefix = if words.ends_with(['.', '!', '?']) {
+                        words
+                    } else {
+                        format!("{words}.")
+                    };
+                    format!("{prefix} {}", lines.join(" "))
                 }
             }
             None => words,
         };
-        let final_save = (job.kind == RECORD_FINAL_KIND)
-            .then(|| final_save_recovery(job.error.as_deref()))
-            .flatten();
         let words = if local && let Some((prefix, cause)) = final_save {
             format!("{words}. {prefix} {cause}")
         } else if local {
             words
         } else {
-            format!("{words}. This job belongs to another or unconfirmed BroScribe profile.")
+            let prefix = if words.ends_with(['.', '!', '?']) {
+                words
+            } else {
+                format!("{words}.")
+            };
+            format!("{prefix} This job belongs to another or unconfirmed BroScribe profile.")
         };
         if state == ActivityState::Failed
             && matches!(job.kind.as_str(), ENRICH_KIND | TEMPLATE_KIND)
             && let Some(error) = &job.error
         {
             generation_failures.insert(job.id.to_string(), error.clone());
+        }
+        let needs_model = state == ActivityState::Failed && error_needs_model(job.error.as_deref());
+        if state == ActivityState::Failed {
+            let discard_name = meeting
+                .and_then(|m| m.title.clone())
+                .or_else(|| target.clone());
+            let frozen = session_info
+                .as_ref()
+                .and_then(|info| info.frozen_journal_folder.clone());
+            let kept_file_name = holds_only_copy
+                .then(|| match queue.only_copy_of(&job).ok().flatten() {
+                    Some(crate::queue::OnlyCopy::File(path)) => path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                    Some(crate::queue::OnlyCopy::Journal(_)) | None => job
+                        .keeps
+                        .as_deref()
+                        .and_then(std::path::Path::file_name)
+                        .map(|name| name.to_string_lossy().into_owned()),
+                })
+                .flatten();
+            job_details.insert(
+                job.id.to_string(),
+                job_failure_details(
+                    &job,
+                    meeting_id.as_ref(),
+                    session_id.as_deref(),
+                    &words,
+                    kept_file_name.as_deref(),
+                    discard_name,
+                    frozen,
+                ),
+            );
         }
         let import_path = (job.kind == IMPORT_KIND)
             .then(|| job.input["path"].as_str().map(PathBuf::from))
@@ -1053,7 +1478,7 @@ fn queue_activity(
         let label = match state {
             ActivityState::DoneRecently => kind.completed_label(&label),
             ActivityState::Failed if final_save.is_some() => FINAL_SAVE_FAILED.into(),
-            ActivityState::Failed => kind.failed_label(&label),
+            ActivityState::Failed => kind.failed_label_for_job(&job.kind, &label),
             _ => label,
         };
         items.push(ActivityItem {
@@ -1064,6 +1489,7 @@ fn queue_activity(
                 id: m.id.clone(),
                 title: m.title.clone().unwrap_or_else(|| "Untitled meeting".into()),
             }),
+            target,
             state,
             progress: ActivityProgress { fraction, words },
             started_at: job.started_at.unwrap_or(if job.state == JobState::Queued {
@@ -1071,7 +1497,9 @@ fn queue_activity(
             } else {
                 job.created_at
             }),
-            failure_attempt: job.failure_attempt(),
+            failure_attempt,
+            needs_model,
+            holds_only_copy,
             actions,
             expires_at,
             related_meetings: learning.map_or_else(Vec::new, |r| {
@@ -1084,6 +1512,9 @@ fn queue_activity(
         items,
         next_lease_check,
         generation_failures,
+        job_details,
+        suppressed_failures,
+        suppressed_import_paths,
         ..ActivitySnapshot::default()
     }
 }
@@ -1130,6 +1561,7 @@ fn pending_removals(
                 kind: ActivityKind::Other,
                 label: problem.into(),
                 meeting: None,
+                target: None,
                 state: ActivityState::Failed,
                 progress: ActivityProgress {
                     fraction: None,
@@ -1137,6 +1569,8 @@ fn pending_removals(
                 },
                 started_at: Default::default(),
                 failure_attempt: None,
+                needs_model: false,
+                holds_only_copy: false,
                 actions: vec![ActivityAction::app(ActivityVerb::Retry)],
                 expires_at: None,
                 related_meetings: Vec::new(),
@@ -1267,6 +1701,7 @@ fn pending_removals(
             }
             .into(),
             meeting,
+            target: None,
             state: if wait.is_some() || confirmation || discard_confirmation {
                 ActivityState::Queued
             } else {
@@ -1278,6 +1713,8 @@ fn pending_removals(
             },
             started_at: entry.at,
             failure_attempt: Some(request.retry_token()),
+            needs_model: false,
+            holds_only_copy: false,
             actions,
             expires_at: None,
             related_meetings: Vec::new(),
@@ -1551,16 +1988,21 @@ mod tests {
                 Ok(id)
             })
             .unwrap();
+        let attempt = queue.get(&id).unwrap().failure_attempt().unwrap();
+        let dismiss = ActivityAction::cli(
+            ActivityVerb::Dismiss,
+            ["queue", "dismiss", id.as_str(), "--attempt", &attempt],
+        );
         let items = snapshot(&lib, &probe, now()).unwrap().items;
         assert_eq!(items[0].id, id.as_str());
         assert_eq!(items[0].state, ActivityState::Failed);
-        assert!(items[0].actions.is_empty());
+        assert_eq!(items[0].actions, std::slice::from_ref(&dismiss));
 
         let items =
             snapshot_with_recording_retries(&lib, &probe, now(), |session| session == "s-other")
                 .unwrap()
                 .items;
-        assert!(items[0].actions.is_empty());
+        assert_eq!(items[0].actions, std::slice::from_ref(&dismiss));
 
         let items = snapshot_with_recording_retries(&lib, &probe, now(), |session| {
             session == "s-synthetic"
@@ -1569,10 +2011,287 @@ mod tests {
         .items;
         assert_eq!(
             items[0].actions,
-            [ActivityAction::cli(
+            [
+                ActivityAction::cli(
+                    ActivityVerb::Retry,
+                    ["record", "retry", "--session", "s-synthetic"]
+                ),
+                dismiss,
+            ]
+        );
+    }
+
+    #[test]
+    fn superseded_provisional_failure_is_hidden_and_standalone_draft_names_cause_and_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = Probe(true);
+        let session = "s-20260110-100000-cafe";
+        let draft = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_PROVISIONAL_KIND,
+                    &format!("{session}@mic10.system10"),
+                    json!({"session_id": session}),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &draft, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "worker exited without completing the job")
+            .unwrap();
+        lease.release(&lib).unwrap();
+
+        // While no final job exists, the failed draft surfaces with its target
+        // timestamp, plain cause, diagnostic details and durable Dismiss action.
+        let snap = snapshot(&lib, &probe, now()).unwrap();
+        assert_eq!(snap.items.len(), 1);
+        let row = &snap.items[0];
+        assert_eq!(row.id, draft.as_str());
+        assert_eq!(row.label, "Draft transcript failed");
+        assert_eq!(
+            row.target.as_deref(),
+            Some("Recording from Jan 10, 2026 at 10:00")
+        );
+        assert_eq!(
+            row.progress.words,
+            "The background worker stopped unexpectedly."
+        );
+        assert!(row.actions.iter().any(|a| a.verb == ActivityVerb::Dismiss));
+        let details = &snap.job_details[&row.id];
+        assert!(details.text.contains(draft.as_str()));
+        assert!(
+            details
+                .text
+                .contains("Cause: The background worker stopped unexpectedly.")
+        );
+
+        // Once the final recording job exists for the same session (and succeeds),
+        // the superseded failed draft no longer appears in Activity and is
+        // recorded in suppressed_failures so live events don't resurrect it.
+        let final_id = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session}),
+                )
+            })
+            .unwrap();
+        let final_lease = queue.claim(&lib, &final_id, &probe).unwrap().unwrap();
+        final_lease
+            .commit(&lib, JobState::Done, |_, _| Ok(()))
+            .unwrap();
+        final_lease.release(&lib).unwrap();
+
+        let after = snapshot(&lib, &probe, now() + RECENT_FOR).unwrap();
+        assert!(
+            after.items.is_empty(),
+            "superseded failed provisional must not linger: {:?}",
+            after.items
+        );
+        assert!(after.suppressed_failures.contains_key(draft.as_str()));
+    }
+
+    #[test]
+    fn durable_dismiss_hides_failed_job_until_restarted_and_protects_only_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = Probe(true);
+        let session = "s-20260101-093000-abcd";
+        let job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session}),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "model missing: parakeet-tdt")
+            .unwrap();
+        lease.release(&lib).unwrap();
+
+        // When the matching agent reports the session gone, Activity explains
+        // that capture is no longer available and flags needs_model.
+        let snap =
+            snapshot_with_recording_sessions(&lib, &probe, now(), |_| RecordingSessionLookup::Gone)
+                .unwrap();
+        assert_eq!(snap.items.len(), 1);
+        assert!(snap.items[0].needs_model);
+        assert_eq!(
+            snap.items[0].target.as_deref(),
+            Some("Recording from Jan 1, 2026 at 09:30")
+        );
+        assert_eq!(
+            snap.items[0].progress.words,
+            "A model it needs isn't installed. The original recording capture is no longer available to retry."
+        );
+        let attempt = snap.items[0].failure_attempt.clone().unwrap();
+
+        // Stale attempt token is refused.
+        let stale = lib.write(|tx| queue.dismiss_failed(tx, &job, Some("queue:stale"), &probe));
+        assert_eq!(stale.unwrap_err().code(), "job_changed");
+
+        // Exact attempt token durably hides the job from subsequent snapshots.
+        let outcome = lib
+            .write(|tx| queue.dismiss_failed(tx, &job, Some(&attempt), &probe))
+            .unwrap();
+        assert!(outcome.dismissed && outcome.changed);
+        let dismissed_snap = snapshot(&lib, &probe, now()).unwrap();
+        assert!(dismissed_snap.items.is_empty());
+        assert_eq!(
+            dismissed_snap.suppressed_failures.get(job.as_str()),
+            Some(&Some(attempt.clone()))
+        );
+
+        // Second dismiss with the same attempt is idempotent.
+        let again = lib
+            .write(|tx| queue.dismiss_failed(tx, &job, Some(&attempt), &probe))
+            .unwrap();
+        assert!(again.dismissed && !again.changed);
+
+        // Restarting the job clears the dismissal so a new failure surfaces again,
+        // and Copy details stays path-free even when job.error carries a path.
+        lib.write(|tx| {
+            queue.restart_finished(
+                tx,
+                RECORD_FINAL_KIND,
+                session,
+                json!({"session_id": session}),
+            )
+        })
+        .unwrap();
+        let lease2 = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease2
+            .fail_terminal(&lib, "schema error: /synthetic/private/chunk_0001.wav")
+            .unwrap();
+        lease2.release(&lib).unwrap();
+        let resurfaced = snapshot(&lib, &probe, now()).unwrap();
+        assert_eq!(resurfaced.items.len(), 1);
+        assert_eq!(
+            resurfaced.items[0].progress.words,
+            "Its saved data couldn't be read."
+        );
+        assert!(!resurfaced.items[0].progress.words.contains("private"));
+        let details = &resurfaced.job_details[job.as_str()];
+        assert!(!details.text.contains("/synthetic/private"));
+        assert!(
+            details
+                .text
+                .contains("Cause: Its saved data couldn't be read.")
+        );
+
+        // A job holding the user's only copy of a moved file cannot be dismissed
+        // and names the kept file (basename only) in Copy details.
+        let moved = lib
+            .write(|tx| queue.enqueue(tx, IMPORT_KIND, "only-copy", json!({"path": "a.wav"})))
+            .unwrap();
+        let kept = queue.job_dir(&moved).join("source.wav");
+        std::fs::write(&kept, b"audio").unwrap();
+        let move_lease = queue.claim(&lib, &moved, &probe).unwrap().unwrap();
+        move_lease
+            .fail_keeping(&lib, "decode error: bad audio", kept)
+            .unwrap();
+        move_lease.release(&lib).unwrap();
+        let only_copy_snap = snapshot(&lib, &probe, now()).unwrap();
+        let row = only_copy_snap
+            .items
+            .iter()
+            .find(|i| i.id == moved.as_str())
+            .unwrap();
+        assert!(row.holds_only_copy);
+        assert!(!row.actions.iter().any(|a| a.verb == ActivityVerb::Dismiss));
+        assert!(
+            row.progress
+                .words
+                .contains("Move it out of the library folder")
+        );
+        let kept_details = &only_copy_snap.job_details[moved.as_str()];
+        assert!(kept_details.text.contains("Kept file: source.wav"));
+        assert!(
+            !kept_details
+                .text
+                .contains(&temp.path().display().to_string())
+        );
+        let refused = lib.write(|tx| queue.dismiss_failed(tx, &moved, None, &probe));
+        assert_eq!(refused.unwrap_err().code(), "holds_only_copy");
+    }
+
+    #[test]
+    fn failed_final_recording_with_stopped_session_exposes_title_retry_and_discard() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib = Library::open(temp.path()).unwrap();
+        let queue = Queue::open(lib.root()).unwrap();
+        let probe = Probe(true);
+        let session = "s-20260105-110000-beef";
+        let job = lib
+            .write(|tx| {
+                queue.enqueue(
+                    tx,
+                    RECORD_FINAL_KIND,
+                    session,
+                    json!({"session_id": session}),
+                )
+            })
+            .unwrap();
+        let lease = queue.claim(&lib, &job, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, "worker crashed").unwrap();
+        lease.release(&lib).unwrap();
+
+        let snap = snapshot_with_recording_sessions(&lib, &probe, now(), |s| {
+            if s == session {
+                RecordingSessionLookup::Stopped(RecordingSessionState {
+                    retryable: true,
+                    discardable: true,
+                    title: Some("Synthetic sprint review".into()),
+                    issue_code: None,
+                    issue_corrupt: false,
+                    frozen_journal_folder: None,
+                })
+            } else {
+                RecordingSessionLookup::Gone
+            }
+        })
+        .unwrap();
+        let row = &snap.items[0];
+        assert_eq!(row.target.as_deref(), Some("Synthetic sprint review"));
+        assert_eq!(
+            row.progress.words,
+            "The background worker stopped unexpectedly."
+        );
+        let verbs: Vec<_> = row.actions.iter().map(|a| a.verb).collect();
+        assert_eq!(
+            verbs,
+            [
                 ActivityVerb::Retry,
-                ["record", "retry", "--session", "s-synthetic"]
-            )]
+                ActivityVerb::Discard,
+                ActivityVerb::Dismiss
+            ]
+        );
+        let discard = row
+            .actions
+            .iter()
+            .find(|a| a.verb == ActivityVerb::Discard)
+            .unwrap();
+        assert_eq!(
+            discard.command.as_deref(),
+            Some(
+                &[
+                    "record".to_owned(),
+                    "discard".to_owned(),
+                    "--session".to_owned(),
+                    session.to_owned(),
+                ][..]
+            ),
+            "published discard action must not pre-fill --yes"
         );
     }
 
@@ -1595,7 +2314,7 @@ mod tests {
                 json!({}),
                 "Making a draft transcript",
                 "Transcription complete",
-                "Transcription failed",
+                "Draft transcript failed",
             ),
             (
                 REPROCESS_KIND,

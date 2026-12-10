@@ -167,7 +167,9 @@ pub fn generation_cause(stored: &str) -> String {
             Some(broscribe_core::publication::TRANSCRIPT_CHANGED)
         }
         "interrupted" => Some("It was stopped before it finished."),
-        "worker crashed" => Some("BroScribe's background worker stopped unexpectedly."),
+        "worker crashed" | "worker exited without completing the job" => {
+            Some("BroScribe's background worker stopped unexpectedly.")
+        }
         "worker exhausted its attempts" => Some("Every attempt stopped unexpectedly."),
         broscribe_core::queue::REVOKED => Some("Its meeting was deleted."),
         // The run's own error when it was interrupted ("enrichment of m-…

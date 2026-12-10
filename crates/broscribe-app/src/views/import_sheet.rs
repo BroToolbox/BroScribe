@@ -1022,12 +1022,15 @@ impl ActivityProvider for ImportRuns {
                     kind,
                     label,
                     meeting,
+                    target: None,
                     state,
                     progress: ActivityProgress {
                         fraction: (state == ActivityState::DoneRecently).then_some(1.0),
                         words: run.words(),
                     },
                     failure_attempt: None,
+                    needs_model: false,
+                    holds_only_copy: false,
                     started_at: run.started_at,
                     actions,
                     expires_at: run

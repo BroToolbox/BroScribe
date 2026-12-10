@@ -438,6 +438,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             QueueCmd::Status => queue::status(ctx),
             QueueCmd::RetryPlayback { job } => queue::retry_playback(ctx, &job),
             QueueCmd::Cancel { job, run } => meeting_edits::cancel_generation(ctx, &job, run),
+            QueueCmd::Dismiss { job, attempt } => queue::dismiss(ctx, &job, attempt.as_deref()),
             QueueCmd::DiscardSetup { session } => queue::discard_setup(ctx, session.as_deref()),
             QueueCmd::Prune(args) => queue::prune(ctx, &args),
         },

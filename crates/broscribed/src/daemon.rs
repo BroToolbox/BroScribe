@@ -505,6 +505,7 @@ impl Shared {
             index: lock(&self.index).clone(),
             install: lock(&self.install).hold(),
             build: self.cfg.build.clone(),
+            startup_pending: self.startup_pending.load(Ordering::Acquire),
         }
     }
 
@@ -2558,6 +2559,16 @@ fn maintain_lifecycle(s: &Shared) {
     // Atomic-write temps of writers that died long ago (never a live one).
     if let Err(error) = lifecycle::sweep_orphan_temps(&s.lib, &s.cfg.data_dir, s.probe.as_ref()) {
         tracing::warn!(code = error.code(), "removing abandoned temporary files");
+    }
+    if let Ok(Some(queue)) = broscribe_core::queue::Queue::open_existing(s.lib.root())
+        && let Err(error) = s
+            .lib
+            .write(|tx| queue.sweep_superseded_provisional(tx, s.probe.as_ref()))
+    {
+        tracing::debug!(
+            code = error.code(),
+            "could not sweep superseded provisional recording jobs"
+        );
     }
     refresh_stopped(s);
 }

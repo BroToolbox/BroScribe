@@ -176,12 +176,11 @@ impl Render for ActivityToolbar {
                         .entry(row.item.id.clone())
                         .or_insert_with(|| cx.focus_handle());
                 }
-                if row
-                    .item
-                    .actions
-                    .iter()
-                    .any(|action| action.dismisses_foreign_cleanup() || action.keeps_discard())
-                {
+                if row.item.actions.iter().any(|action| {
+                    action.verb == broscribe_core::activity::ActivityVerb::Discard
+                        || action.dismisses_foreign_cleanup()
+                        || action.keeps_discard()
+                }) {
                     self.dismissal_focus
                         .entry(row.item.id.clone())
                         .or_insert_with(|| cx.focus_handle());

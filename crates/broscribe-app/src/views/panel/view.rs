@@ -28,6 +28,40 @@ struct LiveRowAction {
     description: String,
 }
 
+pub(crate) fn populate_discard_items(
+    spec: &mut kit::ConfirmSpec,
+    frozen: Option<&std::path::Path>,
+    audio_id: &'static str,
+    transcript_id: &'static str,
+    samples_id: &'static str,
+    people_id: &'static str,
+    frozen_id: &'static str,
+) {
+    use kit::confirm_line as line;
+    spec.goes = vec![
+        line(
+            transcript_id,
+            "The live transcript and any draft transcript",
+        ),
+        line(samples_id, "Voice samples from this recording"),
+    ];
+    spec.stays = vec![line(
+        people_id,
+        "People you confirmed as participants, including ones added by name",
+    )];
+    if let Some(folder) = frozen {
+        spec.stays.insert(
+            0,
+            line(
+                frozen_id,
+                format!("The old audio stays on disk in {}.", folder.display()),
+            ),
+        );
+    } else {
+        spec.goes.insert(0, line(audio_id, "The audio"));
+    }
+}
+
 fn discard_spec(active: bool, frozen: Option<&std::path::Path>) -> kit::ConfirmSpec {
     use kit::confirm_line as line;
     let mut spec = kit::ConfirmSpec::new(
@@ -42,28 +76,15 @@ fn discard_spec(active: bool, frozen: Option<&std::path::Path>) -> kit::ConfirmS
     } else {
         line("discard-processing", "Its processing is cancelled.")
     });
-    spec.goes = vec![
-        line(
-            "discard-disclosure",
-            "The live transcript and any draft transcript",
-        ),
-        line("discard-voice-samples", "Voice samples from this recording"),
-    ];
-    spec.stays = vec![line(
+    populate_discard_items(
+        &mut spec,
+        frozen,
+        "discard-audio",
+        "discard-disclosure",
+        "discard-voice-samples",
         "discard-people",
-        "People you confirmed as participants, including ones added by name",
-    )];
-    if let Some(folder) = frozen {
-        spec.stays.insert(
-            0,
-            line(
-                "discard-frozen-audio",
-                format!("The old audio stays on disk in {}.", folder.display()),
-            ),
-        );
-    } else {
-        spec.goes.insert(0, line("discard-audio", "The audio"));
-    }
+        "discard-frozen-audio",
+    );
     spec
 }
 

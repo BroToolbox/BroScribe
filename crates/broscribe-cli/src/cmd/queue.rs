@@ -29,6 +29,24 @@ pub(super) fn retry_playback(ctx: &mut Ctx<'_>, job: &broscribe_core::queue::Job
     })
 }
 
+pub(super) fn dismiss(
+    ctx: &mut Ctx<'_>,
+    job: &broscribe_core::queue::JobId,
+    attempt: Option<&str>,
+) -> Result<()> {
+    let lib = ctx.library_existing(&ctx.config()?)?;
+    let queue = Queue::open_existing(lib.root())?.ok_or_else(|| Error::NotFound("job".into()))?;
+    let outcome =
+        lib.write(|tx| queue.dismiss_failed(tx, job, attempt, ctx.deps.process.as_ref()))?;
+    ctx.emit(to_value(&outcome)?, |out| {
+        if outcome.changed {
+            writeln!(out, "Dismissed {} from Activity.", outcome.job_id)
+        } else {
+            writeln!(out, "Already dismissed ({}).", outcome.job_id)
+        }
+    })
+}
+
 fn human_line(e: &WorkerEvent) -> String {
     let job = match (&e.job_id, &e.kind) {
         (Some(id), Some(kind)) => format!("{id} {kind}"),
@@ -201,6 +219,7 @@ pub(super) fn status(ctx: &mut Ctx<'_>) -> Result<()> {
             "state": job.state.as_str(),
             "attempts": job.attempts,
             "error": job.error,
+            "dismissed": job.failure_dismissed(),
             "lease_pid": job.lease.as_ref().map(|l| l.pid),
             "runnable": pending,
             "created_at": job.created_at,
@@ -220,13 +239,18 @@ pub(super) fn status(ctx: &mut Ctx<'_>) -> Result<()> {
                 };
                 writeln!(
                     out,
-                    "{}  {:<28} {:<8} attempts {}{held}{}",
+                    "{}  {:<28} {:<8} attempts {}{held}{}{}",
                     job.id,
                     row["label"].as_str().unwrap_or(&job.kind),
                     job.state.as_str(),
                     job.attempts,
                     if row["runnable"] == true {
                         "  (runnable)"
+                    } else {
+                        ""
+                    },
+                    if row["dismissed"] == true {
+                        "  (dismissed)"
                     } else {
                         ""
                     }

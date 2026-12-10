@@ -51,7 +51,7 @@
 //!   `source_id` in `meeting.json`), not only by queue keys: the queue may have
 //!   been cleaned or deleted while the meetings remain.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -378,6 +378,11 @@ pub struct Job {
     /// Files omitted or kept by the recording pass that saved the meeting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_recovery: Vec<crate::cleanup::LeftItem>,
+    /// Failure attempt dismissed from Activity (matches [`Self::failure_attempt`]).
+    /// Cleared whenever the job is restarted or claimed again, so a later failure
+    /// on the same job ID surfaces again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_attempt: Option<String>,
 }
 
 impl Job {
@@ -402,6 +407,15 @@ impl Job {
                 self.attempts,
             )
         })
+    }
+
+    /// Whether this job's current failure attempt has been durably dismissed
+    /// from Activity.
+    pub fn failure_dismissed(&self) -> bool {
+        self.state == JobState::Failed
+            && self
+                .failure_attempt()
+                .is_some_and(|attempt| self.dismissed_attempt.as_deref() == Some(attempt.as_str()))
     }
 
     /// The failure this run left, if the stored request still matches the
@@ -635,6 +649,15 @@ pub enum StoppedRelease {
     /// holder's PID is alive (it was not stopped, or its PID was reused);
     /// the lease goes stale and is taken over as a crash.
     HolderAlive,
+}
+
+/// Result of [`Queue::dismiss_failed`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DismissFailedOutcome {
+    pub job_id: JobId,
+    pub attempt: String,
+    pub dismissed: bool,
+    pub changed: bool,
 }
 
 /// What [`Queue::prune`] removes; everything else stays.
@@ -1019,6 +1042,7 @@ impl Queue {
             job.created_at = at;
             job.started_at = None;
             job.generation_run = generation_run(kind);
+            job.dismissed_attempt = None;
         }
         job.not_before = None;
         job.updated_at = at;
@@ -1210,6 +1234,7 @@ impl Queue {
         job.keeps = None;
         job.not_before = None;
         job.started_at = None;
+        job.dismissed_attempt = None;
         if !job_holds_legacy_files(job, &self.job_dir(&job.id))? {
             job.owned_staging = true;
         }
@@ -1272,6 +1297,7 @@ impl Queue {
             stage_ids: BTreeMap::new(),
             move_attempt: None,
             recording_recovery: Vec::new(),
+            dismissed_attempt: None,
         };
         self.write_job(&job)?;
         Ok(id)
@@ -1513,6 +1539,7 @@ impl Queue {
             if matches!(job.state, JobState::Queued | JobState::Failed) {
                 job.state = JobState::Running;
                 job.error = None;
+                job.dismissed_attempt = None;
             }
             job.updated_at = at;
             self.write_job(&job)?;
@@ -1639,6 +1666,7 @@ impl Queue {
         }
         job.state = JobState::Failed;
         job.error = Some(error.into());
+        job.dismissed_attempt = None;
         job.updated_at = at;
         self.write_job(&job)?;
         Ok(true)
@@ -1659,6 +1687,7 @@ impl Queue {
             job.state = JobState::Failed;
             job.error = Some("worker crashed".into());
             job.attempts += 1;
+            job.dismissed_attempt = None;
             job.updated_at = at;
         }
         self.write_job(job)
@@ -1678,8 +1707,170 @@ impl Queue {
         require_job_profile(tx.library(), &job)?;
         job.state = state;
         job.error = error;
+        job.dismissed_attempt = None;
         job.updated_at = now();
         self.write_job(&job)
+    }
+
+    /// Durably dismisses a terminal failed job from Activity without removing
+    /// its files, recording, or journal. Refuses live jobs, jobs keeping the
+    /// user's only copy of a moved file, foreign-profile jobs, and attempts
+    /// that changed since `expected_attempt`.
+    pub fn dismiss_failed(
+        &self,
+        tx: &WriteTx<'_>,
+        id: &JobId,
+        expected_attempt: Option<&str>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<DismissFailedOutcome> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let mut job = self.get(id)?;
+        let lib = tx.library();
+        if !lib.can_run_job(&job) {
+            return Err(Error::Service {
+                code: "job_other_profile",
+                message: "Open the BroScribe profile that started this job to dismiss it.".into(),
+            });
+        }
+        if self.is_held(&job, probe) {
+            return Err(Error::InvalidInput("This job is still running.".into()));
+        }
+        if matches!(job.error.as_deref(), Some(GENERATION_CANCELLED | REVOKED)) {
+            return Err(Error::InvalidInput(
+                "This job is not in a failed state that can be dismissed.".into(),
+            ));
+        }
+        if self.holds_only_copy(&job) {
+            return Err(Error::Service {
+                code: "holds_only_copy",
+                message: "This job keeps the only copy of a moved file. Move the file out of the library folder before dismissing it.".into(),
+            });
+        }
+        let terminal_failed = job.state == JobState::Failed
+            && (job.attempts >= MAX_ATTEMPTS || job.is_interactive() || job.keeps_file());
+        if !terminal_failed {
+            return Err(Error::InvalidInput(
+                "This job is not in a failed state that can be dismissed.".into(),
+            ));
+        }
+        let attempt = job.failure_attempt().ok_or_else(|| {
+            Error::InvalidInput("This job is not in a failed state that can be dismissed.".into())
+        })?;
+        if let Some(expected) = expected_attempt
+            && expected != attempt
+        {
+            return Err(Error::Service {
+                code: "job_changed",
+                message: "This job changed since you viewed it. Refresh Activity and try again."
+                    .into(),
+            });
+        }
+        if job.dismissed_attempt.as_deref() == Some(attempt.as_str()) {
+            return Ok(DismissFailedOutcome {
+                job_id: job.id,
+                attempt,
+                dismissed: true,
+                changed: false,
+            });
+        }
+        job.dismissed_attempt = Some(attempt.clone());
+        self.write_job(&job)?;
+        Ok(DismissFailedOutcome {
+            job_id: job.id,
+            attempt,
+            dismissed: true,
+            changed: true,
+        })
+    }
+
+    /// Removes permanently `failed` (or revoked) provisional jobs for
+    /// `session_id` once the final recording job has finished. Completed
+    /// (`done`), queued, held, legacy, referenced, or unlisted-file folders
+    /// stay untouched.
+    pub fn remove_superseded_provisional(
+        &self,
+        tx: &mut WriteTx<'_>,
+        session_id: &str,
+        probe: &dyn ProcessProbe,
+    ) -> Result<usize> {
+        if session_id.is_empty() {
+            return Ok(0);
+        }
+        let sessions = HashSet::from([session_id.to_owned()]);
+        self.remove_superseded_provisional_for_sessions(tx, &sessions, probe)
+    }
+
+    /// Removes permanently `failed` (or revoked) provisional jobs whose
+    /// session already has a completed (`done`) final recording job in the
+    /// queue. Used at daemon startup to clear stale draft failures left by
+    /// earlier versions.
+    pub fn sweep_superseded_provisional(
+        &self,
+        tx: &mut WriteTx<'_>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<usize> {
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        let done_sessions: HashSet<String> = self
+            .list(RECORD_FINAL_KIND)?
+            .into_iter()
+            .filter(|job| job.state == JobState::Done)
+            .filter_map(|job| final_job_session_id(&job).map(str::to_owned))
+            .collect();
+        if done_sessions.is_empty() {
+            return Ok(0);
+        }
+        self.remove_superseded_provisional_locked(tx, &done_sessions, probe)
+    }
+
+    fn remove_superseded_provisional_for_sessions(
+        &self,
+        tx: &mut WriteTx<'_>,
+        sessions: &HashSet<String>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<usize> {
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let _q = self.lock(QueueLock::DEFAULT_WAIT)?;
+        self.remove_superseded_provisional_locked(tx, sessions, probe)
+    }
+
+    fn remove_superseded_provisional_locked(
+        &self,
+        tx: &WriteTx<'_>,
+        sessions: &HashSet<String>,
+        probe: &dyn ProcessProbe,
+    ) -> Result<usize> {
+        let mut removed = 0;
+        let mut references = JobReferences::new(&self.root);
+        let at = self.lease_now();
+        let lib = tx.library();
+        for job in self.list(RECORD_PROVISIONAL_KIND)? {
+            let Some(session) = provisional_job_session_id(&job) else {
+                continue;
+            };
+            if !sessions.contains(session) {
+                continue;
+            }
+            if !lib.can_run_job(&job) || self.folder_in_use(&job, probe, at) {
+                continue;
+            }
+            let terminal_failed = job.state == JobState::Failed
+                && (job.attempts >= MAX_ATTEMPTS
+                    || job.is_interactive()
+                    || job.error.as_deref() == Some(REVOKED));
+            if !terminal_failed {
+                continue;
+            }
+            let dir = self.job_dir(&job.id);
+            if job_holds_legacy_files(&job, &dir)? || references.protection(&dir).is_some() {
+                continue;
+            }
+            if clean_job_dir(&job, &dir, true)?.removed_dir {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Retry this failed playback request in its own cache destination.
@@ -1741,6 +1932,7 @@ impl Queue {
         job.error = Some(error);
         job.keeps = Some(kept);
         job.attempts = job.attempts.max(MAX_ATTEMPTS);
+        job.dismissed_attempt = None;
         job.updated_at = at;
         self.write_job(&job)?;
         Ok(true)
@@ -2078,6 +2270,7 @@ impl Queue {
         job.error = Some(reason.into());
         job.attempts = job.attempts.max(MAX_ATTEMPTS);
         job.not_before = None;
+        job.dismissed_attempt = None;
         crate::cleanup::fence_lease(&mut job.lease);
         job.updated_at = now();
         self.write_job(job)
@@ -2881,6 +3074,42 @@ pub enum OnlyCopy {
     Journal(PathBuf),
 }
 
+fn provisional_job_session_id(job: &Job) -> Option<&str> {
+    let key_session = job
+        .key
+        .split_once('@')
+        .map(|(session, _)| session)
+        .filter(|s| !s.is_empty());
+    let input_session = job
+        .input
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    match (key_session, input_session) {
+        (Some(k), Some(i)) if k == i => Some(k),
+        (Some(_), Some(_)) => None,
+        (Some(k), None) => Some(k),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    }
+}
+
+fn final_job_session_id(job: &Job) -> Option<&str> {
+    let key_session = (!job.key.is_empty()).then_some(job.key.as_str());
+    let input_session = job
+        .input
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    match (key_session, input_session) {
+        (Some(k), Some(i)) if k == i => Some(k),
+        (Some(_), Some(_)) => None,
+        (Some(k), None) => Some(k),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    }
+}
+
 /// Whether `job` was created by an older version of BroScribe and its folder
 /// still holds files besides `job.json` (which may include staged audio
 /// referenced by another meeting or library and must stay frozen).
@@ -2995,6 +3224,7 @@ fn mark_interrupted(job: &mut Job, at: DateTime<FixedOffset>) {
     job.state = JobState::Failed;
     job.error = Some(INTERRUPTED.into());
     job.attempts = job.attempts.max(MAX_ATTEMPTS);
+    job.dismissed_attempt = None;
     job.updated_at = at;
 }
 
@@ -3558,6 +3788,7 @@ impl LeaseHandle {
             if restart {
                 job.attempts = 0;
                 job.error = None;
+                job.dismissed_attempt = None;
             }
             let at = now();
             if restart {
@@ -3624,10 +3855,12 @@ impl LeaseHandle {
                 job.state = JobState::Done;
                 job.error = None;
                 job.not_before = None;
+                job.dismissed_attempt = None;
             }
             Some(Next::Fail { error, terminal }) => {
                 job.state = JobState::Failed;
                 job.error = Some(error);
+                job.dismissed_attempt = None;
                 job.attempts += 1;
                 if terminal {
                     job.attempts = job.attempts.max(MAX_ATTEMPTS);
@@ -3638,6 +3871,7 @@ impl LeaseHandle {
                 job.error = None;
                 job.created_at = at;
                 job.not_before = not_before;
+                job.dismissed_attempt = None;
             }
         }
         if let Some(lease) = job.lease.as_mut() {
@@ -3694,6 +3928,7 @@ impl LeaseHandle {
             let mut job = self.held_job()?;
             job.state = state;
             job.error = error;
+            job.dismissed_attempt = None;
             if state == JobState::Failed {
                 job.attempts = match budget {
                     FailureBudget::Count => job.attempts + 1,
@@ -5698,6 +5933,7 @@ mod tests {
             stage_ids: BTreeMap::new(),
             move_attempt: None,
             recording_recovery: Vec::new(),
+            dismissed_attempt: None,
         };
         assert_eq!(job.owner(&session), mine);
         assert!(job_refers_to(&job, &meeting));
@@ -5793,5 +6029,330 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "already_exists");
         assert_eq!(fs::read(&bad_audio).unwrap(), b"restored bad");
+    }
+
+    #[test]
+    fn remove_superseded_provisional_cleans_terminal_drafts_and_keeps_active_or_other_sessions() {
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[]);
+        let session = "s-20260102-100000-abcd";
+        let other_session = "s-20260102-110000-ef01";
+
+        let (
+            failed_draft,
+            done_draft,
+            queued_draft,
+            other_draft,
+            mismatched_draft,
+            unlisted_draft,
+            only_copy_draft,
+        ) = lib
+            .write(|tx| {
+                Ok((
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic10.system10"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic20.system20"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic30.system30"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{other_session}@mic10.system10"),
+                        serde_json::json!({"session_id": other_session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{other_session}@mic20.system20"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic40.system40"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic50.system50"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                ))
+            })
+            .unwrap();
+
+        for id in [
+            &failed_draft,
+            &other_draft,
+            &mismatched_draft,
+            &unlisted_draft,
+        ] {
+            let lease = q.claim(&lib, id, &probe).unwrap().unwrap();
+            lease
+                .fail_terminal(&lib, "worker exited without completing the job")
+                .unwrap();
+            lease.release(&lib).unwrap();
+        }
+        fs::write(q.job_dir(&unlisted_draft).join("extra.txt"), b"keep").unwrap();
+
+        let kept_file = q.job_dir(&only_copy_draft).join("moved.wav");
+        fs::write(&kept_file, b"audio").unwrap();
+        lib.write(|tx| {
+            q.keep_file(
+                tx,
+                &only_copy_draft,
+                kept_file.clone(),
+                "kept".into(),
+                &probe,
+            )
+        })
+        .unwrap();
+
+        let lease = q.claim(&lib, &done_draft, &probe).unwrap().unwrap();
+        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+        lease.release(&lib).unwrap();
+
+        assert_eq!(
+            lib.write(|tx| q.remove_superseded_provisional(tx, "", &probe))
+                .unwrap(),
+            0
+        );
+
+        let removed = lib
+            .write(|tx| q.remove_superseded_provisional(tx, session, &probe))
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!q.job_dir(&failed_draft).exists());
+        assert!(
+            q.job_dir(&done_draft).exists(),
+            "completed provisional stays for normal history/prune"
+        );
+        assert!(
+            q.job_dir(&queued_draft).exists(),
+            "queued provisional stays untouched"
+        );
+        assert!(
+            q.job_dir(&other_draft).exists(),
+            "other session's draft stays untouched"
+        );
+        assert!(
+            q.job_dir(&mismatched_draft).exists(),
+            "draft whose key and input disagree on session stays untouched"
+        );
+        assert!(
+            q.job_dir(&unlisted_draft).exists(),
+            "draft folder with unlisted files stays untouched"
+        );
+        assert!(
+            q.job_dir(&only_copy_draft).exists(),
+            "draft folder holding the only copy of a kept file stays untouched"
+        );
+    }
+
+    #[test]
+    fn dismiss_failed_enforces_state_lease_profile_only_copy_and_attempt_guards() {
+        let (tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[]);
+
+        let other_dir = tmp.path().join("other-profile");
+        fs::create_dir_all(&other_dir).unwrap();
+        let other_session = "s-20260107-100000-face";
+        let (queued, done, retryable, active_lease, revoked, cancelled, only_copy, foreign) = lib
+            .write(|tx| {
+                Ok((
+                    q.enqueue(tx, IMPORT_KIND, "queued", serde_json::json!({}))?,
+                    q.enqueue(tx, IMPORT_KIND, "done", serde_json::json!({}))?,
+                    q.enqueue(tx, IMPORT_KIND, "retryable", serde_json::json!({}))?,
+                    q.enqueue(tx, IMPORT_KIND, "active", serde_json::json!({}))?,
+                    q.enqueue(tx, IMPORT_KIND, "revoked", serde_json::json!({}))?,
+                    q.enqueue(tx, ENRICH_KIND, "cancelled", serde_json::json!({}))?,
+                    q.enqueue(tx, IMPORT_KIND, "only-copy", serde_json::json!({}))?,
+                    q.enqueue(
+                        tx,
+                        RECORD_FINAL_KIND,
+                        other_session,
+                        serde_json::json!({
+                            "session_id": other_session,
+                            "journal_dir": crate::lifecycle::journal_root(&other_dir).join(other_session),
+                        }),
+                    )?,
+                ))
+            })
+            .unwrap();
+
+        let lease = q.claim(&lib, &done, &probe).unwrap().unwrap();
+        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+        lease.release(&lib).unwrap();
+
+        let lease = q.claim(&lib, &retryable, &probe).unwrap().unwrap();
+        lease.fail(&lib, "temporary error").unwrap();
+        lease.release(&lib).unwrap();
+
+        let held = q.claim(&lib, &active_lease, &probe).unwrap().unwrap();
+
+        lib.write(|tx| q.revoke(tx, &revoked, &probe)).unwrap();
+
+        let lease = q.claim(&lib, &cancelled, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, GENERATION_CANCELLED).unwrap();
+        lease.release(&lib).unwrap();
+
+        let kept_file = q.job_dir(&only_copy).join("moved.wav");
+        fs::write(&kept_file, b"audio").unwrap();
+        lib.write(|tx| q.keep_file(tx, &only_copy, kept_file.clone(), "kept".into(), &probe))
+            .unwrap();
+
+        let lease = q.claim(&lib, &foreign, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, "worker crashed").unwrap();
+        lease.release(&lib).unwrap();
+
+        for id in [&queued, &done, &retryable, &revoked, &cancelled] {
+            let err = lib
+                .write(|tx| q.dismiss_failed(tx, id, None, &probe))
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "expected refusal for {id}");
+        }
+
+        // Live lease refused even if we try to dismiss it.
+        let err = lib
+            .write(|tx| q.dismiss_failed(tx, &active_lease, None, &probe))
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        held.release(&lib).unwrap();
+
+        // Only-copy refused with holds_only_copy.
+        let err = lib
+            .write(|tx| q.dismiss_failed(tx, &only_copy, None, &probe))
+            .unwrap_err();
+        assert_eq!(err.code(), "holds_only_copy");
+
+        // Foreign profile refused with job_other_profile when profile is scoped.
+        let scoped_lib = lib
+            .clone()
+            .with_cleanup_profile(&tmp.path().join("local-profile"));
+        let err = scoped_lib
+            .write(|tx| q.dismiss_failed(tx, &foreign, None, &probe))
+            .unwrap_err();
+        assert_eq!(err.code(), "job_other_profile");
+
+        // Mismatched attempt token refused with job_changed, then matching succeeds.
+        let terminal = lib
+            .write(|tx| q.enqueue(tx, IMPORT_KIND, "terminal", serde_json::json!({})))
+            .unwrap();
+        let lease = q.claim(&lib, &terminal, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, "worker crashed").unwrap();
+        lease.release(&lib).unwrap();
+        let err = lib
+            .write(|tx| q.dismiss_failed(tx, &terminal, Some("queue:wrong"), &probe))
+            .unwrap_err();
+        assert_eq!(err.code(), "job_changed");
+        let attempt = q.get(&terminal).unwrap().failure_attempt().unwrap();
+        let ok = lib
+            .write(|tx| q.dismiss_failed(tx, &terminal, Some(&attempt), &probe))
+            .unwrap();
+        assert!(ok.dismissed && ok.changed);
+        // Revoking a previously dismissed job clears dismissed_attempt.
+        lib.write(|tx| q.revoke(tx, &terminal, &probe)).unwrap();
+        assert!(q.get(&terminal).unwrap().dismissed_attempt.is_none());
+    }
+
+    #[test]
+    fn sweep_removes_superseded_failed_provisional_jobs_and_prune_respects_plan() {
+        let (_tmp, lib, q) = setup();
+        let probe = Probe::new(100, &[]);
+        let session = "s-20260103-100000-cafe";
+
+        let (draft, final_job) = lib
+            .write(|tx| {
+                Ok((
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        &format!("{session}@mic10.system10"),
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_FINAL_KIND,
+                        session,
+                        serde_json::json!({"session_id": session}),
+                    )?,
+                ))
+            })
+            .unwrap();
+
+        let lease = q.claim(&lib, &draft, &probe).unwrap().unwrap();
+        lease
+            .fail_terminal(&lib, "worker exited without completing the job")
+            .unwrap();
+        lease.release(&lib).unwrap();
+
+        let lease = q.claim(&lib, &final_job, &probe).unwrap().unwrap();
+        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+        lease.release(&lib).unwrap();
+
+        // Prune strictly matches prune_plan and never removes folders outside its
+        // filters, budget, and PruneReport.
+        let criteria = PruneCriteria {
+            done: true,
+            failed: false,
+            quarantine_invalid: false,
+            min_age: Duration::ZERO,
+            kinds: vec![RECORD_FINAL_KIND.into()],
+            limit: 1,
+        };
+        let plan = q.prune_plan(&probe, &criteria).unwrap();
+        assert_eq!(plan.removed.len(), 1);
+        assert_eq!(plan.removed[0].id, final_job);
+        let report = lib.write(|tx| q.prune(tx, &probe, &criteria)).unwrap();
+        assert_eq!(report.removed, plan.removed);
+        assert!(q.job_dir(&draft).exists());
+
+        // Startup sweep removes leftover superseded failed provisional jobs
+        // whose final job is Done in the queue, leaving the Done final job intact.
+        let (draft2, final2) = lib
+            .write(|tx| {
+                Ok((
+                    q.enqueue(
+                        tx,
+                        RECORD_PROVISIONAL_KIND,
+                        "s-20260104-100000-beef@mic10.system10",
+                        serde_json::json!({"session_id": "s-20260104-100000-beef"}),
+                    )?,
+                    q.enqueue(
+                        tx,
+                        RECORD_FINAL_KIND,
+                        "s-20260104-100000-beef",
+                        serde_json::json!({"session_id": "s-20260104-100000-beef"}),
+                    )?,
+                ))
+            })
+            .unwrap();
+        let lease = q.claim(&lib, &draft2, &probe).unwrap().unwrap();
+        lease.fail_terminal(&lib, "worker crashed").unwrap();
+        lease.release(&lib).unwrap();
+        let lease = q.claim(&lib, &final2, &probe).unwrap().unwrap();
+        lease.commit(&lib, JobState::Done, |_, _| Ok(())).unwrap();
+        lease.release(&lib).unwrap();
+
+        let swept = lib
+            .write(|tx| q.sweep_superseded_provisional(tx, &probe))
+            .unwrap();
+        assert_eq!(swept, 1);
+        assert!(!q.job_dir(&draft2).exists());
+        assert!(q.job_dir(&final2).exists());
     }
 }
