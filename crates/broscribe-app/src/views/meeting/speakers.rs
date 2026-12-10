@@ -1174,6 +1174,28 @@ impl MeetingView {
                     .text_role(TextRole::Caption)
                     .text_color(caption)
             }))
+            .children(
+                data.meeting
+                    .speaker(speaker)
+                    .and_then(|speaker| speaker.identity_conflict.as_ref())
+                    .map(|conflict| {
+                        let names = identity_conflict_names(conflict, &data.people);
+                        div().flex().flex_wrap().gap(kit::SPACE_2).children(
+                            identity_conflict_people(conflict).enumerate().filter_map(
+                                |(ix, person)| {
+                                    self.reference_voice_button(
+                                        ("speaker-conflict-reference", ix),
+                                        data,
+                                        person,
+                                        &names[person],
+                                        cx,
+                                    )
+                                    .map(|button| button.small().ghost().tab_stop(selected))
+                                },
+                            ),
+                        )
+                    }),
+            )
             .children(controls)
             .when(playable && row.samples.is_empty(), |row| {
                 row.child(

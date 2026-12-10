@@ -3,6 +3,7 @@
 use gpui::assets::IconName;
 
 use super::*;
+use crate::views::speaker_review::{SampleButtons, SampleControls};
 
 impl MeetingView {
     // ---- rendering ----
@@ -26,14 +27,18 @@ impl MeetingView {
         let playing = self.samples.is_playing(&reference_voice_key(person));
         let target = person.clone();
         Some(
-            button(
+            kit::design_button(
                 id,
                 if playing {
                     "Stop".to_owned()
                 } else {
                     format!("Play {name}'s voice")
                 },
-                true,
+                kit::ActionStyle {
+                    size: kit::ActionSize::Small,
+                    variant: kit::ActionVariant::Ghost,
+                    ..Default::default()
+                },
                 cx,
                 move |this, _, cx| this.toggle_reference_voice(&target, cx),
             )
@@ -174,12 +179,224 @@ impl MeetingView {
         Some(panel)
     }
 
+    fn voice_review_panel(
+        &self,
+        data: &MeetingData,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let mut rows = voice_review_rows(data).peekable();
+        rows.peek()?;
+        Some(
+            div()
+                .id("voice-review")
+                .role(Role::List)
+                .aria_label("Voices to check")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(crate::ui::heading("voice-review-title", "Voices to check"))
+                .children(rows.map(|(row, conflict)| {
+                    self.voice_review_card(data, row, conflict, window, cx)
+                })),
+        )
+    }
+
+    fn voice_review_card(
+        &self,
+        data: &MeetingData,
+        row: &SpeakerRow,
+        conflict: &ops::IdentityConflict,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let speaker = row.id;
+        let id = speaker.number() as usize;
+        let voice = voice_label(speaker);
+        let focus = &self.voice_review_focus[&speaker];
+        let key = sample_key(speaker);
+        let playable =
+            matches!(data.audio, AudioSource::Available { .. }) && !row.samples.is_empty();
+        let samples = SampleControls {
+            key: &key,
+            speaker: &voice,
+            clips: &row.samples,
+            playable,
+            tab_stop: true,
+            keyboard: None,
+        };
+        let mut listen = div().flex().flex_wrap().gap_2().items_center();
+        if playable {
+            let SampleButtons { play, navigation } = samples.sample_buttons(
+                &self.sample_cursor,
+                &self.samples,
+                None,
+                cx,
+                (
+                    move |this: &mut Self, _, cx| this.toggle_sample(speaker, cx),
+                    move |this: &mut Self, forward, _, cx| this.step_sample(speaker, forward, cx),
+                ),
+            );
+            listen = listen
+                .child(play.accessibility_label(if self.samples.is_playing(&key) {
+                    format!("Stop the sample of {voice} from this meeting")
+                } else {
+                    format!("Play a sample of {voice} from this meeting")
+                }))
+                .children(navigation);
+        }
+        let line = conflict
+            .lines
+            .first()
+            .map(|line| (line.segment_id, line.start))
+            .or_else(|| {
+                let segment = row.transcript_segment?;
+                let line = data
+                    .meeting
+                    .segments
+                    .iter()
+                    .find(|line| line.id == segment)?;
+                Some((segment, line.start))
+            });
+        if let Some((segment, start)) = line {
+            listen = listen.child(
+                button(
+                    ("voice-review-show", id),
+                    "Show in transcript",
+                    true,
+                    cx,
+                    move |this, window, cx| this.show_review_segment(segment, window, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(format!(
+                    "Show {voice} at {} in the transcript",
+                    spoken_position(start)
+                )),
+            );
+        }
+        let names = identity_conflict_names(conflict, &data.people);
+        let compare = div().flex().flex_wrap().gap_2().children(
+            identity_conflict_people(conflict)
+                .enumerate()
+                .filter_map(|(ix, person)| {
+                    self.reference_voice_button(
+                        ("voice-review-reference", ix),
+                        data,
+                        person,
+                        &names[person],
+                        cx,
+                    )
+                    .map(|button| button.small().ghost())
+                }),
+        );
+        let revision = ops::speaker_revision(
+            &data.meeting,
+            data.meeting.speaker(speaker).expect("shown speaker"),
+        );
+        let mut decisions = div().flex().flex_wrap().gap_2().children(
+            identity_conflict_people(conflict)
+                .enumerate()
+                .filter_map(|(ix, person)| {
+                    if conflict.rejected && conflict.candidate.as_ref() == Some(person) {
+                        return None;
+                    }
+                    let name = &names[person];
+                    let person = person.clone();
+                    let revision = revision.clone();
+                    Some(
+                        kit::design_button(
+                            ("voice-review-name", ix),
+                            format!("Name as {name}"),
+                            kit::ActionStyle {
+                                size: kit::ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            move |this, window, cx| {
+                                this.confirm_speaker(
+                                    speaker,
+                                    person.clone(),
+                                    Some(revision.clone()),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )
+                        .accessibility_label(format!("Name {voice} as {name}")),
+                    )
+                }),
+        );
+        let anchor = voice_review_naming_id(speaker);
+        let trigger = button(
+            anchor,
+            "Someone else…",
+            true,
+            cx,
+            move |this, window, cx| {
+                let opener = this.voice_review_focus[&speaker].naming.clone();
+                this.open_picker(
+                    NamingTarget::Speaker(speaker),
+                    format!("Name for {}", voice_label(speaker)),
+                    Some((anchor.into(), opener)),
+                    window,
+                    cx,
+                );
+            },
+        )
+        .small()
+        .ghost()
+        .track_focus(&focus.naming)
+        .accessibility_label(format!("Name {voice} as someone else"));
+        decisions = decisions
+            .child(self.speaker_naming_trigger(speaker, Some(anchor.into()), trigger, window, cx))
+            .child(
+                button(
+                    ("voice-review-dismiss", id),
+                    "Can't tell",
+                    true,
+                    cx,
+                    move |this, window, cx| this.set_dismissed(speaker, true, window, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(format!(
+                    "Can't tell: dismiss {voice} from review without naming it"
+                )),
+            );
+        let message = row.identity_conflict.as_deref().expect("conflict message");
+        let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
+        div()
+            .id(("voice-review-card", id))
+            .role(Role::ListItem)
+            .aria_label(voice)
+            .track_focus(&focus.row.clone().tab_index(-1))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(text_line(("voice-review-message", id), Role::Note, message).whitespace_normal())
+            .child(listen)
+            .children(playback_status)
+            .child(compare)
+            .child(decisions)
+            .children(self.edit_line(
+                &EditTarget::Speaker(speaker),
+                ("voice-review-status", id),
+                cx,
+            ))
+    }
+
     pub(super) fn overview_review(
         &self,
         data: &MeetingData,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let notes = banner_notes(&data.meeting, &data.live_review);
+        let voices = self.voice_review_panel(data, window, cx);
+        let settled_voice = self
+            .voice_review_edit
+            .filter(|id| !self.voice_review_focus.contains_key(id));
         let settled = self
             .edit_status
             .keys()
@@ -195,7 +412,12 @@ impl MeetingView {
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
-        if notes.is_empty() && data.live_review.is_empty() && settled.is_empty() {
+        if notes.is_empty()
+            && data.live_review.is_empty()
+            && settled.is_empty()
+            && voices.is_none()
+            && settled_voice.is_none()
+        {
             return None;
         }
         Some(
@@ -287,6 +509,27 @@ impl MeetingView {
                             )),
                     )
                 }))
+                .children(voices)
+                .children(settled_voice.and_then(|speaker| {
+                    self.edit_line(&EditTarget::Speaker(speaker), "settled-voice-review", cx)
+                }))
+                .children(
+                    self.undo
+                        .as_ref()
+                        .filter(|undo| settled_voice == Some(undo.speaker))
+                        .map(|undo| {
+                            button("voice-review-undo", "Undo", true, cx, |this, window, cx| {
+                                this.review_focus.focus(window, cx);
+                                this.undo_dismiss(window, cx);
+                            })
+                            .small()
+                            .ghost()
+                            .accessibility_label(format!(
+                                "Undo: return {} to the review queue",
+                                undo.label
+                            ))
+                        }),
+                )
                 .children(self.live_review_panel(data, cx))
                 .children(settled.into_iter().filter_map(|(id, target)| {
                     self.edit_line(target, ("settled-live-review", id), cx)
