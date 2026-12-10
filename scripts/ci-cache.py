@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helpers for CI Cargo caching (vendor mtime normalization and cache pruning).
+"""Helpers for CI Cargo caching (vendor mtime normalization, registry staging, and pruning).
 
 Subcommands:
   normalize-vendor-mtimes [root] [--target-dir <dir>]
@@ -10,13 +10,27 @@ Subcommands:
         - `CACHE_MATCHED_KEY` matched the cache key prefix through the vendored
           `third_party/gpui-pre*/**` hash.
 
+  stage-registry <cargo-home> <stage-dir>
+      Moves `<cargo-home>/registry/{index,cache}` (omitting unpacked `src/`)
+      into a workspace-relative `<stage-dir>` so `actions/cache/save` can store
+      a single cross-OS archive shared across Linux, macOS, and Windows runners.
+
+  unpack-registry <stage-dir> [dest-registry-dir]
+      Moves `{index,cache}` from `<stage-dir>` into `[dest-registry-dir]`
+      (defaulting to `$CARGO_HOME/registry` or `~/.cargo/registry`) and removes
+      `<stage-dir>` so the repository checkout stays clean. A missing
+      `<stage-dir>` (cold cache miss) is a clean no-op.
+
   prune <target-dir> [repo-root]
       Removes ephemeral CI outputs (`notices/`, `linux-features.txt`,
-      `incremental/`, `examples/`) and un-reusable workspace crate artifacts
-      (workspace binaries, test executables, PDBs, dSYMs, and workspace entries
-      in `deps/`, `build/`, and `.fingerprint/`) before saving `target/` to
-      GitHub Actions Cache on `main`, while preserving all third-party crates
-      and native build outputs.
+      `incremental/`, `examples/`), un-reusable workspace crate artifacts across
+      both Cargo 1.100's `build/<crate>/<hash>/` layout and legacy `deps/` +
+      `.fingerprint/` + `build/<crate>-<hash>/` layouts, and C/C++ native build
+      intermediates (`CMakeFiles/`, `.o`, `.obj`, `.pdb`, `.ilk`, `.tlog`,
+      `.idb`) inside build-script `out/` directories before saving `target/` to
+      GitHub Actions Cache on `main`, while preserving all third-party crates,
+      compiled static libraries (`.a`/`.lib`), build-script binaries, and
+      fingerprints Cargo needs to stay `Fresh`.
 """
 
 from __future__ import annotations
@@ -31,6 +45,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 FIXED_VENDOR_MTIME = 1577836800  # 2020-01-01T00:00:00Z
 HASH_SUFFIX = r"-[0-9a-f]{16}"
+HASH_SUFFIX_RE = re.compile(HASH_SUFFIX + r"$")
+REGISTRY_SUBDIRS = ("index", "cache")
+NATIVE_INTERMEDIATE_DIRS = frozenset({"CMakeFiles"})
+NATIVE_INTERMEDIATE_SUFFIXES = frozenset({".o", ".obj", ".pdb", ".ilk", ".tlog", ".idb"})
 
 
 def should_normalize_vendor_mtimes(
@@ -118,13 +136,120 @@ def discover_workspace_targets(repo_root: Path) -> tuple[set[str], set[str]]:
     return packages, binary_stems
 
 
-def _remove_path(path: Path, removed: list[Path]) -> None:
+def _path_size_bytes(path: Path) -> int:
+    try:
+        if path.is_symlink():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for current_root, _, filenames in os.walk(path, followlinks=False):
+                for name in filenames:
+                    fpath = Path(current_root) / name
+                    if not fpath.is_symlink():
+                        try:
+                            total += fpath.stat().st_size
+                        except OSError:
+                            pass
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def _remove_path(path: Path, removed: list[Path]) -> int:
+    freed = _path_size_bytes(path)
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
         removed.append(path)
-    elif path.exists() or path.is_symlink():
+        return freed
+    if path.exists() or path.is_symlink():
         path.unlink()
         removed.append(path)
+        return freed
+    return 0
+
+
+def _prune_native_out_dir(out_dir: Path, removed: list[Path]) -> int:
+    """Remove C/C++ build intermediates inside a build-script `out/` directory.
+
+    Keeps compiled static/shared libraries (`.a`, `.lib`, `.so`, `.dylib`, `.dll`),
+    generated Rust bindings, headers, and manifests so Cargo and linkers remain
+    fully `Fresh` on warm cache hits.
+    """
+    freed = 0
+    if not out_dir.is_dir() or out_dir.is_symlink():
+        return 0
+    for current_root, dirnames, filenames in os.walk(out_dir, topdown=True, followlinks=False):
+        root_path = Path(current_root)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            candidate = root_path / dirname
+            if dirname in NATIVE_INTERMEDIATE_DIRS and not candidate.is_symlink():
+                freed += _remove_path(candidate, removed)
+            else:
+                kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if Path(filename).suffix.lower() in NATIVE_INTERMEDIATE_SUFFIXES:
+                candidate = root_path / filename
+                if not candidate.is_symlink():
+                    freed += _remove_path(candidate, removed)
+    return freed
+
+
+def default_cargo_registry_dir() -> Path:
+    cargo_home = os.environ.get("CARGO_HOME", "").strip()
+    if cargo_home:
+        return Path(cargo_home) / "registry"
+    return Path.home() / ".cargo" / "registry"
+
+
+def stage_registry(cargo_home: Path, stage_dir: Path) -> list[str]:
+    """Move `<cargo_home>/registry/{index,cache}` into `<stage_dir>` for cross-OS caching."""
+    src_registry = cargo_home / "registry"
+    present = [sub for sub in REGISTRY_SUBDIRS if (src_registry / sub).is_dir()]
+    if not present:
+        raise FileNotFoundError(f"no Cargo registry index/cache found under {src_registry}")
+    if stage_dir.exists() or stage_dir.is_symlink():
+        if stage_dir.is_dir() and not stage_dir.is_symlink():
+            shutil.rmtree(stage_dir)
+        else:
+            stage_dir.unlink()
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[str] = []
+    for sub in present:
+        shutil.move(str(src_registry / sub), str(stage_dir / sub))
+        moved.append(sub)
+    return moved
+
+
+def unpack_registry(stage_dir: Path, dest_registry_dir: Path | None = None) -> list[str]:
+    """Move `{index,cache}` from `<stage_dir>` into the Cargo registry dir and remove `<stage_dir>`."""
+    if not stage_dir.exists() and not stage_dir.is_symlink():
+        return []
+    dest = dest_registry_dir if dest_registry_dir is not None else default_cargo_registry_dir()
+    moved: list[str] = []
+    if stage_dir.is_dir() and not stage_dir.is_symlink():
+        dest.mkdir(parents=True, exist_ok=True)
+        for sub in REGISTRY_SUBDIRS:
+            src_sub = stage_dir / sub
+            if not src_sub.is_dir() or src_sub.is_symlink():
+                continue
+            dst_sub = dest / sub
+            if dst_sub.exists() or dst_sub.is_symlink():
+                if dst_sub.is_dir() and not dst_sub.is_symlink():
+                    shutil.rmtree(dst_sub)
+                else:
+                    dst_sub.unlink()
+            shutil.move(str(src_sub), str(dst_sub))
+            moved.append(sub)
+        shutil.rmtree(stage_dir)
+    else:
+        stage_dir.unlink()
+    return moved
 
 
 def _profile_dirs(target_dir: Path) -> list[Path]:
@@ -139,15 +264,16 @@ def _profile_dirs(target_dir: Path) -> list[Path]:
     return dirs
 
 
-def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Path]:
+def prune_target_dir_with_stats(target_dir: Path, repo_root: Path | None = None) -> tuple[list[Path], int]:
     removed: list[Path] = []
+    freed = 0
     if not target_dir.is_dir():
-        return removed
+        return removed, freed
 
     for rel in ("notices", "linux-features.txt"):
         candidate = target_dir / rel
         if candidate.exists() or candidate.is_symlink():
-            _remove_path(candidate, removed)
+            freed += _remove_path(candidate, removed)
 
     root = repo_root if repo_root is not None else REPO
     packages, binary_stems = discover_workspace_targets(root)
@@ -179,7 +305,7 @@ def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Pa
             + "|".join(re.escape(s) for s in sorted(binary_stems))
             + r")"
             + HASH_SUFFIX
-            + r"(?:|\.(?:exe|pdb|d|dSYM))$"
+            + r"(?:|\.(?:exe|pdb|ilk|d|dSYM))$"
         )
         if binary_stems
         else None
@@ -188,7 +314,7 @@ def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Pa
         re.compile(
             r"^(?:lib)?(?:"
             + "|".join(re.escape(s) for s in sorted(binary_stems | packages))
-            + r")(?:|\.(?:exe|pdb|d|dSYM|rlib|rmeta|so|dylib|dll|lib|exp))$"
+            + r")(?:|\.(?:exe|pdb|ilk|d|dSYM|rlib|rmeta|so|dylib|dll|lib|exp))$"
         )
         if (binary_stems or packages)
         else None
@@ -198,42 +324,71 @@ def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Pa
         for sub in ("incremental", "examples"):
             candidate = profile_dir / sub
             if candidate.exists() or candidate.is_symlink():
-                _remove_path(candidate, removed)
+                freed += _remove_path(candidate, removed)
 
         if top_level_re is not None:
             for entry in sorted(profile_dir.iterdir()):
                 if entry.name in ("deps", "build", ".fingerprint", "incremental", "examples"):
                     continue
                 if top_level_re.match(entry.name):
-                    _remove_path(entry, removed)
+                    freed += _remove_path(entry, removed)
 
-        if pkg_dir_re is not None:
-            for meta_dir_name in (".fingerprint", "build"):
-                meta_dir = profile_dir / meta_dir_name
-                if not meta_dir.is_dir():
+        # Legacy `.fingerprint/` layout (`<pkg>-<16hex>`).
+        fp_dir = profile_dir / ".fingerprint"
+        if pkg_dir_re is not None and fp_dir.is_dir():
+            for entry in sorted(fp_dir.iterdir()):
+                if pkg_dir_re.match(entry.name):
+                    freed += _remove_path(entry, removed)
+
+        # `build/` supports both Cargo 1.100's `build/<crate>/<hash>/` layout and
+        # the legacy `build/<crate>-<16hex>/` layout.
+        build_dir = profile_dir / "build"
+        if build_dir.is_dir():
+            for entry in sorted(build_dir.iterdir()):
+                if entry.name in packages or (pkg_dir_re is not None and pkg_dir_re.match(entry.name)):
+                    freed += _remove_path(entry, removed)
                     continue
-                for entry in sorted(meta_dir.iterdir()):
-                    if pkg_dir_re.match(entry.name):
-                        _remove_path(entry, removed)
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                if HASH_SUFFIX_RE.search(entry.name) and (entry / "output").is_file():
+                    freed += _prune_native_out_dir(entry / "out", removed)
+                else:
+                    for hdir in sorted(entry.iterdir()):
+                        if (
+                            hdir.is_dir()
+                            and not hdir.is_symlink()
+                            and (hdir / "run").is_dir()
+                            and (hdir / "out").is_dir()
+                        ):
+                            freed += _prune_native_out_dir(hdir / "out", removed)
 
+        # Legacy `deps/` layout.
         deps_dir = profile_dir / "deps"
         if deps_dir.is_dir():
             for entry in sorted(deps_dir.iterdir()):
                 if (pkg_deps_re is not None and pkg_deps_re.match(entry.name)) or (
                     bin_deps_re is not None and bin_deps_re.match(entry.name)
                 ):
-                    _remove_path(entry, removed)
+                    freed += _remove_path(entry, removed)
 
+    return removed, freed
+
+
+def prune_target_dir(target_dir: Path, repo_root: Path | None = None) -> list[Path]:
+    removed, _ = prune_target_dir_with_stats(target_dir, repo_root=repo_root)
     return removed
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    usage = (
+        "usage: ci-cache.py <normalize-vendor-mtimes [root] [--target-dir <dir>]"
+        " | stage-registry <cargo-home> <stage-dir>"
+        " | unpack-registry <stage-dir> [dest-registry-dir]"
+        " | prune <target-dir> [repo-root]>"
+    )
     if not args:
-        print(
-            "usage: ci-cache.py <normalize-vendor-mtimes [root] [--target-dir <dir>] | prune <target-dir> [repo-root]>",
-            file=sys.stderr,
-        )
+        print(usage, file=sys.stderr)
         return 2
     cmd = args[0]
     if cmd == "normalize-vendor-mtimes":
@@ -263,13 +418,34 @@ def main(argv: list[str] | None = None) -> int:
         count = normalize_vendor_mtimes(root)
         print(f"normalized mtimes for {count} vendored gpui-pre files")
         return 0
+    if cmd == "stage-registry":
+        if len(args) != 3:
+            print("usage: ci-cache.py stage-registry <cargo-home> <stage-dir>", file=sys.stderr)
+            return 2
+        moved = stage_registry(Path(args[1]), Path(args[2]))
+        print(f"staged shared Cargo registry directories: {', '.join(moved)}")
+        return 0
+    if cmd == "unpack-registry":
+        if len(args) not in (2, 3):
+            print("usage: ci-cache.py unpack-registry <stage-dir> [dest-registry-dir]", file=sys.stderr)
+            return 2
+        dest = Path(args[2]) if len(args) == 3 else None
+        moved = unpack_registry(Path(args[1]), dest_registry_dir=dest)
+        if moved:
+            print(f"unpacked shared Cargo registry directories: {', '.join(moved)}")
+        else:
+            print("no shared Cargo registry cache to unpack (cold miss)")
+        return 0
     if cmd == "prune":
         if len(args) not in (2, 3):
             print("usage: ci-cache.py prune <target-dir> [repo-root]", file=sys.stderr)
             return 2
         repo_root = Path(args[2]).resolve() if len(args) == 3 else REPO
-        removed = prune_target_dir(Path(args[1]), repo_root=repo_root)
-        print(f"pruned {len(removed)} ephemeral and workspace cache entries")
+        removed, freed = prune_target_dir_with_stats(Path(args[1]), repo_root=repo_root)
+        print(
+            f"pruned {len(removed)} ephemeral, workspace, and native-intermediate cache entries "
+            f"({freed / 1_048_576:.1f} MiB freed)"
+        )
         return 0
     print(f"unknown subcommand: {cmd}", file=sys.stderr)
     return 2

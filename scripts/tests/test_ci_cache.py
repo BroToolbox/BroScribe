@@ -11,7 +11,7 @@ ci_cache = load_script("ci-cache.py")
 
 class CiCacheTests(unittest.TestCase):
     def test_should_normalize_vendor_mtimes(self):
-        primary = "cargo-v1-Linux-X64-linux-x64-1111aaaa-3333cccc"
+        primary = "cargo-v2-Linux-X64-linux-x64-1111aaaa-3333cccc"
         with tempfile.TemporaryDirectory() as tmp:
             empty_target = Path(tmp) / "empty"
             empty_target.mkdir()
@@ -28,10 +28,10 @@ class CiCacheTests(unittest.TestCase):
         # Exact cache hit: base prefix matches byte-for-byte.
         self.assertTrue(ci_cache.should_normalize_vendor_mtimes(primary, primary))
         # Cargo.lock / Cargo.toml fallback within same base prefix: still safe.
-        lock_fallback = "cargo-v1-Linux-X64-linux-x64-1111aaaa-9999dddd"
+        lock_fallback = "cargo-v2-Linux-X64-linux-x64-1111aaaa-9999dddd"
         self.assertTrue(ci_cache.should_normalize_vendor_mtimes(primary, lock_fallback))
         # Different base prefix (gpui-pre/sherpa/toolchain changed): MUST NOT normalize.
-        base_changed = "cargo-v1-Linux-X64-linux-x64-ffffffff-3333cccc"
+        base_changed = "cargo-v2-Linux-X64-linux-x64-ffffffff-3333cccc"
         self.assertFalse(ci_cache.should_normalize_vendor_mtimes(primary, base_changed))
 
     def test_normalize_vendor_mtimes_only_touches_gpui_pre(self):
@@ -111,6 +111,121 @@ class CiCacheTests(unittest.TestCase):
             # Re-running on already pruned or missing dir is a no-op.
             self.assertEqual([], ci_cache.prune_target_dir(target, repo_root=REPO))
             self.assertEqual([], ci_cache.prune_target_dir(Path(tmp) / "missing", repo_root=REPO))
+
+    def test_prune_target_dir_handles_cargo_1_100_build_layout_and_native_intermediates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            prof = target / "aarch64-apple-darwin/debug"
+            build = prof / "build"
+
+            # Cargo 1.100 workspace package directories under build/<pkg>/<hash>/ (MUST be pruned).
+            ws_core_out = build / "broscribe-core/0123456789abcdef/out"
+            ws_core_out.mkdir(parents=True)
+            (ws_core_out / "libbroscribe_core-0123456789abcdef.rlib").write_bytes(b"ws-rlib")
+            ws_app_out = build / "broscribe-app/fedcba9876543210/out"
+            ws_app_out.mkdir(parents=True)
+            (ws_app_out / "broscribe_app-fedcba9876543210").write_bytes(b"ws-test-bin")
+
+            # Third-party crate library + build-script executable under build/<tp>/<hash>/ (MUST be kept).
+            gpui_out = build / "gpui-pre/a22cd70123456789/out"
+            gpui_out.mkdir(parents=True)
+            gpui_rlib = gpui_out / "libgpui-a22cd70123456789.rlib"
+            gpui_rmeta = gpui_out / "libgpui-a22cd70123456789.rmeta"
+            gpui_rlib.write_bytes(b"rlib")
+            gpui_rmeta.write_bytes(b"rmeta")
+            bs_exec = build / "whisper-rs-sys/1111222233334444/out/build_script_build"
+            bs_exec.parent.mkdir(parents=True)
+            bs_exec.write_bytes(b"bin")
+
+            # Third-party native build-script execution dir (`run/` + `out/`):
+            # prune CMakeFiles/ and .o/.obj/.pdb/.ilk/.tlog/.idb, keep .a/.lib/.rs and run/.
+            whisper_hash = build / "whisper-rs-sys/d3a738bf91bfacf9"
+            (whisper_hash / "run").mkdir(parents=True)
+            (whisper_hash / "run/stdout").write_text("cargo:rustc-link-lib=static=whisper\n", encoding="utf-8")
+            (whisper_hash / "fingerprint").mkdir(parents=True)
+            (whisper_hash / "fingerprint/run-build-script").write_text("fp", encoding="utf-8")
+            cmake_obj = whisper_hash / "out/build/src/CMakeFiles/whisper.dir/whisper.cpp.o"
+            cmake_obj.parent.mkdir(parents=True)
+            cmake_obj.write_bytes(b"o" * 4096)
+            kept_build_a = whisper_hash / "out/build/src/libwhisper.a"
+            kept_build_a.write_bytes(b"a" * 1024)
+            kept_lib_a = whisper_hash / "out/lib/libwhisper.a"
+            kept_lib_a.parent.mkdir(parents=True)
+            kept_lib_a.write_bytes(b"a" * 1024)
+            kept_bindings = whisper_hash / "out/bindings.rs"
+            kept_bindings.write_text("pub fn whisper() {}\n", encoding="utf-8")
+
+            sqlite_hash = build / "libsqlite3-sys/79b26b7fac3ce263"
+            (sqlite_hash / "run").mkdir(parents=True)
+            (sqlite_hash / "out").mkdir(parents=True)
+            sqlite_obj = sqlite_hash / "out/8017ddc1302f104c-sqlite3.OBJ"
+            sqlite_pdb = sqlite_hash / "out/sqlite3.pdb"
+            sqlite_ilk = sqlite_hash / "out/sqlite3.ilk"
+            sqlite_tlog = sqlite_hash / "out/cl.tlog"
+            sqlite_idb = sqlite_hash / "out/vc143.idb"
+            sqlite_lib = sqlite_hash / "out/sqlite3.lib"
+            for p in (sqlite_obj, sqlite_pdb, sqlite_ilk, sqlite_tlog, sqlite_idb, sqlite_lib):
+                p.write_bytes(b"x" * 512)
+
+            removed, freed = ci_cache.prune_target_dir_with_stats(target, repo_root=REPO)
+            self.assertGreater(freed, 6000)
+            self.assertGreaterEqual(len(removed), 8)
+
+            # Workspace packages gone.
+            self.assertFalse((build / "broscribe-core").exists())
+            self.assertFalse((build / "broscribe-app").exists())
+
+            # Native intermediates gone.
+            self.assertFalse((whisper_hash / "out/build/src/CMakeFiles").exists())
+            for p in (sqlite_obj, sqlite_pdb, sqlite_ilk, sqlite_tlog, sqlite_idb):
+                self.assertFalse(p.exists())
+
+            # Third-party libraries, build-script binaries, static libs, bindings, and fingerprints kept.
+            self.assertTrue(gpui_rlib.exists())
+            self.assertTrue(gpui_rmeta.exists())
+            self.assertTrue(bs_exec.exists())
+            self.assertTrue(kept_build_a.exists())
+            self.assertTrue(kept_lib_a.exists())
+            self.assertTrue(kept_bindings.exists())
+            self.assertTrue((whisper_hash / "run/stdout").exists())
+            self.assertTrue((whisper_hash / "fingerprint/run-build-script").exists())
+            self.assertTrue(sqlite_lib.exists())
+
+            # Idempotent on second run.
+            self.assertEqual([], ci_cache.prune_target_dir(target, repo_root=REPO))
+
+    def test_stage_and_unpack_registry_round_trip_and_cold_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cargo_home = root / "cargo-home"
+            (cargo_home / "registry/index/index.crates.io-1234").mkdir(parents=True)
+            (cargo_home / "registry/index/index.crates.io-1234/serde").write_text("idx", encoding="utf-8")
+            (cargo_home / "registry/cache/index.crates.io-1234").mkdir(parents=True)
+            (cargo_home / "registry/cache/index.crates.io-1234/serde-1.0.crate").write_bytes(b"crate")
+            # Unpacked src/ must NOT be staged.
+            (cargo_home / "registry/src/index.crates.io-1234/serde-1.0").mkdir(parents=True)
+            (cargo_home / "registry/src/index.crates.io-1234/serde-1.0/lib.rs").write_text("", encoding="utf-8")
+
+            stage = root / ".ci-cargo-registry"
+            staged = ci_cache.stage_registry(cargo_home, stage)
+            self.assertEqual(["index", "cache"], staged)
+            self.assertTrue((stage / "index/index.crates.io-1234/serde").is_file())
+            self.assertTrue((stage / "cache/index.crates.io-1234/serde-1.0.crate").is_file())
+            self.assertFalse((stage / "src").exists())
+
+            # Unpack into a destination that already has stale index/cache without nesting.
+            dest_reg = root / "dest-cargo/registry"
+            (dest_reg / "index/stale").mkdir(parents=True)
+            unpacked = ci_cache.unpack_registry(stage, dest_registry_dir=dest_reg)
+            self.assertEqual(["index", "cache"], unpacked)
+            self.assertFalse(stage.exists())
+            self.assertTrue((dest_reg / "index/index.crates.io-1234/serde").is_file())
+            self.assertFalse((dest_reg / "index/index").exists())
+            self.assertFalse((dest_reg / "index/stale").exists())
+            self.assertTrue((dest_reg / "cache/index.crates.io-1234/serde-1.0.crate").is_file())
+
+            # Cold cache miss (stage dir absent) is a clean no-op.
+            self.assertEqual([], ci_cache.unpack_registry(stage, dest_registry_dir=dest_reg))
 
 
 if __name__ == "__main__":

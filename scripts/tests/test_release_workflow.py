@@ -178,8 +178,10 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_ci_workflow_invariants_and_merge_gate(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         actions = re.findall(r"(?m)^\s+uses:\s*(\S+)", ci)
-        # 4 build jobs (macos, linux, windows, windows-release) each restore once and save on main push.
-        self.assertEqual(8, len(actions))
+        # supply-chain checks & saves the shared cross-OS registry cache on main pushes (2),
+        # and 4 build jobs (macos, linux, windows, windows-release) each restore shared
+        # registry + target caches and save their target cache on main pushes (4 * 3 = 12).
+        self.assertEqual(14, len(actions))
         restore_refs = set()
         save_refs = set()
         for action in actions:
@@ -191,8 +193,15 @@ class ReleaseWorkflow(unittest.TestCase):
                 save_refs.add(match.group(2))
         self.assertEqual(1, len(restore_refs))
         self.assertEqual(restore_refs, save_refs)
-        self.assertEqual(4, sum(1 for a in actions if a.startswith("actions/cache/restore@")))
-        self.assertEqual(4, sum(1 for a in actions if a.startswith("actions/cache/save@")))
+        self.assertEqual(9, sum(1 for a in actions if a.startswith("actions/cache/restore@")))
+        self.assertEqual(5, sum(1 for a in actions if a.startswith("actions/cache/save@")))
+        self.assertEqual(
+            1,
+            ci.count(
+                "      - name: Save shared Cargo registry cache (main push only)\n"
+                "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'\n"
+            ),
+        )
         self.assertEqual(
             4,
             ci.count(
@@ -200,6 +209,15 @@ class ReleaseWorkflow(unittest.TestCase):
                 "        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'\n"
             ),
         )
+        # Shared cross-OS registry cache: 1 lookup-only restore + 1 save in supply-chain + 4 job restores.
+        self.assertEqual(6, ci.count("enableCrossOsArchive: true"))
+        self.assertIn("key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}", ci)
+        self.assertIn("cargo-v2-", ci)
+        self.assertNotIn("cargo-v1-", ci)
+        # Per-job target caches must not duplicate ~/.cargo/registry or ~/.cargo/git.
+        self.assertNotIn("~/.cargo/registry/index", ci)
+        self.assertNotIn("~/.cargo/registry/cache", ci)
+        self.assertNotIn("~/.cargo/git", ci)
         self.assertIn("third_party/sherpa-onnx/SHA256SUMS", ci)
         self.assertIn("**/Cargo.toml", ci)
         self.assertIn("scripts/docker-linux-test.sh", ci)
