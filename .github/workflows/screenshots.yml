@@ -17,7 +17,9 @@
 #   by full commit SHA (the same pins as release.yml).
 # - Only `publish` has `contents: write` (pushes and manual runs on main in
 #   this repository). Only `comment` has `pull-requests: write` (same-repo pull
-#   requests only, under the `pull_request` trigger). Both validate the artifact
+#   requests only, under the `pull_request` trigger) and optionally reads
+#   Cloudflare R2 preview credentials from the `screenshots-preview` environment
+#   to upload changed/new PNGs for inline PR previews. Both validate the artifact
 #   as data and never run code from it.
 # - A failed capture uploads its logs and AT-SPI dumps (invented data only)
 #   as a separate short-lived artifact; neither `comment` nor `publish` ever
@@ -147,6 +149,7 @@ jobs:
     name: Comment PR screenshot summary
     needs: capture
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    environment: screenshots-preview
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -192,6 +195,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           ARTIFACT_ID: ${{ needs.capture.outputs.artifact_id }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_URL: ${{ vars.R2_PUBLIC_URL }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "invalid PR_NUMBER" >&2; exit 1; }
@@ -222,6 +230,32 @@ jobs:
             git fetch --quiet --no-tags --depth=1 origin "$tip"
             git show "$tip:manifest.json" > "$published" 2>/dev/null || rm -f "$published"
           fi
+          baseline_url=""
+          if [[ -f "$published" && "$tip" =~ ^[0-9a-f]{40}$ && "$GITHUB_SERVER_URL" == "https://github.com" ]]; then
+            baseline_url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${tip}"
+          fi
+          preview_url=""
+          r2_set=0
+          for v in "${R2_ACCOUNT_ID:-}" "${R2_BUCKET:-}" "${R2_PUBLIC_URL:-}" "${R2_ACCESS_KEY_ID:-}" "${R2_SECRET_ACCESS_KEY:-}"; do
+            [[ -n "$v" ]] && r2_set=$((r2_set + 1))
+          done
+          if (( r2_set == 5 )); then
+            run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+            [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]] || { echo "invalid GITHUB_RUN_ID" >&2; exit 1; }
+            [[ "$run_attempt" =~ ^[0-9]+$ ]] || { echo "invalid GITHUB_RUN_ATTEMPT" >&2; exit 1; }
+            if ! preview_url="$(
+              python3 scripts/linux-desktop/shots.py upload-r2 \
+                "$RUNNER_TEMP/screenshots-artifact" "$published" \
+                --commit "$GITHUB_SHA" \
+                --prefix "pr-${PR_NUMBER}/${GITHUB_RUN_ID}-${run_attempt}"
+            )"; then
+              echo "::warning::R2 screenshot preview upload failed; posting summary without inline images." >&2
+              preview_url=""
+            fi
+          elif (( r2_set > 0 )); then
+            echo "::warning::Incomplete R2 configuration in environment screenshots-preview (${r2_set}/5 set); posting summary without inline images." >&2
+          fi
+          unset R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           artifact_url=""
           if [[ -n "$ARTIFACT_ID" ]]; then
@@ -232,7 +266,9 @@ jobs:
             "$RUNNER_TEMP/screenshots-artifact/manifest.json" "$published" \
             --commit "$PR_HEAD_SHA" \
             --run-url "$run_url" \
-            --artifact-url "$artifact_url" > "$body"
+            --artifact-url "$artifact_url" \
+            --preview-url "$preview_url" \
+            --baseline-url "$baseline_url" > "$body"
           if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             cat "$body" >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -52,13 +52,22 @@ network (Today, Meetings, Meeting light/dark, People, Review, Search, Actions,
 Settings Privacy and Recording controls). It uploads only those ten PNGs and
 `manifest.json`; on a pull request
 that artifact shows reviewers the UI change. On same-repo pull requests, a
-separate `comment` job (`ubuntu-24.04`, `contents: read` and
-`pull-requests: write` only, never `contents: write`) downloads that artifact,
-validates it as data, compares its pixel hashes against the published
-`screenshots` branch, and posts or updates a single sticky PR comment listing
-which screens changed plus a direct link to the artifact (skipping stale runs
-if a newer commit has already been pushed). Pull requests from forks stay
-read-only and skip `comment`. When the capture fails, its logs
+separate `comment` job (`ubuntu-24.04`, `environment: screenshots-preview`,
+`contents: read` and `pull-requests: write` only, never `contents: write`)
+downloads that artifact, validates it as data, compares its pixel hashes against
+the published `screenshots` branch, and posts or updates a single sticky PR
+comment listing which screens changed plus a direct link to the artifact
+(skipping stale runs if a newer commit has already been pushed). When the
+`screenshots-preview` GitHub Environment configures Cloudflare R2 (`R2_ACCOUNT_ID`,
+`R2_BUCKET`, and `R2_PUBLIC_URL` variables, plus a bucket-scoped `R2_ACCESS_KEY_ID`
+and `R2_SECRET_ACCESS_KEY` secret pair), `comment` uploads only changed or new
+validated PNGs to `pr-<number>/<run_id>-<attempt>/<file>` via stdlib AWS SigV4
+and embeds side-by-side Before/After previews (Before from the immutable
+`screenshots` tip commit, After from R2) right in the PR comment; configure an
+R2 lifecycle rule on prefix `pr-` to expire preview objects after 14 days. When
+R2 is not configured (or if an upload fails), `comment` falls back cleanly to
+the summary table and artifact link. Pull requests from forks stay read-only and
+skip `comment`. When the capture fails, its logs
 and AT-SPI dumps (invented data only) go to a separate
 `screenshots-diagnostics` artifact kept for three days, which neither
 `comment` nor `publish` ever downloads. Runs on `main` share one concurrency group: a newer run never
