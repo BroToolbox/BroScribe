@@ -1462,7 +1462,7 @@ pub(crate) fn unconfirm_with_history(
     Option<String>,
     Option<ops::ReviewEdit>,
 )> {
-    let ((outcome, publication), edit) = ops::with_index(lib, |tx, index| {
+    let (outcome, edit) = ops::with_index(lib, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
             let outcome = ops::unconfirm_speaker_checked(
                 tx,
@@ -1476,11 +1476,12 @@ pub(crate) fn unconfirm_with_history(
                 thresholds,
             )?;
             queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
-            let publication = super::TranscriptRevision::capture(&tx.load_meeting(meeting_id)?)?;
-            Ok((outcome, publication))
+            Ok(outcome)
         })
     })?;
-    super::apply_retention_after_edit(cli, [&publication]);
+    if let Some(target) = &outcome.retention {
+        super::apply_retention_after_edit(cli, [target.revision()]);
+    }
     let after_name = outcome.after.person_id.as_ref().and_then(|id| {
         lib.people_lookup()
             .ok()
