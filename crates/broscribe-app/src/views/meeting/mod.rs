@@ -978,7 +978,9 @@ fn reference_voices(
 ) -> BTreeMap<PersonId, ops::Clip> {
     let mut people = BTreeSet::new();
     for row in rows {
-        people.extend(row.proposal.as_ref().map(|p| &p.person_id));
+        if !row.review_dismissed {
+            people.extend(row.proposal.as_ref().map(|p| &p.person_id));
+        }
         if let Some(conflict) = visible_conflict(meeting, row.id) {
             people.extend(conflict.people());
         }
@@ -1839,7 +1841,18 @@ fn voice_review_naming_id(speaker: SpeakerId) -> (&'static str, usize) {
 }
 
 fn voice_review_line_key(speaker: SpeakerId) -> SharedString {
-    format!("voice-review-line-{speaker}").into()
+    format!("{VOICE_REVIEW_LINE_PREFIX}{speaker}").into()
+}
+
+const VOICE_REVIEW_LINE_PREFIX: &str = "voice-review-line-";
+
+fn disputed_voice_line(conflict: &ops::IdentityConflict) -> Option<(u32, std::ops::Range<f64>)> {
+    let line = conflict.lines.iter().find(|line| {
+        conflict.candidate.as_ref() != Some(&line.person_id)
+            && line.start >= 0.
+            && line.end > line.start
+    })?;
+    Some((line.segment_id, line.start..line.end))
 }
 
 /// The player key of a live decision's stretch of the recording.
@@ -1872,11 +1885,17 @@ fn samples_of(view: &mut MeetingView) -> &mut SamplePlayback {
 fn naming_still_valid(session: &NamingSession, data: &MeetingData) -> bool {
     session.fence == SpeakerFence::of(&data.meeting)
         && match &session.target {
-            NamingTarget::Speaker(speaker) => data
-                .speakers
-                .iter()
-                .chain(&data.speakers_without_evidence)
-                .any(|row| row.id == *speaker),
+            NamingTarget::Speaker(speaker) => {
+                if let Some(revision) = &session.conflict_revision {
+                    visible_conflict(&data.meeting, *speaker).is_some()
+                        && ops::check_speaker_revision(&data.meeting, *speaker, revision).is_ok()
+                } else {
+                    data.speakers
+                        .iter()
+                        .chain(&data.speakers_without_evidence)
+                        .any(|row| row.id == *speaker)
+                }
+            }
             NamingTarget::Line { segment_ids, .. } => data
                 .lines
                 .iter()
@@ -2801,9 +2820,17 @@ impl MeetingView {
             self.playback.cache_changed = false;
         }
         if let Some(key) = self.samples.active() {
-            let stop = match key.strip_prefix(REFERENCE_VOICE_PREFIX) {
-                Some(person) => !data.reference_voices.keys().any(|id| id.as_str() == person),
-                None => !playable,
+            let stop = if let Some(person) = key.strip_prefix(REFERENCE_VOICE_PREFIX) {
+                !data.reference_voices.keys().any(|id| id.as_str() == person)
+            } else if let Some(speaker) = key.strip_prefix(VOICE_REVIEW_LINE_PREFIX) {
+                !playable
+                    || !SpeakerId::parse(speaker).is_ok_and(|speaker| {
+                        voice_review_rows(&data).any(|(row, conflict)| {
+                            row.id == speaker && disputed_voice_line(conflict).is_some()
+                        })
+                    })
+            } else {
+                !playable
             };
             if stop {
                 self.samples.stop(&self.state, cx);
@@ -3543,30 +3570,28 @@ impl MeetingView {
     }
 
     fn toggle_voice_review_line(&mut self, speaker: SpeakerId, cx: &mut Context<Self>) {
-        let key = voice_review_line_key(speaker);
-        if self.samples.is_playing(&key) {
-            self.stop_sample(cx);
-            return;
-        }
-        let Some(line) = self
+        let Some((_, span)) = self
             .data
             .as_ref()
             .and_then(|data| visible_conflict(&data.meeting, speaker))
-            .and_then(|conflict| conflict.lines.first())
+            .and_then(disputed_voice_line)
         else {
             return;
         };
         let Some(source) = self.sample_source() else {
             return;
         };
-        self.play_sample(
-            key,
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            voice_review_line_key(speaker),
             Clip {
                 source,
-                start_s: line.start,
-                end_s: line.end.min(line.start + ops::MAX_SAMPLE_S),
+                start_s: span.start,
+                end_s: span.end.min(span.start + ops::MAX_SAMPLE_S),
             },
+            &self.state,
             cx,
+            samples_of,
         );
     }
 
@@ -7574,6 +7599,28 @@ mod tests {
         app.update(cx, |state, _| {
             assert!(!state.player_mut().unwrap().is_playing())
         });
+
+        window
+            .update(&mut visual, |view, _, cx| {
+                view.toggle_reference_voice(&s.jose, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(matches!(
+            player_state(&app, &mut visual),
+            PlayerState::Playing { .. }
+        ));
+        window
+            .update(&mut visual, |view, window, cx| {
+                view.set_dismissed(sid(2), true, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.update(draw_and_read).all(play).is_empty());
+        assert!(!matches!(
+            player_state(&app, &mut visual),
+            PlayerState::Playing { .. }
+        ));
     }
 
     #[gpui::test]
@@ -9303,9 +9350,25 @@ mod tests {
     fn voice_review_card_shows_actions_for_only_the_open_conflict(cx: &mut TestAppContext) {
         use crate::views::retention_fixtures::due_recording;
 
-        let (view, visual, _, lib, fixture, _dir) =
-            open_edited_rooted(cx, identity_conflict_meeting);
+        let (view, visual, app, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            let lines = &mut meeting.speakers[0]
+                .identity_conflict
+                .as_mut()
+                .unwrap()
+                .lines;
+            let mut invalid = lines[1].clone();
+            invalid.start = 29.;
+            invalid.end = invalid.start;
+            lines[0].person_id = fixture.jose.clone();
+            lines.insert(1, invalid);
+        });
         due_recording(&lib, &fixture.meeting);
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.,
+            )))
+        });
         view.update_in(visual, |view, window, cx| {
             view.set_tab(MeetingTab::Speakers, cx);
             view.reload(window, cx);
@@ -9361,7 +9424,8 @@ mod tests {
             "Play sample: listen to Voice 1 from this meeting",
             "Previous sample · Voice 1",
             "Next sample · Voice 1",
-            &format!("Show in transcript: Voice 1 at {}", spoken_position(25.)),
+            "Play the line at 00:00:35: Voice 1 from this meeting",
+            &format!("Show in transcript: Voice 1 at {}", spoken_position(35.)),
             "Play José Pereira's voice, a saved sample of their known voice",
             "Play Ana Silva's voice, a saved sample of their known voice",
             "Name as José Pereira: name Voice 1 as José Pereira",
@@ -9392,6 +9456,19 @@ mod tests {
                 "Tab reaches {name} at 200%"
             );
         }
+        assert!(kit::tab_to(visual, "Play the line at 00:00:35"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert_eq!(
+            player_state(&app, visual),
+            PlayerState::Playing { position_s: 35. }
+        );
+        assert!(kit::tab_to(visual, "Show in transcript: Voice 1 at"));
+        press_key(visual, "enter");
+        view.read_with(visual, |view, _| {
+            assert_eq!(view.tab(), MeetingTab::Transcript);
+            assert_eq!(view.reviewed_line, Some(5));
+        });
     }
 
     #[gpui::test]
@@ -9697,6 +9774,29 @@ mod tests {
         let tree = visual.update(crate::ui::a11y_tree::draw_and_read);
         assert!(tree.all("overview-new-review-notes-1").is_empty());
         view.read_with(visual, |view, _| assert_eq!(view.review_announcement, 1));
+        visual.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_voice_review_line(sid(1), cx);
+                assert!(view.samples.is_pending(&voice_review_line_key(sid(1))));
+            });
+            let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+            assert_eq!(
+                tree.read(tree.find("voice-review-play-line-1")),
+                (
+                    "Button",
+                    "Stop the line at 00:00:05: Voice 1 from this meeting"
+                ),
+            );
+            view.update(cx, |view, cx| {
+                view.toggle_voice_review_line(sid(1), cx);
+                assert!(view.samples.active().is_none());
+            });
+        });
+        visual.run_until_parked();
+        assert!(!matches!(
+            player_state(&app, visual),
+            PlayerState::Playing { .. }
+        ));
         assert!(kit::tab_to(visual, "Play the line at 00:00:05"));
         press_key(visual, "enter");
         visual.run_until_parked();
@@ -9713,14 +9813,62 @@ mod tests {
     }
 
     #[gpui::test]
-    fn voice_review_naming_action_after_reload_removed_the_card_is_ignored(
-        cx: &mut TestAppContext,
-    ) {
+    fn voice_review_line_stops_when_dismissed_while_pending_or_playing(cx: &mut TestAppContext) {
+        for pending in [true, false] {
+            let (view, visual, app, lib, fixture, dir) =
+                open_edited_rooted(cx, |meeting, fixture| {
+                    identity_conflict_meeting(meeting, fixture);
+                    meeting.speaker_groups.clear();
+                    meeting.speakers.truncate(1);
+                });
+            crate::views::retention_fixtures::due_recording(&lib, &fixture.meeting);
+            app.update(visual, |app, _| {
+                app.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                    60.,
+                )));
+            });
+            view.update_in(visual, |view, window, cx| view.reload(window, cx));
+            visual.run_until_parked();
+
+            if pending {
+                let fence = SpeakerFence::of(&lib.load_meeting(&fixture.meeting).unwrap());
+                set_review_dismissed(&lib, &fixture.meeting, sid(1), &fence, true).unwrap();
+                let data = load_meeting_data(&lib, &fixture.meeting, dir.path());
+                view.update_in(visual, |view, window, cx| {
+                    view.toggle_voice_review_line(sid(1), cx);
+                    assert!(view.samples.is_pending(&voice_review_line_key(sid(1))));
+                    view.apply_load(view.load_generation, data, window, cx);
+                });
+            } else {
+                view.update(visual, |view, cx| view.toggle_voice_review_line(sid(1), cx));
+                visual.run_until_parked();
+                assert!(matches!(
+                    player_state(&app, visual),
+                    PlayerState::Playing { .. }
+                ));
+                view.update_in(visual, |view, window, cx| {
+                    view.set_dismissed(sid(1), true, window, cx);
+                });
+            }
+            visual.run_until_parked();
+            view.read_with(visual, |view, _| {
+                assert!(!view.voice_review_focus.contains_key(&sid(1)));
+                assert!(view.samples.active().is_none(), "pending = {pending}");
+            });
+            assert!(!matches!(
+                player_state(&app, visual),
+                PlayerState::Playing { .. }
+            ));
+        }
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_closes_when_reload_removes_its_card(cx: &mut TestAppContext) {
         let (view, visual, _, lib, fixture, _dir) =
             open_edited_rooted(cx, identity_conflict_meeting);
-        view.read_with(visual, |view, _| {
-            assert!(view.voice_review_focus.contains_key(&sid(1)));
-        });
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        view.read_with(visual, |view, _| assert!(view.picker().is_some()));
         ops::with_index(&lib, |tx, index| {
             ops::name_speaker(
                 tx,
@@ -9737,7 +9885,32 @@ mod tests {
         visual.run_until_parked();
         view.update_in(visual, |view, window, cx| {
             assert!(!view.voice_review_focus.contains_key(&sid(1)));
+            assert!(view.picker().is_none());
             view.start_voice_review_naming(sid(1), window, cx);
+            assert!(view.picker().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn voice_review_picker_closes_when_reload_changes_its_conflict(cx: &mut TestAppContext) {
+        let (view, visual, _, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        open_voice_review_picker_with_keyboard(visual);
+        lib.write(|tx| {
+            let mut meeting = tx.load_meeting(&fixture.meeting)?;
+            meeting.speakers[0]
+                .identity_conflict
+                .as_mut()
+                .unwrap()
+                .rejected = true;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        view.update_in(visual, |view, window, cx| view.reload(window, cx));
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.voice_review_focus.contains_key(&sid(1)));
             assert!(view.picker().is_none());
         });
     }

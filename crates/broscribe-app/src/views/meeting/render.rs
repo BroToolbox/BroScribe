@@ -58,16 +58,28 @@ impl MeetingView {
         people: impl IntoIterator<Item = &'a PersonId>,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let (kind, status) = people.into_iter().find_map(|person| {
-            let key = reference_voice_key(person);
-            let status = self.samples.status_of(&key)?;
-            let kind = if self.samples.is_pending(&key) {
-                StatusKind::Pending
-            } else {
-                StatusKind::Failed
-            };
-            Some((kind, status))
-        })?;
+        let key = self.samples.active()?;
+        if !people
+            .into_iter()
+            .any(|person| reference_voice_key(person) == *key)
+        {
+            return None;
+        }
+        self.comparison_status(id, key, cx)
+    }
+
+    fn comparison_status(
+        &self,
+        id: impl Into<ElementId>,
+        key: &str,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let status = self.samples.status_of(key)?;
+        let kind = if self.samples.is_pending(key) {
+            StatusKind::Pending
+        } else {
+            StatusKind::Failed
+        };
         Some(kit::status_line(id, kind, status.to_owned(), cx))
     }
 
@@ -244,11 +256,7 @@ impl MeetingView {
         let focus = &self.voice_review_focus[&speaker];
         let has_audio = matches!(data.audio, AudioSource::Available { .. });
         let playable = has_audio && !row.samples.is_empty();
-        let key = if playable {
-            sample_key(speaker)
-        } else {
-            voice_review_line_key(speaker)
-        };
+        let key = sample_key(speaker);
         let samples = SampleControls {
             key: &key,
             speaker: &voice,
@@ -275,34 +283,37 @@ impl MeetingView {
                 format!("Play sample: listen to {voice} from this meeting")
             }));
             listen.extend(navigation);
-        } else if has_audio && let Some(line) = conflict.lines.first() {
-            let action = if self.samples.is_playing(&key) {
-                "Stop"
+        }
+        let line = disputed_voice_line(conflict);
+        let line_key = voice_review_line_key(speaker);
+        if has_audio && let Some((_, span)) = &line {
+            let active = self.samples.is_playing(&line_key) || self.samples.is_pending(&line_key);
+            let time = broscribe_core::render::format_hms(span.start);
+            let (label, accessible) = if active {
+                ("Stop".to_owned(), format!("Stop the line at {time}"))
             } else {
-                "Play"
+                let label = format!("Play the line at {time}");
+                (label.clone(), label)
             };
-            let label = format!(
-                "{action} the line at {}",
-                broscribe_core::render::format_hms(line.start)
-            );
             listen.push(
                 button(
                     ("voice-review-play-line", id),
-                    label.clone(),
+                    label,
                     true,
                     cx,
                     move |this, _, cx| this.toggle_voice_review_line(speaker, cx),
                 )
                 .small()
                 .ghost()
-                .accessibility_label(format!("{label}: {voice} from this meeting")),
+                .accessibility_label(format!("{accessible}: {voice} from this meeting")),
             );
         }
-        let line = conflict
-            .lines
-            .first()
-            .map(|line| (line.segment_id, line.start))
+        let line = line
+            .map(|(segment, span)| (segment, span.start))
             .or_else(|| {
+                if !conflict.lines.is_empty() {
+                    return None;
+                }
                 let segment = row.transcript_segment?;
                 let line = data
                     .meeting
@@ -420,6 +431,7 @@ impl MeetingView {
             );
         let message = row.identity_conflict.as_deref().expect("conflict message");
         let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
+        let line_status = self.comparison_status(("voice-review-line-status", id), &line_key, cx);
         let sample_line = samples.line(("voice-review-sample-line", id), &self.sample_cursor, cx);
         div()
             .id(("voice-review-card", id))
@@ -437,6 +449,7 @@ impl MeetingView {
                     .text_color(cx.theme().muted_foreground)
             }))
             .children(playback_status)
+            .children(line_status)
             .children(sample_line)
             .children(compare)
             .children(self.reference_voice_status(
