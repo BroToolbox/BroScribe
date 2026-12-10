@@ -112,8 +112,8 @@ pub use recording::{
     is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
     open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
     playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
-    recording_job_in_use, recording_retention, reference_sample, set_recording_keep,
-    set_recording_keep_checked,
+    recording_job_in_use, recording_retention, reference_clip, reference_sample,
+    set_recording_keep, set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,

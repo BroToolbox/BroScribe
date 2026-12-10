@@ -31,6 +31,7 @@ pub(super) use waveform::Waveform;
 use std::collections::{HashMap, HashSet};
 
 use broscribe_core::ops::PersonDuplicate;
+use broscribe_core::render::PeopleLookup;
 use gpui::Div;
 use gpui::component::kbd::Kbd;
 
@@ -475,10 +476,8 @@ impl ReviewView {
 
     /// The one-key choices of the current voice.
     fn focus_options(&self, row: &ReviewRow, cx: &App) -> Vec<FocusOption> {
-        let closest: Vec<_> = self
-            .naming
-            .as_ref()
-            .filter(|n| n.key == row.key())
+        let naming = self.naming.as_ref().filter(|n| n.key == row.key());
+        let closest: Vec<_> = naming
             .map(|n| {
                 n.picker
                     .read(cx)
@@ -488,7 +487,17 @@ impl ReviewView {
                     .collect()
             })
             .unwrap_or_default();
-        options(&row.entry.item, row.entry.live_suggestion_lines, &closest)
+        let mut options = options(&row.entry.item, row.entry.live_suggestion_lines, &closest);
+        let names: Vec<_> = options.iter().map(|option| option.name.clone()).collect();
+        for (option, name) in options.iter_mut().zip(&names) {
+            if names.iter().filter(|other| *other == name).count() > 1 {
+                option.name = naming
+                    .and_then(|n| n.reference_labels.get(&option.person))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{name} (profile {})", option.person.short_hex()));
+            }
+        }
+        options
     }
 
     pub(super) fn load_focus_references(&mut self, cx: &mut Context<Self>) {
@@ -527,22 +536,30 @@ impl ReviewView {
         }
         let people = request.1.clone();
         naming.reference_request = request;
+        naming.reference_labels.clear();
         let lib = state.library().clone();
+        let cache_dir = state.paths().cache_dir.clone();
         let task = cx.background_executor().spawn(async move {
-            people
+            let profiles = PeopleLookup::new(
+                people
+                    .iter()
+                    .filter_map(|person| lib.load_person(person).ok()),
+            );
+            let labels = ops::identity_conflict_labels(&people, &profiles);
+            let voices = people
                 .into_iter()
                 .filter_map(|person| {
-                    let prints = lib.load_voiceprints(&person).ok()?;
-                    let sample = ops::reference_sample(&prints, &person, None)?;
-                    let clip = ops::clip_of(&person, &sample)?;
+                    let clip = ops::reference_clip(&lib, &cache_dir, &person)?;
                     Some((person, clip))
                 })
-                .collect()
+                .collect();
+            (labels, voices)
         });
         naming.reference_load = Some(cx.spawn(async move |this, cx| {
-            let voices = task.await;
+            let (labels, voices) = task.await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(naming) = &mut view.naming {
+                    naming.reference_labels = labels;
                     naming.reference_voices = voices;
                     cx.notify();
                 }
@@ -716,11 +733,19 @@ impl ReviewView {
             } else {
                 self.report_stale_name(cx);
             }
-        } else if self
-            .focus_row()
-            .is_some_and(|row| accept_target(&row.entry.item).is_some())
+        } else if let Some(row) = self.focus_row()
+            && accept_target(&row.entry.item).is_some()
         {
-            self.accept_selected(window, cx);
+            if self.displayed_group(&row.key()).is_some()
+                && let Some(suggested) = self
+                    .focus_options(row, cx)
+                    .into_iter()
+                    .find(|o| o.suggested)
+            {
+                self.focus_choose(suggested, cx);
+            } else {
+                self.accept_selected(window, cx);
+            }
         } else {
             self.focus_search(window, cx);
         }
@@ -735,7 +760,7 @@ impl ReviewView {
         let (Some(fence), Some(revision)) = (row.fence.clone(), row.speaker_revision()) else {
             return;
         };
-        let action = if option.suggested {
+        let action = if option.suggested && self.displayed_group(&key).is_none() {
             Action::Accept(option.person)
         } else {
             Action::Name {
@@ -1225,7 +1250,10 @@ mod tests {
             let tree = visual.update(draw_and_read);
             assert_eq!(
                 tree.read(tree.find(&play)),
-                ("Button", "Play José Pereira's voice")
+                (
+                    "Button",
+                    "Play José Pereira's voice, a saved sample of their known voice"
+                )
             );
             assert!(
                 tree.nodes[tree.find("identify-option-1")]
@@ -1248,10 +1276,79 @@ mod tests {
             app.update(visual, |state, _| {
                 assert!(!state.player_mut().unwrap().is_playing())
             });
+            let sha = lib.load_voiceprints(&s.jose).unwrap().embeddings[0]
+                .source
+                .sha256
+                .clone()
+                .unwrap();
+            std::fs::remove_file(
+                lib.person_dir(&s.jose)
+                    .join(ops::ENROLLMENT_DIR)
+                    .join(format!("{sha}.wav")),
+            )
+            .unwrap();
+            click(visual, &play, Role::Button);
+            let tree = visual.update(draw_and_read);
+            assert_eq!(
+                tree.read(tree.find(&format!("{play}/status"))),
+                ("Alert", "The voice reading was deleted.")
+            );
             click(visual, "identify-option-0", Role::Button);
             assert_eq!(named(&lib, &s, 1), (Assignment::None, None));
             press(visual, "enter");
             assert_eq!(named(&lib, &s, 1), (Assignment::Confirmed, Some(s.jose)));
+        }
+
+        #[gpui::test]
+        fn identify_distinguishes_same_name_play_options_and_confirmation(cx: &mut TestAppContext) {
+            use crate::ui::{a11y_tree::draw_and_read, kit::dialog_gate::click};
+
+            let dir = tempfile::tempdir().unwrap();
+            let (app, lib, s) = fixtures::state(cx, dir.path());
+            with_audio(&lib, &s);
+            lib.write(|tx| {
+                let mut meeting = tx.library().load_meeting(&s.meeting)?;
+                fixtures::set_voice(&mut meeting, 1, &fixtures::voice(1.0));
+                tx.save_meeting(&meeting)
+            })
+            .unwrap();
+            fixtures::enroll_replayable(&lib, &s.ana, &fixtures::voice(1.0));
+            fixtures::enroll_replayable(&lib, &s.ana_other, &fixtures::voice(0.6));
+            app.update(cx, |state, cx| state.open_identify(None, cx));
+            let (_, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+                cx.new(|cx| ReviewView::new(app.clone(), window, cx))
+            });
+            visual.run_until_parked();
+
+            let tree = visual.update(draw_and_read);
+            let profiles = [
+                (&s.ana, "ana@example.com"),
+                (&s.ana_other, "ana.silva@other.example"),
+            ];
+            for (ix, (person, email)) in profiles.into_iter().enumerate() {
+                let name = format!("Ana Silva ({email})");
+                assert!(
+                    tree.read(tree.find(&format!("identify-option-{ix}")))
+                        .1
+                        .starts_with(&name)
+                );
+                let play = format!("identify-reference/{person}");
+                assert_eq!(
+                    tree.read(tree.find(&play)),
+                    (
+                        "Button",
+                        format!("Play {name}'s voice, a saved sample of their known voice")
+                            .as_str()
+                    )
+                );
+            }
+            click(visual, "identify-option-0", Role::Button);
+            let tree = visual.update(draw_and_read);
+            assert!(
+                tree.read(tree.find("identify-confirm-single"))
+                    .1
+                    .contains("Ana Silva (ana@example.com)")
+            );
         }
 
         #[gpui::test]

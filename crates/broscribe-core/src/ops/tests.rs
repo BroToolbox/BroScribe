@@ -1776,6 +1776,47 @@ fn meeting_resolver_uses_only_independent_roster_evidence() {
 }
 
 #[test]
+fn reference_clip_uses_the_first_available_voice() {
+    let person = pid(ANA);
+    let mut m = meeting(MA, 10, Vec::new());
+    let mut recording = schema::tests::sample_meeting().recording.unwrap();
+    recording.state = RecordingState::Deleted;
+    m.recording = Some(recording);
+    let (tmp, lib) = setup(
+        vec![(Person::new(person.clone(), "Ana Example"), vec![])],
+        vec![m.clone()],
+    );
+    let confirmed = new_voiceprint(
+        &person,
+        MODEL,
+        &m,
+        &basis(0),
+        2.0,
+        4.0,
+        VoiceprintKind::Hint,
+        Strength::Confirmed,
+    );
+    lib.write(|tx| tx.upsert_voiceprints(&person, vec![confirmed]))
+        .unwrap();
+    assert_eq!(reference_clip(&lib, tmp.path(), &person), None);
+
+    kept_enrollment(&lib, &person, b"synthetic enrollment");
+    lib.write(|tx| {
+        let mut prints = lib.load_voiceprints(&person)?;
+        prints
+            .embeddings
+            .iter_mut()
+            .find(|print| print.source.kind == VoiceprintKind::Enrollment)
+            .unwrap()
+            .strength = Strength::Weak;
+        tx.save_voiceprints(&prints)
+    })
+    .unwrap();
+    let clip = reference_clip(&lib, tmp.path(), &person).unwrap();
+    assert!(matches!(clip.source, ClipSource::Enrollment { person_id, .. } if person_id == person));
+}
+
+#[test]
 fn recording_restore_requires_current_missing_snapshot() {
     let mut m = meeting(MA, 10, Vec::new());
     let mut recording = schema::tests::sample_meeting().recording.unwrap();

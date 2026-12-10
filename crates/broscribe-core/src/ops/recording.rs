@@ -615,9 +615,8 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
     }
 }
 
-/// The sample that lets someone hear `person`'s known voice (of `model`, or
-/// of any model when `None`): a replayable one ([`clip_of`]), a confirmed one
-/// first. `None` when no such stored sample can be played back.
+/// A stored sample with a valid clip for the merge preview, confirmed first.
+/// This checks metadata only. Use [`reference_clip`] to check availability.
 pub fn reference_sample(
     prints: &schema::Voiceprints,
     person: &PersonId,
@@ -632,6 +631,25 @@ pub fn reference_sample(
         })
         .max_by_key(|print| print.strength == schema::Strength::Confirmed)
         .map(|print| print.source.clone())
+}
+
+/// A currently available clip of the person's known voice, confirmed first.
+/// Reads the library and audio paths on disk, so call on a background executor.
+pub fn reference_clip(lib: &Library, cache_dir: &Path, person: &PersonId) -> Option<Clip> {
+    let prints = lib.load_voiceprints(person).ok()?;
+    let prints = prints.embeddings.iter().rev();
+    let confirmed = |print: &&schema::Voiceprint| print.strength == schema::Strength::Confirmed;
+    prints
+        .clone()
+        .filter(confirmed)
+        .chain(prints.filter(|print| !confirmed(print)))
+        .filter_map(|print| clip_of(person, &print.source))
+        .find(|clip| {
+            matches!(
+                locate_clip(lib, cache_dir, &clip.source),
+                Ok(ClipFiles::Found { .. })
+            )
+        })
 }
 
 /// Where a voiceprint's audio can be replayed from.

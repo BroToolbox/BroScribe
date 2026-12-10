@@ -24,15 +24,17 @@ impl MeetingView {
         cx: &Context<Self>,
     ) -> Option<kit::Button> {
         data.reference_voices.get(person)?;
-        let playing = self.samples.is_playing(&reference_voice_key(person));
+        let key = reference_voice_key(person);
+        let active = self.samples.is_playing(&key) || self.samples.is_pending(&key);
+        let label = format!("Play {name}'s voice");
         let target = person.clone();
         Some(
             kit::design_button(
                 id,
-                if playing {
+                if active {
                     "Stop".to_owned()
                 } else {
-                    format!("Play {name}'s voice")
+                    label.clone()
                 },
                 kit::ActionStyle {
                     size: kit::ActionSize::Small,
@@ -42,12 +44,31 @@ impl MeetingView {
                 cx,
                 move |this, _, cx| this.toggle_reference_voice(&target, cx),
             )
-            .accessibility_label(if playing {
-                format!("Stop {name}'s known voice")
+            .accessibility_label(if active {
+                format!("Stop {name}'s voice")
             } else {
-                format!("Play a saved sample of {name}'s known voice")
+                format!("{label}, a saved sample of their known voice")
             }),
         )
+    }
+
+    pub(super) fn reference_voice_status<'a>(
+        &self,
+        id: impl Into<ElementId>,
+        people: impl IntoIterator<Item = &'a PersonId>,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (kind, status) = people.into_iter().find_map(|person| {
+            let key = reference_voice_key(person);
+            let status = self.samples.status_of(&key)?;
+            let kind = if self.samples.is_pending(&key) {
+                StatusKind::Pending
+            } else {
+                StatusKind::Failed
+            };
+            Some((kind, status))
+        })?;
+        Some(kit::status_line(id, kind, status.to_owned(), cx))
     }
 
     /// The names given during the recording that were not applied: each
@@ -392,6 +413,11 @@ impl MeetingView {
             .child(listen)
             .children(playback_status)
             .child(compare)
+            .children(self.reference_voice_status(
+                ("voice-review-reference-status", id),
+                identity_conflict_people(conflict),
+                cx,
+            ))
             .child(decisions)
             .children(self.edit_line(
                 &EditTarget::Speaker(speaker),

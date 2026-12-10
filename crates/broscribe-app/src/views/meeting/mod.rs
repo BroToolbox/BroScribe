@@ -970,7 +970,7 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
-    /// A stored sample of the known voice ([`ops::reference_sample`]) of
+    /// A stored sample of the known voice ([`ops::reference_clip`]) of
     /// each person a shown speaker's proposal or identity conflict names,
     /// so the meeting's voice can be compared with theirs. A person without
     /// a replayable sample has no entry.
@@ -981,6 +981,7 @@ pub struct MeetingData {
 /// by a shown speaker's proposal or identity conflict.
 fn reference_voices(
     lib: &Library,
+    cache_dir: &Path,
     meeting: &Meeting,
     rows: &[SpeakerRow],
 ) -> BTreeMap<PersonId, ops::Clip> {
@@ -993,11 +994,7 @@ fn reference_voices(
     }
     people
         .into_iter()
-        .filter_map(|person| {
-            let prints = lib.load_voiceprints(person).ok()?;
-            let sample = ops::reference_sample(&prints, person, None)?;
-            Some((person.clone(), ops::clip_of(person, &sample)?))
-        })
+        .filter_map(|person| Some((person.clone(), ops::reference_clip(lib, cache_dir, person)?)))
         .collect()
 }
 
@@ -1134,7 +1131,7 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
                 && row.transcript_segment.is_none()
                 && (!playable || row.samples.is_empty())
         });
-    let reference_voices = reference_voices(lib, &meeting, &speakers);
+    let reference_voices = reference_voices(lib, cache_dir, &meeting, &speakers);
     Ok(MeetingData {
         reference_voices,
         library_tags,
@@ -1859,8 +1856,10 @@ fn live_review_key(decision: u64) -> SharedString {
 
 /// The player key of a person's known voice ([`MeetingData::reference_voices`]).
 fn reference_voice_key(person: &PersonId) -> SharedString {
-    format!("reference-voice-{person}").into()
+    format!("{REFERENCE_VOICE_PREFIX}{person}").into()
 }
+
+const REFERENCE_VOICE_PREFIX: &str = "reference-voice-";
 
 /// The voice samples of the speaker shown as `speaker` (`ops::sample_clips`,
 /// rank order); empty before the meeting loads.
@@ -2805,9 +2804,17 @@ impl MeetingView {
         }
         if !playable {
             self.stop_owned_playback(cx);
-            self.samples.stop(&self.state, cx);
             self.playback.pending_start = None;
             self.playback.cache_changed = false;
+        }
+        if let Some(key) = self.samples.active() {
+            let stop = match key.strip_prefix(REFERENCE_VOICE_PREFIX) {
+                Some(person) => !data.reference_voices.keys().any(|id| id.as_str() == person),
+                None => !playable,
+            };
+            if stop {
+                self.samples.stop(&self.state, cx);
+            }
         }
         // The current sample follows its clip; a clip that is no longer a
         // candidate stops (its text would describe another clip).
@@ -3582,13 +3589,17 @@ impl MeetingView {
         self.play_sample(key, clip, cx);
     }
 
-    fn play_sample(&mut self, key: SharedString, clip: Clip, cx: &mut Context<Self>) {
+    fn prepare_sample_player(&mut self, cx: &mut Context<Self>) {
         if self.playback.loaded || self.playback.preparing || self.playback.pending_start.is_some()
         {
             self.stop_owned_playback(cx);
             self.playback.pending_start = None;
         }
         self.ensure_player(cx);
+    }
+
+    fn play_sample(&mut self, key: SharedString, clip: Clip, cx: &mut Context<Self>) {
+        self.prepare_sample_player(cx);
         let state = self.state.clone();
         self.samples.play(key, clip, &state, cx, samples_of);
     }
@@ -3601,12 +3612,6 @@ impl MeetingView {
     /// Plays (or stops) the stored sample of `person`'s known voice, to
     /// compare it with a speaker of this meeting. Nothing without one.
     pub fn toggle_reference_voice(&mut self, person: &PersonId, cx: &mut Context<Self>) {
-        let key = reference_voice_key(person);
-        if self.samples.is_playing(&key) {
-            self.samples.stop(&self.state, cx);
-            cx.notify();
-            return;
-        }
         let Some(clip) = self
             .data
             .as_ref()
@@ -3615,7 +3620,14 @@ impl MeetingView {
         else {
             return;
         };
-        self.play_sample(key, clip, cx);
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            reference_voice_key(person),
+            clip,
+            &self.state,
+            cx,
+            samples_of,
+        );
     }
 
     fn stop_tick(&mut self) {
@@ -7538,7 +7550,7 @@ mod tests {
             tree.read(tree.find(play)),
             (
                 "Button",
-                "Play a saved sample of José Pereira's known voice"
+                "Play José Pereira's voice, a saved sample of their known voice"
             )
         );
         tree.find("speaker-accept-3");
@@ -7557,7 +7569,7 @@ mod tests {
         let tree = visual.update(draw_and_read);
         assert_eq!(
             tree.read(tree.find(play)),
-            ("Button", "Stop José Pereira's known voice")
+            ("Button", "Stop José Pereira's voice")
         );
         window
             .update(&mut visual, |view, _, cx| {
@@ -9344,8 +9356,8 @@ mod tests {
             "Previous sample · Voice 1",
             "Next sample · Voice 1",
             &format!("Show Voice 1 at {} in the transcript", spoken_position(25.)),
-            "Play a saved sample of José Pereira's known voice",
-            "Play a saved sample of Ana Silva's known voice",
+            "Play José Pereira's voice, a saved sample of their known voice",
+            "Play Ana Silva's voice, a saved sample of their known voice",
             "Name Voice 1 as José Pereira",
             "Name Voice 1 as Ana Silva",
             "Name Voice 1 as someone else",
@@ -9364,7 +9376,7 @@ mod tests {
             tree.read(ix)
                 == (
                     "Button",
-                    "Play a saved sample of José Pereira's known voice",
+                    "Play José Pereira's voice, a saved sample of their known voice",
                 )
         }));
         crate::ui::kit::use_text_size(visual, broscribe_core::config::ReadingSize::Largest);
@@ -9374,6 +9386,119 @@ mod tests {
                 "Tab reaches {name} at 200%"
             );
         }
+    }
+
+    #[gpui::test]
+    fn reference_voice_failure_appears_on_the_card_and_speaker_row(cx: &mut TestAppContext) {
+        use crate::ui::{a11y_tree::draw_and_read, kit::tab_to};
+        use broscribe_platform::fakes::FakeAudioPlayer;
+
+        let (view, visual, app, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        view.update_in(visual, |view, window, cx| {
+            view.set_tab(MeetingTab::Speakers, cx);
+            view.reload(window, cx);
+        });
+        visual.run_until_parked();
+
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx);
+            let key = reference_voice_key(&fixture.jose);
+            assert!(view.samples.is_pending(&key));
+            view.toggle_reference_voice(&fixture.jose, cx);
+            assert!(
+                view.samples.active().is_none(),
+                "a second click cancels the load"
+            );
+        });
+        let source = &lib.load_voiceprints(&fixture.jose).unwrap().embeddings[0].source;
+        let wav = lib
+            .person_dir(&fixture.jose)
+            .join(ops::ENROLLMENT_DIR)
+            .join(format!("{}.wav", source.sha256.as_ref().unwrap()));
+        std::fs::remove_file(wav).unwrap();
+        assert!(tab_to(visual, "Play José Pereira's voice"));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        for id in [
+            "voice-review-reference-status-1",
+            "speaker-reference-status-1",
+        ] {
+            assert_eq!(
+                tree.read(tree.find(id)),
+                ("Alert", "The voice reading was deleted.")
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn reference_voice_survives_reload_after_this_meetings_recording_is_deleted(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::views::retention_fixtures::due_recording;
+        use broscribe_platform::fakes::FakeAudioPlayer;
+
+        let (view, visual, app, lib, fixture, _dir) =
+            open_edited_rooted(cx, identity_conflict_meeting);
+        due_recording(&lib, &fixture.meeting);
+        fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        app.update(visual, |state, _| {
+            state.set_player(Box::new(FakeAudioPlayer::new(60.0)))
+        });
+        let reload = |visual: &mut gpui::VisualTestContext| {
+            view.update_in(visual, |view, window, cx| view.reload(window, cx));
+            visual.run_until_parked();
+        };
+        reload(visual);
+        view.update(visual, |view, cx| {
+            view.toggle_reference_voice(&fixture.jose, cx)
+        });
+        visual.run_until_parked();
+        let playing = |visual: &mut gpui::VisualTestContext| {
+            app.update(visual, |state, _| state.player_mut().unwrap().is_playing())
+        };
+        assert!(playing(visual));
+        lib.write(|tx| {
+            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
+            meeting.recording.as_mut().unwrap().state = RecordingState::Deleted;
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        reload(visual);
+        view.read_with(visual, |view, _| {
+            assert!(matches!(view.data().unwrap().audio, AudioSource::Deleted));
+        });
+        assert!(playing(visual));
+
+        lib.write(|tx| {
+            let mut meeting = tx.library().load_meeting(&fixture.meeting)?;
+            for speaker in &mut meeting.speakers {
+                speaker.identity_conflict = None;
+                speaker.suggestion = None;
+                if speaker.assignment == Assignment::Suggested {
+                    speaker.assignment = Assignment::None;
+                }
+            }
+            tx.save_meeting(&meeting)
+        })
+        .unwrap();
+        reload(visual);
+        view.read_with(visual, |view, _| {
+            assert!(
+                !view
+                    .data()
+                    .unwrap()
+                    .reference_voices
+                    .contains_key(&fixture.jose)
+            );
+            assert!(view.samples.active().is_none());
+        });
+        assert!(!playing(visual));
     }
 
     #[gpui::test]

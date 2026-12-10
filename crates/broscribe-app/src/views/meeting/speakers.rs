@@ -846,11 +846,11 @@ impl MeetingView {
                 },
             )
         });
-        if let Some(proposal) = row
+        let proposal = row
             .proposal
             .as_ref()
-            .filter(|_| decision != Decision::Dismissed)
-        {
+            .filter(|_| decision != Decision::Dismissed);
+        if let Some(proposal) = proposal {
             let accept = proposal.person_id.clone();
             let reject = accept.clone();
             let accept_name = if decision == Decision::Automatic {
@@ -1096,6 +1096,7 @@ impl MeetingView {
         } else {
             (details.into_any_element(), Some(controls))
         };
+        let conflict = visible_conflict(&data.meeting, speaker);
         let base = div()
             .id(("speaker", id))
             .role(Role::ListItem)
@@ -1174,7 +1175,7 @@ impl MeetingView {
                     .text_role(TextRole::Caption)
                     .text_color(caption)
             }))
-            .children(visible_conflict(&data.meeting, speaker).map(|conflict| {
+            .children(conflict.map(|conflict| {
                 let names = identity_conflict_names(conflict, &data.people);
                 div().flex().flex_wrap().gap(kit::SPACE_2).children(
                     identity_conflict_people(conflict)
@@ -1192,6 +1193,16 @@ impl MeetingView {
                 )
             }))
             .children(controls)
+            .children(
+                self.reference_voice_status(
+                    ("speaker-reference-status", id),
+                    conflict
+                        .into_iter()
+                        .flat_map(identity_conflict_people)
+                        .chain(proposal.map(|proposal| &proposal.person_id)),
+                    cx,
+                ),
+            )
             .when(playable && row.samples.is_empty(), |row| {
                 row.child(
                     text_line(
