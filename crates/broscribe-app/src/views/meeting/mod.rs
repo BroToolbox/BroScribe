@@ -358,22 +358,13 @@ fn speaker_label(meeting: &Meeting, id: SpeakerId, people: &PeopleLookup) -> Str
         .map_or_else(|| voice_label(id), str::to_owned)
 }
 
-fn identity_conflict_people(conflict: &ops::IdentityConflict) -> impl Iterator<Item = &PersonId> {
-    let mut seen = BTreeSet::new();
-    conflict
-        .candidate
-        .iter()
-        .chain(conflict.lines.iter().map(|line| &line.person_id))
-        .filter(move |id| seen.insert(*id))
-}
-
 /// The names the conflict message and its card show, two people who share
 /// a display name told apart ([`ops::identity_conflict_labels`]).
 fn identity_conflict_names(
     conflict: &ops::IdentityConflict,
     people: &PeopleLookup,
 ) -> BTreeMap<PersonId, String> {
-    ops::identity_conflict_labels(identity_conflict_people(conflict), people)
+    ops::identity_conflict_labels(conflict.people(), people)
 }
 
 /// The conflict shown for `speaker`: none for a grouped member or a voice
@@ -989,7 +980,7 @@ fn reference_voices(
     for row in rows {
         people.extend(row.proposal.as_ref().map(|p| &p.person_id));
         if let Some(conflict) = visible_conflict(meeting, row.id) {
-            people.extend(identity_conflict_people(conflict));
+            people.extend(conflict.people());
         }
     }
     people

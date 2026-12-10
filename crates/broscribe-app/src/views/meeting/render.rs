@@ -323,10 +323,12 @@ impl MeetingView {
             );
         }
         let names = identity_conflict_names(conflict, &data.people);
-        let compare = div().flex().flex_wrap().gap_2().children(
-            identity_conflict_people(conflict)
-                .enumerate()
-                .filter_map(|(ix, person)| {
+        let compare =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(conflict.people().enumerate().filter_map(|(ix, person)| {
                     self.reference_voice_button(
                         ("voice-review-reference", ix),
                         data,
@@ -334,12 +336,13 @@ impl MeetingView {
                         &names[person],
                         cx,
                     )
-                }),
-        );
-        let mut decisions = div().flex().flex_wrap().gap_2().children(
-            identity_conflict_people(conflict)
-                .enumerate()
-                .filter_map(|(ix, person)| {
+                }));
+        let mut decisions =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(conflict.people().enumerate().filter_map(|(ix, person)| {
                     if conflict.rejected && conflict.candidate.as_ref() == Some(person) {
                         return None;
                     }
@@ -369,8 +372,7 @@ impl MeetingView {
                         )
                         .accessibility_label(format!("Name {voice} as {name}")),
                     )
-                }),
-        );
+                }));
         let anchor = voice_review_naming_id(speaker);
         let trigger = button(
             anchor,
@@ -415,7 +417,7 @@ impl MeetingView {
             .child(compare)
             .children(self.reference_voice_status(
                 ("voice-review-reference-status", id),
-                identity_conflict_people(conflict),
+                conflict.people(),
                 cx,
             ))
             .child(decisions)

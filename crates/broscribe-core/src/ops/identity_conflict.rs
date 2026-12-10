@@ -34,12 +34,18 @@ pub struct IdentityConflict {
 }
 
 impl IdentityConflict {
-    pub(super) fn message_with_people(&self, speaker: SpeakerId, people: &PeopleLookup) -> String {
-        let ids = self
-            .candidate
+    /// The distinct people this conflict names: the candidate first, then
+    /// the people of its lines in order.
+    pub fn people(&self) -> impl Iterator<Item = &PersonId> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.candidate
             .iter()
-            .chain(self.lines.iter().map(|line| &line.person_id));
-        self.message(speaker, &identity_conflict_labels(ids, people))
+            .chain(self.lines.iter().map(|line| &line.person_id))
+            .filter(move |id| seen.insert(*id))
+    }
+
+    pub(super) fn message_with_people(&self, speaker: SpeakerId, people: &PeopleLookup) -> String {
+        self.message(speaker, &identity_conflict_labels(self.people(), people))
     }
 
     pub fn message(&self, speaker: SpeakerId, names: &BTreeMap<PersonId, String>) -> String {

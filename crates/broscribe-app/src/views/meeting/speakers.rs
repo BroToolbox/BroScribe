@@ -1178,18 +1178,16 @@ impl MeetingView {
             .children(conflict.map(|conflict| {
                 let names = identity_conflict_names(conflict, &data.people);
                 div().flex().flex_wrap().gap(kit::SPACE_2).children(
-                    identity_conflict_people(conflict)
-                        .enumerate()
-                        .filter_map(|(ix, person)| {
-                            self.reference_voice_button(
-                                ("speaker-conflict-reference", ix),
-                                data,
-                                person,
-                                &names[person],
-                                cx,
-                            )
-                            .map(|button| button.tab_stop(selected))
-                        }),
+                    conflict.people().enumerate().filter_map(|(ix, person)| {
+                        self.reference_voice_button(
+                            ("speaker-conflict-reference", ix),
+                            data,
+                            person,
+                            &names[person],
+                            cx,
+                        )
+                        .map(|button| button.tab_stop(selected))
+                    }),
                 )
             }))
             .children(controls)
@@ -1198,7 +1196,7 @@ impl MeetingView {
                     ("speaker-reference-status", id),
                     conflict
                         .into_iter()
-                        .flat_map(identity_conflict_people)
+                        .flat_map(|conflict| conflict.people())
                         .chain(proposal.map(|proposal| &proposal.person_id)),
                     cx,
                 ),
