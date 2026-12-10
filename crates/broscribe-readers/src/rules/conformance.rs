@@ -40,6 +40,8 @@ pub enum Kind {
     Group,
     /// A tree or outline list of [`Kind::Row`]s.
     Outline,
+    /// A tab group (used by native video-tile containers such as Zoom).
+    TabGroup,
     Row,
     Button,
     /// Static text: its text is `text`.
@@ -384,8 +386,11 @@ struct Spec {
     /// The captions container; `caption` makes its line `n`.
     captions: Element,
     caption: fn(usize) -> Element,
-    /// More meeting UI (the active-speaker label).
+    /// More meeting UI (the active-speaker label and video tiles).
     extra: Vec<Element>,
+    /// Additional localized active-speaker banners, each checked in its own
+    /// scene so every `extra_items` selector is verified end-to-end.
+    localized_active: Vec<Element>,
     /// Controls that each show the call (every listed locale and control).
     in_call: Vec<Element>,
     /// Post-call surfaces, each a list of elements of one page.
@@ -418,6 +423,7 @@ fn electron(roster: Element, captions: Element) -> Spec {
         captions,
         caption: caption_line,
         extra: Vec::new(),
+        localized_active: Vec::new(),
         in_call: Vec::new(),
         post_call: Vec::new(),
         foreign: Vec::new(),
@@ -432,6 +438,7 @@ fn native(title: &'static str, captions: &str) -> Spec {
         captions: Element::group(Vec::new()).id(captions),
         caption: closed_caption,
         extra: Vec::new(),
+        localized_active: Vec::new(),
         in_call: Vec::new(),
         post_call: Vec::new(),
         foreign: Vec::new(),
@@ -456,7 +463,8 @@ fn meet() -> Spec {
         item: participant,
         captions: Element::group(Vec::new()).labelled("Captions"),
         caption: caption_line,
-        extra: Vec::new(),
+        extra: vec![Element::group(vec![Element::text(SPEAKER)]).id("tile-1")],
+        localized_active: Vec::new(),
         in_call: vec![
             Element::button("Leave call", true),
             Element::button("Sair da chamada", true),
@@ -489,6 +497,7 @@ fn meet() -> Spec {
 fn spec(rule: &str) -> Spec {
     match rule {
         "teams" => Spec {
+            extra: vec![Element::group(vec![Element::text(SPEAKER)]).id("tile-1")],
             in_call: vec![Element::button("Leave", true).id("hangup-button")],
             // Its label without the matched DOM id.
             foreign: vec![Shell::Electron.scene(vec![Element::button("Leave", true)])],
@@ -511,7 +520,18 @@ fn spec(rule: &str) -> Spec {
                 Element::button("End", false),
             ];
             Spec {
-                extra: vec![Element::text(&format!("Talking: {SPEAKER}"))],
+                extra: vec![
+                    Element::text(&format!("Talking: {SPEAKER}")),
+                    Element::new(Kind::TabGroup, vec![Element::text(SPEAKER)])
+                        .labelled(&format!("{SPEAKER}, active speaker")),
+                ],
+                localized_active: vec![
+                    Element::text(&format!("Falando: {SPEAKER}")),
+                    Element::text(&format!("Hablando: {SPEAKER}")),
+                    Element::text(&format!("Parle : {SPEAKER}")),
+                    Element::text(&format!("Spricht: {SPEAKER}")),
+                    Element::text(&format!("Sta parlando: {SPEAKER}")),
+                ],
                 // The same controls in a window of another title.
                 foreign: vec![vec![Element::window(
                     "win-home",
@@ -668,6 +688,16 @@ impl Matrix<'_> {
             &[]
         };
         assert_eq!(speakers(&events), speaking, "{}", self.at("active speaker"));
+        for banner in self.spec.localized_active.clone() {
+            let tree = self.snapshot(shell.scene(vec![banner]));
+            let events = RuleEngine::new(self.rule.clone()).read(&tree, 10.0);
+            assert_eq!(
+                speakers(&events),
+                [SPEAKER],
+                "{}",
+                self.at("localized active speaker")
+            );
+        }
         // Nothing in call: unknown, never an end.
         let reading = self.rule.read_call(&tree);
         assert_eq!(

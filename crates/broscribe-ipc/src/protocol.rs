@@ -1,11 +1,11 @@
 //! Client ↔ daemon messages, one JSON object per line.
 //!
-//! - Request: `{"v":8,"id":"r-…","method":"record.start","params":{…}}`
+//! - Request: `{"v":9,"id":"r-…","method":"record.start","params":{…}}`
 //!   (`params` absent for methods without parameters).
-//! - Response: `{"v":8,"id":"r-…","ok":true,"result":…}` or
-//!   `{"v":8,"id":"r-…","ok":false,"error":{"code","message"}}`.
+//! - Response: `{"v":9,"id":"r-…","ok":true,"result":…}` or
+//!   `{"v":9,"id":"r-…","ok":false,"error":{"code","message"}}`.
 //! - Event (only on a connection that called `subscribe`):
-//!   `{"v":8,"event":"state",…}`. Live-preview events name the recording
+//!   `{"v":9,"event":"state",…}`. Live-preview events name the recording
 //!   whose worker produced them (`session_id`); consumers refuse another
 //!   session's before applying or relaying them.
 //!
@@ -1651,10 +1651,10 @@ mod tests {
         let v: Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
         assert_eq!(
             v,
-            json!({"v": 8, "id": "r-7", "method": "record.lang",
+            json!({"v": 9, "id": "r-7", "method": "record.lang",
                 "params": {"session_id": "s-1", "language": "en"}})
         );
-        let ping = Request::parse(r#"{"v":8,"id":"a","method":"ping"}"#).unwrap();
+        let ping = Request::parse(r#"{"v":9,"id":"a","method":"ping"}"#).unwrap();
         assert_eq!(ping.call, Call::Ping);
         assert!(!ping.call.is_mutating());
         assert!(
@@ -1675,9 +1675,9 @@ mod tests {
             assert_eq!(e.id, Some(RequestId::parse("x").unwrap()));
             assert_eq!(e.error.code, IpcError::UNSUPPORTED_VERSION);
         }
-        let e = Request::parse(r#"{"v":8,"id":"x","method":"format.disk"}"#).unwrap_err();
+        let e = Request::parse(r#"{"v":9,"id":"x","method":"format.disk"}"#).unwrap_err();
         assert_eq!(e.error.code, IpcError::INVALID_REQUEST);
-        let e = Request::parse(r#"{"v":8,"id":"has space","method":"ping"}"#).unwrap_err();
+        let e = Request::parse(r#"{"v":9,"id":"has space","method":"ping"}"#).unwrap_err();
         assert_eq!(e.id, None);
     }
 
@@ -1727,14 +1727,14 @@ mod tests {
             let old = format!(r#"{{"v":1,"id":"old-1","method":"{method}"}}"#);
             let e = Request::parse(&old).unwrap_err();
             assert_eq!(e.error.code, IpcError::UNSUPPORTED_VERSION, "{method}");
-            let unfenced = format!(r#"{{"v":8,"id":"new-1","method":"{method}","params":{{}}}}"#);
+            let unfenced = format!(r#"{{"v":9,"id":"new-1","method":"{method}","params":{{}}}}"#);
             let e = Request::parse(&unfenced).unwrap_err();
             assert_eq!(e.error.code, IpcError::INVALID_REQUEST, "{method}");
         }
         assert_eq!(Call::RecordStatus.recording_session(), None);
         // Reader incarnation and the Google authority keep their shapes.
         let attach = Request::parse(
-            r#"{"v":8,"id":"a-1","method":"reader.attach","params":{"session_id":"s-1","reader_generation":7}}"#,
+            r#"{"v":9,"id":"a-1","method":"reader.attach","params":{"session_id":"s-1","reader_generation":7}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -1745,7 +1745,7 @@ mod tests {
             }
         );
         let refused = Request::parse(
-            r#"{"v":8,"id":"f-1","method":"reader.refused","params":{"session_id":"s-1","app_id":"teams","pid":42,"reader_generation":7,"refusal":"no_rule"}}"#,
+            r#"{"v":9,"id":"f-1","method":"reader.refused","params":{"session_id":"s-1","app_id":"teams","pid":42,"reader_generation":7,"refusal":"no_rule"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -1762,7 +1762,7 @@ mod tests {
         // A refusal names one of the typed stages, never free text.
         assert_eq!(
             Request::parse(
-                r#"{"v":8,"id":"f-2","method":"reader.refused","params":{"session_id":"s-1","app_id":"teams","pid":42,"reader_generation":7,"refusal":"permission denied"}}"#,
+                r#"{"v":9,"id":"f-2","method":"reader.refused","params":{"session_id":"s-1","app_id":"teams","pid":42,"reader_generation":7,"refusal":"permission denied"}}"#,
             )
             .unwrap_err()
             .error
@@ -1770,7 +1770,7 @@ mod tests {
             IpcError::INVALID_REQUEST
         );
         let google = Request::parse(
-            r#"{"v":8,"id":"g-1","method":"integrations.google_calendar_authority"}"#,
+            r#"{"v":9,"id":"g-1","method":"integrations.google_calendar_authority"}"#,
         )
         .unwrap();
         assert_eq!(google.call, Call::GoogleCalendarAuthority);
@@ -1883,7 +1883,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"v": 8, "event": "live_identity", "session_id": "s-a",
+            json!({"v": 9, "event": "live_identity", "session_id": "s-a",
                 "identity": {"status": {"state": "idle"}, "epoch": 0}})
         );
         let v: Value = serde_json::from_str(
@@ -1897,7 +1897,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             v,
-            json!({"v": 8, "event": "preview", "session_id": "s-a",
+            json!({"v": 9, "event": "preview", "session_id": "s-a",
                 "preview": {"state": "off"}})
         );
         let unscoped = [
@@ -1937,13 +1937,13 @@ mod tests {
             call: Call::AppShow,
         };
         let v: Value = serde_json::from_str(&req.to_line().unwrap()).unwrap();
-        assert_eq!(v, json!({"v": 8, "id": "r-9", "method": "app.show"}));
-        let parsed = Request::parse(r#"{"v":8,"id":"a","method":"app.show"}"#).unwrap();
+        assert_eq!(v, json!({"v": 9, "id": "r-9", "method": "app.show"}));
+        let parsed = Request::parse(r#"{"v":9,"id":"a","method":"app.show"}"#).unwrap();
         assert_eq!(parsed.call, Call::AppShow);
         assert_eq!(parsed.call.method(), "app.show");
         assert!(!parsed.call.is_mutating());
         let v: Value = serde_json::from_str(&Event::ShowMainWindow.to_line().unwrap()).unwrap();
-        assert_eq!(v, json!({"v": 8, "event": "show_main_window"}));
+        assert_eq!(v, json!({"v": 9, "event": "show_main_window"}));
     }
 
     #[test]
@@ -2090,7 +2090,7 @@ mod extension_tests {
         // `record.tag` without a session is never run on whatever recording
         // happens to be active.
         let unfenced =
-            Request::parse(r#"{"v":8,"id":"r-1","method":"record.tag","params":{"tags":["a"]}}"#)
+            Request::parse(r#"{"v":9,"id":"r-1","method":"record.tag","params":{"tags":["a"]}}"#)
                 .unwrap_err();
         assert_eq!(unfenced.error.code, IpcError::INVALID_REQUEST);
     }
@@ -2221,7 +2221,7 @@ mod extension_tests {
         .unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"v": 8, "event": "setup_levels", "session": "s",
+            serde_json::json!({"v": 9, "event": "setup_levels", "session": "s",
                 "me": {"peak_dbfs": -6.0, "rms_dbfs": -18.5}})
         );
     }

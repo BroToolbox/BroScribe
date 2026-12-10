@@ -1076,6 +1076,9 @@ pub struct Speaker {
     pub person_id: Option<PersonId>,
     #[serde(default)]
     pub assignment: Assignment,
+    /// Provenance of the current automatic or suggested name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_source: Option<AutoNameSource>,
     #[serde(default)]
     pub score: Option<f32>,
     #[serde(default)]
@@ -1173,6 +1176,7 @@ impl Speaker {
             centroid: None,
             person_id: None,
             assignment: Assignment::None,
+            auto_source: None,
             score: None,
             suggestion: None,
             live_suggestion_lines: None,
@@ -1201,6 +1205,28 @@ pub enum Assignment {
     Suggested,
     #[default]
     None,
+}
+
+/// How an automatic or suggested speaker name was produced, for provenance
+/// display and undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoNameSource {
+    Voice,
+    Captions,
+    UiActivity,
+    Microphone,
+}
+
+impl AutoNameSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Captions => "captions",
+            Self::UiActivity => "ui_activity",
+            Self::Microphone => "microphone",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1517,6 +1543,9 @@ pub enum VoiceprintKind {
     /// Learned from a meeting app's captions naming the speaker (M5);
     /// stored weak until confirmed.
     Captions,
+    /// Learned from a meeting app's speaking-activity indicators aligned with
+    /// diarized turns; stored weak until confirmed.
+    UiActivity,
 }
 
 impl VoiceprintKind {
@@ -1528,6 +1557,7 @@ impl VoiceprintKind {
             VoiceprintKind::Enrollment => "enrollment",
             VoiceprintKind::Auto => "auto",
             VoiceprintKind::Captions => "captions",
+            VoiceprintKind::UiActivity => "ui_activity",
         }
     }
 }

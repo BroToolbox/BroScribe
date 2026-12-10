@@ -2719,7 +2719,12 @@ fn maintenance_tool(request: &rmcp::model::CallToolRequestParams) -> bool {
                 .as_ref()
                 .and_then(|args| args.get("setting"))
                 .and_then(Value::as_str),
-            Some("open_at_login" | "live_identity" | "uncalibrated_me_suggestions")
+            Some(
+                "open_at_login"
+                    | "live_identity"
+                    | "uncalibrated_me_suggestions"
+                    | "visual_fallback",
+            )
         ),
         _ => false,
     }

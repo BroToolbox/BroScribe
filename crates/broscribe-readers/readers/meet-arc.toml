@@ -8,6 +8,7 @@ bundle_ids = ["company.thebrowser.Browser", "arc.exe"]
 verified = false
 structural_verified = false
 manual_accessibility = true
+visual_fallback = true
 
 [self_labels]
 en = ["You", "Me"]
@@ -38,6 +39,13 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+[tiles]
+items = 'AXWebArea AXGroup[identifier^="tile-"]'
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
 
 # Call state (plan H): Chrome's Meet candidates, same Chromium accessibility
 # structure; unobserved in this browser, to be verified in a synthetic call. In call: the web content's Leave button. Post

@@ -4,15 +4,21 @@
 //! timeline seconds supplied by the capture owner; the only wall-clock value is
 //! a call observation's snapshot start, which the daemon checks for age only.
 
+pub mod activity;
 pub mod alignment;
 pub mod captions;
 pub mod dump;
 pub mod host;
+pub mod probe;
 pub mod rules;
 pub mod selector;
 
 use serde::{Deserialize, Serialize};
 
+pub use activity::{
+    ActivityAligner, ActivityAlignment, ActivityNaming, ActivitySource, IntervalBuilder,
+    SampleParticipant, SpeakerTurn,
+};
 pub use captions::{CaptionTracker, folded_name, normalize_name};
 pub use host::{
     HEARTBEAT_S, MAX_BACKOFF_S, MIN_INTERVAL_S, Polled, ReaderHost, ReaderSession, SessionPolicy,
@@ -55,12 +61,38 @@ pub struct ActiveSpeakerEvent {
     pub speaker_name: String,
 }
 
+/// Kind of participant activity interval observed in a meeting app's UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivitySignal {
+    /// Explicit speaking indicator (animated badge, mic wave, "Talking:" banner).
+    Speaking,
+    /// Active-speaker tile highlight or dominant stage focus.
+    Active,
+    /// Participant tile or roster entry visible on screen.
+    Present,
+}
+
+/// One hysteresis-smoothed UI interval on the recording timeline. Open
+/// intervals may be emitted repeatedly with growing `end_s`; consumers
+/// deduplicate by `(signal, participant_key, start_s)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerActivityEvent {
+    pub participant_key: String,
+    pub display_name: String,
+    pub is_self: bool,
+    pub signal: ActivitySignal,
+    pub start_s: f64,
+    pub end_s: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ReaderEvent {
     Roster(RosterEvent),
     Caption(CaptionEvent),
     ActiveSpeaker(ActiveSpeakerEvent),
+    SpeakerActivity(SpeakerActivityEvent),
 }
 
 /// What one snapshot showed about the call (design §9, plan H).
@@ -188,8 +220,18 @@ pub struct ReaderHealth {
     /// Recording timeline second before which no snapshot is retried.
     pub retry_after_s: Option<f64>,
     pub manual_accessibility: ManualAccessibility,
+    /// What the reader did about `AXEnhancedUserInterface` for its app.
+    #[serde(default)]
+    pub enhanced_user_interface: ManualAccessibility,
     /// Web documents read in the latest snapshot.
     pub scoped_documents: u32,
     /// Web documents of other origins whose contents were not read.
     pub skipped_documents: u32,
+    /// True when remote participants have been seen on the roster for several
+    /// minutes without any speaking/active cue (possible UI selector drift).
+    #[serde(default)]
+    pub silent_selector_warning: bool,
+    /// True when the non-prompting visual/OCR tile fallback ran on this reader.
+    #[serde(default)]
+    pub visual_fallback_active: bool,
 }

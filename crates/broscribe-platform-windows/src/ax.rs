@@ -900,6 +900,7 @@ mod tests {
                 Kind::Document => (UIA_DocumentControlTypeId, None),
                 Kind::Group => (UIA_GroupControlTypeId, None),
                 Kind::Outline => (UIA_TreeControlTypeId, None),
+                Kind::TabGroup => (UIA_TabControlTypeId, None),
                 Kind::Row => (UIA_TreeItemControlTypeId, None),
                 Kind::Button => (UIA_ButtonControlTypeId, None),
                 Kind::Text => (UIA_TextControlTypeId, None),

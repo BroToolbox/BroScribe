@@ -283,6 +283,7 @@ pub fn apply_naming(speaker: &mut Speaker, person: &Person, naming: &CaptionNami
     }
     speaker.person_id = Some(person.id.clone());
     speaker.assignment = Assignment::Auto;
+    speaker.auto_source = Some(broscribe_core::schema::AutoNameSource::Captions);
     speaker.suggestion = None;
     true
 }

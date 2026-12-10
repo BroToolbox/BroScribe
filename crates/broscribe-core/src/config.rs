@@ -126,6 +126,9 @@ pub struct Config {
     /// What runs alongside a recording's live transcript (`[live]`).
     #[serde(skip_serializing_if = "LiveConfig::is_unset")]
     pub live: LiveConfig,
+    /// Meeting-app reader behaviour (`[readers]`).
+    #[serde(skip_serializing_if = "ReadersConfig::is_unset")]
+    pub readers: ReadersConfig,
     /// Reading presentation (`[appearance]`).
     #[serde(skip_serializing_if = "AppearanceConfig::is_unset")]
     pub appearance: AppearanceConfig,
@@ -328,6 +331,61 @@ impl LiveConfig {
     }
 
     pub const MIN_PROMOTION_LINES: usize = 2;
+}
+
+/// How speaking-activity evidence from meeting-app UIs names diarized speakers
+/// when captions are absent or silent (design §6.4, §9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiSpeakerNaming {
+    /// Name the speaker automatically (weak voiceprint; new people carry
+    /// `needs_review`), matching caption behaviour.
+    #[default]
+    Auto,
+    /// Offer the matched person as a one-click suggestion without auto-naming.
+    Suggest,
+    /// Ignore UI speaking-activity intervals for speaker naming.
+    Off,
+}
+
+impl UiSpeakerNaming {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Suggest => "suggest",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// `[readers]`: meeting-app accessibility and optional visual/OCR fallback.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadersConfig {
+    /// How UI speaking-activity intervals (without captions) name speakers.
+    /// Unset defaults to [`UiSpeakerNaming::Auto`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_activity: Option<UiSpeakerNaming>,
+    /// Allow in-memory visual/OCR fallback when accessibility alone cannot
+    /// read speaking indicators or tile names and Screen Recording is already
+    /// granted (never prompts; never writes images to disk or network).
+    /// Unset defaults to `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visual_fallback: Option<bool>,
+}
+
+impl ReadersConfig {
+    pub fn is_unset(&self) -> bool {
+        self.speaker_activity.is_none() && self.visual_fallback.is_none()
+    }
+
+    pub fn speaker_activity_mode(&self) -> UiSpeakerNaming {
+        self.speaker_activity.unwrap_or_default()
+    }
+
+    pub fn visual_fallback_enabled(&self) -> bool {
+        self.visual_fallback.unwrap_or(true)
+    }
 }
 
 /// `[appearance]`: how BroScribe's windows look.

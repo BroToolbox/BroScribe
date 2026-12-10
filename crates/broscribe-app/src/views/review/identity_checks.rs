@@ -646,6 +646,7 @@ pub(crate) fn outlier_sample_label(sample: &SampleOutlier) -> String {
         VoiceprintKind::Hint => "From an import",
         VoiceprintKind::Auto => "Named automatically",
         VoiceprintKind::Captions => "Named from captions",
+        VoiceprintKind::UiActivity => "Named from meeting app",
     };
     match &sample.meeting_title {
         Some(title) if !title.trim().is_empty() => format!("{kind} · “{title}”"),

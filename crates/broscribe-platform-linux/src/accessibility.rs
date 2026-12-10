@@ -293,6 +293,7 @@ fn mapped(
             .get("class")
             .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
+        frame: None,
         document: None,
         children: Vec::new(),
     }
@@ -849,6 +850,7 @@ mod tests {
             Kind::Group if web => Role::Section,
             Kind::Group => Role::Panel,
             Kind::Outline => Role::Tree,
+            Kind::TabGroup => Role::PageTabList,
             Kind::Row => Role::TreeItem,
             Kind::Button => Role::Button,
             Kind::Text => Role::Static,

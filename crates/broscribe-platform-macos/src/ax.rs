@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use broscribe_platform::{
-    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation,
+    AppUiReader, AxChange, AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect,
     AxScope, AxScopePolicy, AxTree, DocumentContext, Error, Result, ax_transient,
 };
 use objc2::MainThreadMarker;
@@ -29,7 +29,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFEqual, CFNull, CFRetained, CFRunLoop, CFRunLoopSource,
-    CFString, CFType, CFURL, Type, kCFRunLoopCommonModes,
+    CFString, CFType, CFURL, CGPoint, CGSize, Type, kCFRunLoopCommonModes,
 };
 
 /// Seconds an unresponsive app may block one observer or switch call.
@@ -37,10 +37,12 @@ const MESSAGING_TIMEOUT_S: f32 = 1.0;
 /// Chromium's switch for building the web accessibility tree without a
 /// screen reader (Chromium-based browsers, Electron).
 const MANUAL_ACCESSIBILITY: &str = "AXManualAccessibility";
+/// Enhanced UI accessibility switch (e.g. Teams desktop web content).
+const ENHANCED_USER_INTERFACE: &str = "AXEnhancedUserInterface";
 
 /// Attributes read per element, in one `AXUIElementCopyMultipleAttributeValues`
 /// call (indices used by [`Walk::node`]).
-const ATTRIBUTES: [&str; 11] = [
+const ATTRIBUTES: [&str; 13] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -54,6 +56,9 @@ const ATTRIBUTES: [&str; 11] = [
     "AXURL",
     // Windows only: whether the window is minimized.
     "AXMinimized",
+    // Geometry for tile heuristics and visual/OCR fallback regions.
+    "AXPosition",
+    "AXSize",
 ];
 
 /// Most elements (documents and windows) one registry tells apart; beyond
@@ -272,6 +277,35 @@ fn text(value: Option<&CFRetained<CFType>>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn ax_point(value: Option<&CFRetained<CFType>>) -> Option<CGPoint> {
+    let value = value?.downcast_ref::<AXValue>()?;
+    let mut point = CGPoint::new(0.0, 0.0);
+    // SAFETY: `point` matches `AXValueType::CGPoint`.
+    unsafe { value.value(AXValueType::CGPoint, NonNull::from(&mut point).cast()) }.then_some(point)
+}
+
+fn ax_size(value: Option<&CFRetained<CFType>>) -> Option<CGSize> {
+    let value = value?.downcast_ref::<AXValue>()?;
+    let mut size = CGSize::new(0.0, 0.0);
+    // SAFETY: `size` matches `AXValueType::CGSize`.
+    unsafe { value.value(AXValueType::CGSize, NonNull::from(&mut size).cast()) }.then_some(size)
+}
+
+fn ax_frame(
+    position: Option<&CFRetained<CFType>>,
+    size: Option<&CFRetained<CFType>>,
+) -> Option<AxRect> {
+    let pos = ax_point(position)?;
+    let size = ax_size(size)?;
+    let rect = AxRect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    };
+    rect.is_valid().then_some(rect)
+}
+
 fn array_items(value: Option<&CFRetained<CFType>>) -> Vec<CFRetained<CFType>> {
     let Some(array) = value.and_then(|v| v.downcast_ref::<CFArray>()) else {
         return Vec::new();
@@ -340,6 +374,7 @@ impl Walk<'_> {
                 .iter()
                 .filter_map(|c| c.downcast_ref::<CFString>().map(|s| s.to_string()))
                 .collect(),
+            frame: ax_frame(at(11), at(12)),
             document: None,
             children: Vec::new(),
         };
@@ -655,6 +690,28 @@ impl AppUiReader for MacAppUiReader {
             Ok(())
         } else {
             Err(ax_error("AXManualAccessibility", pid, err))
+        }
+    }
+
+    fn enhanced_user_interface(&self, pid: u32) -> Result<Option<bool>> {
+        let app = application(pid, MESSAGING_TIMEOUT_S)?;
+        match copy_attribute(&app, ENHANCED_USER_INTERFACE) {
+            Ok(v) => Ok(v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)),
+            Err(AXError::AttributeUnsupported | AXError::NoValue) => Ok(None),
+            Err(e) => Err(ax_error("AXEnhancedUserInterface", pid, e)),
+        }
+    }
+
+    fn set_enhanced_user_interface(&self, pid: u32, enabled: bool) -> Result<()> {
+        let app = application(pid, MESSAGING_TIMEOUT_S)?;
+        let name = CFString::from_str(ENHANCED_USER_INTERFACE);
+        let value: &CFType = CFBoolean::new(enabled);
+        // SAFETY: macOS documents a CFBoolean value for AXEnhancedUserInterface.
+        let err = unsafe { app.set_attribute_value(&name, value) };
+        if err == AXError::Success {
+            Ok(())
+        } else {
+            Err(ax_error("AXEnhancedUserInterface", pid, err))
         }
     }
 }
@@ -1133,6 +1190,7 @@ mod tests {
                 Kind::Document => "AXWebArea",
                 Kind::Group => "AXGroup",
                 Kind::Outline => "AXOutline",
+                Kind::TabGroup => "AXTabGroup",
                 Kind::Row => "AXRow",
                 Kind::Button => "AXButton",
                 Kind::Text => "AXStaticText",

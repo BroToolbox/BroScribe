@@ -980,8 +980,11 @@ pub(crate) struct ReaderHealthCounts {
     /// A retry is scheduled (its recording time is left out).
     pub retry_scheduled: bool,
     pub manual_accessibility: ManualAccessibility,
+    pub enhanced_user_interface: ManualAccessibility,
     pub scoped_documents: u32,
     pub skipped_documents: u32,
+    pub silent_selector_warning: bool,
+    pub visual_fallback_active: bool,
 }
 
 impl ReaderHealthCounts {
@@ -991,16 +994,22 @@ impl ReaderHealthCounts {
             consecutive_failures,
             retry_after_s,
             manual_accessibility,
+            enhanced_user_interface,
             scoped_documents,
             skipped_documents,
+            silent_selector_warning,
+            visual_fallback_active,
         } = health;
         Self {
             incomplete: *incomplete,
             consecutive_failures: *consecutive_failures,
             retry_scheduled: retry_after_s.is_some(),
             manual_accessibility: *manual_accessibility,
+            enhanced_user_interface: *enhanced_user_interface,
             scoped_documents: *scoped_documents,
             skipped_documents: *skipped_documents,
+            silent_selector_warning: *silent_selector_warning,
+            visual_fallback_active: *visual_fallback_active,
         }
     }
 }
@@ -1736,8 +1745,11 @@ mod tests {
             consecutive_failures: 3,
             retry_after_s: Some(41.5),
             manual_accessibility: ManualAccessibility::Failed,
+            enhanced_user_interface: ManualAccessibility::NotApplicable,
             scoped_documents: 2,
             skipped_documents: 1,
+            silent_selector_warning: false,
+            visual_fallback_active: false,
         });
         let agent = Agent::Running {
             protocol: Some(u64::from(PROTOCOL_VERSION)),
@@ -1754,8 +1766,11 @@ mod tests {
                 "consecutive_failures": 3,
                 "retry_scheduled": true,
                 "manual_accessibility": "failed",
+                "enhanced_user_interface": "not_applicable",
                 "scoped_documents": 2,
                 "skipped_documents": 1,
+                "silent_selector_warning": false,
+                "visual_fallback_active": false,
             })
         );
         for private in [

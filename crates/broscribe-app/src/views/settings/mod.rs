@@ -3182,6 +3182,26 @@ impl SettingsView {
         self.apply_setting("live-identity", move |c| c.live.identity = Some(on), cx);
     }
 
+    fn set_speaker_activity(
+        &mut self,
+        mode: broscribe_core::config::UiSpeakerNaming,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_setting(
+            "speaker-activity",
+            move |c| c.readers.speaker_activity = Some(mode),
+            cx,
+        );
+    }
+
+    fn set_visual_fallback(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_setting(
+            "visual-fallback",
+            move |c| c.readers.visual_fallback = Some(on),
+            cx,
+        );
+    }
+
     fn set_auto_enrich(&mut self, value: AutoEnrich, cx: &mut Context<Self>) {
         self.apply_setting("summary-mode", move |c| c.auto_enrich = value, cx);
     }

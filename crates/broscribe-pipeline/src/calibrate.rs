@@ -560,6 +560,7 @@ pub fn calibrate(
         &model,
         Some(&thresholds),
         &env.config.live,
+        env.config.readers.speaker_activity_mode(),
     )?
     .into_iter()
     .flat_map(|p| p.changes)

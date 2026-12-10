@@ -765,6 +765,7 @@ fn store_calibration(
             model,
             Some(&thresholds),
             &config.live,
+            config.readers.speaker_activity_mode(),
         )?;
         out.re_resolved_changes = Some(applied.iter().map(|p| p.changes.len()).sum());
     } else {

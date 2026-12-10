@@ -134,6 +134,11 @@ impl NativePlatform {
         Box::new(imp::MacAppUiReader::default())
     }
 
+    /// Optional non-prompting visual/OCR tile fallback on macOS (design §9).
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(imp::MacVisualTileReader::default())
+    }
+
     /// Main-thread player (`!Send`).
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(imp::MacAudioPlayer::new())
@@ -255,6 +260,9 @@ impl NativePlatform {
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::WinAppUiReader)
     }
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(broscribe_platform::NoVisualTileReader)
+    }
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(imp::audio_player())
     }
@@ -359,6 +367,9 @@ impl NativePlatform {
     }
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::LinuxAppUiReader)
+    }
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(broscribe_platform::NoVisualTileReader)
     }
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(broscribe_platform::ffmpeg_player::FfplayPlayer::locate())

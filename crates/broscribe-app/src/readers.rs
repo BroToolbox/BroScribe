@@ -50,7 +50,7 @@ use broscribe_core::{Library, Result, config::Config};
 use broscribe_ipc::{Call, Event, IpcError};
 use broscribe_platform::{
     AppUiReader, AxChange, AxChangeCallback, AxLimits, AxObservation, AxScope, AxScopePolicy,
-    AxTree,
+    AxTree, NoVisualTileReader, VisualTileReader,
 };
 use broscribe_platform_native::NativePlatform;
 use broscribe_platform_native::ipc::{ANSWER_TIMEOUT, CallError, CancelToken, Client, Endpoint};
@@ -188,10 +188,10 @@ struct Incarnation {
     issued: Option<u64>,
     /// Set when this incarnation stops: its pending attach gives up.
     cancel: CancelToken,
-    /// What its start acquired of the app's switch: while it runs, its
-    /// claim on the switch's lease. Forgetting the incarnation gives it
+    /// What its start acquired of the app's accessibility switches: while it
+    /// runs, its claims on those leases. Forgetting the incarnation gives them
     /// back.
-    _claim: Option<Acquired>,
+    _claims: Vec<Acquired>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -214,8 +214,31 @@ fn lazy_reader(make: ReaderFactory, queue: Arc<ManualQueue>) -> LazyReader {
     }))
 }
 
-/// `AXManualAccessibility` reads and writes, in the order they were asked
-/// for, and the switches BroScribe turned on.
+/// Which per-process accessibility switch [`ManualQueue`] leases and restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AxSwitch {
+    ManualAccessibility,
+    EnhancedUserInterface,
+}
+
+impl AxSwitch {
+    fn read(self, reader: &dyn AppUiReader, pid: u32) -> Result<Option<bool>> {
+        match self {
+            Self::ManualAccessibility => reader.manual_accessibility(pid),
+            Self::EnhancedUserInterface => reader.enhanced_user_interface(pid),
+        }
+    }
+
+    fn write(self, reader: &dyn AppUiReader, pid: u32, enabled: bool) -> Result<()> {
+        match self {
+            Self::ManualAccessibility => reader.set_manual_accessibility(pid, enabled),
+            Self::EnhancedUserInterface => reader.set_enhanced_user_interface(pid, enabled),
+        }
+    }
+}
+
+/// `AXManualAccessibility` and `AXEnhancedUserInterface` reads and writes, in
+/// the order they were asked for, and the switches BroScribe turned on.
 struct ManualQueue {
     _admission: Arc<ModeLease>,
     jobs: Mutex<VecDeque<ManualJob>>,
@@ -224,9 +247,10 @@ struct ManualQueue {
     running: Mutex<()>,
     /// The app quits: a job runs where it is made, and nothing is acquired.
     closed: AtomicBool,
-    /// Per app process, the switch BroScribe turned on (read off, turned on,
-    /// read back on): one lease, made by one acquisition and given back once.
-    leases: Mutex<HashMap<u32, Lease>>,
+    /// Per `(pid, switch)`, the switch BroScribe turned on (read off, turned
+    /// on, read back on): one lease, made by one acquisition and given back
+    /// once.
+    leases: Mutex<HashMap<(u32, AxSwitch), Lease>>,
     wake: mpsc::UnboundedSender<()>,
 }
 /// One app's switch that BroScribe turned on.
@@ -243,10 +267,11 @@ enum ManualJob {
     Acquire {
         reader: Arc<dyn AppUiReader>,
         pid: u32,
+        switch: AxSwitch,
         reply: oneshot::Sender<Acquired>,
     },
-    /// `pid`'s lease goes back, unless it was claimed again meanwhile.
-    Release { pid: u32 },
+    /// `(pid, switch)`'s lease goes back, unless it was claimed again meanwhile.
+    Release { pid: u32, switch: AxSwitch },
 }
 impl ManualQueue {
     /// The queue and its background worker.
@@ -294,36 +319,44 @@ impl ManualQueue {
 
     fn run(self: &Arc<Self>, job: ManualJob) {
         match job {
-            ManualJob::Acquire { reader, pid, reply } => {
+            ManualJob::Acquire {
+                reader,
+                pid,
+                switch,
+                reply,
+            } => {
                 if self.closed.load(Ordering::Acquire) || reply.is_canceled() {
                     return;
                 }
-                let joined = if let Some(lease) = lock(&self.leases).get_mut(&pid) {
+                let joined = if let Some(lease) = lock(&self.leases).get_mut(&(pid, switch)) {
                     lease.claims += 1;
                     true
                 } else {
                     false
                 };
                 let acquired = if joined {
-                    Acquired::joined(pid, self)
+                    Acquired::joined(pid, switch, self)
                 } else {
-                    self.acquire_now(reader, pid)
+                    self.acquire_now(reader, pid, switch)
                 };
                 // No longer awaited: dropping it gives its claim back.
                 reply.send(acquired).ok();
             }
-            ManualJob::Release { pid } => {
+            ManualJob::Release { pid, switch } => {
                 let released = {
                     let mut leases = lock(&self.leases);
                     // Not when claimed again, or already given back.
-                    if leases.get(&pid).is_some_and(|lease| lease.claims == 0) {
-                        leases.remove(&pid)
+                    if leases
+                        .get(&(pid, switch))
+                        .is_some_and(|lease| lease.claims == 0)
+                    {
+                        leases.remove(&(pid, switch))
                     } else {
                         None
                     }
                 };
                 if let Some(lease) = released {
-                    restore(lease.reader.as_ref(), pid);
+                    restore(lease.reader.as_ref(), pid, switch);
                 }
             }
         }
@@ -332,20 +365,26 @@ impl ManualQueue {
     /// The host's acquisition of a switch BroScribe holds no lease on: read
     /// it; when off, turn it on and read it back. Only a switch read back on
     /// becomes a lease, claimed by this acquisition.
-    fn acquire_now(self: &Arc<Self>, reader: Arc<dyn AppUiReader>, pid: u32) -> Acquired {
-        let first = reader.manual_accessibility(pid);
+    fn acquire_now(
+        self: &Arc<Self>,
+        reader: Arc<dyn AppUiReader>,
+        pid: u32,
+        switch: AxSwitch,
+    ) -> Acquired {
+        let first = switch.read(reader.as_ref(), pid);
         let off = matches!(first, Ok(Some(false)));
         let mut acquired = Acquired {
             pid,
+            switch,
             reads: VecDeque::from([first]),
             turn_on: None,
             claim: None,
         };
         if off {
-            let turned_on = reader.set_manual_accessibility(pid, true);
-            let read_back = reader.manual_accessibility(pid);
+            let turned_on = switch.write(reader.as_ref(), pid, true);
+            let read_back = switch.read(reader.as_ref(), pid);
             if turned_on.is_ok() && matches!(read_back, Ok(Some(true))) {
-                lock(&self.leases).insert(pid, Lease { reader, claims: 1 });
+                lock(&self.leases).insert((pid, switch), Lease { reader, claims: 1 });
                 acquired.claim = Some(Arc::clone(self));
             }
             acquired.turn_on = Some(turned_on);
@@ -354,22 +393,34 @@ impl ManualQueue {
         acquired
     }
 
-    /// Gives back one claim on `pid`'s lease; the last one queues its
-    /// release.
-    fn unclaim(self: &Arc<Self>, pid: u32) {
-        let last = lock(&self.leases).get_mut(&pid).is_some_and(|lease| {
-            lease.claims -= 1;
-            lease.claims == 0
-        });
+    /// Gives back one claim on `(pid, switch)`'s lease; the last one queues
+    /// its release.
+    fn unclaim(self: &Arc<Self>, pid: u32, switch: AxSwitch) {
+        let last = lock(&self.leases)
+            .get_mut(&(pid, switch))
+            .is_some_and(|lease| {
+                lease.claims -= 1;
+                lease.claims == 0
+            });
         if last {
-            self.push(ManualJob::Release { pid });
+            self.push(ManualJob::Release { pid, switch });
         }
     }
 
     /// One start's acquisition, after every release asked for before it.
-    async fn acquire(self: Arc<Self>, reader: Arc<dyn AppUiReader>, pid: u32) -> Option<Acquired> {
+    async fn acquire(
+        self: Arc<Self>,
+        reader: Arc<dyn AppUiReader>,
+        pid: u32,
+        switch: AxSwitch,
+    ) -> Option<Acquired> {
         let (reply, acquired) = oneshot::channel();
-        self.push(ManualJob::Acquire { reader, pid, reply });
+        self.push(ManualJob::Acquire {
+            reader,
+            pid,
+            switch,
+            reply,
+        });
         acquired.await.ok()
     }
 
@@ -380,24 +431,25 @@ impl ManualQueue {
         self.closed.store(true, Ordering::Release);
         self.run_queued();
         let leases: Vec<_> = lock(&self.leases).drain().collect();
-        for (pid, lease) in leases {
-            restore(lease.reader.as_ref(), pid);
+        for ((pid, switch), lease) in leases {
+            restore(lease.reader.as_ref(), pid, switch);
         }
     }
 }
 
 /// Turns the switch BroScribe turned on off again, if it is still on.
-fn restore(reader: &dyn AppUiReader, pid: u32) {
-    if matches!(reader.manual_accessibility(pid), Ok(Some(true))) {
-        reader.set_manual_accessibility(pid, false).ok();
+fn restore(reader: &dyn AppUiReader, pid: u32, switch: AxSwitch) {
+    if matches!(switch.read(reader, pid), Ok(Some(true))) {
+        switch.write(reader, pid, false).ok();
     }
 }
 
-/// A start's `AXManualAccessibility` acquisition, made ahead the way the
-/// host makes it and replayed to it, with the start's claim on the lease
-/// when BroScribe holds the switch. Dropped, it gives that claim back.
+/// A start's accessibility switch acquisition, made ahead the way the host
+/// makes it and replayed to it, with the start's claim on the lease when
+/// BroScribe holds the switch. Dropped, it gives that claim back.
 struct Acquired {
     pid: u32,
+    switch: AxSwitch,
     reads: VecDeque<Result<Option<bool>>>,
     turn_on: Option<Result<()>>,
     claim: Option<Arc<ManualQueue>>,
@@ -408,9 +460,10 @@ impl Acquired {
     /// never a read of the switch BroScribe set, so the host records it as
     /// BroScribe's to give back, as it does for a reader joining its own
     /// lease of the app.
-    fn joined(pid: u32, queue: &Arc<ManualQueue>) -> Self {
+    fn joined(pid: u32, switch: AxSwitch, queue: &Arc<ManualQueue>) -> Self {
         Self {
             pid,
+            switch,
             reads: VecDeque::from([Ok(Some(false)), Ok(Some(true))]),
             turn_on: Some(Ok(())),
             claim: Some(Arc::clone(queue)),
@@ -420,7 +473,7 @@ impl Acquired {
 impl Drop for Acquired {
     fn drop(&mut self) {
         if let Some(queue) = self.claim.take() {
-            queue.unclaim(self.pid);
+            queue.unclaim(self.pid, self.switch);
         }
     }
 }
@@ -439,7 +492,7 @@ struct StagedReader {
 struct Staging {
     /// The start's permission, checked ahead.
     trusted: bool,
-    acquired: Option<Acquired>,
+    acquired: Vec<Acquired>,
     /// Readers stop: the switch goes back with its lease's last claim.
     releasing: bool,
 }
@@ -449,11 +502,8 @@ impl StagedReader {
         &self,
         host: &mut ReaderHost,
         session: ReaderSession,
-        acquired: Option<Acquired>,
-    ) -> (
-        std::result::Result<bool, ReaderStartRefusal>,
-        Option<Acquired>,
-    ) {
+        acquired: Vec<Acquired>,
+    ) -> (std::result::Result<bool, ReaderStartRefusal>, Vec<Acquired>) {
         *lock(&self.staged) = Staging {
             trusted: true,
             acquired,
@@ -462,6 +512,42 @@ impl StagedReader {
         let started = host.start(session);
         let left = std::mem::take(&mut *lock(&self.staged)).acquired;
         (started, left)
+    }
+
+    fn read_switch(&self, pid: u32, switch: AxSwitch) -> Result<Option<bool>> {
+        {
+            let mut staged = lock(&self.staged);
+            if let Some(read) = staged
+                .acquired
+                .iter_mut()
+                .find(|acquired| acquired.pid == pid && acquired.switch == switch)
+                .and_then(|acquired| acquired.reads.pop_front())
+            {
+                return read;
+            }
+            if staged.releasing {
+                return Ok(None);
+            }
+        }
+        self.queue.run_queued();
+        switch.read(self.inner.as_ref(), pid)
+    }
+
+    fn write_switch(&self, pid: u32, switch: AxSwitch, enabled: bool) -> Result<()> {
+        {
+            let mut staged = lock(&self.staged);
+            if enabled
+                && let Some(turned_on) = staged
+                    .acquired
+                    .iter_mut()
+                    .find(|acquired| acquired.pid == pid && acquired.switch == switch)
+                    .and_then(|acquired| acquired.turn_on.take())
+            {
+                return turned_on;
+            }
+        }
+        self.queue.run_queued();
+        switch.write(self.inner.as_ref(), pid, enabled)
     }
 
     /// Runs a host call that may stop readers; the switch they leave goes
@@ -502,41 +588,16 @@ impl AppUiReader for StagedReader {
         self.inner.observe(pid, changes, callback)
     }
     fn manual_accessibility(&self, pid: u32) -> Result<Option<bool>> {
-        {
-            let mut staged = lock(&self.staged);
-            if let Some(read) = staged
-                .acquired
-                .as_mut()
-                .filter(|acquired| acquired.pid == pid)
-                .and_then(|acquired| acquired.reads.pop_front())
-            {
-                return read;
-            }
-            // A stopping reader's restore is its lease's: nothing here for
-            // the host to turn off, and no read of the switch on GPUI's loop.
-            if staged.releasing {
-                return Ok(None);
-            }
-        }
-        // Anything else sees every queued change first.
-        self.queue.run_queued();
-        self.inner.manual_accessibility(pid)
+        self.read_switch(pid, AxSwitch::ManualAccessibility)
     }
     fn set_manual_accessibility(&self, pid: u32, enabled: bool) -> Result<()> {
-        {
-            let mut staged = lock(&self.staged);
-            if enabled
-                && let Some(turned_on) = staged
-                    .acquired
-                    .as_mut()
-                    .filter(|acquired| acquired.pid == pid)
-                    .and_then(|acquired| acquired.turn_on.take())
-            {
-                return turned_on;
-            }
-        }
-        self.queue.run_queued();
-        self.inner.set_manual_accessibility(pid, enabled)
+        self.write_switch(pid, AxSwitch::ManualAccessibility, enabled)
+    }
+    fn enhanced_user_interface(&self, pid: u32) -> Result<Option<bool>> {
+        self.read_switch(pid, AxSwitch::EnhancedUserInterface)
+    }
+    fn set_enhanced_user_interface(&self, pid: u32, enabled: bool) -> Result<()> {
+        self.write_switch(pid, AxSwitch::EnhancedUserInterface, enabled)
     }
 }
 
@@ -544,7 +605,8 @@ impl AppUiReader for StagedReader {
 struct Prepared {
     reader: Arc<StagedReader>,
     generation: u64,
-    acquired: Option<Acquired>,
+    acquired: Vec<Acquired>,
+    visual_fallback_enabled: bool,
 }
 
 /// The `reader.attach` a start makes.
@@ -575,15 +637,15 @@ async fn prepare(
     attach: AttachRequest,
     app: String,
     pid: u32,
+    data_dir: PathBuf,
 ) -> std::result::Result<Prepared, NotPrepared> {
     use NotPrepared::Refused;
     let reader = Arc::clone(LazyLock::force(&native));
-    let manual = builtin_rules()
+    let rule = builtin_rules()
         .map_err(|_| Refused(ReaderStartRefusal::Prepare))?
         .into_iter()
         .find(|rule| rule.id == app)
-        .ok_or(Refused(ReaderStartRefusal::NoRule))?
-        .manual_accessibility;
+        .ok_or(Refused(ReaderStartRefusal::NoRule))?;
     if !reader.inner.is_trusted() {
         return Err(Refused(ReaderStartRefusal::Untrusted));
     }
@@ -593,17 +655,37 @@ async fn prepare(
             AttachFailure::Stale => NotPrepared::Stale,
             AttachFailure::Failed => Refused(ReaderStartRefusal::Attach),
         })?;
-    let acquired = if manual {
-        Arc::clone(&reader.queue)
-            .acquire(Arc::clone(&reader.inner), pid)
+    let mut acquired = Vec::new();
+    if rule.manual_accessibility
+        && let Some(claim) = Arc::clone(&reader.queue)
+            .acquire(
+                Arc::clone(&reader.inner),
+                pid,
+                AxSwitch::ManualAccessibility,
+            )
             .await
-    } else {
-        None
-    };
+    {
+        acquired.push(claim);
+    }
+    if rule.enhanced_user_interface
+        && let Some(claim) = Arc::clone(&reader.queue)
+            .acquire(
+                Arc::clone(&reader.inner),
+                pid,
+                AxSwitch::EnhancedUserInterface,
+            )
+            .await
+    {
+        acquired.push(claim);
+    }
+    let visual_fallback_enabled = Config::load(&data_dir)
+        .map(|cfg| cfg.readers.visual_fallback_enabled())
+        .unwrap_or(false);
     Ok(Prepared {
         reader,
         generation,
         acquired,
+        visual_fallback_enabled,
     })
 }
 
@@ -618,6 +700,7 @@ struct Hosted {
 pub struct AppReaders {
     hosted: Option<Hosted>,
     native: Arc<LazyReader>,
+    visual: Arc<dyn VisualTileReader>,
     manual: Arc<ManualQueue>,
     clocks: HashMap<String, Clock>,
     incarnations: HashMap<String, Incarnation>,
@@ -639,6 +722,7 @@ impl AppReaders {
         let link = Arc::new(AgentLink(Endpoint::new(&data_dir)));
         Self::with_factory(
             Box::new(|| -> Arc<dyn AppUiReader> { Arc::from(NativePlatform::app_ui_reader()) }),
+            NativePlatform::visual_tile_reader(),
             link,
             data_dir,
             admission,
@@ -654,6 +738,7 @@ impl AppReaders {
     ) -> Entity<Self> {
         Self::with_factory(
             Box::new(move || Arc::clone(&reader)),
+            Arc::new(NoVisualTileReader),
             link,
             data_dir,
             admission,
@@ -662,6 +747,7 @@ impl AppReaders {
     }
     fn with_factory(
         make: ReaderFactory,
+        visual: Arc<dyn VisualTileReader>,
         link: Arc<dyn ReaderLink>,
         data_dir: PathBuf,
         admission: Arc<ModeLease>,
@@ -703,7 +789,7 @@ impl AppReaders {
                     }
                 }
             });
-            let mut this = Self::parts(make, link, data_dir, outgoing, admission, cx);
+            let mut this = Self::parts(make, visual, link, data_dir, outgoing, admission, cx);
             this._send = send;
             this._dispatch = cx.spawn(async move |_, _| NativePlatform::dispatch_ui_events().await);
             this
@@ -719,10 +805,21 @@ impl AppReaders {
         cx: &mut App,
     ) -> Entity<Self> {
         let admission = crate::test_support::admission(&data_dir);
-        cx.new(|cx| Self::parts(make, link, data_dir, outgoing, admission, cx))
+        cx.new(|cx| {
+            Self::parts(
+                make,
+                Arc::new(NoVisualTileReader),
+                link,
+                data_dir,
+                outgoing,
+                admission,
+                cx,
+            )
+        })
     }
     fn parts(
         make: ReaderFactory,
+        visual: Arc<dyn VisualTileReader>,
         link: Arc<dyn ReaderLink>,
         data_dir: PathBuf,
         outgoing: mpsc::Sender<ReaderBatch>,
@@ -734,6 +831,7 @@ impl AppReaders {
         Self {
             hosted: None,
             native,
+            visual,
             manual,
             clocks: HashMap::new(),
             incarnations: HashMap::new(),
@@ -785,7 +883,7 @@ impl AppReaders {
                         told,
                         issued: None,
                         cancel: cancel.clone(),
-                        _claim: None,
+                        _claims: Vec::new(),
                     },
                 );
                 let start = ReaderSession {
@@ -808,6 +906,7 @@ impl AppReaders {
                     },
                     app_id.clone(),
                     *pid,
+                    self.data_dir.clone(),
                 ));
                 cx.spawn(async move |this, cx| {
                     let prepared = preparing.await;
@@ -870,18 +969,22 @@ impl AppReaders {
         start.reader_generation = generation;
         let refused = start.clone();
         let hosted = self.hosted.get_or_insert_with(|| Hosted {
-            host: ReaderHost::new(prepared.reader.clone()),
+            host: ReaderHost::new(prepared.reader.clone())
+                .with_visual_reader(Arc::clone(&self.visual)),
             reader: prepared.reader.clone(),
         });
+        hosted
+            .host
+            .set_visual_fallback_enabled(prepared.visual_fallback_enabled);
         // This session's earlier run stopped when this incarnation was
         // announced: the host has nothing of it to release here.
-        let (started, claim) = hosted
+        let (started, claims) = hosted
             .reader
             .start(&mut hosted.host, start, prepared.acquired);
         // Held for as long as this incarnation is: a failed start below
         // gives it back once its reader stopped.
         if let Some(held) = self.incarnations.get_mut(&session_id) {
-            held._claim = claim;
+            held._claims = claims;
         }
         match started {
             Ok(true) => {}
@@ -1036,8 +1139,16 @@ impl AppReaders {
             self.stop_session(&id);
         }
         self.sync_poll(cx);
-        for job in jobs {
+        for mut job in jobs {
+            let data_dir = self.data_dir.clone();
             let snapshot = cx.background_executor().spawn(async move {
+                // Re-read the visual-fallback privacy switch off the UI loop so
+                // turning it off mid-call stops ScreenCaptureKit immediately;
+                // fail closed on config-load errors.
+                let visual_enabled = Config::load(&data_dir)
+                    .map(|cfg| cfg.readers.visual_fallback_enabled())
+                    .unwrap_or(false);
+                job.set_visual_fallback_enabled(visual_enabled);
                 let tree = job.run();
                 (job, tree)
             });
@@ -1412,8 +1523,13 @@ mod tests {
             // Generation 1: its preparation attaches (the daemon issues 2)
             // and turns the switch on; its result waits for GPUI's loop.
             let held = if replacement_first {
-                let (native, link) =
-                    readers.read_with(cx, |r, _| (Arc::clone(&r.native), Arc::clone(&r.link)));
+                let (native, link, data_dir) = readers.read_with(cx, |r, _| {
+                    (
+                        Arc::clone(&r.native),
+                        Arc::clone(&r.link),
+                        r.data_dir.clone(),
+                    )
+                });
                 Some(cx.executor().spawn(prepare(
                     native,
                     link,
@@ -1424,6 +1540,7 @@ mod tests {
                     },
                     "teams".into(),
                     4242,
+                    data_dir,
                 )))
             } else {
                 readers.update(cx, |r, cx| {

@@ -21,7 +21,8 @@ use crate::{
 };
 use broscribe_core::{Error, Result};
 use broscribe_platform::{
-    AppUiReader, AxChange, AxIncomplete, AxLimits, AxObservation, AxScope, AxTree, is_ax_transient,
+    AppUiReader, AxChange, AxIncomplete, AxLimits, AxObservation, AxScope, AxTree,
+    NoVisualTileReader, VisualTileReader, VisualTileResult, is_ax_transient,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
@@ -68,6 +69,8 @@ struct Running {
     last_s: Option<f64>,
     /// This incarnation holds a manual-accessibility lease on its pid.
     manual: bool,
+    /// This incarnation holds an enhanced-UI lease on its pid.
+    enhanced: bool,
     /// Identifies this start of the session, so a snapshot taken for an
     /// earlier start is never applied to a restarted one.
     generation: u64,
@@ -85,6 +88,9 @@ struct Running {
     /// No snapshot before this recording second (transient backoff).
     retry_at_s: Option<f64>,
     health: ReaderHealth,
+    /// Set to true on `stop()` so in-flight background snapshot jobs skip
+    /// visual capture once the session has ended.
+    stopped: Arc<AtomicBool>,
 }
 /// Which call a reader incarnation is tied to; in memory only, dropped
 /// with the incarnation.
@@ -114,6 +120,9 @@ struct ManualLease {
 /// What a snapshot's tree showed, computed where the snapshot ran.
 struct Prepared {
     extracted: Extracted,
+    visual: Vec<VisualTileResult>,
+    visual_active: bool,
+    visual_available: bool,
     call: CallReading,
     /// Bound windows absent from the tree that the platform verified
     /// destroyed.
@@ -135,6 +144,9 @@ pub struct SnapshotJob {
     sequence: u64,
     snapshot_started_at_ms: u64,
     reader: Arc<dyn AppUiReader>,
+    visual: Arc<dyn VisualTileReader>,
+    visual_fallback_enabled: bool,
+    stopped: Arc<AtomicBool>,
     scope: AxScope,
     rule: Arc<ReaderRule>,
     /// The incarnation's bound windows when the job began.
@@ -150,6 +162,11 @@ impl SnapshotJob {
     }
     pub fn snapshot_started_at_ms(&self) -> u64 {
         self.snapshot_started_at_ms
+    }
+    /// Overrides whether this snapshot job may invoke visual/OCR fallback
+    /// (called off the UI loop so mid-call setting changes take effect at once).
+    pub fn set_visual_fallback_enabled(&mut self, enabled: bool) {
+        self.visual_fallback_enabled = enabled;
     }
     /// Reads the app's tree within the incarnation's scope and evaluates
     /// the rule on it; blocking, off GPUI's loop. Pass the result to
@@ -186,8 +203,29 @@ impl SnapshotJob {
         };
         let (mut scoped, mut skipped) = (0, 0);
         count_documents(&self.scope, &tree.root, &mut scoped, &mut skipped);
+        let extracted = self.rule.extract(tree);
+        let visual_available = self.visual_fallback_enabled
+            && self.rule.visual_fallback
+            && self.visual.screen_capture_permitted();
+        let (visual, visual_active) = if visual_available && !self.stopped.load(Ordering::Acquire) {
+            let queries = extracted.visual_queries();
+            if queries.is_empty() {
+                (Vec::new(), false)
+            } else {
+                let outcome = self
+                    .visual
+                    .inspect_tiles(self.scope.pid(), &queries)
+                    .unwrap_or_default();
+                (outcome.results, outcome.active)
+            }
+        } else {
+            (Vec::new(), false)
+        };
         Prepared {
-            extracted: self.rule.extract(tree),
+            extracted,
+            visual,
+            visual_active,
+            visual_available,
             call,
             destroyed,
             scoped_documents: scoped,
@@ -269,8 +307,11 @@ fn system_wall_ms() -> u64 {
 
 pub struct ReaderHost {
     reader: Arc<dyn AppUiReader>,
+    visual: Arc<dyn VisualTileReader>,
+    visual_fallback_enabled: bool,
     sessions: HashMap<String, Running>,
     manual: HashMap<u32, ManualLease>,
+    enhanced: HashMap<u32, ManualLease>,
     generation: u64,
     wall_ms: WallClock,
 }
@@ -282,11 +323,23 @@ impl ReaderHost {
     pub fn with_wall_clock(reader: Arc<dyn AppUiReader>, wall_ms: WallClock) -> Self {
         Self {
             reader,
+            visual: Arc::new(NoVisualTileReader),
+            visual_fallback_enabled: true,
             sessions: HashMap::new(),
             manual: HashMap::new(),
+            enhanced: HashMap::new(),
             generation: 0,
             wall_ms,
         }
+    }
+    /// Attaches an optional visual/OCR fallback reader (non-prompting).
+    pub fn with_visual_reader(mut self, visual: Arc<dyn VisualTileReader>) -> Self {
+        self.visual = visual;
+        self
+    }
+    /// Updates whether visual/OCR fallback may run for rules that support it.
+    pub fn set_visual_fallback_enabled(&mut self, enabled: bool) {
+        self.visual_fallback_enabled = enabled;
     }
     /// Returns false for ignored/off/unaccepted/paused detections, touching no
     /// AX API. A refusal (no rule, no permission, an unreadable rule set) is
@@ -310,9 +363,16 @@ impl ReaderHost {
         if !self.reader.is_trusted() {
             return Err(ReaderStartRefusal::Untrusted);
         }
+        self.visual.clear_cache(Some(session.pid));
         let manual = rule.manual_accessibility;
         let manual_state = if manual {
             self.acquire_manual(session.pid)
+        } else {
+            ManualAccessibility::NotApplicable
+        };
+        let enhanced = rule.enhanced_user_interface;
+        let enhanced_state = if enhanced {
+            self.acquire_enhanced(session.pid)
         } else {
             ManualAccessibility::NotApplicable
         };
@@ -342,6 +402,7 @@ impl ReaderHost {
                 dirty,
                 last_s: None,
                 manual,
+                enhanced,
                 generation: self.generation,
                 in_flight: false,
                 sequence: 0,
@@ -351,8 +412,10 @@ impl ReaderHost {
                 retry_at_s: None,
                 health: ReaderHealth {
                     manual_accessibility: manual_state,
+                    enhanced_user_interface: enhanced_state,
                     ..ReaderHealth::default()
                 },
+                stopped: Arc::new(AtomicBool::new(false)),
             },
         );
         Ok(true)
@@ -404,6 +467,49 @@ impl ReaderHost {
             let _ = self.reader.set_manual_accessibility(pid, false);
         }
     }
+    /// Lease-based acquisition of `AXEnhancedUserInterface` (restored when the
+    /// last reader of `pid` stops).
+    fn acquire_enhanced(&mut self, pid: u32) -> ManualAccessibility {
+        if let Some(lease) = self.enhanced.get_mut(&pid) {
+            lease.users += 1;
+            return lease.state;
+        }
+        let (owned, state) = match self.reader.enhanced_user_interface(pid) {
+            Ok(None) => (false, ManualAccessibility::Unsupported),
+            Ok(Some(true)) => (false, ManualAccessibility::AlreadyOn),
+            Err(_) => (false, ManualAccessibility::Failed),
+            Ok(Some(false)) => {
+                let set = self.reader.set_enhanced_user_interface(pid, true);
+                match (set, self.reader.enhanced_user_interface(pid)) {
+                    (Ok(()), Ok(Some(true))) => (true, ManualAccessibility::EnabledByBroscribe),
+                    _ => (false, ManualAccessibility::Failed),
+                }
+            }
+        };
+        self.enhanced.insert(
+            pid,
+            ManualLease {
+                users: 1,
+                owned,
+                state,
+            },
+        );
+        state
+    }
+    fn release_enhanced(&mut self, pid: u32) {
+        let Some(lease) = self.enhanced.get_mut(&pid) else {
+            return;
+        };
+        lease.users -= 1;
+        if lease.users > 0 {
+            return;
+        }
+        let owned = lease.owned;
+        self.enhanced.remove(&pid);
+        if owned && matches!(self.reader.enhanced_user_interface(pid), Ok(Some(true))) {
+            let _ = self.reader.set_enhanced_user_interface(pid, false);
+        }
+    }
     pub fn set_self_aliases(&mut self, session_id: &str, aliases: Vec<String>) {
         if let Some(run) = self.sessions.get_mut(session_id) {
             run.engine.set_self_aliases(aliases);
@@ -414,13 +520,19 @@ impl ReaderHost {
     }
     pub fn stop(&mut self, session_id: &str) {
         if let Some(run) = self.sessions.remove(session_id) {
+            run.stopped.store(true, Ordering::Release);
             let pid = run.session.pid;
             let manual = run.manual;
+            let enhanced = run.enhanced;
             // Detach the observation and release the scope before
-            // restoring the app's switch.
+            // restoring the app's switches and clearing visual caches.
             drop(run);
+            self.visual.clear_cache(Some(pid));
             if manual {
                 self.release_manual(pid);
+            }
+            if enhanced {
+                self.release_enhanced(pid);
             }
         }
     }
@@ -480,6 +592,9 @@ impl ReaderHost {
             sequence: run.sequence,
             snapshot_started_at_ms: (self.wall_ms)(),
             reader: Arc::clone(&self.reader),
+            visual: Arc::clone(&self.visual),
+            visual_fallback_enabled: self.visual_fallback_enabled,
+            stopped: Arc::clone(&run.stopped),
             scope: run.scope.clone(),
             rule: Arc::clone(&run.engine.rule),
             bound_windows,
@@ -523,13 +638,18 @@ impl ReaderHost {
                 run.health.incomplete = Some(IncompleteReason::Transient);
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;
-                return Polled::Batch(base(run, CallState::Unknown, false));
+                let closed = run.engine.close_intervals();
+                let mut batch = base(run, CallState::Unknown, false);
+                batch.events = closed;
+                return Polled::Batch(batch);
             }
             Err(error) => {
                 run.health.incomplete = Some(IncompleteReason::Failed);
                 run.health.consecutive_failures = run.failures.saturating_add(1);
                 run.health.retry_after_s = None;
-                let batch = base(run, CallState::Unknown, false);
+                let closed = run.engine.close_intervals();
+                let mut batch = base(run, CallState::Unknown, false);
+                batch.events = closed;
                 self.stop(&job.session_id);
                 return Polled::Failed { batch, error };
             }
@@ -592,8 +712,13 @@ impl ReaderHost {
         };
         run.health.scoped_documents = prepared.scoped_documents;
         run.health.skipped_documents = prepared.skipped_documents;
+        run.health.visual_fallback_active = prepared.visual_active;
         let complete = reading.complete;
-        let events = run.engine.apply(prepared.extracted, job.elapsed_s);
+        let events =
+            run.engine
+                .apply_with_visual(prepared.extracted, &prepared.visual, job.elapsed_s);
+        run.health.silent_selector_warning = run.engine.silent_selector_warning()
+            && (run.engine.has_ax_speaking_source() || prepared.visual_available);
         let mut batch = base(run, state, complete);
         batch.events = events;
         Polled::Batch(batch)

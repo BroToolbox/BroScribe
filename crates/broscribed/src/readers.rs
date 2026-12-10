@@ -346,6 +346,7 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
     let reader_changed = reader_shown_changed(active) || health_changed;
     let dir = s.cfg.journal_root().join(session_id);
     let mut captions = None;
+    let mut roster_changed = false;
     let count = batch.events.len();
     for event in batch.events {
         match &event {
@@ -355,6 +356,7 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                 }
                 let mut next_roster = active.observed_roster.clone();
                 merge_roster(&mut next_roster, &roster.members);
+                let changed = next_roster != active.observed_roster;
                 let union = broscribe_readers::RosterEvent {
                     observed_s: roster.observed_s,
                     members: next_roster.clone(),
@@ -365,10 +367,15 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
                     active.roster_mark.as_ref(),
                 )
                 .map_err(IpcError::from)?;
+                if changed {
+                    roster_changed = true;
+                }
                 active.observed_roster = next_roster;
                 active.roster_mark = Some(mark);
             }
-            ReaderEvent::Caption(_) | ReaderEvent::ActiveSpeaker(_) => {
+            ReaderEvent::Caption(_)
+            | ReaderEvent::ActiveSpeaker(_)
+            | ReaderEvent::SpeakerActivity(_) => {
                 if captions.is_none() {
                     let path = dir.join("captions.jsonl");
                     broscribe_core::cleanup::check_journal_metadata_proof(
@@ -432,8 +439,9 @@ pub(crate) fn append(s: &Shared, session_id: &str, batch: ReaderBatch) -> Result
         active.captions_mark = Some(mark);
     }
     drop(session);
-    // Quiet heartbeats change nothing shown: no state event, no redraw.
-    if count > 0 || auto_stop_changed || reader_changed {
+    // Quiet heartbeats and journal-only caption/activity writes change nothing
+    // in the status snapshot: no state event, no redraw.
+    if roster_changed || auto_stop_changed || reader_changed {
         s.publish_state();
     }
     Ok(json!({ "accepted": count, "call_state_usable": usable }))

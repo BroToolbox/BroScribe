@@ -960,6 +960,7 @@ fn remap_meeting(
             } else if speaker.rejected_person_ids.contains(&person) {
                 speaker.person_id = None;
                 speaker.assignment = crate::schema::Assignment::None;
+                speaker.auto_source = None;
                 speaker.score = None;
             }
         } else if speaker
@@ -969,6 +970,7 @@ fn remap_meeting(
         {
             speaker.suggestion = None;
             speaker.assignment = crate::schema::Assignment::None;
+            speaker.auto_source = None;
             speaker.score = None;
         }
     }

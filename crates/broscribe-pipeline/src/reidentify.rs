@@ -345,6 +345,7 @@ impl Run<'_> {
                 evidence,
                 thresholds.as_ref(),
                 &config.live,
+                config.readers.speaker_activity_mode(),
                 &mut kept_captions,
             )?,
         };

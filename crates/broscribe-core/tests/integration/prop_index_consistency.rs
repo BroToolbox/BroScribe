@@ -231,6 +231,7 @@ fn make_speaker(num: u32, talk_s: f64) -> Speaker {
         centroid: None,
         person_id: None,
         assignment: Assignment::None,
+        auto_source: None,
         score: None,
         suggestion: None,
         live_suggestion_lines: None,

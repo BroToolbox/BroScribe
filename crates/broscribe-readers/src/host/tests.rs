@@ -954,3 +954,103 @@ fn browser_snapshots_skip_documents_of_other_origins() {
         (1, 1)
     );
 }
+
+#[test]
+fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
+    use broscribe_platform::fakes::FakeVisualTileReader;
+    use broscribe_platform::{AxRect, VisualTileResult};
+
+    // Teams leases AXEnhancedUserInterface and restores it when the last reader stops.
+    let reader = Arc::new(FakeAppUiReader::default());
+    reader.manual.lock().unwrap().insert(PID, false);
+    reader.enhanced.lock().unwrap().insert(PID, false);
+    reader.set_tree(PID, empty_tree());
+    let mut host = ReaderHost::new(reader.clone());
+    assert!(host.start(session("teams")).unwrap());
+    assert_eq!(
+        host.health(SESSION).unwrap().enhanced_user_interface,
+        ManualAccessibility::EnabledByBroscribe
+    );
+    assert!(reader.enhanced.lock().unwrap()[&PID]);
+    host.stop(SESSION);
+    assert!(!reader.enhanced.lock().unwrap()[&PID]);
+    assert_eq!(
+        *reader.enhanced_calls.lock().unwrap(),
+        [(PID, true), (PID, false)]
+    );
+
+    // Meet visual fallback reports `visual_fallback_active` only when capture
+    // succeeds, respects `set_visual_fallback_enabled(false)`, and clears its
+    // cache on stop.
+    let meet_reader = Arc::new(FakeAppUiReader::default());
+    let tile = AxNode {
+        role: "AXGroup".into(),
+        identifier: Some("tile-1".into()),
+        frame: Some(AxRect {
+            x: 10.0,
+            y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        }),
+        children: vec![text("Bruno Costa")],
+        ..node("AXGroup")
+    };
+    meet_reader.set_tree(PID, tabs(vec![tab("doc-1", CALL, vec![tile])]));
+    let visual = Arc::new(FakeVisualTileReader {
+        permitted: true,
+        ..Default::default()
+    });
+    visual.set_results(
+        PID,
+        vec![VisualTileResult {
+            tile_id: "tile-1".into(),
+            speaking: true,
+            ocr_name: None,
+        }],
+    );
+    let mut host = ReaderHost::new(meet_reader).with_visual_reader(visual.clone());
+    assert!(host.start(session("meet-chrome")).unwrap());
+    let b1 = batch(host.poll(SESSION, 1.0).unwrap());
+    assert!(b1.health.visual_fallback_active);
+    assert!(b1.events.iter().any(|e| matches!(
+        e,
+        ReaderEvent::SpeakerActivity(a)
+            if a.display_name == "Bruno Costa" && a.signal == crate::ActivitySignal::Speaking
+    )));
+
+    // Continuous 2.05s heartbeat ticks (normal quiet-window polling) must keep
+    // the same speaking interval open without fragmenting, and throttled visual
+    // ticks must keep `visual_fallback_active` sticky (true) without flapping.
+    visual
+        .throttled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let b_throttled = batch(host.poll(SESSION, 3.05).unwrap());
+    assert!(
+        b_throttled.health.visual_fallback_active,
+        "throttled visual ticks must keep visual_fallback_active sticky"
+    );
+    assert!(
+        !b_throttled
+            .events
+            .iter()
+            .any(|e| matches!(e, ReaderEvent::SpeakerActivity(a) if a.start_s > 1.0)),
+        "2.05s heartbeat must not split an open speaking interval: {:?}",
+        b_throttled.events
+    );
+    visual
+        .throttled
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    // Turning visual fallback off stops further visual queries immediately.
+    let queries_before = visual.calls.lock().unwrap().len();
+    host.set_visual_fallback_enabled(false);
+    let b2 = batch(host.poll(SESSION, 5.5).unwrap());
+    assert!(!b2.health.visual_fallback_active);
+    assert_eq!(visual.calls.lock().unwrap().len(), queries_before);
+
+    host.stop(SESSION);
+    assert!(
+        visual.cleared_pids.lock().unwrap().contains(&Some(PID)),
+        "stopping a session must clear its visual OCR cache"
+    );
+}

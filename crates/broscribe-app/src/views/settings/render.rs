@@ -226,6 +226,8 @@ impl SettingsView {
                 .child(self.render_theme_choice(cx))
                 .child(self.render_reading_size(false, cx))
                 .child(self.render_live_identity(cx))
+                .child(self.render_speaker_activity(cx))
+                .child(self.render_visual_fallback(cx))
                 .child(
                     Button::new("open-updates")
                         .self_start()
@@ -327,6 +329,71 @@ impl SettingsView {
             control,
             cx,
         ).children(self.setting_notice("live-identity", cx))
+    }
+
+    /// `[readers] speaker_activity` (`auto` | `suggest` | `off`).
+    fn render_speaker_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use broscribe_core::config::UiSpeakerNaming;
+        let current = self.state.read(cx).config().readers.speaker_activity_mode();
+        let saving = self.saving.contains("speaker-activity");
+        let mut group = ChoiceGroup::new(
+            kit::choice_row(),
+            "settings-speaker-activity",
+            "Name speakers from meeting app",
+        );
+        for (ix, (choice, label)) in [
+            (UiSpeakerNaming::Auto, "Automatic"),
+            (UiSpeakerNaming::Suggest, "Suggest only"),
+            (UiSpeakerNaming::Off, "Off"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            group = group.option(kit::radio_option(
+                ("speaker-activity", ix),
+                label,
+                choice == current,
+                !saving,
+                cx,
+                move |this, _, cx| this.set_speaker_activity(choice, cx),
+            ));
+        }
+        kit::field_heading(
+            "settings-speaker-activity-title",
+            "Name speakers from meeting app",
+            Some((
+                "settings-speaker-activity-note".into(),
+                "Uses who is shown speaking in Zoom, Meet, Teams or Slack when live captions are off. Confirmed names and rejections always win.".into(),
+            )),
+            |_| group,
+            cx,
+        )
+        .children(self.setting_notice("speaker-activity", cx))
+    }
+
+    /// `[readers] visual_fallback` (`true` | `false`).
+    fn render_visual_fallback(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self
+            .state
+            .read(cx)
+            .config()
+            .readers
+            .visual_fallback_enabled();
+        let control = Switch::new("visual-fallback")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains("visual-fallback"))
+            .on_change(cx.listener(|this, checked, _, cx| this.set_visual_fallback(*checked, cx)));
+        switch_setting(
+            "settings-visual-fallback-title",
+            "settings-visual-fallback-state",
+            "Visual speaker fallback",
+            ("settings-visual-fallback-note", "When Screen Recording is already granted and a meeting app does not expose speaking cues over Accessibility, BroScribe inspects tile badges and nameplates in memory only (never prompts or writes images to disk)."),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice("visual-fallback", cx))
     }
 
     fn mic_choices(&self, label: SharedString, cx: &Context<Self>) -> crate::ui::select::Picker {
@@ -2447,7 +2514,9 @@ impl SettingsView {
                 .child(group(cx)
                     .child(heading("settings-while-recording", "While recording"))
                     .child(self.render_consent_reminder(cx))
-                    .child(self.render_live_identity(cx)))
+                    .child(self.render_live_identity(cx))
+                .child(self.render_speaker_activity(cx))
+                .child(self.render_visual_fallback(cx)))
                 .child(group(cx).child(self.render_system_checks(cx))),
             SettingsPage::Transcription => content.children(TranscriptionCard::ORDER.map(|card| {
                 let card_group = group(cx);
