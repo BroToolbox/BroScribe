@@ -65,6 +65,7 @@ use broscribe_core::ops::{
 use broscribe_core::queue::{JobId, JobState};
 use broscribe_core::schema::{Assignment, Meeting, RecordingState};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId};
+use chrono::{DateTime, FixedOffset};
 use gpui::component::{
     ActiveTheme as _, Sizable as _,
     button::ButtonVariants as _,
@@ -518,7 +519,7 @@ enum Action {
     },
     /// "Can't tell" (`true`) or Restore (`false`).
     Dismiss(bool),
-    UndoDismiss,
+    UndoDismiss(DismissalTimes),
 }
 
 enum RowCommand {
@@ -565,7 +566,7 @@ impl Action {
             Self::Name { .. } => Decision::Name,
             Self::Dismiss(true) => Decision::Dismiss,
             Self::Dismiss(false) => Decision::Restore,
-            Self::UndoDismiss => Decision::Undo,
+            Self::UndoDismiss(_) => Decision::Undo,
         }
     }
 }
@@ -573,16 +574,33 @@ impl Action {
 enum Done {
     Named(Naming, Option<Box<ops::ReviewEdit>>),
     Rejected,
-    Dismissed(DismissOutcome, String),
+    Dismissed(DismissOutcome, Option<DismissalSnapshot>),
 }
 
-/// "Dismissed — Undo" after "Can't tell": restores the speaker as dismissed.
+type DismissalTimes = Vec<(SpeakerId, Option<DateTime<FixedOffset>>)>;
+
+#[derive(Clone)]
+struct DismissalSnapshot {
+    revision: String,
+    previous: DismissalTimes,
+}
+
+fn previous_dismissals(before: &Meeting, outcome: &DismissOutcome) -> DismissalTimes {
+    before
+        .speakers
+        .iter()
+        .filter(|member| outcome.speakers.contains(&member.id))
+        .map(|member| (member.id, member.review_dismissed_at))
+        .collect()
+}
+
+/// "Dismissed — Undo" after "Can't tell": restores the previous dismissals.
 struct UndoDismiss {
     key: RowKey,
     label: String,
     fence: Arc<SpeakerFence>,
     group: Option<Vec<focus::RestoreOccurrence>>,
-    revision: Option<String>,
+    dismissal: Option<DismissalSnapshot>,
     /// Its offer ends after [`REVIEW_UNDO_WINDOW`] unless a newer one replaced it.
     generation: u64,
 }
@@ -596,6 +614,10 @@ struct NamingSession {
     generation: u64,
     picker: Entity<PersonPicker>,
     popover: Option<crate::ui::naming_popover::NamingPopover>,
+    reference_request: (u64, u64, Vec<PersonId>, Vec<MeetingId>),
+    reference_voices: HashMap<PersonId, ops::Clip>,
+    reference_labels: std::collections::BTreeMap<PersonId, String>,
+    reference_load: Option<gpui::Task<()>>,
     _subscription: Subscription,
     _voice_observer: Option<Subscription>,
 }
@@ -1372,7 +1394,7 @@ impl ReviewView {
             return;
         };
         let key = playback_key(&row_key);
-        if self.playback.is_playing(&key) {
+        if self.playback.is_playing(&key) || self.playback.is_pending(&key) {
             self.playback.stop(&self.state, cx);
             cx.notify();
             return;
@@ -1445,14 +1467,16 @@ impl ReviewView {
         {
             self.set_dismissed_tab(false, cx);
             self.restore_group(generation, receipts, cx);
-        } else if let Some(undo) = self.undo.take() {
+        } else if let Some(undo) = self.undo.take()
+            && let Some(dismissal) = undo.dismissal
+        {
             self.set_dismissed_tab(false, cx);
             self.run_with(
                 undo.key,
                 undo.label,
                 Some(undo.fence),
-                Action::UndoDismiss,
-                undo.revision,
+                Action::UndoDismiss(dismissal.previous),
+                Some(dismissal.revision),
                 cx,
             );
         }
@@ -1614,7 +1638,12 @@ impl ReviewView {
             // a list box whose selection the wheel moved away).
             self.reveal_selection = true;
         }
-        let voice_observer = (!focus_search).then(|| cx.observe(&picker, |_, _, cx| cx.notify()));
+        let voice_observer = (!focus_search).then(|| {
+            cx.observe(&picker, |this, _, cx| {
+                this.load_focus_references(cx);
+                cx.notify();
+            })
+        });
         self.naming = Some(NamingSession {
             key,
             fence,
@@ -1623,9 +1652,16 @@ impl ReviewView {
             generation,
             picker,
             popover,
+            reference_request: Default::default(),
+            reference_voices: HashMap::new(),
+            reference_labels: Default::default(),
+            reference_load: None,
             _subscription: subscription,
             _voice_observer: voice_observer,
         });
+        if !focus_search {
+            self.load_focus_references(cx);
+        }
         cx.notify();
     }
 
@@ -1726,6 +1762,7 @@ impl ReviewView {
         if !closed_row && !closed_check {
             return false;
         }
+        self.stop_focus_reference(cx);
         self.naming_generation += 1;
         cx.notify();
         true
@@ -1884,20 +1921,30 @@ impl ReviewView {
                     super::apply_retention_after_edit(&cli, [&publication]);
                     Ok(Done::Rejected)
                 }
-                Action::Dismiss(_) | Action::UndoDismiss => ops::with_index(&lib, |tx, index| {
+                Action::Dismiss(_) | Action::UndoDismiss(_) => ops::with_index(&lib, |tx, index| {
                     let before = tx.load_meeting(&meeting_id)?;
                     ops::check_speaker_fence(&before, &shown)?;
                     ops::check_speaker_revision(&before, speaker_id, &revision)?;
-                    let outcome = if matches!(action, Action::Dismiss(true)) {
-                        ops::dismiss_review(tx, index, &meeting_id, speaker_id, &shown)?
+                    let outcome = match &action {
+                        Action::UndoDismiss(previous) => ops::restore_review_dismissals(
+                            tx, index, &meeting_id, speaker_id, &shown, previous,
+                        ),
+                        Action::Dismiss(true) => ops::dismiss_review(tx, index, &meeting_id, speaker_id, &shown),
+                        _ => ops::restore_review(tx, index, &meeting_id, speaker_id, &shown),
+                    }?;
+                    let dismissal = if outcome.dismissed && outcome.changed {
+                        let after = tx.load_meeting(&meeting_id)?;
+                        let saved = after.speaker(speaker_id).ok_or_else(|| {
+                            broscribe_core::Error::NotFound("The selected voice could not be read.".into())
+                        })?;
+                        Some(DismissalSnapshot {
+                            revision: ops::speaker_revision(&after, saved),
+                            previous: previous_dismissals(&before, &outcome),
+                        })
                     } else {
-                        ops::restore_review(tx, index, &meeting_id, speaker_id, &shown)?
+                        None
                     };
-                    let after = tx.load_meeting(&meeting_id)?;
-                    let saved = after.speaker(speaker_id).ok_or_else(|| {
-                        broscribe_core::Error::NotFound("The selected voice could not be read.".into())
-                    })?;
-                    Ok(Done::Dismissed(outcome, ops::speaker_revision(&after, saved)))
+                    Ok(Done::Dismissed(outcome, dismissal))
                 }),
             }
         });
@@ -1933,11 +1980,8 @@ impl ReviewView {
                     },
                 });
                 match &result {
-                    Ok(Done::Dismissed(outcome, revision))
-                        if outcome.dismissed
-                            && outcome.changed
-                            && view.shown
-                            && view.route_generation == route_generation =>
+                    Ok(Done::Dismissed(outcome, Some(dismissal)))
+                        if view.shown && view.route_generation == route_generation =>
                     {
                         view.focus_intend(
                             &(outcome.meeting_id.clone(), outcome.speaker_id),
@@ -1947,7 +1991,7 @@ impl ReviewView {
                             (outcome.meeting_id.clone(), outcome.speaker_id),
                             label.clone(),
                             undo_fence,
-                            Some(revision.clone()),
+                            Some(dismissal.clone()),
                             cx,
                         )
                     }
@@ -1995,7 +2039,7 @@ impl ReviewView {
         key: RowKey,
         label: String,
         fence: Arc<SpeakerFence>,
-        revision: Option<String>,
+        dismissal: Option<DismissalSnapshot>,
         cx: &mut Context<Self>,
     ) {
         self.undo_generation += 1;
@@ -2005,7 +2049,7 @@ impl ReviewView {
             label,
             fence,
             group: None,
-            revision,
+            dismissal,
             generation,
         });
         cx.spawn(async move |this, cx| {
@@ -2939,6 +2983,32 @@ mod tests {
             player_position(&app, cx),
             PlayerState::Playing { position_s: 10.0 }
         );
+    }
+
+    #[gpui::test]
+    fn a_second_press_on_a_loading_sample_stops_it(cx: &mut TestAppContext) {
+        let (window, app, _lib, _s, _dir) = open_review_with(cx, with_audio);
+        app.update(cx, |st, _| {
+            st.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.0,
+            )))
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.play_selected(cx);
+                assert!(
+                    view.playback
+                        .is_pending(&playback_key(&view.rows()[0].key()))
+                );
+                view.play_selected(cx);
+                assert!(view.playback.active().is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!matches!(
+            player_position(&app, cx),
+            PlayerState::Playing { .. }
+        ));
     }
 
     #[gpui::test]

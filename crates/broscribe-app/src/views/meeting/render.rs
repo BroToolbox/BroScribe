@@ -3,12 +3,84 @@
 use gpui::assets::IconName;
 
 use super::*;
+use crate::views::speaker_review::{SampleButtons, SampleControls};
 
 impl MeetingView {
     // ---- rendering ----
 
     pub(super) fn chip(&self, text: impl Into<SharedString>, cx: &Context<Self>) -> Div {
         crate::ui::kit::badge(crate::ui::kit::BadgeTone::Neutral, text, cx)
+    }
+
+    /// "Play {name}'s voice": `person`'s known voice
+    /// ([`MeetingData::reference_voices`]), to compare with this meeting's
+    /// speaker. `None` when there is no replayable sample of them.
+    pub(super) fn reference_voice_button(
+        &self,
+        id: impl Into<ElementId>,
+        data: &MeetingData,
+        person: &PersonId,
+        name: &str,
+        cx: &Context<Self>,
+    ) -> Option<kit::Button> {
+        data.reference_voices.get(person)?;
+        let key = reference_voice_key(person);
+        let active = self.samples.is_playing(&key) || self.samples.is_pending(&key);
+        let label = format!("Play {name}'s voice");
+        let target = person.clone();
+        Some(
+            kit::design_button(
+                id,
+                if active {
+                    "Stop".to_owned()
+                } else {
+                    label.clone()
+                },
+                kit::ActionStyle {
+                    size: kit::ActionSize::Small,
+                    variant: kit::ActionVariant::Ghost,
+                    ..Default::default()
+                },
+                cx,
+                move |this, _, cx| this.toggle_reference_voice(&target, cx),
+            )
+            .accessibility_label(if active {
+                format!("Stop {name}'s voice")
+            } else {
+                format!("{label}, a saved sample of their known voice")
+            }),
+        )
+    }
+
+    pub(super) fn reference_voice_status<'a>(
+        &self,
+        id: impl Into<ElementId>,
+        people: impl IntoIterator<Item = &'a PersonId>,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let key = self.samples.active()?;
+        if !people
+            .into_iter()
+            .any(|person| reference_voice_key(person) == *key)
+        {
+            return None;
+        }
+        self.comparison_status(id, key, cx)
+    }
+
+    fn comparison_status(
+        &self,
+        id: impl Into<ElementId>,
+        key: &str,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let status = self.samples.status_of(key)?;
+        let kind = if self.samples.is_pending(key) {
+            StatusKind::Pending
+        } else {
+            StatusKind::Failed
+        };
+        Some(kit::status_line(id, kind, status.to_owned(), cx))
     }
 
     /// The names given during the recording that were not applied: each
@@ -140,12 +212,280 @@ impl MeetingView {
         Some(panel)
     }
 
+    fn voice_review_panel(
+        &self,
+        data: &MeetingData,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let mut rows = voice_review_rows(data).peekable();
+        rows.peek()?;
+        Some(
+            div()
+                .id("voice-review-section")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(crate::ui::heading("voice-review-title", "Voices to check"))
+                .child(
+                    div()
+                        .id("voice-review")
+                        .role(Role::List)
+                        .aria_label("Voices to check")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(rows.map(|(row, conflict)| {
+                            self.voice_review_card(data, row, conflict, window, cx)
+                        })),
+                ),
+        )
+    }
+
+    fn voice_review_card(
+        &self,
+        data: &MeetingData,
+        row: &SpeakerRow,
+        conflict: &ops::IdentityConflict,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let speaker = row.id;
+        let id = speaker.number() as usize;
+        let voice = voice_label(speaker);
+        let focus = &self.voice_review_focus[&speaker];
+        let has_audio = matches!(data.audio, AudioSource::Available { .. });
+        let playable = has_audio && !row.samples.is_empty();
+        let key = sample_key(speaker);
+        let samples = SampleControls {
+            key: &key,
+            speaker: &voice,
+            clips: &row.samples,
+            playable,
+            tab_stop: true,
+            keyboard: None,
+        };
+        let mut listen = Vec::new();
+        if playable {
+            let SampleButtons { play, navigation } = samples.sample_buttons(
+                &self.sample_cursor,
+                &self.samples,
+                None,
+                cx,
+                (
+                    move |this: &mut Self, _, cx| this.toggle_sample(speaker, cx),
+                    move |this: &mut Self, forward, _, cx| this.step_sample(speaker, forward, cx),
+                ),
+            );
+            listen.push(play.accessibility_label(if self.sample_playing(speaker) {
+                format!("Stop: {voice} sample from this meeting")
+            } else {
+                format!("Play sample: listen to {voice} from this meeting")
+            }));
+            listen.extend(navigation);
+        }
+        let line = disputed_voice_line(conflict);
+        let line_key = voice_review_line_key(speaker);
+        if has_audio && let Some((_, span)) = &line {
+            let active = self.samples.is_playing(&line_key) || self.samples.is_pending(&line_key);
+            let time = broscribe_core::render::format_hms(span.start);
+            let (label, accessible) = if active {
+                ("Stop".to_owned(), format!("Stop the line at {time}"))
+            } else {
+                let label = format!("Play the line at {time}");
+                (label.clone(), label)
+            };
+            listen.push(
+                button(
+                    ("voice-review-play-line", id),
+                    label,
+                    true,
+                    cx,
+                    move |this, _, cx| this.toggle_voice_review_line(speaker, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(format!("{accessible}: {voice} from this meeting")),
+            );
+        }
+        let line = line
+            .or_else(|| disputed_voice_lines(conflict).next())
+            .map(|(segment, span)| (segment, span.start))
+            .or_else(|| {
+                let line = conflict.lines.first()?;
+                Some((line.segment_id, line.start))
+            })
+            .or_else(|| {
+                let segment = row.transcript_segment?;
+                let line = data
+                    .meeting
+                    .segments
+                    .iter()
+                    .find(|line| line.id == segment)?;
+                Some((segment, line.start))
+            });
+        if let Some((segment, start)) = line {
+            listen.push(
+                button(
+                    ("voice-review-show", id),
+                    "Show in transcript",
+                    true,
+                    cx,
+                    move |this, window, cx| this.show_review_segment(segment, window, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(format!(
+                    "Show in transcript: {voice} at {}",
+                    spoken_position(start)
+                )),
+            );
+        }
+        let listen = (!listen.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .children(listen)
+        });
+        let names = identity_conflict_names(conflict, &data.people);
+        let (mut compare, mut no_reference) = (Vec::new(), Vec::new());
+        for (ix, person) in conflict.people().enumerate() {
+            let name = &names[person];
+            match self.reference_voice_button(
+                ("voice-review-reference", ix),
+                data,
+                person,
+                name,
+                cx,
+            ) {
+                Some(play) => compare.push(play),
+                None => no_reference.push(
+                    text_line(
+                        ("voice-review-no-reference", ix),
+                        Role::Label,
+                        format!("No saved voice of {name} from other meetings."),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+                ),
+            }
+        }
+        let compare =
+            (!compare.is_empty()).then(|| div().flex().flex_wrap().gap_2().children(compare));
+        let mut decisions =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(conflict.people().enumerate().filter_map(|(ix, person)| {
+                    if conflict.rejected && conflict.candidate.as_ref() == Some(person) {
+                        return None;
+                    }
+                    let name = &names[person];
+                    let person = person.clone();
+                    Some(
+                        kit::design_button(
+                            ("voice-review-name", ix),
+                            format!("Name as {name}"),
+                            kit::ActionStyle {
+                                size: kit::ActionSize::Small,
+                                ..Default::default()
+                            },
+                            cx,
+                            move |this, window, cx| {
+                                if let Some(revision) = this.shown_conflict_revision(speaker) {
+                                    this.confirm_speaker(
+                                        speaker,
+                                        PersonChoice::Existing(person.clone()),
+                                        Some(revision),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .accessibility_label(format!("Name as {name}: name {voice} as {name}")),
+                    )
+                }));
+        let anchor = voice_review_naming_id(speaker);
+        let trigger = button(
+            anchor,
+            "Someone else…",
+            true,
+            cx,
+            move |this, window, cx| this.start_voice_review_naming(speaker, window, cx),
+        )
+        .small()
+        .ghost()
+        .track_focus(&focus.naming)
+        .accessibility_label(format!("Someone else…: name {voice} as someone else"));
+        decisions = decisions
+            .child(self.speaker_naming_trigger(speaker, Some(anchor.into()), trigger, window, cx))
+            .child(
+                button(
+                    ("voice-review-dismiss", id),
+                    "Can't tell",
+                    true,
+                    cx,
+                    move |this, window, cx| this.set_dismissed(speaker, true, window, cx),
+                )
+                .small()
+                .ghost()
+                .accessibility_label(format!(
+                    "Can't tell: dismiss {voice} from review without naming it"
+                )),
+            );
+        let message = row.identity_conflict.as_deref().expect("conflict message");
+        let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
+        let line_status = self.comparison_status(("voice-review-line-status", id), &line_key, cx);
+        let sample_line = samples.line(("voice-review-sample-line", id), &self.sample_cursor, cx);
+        div()
+            .id(("voice-review-card", id))
+            .role(Role::ListItem)
+            .aria_label(voice)
+            .track_focus(&focus.row.clone().tab_index(-1))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(text_line(("voice-review-message", id), Role::Note, message).whitespace_normal())
+            .children(listen)
+            .children(audio_unavailable(&data.audio).map(|text| {
+                text_line(("voice-review-no-audio", id), Role::Label, text)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground)
+            }))
+            .children(playback_status)
+            .children(line_status)
+            .children(sample_line)
+            .children(compare)
+            .children(no_reference)
+            .children(self.reference_voice_status(
+                ("voice-review-reference-status", id),
+                conflict.people(),
+                cx,
+            ))
+            .child(decisions)
+            .children(self.edit_line(
+                &EditTarget::Speaker(speaker),
+                ("voice-review-status", id),
+                cx,
+            ))
+    }
+
     pub(super) fn overview_review(
         &self,
         data: &MeetingData,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let notes = banner_notes(&data.meeting, &data.live_review);
+        let voices = self.voice_review_panel(data, window, cx);
+        let settled_voice = self
+            .voice_review_edit
+            .filter(|id| !self.voice_review_focus.contains_key(id));
         let settled = self
             .edit_status
             .keys()
@@ -161,7 +501,12 @@ impl MeetingView {
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
-        if notes.is_empty() && data.live_review.is_empty() && settled.is_empty() {
+        if notes.is_empty()
+            && data.live_review.is_empty()
+            && settled.is_empty()
+            && voices.is_none()
+            && settled_voice.is_none()
+        {
             return None;
         }
         Some(
@@ -253,6 +598,27 @@ impl MeetingView {
                             )),
                     )
                 }))
+                .children(voices)
+                .children(settled_voice.and_then(|speaker| {
+                    self.edit_line(&EditTarget::Speaker(speaker), "settled-voice-review", cx)
+                }))
+                .children(
+                    self.undo
+                        .as_ref()
+                        .filter(|undo| settled_voice == Some(undo.speaker))
+                        .map(|undo| {
+                            button("voice-review-undo", "Undo", true, cx, |this, window, cx| {
+                                this.review_focus.focus(window, cx);
+                                this.undo_dismiss(window, cx);
+                            })
+                            .small()
+                            .ghost()
+                            .accessibility_label(format!(
+                                "Undo: return {} to the review queue",
+                                undo.label
+                            ))
+                        }),
+                )
                 .children(self.live_review_panel(data, cx))
                 .children(settled.into_iter().filter_map(|(id, target)| {
                     self.edit_line(target, ("settled-live-review", id), cx)
@@ -413,37 +779,28 @@ impl MeetingView {
             .min_w_0()
             .key_context("MeetingControls")
             .children(self.playback_bar(data, cx))
-            .when(
-                !matches!(data.audio, AudioSource::Available { .. }),
-                |body| {
-                    let text = match data.audio {
-                        AudioSource::NoRecording => "No recording to play.",
-                        AudioSource::Deleted => "The recording was deleted.",
-                        AudioSource::Missing { .. } => "The recording is missing.",
-                        AudioSource::Available { .. } => unreachable!(),
-                    };
-                    body.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(kit::SPACE_2)
-                            .px(kit::SPACE_3)
-                            .py(kit::SPACE_2)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                crate::ui::icons::icon(IconName::VolumeX)
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .child(
-                                text_line("transcript-no-audio", Role::Note, text)
-                                    .min_w_0()
-                                    .text_role(TextRole::Body)
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
-                    )
-                },
-            )
+            .when_some(audio_unavailable(&data.audio), |body, text| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(kit::SPACE_2)
+                        .px(kit::SPACE_3)
+                        .py(kit::SPACE_2)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            crate::ui::icons::icon(IconName::VolumeX)
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            text_line("transcript-no-audio", Role::Note, text)
+                                .min_w_0()
+                                .text_role(TextRole::Body)
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+            })
             .child(self.transcript_tools(cx))
             .when(
                 self.transcript_copy_status == Some(saved_transcript::CopyStatus::Line),
@@ -655,5 +1012,15 @@ impl Render for MeetingView {
                         }),
                 ),
         )
+    }
+}
+
+/// Why this meeting's recording can't play, in words; `None` when it can.
+fn audio_unavailable(audio: &AudioSource) -> Option<&'static str> {
+    match audio {
+        AudioSource::NoRecording => Some("No recording to play."),
+        AudioSource::Deleted => Some("The recording was deleted."),
+        AudioSource::Missing { .. } => Some("The recording is missing."),
+        AudioSource::Available { .. } => None,
     }
 }

@@ -101,16 +101,7 @@ pub fn preview_person_merge(
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
         let prints = lib.load_voiceprints(id)?;
-        let sample = prints
-            .embeddings
-            .iter()
-            .filter(|print| {
-                print.model == model
-                    && print.source.end > print.source.start
-                    && super::clip_of(id, &print.source).is_some()
-            })
-            .max_by_key(|print| print.strength == Strength::Confirmed)
-            .map(|print| print.source.clone());
+        let sample = super::reference_sample(&prints, id, Some(model));
         let meetings: BTreeSet<_> = index
             .person_meeting_candidates(id)?
             .into_iter()
@@ -928,24 +919,34 @@ fn remap_meeting(
         }
     };
     let mut changed = false;
+    let mut remapped_conflicts = Vec::new();
     for speaker in &mut meeting.speakers {
         let mut touched = speaker.person_id.as_mut().is_some_and(&replace);
         if let Some(promotion) = &mut speaker.live_promotion {
             touched |= replace(&mut promotion.person_id);
         }
+        let mut remapped_evidence = false;
         if let Some(conflict) = &mut speaker.identity_conflict {
-            touched |= conflict.candidate.as_mut().is_some_and(&replace);
+            remapped_evidence |= conflict.candidate.as_mut().is_some_and(&replace);
             for line in &mut conflict.lines {
-                touched |= replace(&mut line.person_id);
+                remapped_evidence |= replace(&mut line.person_id);
             }
         }
         if let Some(suggestion) = &mut speaker.suggestion {
             touched |= replace(&mut suggestion.person_id);
         }
         for person in &mut speaker.rejected_person_ids {
-            touched |= replace(person);
+            remapped_evidence |= replace(person);
         }
-        if !touched {
+        if remapped_evidence
+            && speaker
+                .identity_conflict
+                .as_ref()
+                .is_some_and(|c| c.unlinked_caption.is_none())
+        {
+            remapped_conflicts.push(speaker.id);
+        }
+        if !touched && !remapped_evidence {
             continue;
         }
         changed = true;
@@ -992,6 +993,20 @@ fn remap_meeting(
         }
     }
     if changed {
+        // The normal guard rechecks shown speakers. A grouped speaker's own
+        // evidence still matters when it is eventually shown on its own.
+        remapped_conflicts.retain(|&id| super::is_grouped_member(meeting, id));
+        if !remapped_conflicts.is_empty() {
+            let evidence = super::UserSpeakerEvidence::of(meeting);
+            for id in remapped_conflicts {
+                let speaker = meeting.speaker_mut(id).expect("existing speaker");
+                let candidate = speaker
+                    .identity_conflict
+                    .as_ref()
+                    .and_then(|c| c.candidate.as_ref());
+                speaker.identity_conflict = evidence.raw_conflict(speaker, candidate);
+            }
+        }
         super::mark_generated_stale(meeting);
     }
     changed

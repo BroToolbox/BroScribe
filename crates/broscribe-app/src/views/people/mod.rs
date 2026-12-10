@@ -283,7 +283,12 @@ impl SamplePlayback {
         }
     }
 
-    /// Plays `clip`, or stops it when `key` is already playing.
+    pub(crate) fn is_pending(&self, key: &str) -> bool {
+        self.status_of(key)
+            .is_some_and(|status| matches!(status, LOADING | PREPARING_CACHE))
+    }
+
+    /// Plays `clip`, or stops it when `key` is already playing or loading.
     /// `field` returns this playback inside the view `V`.
     pub fn toggle<V: 'static>(
         &mut self,
@@ -293,11 +298,7 @@ impl SamplePlayback {
         cx: &mut Context<V>,
         field: fn(&mut V) -> &mut SamplePlayback,
     ) {
-        if self.is_playing(&key)
-            || self
-                .status_of(&key)
-                .is_some_and(|status| matches!(status, LOADING | PREPARING_CACHE))
-        {
+        if self.is_playing(&key) || self.is_pending(&key) {
             self.stop(state, cx);
             cx.notify();
         } else {

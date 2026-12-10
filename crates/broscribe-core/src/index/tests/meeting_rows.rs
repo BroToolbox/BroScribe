@@ -470,7 +470,7 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
 }
 
 #[test]
-fn layout_10_reuses_review_evidence_and_discards_the_old_tally() {
+fn layout_10_refreshes_review_evidence_and_discards_the_old_tally() {
     let (_tmp, lib) = setup();
     rebuild(&lib);
     let q = SearchQuery::default();
@@ -485,18 +485,19 @@ fn layout_10_reuses_review_evidence_and_discards_the_old_tally() {
 
     let reads = crate::library::meeting_reads();
     assert!(Index::review_upgrade_pending(lib.root()).unwrap());
-    assert_eq!(
+    assert!(
         Index::open_unmigrated(lib.root())
             .unwrap()
             .search_meetings(&q)
-            .unwrap(),
-        expected
+            .unwrap()
+            .iter()
+            .all(|hit| hit.row.unnamed_voice_count.is_none())
     );
     Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
     assert_eq!(reader(&lib).version, INDEX_SCHEMA_VERSION);
     assert!(Index::health(lib.root()).unwrap().is_current());
     assert_eq!(reader(&lib).search_meetings(&q).unwrap(), expected);
-    assert_eq!(crate::library::meeting_reads(), reads);
+    assert!(crate::library::meeting_reads() > reads);
 }
 
 #[test]
@@ -583,11 +584,13 @@ fn interrupted_layout_9_backfill_can_retry_after_an_unreadable_meeting_is_restor
     let contents = fs::read(&path).unwrap();
     fs::write(&path, b"{").unwrap();
 
-    assert_eq!(
-        lib.write(|tx| Index::upgrade_review_evidence(tx))
-            .unwrap_err()
-            .code(),
-        "index_upgrade_incomplete"
+    let error = lib
+        .write(|tx| Index::upgrade_review_evidence(tx))
+        .unwrap_err();
+    assert_eq!(error.code(), "index_upgrade_incomplete");
+    assert!(
+        error.to_string().contains(&*path.to_string_lossy()),
+        "{error}"
     );
     assert!(Index::review_upgrade_pending(lib.root()).unwrap());
     assert!(pending(&lib).rebuild);

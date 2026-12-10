@@ -6,6 +6,47 @@ use super::*;
 use crate::queue::Queue;
 use crate::schema::{GroupOrigin, Handling, Recording, SpeakerGroup, UtterancePerson};
 
+#[test]
+fn identity_conflict_labels_prefer_unshared_profile_details() {
+    let mut first = Person::new(pid(ANA), "Ari");
+    let mut second = Person::new(pid(BIA), "Ari");
+    first.emails = vec!["shared@example.test".into(), "ari@example.test".into()];
+    second.emails = vec!["SHARED@example.test".into()];
+    first.aliases = vec!["Shared".into(), "Ari A".into()];
+    second.aliases = vec!["shared".into()];
+    first.is_self = true;
+    second.needs_review = true;
+
+    let labels = |first: &Person, second: &Person| {
+        let names = identity_conflict_labels(
+            [&first.id, &second.id],
+            &crate::render::PeopleLookup::new([first.clone(), second.clone()]),
+        );
+        (names[&first.id].clone(), names[&second.id].clone())
+    };
+    assert_eq!(
+        labels(&first, &second),
+        (
+            "Ari (ari@example.test)".into(),
+            "Ari (from captions)".into()
+        )
+    );
+    first.emails.pop();
+    assert_eq!(labels(&first, &second).0, "Ari (Ari A)");
+    first.aliases.pop();
+    assert_eq!(labels(&first, &second).0, "Ari (you)");
+    first.needs_review = true;
+    assert_eq!(
+        labels(&first, &second).1,
+        format!("Ari (profile {})", second.id.short_hex())
+    );
+    first.is_self = false;
+    assert_eq!(
+        labels(&first, &second).0,
+        format!("Ari (profile {})", first.id.short_hex())
+    );
+}
+
 fn line(id: u32, speaker: u32, start: f64, end: f64, text: &str) -> Segment {
     Segment {
         speech_overlap: Vec::new(),
@@ -197,6 +238,121 @@ fn restore(lib: &Library, n: u32) -> Result<DismissOutcome> {
     with_index(lib, |tx, idx| {
         restore_review(tx, idx, &mid(MA), sid(n), &fence)
     })
+}
+
+fn rejected_voice_without_evidence() -> Meeting {
+    let mut m = meeting(MA, 10, vec![brief(1, 0.9, None)]);
+    m.segments.clear();
+    m.speakers[0].rejected_person_ids.push(pid(ANA));
+    m.speakers[0].identity_conflict =
+        UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
+    m
+}
+
+#[test]
+fn identity_conflict_dismissal_stays_hidden_until_restored() {
+    let mut m = rejected_voice_without_evidence();
+    let (_tmp, lib) = setup(
+        vec![(Person::new(pid(ANA), "Rina Example"), vec![])],
+        vec![],
+    );
+    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
+    assert_eq!(m.review_notes.len(), 1);
+    with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&m)?;
+        tx.save_meeting(&m)?;
+        index.upsert_meeting(tx, &m)
+    })
+    .unwrap();
+
+    let config = Config::default();
+    let work = review_work(&lib, &config).unwrap();
+    let queue = &work.queue;
+    assert_eq!(queue.entries.len(), 1);
+    assert!(queue.entries[0].identity_conflict.is_some());
+    assert!(queue.entries[0].is_actionable());
+    assert_eq!(work.decision_count(), 1);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+
+    dismiss(&lib, 1).unwrap();
+    let mut dismissed = lib.load_meeting(&mid(MA)).unwrap();
+    let notes_after_dismissal = dismissed.review_notes.clone();
+    assert_eq!(
+        dismissed.speakers[0].identity_conflict,
+        m.speakers[0].identity_conflict
+    );
+    let work = review_work(&lib, &config).unwrap();
+    assert!(work.queue.entries.is_empty());
+    assert_eq!(work.decision_count(), 0);
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
+    refresh_identity_conflict_notes(&lib, &mut dismissed).unwrap();
+    assert!(dismissed.review_notes.is_empty());
+    assert_eq!(notes_after_dismissal, dismissed.review_notes);
+
+    restore(&lib, 1).unwrap();
+    let mut restored = lib.load_meeting(&mid(MA)).unwrap();
+    assert_eq!(restored.review_notes, m.review_notes);
+    assert_eq!(pending(&lib), vec![sid(1)]);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    refresh_identity_conflict_notes(&lib, &mut restored).unwrap();
+    assert_eq!(restored.review_notes, m.review_notes);
+}
+
+#[test]
+fn identity_conflict_is_counted_before_and_after_review_evidence_backfill() {
+    let (_tmp, lib) = setup(Vec::new(), vec![rejected_voice_without_evidence()]);
+    rusqlite::Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute_batch(
+            "UPDATE meta SET value = '12' WHERE key = 'schema_version';
+             UPDATE speakers SET review_evidence =
+                 json_set(review_evidence, '$[0].without_transcript', json('true'));",
+        )
+        .unwrap();
+
+    let config = Config::default();
+    assert!(Index::review_upgrade_pending(lib.root()).unwrap());
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    assert!(
+        !Index::open_unmigrated(lib.root())
+            .unwrap()
+            .review_evidence_ready()
+            .unwrap()
+    );
+    Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
+    assert!(!Index::review_upgrade_pending(lib.root()).unwrap());
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+}
+
+#[test]
+fn identity_conflict_hidden_member_does_not_make_a_short_voice_actionable() {
+    let mut m = meeting(MA, 10, vec![brief(1, 0.9, None), brief(2, 0.8, None)]);
+    m.speakers[1].rejected_person_ids.push(pid(ANA));
+    m.speakers[1].identity_conflict =
+        UserSpeakerEvidence::of(&m).conflict(&m, sid(2), Some(&pid(ANA)));
+    m.speaker_groups = vec![SpeakerGroup::new(
+        sid(1),
+        [sid(1), sid(2)],
+        GroupOrigin::User,
+    )];
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let config = Config::default();
+    let queue = configured_review_queue(&lib, &config).unwrap();
+    assert_eq!(queue.entries.len(), 1);
+    assert!(queue.entries[0].too_short);
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
+
+    // Older indexes marked this group ineligible because of the member's conflict.
+    rusqlite::Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute_batch(
+            "UPDATE meta SET value = '12' WHERE key = 'schema_version';
+             UPDATE speakers SET review_evidence =
+                 json_set(review_evidence, '$[0].short_eligible', json('false'));",
+        )
+        .unwrap();
+    Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
 }
 
 /// Shown speakers of MA in the review queue (both groups).

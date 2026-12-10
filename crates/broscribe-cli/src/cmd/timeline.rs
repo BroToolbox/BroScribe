@@ -183,13 +183,16 @@ fn sample_row<'a>(
         .meeting_id
         .as_ref()
         .and_then(|id| lib.load_meeting(id).ok());
-    let audio_available = match clip_of(person, source) {
+    let clip = clip_of(person, source);
+    let audio_available = match &clip {
         Some(clip) => matches!(
             locate_clip(lib, cache, &clip.source)?,
             ClipFiles::Found { .. }
         ),
         None => false,
     };
+    // The stretch `person-clip` exports, not the stored span across turns.
+    let (from_s, to_s) = clip.map_or((source.start, source.end), |c| (c.start_s, c.end_s));
     Ok(Sample {
         id: &vp.id,
         model: &vp.model,
@@ -200,9 +203,9 @@ fn sample_row<'a>(
         meeting_id: source.meeting_id.as_ref(),
         meeting_title: meeting.as_ref().and_then(|m| m.title.clone()),
         meeting_date: meeting.as_ref().map(|m| m.started_at),
-        from_s: source.start,
-        to_s: source.end,
-        duration_s: (source.end - source.start).max(0.0),
+        from_s,
+        to_s,
+        duration_s: (to_s - from_s).max(0.0),
         audio_available,
     })
 }
@@ -338,5 +341,39 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].kind, rows[0].at_s), ("note", 2.0));
         assert_eq!((rows[1].kind, rows[1].text), ("bookmark", None));
+    }
+
+    #[test]
+    fn sample_listing_reports_the_stretch_person_clip_exports() {
+        use broscribe_core::schema::{Strength, VoiceprintKind, VoiceprintSource};
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open(dir.path().join("library")).unwrap();
+        let person = PersonId::parse("p-a1a1a1").unwrap();
+        let vp = Voiceprint {
+            id: "synthetic-sample".into(),
+            model: "test-embedder".into(),
+            dim: 0,
+            vector_b64: String::new(),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(MeetingId::parse("m-000001").unwrap()),
+                sha256: None,
+                start: 10.0,
+                end: 103.0,
+                ranges: vec![[10.0, 12.0], [100.0, 103.0]],
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: broscribe_core::schema::now(),
+        };
+        let row = sample_row(&lib, dir.path(), &person, &vp).unwrap();
+        // `person-clip` exports `clip_of` of the sample with this ID.
+        let clip = clip_of(&person, &vp.source).unwrap();
+        assert_eq!((row.from_s, row.to_s), (clip.start_s, clip.end_s));
+        assert_eq!(row.duration_s, clip.end_s - clip.start_s);
+        assert_eq!((row.from_s, row.to_s, row.duration_s), (100.0, 103.0, 3.0));
     }
 }

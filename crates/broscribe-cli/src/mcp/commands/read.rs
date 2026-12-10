@@ -296,7 +296,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read the meeting’s review notes and revision.",
+        description = "Read the meeting’s review notes, with stored positions and revisions for checkable notes.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

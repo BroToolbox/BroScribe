@@ -15,6 +15,7 @@ use super::page::{
     CURSOR_MISMATCH, CURSOR_STALE, CursorRequest, Dir, IndexRevision, MAX_PAGE_SIZE, Page, PageKey,
     PageKind, QueryFingerprint, after_sql, invalid_key, real, unpaged_limit,
 };
+use super::schema::REVIEW_EVIDENCE_VERSION;
 use super::vectors::{dot_blob, normalize};
 use super::windows::window_text;
 use super::{Index, db, enum_str, fold, projection_json, text_hashes};
@@ -383,8 +384,6 @@ const RELATIONS_VERSION: u32 = 8;
 /// Index layout from which `people` rows hold their stored hue.
 const PERSON_HUES_VERSION: u32 = 9;
 
-/// Index layout containing the meeting and speaker Review projections.
-const REVIEW_EVIDENCE_VERSION: u32 = 10;
 const ROW_PARTICIPANT_LIMIT: u32 = 4;
 const REVIEW_CANDIDATE: &str = "s.assignment NOT IN ('confirmed', 'auto')
     OR pp.needs_review = 1 OR (s.assignment = 'auto' AND pp.id IS NULL)";

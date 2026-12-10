@@ -203,7 +203,7 @@ impl MeetingView {
                     Section::Speakers => Some(
                         kit::stack()
                             .items_stretch()
-                            .children(self.overview_review(data, cx))
+                            .children(self.overview_review(data, window, cx))
                             .child(self.speakers(data, window, cx))
                             .into_any_element(),
                     ),

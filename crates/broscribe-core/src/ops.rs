@@ -82,8 +82,9 @@ pub use grouping::{
     mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
-    IdentityConflict, UserSpeakerEvidence, refresh_identity_conflict_notes,
-    refresh_identity_conflict_notes_with_people,
+    IdentityConflict, UserSpeakerEvidence, identity_conflict_labels,
+    refresh_identity_conflict_notes, refresh_identity_conflict_notes_with_people,
+    visible_identity_conflict, visible_review_notes,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
@@ -108,18 +109,21 @@ pub use person_merge::{
 };
 pub(crate) use person_merge::{check_meeting_write, check_profile_write, merge_redirect_path};
 pub use person_view::{PersonMeeting, PersonView, VoiceSampleCount, person_view};
+use recording::reference_sample;
 pub use recording::{
     Clip, ClipFiles, ClipSource, ENROLLMENT_DIR, PlaybackCache, RecordingKeepCheck,
     RecordingKeepEdit, RecordingKeepOutcome, StopKeepingEffect, clip_of, enqueue_playback_cache,
     is_readable_playback_cache_name, legacy_playback_cache_sha, listed_jobs, locate_clip,
     open_ready_playback_cache, playback_cache_candidate, playback_cache_job_id, playback_cache_key,
     playback_cache_path, ready_playback_cache, recording_available_for_keep, recording_in_use,
-    recording_job_in_use, recording_retention, set_recording_keep, set_recording_keep_checked,
+    recording_job_in_use, recording_retention, reference_clip, set_recording_keep,
+    set_recording_keep_checked,
 };
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,
     dismissed_speakers, dismissed_speakers_using, first_speaker_segment, restore_review,
-    review_dismissed, review_dismissed_at, review_dismissed_count, sample_clips,
+    restore_review_dismissals, review_dismissed, review_dismissed_at, review_dismissed_count,
+    sample_clips,
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};
@@ -349,7 +353,7 @@ pub struct ReviewEntry {
     pub sample_text_error: Option<String>,
     /// Unresolved quality work, not recognized speech or a completed identity.
     /// Requires a completed canonical meeting and a still-pending speaker
-    /// with neither a transcript segment nor a playable diarized sample.
+    /// with no transcript segment, playable diarized sample or visible conflict.
     pub without_transcript: bool,
     pub too_short: bool,
     /// Canonical speaker namespace and grouping as classified for bulk dismissal.
@@ -1127,7 +1131,8 @@ pub fn voice_matches(
 }
 
 /// The weak sample an auto-name adds: the centroid and its exact contributing
-/// clean-turn ranges (deterministic ID). `None` without a centroid or
+/// clean-turn ranges, or the speaker's own segments for an older centroid
+/// without ranges (deterministic ID). `None` without a centroid or
 /// speaker, or when the centroid is not a finite vector (it never enrolls).
 pub fn weak_sample(
     meeting: &Meeting,
@@ -1160,7 +1165,15 @@ pub fn weak_sample(
         VoiceprintKind::Auto,
         Strength::Weak,
     );
-    sample.source.ranges = c.ranges.clone();
+    sample.source.ranges = if c.ranges.is_empty() {
+        // An older centroid has no ranges: keep the speaker's own turns, never
+        // the span across them, which holds other voices.
+        speaker_segments(meeting, speaker)
+            .map(|(a, b)| [a as f32, b as f32])
+            .collect()
+    } else {
+        c.ranges.clone()
+    };
     sample.source.set_speaker(meeting, speaker);
     Ok(Some(sample))
 }
@@ -1380,8 +1393,8 @@ impl WeakEdits {
 /// same write, every confirmed member is named the same person (its own
 /// samples of its previous person are dropped; it learns nothing new), and
 /// a member that rejected the person, or that the meeting's captions named
-/// as someone else, is separated from the group with its identity
-/// untouched, remembered in `not_same` with every speaker of the group.
+/// as someone else, is separated and remembered in `not_same` with every
+/// speaker of the group. Shown speakers are checked against current lines.
 pub fn name_speaker(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -1501,13 +1514,9 @@ pub fn name_speaker(
     for sep in &regroup.separated {
         grouping::separate_member(&mut meeting, sep.speaker_id);
     }
-    if !regroup.separated.is_empty() {
-        meeting.set_generated_stale();
-    }
     live_speaker::mark_group_override(&mut meeting, speaker_id);
     // Naming is the decision "Can't tell" postponed.
     review::clear_dismissal(&mut meeting, speaker_id);
-
     // Preflight voiceprint ownership for the destination and every previous
     // owner before recording learning requests or writing any files.
     let mut vps = lib.load_voiceprints(&pid)?;
@@ -1520,8 +1529,15 @@ pub fn name_speaker(
         validate_voiceprints_owner(q, &prev_vps)?;
     }
 
-    // Record the recheck from the completed overlay before writing any
-    // evidence, so an interrupted edit cannot lose the request.
+    if !regroup.separated.is_empty() {
+        meeting.set_generated_stale();
+        live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        vps = lib.load_voiceprints(&pid)?;
+        validate_voiceprints_owner(&pid, &vps)?;
+    }
+
+    // Record the recheck from the completed overlay before saving the
+    // speaker confirmation and its samples.
     let revision = TranscriptRevision::capture(&meeting)?;
     let learning = learning::request_for_publication(tx, embedder_model, &revision)?;
     if created || review_cleared {
@@ -1580,7 +1596,9 @@ pub fn name_speaker(
     }
 
     meeting.updated_at = schema::now();
-    refresh_identity_conflict_notes(&lib, &mut meeting)?;
+    if regroup.separated.is_empty() {
+        refresh_identity_conflict_notes(&lib, &mut meeting)?;
+    }
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
     let changed = created
@@ -1670,8 +1688,8 @@ fn name_group(
 /// Speaker groups (design §6.4): a grouped member's rejection applies to
 /// its group's kept speaker (reported in `redirected_from`). Rejecting, on
 /// a group, the person one of its members is confirmed as is refused
-/// (unmerge first); a member the meeting's captions named as that person is
-/// separated from the group with its identity untouched.
+/// (unmerge first). A member the meeting's captions named as that person is
+/// separated, and shown speakers are checked against current lines.
 #[allow(clippy::too_many_arguments)]
 pub fn reject_suggestion(
     tx: &mut WriteTx<'_>,
@@ -1798,9 +1816,12 @@ pub fn reject_suggestion(
             after: SpeakerState::of(s),
         });
     }
-    let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     let retention = if changed {
-        refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        if separated.is_empty() {
+            refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        } else {
+            live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        }
         let revision = TranscriptRevision::capture(&meeting)?;
         learning::request_for_publication(tx, model, &revision)?;
         save_and_index(tx, index, &mut meeting)?;
@@ -1810,6 +1831,7 @@ pub fn reject_suggestion(
     } else {
         None
     };
+    let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     Ok(RejectOutcome {
         retention,
         rejected,
@@ -3122,7 +3144,7 @@ fn read_review_entries(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(items.len());
-    let mut names = None;
+    let mut people = None;
     for mut item in items {
         let meeting = files.find(&item.meeting_id);
         let placement = review_placement(
@@ -3183,10 +3205,13 @@ fn read_review_entries(
         let identity_conflict = if let Some(conflict) =
             speaker.and_then(|speaker| speaker.identity_conflict.as_ref())
         {
-            if names.is_none() {
-                names = Some(person_names(lib)?);
+            if people.is_none() {
+                people = Some(lib.people_lookup()?);
             }
-            Some(conflict.message(item.speaker_id, names.as_ref().expect("loaded above")))
+            Some(
+                conflict
+                    .message_with_people(item.speaker_id, people.as_ref().expect("loaded above")),
+            )
         } else {
             None
         };
@@ -3248,6 +3273,7 @@ impl ReviewEvidence {
             without_transcript: meeting.processing.status == ProcessingStatus::Done
                 && meeting.speaker(id).is_some_and(|speaker| {
                     matches!(speaker.assignment, Assignment::None | Assignment::Suggested)
+                        && visible_identity_conflict(meeting, speaker).is_none()
                 })
                 && !has_segment,
             short_eligible: review_short_eligible(meeting, id),
@@ -3293,10 +3319,11 @@ fn review_short_eligible(meeting: &Meeting, id: SpeakerId) -> bool {
             && speaker.person_id.is_none()
             && speaker.suggestion.is_none()
             && speaker.live_suggestion_lines.is_none()
-            && speaker.identity_conflict.is_none()
     };
     meeting.processing.status == ProcessingStatus::Done
-        && meeting.speaker(id).is_some_and(unnamed)
+        && meeting
+            .speaker(id)
+            .is_some_and(|speaker| unnamed(speaker) && speaker.identity_conflict.is_none())
         && group_of(meeting, id).is_none_or(|group| {
             group
                 .members
@@ -3362,8 +3389,7 @@ fn indexed_review_queue(
         let item = row.item;
         let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) {
             // The repair journal identifies the few candidates whose file
-            // can be newer than this snapshot. Use the detailed queue's
-            // placement rule for those files, including a failed load.
+            // can be newer than this snapshot.
             let current = files.find(&item.meeting_id).ok();
             let placement = review_placement(
                 current.map(|(dir, meeting)| (dir.as_path(), meeting)),
@@ -4809,6 +4835,24 @@ fn speaker_span(meeting: &Meeting, speaker: SpeakerId) -> (f64, f64) {
         });
     }
     span.unwrap_or((0.0, 0.0))
+}
+
+/// The valid ranges of `speaker`'s own transcript segments.
+fn speaker_segments(
+    meeting: &Meeting,
+    speaker: SpeakerId,
+) -> impl Iterator<Item = (f64, f64)> + '_ {
+    meeting
+        .segments
+        .iter()
+        .filter(move |s| {
+            s.speaker == Some(speaker)
+                && s.start.is_finite()
+                && s.end.is_finite()
+                && s.start >= 0.0
+                && s.end > s.start
+        })
+        .map(|s| (s.start, s.end))
 }
 
 #[allow(clippy::too_many_arguments)]

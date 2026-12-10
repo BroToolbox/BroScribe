@@ -1,14 +1,18 @@
 //! User-supplied line names and speaker rejections constrain every automatic name.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 
-use super::{effective_attribution, effective_rejections, effective_speaker};
+use super::{
+    effective_attribution, effective_rejections, effective_speaker, effective_speakers,
+    is_grouped_member, review_dismissed,
+};
 use crate::schema::{Voiceprint, VoiceprintKind};
 use crate::{
     Library, PersonId, Result, SpeakerId,
-    schema::{Meeting, ReviewSource},
+    render::{PeopleLookup, voice_label},
+    schema::{Meeting, Person, ReviewNote, ReviewSource, Speaker},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +34,20 @@ pub struct IdentityConflict {
 }
 
 impl IdentityConflict {
+    /// The distinct people this conflict names: the candidate first, then
+    /// the people of its lines in order.
+    pub fn people(&self) -> impl Iterator<Item = &PersonId> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.candidate
+            .iter()
+            .chain(self.lines.iter().map(|line| &line.person_id))
+            .filter(move |id| seen.insert(*id))
+    }
+
+    pub(super) fn message_with_people(&self, speaker: SpeakerId, people: &PeopleLookup) -> String {
+        self.message(speaker, &identity_conflict_labels(self.people(), people))
+    }
+
     pub fn message(&self, speaker: SpeakerId, names: &BTreeMap<PersonId, String>) -> String {
         let name = |id: &PersonId| names.get(id).map_or("someone", String::as_str);
         let lines = self
@@ -44,7 +62,7 @@ impl IdentityConflict {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let speaker = crate::render::voice_label(speaker.number());
+        let speaker = voice_label(speaker.number());
         if let Some(caption) = &self.unlinked_caption {
             return format!(
                 "Review {speaker}. The meeting app showed {caption} and you named these lines {lines}."
@@ -68,6 +86,97 @@ impl IdentityConflict {
             ),
         }
     }
+}
+
+/// Labels the distinct people named in one conflict using recognizable
+/// profile details when they share a display name.
+pub fn identity_conflict_labels<'a>(
+    ids: impl IntoIterator<Item = &'a PersonId>,
+    people: &PeopleLookup,
+) -> BTreeMap<PersonId, String> {
+    let names: BTreeMap<_, _> = ids
+        .into_iter()
+        .map(|id| (id, people.display_name(id).unwrap_or("someone")))
+        .collect();
+    names
+        .iter()
+        .map(|(&id, &name)| {
+            let peers = names
+                .iter()
+                .filter(|&(&other, &other_name)| other != id && other_name == name)
+                .map(|(&other, _)| other);
+            if peers.clone().next().is_none() {
+                return (id.clone(), name.to_owned());
+            }
+            let peers = peers.filter_map(|other| people.get(other));
+            let hint = people.get(id).and_then(|person| {
+                let unshared = |details: fn(&Person) -> &[String]| {
+                    details(person)
+                        .iter()
+                        .map(|detail| detail.trim())
+                        .find(|detail| {
+                            let folded = detail.to_lowercase();
+                            !folded.is_empty()
+                                && !peers.clone().any(|other| {
+                                    details(other)
+                                        .iter()
+                                        .any(|shared| shared.trim().to_lowercase() == folded)
+                                })
+                        })
+                };
+                unshared(|p| &p.emails)
+                    .or_else(|| unshared(|p| &p.aliases))
+                    .or_else(|| {
+                        (person.is_self && !peers.clone().any(|p| p.is_self)).then_some("you")
+                    })
+                    .or_else(|| {
+                        (person.needs_review && !peers.clone().any(|p| p.needs_review))
+                            .then_some("from captions")
+                    })
+            });
+            let label = match hint {
+                Some(hint) => format!("{name} ({hint})"),
+                None => format!("{name} (profile {})", id.short_hex()),
+            };
+            (id.clone(), label)
+        })
+        .collect()
+}
+
+/// The stored conflict when the speaker is currently shown in review.
+pub fn visible_identity_conflict<'a>(
+    meeting: &Meeting,
+    speaker: &'a Speaker,
+) -> Option<&'a IdentityConflict> {
+    speaker.identity_conflict.as_ref().filter(|_| {
+        !is_grouped_member(meeting, speaker.id) && !review_dismissed(meeting, speaker.id)
+    })
+}
+
+/// Display saved notes at their one-based positions and render current voice
+/// conflicts as notes without a checkable position.
+pub fn visible_review_notes<'a>(
+    meeting: &'a Meeting,
+    people: &'a PeopleLookup,
+) -> impl Iterator<Item = (Option<usize>, Cow<'a, ReviewNote>)> {
+    meeting
+        .review_notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| note.source != ReviewSource::SpeakerIdentity)
+        .map(|(i, note)| (Some(i + 1), Cow::Borrowed(note)))
+        .chain(identity_conflicts(meeting).map(|(speaker, conflict)| {
+            let note = ReviewNote {
+                source: ReviewSource::SpeakerIdentity,
+                text: conflict.message_with_people(speaker, people),
+            };
+            (None, Cow::Owned(note))
+        }))
+}
+
+fn identity_conflicts(meeting: &Meeting) -> impl Iterator<Item = (SpeakerId, &IdentityConflict)> {
+    effective_speakers(meeting)
+        .filter_map(|speaker| Some((speaker.id, visible_identity_conflict(meeting, speaker)?)))
 }
 
 /// Indexes the user's line attributions once, by the raw and shown speakers.
@@ -128,11 +237,27 @@ impl UserSpeakerEvidence {
         candidate: Option<&PersonId>,
     ) -> Option<IdentityConflict> {
         let shown = effective_speaker(meeting, speaker);
-        let lines = self.lines(shown);
+        let rejected = candidate.is_some_and(|p| effective_rejections(meeting, shown).contains(p));
+        Self::conflict_for(self.lines(shown), candidate, rejected)
+    }
+
+    pub(super) fn raw_conflict(
+        &self,
+        speaker: &Speaker,
+        candidate: Option<&PersonId>,
+    ) -> Option<IdentityConflict> {
+        let rejected = candidate.is_some_and(|p| speaker.rejected_person_ids.contains(p));
+        Self::conflict_for(self.raw_lines(speaker.id), candidate, rejected)
+    }
+
+    fn conflict_for(
+        lines: &[NamedLine],
+        candidate: Option<&PersonId>,
+        rejected: bool,
+    ) -> Option<IdentityConflict> {
         let different_names = lines
             .first()
             .is_some_and(|first| lines.iter().any(|line| line.person_id != first.person_id));
-        let rejected = candidate.is_some_and(|p| effective_rejections(meeting, shown).contains(p));
         if different_names
             || rejected
             || candidate.is_some_and(|p| lines.iter().any(|line| &line.person_id != p))
@@ -211,33 +336,18 @@ pub fn refresh_identity_conflict_notes(lib: &Library, meeting: &mut Meeting) -> 
 pub fn refresh_identity_conflict_notes_with_people(
     lib: &Library,
     meeting: &mut Meeting,
-    people: &[crate::schema::Person],
+    people: &[Person],
 ) -> Result<()> {
-    let notes = if meeting
-        .speakers
-        .iter()
-        .any(|speaker| speaker.identity_conflict.is_some())
-    {
-        let mut names = super::person_names(lib)?;
-        for person in people {
-            names
-                .entry(person.id.clone())
-                .or_insert_with(|| person.name.clone());
+    let notes = {
+        let mut conflicts = identity_conflicts(meeting).peekable();
+        if conflicts.peek().is_some() {
+            let people = PeopleLookup::new(people.iter().cloned().chain(lib.list_people()?));
+            conflicts
+                .map(|(speaker, conflict)| conflict.message_with_people(speaker, &people))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
         }
-        meeting
-            .speakers
-            .iter()
-            .filter_map(|speaker| {
-                Some(
-                    speaker
-                        .identity_conflict
-                        .as_ref()?
-                        .message(speaker.id, &names),
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
     };
     meeting.set_review_notes(ReviewSource::SpeakerIdentity, notes);
     Ok(())

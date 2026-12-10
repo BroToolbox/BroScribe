@@ -1,28 +1,11 @@
 use broscribe_core::ops::{self, ActionEdit, NewPersonSpec};
 use broscribe_core::queue::{JobId, Queue};
-use broscribe_core::schema::Meeting;
 use broscribe_core::{Error, Result};
 use chrono::{DateTime, FixedOffset};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::meeting_id;
 use crate::Ctx;
-
-fn review_notes_value(meeting: &Meeting) -> Vec<Value> {
-    meeting
-        .review_notes
-        .iter()
-        .enumerate()
-        .map(|(i, note)| {
-            json!({
-                "position": i + 1,
-                "source": note.source,
-                "text": note.text,
-                "revision": ops::review_note_revision(note),
-            })
-        })
-        .collect()
-}
 
 pub(super) fn review_notes(
     ctx: &mut Ctx<'_>,
@@ -50,15 +33,29 @@ pub(super) fn review_notes(
             writeln!(out, "Review note marked as checked.")
         });
     }
-    ctx.emit(
-        json!({ "meeting_id": id, "review_notes": review_notes_value(&shown) }),
-        |out| {
-            for (i, note) in shown.review_notes.iter().enumerate() {
-                writeln!(out, "{}. {}", i + 1, note.text)?;
+    let people = lib.people_lookup()?;
+    let notes: Vec<_> = ops::visible_review_notes(&shown, &people).collect();
+    let value: Vec<_> = notes
+        .iter()
+        .map(|(position, note)| {
+            json!({
+                "position": position,
+                "source": note.source,
+                "text": note.text,
+                "revision": position.map(|_| ops::review_note_revision(note)),
+            })
+        })
+        .collect();
+    ctx.emit(json!({ "meeting_id": id, "review_notes": value }), |out| {
+        for (position, note) in &notes {
+            if let Some(position) = position {
+                writeln!(out, "{position}. {}", note.text)?;
+            } else {
+                writeln!(out, "{}", note.text)?;
             }
-            Ok(())
-        },
-    )
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn add_person(ctx: &mut Ctx<'_>, spec: NewPersonSpec) -> Result<()> {
