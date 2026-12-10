@@ -9,9 +9,12 @@ from gi.repository import GLib
 
 
 def walk(node, depth=0):
+    if node is None:
+        return
     yield node, depth
     for child in node:
-        yield from walk(child, depth + 1)
+        if child is not None:
+            yield from walk(child, depth + 1)
 
 
 def describe(node, depth):
@@ -37,7 +40,7 @@ def extents(node):
 
 def matching_nodes(pid):
     for app in pyatspi.Registry.getDesktop(0):
-        if app.get_process_id() == pid:
+        if app is not None and app.get_process_id() == pid:
             yield from walk(app)
 
 

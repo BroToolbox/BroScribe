@@ -57,6 +57,41 @@ class AccessibilityLookupTests(unittest.TestCase):
         self.assertEqual(registry.getDesktop.call_count, 2)
         self.assertEqual(json.loads(output.call_args.args[0])["name"], app.name)
 
+    def test_walk_skips_none_children_from_concurrent_redraw(self):
+        class GLibError(Exception):
+            pass
+
+        target = mock.MagicMock()
+        target.__iter__.return_value = iter([])
+        target.getRoleName.return_value = "heading"
+        target.name = "Today"
+        target.description = ""
+        target.getState().contains.return_value = False
+        target.getAttributes.return_value = []
+
+        app = mock.MagicMock()
+        app.get_process_id.return_value = 42
+        app.__iter__.return_value = iter([None, target])
+        app.getRoleName.return_value = "application"
+        app.name = "broscribe-app"
+        app.description = ""
+        app.getState().contains.return_value = False
+        app.getAttributes.return_value = []
+
+        registry = mock.Mock()
+        registry.getDesktop.return_value = [None, app]
+        modules = {
+            "pyatspi": SimpleNamespace(Registry=registry, STATE_FOCUSED=1),
+            "gi.repository": SimpleNamespace(GLib=SimpleNamespace(Error=GLibError)),
+        }
+        script = str(HARNESS / "a11y.py")
+        argv = [script, "42", "find", "Today", "--role", "heading"]
+        with (mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "argv", argv),
+              mock.patch("builtins.print") as output, self.assertRaises(SystemExit) as result):
+            runpy.run_path(script, run_name="__main__")
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(json.loads(output.call_args.args[0])["name"], "Today")
+
 
 def chunk(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
