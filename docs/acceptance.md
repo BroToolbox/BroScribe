@@ -78,14 +78,16 @@ carry over to the next release.
 - [ ] Update and rollback with the built 0.3.0 release artifacts on isolated prior-release installations.
 - [ ] Update notices on each platform: a due check after sleep and wake, the system notification (and, where the desktop supports clicks, opening **Settings → Updates** from it; on Xfce only that it appears), the main-window banner with **Update** and **Later**, and the screen-reader text.
 
-## Release 0.4.0 (in preparation)
+## Release 0.4.0 (published 2026-12-10)
 
 The redesigned desktop app, with removals limited to files BroScribe created,
 **Keep this recording** and **Delete recording**.
 
-- [ ] The final release commit passes every CI lane and the release workflow
-  builds and verifies all four packages, the macOS disk image and the signed
-  update envelope for the same version, build and source revision.
+- [x] The final release commit `3c33ebf` passed the [hosted CI matrix](https://github.com/BroToolbox/BroScribe/actions/runs/48399412119),
+  and the [release workflow](https://github.com/BroToolbox/BroScribe/actions/runs/48415426264)
+  built and verified all four packages, the notarized macOS disk image and the
+  signed update envelope for 0.4.0, build 300000014. The update envelope was
+  refreshed by hand after publication.
 - [ ] Update from an installed 0.3.0 on each platform, including the one-time
   older-recordings notice.
 - [ ] Native checks for the redesign on Windows (handle-based delete on NTFS,
