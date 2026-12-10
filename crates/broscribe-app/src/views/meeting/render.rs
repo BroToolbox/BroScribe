@@ -287,7 +287,6 @@ impl MeetingView {
                         &names[person],
                         cx,
                     )
-                    .map(|button| button.small().ghost())
                 }),
         );
         let revision = ops::speaker_revision(

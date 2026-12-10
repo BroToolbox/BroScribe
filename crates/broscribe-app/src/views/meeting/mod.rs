@@ -367,22 +367,27 @@ fn identity_conflict_people(conflict: &ops::IdentityConflict) -> impl Iterator<I
         .filter(move |id| seen.insert(*id))
 }
 
+/// The names the conflict message and its card show, two people who share
+/// a display name told apart ([`ops::identity_conflict_labels`]).
 fn identity_conflict_names(
     conflict: &ops::IdentityConflict,
     people: &PeopleLookup,
 ) -> BTreeMap<PersonId, String> {
-    identity_conflict_people(conflict)
-        .map(|id| (id.clone(), person_name(people, id)))
-        .collect()
+    ops::identity_conflict_labels(identity_conflict_people(conflict), people)
+}
+
+/// The conflict shown for `speaker`: none for a grouped member or a voice
+/// dismissed with "Can't tell" ([`ops::visible_identity_conflict`]).
+fn visible_conflict(meeting: &Meeting, speaker: SpeakerId) -> Option<&ops::IdentityConflict> {
+    ops::visible_identity_conflict(meeting, meeting.speaker(speaker)?)
 }
 
 fn voice_review_rows(
     data: &MeetingData,
 ) -> impl Iterator<Item = (&SpeakerRow, &ops::IdentityConflict)> {
-    data.speakers.iter().filter_map(|row| {
-        let conflict = data.meeting.speaker(row.id)?.identity_conflict.as_ref()?;
-        (!row.review_dismissed).then_some((row, conflict))
-    })
+    data.speakers
+        .iter()
+        .filter_map(|row| Some((row, visible_conflict(&data.meeting, row.id)?)))
 }
 
 pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow> {
@@ -418,7 +423,7 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                     .live_suggestion_lines
                     .or_else(|| s.live_promotion.as_ref().map(|p| p.line_count))
                     .map(live_name_source),
-                identity_conflict: s.identity_conflict.as_ref().map(|conflict| {
+                identity_conflict: visible_conflict(meeting, s.id).map(|conflict| {
                     conflict.message(s.id, &identity_conflict_names(conflict, people))
                 }),
                 merged,
@@ -982,12 +987,8 @@ fn reference_voices(
     let mut people = std::collections::BTreeSet::new();
     for row in rows {
         people.extend(row.proposal.as_ref().map(|p| &p.person_id));
-        if let Some(conflict) = meeting
-            .speaker(row.id)
-            .and_then(|s| s.identity_conflict.as_ref())
-        {
-            people.extend(conflict.candidate.iter());
-            people.extend(conflict.lines.iter().map(|line| &line.person_id));
+        if let Some(conflict) = visible_conflict(meeting, row.id) {
+            people.extend(identity_conflict_people(conflict));
         }
     }
     people
@@ -8303,6 +8304,26 @@ mod tests {
             ["Ana", "Bia"]
         );
         assert_eq!(speaker_rows(&m, &people)[0].label, "Ana");
+    }
+
+    #[test]
+    fn conflict_card_names_tell_apart_people_who_share_a_name() {
+        let mut first = Person::new(PersonId::parse("p-a1a1a1").unwrap(), "Ana");
+        first.emails = vec!["ana@one.test".into()];
+        let second = Person::new(PersonId::parse("p-b2b2b2").unwrap(), "Ana");
+        let conflict: ops::IdentityConflict = serde_json::from_value(json!({
+            "candidate": first.id,
+            "lines": [{ "segment_id": 1, "person_id": second.id, "start": 1.0, "end": 2.0 }],
+            "rejected": false,
+        }))
+        .unwrap();
+        let names = identity_conflict_names(
+            &conflict,
+            &PeopleLookup::new([first.clone(), second.clone()]),
+        );
+        assert_eq!(names[&first.id], "Ana (ana@one.test)");
+        assert_ne!(names[&second.id], "Ana");
+        assert_ne!(names[&first.id], names[&second.id]);
     }
 
     #[test]
