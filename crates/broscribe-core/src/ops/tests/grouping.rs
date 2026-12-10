@@ -87,6 +87,136 @@ fn identity_conflict_group_hides_member_note_and_restores_its_state() {
 }
 
 #[test]
+fn identity_conflict_ungroup_rechecks_a_members_automatic_name() {
+    let mut m = meeting(
+        MA,
+        10,
+        vec![spk(1, None), named(spk(2, None), Assignment::Auto, ANA)],
+    );
+    m.speakers[0].talk_s = 25.0;
+    let (_tmp, lib) = setup(people(), vec![m]);
+    let group = merge(&lib, 1, &[2]).unwrap().group;
+    attribute(&lib, &[1], Some(BIA)).unwrap();
+
+    unmerge(&lib, &group.id).unwrap();
+    let m = lib.load_meeting(&mid(MA)).unwrap();
+    let member = m.speaker(sid(2)).unwrap();
+    assert_eq!(member.assignment, Assignment::None);
+    let conflict = member.identity_conflict.as_ref().unwrap();
+    assert_eq!(conflict.candidate, Some(pid(ANA)));
+    assert_eq!(conflict.lines[0].person_id, pid(BIA));
+    assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 2")));
+}
+
+#[test]
+fn identity_conflict_ungroup_clears_a_members_settled_conflict() {
+    let mut m = meeting(
+        MA,
+        10,
+        vec![spk(1, None), named(spk(2, None), Assignment::Auto, ANA)],
+    );
+    m.speakers[0].talk_s = 25.0;
+    let (_tmp, lib) = setup(people(), vec![m]);
+    let conflicted = attribute(&lib, &[1], Some(BIA)).unwrap();
+    assert!(
+        conflicted
+            .speaker(sid(2))
+            .unwrap()
+            .identity_conflict
+            .is_some()
+    );
+    let group = merge(&lib, 1, &[2]).unwrap().group;
+    attribute(&lib, &[1], Some(ANA)).unwrap();
+
+    unmerge(&lib, &group.id).unwrap();
+    let m = lib.load_meeting(&mid(MA)).unwrap();
+    let member = m.speaker(sid(2)).unwrap();
+    assert_eq!(member.assignment, Assignment::None);
+    assert!(member.identity_conflict.is_none());
+    assert!(m.review_notes.is_empty());
+}
+
+#[test]
+fn identity_conflict_grouping_checks_the_members_lines() {
+    for automatic in [false, true] {
+        let mut m = meeting(
+            MA,
+            10,
+            vec![
+                named(spk(1, Some(basis(0))), Assignment::Auto, ANA),
+                spk(2, Some(basis(0))),
+            ],
+        );
+        m.speakers[0].talk_s = 25.0;
+        m.utterance_people = vec![entry(&m.segments[1], BIA)];
+        let (_tmp, lib) = setup(people(), vec![m]);
+        if automatic {
+            let out = with_index(&lib, |tx, idx| {
+                auto_group_meeting(tx, idx, &mid(MA), MODEL, Some(&auto_thresholds()))
+            })
+            .unwrap();
+            assert_eq!(out.groups_added, 1);
+        } else {
+            assert_eq!(merge(&lib, 1, &[2]).unwrap().group.kept, sid(1));
+        }
+
+        let m = lib.load_meeting(&mid(MA)).unwrap();
+        let kept = m.speaker(sid(1)).unwrap();
+        assert_eq!(kept.assignment, Assignment::None, "automatic: {automatic}");
+        let conflict = kept.identity_conflict.as_ref().unwrap();
+        assert_eq!(conflict.candidate, Some(pid(ANA)));
+        assert_eq!(conflict.lines[0].person_id, pid(BIA));
+        assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 1")));
+    }
+}
+
+fn check_separated_members_conflict(rejecting: bool) {
+    let mut m = meeting(
+        MA,
+        10,
+        vec![
+            named(spk(1, Some(basis(0))), Assignment::Auto, ANA),
+            named(spk(2, Some(basis(0))), Assignment::Auto, ANA),
+        ],
+    );
+    m.speakers[0].talk_s = 25.0;
+    let prints = vec![caption_print(&m, ANA, 1), caption_print(&m, ANA, 2)];
+    let (_tmp, lib) = setup(people(), vec![m]);
+    lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), prints))
+        .unwrap();
+    assert_eq!(merge(&lib, 1, &[2]).unwrap().group.kept, sid(1));
+    attribute(&lib, &[1], Some(BIA)).unwrap();
+
+    let separated = with_index(&lib, |tx, idx| {
+        if rejecting {
+            reject_suggestion(tx, idx, &mid(MA), sid(1), Some(ANA), MODEL, None)
+                .map(|out| out.separated)
+        } else {
+            name_speaker(tx, idx, &mid(MA), sid(1), CAI, Vec::new(), MODEL).map(|out| out.separated)
+        }
+    })
+    .unwrap();
+    assert_eq!(separated[0].speaker_id, sid(2));
+    let m = lib.load_meeting(&mid(MA)).unwrap();
+    let member = m.speaker(sid(2)).unwrap();
+    assert_eq!(member.assignment, Assignment::None);
+    let conflict = member.identity_conflict.as_ref().unwrap();
+    assert_eq!(conflict.candidate, Some(pid(ANA)));
+    assert_eq!(conflict.lines[0].person_id, pid(BIA));
+    assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 2")));
+}
+
+#[test]
+fn identity_conflict_naming_rechecks_a_separated_members_automatic_name() {
+    check_separated_members_conflict(false);
+}
+
+#[test]
+fn identity_conflict_rejecting_rechecks_a_separated_members_automatic_name() {
+    check_separated_members_conflict(true);
+}
+
+#[test]
 fn identity_conflict_group_naming_leaves_no_note_for_hidden_members() {
     let mut m = meeting(MA, 10, vec![spk(1, None), spk(2, None)]);
     m.speakers[0].talk_s = 25.0;

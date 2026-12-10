@@ -771,17 +771,9 @@ fn apply_guarded_resolution(
 /// Clear an automatic assignment the user's lines contradict, including a
 /// mic assignment made by segment-level verification without a centroid.
 pub fn guard_automatic_names(meeting: &mut Meeting) -> Vec<SpeakerChange> {
-    guard_automatic_names_except(meeting, &[])
-}
-
-fn guard_automatic_names_except(
-    meeting: &mut Meeting,
-    newly_shown: &[SpeakerId],
-) -> Vec<SpeakerChange> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let decisions: Vec<_> = effective_speakers(meeting)
         .filter(|speaker| speaker.assignment != Assignment::Confirmed)
-        .filter(|speaker| !newly_shown.contains(&speaker.id))
         .map(|speaker| {
             let candidate = auto_person(speaker).or_else(|| {
                 speaker
@@ -1278,8 +1270,8 @@ impl WeakEdits {
 /// same write, every confirmed member is named the same person (its own
 /// samples of its previous person are dropped; it learns nothing new), and
 /// a member that rejected the person, or that the meeting's captions named
-/// as someone else, is separated from the group with its identity
-/// untouched, remembered in `not_same` with every speaker of the group.
+/// as someone else, is separated and remembered in `not_same` with every
+/// speaker of the group. Shown speakers are checked against current lines.
 pub fn name_speaker(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -1398,15 +1390,16 @@ pub fn name_speaker(
     for sep in &regroup.separated {
         grouping::separate_member(&mut meeting, sep.speaker_id);
     }
-    if !regroup.separated.is_empty() {
-        meeting.set_generated_stale();
-    }
     live_speaker::mark_group_override(&mut meeting, speaker_id);
     // Naming is the decision "Can't tell" postponed.
     review::clear_dismissal(&mut meeting, speaker_id);
+    if !regroup.separated.is_empty() {
+        meeting.set_generated_stale();
+        live_speaker::line_evidence_changed(tx, &mut meeting)?;
+    }
 
-    // Record the recheck from the completed overlay before writing any
-    // evidence, so an interrupted edit cannot lose the request.
+    // Record the recheck from the completed overlay before saving the
+    // speaker confirmation and its samples.
     let revision = TranscriptRevision::capture(&meeting)?;
     let learning = learning::request_for_publication(tx, embedder_model, &revision)?;
     if created || review_cleared {
@@ -1469,7 +1462,9 @@ pub fn name_speaker(
     }
 
     meeting.updated_at = schema::now();
-    refresh_identity_conflict_notes(&lib, &mut meeting)?;
+    if regroup.separated.is_empty() {
+        refresh_identity_conflict_notes(&lib, &mut meeting)?;
+    }
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
     let changed = created
@@ -1559,8 +1554,8 @@ fn name_group(
 /// Speaker groups (design §6.4): a grouped member's rejection applies to
 /// its group's kept speaker (reported in `redirected_from`). Rejecting, on
 /// a group, the person one of its members is confirmed as is refused
-/// (unmerge first); a member the meeting's captions named as that person is
-/// separated from the group with its identity untouched.
+/// (unmerge first). A member the meeting's captions named as that person is
+/// separated, and shown speakers are checked against current lines.
 #[allow(clippy::too_many_arguments)]
 pub fn reject_suggestion(
     tx: &mut WriteTx<'_>,
@@ -1686,9 +1681,12 @@ pub fn reject_suggestion(
             after: SpeakerState::of(s),
         });
     }
-    let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     let retention = if changed {
-        refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        if separated.is_empty() {
+            refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        } else {
+            live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        }
         let revision = TranscriptRevision::capture(&meeting)?;
         learning::request_for_publication(tx, model, &revision)?;
         save_and_index(tx, index, &mut meeting)?;
@@ -1698,6 +1696,7 @@ pub fn reject_suggestion(
     } else {
         None
     };
+    let after = SpeakerState::of(meeting.speaker(speaker_id).expect("existing speaker"));
     Ok(RejectOutcome {
         retention,
         rejected,

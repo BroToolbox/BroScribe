@@ -10,7 +10,7 @@ use crate::queue::{CONFIRM_KIND, Queue, VECTORS_KIND};
 use crate::schema::{
     self, Assignment, Meeting, ProcessingStatus, Speaker, Suggestion, VoiceprintKind,
 };
-use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
+use crate::{Error, Library, MeetingId, PersonId, Result, WriteTx};
 
 /// Keep an explicit speaker edit across a split or renumbering even when
 /// the normal one-to-one confirmation mapping has no single successor.
@@ -395,19 +395,13 @@ pub(super) fn forget_live_promotion(meeting: &mut Meeting, id: &PersonId) {
     }
 }
 
-/// A saved transcript edit takes effect immediately. It may invalidate a
-/// recording-time name, but doesn't turn any pending suggestion into a name.
-pub(super) fn line_evidence_changed(
-    tx: &mut WriteTx<'_>,
-    meeting: &mut Meeting,
-    newly_shown: &[SpeakerId],
-) -> Result<()> {
+/// Recheck shown speakers after a transcript edit or a change to grouping.
+/// This can retract names and samples immediately.
+pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting) -> Result<()> {
     let evidence = UserSpeakerEvidence::of(meeting);
     let mut retracted = Vec::new();
     for naming in live_identity::speaker_namings(meeting) {
-        if super::is_grouped_member(meeting, naming.speaker_id)
-            || newly_shown.contains(&naming.speaker_id)
-        {
+        if super::is_grouped_member(meeting, naming.speaker_id) {
             continue;
         }
         let conflict = evidence.conflict(
@@ -435,7 +429,7 @@ pub(super) fn line_evidence_changed(
             retracted.push(naming);
         }
     }
-    let changes = super::guard_automatic_names_except(meeting, newly_shown);
+    let changes = super::guard_automatic_names(meeting);
     for naming in retracted {
         remove_samples(tx, meeting, meeting, &naming)?;
     }

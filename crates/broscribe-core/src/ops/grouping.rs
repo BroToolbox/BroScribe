@@ -765,7 +765,7 @@ pub fn group_speakers(
     meeting.not_same = not_same;
     check_overlay(&meeting, Some(&proven)).map_err(Error::Internal)?;
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
-    super::live_speaker::line_evidence_changed(tx, &mut meeting, &[])?;
+    super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);
     crate::learning::request_for_publication(tx, model, &TranscriptRevision::capture(&meeting)?)?;
     save_and_index(tx, index, &mut meeting)?;
@@ -793,9 +793,8 @@ pub struct UngroupOutcome {
 }
 
 /// Unmerge: removes group `group_id` (e.g. `G2`, case-insensitive) of a
-/// `done` meeting. Its speakers show their own, unchanged state again
-/// (nothing is re-resolved or restored: grouping never changed it), and
-/// every pair inside the group is remembered in `not_same`. Fenced by
+/// `done` meeting. Its speakers are checked against their own current lines,
+/// and every pair inside the group is remembered in `not_same`. Fenced by
 /// `fence`; refused while a job works on the meeting. The enrichment is
 /// marked stale.
 pub fn ungroup_speakers(
@@ -825,7 +824,7 @@ pub fn ungroup_speakers(
             not_same_added.extend(add_not_same(&mut meeting, *a, *b));
         }
     }
-    super::live_speaker::line_evidence_changed(tx, &mut meeting, &group.members)?;
+    super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
     mark_grouping_stale(&mut meeting);
     save_and_index(tx, index, &mut meeting)?;
     Ok(UngroupOutcome {
@@ -943,7 +942,7 @@ pub fn auto_group_meeting(
     if (meeting.speaker_groups.clone(), meeting.review_notes.clone()) != before
         || !renamed.is_empty()
     {
-        super::refresh_identity_conflict_notes(&lib, &mut meeting)?;
+        super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
         mark_grouping_stale(&mut meeting);
         save_and_index(tx, index, &mut meeting)?;
         super::sync_weak_samples(tx, &meeting, &renamed)?;
