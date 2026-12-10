@@ -115,6 +115,17 @@ pub(crate) fn voice_label(id: broscribe_core::SpeakerId) -> String {
     broscribe_core::render::voice_label(id.number())
 }
 
+pub(crate) fn identity_similarity_reason(below: usize, total: usize) -> String {
+    format!(
+        "Voice similarity was low against {below} of {}.",
+        count(total as u64, "reference recording", "reference recordings")
+    )
+}
+
+pub(crate) fn closer_person_reason(name: &str, score: f32) -> String {
+    format!("Sounds closer to {name} · voice {score:.2}.")
+}
+
 /// Clock position: `m:ss` under one hour, `h:mm:ss` from one hour on (MTG-17).
 pub fn format_clock(seconds: f64) -> String {
     let t = clock_seconds(seconds);

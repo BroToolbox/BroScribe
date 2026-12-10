@@ -59,8 +59,10 @@ pub(crate) use identity_review::GroupEvidence;
 
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
-    RemoveSampleOutcome, SampleOutlier, identity_checks, keep_identification, remove_voice_sample,
-    reopen_identification,
+    RemoveSampleOutcome, SampleOutlier, SampleOutlierDecision, identity_checks,
+    identity_checks_for_person_indexed, is_live_auto_sample, is_live_auto_sample_in_meeting,
+    keep_identification, keep_sample_outlier, remove_voice_sample, reopen_identification,
+    reopen_sample_outlier,
 };
 
 pub use attribution::{
@@ -1479,12 +1481,15 @@ pub fn name_speaker(
     // Correcting this speaker never leaves its voice on the previous person,
     // even when another speaker in this meeting still names that person.
     if let Some(q) = &previous {
-        drop_meeting_samples(tx, q, &meeting, speaker_id, false)?;
+        let (_, _, removed_ids) =
+            drop_meeting_samples_detailed(tx, q, &meeting, speaker_id, false)?;
         identity_checks::clear_speaker_kept_checks(tx, q, &meeting.id, speaker_id)?;
+        identity_checks::clear_sample_kept_checks(tx, q, &removed_ids)?;
     }
     for (m, q) in &regroup.renamed {
-        drop_meeting_samples(tx, q, &meeting, *m, false)?;
+        let (_, _, removed_ids) = drop_meeting_samples_detailed(tx, q, &meeting, *m, false)?;
         identity_checks::clear_speaker_kept_checks(tx, q, &meeting.id, *m)?;
+        identity_checks::clear_sample_kept_checks(tx, q, &removed_ids)?;
     }
 
     meeting.updated_at = schema::now();
@@ -1803,6 +1808,50 @@ pub fn unconfirm_speaker(
             }
         }
     }
+    // Preflight all profile reads and stage removals in memory before writing
+    // anything so a read/validation error never drops voice evidence partway.
+    let mut prev_vps = lib.load_voiceprints(&previous)?;
+    if prev_vps.person_id != previous {
+        return Err(Error::InvalidInput(
+            "Voice samples belong to a different profile.".into(),
+        ));
+    }
+    let affected_speakers: Vec<SpeakerId> = std::iter::once(speaker_id)
+        .chain(unconfirmed_members.iter().copied())
+        .collect();
+    let mut auto_ids = Vec::with_capacity(affected_speakers.len());
+    for &sp in &affected_speakers {
+        auto_ids.push((sp, weak_sample(&meeting, sp, &previous)?.map(|v| v.id)));
+    }
+    let before_vp_len = prev_vps.embeddings.len();
+    let mut dropped_models = BTreeSet::new();
+    let mut removed_sample_ids = BTreeSet::new();
+    prev_vps.embeddings.retain(|e| {
+        let matched = auto_ids
+            .iter()
+            .any(|(sp, auto_id)| sample_of_speaker(e, &meeting, *sp, auto_id.as_ref()));
+        if matched {
+            dropped_models.insert(e.model.clone());
+            removed_sample_ids.insert(e.id.clone());
+        }
+        !matched
+    });
+    let samples_removed = before_vp_len.saturating_sub(prev_vps.embeddings.len());
+
+    let mut prev_kept = identity_checks::read_kept(&lib, &previous)?;
+    let before_kept_len = prev_kept.len();
+    let speaker_prefixes: Vec<String> = affected_speakers
+        .iter()
+        .map(|sp| format!("{}/{sp}/", meeting.id))
+        .collect();
+    prev_kept.retain(|k, _| {
+        !speaker_prefixes.iter().any(|p| k.starts_with(p))
+            && !identity_checks::sample_key_matches(k, &removed_sample_ids)
+    });
+    let kept_changed = prev_kept.len() != before_kept_len;
+
+    // Clear the group's confirmations and remember the rejection in memory
+    // before re-resolving against the remaining non-rejected people.
     for sep in &separated {
         grouping::separate_member(&mut meeting, sep.speaker_id);
     }
@@ -1822,8 +1871,6 @@ pub fn unconfirm_speaker(
         }
     }
 
-    // Clear the kept speaker's confirmation and remember the rejection before
-    // dropping samples and re-resolving.
     let s = meeting
         .speaker_mut(speaker_id)
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
@@ -1839,21 +1886,8 @@ pub fn unconfirm_speaker(
         s.rejected_person_ids.push(previous.clone());
     }
 
-    // Drop samples and kept-check records from the previous person before
-    // re-resolving so the speaker never sees its own removed samples.
-    let mut dropped_models = BTreeSet::new();
-    let (mut samples_removed, models) =
-        drop_meeting_samples_info(tx, &previous, &meeting, speaker_id, false)?;
-    dropped_models.extend(models);
-    identity_checks::clear_speaker_kept_checks(tx, &previous, &meeting.id, speaker_id)?;
-    for &m in &unconfirmed_members {
-        let (removed, models) = drop_meeting_samples_info(tx, &previous, &meeting, m, false)?;
-        samples_removed += removed;
-        dropped_models.extend(models);
-        identity_checks::clear_speaker_kept_checks(tx, &previous, &meeting.id, m)?;
-    }
-
-    // Re-resolve against the remaining non-rejected people.
+    // Re-resolve against the remaining non-rejected people (`previous` is
+    // already in `rejections`, so it cannot be re-selected).
     let people = load_person_samples(&lib, model)?;
     let roster = meeting.roster_person_ids();
     let rejections = effective_rejections(&meeting, speaker_id);
@@ -1894,12 +1928,22 @@ pub fn unconfirm_speaker(
     meeting.set_generated_stale();
     refresh_identity_conflict_notes(&lib, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
+    // Record recheck requests before publishing any file changes.
     let learning = learning::request_for_publication(tx, model, &revision)?;
     dropped_models.remove(model);
     if !dropped_models.is_empty() {
         learning::request_all(tx, dropped_models)?;
     }
     save_and_index(tx, index, &mut meeting)?;
+    if samples_removed > 0 {
+        tx.save_voiceprints(&prev_vps)?;
+    }
+    if kept_changed {
+        if let Some(edit) = &mut tx.review_edit {
+            edit.person(&lib, &previous)?;
+        }
+        identity_checks::write_kept(tx, &previous, &prev_kept)?;
+    }
     sync_weak_samples(tx, &meeting, &changes)?;
 
     Ok(UnconfirmOutcome {
@@ -3842,25 +3886,32 @@ fn drop_meeting_samples(
     speaker: SpeakerId,
     weak_only: bool,
 ) -> Result<()> {
-    drop_meeting_samples_info(tx, person, meeting, speaker, weak_only).map(|_| ())
+    drop_meeting_samples_detailed(tx, person, meeting, speaker, weak_only).map(|_| ())
 }
 
-fn drop_meeting_samples_info(
+fn drop_meeting_samples_detailed(
     tx: &mut WriteTx<'_>,
     person: &PersonId,
     meeting: &Meeting,
     speaker: SpeakerId,
     weak_only: bool,
-) -> Result<(usize, BTreeSet<String>)> {
+) -> Result<(usize, BTreeSet<String>, BTreeSet<String>)> {
     let mut vps = tx.library().load_voiceprints(person)?;
+    if vps.person_id != *person {
+        return Err(Error::InvalidInput(
+            "Voice samples belong to a different profile.".into(),
+        ));
+    }
     let auto_id = weak_sample(meeting, speaker, person)?.map(|v| v.id);
     let n = vps.embeddings.len();
     let mut models = BTreeSet::new();
+    let mut removed_ids = BTreeSet::new();
     vps.embeddings.retain(|e| {
         let keep = (weak_only && e.strength != Strength::Weak)
             || !sample_of_speaker(e, meeting, speaker, auto_id.as_ref());
         if !keep {
             models.insert(e.model.clone());
+            removed_ids.insert(e.id.clone());
         }
         keep
     });
@@ -3868,7 +3919,7 @@ fn drop_meeting_samples_info(
     if removed > 0 {
         tx.save_voiceprints(&vps)?;
     }
-    Ok((removed, models))
+    Ok((removed, models, removed_ids))
 }
 
 /// Moves `meeting`'s learned samples (every person, kind and model) to the

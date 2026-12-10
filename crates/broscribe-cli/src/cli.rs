@@ -1828,22 +1828,31 @@ pub(crate) enum PeopleCmd {
         #[arg(long, required = true)]
         spec_stdin: bool,
     },
-    /// Reopen one kept identification (--meeting and --speaker) or all kept
-    /// identifications for a person (--all), or pass JSON via --spec-stdin.
+    /// Keep a flagged voice sample outlier for the exact evidence returned by people recheck.
+    KeepSample {
+        #[arg(long, required = true)]
+        spec_stdin: bool,
+    },
+    /// Reopen one kept identification (--meeting and --speaker), one kept voice
+    /// sample (--sample), or all kept checks for a person (--all), or pass JSON
+    /// via --spec-stdin.
     ReopenIdentification {
         /// Person ID, e-mail, name or alias.
         #[arg(required_unless_present = "spec_stdin", conflicts_with = "spec_stdin")]
         person: Option<String>,
         /// Meeting ID to reopen (requires --speaker).
-        #[arg(long, requires = "speaker", conflicts_with_all = ["all", "spec_stdin"])]
+        #[arg(long, requires = "speaker", conflicts_with_all = ["sample", "all", "spec_stdin"])]
         meeting: Option<String>,
         /// Speaker ID to reopen (S1, S2, …; requires --meeting).
-        #[arg(long, requires = "meeting", conflicts_with_all = ["all", "spec_stdin"])]
+        #[arg(long, requires = "meeting", conflicts_with_all = ["sample", "all", "spec_stdin"])]
         speaker: Option<String>,
-        /// Reopen every kept identification for this person on the active model.
-        #[arg(long, conflicts_with_all = ["meeting", "speaker", "spec_stdin"])]
+        /// Kept voice sample ID to reopen.
+        #[arg(long, conflicts_with_all = ["meeting", "speaker", "all", "spec_stdin"])]
+        sample: Option<String>,
+        /// Reopen every kept identification and sample for this person on the active model.
+        #[arg(long, conflicts_with_all = ["meeting", "speaker", "sample", "spec_stdin"])]
         all: bool,
-        /// Read `{person_id, meeting_id?, speaker_id?, all?}` as JSON from stdin.
+        /// Read `{person_id, meeting_id?, speaker_id?, sample_id?, all?}` as JSON from stdin.
         #[arg(long)]
         spec_stdin: bool,
     },

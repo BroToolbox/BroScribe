@@ -830,6 +830,7 @@ fn r12_person_trailing_links_reveal_their_own_bounds(cx: &mut TestAppContext) {
                 meeting_date: None,
                 clip: None,
                 outlier: None,
+                removable: true,
             })
             .collect();
         cx.notify();
@@ -2280,7 +2281,7 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
     select(&people, &person, &mut visual);
 
-    // Outlier sample surfaces at row 0 with "Sounds different" and status banner.
+    // Outlier sample surfaces at row 0 with "Sounds different", Keep sample, Remove sample, and status banner.
     visual.update(|window, cx| {
         let tree = draw_and_read(window, cx);
         tree.find("person-voice-outliers");
@@ -2289,10 +2290,23 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
                 .1
                 .contains("Sounds different")
         );
+        tree.assert_button_label("sample-keep-0", "Keep sample");
+        tree.assert_button_label("sample-remove-0", "Remove sample");
         tree.find("person-kept-identifications-toggle");
     });
 
-    // Remove the flagged sample and undo it.
+    // Keep the flagged sample from People › Voice, verify it moves to kept checks, and undo it.
+    click(&mut visual, "sample-keep-0", Role::Button);
+    visual.run_until_parked();
+    let after_keep_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(after_keep_sample.kept_sample_outliers.len(), 1);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    let after_undo_keep_sample = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert!(after_undo_keep_sample.kept_sample_outliers.is_empty());
+
+    // Simulate an active profile-edit undo AND then remove a sample; keyboard Cmd-Z
+    // must undo the newer sample removal (not the older profile edit).
     let sample_id_0 = people.read_with(&visual, |view, _| {
         let detail = view.detail.as_ref().unwrap();
         detail
@@ -2303,6 +2317,15 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             .id
             .clone()
     });
+    people.update(&mut visual, |view, cx| {
+        view.undo = Some(PeopleView::offer_undo(
+            person.id.clone(),
+            "stale-profile-undo".into(),
+            "Saved Synthetic Robin.".into(),
+            cx,
+        ));
+        cx.notify();
+    });
     click(&mut visual, "sample-remove-0", Role::Button);
     visual.run_until_parked();
     assert!(
@@ -2312,15 +2335,55 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
             .iter()
             .any(|e| e.id == sample_id_0)
     );
-    click(&mut visual, "person-undo-identity-action", Role::Button);
+    assert!(
+        people.read_with(&visual, |view, _| view.undo.is_none()),
+        "installing identity_undo must clear older profile-edit undo"
+    );
+    // Focus detail pane and dispatch keyboard Undo action.
+    people.update_in(&mut visual, |view, window, cx| {
+        view.detail_focus.focus(window, cx);
+    });
+    visual.dispatch_action(gpui::component::input::Undo);
     visual.run_until_parked();
     assert!(
         lib.load_voiceprints(&person.id)
             .unwrap()
             .embeddings
             .iter()
-            .any(|e| e.id == sample_id_0)
+            .any(|e| e.id == sample_id_0),
+        "keyboard Undo must restore the removed voice sample"
     );
+
+    // Live unconfirmed auto sample hides Remove sample in People › Voice.
+    let auto_mid = MeetingId::parse("m-000209").unwrap();
+    let mut auto_m = Meeting::new(
+        auto_mid.clone(),
+        Source::Import,
+        DateTime::parse_from_rfc3339("2026-11-05T10:00:00Z").unwrap(),
+    );
+    auto_m.processing.status = ProcessingStatus::Done;
+    let mut auto_sp = Speaker::new(sid1, "t0");
+    auto_sp.talk_s = 5.0;
+    auto_sp.assignment = broscribe_core::schema::Assignment::Auto;
+    auto_sp.person_id = Some(person.id.clone());
+    auto_sp.centroid = Some(Centroid::new(&model, &[0.0, 1.0], 1));
+    auto_m.speakers.push(auto_sp);
+    ops::with_index(&lib, |tx, index| {
+        tx.create_meeting_dir(&auto_m)?;
+        tx.save_meeting(&auto_m)?;
+        index.upsert_meeting(tx, &auto_m)?;
+        let weak = ops::weak_sample(&auto_m, sid1, &person.id)?.unwrap();
+        tx.upsert_voiceprints(&person.id, vec![weak])?;
+        Ok(())
+    })
+    .unwrap();
+    let detail_with_auto = load_detail(&lib, &person.id).unwrap();
+    let auto_sample = detail_with_auto
+        .samples
+        .iter()
+        .find(|s| s.kind == VoiceprintKind::Auto && s.strength == Strength::Weak)
+        .expect("live auto sample loaded");
+    assert!(!auto_sample.removable);
 
     // Expand kept identifications, reopen the kept check, and undo reopening.
     click(

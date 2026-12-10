@@ -1707,7 +1707,47 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     visual.run_until_parked();
     click(&mut visual, "identity-checks-kept-toggle", Role::Button);
     visual.run_until_parked();
-    let reopen_id = format!("identity-check-kept/{m_outlier_2}/S1/reopen");
+
+    // Playing a kept clip and collapsing the kept disclosure must stop playback.
+    let kept_ref_key = format!("identity-check/kept/{m_outlier_2}/S1/reference");
+    window
+        .update(&mut visual, |view, _, cx| {
+            let state = view.state.clone();
+            view.playback.toggle(
+                SharedString::from(kept_ref_key.clone()),
+                crate::views::people::Clip {
+                    source: broscribe_core::ops::ClipSource::Meeting {
+                        meeting_id: m_outlier_2.clone(),
+                        sha256: None,
+                    },
+                    start_s: 0.0,
+                    end_s: 2.0,
+                },
+                &state,
+                cx,
+                |this| &mut this.playback,
+            );
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.playback.active().is_some())
+            .unwrap()
+    );
+    click(&mut visual, "identity-checks-kept-toggle", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |view, _| view.playback.active().is_none())
+            .unwrap(),
+        "collapsing kept disclosure must stop kept sample playback"
+    );
+
+    // Reopen kept disclosure and reopen the kept check.
+    click(&mut visual, "identity-checks-kept-toggle", Role::Button);
+    visual.run_until_parked();
+    let reopen_id = format!("identity-check/kept/{m_outlier_2}/S1/reopen");
     click(&mut visual, &reopen_id, Role::Button);
     visual.run_until_parked();
     visual.update(|window, cx| {
@@ -1724,8 +1764,42 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
     assert_ne!(sp.assignment, Assignment::Confirmed);
     assert!(sp.rejected_person_ids.contains(&s.ana));
 
-    // 4. Standalone outlier enrollment sample can be removed and undone.
+    // 4. Standalone outlier enrollment sample satisfies WCAG 2.5.3, can be kept
+    // (with Undo and Reopen), and can be removed (with Undo).
+    let keep_sample_id = format!("identity-check/sample/{}/vp-bad-enroll/keep", s.ana);
     let remove_sample_id = format!("identity-check/sample/{}/vp-bad-enroll/remove", s.ana);
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.assert_button_label(&keep_sample_id, "Keep sample");
+        tree.assert_button_label(&remove_sample_id, "Remove sample");
+    });
+    click(&mut visual, &keep_sample_id, Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        assert!(tree.all(&keep_sample_id).is_empty());
+        tree.find("identity-checks-kept-toggle");
+    });
+    // Kept disclosure lets the user reopen a kept sample outlier.
+    let reopen_sample_id = format!("identity-check/kept-sample/{}/vp-bad-enroll/reopen", s.ana);
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.assert_button_label(&reopen_sample_id, "Reopen check");
+    });
+    click(&mut visual, &reopen_sample_id, Role::Button);
+    visual.run_until_parked();
+    // Reopen group to access the restored sample outlier again.
+    let toggle_group = format!("identity-check-toggle/{}", s.ana);
+    if window
+        .read_with(&visual, |view, _| {
+            view.open_identity_check.as_ref() != Some(&s.ana)
+        })
+        .unwrap()
+    {
+        click(&mut visual, &toggle_group, Role::Button);
+        visual.run_until_parked();
+    }
+
     click(&mut visual, &remove_sample_id, Role::Button);
     visual.run_until_parked();
     assert!(
@@ -1743,5 +1817,129 @@ fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_r
             .embeddings
             .iter()
             .any(|e| e.id == "vp-bad-enroll")
+    );
+}
+
+#[gpui::test]
+fn review_stale_double_check_refuses_newly_grouped_speaker(cx: &mut TestAppContext) {
+    use broscribe_core::schema::{
+        Centroid, GroupOrigin, Meeting, ProcessingStatus, Source, Speaker,
+    };
+
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    let m_target = MeetingId::parse("m-009210").unwrap();
+    let (window, app, lib, s, _dir) = open_review_with(cx, |lib, s| {
+        for n in 1..=3 {
+            let id = MeetingId::parse(&format!("m-00920{n}")).unwrap();
+            let mut m = Meeting::new(
+                id.clone(),
+                Source::Import,
+                chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+            );
+            m.title = Some(format!("Ref {n}"));
+            m.processing.status = ProcessingStatus::Done;
+            let mut sp = Speaker::new(sid(1), "t0");
+            sp.talk_s = 6.0;
+            sp.centroid = Some(Centroid::new(&model, &[1.0, 0.0], 2));
+            m.speakers.push(sp);
+            ops::with_index(lib, |tx, index| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                ops::name_speaker(tx, index, &id, sid(1), s.ana.as_str(), vec![], &model)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut target = Meeting::new(
+            m_target.clone(),
+            Source::Import,
+            chrono::DateTime::parse_from_rfc3339("2026-11-02T10:00:00Z").unwrap(),
+        );
+        target.title = Some("Group Race".into());
+        target.processing.status = ProcessingStatus::Done;
+        let mut sp1 = Speaker::new(sid(1), "t0");
+        sp1.talk_s = 5.0;
+        sp1.centroid = Some(Centroid::new(&model, &[0.0, 1.0], 2));
+        let mut sp2 = Speaker::new(sid(2), "t0");
+        sp2.talk_s = 8.0;
+        sp2.centroid = Some(Centroid::new(&model, &[1.0, 0.0], 2));
+        target.speakers.push(sp1);
+        target.speakers.push(sp2);
+        ops::with_index(lib, |tx, index| {
+            tx.create_meeting_dir(&target)?;
+            tx.save_meeting(&target)?;
+            ops::name_speaker(tx, index, &m_target, sid(1), s.ana.as_str(), vec![], &model)?;
+            ops::name_speaker(tx, index, &m_target, sid(2), s.ana.as_str(), vec![], &model)?;
+            Ok(())
+        })
+        .unwrap();
+    });
+    let visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    let cli = app.read_with(&visual, |state, _| state.cli().clone());
+
+    let cfg = broscribe_core::config::Config::default();
+    let alerts = ops::identity_checks(&lib, Some(&s.ana), &cfg)
+        .unwrap()
+        .alerts;
+    let alert = alerts
+        .into_iter()
+        .find(|a| a.decision.meeting_id == m_target && a.decision.speaker_id == sid(1))
+        .expect("S1 alert before grouping");
+    let stale_fence = alert.speaker_fence.clone();
+
+    // Another window now groups S1 under S2 (also confirmed as Ana) without changing speaker_namespace.
+    ops::with_index(&lib, |tx, index| {
+        ops::group_speakers(
+            tx,
+            index,
+            &m_target,
+            sid(2),
+            &[sid(1)],
+            GroupOrigin::User,
+            &stale_fence,
+            &model,
+            None,
+        )
+    })
+    .unwrap();
+
+    // Both stale rename and stale unconfirm must refuse with speakers_regrouped and touch neither S1 nor S2.
+    let unconfirm_err = crate::views::meeting::unconfirm_with_history(
+        &lib,
+        &m_target,
+        sid(1),
+        &s.ana,
+        &stale_fence,
+        &model,
+        None,
+        &cli,
+    )
+    .err()
+    .expect("stale unconfirm must fail after regrouping");
+    assert_eq!(unconfirm_err.code(), "speakers_regrouped");
+
+    let rename_err = crate::views::meeting::rename_confirmed_with_history(
+        &lib,
+        &m_target,
+        sid(1),
+        &s.ana,
+        &stale_fence,
+        s.jose.as_str(),
+        &model,
+    )
+    .err()
+    .expect("stale rename must fail after regrouping");
+    assert_eq!(rename_err.code(), "speakers_regrouped");
+
+    let after = lib.load_meeting(&m_target).unwrap();
+    assert_eq!(
+        after.speaker(sid(2)).unwrap().assignment,
+        Assignment::Confirmed
+    );
+    assert_eq!(
+        after.speaker(sid(2)).unwrap().person_id.as_ref(),
+        Some(&s.ana)
     );
 }

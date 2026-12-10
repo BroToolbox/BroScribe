@@ -36,6 +36,7 @@ pub(super) struct OpenSpeakerMenu {
 #[derive(Clone)]
 enum MenuCommand {
     Dismiss,
+    Unconfirm(PersonId),
     Group(GroupingChange),
 }
 
@@ -488,6 +489,11 @@ impl MeetingView {
             {
                 self.start_naming(speaker, window, cx);
             }
+            ReviewKey::Reject if decision == Decision::Confirmed => {
+                if let Some(person) = row.confirmed_person.clone() {
+                    self.unconfirm_speaker(speaker, person, window, cx);
+                }
+            }
             ReviewKey::Accept | ReviewKey::Reject if decision != Decision::Dismissed => {
                 if let Some(person) = row.proposal.as_ref().map(|p| p.person_id.clone()) {
                     if key == ReviewKey::Accept {
@@ -558,6 +564,7 @@ impl MeetingView {
 
     pub(super) fn speaker_has_menu(&self, row: &SpeakerRow, data: &MeetingData) -> bool {
         Decision::of(row).more_dismiss()
+            || (Decision::of(row) == Decision::Confirmed && row.confirmed_person.is_some())
             || row.merged.is_some()
             || data
                 .grouping
@@ -611,6 +618,9 @@ impl MeetingView {
         });
         let fence = SpeakerFence::of(&data.meeting);
         let dismiss_speaker = Decision::of(row).more_dismiss();
+        let unconfirm_person = (Decision::of(row) == Decision::Confirmed)
+            .then(|| row.confirmed_person.clone())
+            .flatten();
         let source_name = row.label.clone();
         let group = row.merged.as_ref().map(|group| group.group_id.clone());
         let targets = data
@@ -643,6 +653,9 @@ impl MeetingView {
                                 MenuCommand::Dismiss => {
                                     this.set_dismissed(speaker, true, window, cx)
                                 }
+                                MenuCommand::Unconfirm(person) => {
+                                    this.unconfirm_speaker(speaker, person.clone(), window, cx)
+                                }
                                 MenuCommand::Group(change) => {
                                     this.change_grouping(change.clone(), window, cx)
                                 }
@@ -663,6 +676,12 @@ impl MeetingView {
                 menu.when(dismiss_speaker, |menu| {
                     menu.item(
                         kit::MenuItem::new("Can't tell").on_click(command(MenuCommand::Dismiss)),
+                    )
+                })
+                .when_some(unconfirm_person, |menu, person| {
+                    menu.item(
+                        kit::MenuItem::new("Not this person")
+                            .on_click(command(MenuCommand::Unconfirm(person))),
                     )
                 })
                 .when(!targets.is_empty(), |menu| {
@@ -946,7 +965,7 @@ impl MeetingView {
                 && let Some(person) = row.confirmed_person.clone()
             {
                 let tip = format!("Remove {label} from this speaker and stop suggesting them here");
-                actions = actions.child(
+                actions = actions.child(hint(
                     button(
                         ("speaker-unconfirm", id),
                         "Not this person",
@@ -960,13 +979,14 @@ impl MeetingView {
                     .small()
                     .ghost()
                     .tab_stop(selected)
-                    .track_focus(focus(SpeakerControl::Reject))
-                    .tooltip(tip)
+                    .track_focus(focus(SpeakerControl::Unconfirm))
                     .accessibility_label(format!(
                         "Not this person: remove confirmation of {label} for {}",
                         voice_label(speaker)
                     )),
-                );
+                    &Reject,
+                    &tip,
+                ));
             }
         }
         if matches!(decision, Decision::Dismissed | Decision::Unnamed) {
@@ -2245,5 +2265,44 @@ mod tests {
         let sp_redone = redone.speaker(sid(1)).unwrap();
         assert_ne!(sp_redone.assignment, Assignment::Confirmed);
         assert!(sp_redone.rejected_person_ids.contains(&fixture.ana));
+
+        // Undo back to Confirmed, then verify R shortcut (`Reject`) unconfirms it.
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.replay_edit(false, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.select_speaker(sid(1), cx);
+                view.speaker_key(ReviewKey::Reject, window, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let after_key = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_ne!(
+            after_key.speaker(sid(1)).unwrap().assignment,
+            Assignment::Confirmed
+        );
+
+        // Undo back to Confirmed and verify the speaker More menu includes "Not this person".
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.replay_edit(false, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.open_speaker_menu(sid(1), None, false, window, cx);
+            })
+            .unwrap();
+        let menu_tree = visual.update(draw_and_read);
+        let menu_items = menu_tree.assert_menu("More actions for Ana Silva");
+        assert!(
+            menu_items.iter().any(|item| item == "Not this person"),
+            "confirmed speaker menu must contain 'Not this person', got {menu_items:?}"
+        );
     }
 }

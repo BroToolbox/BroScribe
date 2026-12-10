@@ -3879,6 +3879,20 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         })
         .unwrap();
 
+        // Verify destructive_hint contract on unconfirm_speaker and remove_voice_sample.
+        let tools = client.list_all_tools().await.unwrap();
+        for destructive_tool in ["unconfirm_speaker", "remove_voice_sample"] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == destructive_tool)
+                .unwrap_or_else(|| panic!("missing MCP tool {destructive_tool}"));
+            assert_eq!(
+                tool.annotations.as_ref().and_then(|a| a.destructive_hint),
+                Some(true),
+                "{destructive_tool} must advertise destructive_hint = true"
+            );
+        }
+
         let checks = ok(
             &client,
             "recheck_identifications",
@@ -3909,16 +3923,64 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         .await;
         assert_eq!(reopened["reopened"], 1);
 
-        let unconfirmed = ok(
+        // Preview mode (confirm omitted / false) validates without mutating.
+        let preview = ok(
             &client,
             "unconfirm_speaker",
             json!({"meeting_id": "m-009901", "speaker_id": "S1", "person": person.id}),
         )
         .await;
+        assert_eq!(preview["preview"], true);
+        assert_eq!(
+            lib.load_meeting(&MeetingId::parse("m-009901").unwrap())
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            broscribe_core::schema::Assignment::Confirmed
+        );
+
+        // Stale fence is refused with speakers_regrouped.
+        let stale_res = call(
+            &client,
+            "unconfirm_speaker",
+            json!({
+                "meeting_id": "m-009901",
+                "speaker_id": "S1",
+                "person": person.id,
+                "fence": { "speaker_namespace": "", "grouping_revision": "stale-rev" },
+                "confirm": true,
+            }),
+        )
+        .await;
+        assert_eq!(stale_res.is_error, Some(true));
+        let stale_body = stale_res.structured_content.unwrap();
+        assert_eq!(stale_body["error"]["code"], "speakers_regrouped");
+
+        // Confirm with exact current speaker revision from get_meeting succeeds.
+        let meeting_view = ok(&client, "get_meeting", json!({"meeting_id": "m-009901"})).await;
+        let speaker_rev = meeting_view["speakers"][0]["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let unconfirmed = ok(
+            &client,
+            "unconfirm_speaker",
+            json!({
+                "meeting_id": "m-009901",
+                "speaker_id": "S1",
+                "person": person.id,
+                "revision": speaker_rev,
+                "confirm": true,
+            }),
+        )
+        .await;
         assert_eq!(unconfirmed["previous_person_id"], person.id.as_str());
         assert_eq!(unconfirmed["samples_removed"], 1);
+        assert!(unconfirmed.get("vectors_error").is_none());
 
-        // Add and remove an outlier enrollment sample via MCP.
+        // Add an outlier enrollment sample, keep it, reopen it by sample_id,
+        // preview removal, then commit removal via MCP.
         lib.write(|tx| {
             tx.upsert_voiceprints(
                 &person.id,
@@ -3945,10 +4007,56 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
             )
         })
         .unwrap();
-        let removed = ok(
+        let with_sample = ok(
+            &client,
+            "recheck_identifications",
+            json!({"person": person.id}),
+        )
+        .await;
+        let outlier = with_sample["sample_outliers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["sample_id"] == "vp-mcp-outlier")
+            .unwrap();
+        let kept_sample = ok(
+            &client,
+            "keep_sample_outlier",
+            json!({
+                "person": person.id,
+                "sample_id": "vp-mcp-outlier",
+                "revision": outlier["revision"],
+            }),
+        )
+        .await;
+        assert_eq!(kept_sample["kept"]["sample_id"], "vp-mcp-outlier");
+        let reopened_sample = ok(
+            &client,
+            "reopen_identification",
+            json!({"person": person.id, "sample_id": "vp-mcp-outlier"}),
+        )
+        .await;
+        assert_eq!(reopened_sample["reopened"], 1);
+
+        let sample_preview = ok(
             &client,
             "remove_voice_sample",
             json!({"person": person.id, "sample_id": "vp-mcp-outlier"}),
+        )
+        .await;
+        assert_eq!(sample_preview["preview"], true);
+        assert!(
+            lib.load_voiceprints(&person.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-mcp-outlier")
+        );
+
+        let removed = ok(
+            &client,
+            "remove_voice_sample",
+            json!({"person": person.id, "sample_id": "vp-mcp-outlier", "confirm": true}),
         )
         .await;
         assert_eq!(removed["sample_id"], "vp-mcp-outlier");

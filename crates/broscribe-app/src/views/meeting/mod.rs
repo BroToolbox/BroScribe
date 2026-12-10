@@ -1408,27 +1408,29 @@ fn queue_vector_refresh(
 }
 
 /// Renames a confirmed speaker from Review › To double-check while checking
-/// that the analysis namespace and confirmation still match what was shown.
+/// that the analysis namespace, grouping overlay and confirmation still match
+/// what was shown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rename_confirmed_with_history(
     lib: &Library,
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     expected_person: &PersonId,
-    expected_namespace: &str,
+    fence: &SpeakerFence,
     person_ref: &str,
     model: &str,
 ) -> Result<(Naming, Option<ops::ReviewEdit>)> {
-    let (outcome, edit) = ops::with_index(lib, |tx, index| {
-        ops::record_review_edit(tx, index, model, |tx, index| {
-            let meeting = tx.library().load_meeting(meeting_id)?;
-            if meeting.speaker_namespace != expected_namespace {
-                return Err(Error::Service {
-                    code: "speakers_reanalysed",
-                    message: "This meeting was reanalysed. Check the speaker again.".into(),
-                });
-            }
-            let effective = ops::effective_speaker(&meeting, speaker_id);
+    name_with_history_checked(
+        lib,
+        meeting_id,
+        speaker_id,
+        person_ref,
+        model,
+        None,
+        fence,
+        true,
+        |_, meeting| {
+            let effective = ops::effective_speaker(meeting, speaker_id);
             let still_confirmed = meeting.speaker(effective).is_some_and(|speaker| {
                 speaker.assignment == Assignment::Confirmed
                     && speaker.person_id.as_ref() == Some(expected_person)
@@ -1438,48 +1440,9 @@ pub(crate) fn rename_confirmed_with_history(
                     "The identification changed. Check it again.".into(),
                 ));
             }
-            let outcome = ops::name_speaker(
-                tx,
-                index,
-                meeting_id,
-                speaker_id,
-                person_ref,
-                Vec::new(),
-                model,
-            )?;
-            let named = outcome.speaker_id;
-            let key = confirm_samples_key(meeting_id, named, &outcome.person_id, model);
-            let revision = super::TranscriptRevision::capture(&tx.load_meeting(meeting_id)?)?;
-            Queue::open(tx.root())?.enqueue_confirmation(
-                tx,
-                &key,
-                json!({
-                    "meeting_id": meeting_id,
-                    "speaker_id": named.to_string(),
-                    "person_id": outcome.person_id,
-                    "model": model,
-                }),
-                &revision,
-            )?;
-            queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
-            Ok(outcome)
-        })
-    })?;
-    let people = lib.people_lookup()?;
-    Ok((
-        Naming {
-            speaker_id: outcome.speaker_id,
-            person_name: person_name(&people, &outcome.person_id),
-            voiceprint_added: outcome.voiceprint_added,
-            learning: outcome.learning,
-            separated: outcome
-                .separated
-                .iter()
-                .map(|s| s.message.clone())
-                .collect(),
+            Ok(())
         },
-        edit,
-    ))
+    )
 }
 
 /// Unconfirms a confirmed speaker ("not this person"), capturing an Undo
@@ -1490,8 +1453,7 @@ pub(crate) fn unconfirm_with_history(
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     expected_person: &PersonId,
-    expected_namespace: Option<&str>,
-    fence: Option<&SpeakerFence>,
+    fence: &SpeakerFence,
     model: &str,
     thresholds: Option<&Thresholds>,
     cli: &crate::jobs::CliRunner,
@@ -1503,17 +1465,7 @@ pub(crate) fn unconfirm_with_history(
     let ((outcome, publication), edit) = ops::with_index(lib, |tx, index| {
         ops::record_review_edit(tx, index, model, |tx, index| {
             let meeting = tx.library().load_meeting(meeting_id)?;
-            if let Some(fence) = fence {
-                ops::check_speaker_fence(&meeting, fence)?;
-            }
-            if let Some(ns) = expected_namespace
-                && meeting.speaker_namespace != ns
-            {
-                return Err(Error::Service {
-                    code: "speakers_reanalysed",
-                    message: "This meeting was reanalysed. Check the speaker again.".into(),
-                });
-            }
+            ops::check_speaker_fence(&meeting, fence)?;
             let outcome = ops::unconfirm_speaker(
                 tx,
                 index,
@@ -1799,15 +1751,17 @@ enum SpeakerControl {
     Name,
     Accept,
     Reject,
+    Unconfirm,
     Review,
     More,
     Details,
 }
 
-const SPEAKER_CONTROLS: [SpeakerControl; 6] = [
+const SPEAKER_CONTROLS: [SpeakerControl; 7] = [
     SpeakerControl::Name,
     SpeakerControl::Accept,
     SpeakerControl::Reject,
+    SpeakerControl::Unconfirm,
     SpeakerControl::Review,
     SpeakerControl::More,
     SpeakerControl::Details,
@@ -4082,6 +4036,9 @@ impl MeetingView {
         let target = if let Some(row) = data.speakers.iter().find(|row| row.id == restore.speaker) {
             let present = match restore.control {
                 SpeakerControl::Accept | SpeakerControl::Reject => row.proposal.is_some(),
+                SpeakerControl::Unconfirm => {
+                    row.assignment == Assignment::Confirmed && row.confirmed_person.is_some()
+                }
                 SpeakerControl::Review => {
                     row.review_dismissed || row.assignment == Assignment::None
                 }
@@ -4330,8 +4287,7 @@ impl MeetingView {
                     &id,
                     speaker_id,
                     &person,
-                    None,
-                    Some(&fence),
+                    &fence,
                     &model,
                     thresholds.as_ref(),
                     &cli,

@@ -106,15 +106,15 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                 )?;
             }
         }
-        if !checks.kept.is_empty() {
+        if !checks.kept.is_empty() || !checks.kept_sample_outliers.is_empty() {
+            let kept_total = checks.kept.len() + checks.kept_sample_outliers.len();
             writeln!(
                 out,
-                "{} kept {} still sound different:",
-                checks.kept.len(),
-                if checks.kept.len() == 1 {
-                    "identification"
+                "{kept_total} kept {} still sound different:",
+                if kept_total == 1 {
+                    "check"
                 } else {
-                    "identifications"
+                    "checks"
                 }
             )?;
             for alert in &checks.kept {
@@ -127,12 +127,29 @@ pub(super) fn recheck(ctx: &mut Ctx<'_>, person: Option<&str>) -> Result<()> {
                     alert.score
                 )?;
             }
+            for sample in &checks.kept_sample_outliers {
+                writeln!(
+                    out,
+                    "  sample {} ({}) · {} · voice similarity {:.2}",
+                    sample.sample_id,
+                    sample.source.kind.as_str(),
+                    sample.person_name,
+                    sample.score
+                )?;
+            }
         }
         if checks.unreadable_meetings > 0 {
             writeln!(
                 out,
                 "{} meetings could not be read.",
                 checks.unreadable_meetings
+            )?;
+        }
+        if checks.unreadable_profiles > 0 {
+            writeln!(
+                out,
+                "{} profiles could not be read.",
+                checks.unreadable_profiles
             )?;
         }
         Ok(())
@@ -149,6 +166,16 @@ pub(super) fn keep(ctx: &mut Ctx<'_>, decision: ops::IdentityCheckDecision) -> R
     })
 }
 
+pub(super) fn keep_sample(ctx: &mut Ctx<'_>, decision: ops::SampleOutlierDecision) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    lib.write(|tx| ops::keep_sample_outlier(tx, &decision, &config))?;
+    ctx.emit(json!({ "kept": decision }), |out| {
+        writeln!(out, "Voice sample kept.")?;
+        Ok(())
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReopenSpec {
@@ -158,22 +185,36 @@ struct ReopenSpec {
     #[serde(default)]
     speaker_id: Option<String>,
     #[serde(default)]
+    sample_id: Option<String>,
+    #[serde(default)]
     all: bool,
+    /// Accepted and ignored so `alert.decision` / `SampleOutlierDecision` JSON
+    /// from `people recheck --json` can be piped directly.
+    #[serde(default, rename = "revision")]
+    _revision: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reopen(
     ctx: &mut Ctx<'_>,
     person: Option<&str>,
     meeting: Option<&str>,
     speaker: Option<&str>,
+    sample: Option<&str>,
     all: bool,
     spec_stdin: bool,
 ) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let (person_ref, meeting_ref, speaker_ref, reopen_all) = if spec_stdin {
+    let (person_ref, meeting_ref, speaker_ref, sample_ref, reopen_all) = if spec_stdin {
         let spec: ReopenSpec = read_stdin("people reopen-identification")?;
-        (spec.person_id, spec.meeting_id, spec.speaker_id, spec.all)
+        (
+            spec.person_id,
+            spec.meeting_id,
+            spec.speaker_id,
+            spec.sample_id,
+            spec.all,
+        )
     } else {
         let person_ref = person
             .ok_or_else(|| Error::InvalidInput("give a person or --spec-stdin".into()))?
@@ -182,47 +223,55 @@ pub(super) fn reopen(
             person_ref,
             meeting.map(str::to_owned),
             speaker.map(str::to_owned),
+            sample.map(str::to_owned),
             all,
         )
     };
-    if !reopen_all && (meeting_ref.is_none() || speaker_ref.is_none()) {
+    let has_meeting_pair = meeting_ref.is_some() || speaker_ref.is_some();
+    let has_sample = sample_ref.is_some();
+    let mode_count =
+        usize::from(reopen_all) + usize::from(has_meeting_pair) + usize::from(has_sample);
+    if mode_count != 1 {
         return Err(Error::InvalidInput(
-            "give both --meeting and --speaker, or pass --all".into(),
+            "give --meeting and --speaker, or --sample, or --all (exactly one)".into(),
         ));
     }
-    if reopen_all && (meeting_ref.is_some() || speaker_ref.is_some()) {
+    if has_meeting_pair && (meeting_ref.is_none() || speaker_ref.is_none()) {
         return Err(Error::InvalidInput(
-            "pass either --all or --meeting and --speaker, not both".into(),
+            "give both --meeting and --speaker".into(),
         ));
     }
-    let person_id = find_person_id(&lib, &person_ref)?;
     let mid = meeting_ref.as_deref().map(MeetingId::parse).transpose()?;
     let sid = speaker_ref
         .as_deref()
         .map(|s| s.parse::<SpeakerId>())
         .transpose()?;
     let model = &config.profile.speaker_embedding;
-    let reopened =
-        lib.write(|tx| ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model))?;
+    let (person_id, reopened) = lib.write(|tx| {
+        let person_id = find_person_id(tx.library(), &person_ref)?;
+        let reopened = if let Some(sample_id) = sample_ref.as_deref() {
+            ops::reopen_sample_outlier(tx, &person_id, sample_id, model)?
+        } else {
+            ops::reopen_identification(tx, &person_id, mid.as_ref(), sid, model)?
+        };
+        Ok((person_id, reopened))
+    })?;
     ctx.emit(
         json!({
             "person_id": person_id,
             "meeting_id": mid,
             "speaker_id": sid,
+            "sample_id": sample_ref,
             "reopened": reopened,
         }),
         |out| {
             if reopened == 0 {
-                writeln!(out, "No kept identification matched.")
+                writeln!(out, "No kept check matched.")
             } else {
                 writeln!(
                     out,
                     "Reopened {reopened} kept {}.",
-                    if reopened == 1 {
-                        "identification"
-                    } else {
-                        "identifications"
-                    }
+                    if reopened == 1 { "check" } else { "checks" }
                 )
             }
         },
@@ -232,8 +281,10 @@ pub(super) fn reopen(
 pub(super) fn remove_sample(ctx: &mut Ctx<'_>, person: &str, sample_id: &str) -> Result<()> {
     let config = ctx.config()?;
     let lib = ctx.library_existing(&config)?;
-    let person_id = find_person_id(&lib, person)?;
-    let outcome = lib.write(|tx| ops::remove_voice_sample(tx, &person_id, sample_id))?;
+    let outcome = lib.write(|tx| {
+        let person_id = find_person_id(tx.library(), person)?;
+        ops::remove_voice_sample(tx, &person_id, sample_id)
+    })?;
     let agent_notified = super::kick_recheck(ctx);
     let mut value = to_value(&outcome)?;
     value["agent_notified"] = json!(agent_notified);

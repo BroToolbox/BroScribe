@@ -35,7 +35,7 @@
 
 mod focus;
 mod identity;
-mod identity_checks;
+pub(crate) mod identity_checks;
 mod live_conflicts;
 mod render;
 mod short_reviews;

@@ -1,4 +1,5 @@
 use gpui::IntoElement as _;
+use gpui::prelude::FluentBuilder as _;
 
 use super::*;
 
@@ -17,13 +18,6 @@ fn group_summary(group: &IdentityCheckGroup) -> String {
     format!("{} to double-check", parts.join(" and "))
 }
 
-fn similarity_reason(below: usize, total: usize) -> String {
-    format!(
-        "Voice similarity was low against {below} of {}.",
-        count(total as u64, "reference recording", "reference recordings")
-    )
-}
-
 impl ReviewView {
     pub(in crate::views::review) fn render_identity_checks(
         &self,
@@ -34,7 +28,8 @@ impl ReviewView {
             Ok(checks)
                 if !checks.groups.is_empty()
                     || checks.unreadable_meetings > 0
-                    || !checks.kept.is_empty() =>
+                    || !checks.kept.is_empty()
+                    || !checks.kept_sample_outliers.is_empty() =>
             {
                 checks
             }
@@ -54,7 +49,7 @@ impl ReviewView {
             .map(|g| g.sample_outlier_indices.len())
             .sum();
         let active_total = checks.alerts.len() + standalone_outliers;
-        let kept_count = checks.kept.len();
+        let kept_count = checks.kept.len() + checks.kept_sample_outliers.len();
         let kept_open = self.show_kept_identity_checks;
         Some(
             div()
@@ -130,8 +125,9 @@ impl ReviewView {
                                 format!("{toggle_label} ({kept_count})"),
                                 kept_open,
                                 cx,
-                                |this: &mut Self, _, cx| {
+                                |this: &mut Self, window, cx| {
                                     this.stop_identity_check_sample(cx);
+                                    this.cancel_check_naming(window, cx);
                                     this.show_kept_identity_checks =
                                         !this.show_kept_identity_checks;
                                     cx.notify();
@@ -150,6 +146,11 @@ impl ReviewView {
                                 .children(checks.kept.iter().map(|check| {
                                     self.render_identity_alert(check, true, window, cx)
                                 }))
+                                .children(
+                                    checks.kept_sample_outliers.iter().map(|outlier| {
+                                        self.render_sample_outlier(outlier, true, cx)
+                                    }),
+                                )
                         }))
                 })),
         )
@@ -190,8 +191,9 @@ impl ReviewView {
                             action,
                             open,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.stop_identity_check_sample(cx);
+                                this.cancel_check_naming(window, cx);
                                 this.end_naming(cx);
                                 this.open_identity_check = (this.open_identity_check.as_ref()
                                     != Some(&person))
@@ -210,12 +212,9 @@ impl ReviewView {
                     .children(group.alert_indices.iter().map(|&index| {
                         self.render_identity_alert(&alerts[index], false, window, cx)
                     }))
-                    .children(
-                        group
-                            .sample_outlier_indices
-                            .iter()
-                            .map(|&index| self.render_sample_outlier(&sample_outliers[index], cx)),
-                    )
+                    .children(group.sample_outlier_indices.iter().map(|&index| {
+                        self.render_sample_outlier(&sample_outliers[index], false, cx)
+                    }))
             }))
     }
 
@@ -225,16 +224,16 @@ impl ReviewView {
         kept: bool,
         window: &gpui::Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> impl gpui::IntoElement {
         let enabled = self.saving.is_none() && !self.identity.saving;
         let decision = check.decision.clone();
         let meeting = decision.meeting_id.clone();
         let person = &decision.person_id;
         let person_id = decision.person_id.clone();
         let person_name = check.person_name.clone();
-        let namespace = check.speaker_namespace.clone();
+        let fence = check.speaker_fence.clone();
         let prefix = if kept {
-            "identity-check-kept"
+            "identity-check/kept"
         } else {
             "identity-check"
         };
@@ -260,6 +259,8 @@ impl ReviewView {
         .accessibility_label(format!("Name… {label}"));
 
         div()
+            .id(id("row"))
+            .when(kept, |el| el.role(Role::ListItem))
             .flex()
             .flex_col()
             .gap_1()
@@ -267,16 +268,16 @@ impl ReviewView {
             .child(text_line(
                 id("reason"),
                 Role::Label,
-                similarity_reason(check.recordings_below_floor, check.reference_recordings),
+                identity_similarity_reason(
+                    check.recordings_below_floor,
+                    check.reference_recordings,
+                ),
             ))
             .children(check.closer_person.as_ref().map(|closer| {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    format!(
-                        "Sounds closer to {} · voice {:.2}.",
-                        closer.person_name, closer.score
-                    ),
+                    closer_person_reason(&closer.person_name, closer.score),
                 )
             }))
             .child(
@@ -299,7 +300,7 @@ impl ReviewView {
                     }))
                     .children(check.closer_person.as_ref().map(|closer| {
                         let decision = decision.clone();
-                        let namespace = namespace.clone();
+                        let fence = fence.clone();
                         let label = label.clone();
                         let target_id = closer.person_id.as_str().to_owned();
                         let target_name = closer.person_name.clone();
@@ -309,13 +310,14 @@ impl ReviewView {
                             format!("Change to {target_name}"),
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.rename_identity_check(
                                     decision.clone(),
-                                    namespace.clone(),
+                                    fence.clone(),
                                     label.clone(),
                                     target_id.clone(),
                                     target_name.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -326,7 +328,7 @@ impl ReviewView {
                     .child(self.check_naming_trigger(&decision, name_trigger, window, cx))
                     .child({
                         let decision = decision.clone();
-                        let namespace = namespace.clone();
+                        let fence = fence.clone();
                         let person_name = person_name.clone();
                         let label = label.clone();
                         let aria = format!("Not {person_name}: remove confirmation for {label}");
@@ -335,12 +337,13 @@ impl ReviewView {
                             format!("Not {person_name}"),
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.unconfirm_identity_check(
                                     decision.clone(),
-                                    namespace.clone(),
+                                    fence.clone(),
                                     person_name.clone(),
                                     label.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -357,12 +360,13 @@ impl ReviewView {
                             "Reopen check",
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.reopen_identification(
                                     person_id.clone(),
                                     Some(meeting_id.clone()),
                                     Some(speaker_id),
                                     label_for_reopen.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -377,10 +381,11 @@ impl ReviewView {
                             "Keep identification",
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.keep_identification(
                                     decision.clone(),
                                     label_for_keep.clone(),
+                                    window,
                                     cx,
                                 );
                             },
@@ -407,34 +412,52 @@ impl ReviewView {
             )
     }
 
-    fn render_sample_outlier(&self, outlier: &SampleOutlier, cx: &Context<Self>) -> Div {
+    fn render_sample_outlier(
+        &self,
+        outlier: &SampleOutlier,
+        kept: bool,
+        cx: &Context<Self>,
+    ) -> impl gpui::IntoElement {
         let enabled = self.saving.is_none() && !self.identity.saving;
         let person = &outlier.person_id;
         let person_id = outlier.person_id.clone();
         let person_name = outlier.person_name.clone();
         let sample_id = outlier.sample_id.clone();
-        let key = format!("identity-check/sample/{person}/{sample_id}");
+        let prefix = if kept {
+            "identity-check/kept-sample"
+        } else {
+            "identity-check/sample"
+        };
+        let key = format!("{prefix}/{person}/{sample_id}");
         let id = |part: &str| SharedString::from(format!("{key}/{part}"));
         let label = outlier_sample_label(outlier);
+        let heading_label = if kept {
+            format!("{person_name} · {label}")
+        } else {
+            label.clone()
+        };
         let meeting = outlier.source.meeting_id.clone();
+        let decision = outlier.decision();
         div()
+            .id(id("row"))
+            .when(kept, |el| el.role(Role::ListItem))
             .flex()
             .flex_col()
             .gap_1()
-            .child(text_line(id("label"), Role::Label, label.clone()))
+            .child(text_line(id("label"), Role::Label, heading_label))
             .child(text_line(
                 id("reason"),
                 Role::Label,
-                similarity_reason(outlier.recordings_below_floor, outlier.reference_recordings),
+                identity_similarity_reason(
+                    outlier.recordings_below_floor,
+                    outlier.reference_recordings,
+                ),
             ))
             .children(outlier.closer_person.as_ref().map(|closer| {
                 text_line(
                     id("closer"),
                     Role::Label,
-                    format!(
-                        "Sounds closer to {} · voice {:.2}.",
-                        closer.person_name, closer.score
-                    ),
+                    closer_person_reason(&closer.person_name, closer.score),
                 )
             }))
             .child(
@@ -450,21 +473,64 @@ impl ReviewView {
                     .children(clip_of(person, &outlier.reference_sample).map(|clip| {
                         self.check_sample(id("reference"), "Play comparison voice", clip, cx)
                     }))
+                    .child(if kept {
+                        let reopen_person = person_id.clone();
+                        let reopen_sample = sample_id.clone();
+                        let reopen_label = label.clone();
+                        let aria = format!("Reopen check: {label} ({person_name})");
+                        button(
+                            id("reopen"),
+                            "Reopen check",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, window, cx| {
+                                this.reopen_sample_outlier(
+                                    reopen_person.clone(),
+                                    reopen_sample.clone(),
+                                    reopen_label.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .outline()
+                        .accessibility_label(aria)
+                    } else {
+                        let keep_label = label.clone();
+                        let aria = format!("Keep sample: {label} ({person_name})");
+                        button(
+                            id("keep"),
+                            "Keep sample",
+                            enabled,
+                            cx,
+                            move |this: &mut Self, window, cx| {
+                                this.keep_outlier_sample(
+                                    decision.clone(),
+                                    keep_label.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                        .outline()
+                        .accessibility_label(aria)
+                    })
                     .child({
                         let person_id = person_id.clone();
                         let sample_id = sample_id.clone();
                         let person_name = person_name.clone();
-                        let aria = format!("Remove voice sample for {person_name}");
+                        let aria = format!("Remove sample: {label} ({person_name})");
                         button(
                             id("remove"),
                             "Remove sample",
                             enabled,
                             cx,
-                            move |this: &mut Self, _, cx| {
+                            move |this: &mut Self, window, cx| {
                                 this.remove_outlier_sample(
                                     person_id.clone(),
                                     sample_id.clone(),
                                     person_name.clone(),
+                                    window,
                                     cx,
                                 );
                             },

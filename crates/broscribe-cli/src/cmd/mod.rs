@@ -217,10 +217,14 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(PeopleCmd::KeepIdentification { .. }) => {
                 identity_checks::keep(ctx, read_stdin("people keep-identification")?)
             }
+            Some(PeopleCmd::KeepSample { .. }) => {
+                identity_checks::keep_sample(ctx, read_stdin("people keep-sample")?)
+            }
             Some(PeopleCmd::ReopenIdentification {
                 person,
                 meeting,
                 speaker,
+                sample,
                 all,
                 spec_stdin,
             }) => identity_checks::reopen(
@@ -228,6 +232,7 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
                 person.as_deref(),
                 meeting.as_deref(),
                 speaker.as_deref(),
+                sample.as_deref(),
                 all,
                 spec_stdin,
             ),

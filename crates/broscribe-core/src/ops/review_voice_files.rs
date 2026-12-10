@@ -3,13 +3,18 @@
 //! both its times and the containing directory's modification time before
 //! reusing a parsed value. Mutations read through Library directly.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io::ErrorKind};
 
-use crate::{Library, PersonId, Result, paths, schema::Voiceprints};
+use crate::{
+    Error, Library, PersonId, Result, fsutil, paths,
+    schema::{Voiceprint, Voiceprints},
+};
+
+use super::identity_checks::KEPT_FILE;
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
@@ -50,8 +55,31 @@ struct Entry {
     prints: Arc<Voiceprints>,
 }
 
-const MAX_CACHED_PROFILES: usize = 128;
+struct KeptEntry {
+    path: PathBuf,
+    stamp: Stamp,
+    kept: Arc<BTreeMap<String, String>>,
+}
+
+pub(super) struct CachedIdentityProfile {
+    pub samples: Vec<(Voiceprint, Vec<f32>)>,
+    /// Indices into `samples` whose own independent-recording median scored
+    /// strictly below the cached `similarity_floor`.
+    pub low_self_samples: Vec<usize>,
+}
+
+struct IdentityProfileEntry {
+    path: PathBuf,
+    model: String,
+    below_bits: u32,
+    stamp: Stamp,
+    profile: Arc<CachedIdentityProfile>,
+}
+
+const MAX_CACHED_PROFILES: usize = 512;
 static CACHE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+static KEPT_CACHE: Mutex<VecDeque<KeptEntry>> = Mutex::new(VecDeque::new());
+static IDENTITY_PROFILE_CACHE: Mutex<VecDeque<IdentityProfileEntry>> = Mutex::new(VecDeque::new());
 
 pub(super) fn read(lib: &Library, person: &PersonId) -> Result<Arc<Voiceprints>> {
     let path = lib.person_dir(person).join(paths::VOICEPRINTS_JSON);
@@ -86,6 +114,108 @@ pub(super) fn read(lib: &Library, person: &PersonId) -> Result<Arc<Voiceprints>>
         });
     }
     Ok(prints)
+}
+
+pub(super) fn read_kept(lib: &Library, person: &PersonId) -> Result<Arc<BTreeMap<String, String>>> {
+    let path = lib.person_dir(person).join(KEPT_FILE);
+    let metadata = fs::metadata(&path);
+    let stamp = metadata
+        .as_ref()
+        .ok()
+        .and_then(|metadata| Stamp::from_metadata(&path, metadata));
+    let mut cache = KEPT_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(position) = cache.iter().position(|entry| entry.path == path) {
+        let entry = cache
+            .remove(position)
+            .expect("position came from this cache");
+        if stamp.as_ref() == Some(&entry.stamp) {
+            let kept = Arc::clone(&entry.kept);
+            cache.push_back(entry);
+            return Ok(kept);
+        }
+    }
+    if metadata.is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Ok(Arc::new(BTreeMap::new()));
+    }
+    let kept: BTreeMap<String, String> = match fsutil::read_json(&path) {
+        Ok(kept) => kept,
+        Err(Error::NotFound(_)) => return Ok(Arc::new(BTreeMap::new())),
+        Err(error) => return Err(error),
+    };
+    let kept = Arc::new(kept);
+    if let Some(stamp) = stamp.filter(|stamp| Some(stamp) == Stamp::of(&path).as_ref()) {
+        if cache.len() == MAX_CACHED_PROFILES {
+            cache.pop_front();
+        }
+        cache.push_back(KeptEntry {
+            path,
+            stamp,
+            kept: Arc::clone(&kept),
+        });
+    }
+    Ok(kept)
+}
+
+pub(super) fn read_identity_profile(
+    lib: &Library,
+    person: &PersonId,
+    model: &str,
+    below: f32,
+    build: impl FnOnce(&Voiceprints) -> Result<CachedIdentityProfile>,
+) -> Result<Arc<CachedIdentityProfile>> {
+    let path = lib.person_dir(person).join(paths::VOICEPRINTS_JSON);
+    let below_bits = below.to_bits();
+    let metadata = fs::metadata(&path);
+    let stamp = metadata
+        .as_ref()
+        .ok()
+        .and_then(|metadata| Stamp::from_metadata(&path, metadata));
+    {
+        let mut cache = IDENTITY_PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(position) = cache.iter().position(|entry| {
+            entry.path == path && entry.model == model && entry.below_bits == below_bits
+        }) {
+            let entry = cache
+                .remove(position)
+                .expect("position came from this cache");
+            if stamp.as_ref() == Some(&entry.stamp) {
+                let profile = Arc::clone(&entry.profile);
+                cache.push_back(entry);
+                return Ok(profile);
+            }
+        }
+    }
+    if metadata.is_err_and(|error| error.kind() == ErrorKind::NotFound) {
+        return Ok(Arc::new(CachedIdentityProfile {
+            samples: Vec::new(),
+            low_self_samples: Vec::new(),
+        }));
+    }
+    let prints = read(lib, person)?;
+    let profile = Arc::new(build(&prints)?);
+    if let Some(stamp) = stamp.filter(|stamp| Some(stamp) == Stamp::of(&path).as_ref()) {
+        let mut cache = IDENTITY_PROFILE_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(position) = cache.iter().position(|entry| {
+            entry.path == path && entry.model == model && entry.below_bits == below_bits
+        }) {
+            cache.remove(position);
+        }
+        if cache.len() == MAX_CACHED_PROFILES {
+            cache.pop_front();
+        }
+        cache.push_back(IdentityProfileEntry {
+            path,
+            model: model.to_owned(),
+            below_bits,
+            stamp,
+            profile: Arc::clone(&profile),
+        });
+    }
+    Ok(profile)
 }
 
 #[cfg(test)]
@@ -132,5 +262,53 @@ mod tests {
         assert_eq!(*read(&lib, &person).unwrap(), prints);
         fs::remove_file(path).unwrap();
         assert!(read(&lib, &person).unwrap().embeddings.is_empty());
+    }
+
+    #[test]
+    fn kept_and_identity_profile_caches_reuse_and_invalidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open(tmp.path()).unwrap();
+        let person = PersonId::parse("p-001235").unwrap();
+        let prints = Voiceprints::empty(person.clone());
+        lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
+        let kept_path = lib.person_dir(&person).join(KEPT_FILE);
+        assert!(read_kept(&lib, &person).unwrap().is_empty());
+        let mut map = BTreeMap::new();
+        map.insert("m-000001/S1/synthetic-model".into(), "rev1".into());
+        fsutil::write_json_atomic(&kept_path, &map).unwrap();
+        let first_kept = read_kept(&lib, &person).unwrap();
+        let second_kept = read_kept(&lib, &person).unwrap();
+        assert_eq!(*first_kept, map);
+        if Stamp::of(&kept_path).is_some() {
+            assert!(Arc::ptr_eq(&first_kept, &second_kept));
+        }
+        map.insert("sample/vp-1/synthetic-model".into(), "rev2".into());
+        fsutil::write_json_atomic(&kept_path, &map).unwrap();
+        assert_eq!(*read_kept(&lib, &person).unwrap(), map);
+        fs::remove_file(&kept_path).unwrap();
+        assert!(read_kept(&lib, &person).unwrap().is_empty());
+
+        let vp_path = lib.person_dir(&person).join(paths::VOICEPRINTS_JSON);
+        let mut builds = 0usize;
+        let p1 = read_identity_profile(&lib, &person, "synthetic-model", 0.35, |_| {
+            builds += 1;
+            Ok(CachedIdentityProfile {
+                samples: Vec::new(),
+                low_self_samples: Vec::new(),
+            })
+        })
+        .unwrap();
+        let p2 = read_identity_profile(&lib, &person, "synthetic-model", 0.35, |_| {
+            builds += 1;
+            Ok(CachedIdentityProfile {
+                samples: Vec::new(),
+                low_self_samples: Vec::new(),
+            })
+        })
+        .unwrap();
+        if Stamp::of(&vp_path).is_some() {
+            assert_eq!(builds, 1);
+            assert!(Arc::ptr_eq(&p1, &p2));
+        }
     }
 }
