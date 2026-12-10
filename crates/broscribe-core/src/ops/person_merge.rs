@@ -101,7 +101,7 @@ pub fn preview_person_merge(
     let read_profile = |id: &PersonId| -> Result<_> {
         let (person, notes) = lib.load_person_with_notes(id)?;
         let prints = lib.load_voiceprints(id)?;
-        let sample = super::reference_sample(&prints, id, model);
+        let sample = super::reference_sample(&prints, id, Some(model));
         let meetings: BTreeSet<_> = index
             .person_meeting_candidates(id)?
             .into_iter()

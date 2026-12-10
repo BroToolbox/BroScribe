@@ -615,18 +615,21 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
     }
 }
 
-/// The sample that lets someone hear `person`'s known voice for `model`: a
-/// replayable one ([`clip_of`]), a confirmed one first. `None` when no stored
-/// sample of that model can be played back.
+/// The sample that lets someone hear `person`'s known voice (of `model`, or
+/// of any model when `None`): a replayable one ([`clip_of`]), a confirmed one
+/// first. `None` when no such stored sample can be played back.
 pub fn reference_sample(
     prints: &schema::Voiceprints,
     person: &PersonId,
-    model: &str,
+    model: Option<&str>,
 ) -> Option<VoiceprintSource> {
     prints
         .embeddings
         .iter()
-        .filter(|print| print.model == model && clip_of(person, &print.source).is_some())
+        .filter(|print| {
+            model.is_none_or(|model| print.model == model)
+                && clip_of(person, &print.source).is_some()
+        })
         .max_by_key(|print| print.strength == schema::Strength::Confirmed)
         .map(|print| print.source.clone())
 }

@@ -945,6 +945,39 @@ pub struct MeetingData {
     /// The names given during the recording that were not applied and wait
     /// for the user's review ([`live_review_items`]), in decision order.
     pub live_review: Vec<LiveReviewItem>,
+    /// A stored sample of the known voice ([`ops::reference_sample`]) of
+    /// each person a shown speaker's proposal or identity conflict names,
+    /// so the meeting's voice can be compared with theirs. A person without
+    /// a replayable sample has no entry.
+    pub reference_voices: BTreeMap<PersonId, ops::Clip>,
+}
+
+/// [`MeetingData::reference_voices`]: one voiceprint read per person named
+/// by a shown speaker's proposal or identity conflict.
+fn reference_voices(
+    lib: &Library,
+    meeting: &Meeting,
+    rows: &[SpeakerRow],
+) -> BTreeMap<PersonId, ops::Clip> {
+    let mut people = std::collections::BTreeSet::new();
+    for row in rows {
+        people.extend(row.proposal.as_ref().map(|p| &p.person_id));
+        if let Some(conflict) = meeting
+            .speaker(row.id)
+            .and_then(|s| s.identity_conflict.as_ref())
+        {
+            people.extend(conflict.candidate.iter());
+            people.extend(conflict.lines.iter().map(|line| &line.person_id));
+        }
+    }
+    people
+        .into_iter()
+        .filter_map(|person| {
+            let prints = lib.load_voiceprints(person).ok()?;
+            let sample = ops::reference_sample(&prints, person, None)?;
+            Some((person.clone(), ops::clip_of(person, &sample)?))
+        })
+        .collect()
 }
 
 /// What the recording's retention plan says (the removal plan `retention
@@ -1071,7 +1104,7 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
         .collect();
     let finished = meeting.processing.status == ProcessingStatus::Done;
     let playable = matches!(audio, AudioSource::Available { .. });
-    let (speakers_without_evidence, speakers) = speaker_rows(&meeting, &people)
+    let (speakers_without_evidence, speakers): (Vec<_>, Vec<_>) = speaker_rows(&meeting, &people)
         .into_iter()
         .partition(|row| {
             finished
@@ -1080,7 +1113,9 @@ pub fn load_meeting_data(lib: &Library, id: &MeetingId, cache_dir: &Path) -> Res
                 && row.transcript_segment.is_none()
                 && (!playable || row.samples.is_empty())
         });
+    let reference_voices = reference_voices(lib, &meeting, &speakers);
     Ok(MeetingData {
+        reference_voices,
         library_tags,
         app_name: meeting.app.clone(),
         missing_folder,
