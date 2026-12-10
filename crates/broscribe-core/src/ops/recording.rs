@@ -635,11 +635,18 @@ pub fn reference_sample(
 }
 
 /// A currently available confirmed clip of the person's known voice,
-/// skipping samples from `exclude_meetings`. Plays one contributing range,
-/// capped to [`super::MAX_SAMPLE_S`]. A meeting sample without ranges plays
-/// its speaker's longest segment inside the stored span, or is skipped when
-/// its meeting can't confirm one. Reads the library and audio paths on disk,
-/// so call on a background executor.
+/// skipping samples from `exclude_meetings`.
+///
+/// The rule: a known-voice clip contains only the person's own audio, from
+/// one contributing stretch, as long as the stored sample allows (capped to
+/// [`super::MAX_SAMPLE_S`]). A sample with ranges or an enrollment plays its
+/// longest range. A meeting sample without ranges (a confirmation run, or an
+/// older envelope from the first turn to the last) plays its speaker's
+/// longest run inside the stored span while its speaker is still that of
+/// the meeting's analysis; one whose speaker a reanalysis cleared plays its
+/// span only when no other speaker talks in it. Any other sample is skipped.
+/// Reads the library and audio paths on disk, so call on a background
+/// executor.
 pub fn reference_clip(
     lib: &Library,
     cache_dir: &Path,
@@ -648,55 +655,66 @@ pub fn reference_clip(
 ) -> Option<Clip> {
     let prints = lib.load_voiceprints(person).ok()?;
     let mut unavailable = HashSet::new();
-    prints
-        .embeddings
-        .iter()
-        .rev()
-        .filter(|print| {
-            print.strength == schema::Strength::Confirmed
-                && print
-                    .source
-                    .meeting_id
-                    .as_ref()
-                    .is_none_or(|id| !exclude_meetings.contains(id))
-        })
-        .filter_map(|print| {
-            let clip = clip_of(person, &print.source)?;
-            let src = &print.source;
-            let (start_s, end_s) = match (&src.meeting_id, src.speaker_id) {
-                // An older meeting sample without ranges may span the
-                // speaker's first turn to the last, other voices included.
-                (Some(meeting_id), Some(speaker)) if src.ranges.is_empty() => {
-                    let meeting = lib.load_meeting(meeting_id).ok()?;
-                    if meeting.speaker_namespace != src.speaker_namespace {
-                        return None;
-                    }
-                    longest(
-                        super::speaker_segments(&meeting, speaker)
-                            .map(|(a, b)| (a.max(src.start), b.min(src.end))),
-                    )?
-                }
-                _ => (clip.start_s, clip.end_s),
-            };
-            Some(Clip {
-                start_s,
-                end_s: end_s.min(start_s + super::MAX_SAMPLE_S),
-                ..clip
-            })
-        })
-        .find(|clip| {
-            if unavailable.contains(&clip.source) {
-                return false;
-            }
-            if matches!(
-                locate_clip(lib, cache_dir, &clip.source),
-                Ok(ClipFiles::Found { .. })
-            ) {
-                return true;
-            }
-            unavailable.insert(clip.source.clone());
-            false
-        })
+    for print in prints.embeddings.iter().rev().filter(|print| {
+        print.strength == schema::Strength::Confirmed
+            && print
+                .source
+                .meeting_id
+                .as_ref()
+                .is_none_or(|id| !exclude_meetings.contains(id))
+    }) {
+        let Some(clip) = clip_of(person, &print.source) else {
+            continue;
+        };
+        // Availability first: a deleted recording costs one read, not one
+        // meeting read per sample.
+        if unavailable.contains(&clip.source) {
+            continue;
+        }
+        if !matches!(
+            locate_clip(lib, cache_dir, &clip.source),
+            Ok(ClipFiles::Found { .. })
+        ) {
+            unavailable.insert(clip.source);
+            continue;
+        }
+        let Some((start_s, end_s)) = own_stretch(lib, &print.source, &clip) else {
+            continue;
+        };
+        return Some(Clip {
+            start_s,
+            end_s: end_s.min(start_s + super::MAX_SAMPLE_S),
+            ..clip
+        });
+    }
+    None
+}
+
+/// The stretch of `clip` that holds only its person's audio (see
+/// [`reference_clip`]), or `None` when the meeting can't confirm one.
+fn own_stretch(lib: &Library, src: &VoiceprintSource, clip: &Clip) -> Option<(f64, f64)> {
+    let Some(meeting_id) = src.meeting_id.as_ref().filter(|_| {
+        src.ranges.is_empty()
+            && !matches!(src.kind, VoiceprintKind::Hint | VoiceprintKind::Enrollment)
+    }) else {
+        return Some((clip.start_s, clip.end_s));
+    };
+    let meeting = lib.load_meeting(meeting_id).ok()?;
+    match src.speaker_id {
+        // A run ends at another speaker's line, so an older envelope across
+        // other voices still yields only this speaker's audio.
+        Some(speaker) if meeting.speaker_namespace == src.speaker_namespace => longest(
+            super::speaker_runs(&meeting, speaker)
+                .into_iter()
+                .map(|(a, b)| (a.max(src.start), b.min(src.end))),
+        ),
+        Some(_) => None,
+        None => meeting
+            .speakers
+            .iter()
+            .any(|s| super::legacy_ranges_of_speaker(src, &meeting, s.id))
+            .then_some((clip.start_s, clip.end_s)),
+    }
 }
 
 fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> {

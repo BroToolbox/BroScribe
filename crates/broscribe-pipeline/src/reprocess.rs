@@ -842,8 +842,7 @@ fn reprocess_published(
             // old speakers merge into it; else a shown old speaker follows its
             // group's mapping; ambiguous or vanished → cleared.
             let sample_speaker = |s: SpeakerId| successor(&plan.raw_links, &plan.eff_map, &old, s);
-            let published: Vec<_> = old.speakers.iter().map(|s| s.id).collect();
-            ops::migrate_sample_speakers(tx, &mut cur, &published, sample_speaker)?;
+            ops::migrate_sample_speakers(tx, &mut cur, &old, sample_speaker)?;
             let after = meeting_window_revision(&cur);
             let (changed, stale) = mark_stale(&mut cur, &before, &after);
             // Identity resolution below; groups come last.

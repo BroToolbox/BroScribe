@@ -1766,8 +1766,7 @@ fn carry_review(
     meeting
         .speaker_namespace
         .clone_from(&earlier.speaker_namespace);
-    let published: Vec<_> = earlier.speakers.iter().map(|s| s.id).collect();
-    ops::migrate_sample_speakers(tx, meeting, &published, |old| {
+    ops::migrate_sample_speakers(tx, meeting, earlier, |old| {
         let mut new = carried.iter().filter(|(o, _)| *o == old).map(|l| l.1);
         new.next().filter(|_| new.next().is_none())
     })?;
