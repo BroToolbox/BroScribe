@@ -126,6 +126,8 @@ jobs:
       - name: Check shared Cargo registry cache (main push only)
         id: registry-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
         uses: actions/cache/restore@v6
         with:
           path: .ci-cargo-registry
@@ -137,6 +139,7 @@ jobs:
         id: populate-registry-cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           reg_home="$RUNNER_TEMP/cargo-registry-home"
@@ -155,6 +158,7 @@ jobs:
       - name: Save shared Cargo registry cache (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true' && steps.populate-registry-cache.outcome == 'success'
         continue-on-error: true
+        timeout-minutes: 3
         uses: actions/cache/save@v6
         with:
           path: .ci-cargo-registry
