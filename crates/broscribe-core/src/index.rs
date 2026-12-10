@@ -606,15 +606,8 @@ impl Index {
         if !review_upgrade_pending(&conn)? {
             return Ok(());
         }
-        let needs_backfill = schema::stored_version(&conn)?
-            != Some(schema::STORED_VOICE_TALLY_VERSION)
-            || schema::rebuild_required(&conn)?;
         drop(conn);
-        if needs_backfill {
-            Self::rebuild_from_files(tx, true)?;
-        } else {
-            Self::open(tx.root())?;
-        }
+        Self::rebuild_from_files(tx, true)?;
         Ok(())
     }
 

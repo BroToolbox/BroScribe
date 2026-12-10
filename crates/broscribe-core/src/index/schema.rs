@@ -10,8 +10,10 @@ use crate::{Error, Result};
 /// Version of the SQL layout below; a mismatch requires `index rebuild`,
 /// except the versions [`is_migratable`] accepts, which [`migrate`]
 /// upgrades in place.
-pub const INDEX_SCHEMA_VERSION: u32 = 12;
+pub const INDEX_SCHEMA_VERSION: u32 = 13;
 pub(super) const PRECISE_START_VERSION: u32 = 12;
+/// The first layout with Review placement evidence that accounts for visible conflicts.
+pub(super) const REVIEW_EVIDENCE_VERSION: u32 = 13;
 /// The last layout that stored a meeting's blanket unnamed voice tally.
 pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
 
@@ -469,9 +471,7 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              ALTER TABLE speakers ADD COLUMN review_evidence TEXT;
              ALTER TABLE speakers ADD COLUMN check_evidence TEXT;",
         )?;
-        mark_review_rebuild_required(conn)?;
     } else if from == STORED_VOICE_TALLY_VERSION {
-        // The v10 Review evidence already supports the live placement rule.
         conn.execute_batch("ALTER TABLE meetings DROP COLUMN unnamed_voice_count;")?;
     }
     if from < PRECISE_START_VERSION {
@@ -483,6 +483,9 @@ pub(super) fn migrate(conn: &Connection, from: u32) -> rusqlite::Result<()> {
              UPDATE meetings SET started_unix = meeting_start_key(started_at);
              CREATE INDEX meetings_started ON meetings(started_unix);",
         )?;
+    }
+    if from < REVIEW_EVIDENCE_VERSION {
+        mark_review_rebuild_required(conn)?;
     }
     conn.execute(
         "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",

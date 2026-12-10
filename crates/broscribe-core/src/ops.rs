@@ -308,7 +308,7 @@ pub struct ReviewEntry {
     pub sample_text_error: Option<String>,
     /// Unresolved quality work, not recognized speech or a completed identity.
     /// Requires a completed canonical meeting and a still-pending speaker
-    /// with neither a transcript segment nor a playable diarized sample.
+    /// with no transcript segment, playable diarized sample or visible conflict.
     pub without_transcript: bool,
     pub too_short: bool,
     /// Canonical speaker namespace and grouping as classified for bulk dismissal.
@@ -1946,8 +1946,6 @@ pub(crate) struct ReviewEvidence {
     clean_sample: bool,
     without_transcript: bool,
     short_eligible: bool,
-    #[serde(default)]
-    short_eligibility_shown: bool,
 }
 
 impl ReviewEvidence {
@@ -1961,10 +1959,10 @@ impl ReviewEvidence {
             without_transcript: meeting.processing.status == ProcessingStatus::Done
                 && meeting.speaker(id).is_some_and(|speaker| {
                     matches!(speaker.assignment, Assignment::None | Assignment::Suggested)
+                        && visible_identity_conflict(meeting, speaker).is_none()
                 })
                 && !has_segment,
             short_eligible: review_short_eligible(meeting, id),
-            short_eligibility_shown: true,
         }
     }
 
@@ -2075,18 +2073,9 @@ fn indexed_review_queue(
     let mut audio_presence = HashMap::new();
     for row in index.indexed_review_candidates()? {
         let item = row.item;
-        let legacy_short = !row.evidence.short_eligibility_shown
-            && !row.evidence.short_eligible
-            && !row.evidence.dismissed
-            && (row.evidence.has_segment || row.evidence.clean_sample)
-            && item.assignment == Assignment::None
-            && item.person_id.is_none()
-            && item.suggested_person_id.is_none()
-            && (0.0..min).contains(&item.talk_s);
-        let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) || legacy_short {
+        let (placement, evidence, talk_s) = if pending.contains(&item.meeting_id) {
             // The repair journal identifies the few candidates whose file
-            // can be newer than this snapshot. Older evidence may also
-            // disqualify a brief voice based on a hidden member's conflict.
+            // can be newer than this snapshot.
             let current = files.find(&item.meeting_id).ok();
             let placement = review_placement(
                 current.map(|(dir, meeting)| (dir.as_path(), meeting)),

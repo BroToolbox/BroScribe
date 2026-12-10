@@ -240,12 +240,18 @@ fn restore(lib: &Library, n: u32) -> Result<DismissOutcome> {
     })
 }
 
-#[test]
-fn identity_conflict_dismissal_stays_hidden_until_restored() {
-    let mut m = meeting(MA, 10, vec![spk(1, None)]);
+fn rejected_voice_without_evidence() -> Meeting {
+    let mut m = meeting(MA, 10, vec![brief(1, 0.9, None)]);
+    m.segments.clear();
     m.speakers[0].rejected_person_ids.push(pid(ANA));
     m.speakers[0].identity_conflict =
         UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
+    m
+}
+
+#[test]
+fn identity_conflict_dismissal_stays_hidden_until_restored() {
+    let mut m = rejected_voice_without_evidence();
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Rina Example"), vec![])],
         vec![],
@@ -259,6 +265,15 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
     })
     .unwrap();
 
+    let config = Config::default();
+    let work = review_work(&lib, &config).unwrap();
+    let queue = &work.queue;
+    assert_eq!(queue.entries.len(), 1);
+    assert!(queue.entries[0].identity_conflict.is_some());
+    assert!(queue.entries[0].is_actionable());
+    assert_eq!(work.decision_count(), 1);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+
     dismiss(&lib, 1).unwrap();
     let mut dismissed = lib.load_meeting(&mid(MA)).unwrap();
     let notes_after_dismissal = dismissed.review_notes.clone();
@@ -266,7 +281,10 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
         dismissed.speakers[0].identity_conflict,
         m.speakers[0].identity_conflict
     );
-    assert!(pending(&lib).is_empty());
+    let work = review_work(&lib, &config).unwrap();
+    assert!(work.queue.entries.is_empty());
+    assert_eq!(work.decision_count(), 0);
+    assert_eq!(review_count(&lib, &config).unwrap(), 0);
     refresh_identity_conflict_notes(&lib, &mut dismissed).unwrap();
     assert!(dismissed.review_notes.is_empty());
     assert_eq!(notes_after_dismissal, dismissed.review_notes);
@@ -275,8 +293,35 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
     let mut restored = lib.load_meeting(&mid(MA)).unwrap();
     assert_eq!(restored.review_notes, m.review_notes);
     assert_eq!(pending(&lib), vec![sid(1)]);
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
     refresh_identity_conflict_notes(&lib, &mut restored).unwrap();
     assert_eq!(restored.review_notes, m.review_notes);
+}
+
+#[test]
+fn identity_conflict_is_counted_before_and_after_review_evidence_backfill() {
+    let (_tmp, lib) = setup(Vec::new(), vec![rejected_voice_without_evidence()]);
+    rusqlite::Connection::open(Index::path(lib.root()))
+        .unwrap()
+        .execute_batch(
+            "UPDATE meta SET value = '12' WHERE key = 'schema_version';
+             UPDATE speakers SET review_evidence =
+                 json_set(review_evidence, '$[0].without_transcript', json('true'));",
+        )
+        .unwrap();
+
+    let config = Config::default();
+    assert!(Index::review_upgrade_pending(lib.root()).unwrap());
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
+    assert!(
+        !Index::open_unmigrated(lib.root())
+            .unwrap()
+            .review_evidence_ready()
+            .unwrap()
+    );
+    Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
+    assert!(!Index::review_upgrade_pending(lib.root()).unwrap());
+    assert_eq!(review_count(&lib, &config).unwrap(), 1);
 }
 
 #[test]
@@ -300,13 +345,13 @@ fn identity_conflict_hidden_member_does_not_make_a_short_voice_actionable() {
     // Older indexes marked this group ineligible because of the member's conflict.
     rusqlite::Connection::open(Index::path(lib.root()))
         .unwrap()
-        .execute(
-            "UPDATE speakers SET review_evidence =
-                json_set(json_remove(review_evidence, '$[0].short_eligibility_shown'),
-                         '$[0].short_eligible', json('false'))",
-            [],
+        .execute_batch(
+            "UPDATE meta SET value = '12' WHERE key = 'schema_version';
+             UPDATE speakers SET review_evidence =
+                 json_set(review_evidence, '$[0].short_eligible', json('false'));",
         )
         .unwrap();
+    Index::try_upgrade_review_evidence(&lib, || Ok(())).unwrap();
     assert_eq!(review_count(&lib, &config).unwrap(), 0);
 }
 
