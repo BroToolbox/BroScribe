@@ -1372,7 +1372,7 @@ impl ReviewView {
             return;
         };
         let key = playback_key(&row_key);
-        if self.playback.is_playing(&key) {
+        if self.playback.is_playing(&key) || self.playback.is_pending(&key) {
             self.playback.stop(&self.state, cx);
             cx.notify();
             return;
@@ -2949,6 +2949,32 @@ mod tests {
             player_position(&app, cx),
             PlayerState::Playing { position_s: 10.0 }
         );
+    }
+
+    #[gpui::test]
+    fn a_second_press_on_a_loading_sample_stops_it(cx: &mut TestAppContext) {
+        let (window, app, _lib, _s, _dir) = open_review_with(cx, with_audio);
+        app.update(cx, |st, _| {
+            st.set_player(Box::new(broscribe_platform::fakes::FakeAudioPlayer::new(
+                60.0,
+            )))
+        });
+        window
+            .update(cx, |view, _, cx| {
+                view.play_selected(cx);
+                assert!(
+                    view.playback
+                        .is_pending(&playback_key(&view.rows()[0].key()))
+                );
+                view.play_selected(cx);
+                assert!(view.playback.active().is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!matches!(
+            player_position(&app, cx),
+            PlayerState::Playing { .. }
+        ));
     }
 
     #[gpui::test]

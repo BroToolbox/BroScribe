@@ -277,7 +277,7 @@ impl MeetingView {
                     move |this: &mut Self, forward, _, cx| this.step_sample(speaker, forward, cx),
                 ),
             );
-            listen.push(play.accessibility_label(if self.samples.is_playing(&key) {
+            listen.push(play.accessibility_label(if self.sample_playing(speaker) {
                 format!("Stop: {voice} sample from this meeting")
             } else {
                 format!("Play sample: listen to {voice} from this meeting")
@@ -311,9 +311,10 @@ impl MeetingView {
         let line = line
             .map(|(segment, span)| (segment, span.start))
             .or_else(|| {
-                if !conflict.lines.is_empty() {
-                    return None;
-                }
+                let line = conflict.lines.first()?;
+                Some((line.segment_id, line.start))
+            })
+            .or_else(|| {
                 let segment = row.transcript_segment?;
                 let line = data
                     .meeting
@@ -348,23 +349,30 @@ impl MeetingView {
                 .children(listen)
         });
         let names = identity_conflict_names(conflict, &data.people);
-        let mut compare = conflict
-            .people()
-            .enumerate()
-            .filter_map(|(ix, person)| {
-                self.reference_voice_button(
-                    ("voice-review-reference", ix),
-                    data,
-                    person,
-                    &names[person],
-                    cx,
-                )
-            })
-            .peekable();
-        let compare = compare
-            .peek()
-            .is_some()
-            .then(|| div().flex().flex_wrap().gap_2().children(compare));
+        let (mut compare, mut no_reference) = (Vec::new(), Vec::new());
+        for (ix, person) in conflict.people().enumerate() {
+            let name = &names[person];
+            match self.reference_voice_button(
+                ("voice-review-reference", ix),
+                data,
+                person,
+                name,
+                cx,
+            ) {
+                Some(play) => compare.push(play),
+                None => no_reference.push(
+                    text_line(
+                        ("voice-review-no-reference", ix),
+                        Role::Label,
+                        format!("No saved voice of {name} from other meetings."),
+                    )
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+                ),
+            }
+        }
+        let compare =
+            (!compare.is_empty()).then(|| div().flex().flex_wrap().gap_2().children(compare));
         let mut decisions =
             div()
                 .flex()
@@ -452,6 +460,7 @@ impl MeetingView {
             .children(line_status)
             .children(sample_line)
             .children(compare)
+            .children(no_reference)
             .children(self.reference_voice_status(
                 ("voice-review-reference-status", id),
                 conflict.people(),
