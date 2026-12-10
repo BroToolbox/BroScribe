@@ -36,8 +36,10 @@ pub(super) fn dismiss(
 ) -> Result<()> {
     let lib = ctx.library_existing(&ctx.config()?)?;
     let queue = Queue::open_existing(lib.root())?.ok_or_else(|| Error::NotFound("job".into()))?;
-    let outcome =
-        lib.write(|tx| queue.dismiss_failed(tx, job, attempt, ctx.deps.process.as_ref()))?;
+    let outcome = lib.write_checked(
+        || ctx.check_request_cancelled(),
+        |tx| queue.dismiss_failed(tx, job, attempt, ctx.deps.process.as_ref()),
+    )?;
     ctx.emit(to_value(&outcome)?, |out| {
         if outcome.changed {
             writeln!(out, "Dismissed {} from Activity.", outcome.job_id)

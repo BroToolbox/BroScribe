@@ -290,9 +290,17 @@ pub fn final_save_recovery(error: Option<&str>) -> Option<(&'static str, &'stati
     Some((prefix, instruction))
 }
 
+fn unwrap_stored_error(error: &str) -> &str {
+    let trimmed = error.trim();
+    trimmed
+        .strip_prefix("loading the models failed: ")
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
 /// Whether a job's stored error indicates a missing model.
 pub fn error_needs_model(error: Option<&str>) -> bool {
-    let Some(error) = error.map(str::trim) else {
+    let Some(error) = error.map(unwrap_stored_error) else {
         return false;
     };
     error.starts_with("model missing:") || error == "model_missing"
@@ -304,7 +312,7 @@ pub fn failed_job_cause(kind: &str, error: Option<&str>) -> Option<&'static str>
     const RECORDING_REFERENCE_UNMATCHED: &str =
         "Restore the older recording job's original meeting reference, then try saving again.";
 
-    let error = error?.trim();
+    let error = unwrap_stored_error(error?);
     if error.is_empty() {
         return None;
     }
@@ -1321,6 +1329,7 @@ fn queue_activity(
             && !held
             && job.kind == RECORD_FINAL_KIND
             && state == ActivityState::Failed
+            && !meeting.is_some_and(|m| m.processing.status == ProcessingStatus::Done)
             && session_info.as_ref().is_some_and(|info| info.discardable)
             && let Some(session) = session_id.as_deref()
         {
@@ -2292,6 +2301,49 @@ mod tests {
                 ][..]
             ),
             "published discard action must not pre-fill --yes"
+        );
+
+        // Once the meeting is already published (ProcessingStatus::Done),
+        // Discard must not be offered even if the stopped lookup still reports discardable.
+        let meeting_id = MeetingId::parse("m-123abc").unwrap();
+        let mut published = Meeting::new(meeting_id.clone(), Source::Recording, now());
+        published.title = Some("Synthetic sprint review".into());
+        published.processing.status = ProcessingStatus::Done;
+        lib.write(|tx| {
+            tx.create_meeting_dir(&published)?;
+            tx.save_meeting(&published)
+        })
+        .unwrap();
+        std::fs::write(
+            queue.job_dir(&job).join(RECORD_MEETING_ID_FILE),
+            meeting_id.as_str(),
+        )
+        .unwrap();
+        let snap_done = snapshot_with_recording_sessions(&lib, &probe, now(), |_| {
+            RecordingSessionLookup::Stopped(RecordingSessionState {
+                retryable: true,
+                discardable: true,
+                title: Some("Synthetic sprint review".into()),
+                issue_code: None,
+                issue_corrupt: false,
+                frozen_journal_folder: None,
+            })
+        })
+        .unwrap();
+        let done_verbs: Vec<_> = snap_done.items[0].actions.iter().map(|a| a.verb).collect();
+        assert!(!done_verbs.contains(&ActivityVerb::Discard));
+        assert!(done_verbs.contains(&ActivityVerb::Open));
+
+        // Wrapped worker model-loading errors still flag needs_model and map cleanly.
+        assert!(error_needs_model(Some(
+            "loading the models failed: model missing: parakeet-tdt"
+        )));
+        assert_eq!(
+            failed_job_cause(
+                IMPORT_KIND,
+                Some("loading the models failed: model missing: /synthetic/private/model")
+            ),
+            Some("A model it needs isn't installed.")
         );
     }
 

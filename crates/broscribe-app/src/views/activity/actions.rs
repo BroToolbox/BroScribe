@@ -640,6 +640,10 @@ fn discard_recording_feedback(value: &serde_json::Value) -> (kit::StatusKind, St
                 .unwrap_or(broscribe_core::cleanup::LEGACY_AUDIO_LEFT_MESSAGE)
                 .into(),
         ),
+        _ if value["cleanup"] == "pending" => (
+            kit::StatusKind::Done,
+            "Recording discarded. Its files are being removed in the background.".into(),
+        ),
         _ => (kit::StatusKind::Done, "Recording discarded.".into()),
     }
 }

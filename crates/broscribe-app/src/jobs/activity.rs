@@ -518,7 +518,12 @@ impl ActivityFeed {
                             .retain(|id, _| !feed.queue.iter().any(|item| item.id == *id));
                         feed.suppressed_failures
                             .extend(snapshot.suppressed_failures);
-                        feed.suppressed_import_paths = snapshot.suppressed_import_paths;
+                        for (path, started_at) in snapshot.suppressed_import_paths {
+                            feed.suppressed_import_paths
+                                .entry(path)
+                                .and_modify(|existing| *existing = (*existing).max(started_at))
+                                .or_insert(started_at);
+                        }
                         feed.commands.retain(|id, receipt| {
                             receipt.timeout.is_none()
                                 || feed

@@ -1508,8 +1508,8 @@ transcript failed”, show a path-free cause in `progress.words`, and name their
 target recording (from the agent’s stopped-session title or the session start
 time) when no saved meeting exists yet. Failed `record-provisional` draft jobs
 superseded by a final recording job or a completed meeting for the same session
-are suppressed from Activity and cleaned up when the final recording finishes
-and at daemon startup.
+are suppressed from Activity; drafts superseded by a `Done` final job record
+are also cleaned up when the final recording finishes and at daemon startup.
 Completed and stopped rows are recent for ten minutes while their source still
 holds them. Actions point to existing commands such as the generation-run-fenced
 `queue cancel`, attempt-fenced `queue dismiss` (persisted in `job.json`, leaving

@@ -465,6 +465,10 @@ impl Shared {
                 )
             })
             .unzip();
+        // Load startup_pending before reading stopped / journal_issues so a
+        // concurrent finish_startup() cannot produce an empty inventory paired
+        // with startup_pending: false.
+        let startup_pending = self.startup_pending.load(Ordering::Acquire);
         DaemonState {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -505,7 +509,7 @@ impl Shared {
             index: lock(&self.index).clone(),
             install: lock(&self.install).hold(),
             build: self.cfg.build.clone(),
-            startup_pending: self.startup_pending.load(Ordering::Acquire),
+            startup_pending,
         }
     }
 

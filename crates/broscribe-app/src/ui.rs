@@ -10302,7 +10302,10 @@ mod tests {
             let tree = a11y_tree::draw_and_read(window, cx);
             assert_eq!(
                 tree.read(tree.find("activity-feedback")),
-                ("Status", "Recording discarded.")
+                (
+                    "Status",
+                    "Recording discarded. Its files are being removed in the background."
+                )
             );
         });
 
