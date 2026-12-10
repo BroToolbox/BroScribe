@@ -426,6 +426,7 @@ def upload_r2(
     retries: int = 3,
     retry_delay: float = 2.0,
     timeout: float = 30.0,
+    total_timeout: float = 120.0,
     _endpoint_override: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """Validate `folder` as data and PUT changed/new PNGs to Cloudflare R2.
@@ -443,6 +444,8 @@ def upload_r2(
     clean_public_url = _validate_base_url(public_url, "R2_PUBLIC_URL")
     if not access_key_id or not secret_access_key:
         raise Invalid("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be set")
+    if timeout <= 0 or total_timeout <= 0:
+        raise Invalid("upload timeouts must be positive")
 
     changed, added = changed_and_new(manifest, published)
     selected = set(changed) | set(added)
@@ -457,6 +460,7 @@ def upload_r2(
         host = f"{account_id}.r2.cloudflarestorage.com"
         endpoint = f"https://{host}"
 
+    deadline = time.monotonic() + total_timeout
     opener = urllib.request.build_opener(_NoRedirect())
     for name in to_upload:
         data = _read_limited(folder / name, MAX_IMAGE_BYTES)
@@ -465,6 +469,10 @@ def upload_r2(
         canonical_uri = "/" + urllib.parse.quote(f"{bucket}/{key}", safe="/-_.~")
         url = f"{endpoint}{canonical_uri}"
         for attempt in range(1, retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Invalid(f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline")
+            request_timeout = min(timeout, remaining)
             amz_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             signed_headers_map = {
                 "cache-control": R2_CACHE_CONTROL,
@@ -497,7 +505,7 @@ def upload_r2(
                 },
             )
             try:
-                with opener.open(request, timeout=timeout) as response:
+                with opener.open(request, timeout=request_timeout) as response:
                     status = getattr(response, "status", 200)
                     if not 200 <= status < 300:
                         raise Invalid(f"R2 upload of {name} returned HTTP {status}")
@@ -506,12 +514,22 @@ def upload_r2(
                 code = error.code
                 error.close()
                 if code in TRANSIENT_HTTP_STATUS and attempt < retries:
-                    time.sleep(retry_delay * attempt)
+                    delay = retry_delay * attempt
+                    if time.monotonic() + delay >= deadline:
+                        raise Invalid(
+                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
+                        ) from None
+                    time.sleep(delay)
                     continue
                 raise Invalid(f"R2 upload of {name} failed with HTTP {code}") from None
             except (urllib.error.URLError, TimeoutError, OSError) as error:
                 if attempt < retries:
-                    time.sleep(retry_delay * attempt)
+                    delay = retry_delay * attempt
+                    if time.monotonic() + delay >= deadline:
+                        raise Invalid(
+                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
+                        ) from None
+                    time.sleep(delay)
                     continue
                 raise Invalid(f"R2 upload of {name} failed: {type(error).__name__}") from None
 
@@ -650,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("published", type=Path, nargs="?")
     command.add_argument("--commit", required=True)
     command.add_argument("--prefix", required=True)
+    command.add_argument("--timeout", type=float, default=120.0, help="overall upload deadline in seconds")
     args = parser.parse_args(argv)
     try:
         if args.command == "manifest":
@@ -670,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
                 public_url=os.environ.get("R2_PUBLIC_URL", "").strip(),
                 access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
                 secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
+                total_timeout=args.timeout,
             )
             if preview_url:
                 print(preview_url)

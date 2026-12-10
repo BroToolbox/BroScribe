@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -404,7 +405,23 @@ class Workflow(unittest.TestCase):
             ["R2_ACCOUNT_ID", "R2_BUCKET", "R2_PUBLIC_URL"],
             sorted(set(re.findall(r"vars\.([A-Z0-9_]+)", self.workflow))),
         )
-        self.assertIn("unset R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY\n", self.jobs["comment"])
+        # R2 credentials stay confined to the bounded upload step; GitHub token stays out of it.
+        prep_step = self.jobs["comment"].split("      - name: Check PR head and fetch baseline\n", 1)[1].split(
+            "      - name: Upload changed screenshots to R2\n", 1
+        )[0]
+        r2_step = self.jobs["comment"].split("      - name: Upload changed screenshots to R2\n", 1)[1].split(
+            "      - name: Post or update the PR screenshot summary\n", 1
+        )[0]
+        post_step = self.jobs["comment"].split("      - name: Post or update the PR screenshot summary\n", 1)[1]
+        for non_r2_step in (prep_step, post_step):
+            self.assertNotIn("secrets.R2_", non_r2_step)
+            self.assertNotIn("vars.R2_", non_r2_step)
+        self.assertNotIn("github.token", r2_step)
+        self.assertNotIn("GH_TOKEN", r2_step)
+        self.assertNotIn("READ_TOKEN", r2_step)
+        self.assertIn("        timeout-minutes: 2\n", r2_step)
+        self.assertIn("        continue-on-error: true\n", r2_step)
+        self.assertIn("--timeout 90", r2_step)
 
     def test_publish_and_comment_guards_are_exact(self):
         self.assertIn(
@@ -442,7 +459,9 @@ class Workflow(unittest.TestCase):
         for job in ("capture", "comment", "publish"):
             self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
         for section in (
-            self.jobs["comment"].split("      - name: Post or update the PR screenshot summary", 1)[1],
+            self.jobs["comment"].split("      - name: Check PR head and fetch baseline", 1)[1].split(
+                "      - name: Upload changed screenshots to R2", 1
+            )[0],
             self.jobs["publish"].split("      - name: Replace the screenshots branch", 1)[1],
         ):
             self.assertIn('echo "::add-mask::${auth}"', section)
@@ -903,7 +922,7 @@ class R2Upload(unittest.TestCase):
             authorization,
         )
 
-    def start_server(self, statuses):
+    def start_server(self, statuses, *, delay=0.0):
         received = []
         queue = list(statuses)
 
@@ -918,11 +937,16 @@ class R2Upload(unittest.TestCase):
                         "body": body,
                     }
                 )
+                if delay > 0:
+                    time.sleep(delay)
                 code = queue.pop(0) if queue else 200
-                self.send_response(code)
-                if code in (301, 302, 307, 308):
-                    self.send_header("Location", "http://127.0.0.1:1/redirected")
-                self.end_headers()
+                try:
+                    self.send_response(code)
+                    if code in (301, 302, 307, 308):
+                        self.send_header("Location", "http://127.0.0.1:1/redirected")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def log_message(self, format, *args):
                 pass
@@ -1043,19 +1067,54 @@ class R2Upload(unittest.TestCase):
                 with self.subTest(overrides=overrides), self.assertRaises(shots.Invalid):
                     shots.upload_r2(folder, **kwargs)
 
+    def test_enforces_overall_upload_deadline(self):
+        endpoint, received = self.start_server([503] * 10, delay=0.05)
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "artifact"
+            write_artifact(folder, commit=COMMIT, shade=10)
+            started = time.monotonic()
+            with self.assertRaisesRegex(shots.Invalid, "exceeded overall"):
+                shots.upload_r2(
+                    folder,
+                    commit=COMMIT,
+                    published=None,
+                    prefix="pr-26/42-1",
+                    account_id=self.ACCOUNT,
+                    bucket=self.BUCKET,
+                    public_url=self.PUBLIC_URL,
+                    access_key_id="synthetic-ak",
+                    secret_access_key="synthetic-sk",
+                    retries=3,
+                    retry_delay=0.5,
+                    timeout=5.0,
+                    total_timeout=0.15,
+                    _endpoint_override=endpoint,
+                )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(1, len(received))
+
 
 @unittest.skipUnless(
     os.name == "posix" and shutil.which("bash") and shutil.which("git"),
     "POSIX bash and git are required",
 )
 class CommentStep(unittest.TestCase):
-    """Run the PR comment step's script against a local bare repository and stub gh CLI."""
+    """Run the PR comment steps' scripts against a local bare repository and stub gh CLI."""
 
     def setUp(self):
         workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
         comment_job = workflow.split("\n  comment:\n", 1)[1].split("\n  publish:\n", 1)[0]
-        step = comment_job.split("      - name: Post or update the PR screenshot summary\n", 1)[1]
-        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        prep = comment_job.split("      - name: Check PR head and fetch baseline\n", 1)[1].split(
+            "      - name: Upload changed screenshots to R2\n", 1
+        )[0]
+        r2 = comment_job.split("      - name: Upload changed screenshots to R2\n", 1)[1].split(
+            "      - name: Post or update the PR screenshot summary\n", 1
+        )[0]
+        post = comment_job.split("      - name: Post or update the PR screenshot summary\n", 1)[1]
+        self.prep_script = textwrap.dedent(prep.split("        run: |\n", 1)[1])
+        self.r2_script = textwrap.dedent(r2.split("        run: |\n", 1)[1])
+        self.post_script = textwrap.dedent(post.split("        run: |\n", 1)[1])
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.server = self.root / "server"
@@ -1159,12 +1218,10 @@ class CommentStep(unittest.TestCase):
         )
         gh_stub.chmod(0o755)
         summary = run / "summary.md"
-        env = {
+        base_env = {
             **os.environ,
             "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
             "GH_STUB_STATE": str(state_file),
-            "GH_TOKEN": "synthetic-gh-token",
-            "READ_TOKEN": "synthetic-read-token",
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "owner/repo",
             "GITHUB_SHA": self.base_commit,
@@ -1175,24 +1232,72 @@ class CommentStep(unittest.TestCase):
             "PR_NUMBER": "20",
             "PR_HEAD_SHA": pr_head,
             "ARTIFACT_ID": artifact_id,
-            "R2_ACCOUNT_ID": "",
-            "R2_BUCKET": "",
-            "R2_PUBLIC_URL": "",
-            "R2_ACCESS_KEY_ID": "",
-            "R2_SECRET_ACCESS_KEY": "",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        if extra_env:
-            env.update(extra_env)
-        result = subprocess.run(["bash", "-c", self.script], cwd=checkout, env=env, capture_output=True, text=True)
+
+        def parse_outputs(path: Path) -> dict[str, str]:
+            outputs: dict[str, str] = {}
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        outputs[k] = v
+            return outputs
+
+        # Step 1: Check PR head and fetch baseline (GitHub token only; no R2 env).
+        prep_out = run / "prep-output.txt"
+        prep_env = {
+            **base_env,
+            "GITHUB_OUTPUT": str(prep_out),
+            "GH_TOKEN": "synthetic-gh-token",
+            "READ_TOKEN": "synthetic-read-token",
+        }
+        prep_res = subprocess.run(["bash", "-c", self.prep_script], cwd=checkout, env=prep_env, capture_output=True, text=True)
+        combined = prep_res.stdout + prep_res.stderr
         if succeed:
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        else:
-            self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertNotIn("synthetic-gh-token", result.stdout + result.stderr)
-        self.assertNotIn("synthetic-read-token", result.stdout + result.stderr)
-        return result.stdout + result.stderr, json.loads(state_file.read_text(encoding="utf-8")), summary
+            self.assertEqual(0, prep_res.returncode, combined)
+        elif prep_res.returncode != 0:
+            return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
+        prep_outputs = parse_outputs(prep_out)
+
+        if prep_outputs.get("skip") != "true":
+            # Step 2: Upload changed screenshots to R2 (R2 env only; no GitHub tokens; continue-on-error).
+            r2_out = run / "r2-output.txt"
+            r2_env = {
+                **base_env,
+                "GITHUB_OUTPUT": str(r2_out),
+                "R2_ACCOUNT_ID": "",
+                "R2_BUCKET": "",
+                "R2_PUBLIC_URL": "",
+                "R2_ACCESS_KEY_ID": "",
+                "R2_SECRET_ACCESS_KEY": "",
+            }
+            if extra_env:
+                r2_env.update(extra_env)
+            r2_res = subprocess.run(["bash", "-c", self.r2_script], cwd=checkout, env=r2_env, capture_output=True, text=True)
+            combined += r2_res.stdout + r2_res.stderr
+            r2_outputs = parse_outputs(r2_out)
+            r2_outcome = "success" if r2_res.returncode == 0 else "failure"
+
+            # Step 3: Post or update the PR screenshot summary (GitHub token only; no R2 env).
+            post_env = {
+                **base_env,
+                "GH_TOKEN": "synthetic-gh-token",
+                "BASELINE_URL": prep_outputs.get("baseline_url", ""),
+                "PREVIEW_URL": r2_outputs.get("preview_url", "") if r2_outcome == "success" else "",
+                "R2_OUTCOME": r2_outcome,
+            }
+            post_res = subprocess.run(["bash", "-c", self.post_script], cwd=checkout, env=post_env, capture_output=True, text=True)
+            combined += post_res.stdout + post_res.stderr
+            if succeed:
+                self.assertEqual(0, post_res.returncode, combined)
+            else:
+                self.assertNotEqual(0, post_res.returncode, combined)
+
+        self.assertNotIn("synthetic-gh-token", combined)
+        self.assertNotIn("synthetic-read-token", combined)
+        return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
 
     def test_posts_new_comment_and_updates_sticky_bot_comment_in_place(self):
         self.publish_baseline(shade=10)
