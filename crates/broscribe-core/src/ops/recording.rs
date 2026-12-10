@@ -642,8 +642,8 @@ const REFERENCE_MEETINGS: usize = 10;
 /// `exclude_meetings`. In order:
 ///
 /// 1. their newest enrollment recording on disk (one person speaking);
-/// 2. else their best clean line in another meeting: of the newest
-///    [`REFERENCE_MEETINGS`] meetings the index relates them to as a
+/// 2. else their best clean line in another meeting: of the newest 10
+///    meetings the index relates them to as a
 ///    speaker, the first with an available recording where a shown speaker
 ///    is confirmed as them yields the first of that speaker's
 ///    [`sample_clips`](super::sample_clips) that other voices overlap by
