@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use broscribe_cli::run;
+use broscribe_cli::run_isolated as run;
 use progress_support::{GatedModels, Lines, deps, fake_models, write_conversation};
 use serde_json::Value;
 
@@ -156,4 +156,119 @@ fn a_closed_error_stream_neither_blocks_nor_fails_a_long_import() {
         .list_meeting_dirs()
         .unwrap();
     assert_eq!(saved.len(), 1);
+}
+
+/// The first Ctrl-C's notice reaches the injected error stream while the
+/// interrupted work is still blocked, not when the command returns.
+///
+/// Runs the SIGINT self-kill inside an isolated `current_exe()` child so no
+/// sibling test in this binary can see the signal.
+#[cfg(unix)]
+#[test]
+fn first_interrupt_notice_is_written_while_reprocessing_is_still_blocked() {
+    const CHILD: &str = "BROSCRIBE_TEST_INTERRUPT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "live_progress::first_interrupt_notice_is_written_while_reprocessing_is_still_blocked",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "interrupt child failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_owned();
+    let library = root.join("lib");
+    let wav = root.join("meeting.wav");
+    write_conversation(&wav);
+    let argv = |args: &[&str]| -> Vec<OsString> {
+        [
+            "broscribe",
+            "--library",
+            library.to_str().unwrap(),
+            "--json",
+        ]
+        .iter()
+        .chain(args)
+        .map(OsString::from)
+        .collect()
+    };
+
+    let mut out = Vec::new();
+    let code = run(
+        argv(&["import", wav.to_str().unwrap()]),
+        &deps(&root, Box::new(fake_models())),
+        &mut out,
+        &mut Vec::new(),
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    let imported: Value = serde_json::from_slice(&out).unwrap();
+    let id = imported["meeting_id"].as_str().unwrap().to_owned();
+    let meeting_id = broscribe_core::MeetingId::parse(&id).unwrap();
+    let before = broscribe_core::Library::open_existing(&library)
+        .unwrap()
+        .load_meeting(&meeting_id)
+        .unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::channel();
+    let (line_tx, line_rx) = mpsc::channel();
+    let reprocess = argv(&["reprocess", &id]);
+    let worker_root = root.clone();
+    let worker = std::thread::spawn(move || {
+        let deps = deps(
+            &worker_root,
+            Box::new(GatedModels {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(Some(release_rx)),
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run(reprocess, &deps, &mut out, &mut Lines::new(line_tx));
+        (code, out)
+    });
+    // Recognition is blocked, and the interrupt watcher installed its
+    // handlers before the reprocessing started.
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("reprocessing reached speech recognition");
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut wait_for = |prefix: &str| {
+        while !lines.iter().any(|l| l.starts_with(prefix)) {
+            match line_rx.recv_timeout(WAIT) {
+                Ok(line) => lines.push(line),
+                Err(_) => panic!("no {prefix:?} line while blocked; so far: {lines:#?}"),
+            }
+        }
+    };
+    wait_for(&format!("{id}: analyzing stored recording tracks"));
+
+    let signalled = std::process::Command::new("kill")
+        .args(["-INT", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signalled.success());
+    wait_for("Stopping: the reprocessing saves nothing; press Ctrl-C again to quit now");
+
+    release_tx.send(()).unwrap();
+    let (code, out) = worker.join().unwrap();
+    assert_eq!(code, 1);
+    // Standard output carries only the JSON error; nothing was saved.
+    let error: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(error["error"]["code"], "interrupted", "{error}");
+    let after = broscribe_core::Library::open_existing(&library)
+        .unwrap()
+        .load_meeting(&meeting_id)
+        .unwrap();
+    assert_eq!(after, before);
 }

@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use super::{meeting_id, speaker_id};
 use crate::args::split_tag_changes;
 use crate::cli::{ForgetArgs, PeopleEditArgs, SpeakersCmd};
-use crate::query::read_stdin;
 use crate::{Ctx, to_value};
 
 /// `people forget` / `people forget-voice`. Neither has an Undo.
@@ -775,7 +774,8 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                         "Run `{cli} --json speakers dismiss-short --dry-run`, review the output, then pass it on stdin to `{cli} speakers dismiss-short --yes --fence-stdin`."
                     )));
                 }
-                let preview = read_stdin::<ops::ShortReviewPreview>("speakers dismiss-short")?;
+                let preview =
+                    ctx.input_json::<ops::ShortReviewPreview>("speakers dismiss-short")?;
                 let outcome = lib.write_checked(
                     || ctx.check_request_cancelled(),
                     |tx| {
@@ -1006,7 +1006,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 .iter()
                 .map(|s| speaker_id(s))
                 .collect::<Result<Vec<_>>>()?;
-            let fence = read_fence(fence_stdin, "speakers merge")?;
+            let fence = read_fence(ctx, fence_stdin, "speakers merge")?;
             let model = config.profile.speaker_embedding.clone();
             let thresholds = config.thresholds(&model);
             let (outcome, publication) = ops::with_index(&lib, |tx, index| {
@@ -1060,7 +1060,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             fence_stdin,
         } => {
             let mid = meeting_id(&meeting)?;
-            let fence = read_fence(fence_stdin, "speakers unmerge")?;
+            let fence = read_fence(ctx, fence_stdin, "speakers unmerge")?;
             let (outcome, publication) = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
                 let outcome = ops::ungroup_speakers(tx, index, &mid, &group, &fence)?;
@@ -1089,7 +1089,7 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
         } => {
             let mid = meeting_id(&meeting)?;
             let (a, b) = (speaker_id(&a)?, speaker_id(&b)?);
-            let fence = read_fence(fence_stdin, "speakers not-same")?;
+            let fence = read_fence(ctx, fence_stdin, "speakers not-same")?;
             let outcome = ops::with_index(&lib, |tx, index| {
                 let fence = fence_or_current(tx, &mid, fence)?;
                 ops::mark_not_same(tx, index, &mid, a, b, &fence)
@@ -1287,7 +1287,7 @@ fn dismissal(
     } else {
         "speakers restore"
     };
-    let fence = read_fence(fence_stdin, command)?;
+    let fence = read_fence(ctx, fence_stdin, command)?;
     let outcome = ops::with_index(lib, |tx, index| {
         let fence = fence_or_current(tx, &mid, fence)?;
         if dismiss {
@@ -1474,8 +1474,12 @@ fn merge_usage() -> Error {
 
 /// The fence a grouping write must still match: the caller's (stdin, the
 /// app's view) or, from a terminal, the meeting as it is under the lock.
-fn read_fence(fence_stdin: bool, command: &str) -> Result<Option<ops::SpeakerFence>> {
-    fence_stdin.then(|| read_stdin(command)).transpose()
+fn read_fence(
+    ctx: &Ctx<'_>,
+    fence_stdin: bool,
+    command: &str,
+) -> Result<Option<ops::SpeakerFence>> {
+    fence_stdin.then(|| ctx.input_json(command)).transpose()
 }
 
 fn fence_or_current(

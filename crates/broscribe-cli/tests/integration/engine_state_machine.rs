@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broscribe_capture::journal::{self, JournalWriter, SessionMeta, SessionState, Track};
-use broscribe_cli::{Deps, run as cli_run};
+use broscribe_cli::{Deps, run_isolated as cli_run};
 use broscribe_core::cleanup::LeftItem;
 use broscribe_core::config::{Config, Retention};
 use broscribe_core::ledger::{self, Kind as LedgerKind, Owner, Store};
@@ -243,6 +243,7 @@ fn isolated_cli_deps(home_root: &Path) -> Deps {
             Arc::new(FakeProcessTreeControl::default()),
             Arc::new(FakeTrustStore::default()),
         ),
+        daemon_stop_wait: None,
     }
 }
 

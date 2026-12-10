@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use broscribe_cli::mcp::serve_on;
-use broscribe_cli::{AgentEnv, Deps, WallClock, run};
+use broscribe_cli::{AgentEnv, Deps, WallClock, run_isolated, run_with_input};
 use broscribe_core::config::Config;
 use broscribe_core::index::Index;
 use broscribe_core::schema::{
@@ -57,19 +57,24 @@ fn deps(root: &Path, clock: WallClock) -> Deps {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
+        daemon_stop_wait: None,
     }
 }
 
-/// `MEETINGS` indexed, enriched meetings a day apart: every third has the
+/// `count` indexed, enriched meetings a day apart: every third has the
 /// topic `pricing`, every other the tag `weekly`; each has two utterances,
 /// one action (open or done) and one decision.
-fn seed(lib_dir: &Path) -> Vec<MeetingId> {
+fn seed_n(lib_dir: &Path, count: usize) -> Vec<MeetingId> {
     let lib = Library::open(lib_dir).unwrap();
     let model = Config::default().profile.speaker_embedding;
     let first = chrono::DateTime::parse_from_rfc3339("2026-09-01T10:00:00-03:00").unwrap();
-    let mut ids = Vec::new();
-    for i in 0..MEETINGS {
-        let id = lib.new_meeting_id().unwrap();
+    let mut ids = Vec::with_capacity(count);
+    let mut meetings = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut id = lib.new_meeting_id().unwrap();
+        while ids.contains(&id) {
+            id = lib.new_meeting_id().unwrap();
+        }
         let started = first + chrono::Duration::days(i as i64);
         let mut m = Meeting::new(id.clone(), Source::Import, started);
         m.title = Some(if i % 3 == 0 {
@@ -213,14 +218,19 @@ fn seed(lib_dir: &Path) -> Vec<MeetingId> {
         }
         m.template_results = results;
         m.processing.status = ProcessingStatus::Done;
-        lib.write(|tx| {
-            tx.create_meeting_dir(&m)?;
-            tx.save_meeting(&m)?;
-            Index::open(tx.root())?.upsert_meeting(tx, &m)
-        })
-        .unwrap();
         ids.push(id);
+        meetings.push(m);
     }
+    lib.write(|tx| {
+        let mut index = Index::open(tx.root())?;
+        for m in &meetings {
+            tx.create_meeting_dir(m)?;
+            tx.save_meeting(m)?;
+            index.upsert_meeting(tx, m)?;
+        }
+        Ok(())
+    })
+    .unwrap();
     ids
 }
 
@@ -235,9 +245,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_meetings(MEETINGS)
+    }
+
+    fn new_small() -> Self {
+        Self::with_meetings(2)
+    }
+
+    fn with_meetings(count: usize) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let ids = seed(&root.join("library"));
+        let ids = seed_n(&root.join("library"), count);
         let now = Arc::new(AtomicI64::new(
             chrono::DateTime::parse_from_rfc3339("2026-11-18T12:00:00Z")
                 .unwrap()
@@ -279,13 +297,30 @@ impl Fixture {
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(argv, &self.deps, &mut out, &mut err);
+        let code = run_isolated(argv, &self.deps, &mut out, &mut err);
         let text = String::from_utf8(out).unwrap();
         (code, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
     fn cli_ok(&self, args: &[&str]) -> Value {
         let (code, v) = self.cli(args);
+        assert_eq!(code, 0, "{args:?}: {v}");
+        v
+    }
+
+    fn cli_stdin_ok(&self, args: &[&str], input: &str) -> Value {
+        let mut argv: Vec<OsString> = vec![
+            "broscribe".into(),
+            "--json".into(),
+            "--library".into(),
+            self.lib().into(),
+        ];
+        argv.extend(args.iter().map(OsString::from));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
+        let text = String::from_utf8(out).unwrap();
+        let v = serde_json::from_str(&text).unwrap_or(Value::Null);
         assert_eq!(code, 0, "{args:?}: {v}");
         v
     }
@@ -297,7 +332,7 @@ impl Fixture {
         argv.extend(args.iter().map(OsString::from));
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(argv, &self.deps, &mut out, &mut err);
+        let code = run_isolated(argv, &self.deps, &mut out, &mut err);
         assert_eq!(code, 0, "{args:?}: {}", String::from_utf8_lossy(&err));
         String::from_utf8(out).unwrap()
     }
@@ -453,7 +488,7 @@ fn decision_rows(v: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn speaker_naming_mcp_and_cli_share_the_same_settings() {
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let initial = f.cli_ok(&["settings", "speaker-naming"]);
     let replies = f.mcp(vec![
         ("get_speaker_naming", json!({})),
@@ -617,7 +652,7 @@ fn cli_and_mcp_read_the_same_rows() {
 /// that only looks like a label (no number after it) is not respelled.
 #[test]
 fn action_and_decision_filters_match_the_speaker_names_json_returns() {
-    let f = Fixture::new();
+    let f = Fixture::with_meetings(4);
     let one = f.ids[3].as_str().to_owned();
     for (command, key, number) in [("actions", "actions", 1), ("decisions", "decisions", 2)] {
         let all = f.cli_ok(&[command, "--meeting", &one]);
@@ -653,7 +688,7 @@ fn action_and_decision_filters_match_the_speaker_names_json_returns() {
 
 #[test]
 fn copied_generated_prose_and_numbered_microphones_filter_the_same_in_cli_and_mcp() {
-    let f = Fixture::new();
+    let f = Fixture::with_meetings(4);
     let library = Library::open(f.lib()).unwrap();
     let meeting_id = &f.ids[3];
     let mut meeting = library.load_meeting(meeting_id).unwrap();
@@ -710,7 +745,7 @@ fn copied_generated_prose_and_numbered_microphones_filter_the_same_in_cli_and_mc
 
 #[test]
 fn show_and_get_meeting_project_the_same_enrichment() {
-    let f = Fixture::new();
+    let f = Fixture::with_meetings(3);
     // A meeting.json written before requested/reported models existed.
     let legacy = f.ids[0].as_str().to_owned();
     let path = f.cli_ok(&["show", &legacy])["path"]
@@ -758,7 +793,7 @@ fn show_and_get_meeting_project_the_same_enrichment() {
 
 #[test]
 fn speakers_matches_and_speaker_voice_matches_agree() {
-    let f = Fixture::new();
+    let f = Fixture::with_meetings(3);
     let model = Config::default().profile.speaker_embedding;
     std::fs::create_dir_all(f.data_dir()).unwrap();
     std::fs::write(
@@ -886,7 +921,7 @@ fn shown_speakers(cli: &Value, mcp: &Value) -> (Vec<Value>, Vec<Value>) {
 
 #[test]
 fn speaker_merging_reads_the_same_on_cli_and_mcp() {
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let model = Config::default().profile.speaker_embedding;
     std::fs::create_dir_all(f.data_dir()).unwrap();
     std::fs::write(
@@ -1847,7 +1882,7 @@ fn templates_search_and_export_read_the_same_on_cli_and_mcp() {
 
 #[test]
 fn titling_reads_the_same_on_cli_and_mcp_and_only_the_cli_deletes() {
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let (a, b) = (f.ids[0].to_string(), f.ids[1].to_string());
     // The CLI positional title and MCP set_meeting_title give one result shape.
     let cli = f.cli_ok(&["title", &a, "Synthetic renamed one"]);
@@ -1925,7 +1960,7 @@ fn meeting_order_pages_agree_between_cli_and_mcp() {
 #[test]
 fn review_note_revision_refuses_a_replacement_and_checks_the_shown_note() {
     use broscribe_core::schema::ReviewSource;
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = f.ids[0].as_str();
     let replace = |text: &str| {
@@ -1980,7 +2015,7 @@ fn review_note_revision_refuses_a_replacement_and_checks_the_shown_note() {
 #[test]
 fn export_includes_recording_bookmarks_and_notes_in_cli_and_mcp() {
     use broscribe_core::schema::{Bookmark, Note};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = f.ids[0].as_str();
     lib.write(|tx| {
@@ -2017,22 +2052,11 @@ fn export_includes_recording_bookmarks_and_notes_in_cli_and_mcp() {
 
 #[test]
 fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let f = Fixture::new();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-        .env("BROSCRIBE_DATA_DIR", f.data_dir())
-        .arg("--library")
-        .arg(f.lib())
-        .args(["--json", "people", "add", "--spec-stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(br#"{"name":"Carla Fiction","emails":["carla@example.test"],"notes":"Synthetic contact"}"#).unwrap();
-    let output = child.wait_with_output().unwrap();
-    let added: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{added}");
+    let f = Fixture::new_small();
+    let added = f.cli_stdin_ok(
+        &["people", "add", "--spec-stdin"],
+        r#"{"name":"Carla Fiction","emails":["carla@example.test"],"notes":"Synthetic contact"}"#,
+    );
     let owner = added["person"]["id"].as_str().unwrap();
     let lib = Library::open(f.lib()).unwrap();
     let owner_id = broscribe_core::PersonId::parse(owner).unwrap();
@@ -2085,7 +2109,7 @@ fn add_person_and_edit_actions_are_available_in_cli_and_mcp() {
 #[test]
 fn speaker_naming_refuses_a_stale_suggestion_in_cli_and_mcp() {
     use broscribe_core::schema::{Assignment, Person, Suggestion};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
     let proposed = lib.new_person_id();
@@ -2151,7 +2175,7 @@ fn speaker_naming_refuses_a_stale_suggestion_in_cli_and_mcp() {
 
 #[test]
 fn cli_export_refuses_to_replace_a_file_inside_the_library() {
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let id = f.ids[0].as_str();
     let inside = f.lib().join("synthetic.md");
     std::fs::write(&inside, "keep this").unwrap();
@@ -2171,7 +2195,7 @@ fn cli_export_refuses_to_replace_a_file_inside_the_library() {
 #[test]
 fn people_not_same_resolves_names_aliases_and_email() {
     use broscribe_core::{ops::PersonPair, schema::Person};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let mut robin = Person::new(lib.new_person_id(), "Robin Synthetic");
     robin.aliases.push("Robin Agenda".into());
@@ -2193,7 +2217,7 @@ fn people_not_same_resolves_names_aliases_and_email() {
 fn mcp_speaker_rejection_runs_retention_after_the_decision() {
     use broscribe_core::config::Retention;
     use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
     let person = lib.new_person_id();
@@ -2248,9 +2272,7 @@ fn mcp_speaker_rejection_runs_retention_after_the_decision() {
 fn edit_session_naming_limits_retention_to_its_meeting() {
     use broscribe_core::config::Retention;
     use broscribe_core::schema::{Handling, Person, Recording, RecordingState};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
     let other = &f.ids[1];
@@ -2287,24 +2309,13 @@ fn edit_session_naming_limits_retention_to_its_meeting() {
         Ok(())
     })
     .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-        .env("BROSCRIBE_DATA_DIR", f.data_dir())
-        .arg("--library")
-        .arg(f.lib())
-        .args(["--json", "identity", "edit-session"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(
-        child.stdin.take().unwrap(),
-        "{}",
-        json!({"action":"name","meeting":id,"speaker":"S1","person":person})
-    )
-    .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(output.status.success(), "{response}");
+    let response = f.cli_stdin_ok(
+        &["identity", "edit-session"],
+        &format!(
+            "{}\n",
+            json!({"action":"name","meeting":id,"speaker":"S1","person":person})
+        ),
+    );
     assert_eq!(
         response["result"]["person_id"],
         person.as_str(),
@@ -2320,7 +2331,7 @@ fn edit_session_naming_limits_retention_to_its_meeting() {
 #[test]
 fn cancel_fences_reused_jobs_and_restore_consumes_just_the_previous_result() {
     use broscribe_core::queue::{ENRICH_KIND, JobState, Queue, TEMPLATE_KIND, template_job_key};
-    let f = Fixture::new();
+    let f = Fixture::new_small();
     let lib = Library::open(f.lib()).unwrap();
     let id = &f.ids[0];
     let queue = Queue::open(lib.root()).unwrap();
@@ -2552,7 +2563,7 @@ fn cancel_fences_reused_jobs_and_restore_consumes_just_the_previous_result() {
 fn activity_json_and_mcp_list_the_same_jobs() {
     use broscribe_core::queue::{ENRICH_KIND, Queue};
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::new_small();
     let library = Library::open_existing(fixture.lib()).unwrap();
     let meeting = library.load_meeting(&fixture.ids[0]).unwrap();
     let queue = Queue::open(library.root()).unwrap();

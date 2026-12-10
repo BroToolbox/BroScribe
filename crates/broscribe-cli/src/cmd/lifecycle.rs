@@ -11,7 +11,7 @@ use broscribe_ipc::Call;
 use serde_json::{Value, json};
 
 use super::meeting_id;
-use crate::query::{checked_title, read_stdin_title};
+use crate::query::checked_title;
 use crate::{Ctx, to_value};
 
 /// Renames `id` (the shared session-aware service: a meeting still fed by a
@@ -64,7 +64,7 @@ pub(super) fn title(
 ) -> Result<()> {
     let id = meeting_id(meeting)?;
     let title = match (title, stdin) {
-        (_, true) => read_stdin_title("title")?,
+        (_, true) => ctx.input_title("title")?,
         (Some(title), false) => checked_title(&title)?,
         (None, false) => {
             return Err(broscribe_core::Error::InvalidInput(

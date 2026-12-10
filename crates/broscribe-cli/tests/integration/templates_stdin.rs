@@ -1,12 +1,13 @@
 //! Instructions and template definitions arrive on stdin (never argv):
 //! `enrich instructions set --stdin`, `enrich … --instructions-stdin`,
 //! `templates new|edit --stdin` and `templates run … --instructions-stdin`,
-//! through the built binary.
+//! exercised in process via `run_with_input` (real-binary stdin piping is
+//! smoke-tested in `cli.rs`).
 
-use std::io::Write;
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
+use broscribe_cli::run_with_input;
 use broscribe_core::index::Index;
 use broscribe_core::queue::{JobId, Queue, TEMPLATE_KIND};
 use broscribe_core::schema::{
@@ -59,27 +60,27 @@ fn seed(lib_dir: &Path) -> String {
     id.as_str().to_owned()
 }
 
-/// `broscribe --json --library <tmp>/lib <args…>` with `stdin`; success and
-/// the JSON document on stdout.
+/// `broscribe --json --library <tmp>/lib <args…>` in process with `stdin`;
+/// success and the JSON document on stdout.
 fn run(tmp: &Path, args: &[&str], stdin: &str) -> (bool, Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_broscribe"))
-        .arg("--json")
-        .arg("--library")
-        .arg(tmp.join("lib"))
-        .args(args)
-        .env("BROSCRIBE_DATA_DIR", tmp.join("data"))
-        .env_remove("BROSCRIBE_LIBRARY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    // A usage error can end the child before it reads stdin (broken pipe).
-    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-    let out = child.wait_with_output().unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
+    let mut argv: Vec<OsString> = vec![
+        "broscribe".into(),
+        "--json".into(),
+        "--library".into(),
+        tmp.join("lib").into_os_string(),
+    ];
+    argv.extend(args.iter().map(OsString::from));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_with_input(
+        argv,
+        &crate::fake_deps(tmp),
+        Some(stdin.to_owned()),
+        &mut out,
+        &mut err,
+    );
+    let text = String::from_utf8(out).unwrap();
     let value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    (out.status.success(), value)
+    (code == 0, value)
 }
 
 fn ok(tmp: &Path, args: &[&str], stdin: &str) -> Value {

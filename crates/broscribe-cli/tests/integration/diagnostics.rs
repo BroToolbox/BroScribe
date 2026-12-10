@@ -57,6 +57,7 @@ fn deps(root: &Path) -> Deps {
             std::sync::Arc::new(FakeProcessTreeControl::default()),
             std::sync::Arc::new(FakeTrustStore::default()),
         ),
+        daemon_stop_wait: None,
     }
 }
 
@@ -73,7 +74,7 @@ fn diagnostics(deps: &Deps, lib: Option<&Path>, json: bool) -> (i32, String) {
     argv.push("diagnostics".into());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = broscribe_cli::run(argv, deps, &mut out, &mut err);
+    let code = broscribe_cli::run_isolated(argv, deps, &mut out, &mut err);
     (code, String::from_utf8(out).unwrap())
 }
 

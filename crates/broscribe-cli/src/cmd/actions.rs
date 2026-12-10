@@ -17,7 +17,7 @@ use super::meeting_id;
 use crate::cli::{ActionStatusArg, ActionsArgs, DecisionsArgs};
 use crate::query::{
     ActionFilters, DecisionFilters, action_query, decision_query, page_request, page_value,
-    read_stdin, resolve_at,
+    resolve_at,
 };
 use crate::{Ctx, to_value};
 
@@ -69,7 +69,7 @@ pub(crate) fn owner_id(lib: &Library, owner: &str) -> Result<PersonId> {
 
 pub(super) fn list(ctx: &mut Ctx<'_>, mut a: ActionsArgs) -> Result<()> {
     if a.query_stdin {
-        let input: ActionsStdin = read_stdin("actions")?;
+        let input: ActionsStdin = ctx.input_json("actions")?;
         a.query = input.query;
         a.owner = input.owner;
     }
@@ -167,7 +167,7 @@ pub(super) fn set_status(
 
 pub(super) fn decisions(ctx: &mut Ctx<'_>, mut a: DecisionsArgs) -> Result<()> {
     if a.query_stdin {
-        let input: DecisionsStdin = read_stdin("decisions")?;
+        let input: DecisionsStdin = ctx.input_json("decisions")?;
         a.query = input.query;
     }
     let config = ctx.config()?;
