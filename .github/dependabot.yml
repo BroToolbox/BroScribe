@@ -1,0 +1,11 @@
+# Keep official GitHub-authored actions (actions/*) up to date after a
+# 3-day cooldown matching BroScribe's crate publish-age policy (AGENTS.md,
+# docs/design.md §13).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3

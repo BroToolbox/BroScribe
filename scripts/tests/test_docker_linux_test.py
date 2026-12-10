@@ -20,7 +20,7 @@ def _write_executable(path: Path, body: str) -> None:
 
 @unittest.skipIf(shutil.which("bash") is None or os.name == "nt", "POSIX bash is required")
 class DockerLinuxTestScriptTests(unittest.TestCase):
-    def _run_with_stubs(self, *args: str) -> tuple[list[list[str]], str]:
+    def _run_with_stubs(self, *args: str, extra_env: dict[str, str] | None = None) -> tuple[list[list[str]], str]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             bin_dir = tmp_path / "bin"
@@ -46,6 +46,14 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
             env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
             env["STUB_DOCKER_LOG"] = str(docker_log)
             env["STUB_CARGO_LOG"] = str(cargo_log)
+            for key in (
+                "BROSCRIBE_LINUX_CARGO_REGISTRY_DIR",
+                "BROSCRIBE_LINUX_CARGO_GIT_DIR",
+                "BROSCRIBE_LINUX_TARGET_DIR",
+            ):
+                env.pop(key, None)
+            if extra_env:
+                env.update(extra_env)
 
             proc = subprocess.run(
                 ["bash", str(SCRIPT), *args],
@@ -137,6 +145,48 @@ class DockerLinuxTestScriptTests(unittest.TestCase):
             'selected_packages="$(cargo tree --locked --depth 0 -p broscribe-core )"',
             inner,
         )
+
+    def test_host_cache_env_vars_bind_mount_instead_of_named_volumes(self):
+        with tempfile.TemporaryDirectory() as cache_tmp:
+            base = Path(cache_tmp)
+            reg = base / "registry"
+            git = base / "git"
+            tgt = base / "target"
+            calls, inner = self._run_with_stubs(
+                extra_env={
+                    "BROSCRIBE_LINUX_CARGO_REGISTRY_DIR": str(reg),
+                    "BROSCRIBE_LINUX_CARGO_GIT_DIR": str(git),
+                    "BROSCRIBE_LINUX_TARGET_DIR": str(tgt),
+                }
+            )
+            self.assertEqual(len(calls), 1)
+            run_args = calls[0]
+            self.assertIn(f"{reg}:/usr/local/cargo/registry", run_args)
+            self.assertIn(f"{git}:/usr/local/cargo/git", run_args)
+            self.assertIn(f"{tgt}:/target", run_args)
+            self.assertNotIn("broscribe-linux-cargo:/usr/local/cargo/registry", run_args)
+            self.assertNotIn("broscribe-linux-target:/target", run_args)
+            self.assertTrue(reg.is_dir())
+            self.assertTrue(git.is_dir())
+            self.assertTrue(tgt.is_dir())
+            self.assertIn(
+                'find /target /usr/local/cargo/registry /usr/local/cargo/git ! -uid "$src_uid" -exec chown -h broscribe:broscribe {} +',
+                inner,
+            )
+
+    def test_relative_host_cache_path_is_rejected(self):
+        env = dict(os.environ)
+        env["BROSCRIBE_LINUX_TARGET_DIR"] = "relative/target"
+        proc = subprocess.run(
+            ["bash", str(SCRIPT)],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("must be an absolute path", proc.stderr)
 
 
 if __name__ == "__main__":

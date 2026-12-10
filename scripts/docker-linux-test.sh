@@ -16,7 +16,10 @@
 # inventory (full workspace). Linux builds the portable CPU baseline.
 #
 # Cargo's registry cache and the Linux target folder live in named Docker
-# volumes, never in the host's target/. CARGO_BUILD_JOBS (default 4) caps
+# volumes by default, never in the host's target/. CI can override them with
+# absolute host directories via BROSCRIBE_LINUX_CARGO_REGISTRY_DIR,
+# BROSCRIBE_LINUX_CARGO_GIT_DIR and BROSCRIBE_LINUX_TARGET_DIR (bind-mounted
+# into the container for GitHub Actions Cache). CARGO_BUILD_JOBS (default 4) caps
 # parallel rustc/link jobs so the final links fit Docker Desktop's memory.
 # CARGO_PROFILE_DEV_DEBUG, BROSCRIBE_PROPTEST_LONG and BROSCRIBE_SCALE_MEETINGS,
 # when set, reach the container unchanged.
@@ -119,7 +122,8 @@ src_uid="\$(stat -c %u /src)"
 useradd --create-home --non-unique --uid "\$src_uid" --user-group --shell /bin/bash broscribe
 chown broscribe:broscribe /usr/local/cargo
 rm -f /usr/local/cargo/.package-cache /usr/local/cargo/.package-cache-mutate
-chown -R broscribe:broscribe /target /usr/local/cargo/registry
+mkdir -p /usr/local/cargo/registry /usr/local/cargo/git
+find /target /usr/local/cargo/registry /usr/local/cargo/git ! -uid "\$src_uid" -exec chown -h broscribe:broscribe {} +
 export SHERPA_ONNX_LIB_DIR=/src/third_party/sherpa-onnx/lib-$ARCHIVE_TARGET
 export CARGO_TARGET_DIR=/target
 export CARGO_TARGET_${TRIPLE_UPPER}_RUSTFLAGS="-C link-arg=-fuse-ld=lld"
@@ -153,6 +157,39 @@ echo "linux build, clippy, tests and feature check passed"
 USER_EOF
 EOF
 
+volume_args=(-v "${root}:/src")
+
+if [[ -n "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR:-}" ]]; then
+  if [[ "$BROSCRIBE_LINUX_CARGO_REGISTRY_DIR" != /* ]]; then
+    echo "BROSCRIBE_LINUX_CARGO_REGISTRY_DIR must be an absolute path: ${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "$BROSCRIBE_LINUX_CARGO_REGISTRY_DIR"
+  volume_args+=(-v "${BROSCRIBE_LINUX_CARGO_REGISTRY_DIR}:/usr/local/cargo/registry")
+else
+  volume_args+=(-v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry")
+fi
+
+if [[ -n "${BROSCRIBE_LINUX_CARGO_GIT_DIR:-}" ]]; then
+  if [[ "$BROSCRIBE_LINUX_CARGO_GIT_DIR" != /* ]]; then
+    echo "BROSCRIBE_LINUX_CARGO_GIT_DIR must be an absolute path: ${BROSCRIBE_LINUX_CARGO_GIT_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "$BROSCRIBE_LINUX_CARGO_GIT_DIR"
+  volume_args+=(-v "${BROSCRIBE_LINUX_CARGO_GIT_DIR}:/usr/local/cargo/git")
+fi
+
+if [[ -n "${BROSCRIBE_LINUX_TARGET_DIR:-}" ]]; then
+  if [[ "$BROSCRIBE_LINUX_TARGET_DIR" != /* ]]; then
+    echo "BROSCRIBE_LINUX_TARGET_DIR must be an absolute path: ${BROSCRIBE_LINUX_TARGET_DIR}" >&2
+    exit 1
+  fi
+  mkdir -p "$BROSCRIBE_LINUX_TARGET_DIR"
+  volume_args+=(-v "${BROSCRIBE_LINUX_TARGET_DIR}:/target")
+else
+  volume_args+=(-v "${VOLUME_NAME}-target:/target")
+fi
+
 exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
   -e CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}" \
@@ -160,7 +197,5 @@ exec docker run --rm --platform "$PLATFORM" \
   -e CARGO_TERM_COLOR \
   -e BROSCRIBE_PROPTEST_LONG \
   -e BROSCRIBE_SCALE_MEETINGS \
-  -v "${root}:/src" \
-  -v "${VOLUME_NAME}-cargo:/usr/local/cargo/registry" \
-  -v "${VOLUME_NAME}-target:/target" \
+  "${volume_args[@]}" \
   "$IMAGE" bash -c "$inner"
