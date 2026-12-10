@@ -1362,6 +1362,7 @@ mod tests {
                     tx.save_meeting(&meeting)
                 })
                 .unwrap();
+                fixtures::confirmed_in(&lib, &s.jose, &meeting.id);
                 crate::views::retention_fixtures::due_recording(&lib, &meeting.id)
             };
             let older = source(1, 10.0);
@@ -1490,6 +1491,8 @@ mod tests {
             fixtures::enroll(&lib, &s.jose, &[1., 0.]);
             fixtures::enroll(&lib, &s.ana, &[0.9, 0.4]);
             fixtures::enroll_replayable(&lib, &s.ana_other, &[0.8, 0.6]);
+            fixtures::confirmed_in(&lib, &s.jose, &s.meeting);
+            fixtures::confirmed_in(&lib, &s.ana, &other);
             assert!(ops::reference_clip(&lib, dir.path(), &s.jose, &[]).is_some());
             assert!(ops::reference_clip(&lib, dir.path(), &s.ana, &[]).is_some());
 

@@ -1800,13 +1800,37 @@ fn ana_and_bruno(id: &str, day: u32, ana: &[(f64, f64)], bruno: &[(f64, f64)]) -
 }
 
 /// A library of Ana and `meetings`, each recording on disk unless deleted.
+/// As in use, a speaker confirmed as Ana left a confirmed sample of that
+/// meeting, and an automatic name only a weak one; samples are added in
+/// meeting order, so the newest meeting's sample is the newest.
 fn known_voice_library(meetings: Vec<Meeting>) -> (TempDir, Library) {
     let ana = Person::new(pid(ANA), "Ana Example");
     let (tmp, lib) = setup(vec![(ana, vec![])], meetings.clone());
-    for m in &meetings {
+    let mut ordered: Vec<&Meeting> = meetings.iter().collect();
+    ordered.sort_by_key(|m| m.started_at);
+    for (i, m) in ordered.into_iter().enumerate() {
         if let Some(audio) = lib.meeting_audio_path(m).unwrap() {
             fs::write(audio, b"audio").unwrap();
         }
+        let strength = match m.speaker(sid(1)).map(|s| s.assignment) {
+            Some(Assignment::Confirmed) => Strength::Confirmed,
+            Some(Assignment::Auto) => Strength::Weak,
+            _ => continue,
+        };
+        let print = new_voiceprint(
+            &pid(ANA),
+            MODEL,
+            m,
+            &basis(0),
+            // The fixtures share one recording, and a sample's ID is its
+            // recording and range: a distinct range keeps one per meeting.
+            i as f64,
+            i as f64 + 1.0,
+            VoiceprintKind::Confirmation,
+            strength,
+        );
+        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![print]))
+            .unwrap();
     }
     (tmp, lib)
 }
@@ -1820,6 +1844,20 @@ fn known_voice(tmp: &TempDir, lib: &Library, exclude: &[&str]) -> Option<(String
         ClipSource::Enrollment { .. } => "enrollment".into(),
     };
     Some((source, clip.start_s, clip.end_s))
+}
+
+#[test]
+fn reference_clip_finds_a_confirmed_meeting_behind_many_automatic_names() {
+    // Ana was confirmed once; BroScribe then named her automatically in
+    // more meetings than the search reads. Only confirmed meetings count.
+    let mut meetings = vec![ana_and_bruno(MA, 1, &[(5.0, 9.0)], &[])];
+    for day in 2..14 {
+        let mut auto = ana_and_bruno(&format!("m-00f0{day:02x}"), day, &[(0.0, 12.0)], &[]);
+        auto.speakers[0].assignment = Assignment::Auto;
+        meetings.push(auto);
+    }
+    let (tmp, lib) = known_voice_library(meetings);
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 5.0, 9.0)));
 }
 
 #[test]
@@ -1857,7 +1895,12 @@ fn reference_clip_prefers_an_enrollment_capped_to_max_sample() {
     kept_enrollment(&lib, &pid(ANA), b"synthetic enrollment");
     lib.write(|tx| {
         let mut prints = lib.load_voiceprints(&pid(ANA))?;
-        prints.embeddings[0].source.end = 40.0;
+        let enrollment = prints
+            .embeddings
+            .iter_mut()
+            .find(|print| print.source.kind == VoiceprintKind::Enrollment)
+            .unwrap();
+        enrollment.source.end = 40.0;
         tx.save_voiceprints(&prints)
     })
     .unwrap();

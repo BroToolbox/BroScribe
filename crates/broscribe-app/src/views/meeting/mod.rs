@@ -9993,6 +9993,7 @@ mod tests {
         })
         .unwrap();
         fixtures::enroll_replayable(&lib, &fixture.jose, &fixtures::voice(1.0));
+        fixtures::confirmed_in(&lib, &fixture.ana, &fixture.meeting);
         assert!(ops::reference_clip(&lib, _dir.path(), &fixture.ana, &[]).is_some());
 
         view.update_in(visual, |view, window, cx| view.reload(window, cx));

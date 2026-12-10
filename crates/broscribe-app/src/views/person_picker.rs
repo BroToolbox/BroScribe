@@ -1740,6 +1740,40 @@ pub(crate) mod fixtures {
         lib.write(|tx| tx.save_voiceprints(&prints)).unwrap();
     }
 
+    /// Records that someone confirmed `person`'s voice in `meeting`, as
+    /// naming a speaker does: a confirmed sample from that meeting. The
+    /// known voice looks for a clean line only in such meetings.
+    pub fn confirmed_in(lib: &Library, person: &PersonId, meeting: &broscribe_core::MeetingId) {
+        use broscribe_core::schema::{
+            Strength, Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector,
+        };
+        lib.write(|tx| {
+            let mut prints = tx.library().load_voiceprints(person)?;
+            prints.embeddings.push(Voiceprint {
+                id: format!("synthetic-{person}-{meeting}"),
+                model: voice_model(),
+                dim: voice(1.0).len(),
+                vector_b64: encode_vector(&voice(1.0)),
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Confirmation,
+                    meeting_id: Some(meeting.clone()),
+                    sha256: None,
+                    start: 0.0,
+                    end: 1.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: broscribe_core::schema::now(),
+            });
+            tx.save_voiceprints(&prints)
+        })
+        .unwrap();
+    }
+
     /// Gives `person` a kept recording that the fake player can open.
     pub fn enroll_replayable(lib: &Library, person: &PersonId, vector: &[f32]) {
         enroll(lib, person, vector);

@@ -6,7 +6,6 @@ use chrono::{DateTime, FixedOffset, Local};
 
 use crate::cleanup::{self, Target};
 use crate::config::{Config, Retention};
-use crate::index::{Index, PersonRelation};
 use crate::process::ProcessProbe;
 use crate::queue::{
     ENRICH_KIND, Job, JobId, JobState, PLAYBACK_KIND, Queue, RECORD_FINAL_KIND, TEMPLATE_KIND,
@@ -643,15 +642,15 @@ const REFERENCE_MEETINGS: usize = 10;
 ///
 /// 1. their newest enrollment recording on disk (one person speaking);
 /// 2. else their best clean line in another meeting: of the newest 10
-///    meetings the index relates them to as a
-///    speaker, the first with an available recording where a shown speaker
-///    is confirmed as them yields the first of that speaker's
+///    meetings their confirmed voice samples come from, the first with an
+///    available recording where a shown speaker is still confirmed as them
+///    yields the first of that speaker's
 ///    [`sample_clips`](super::sample_clips) from a transcript line with at
 ///    most 30 % overlap from other speech (any track, as playback mixes them);
 /// 3. else `None`.
 ///
-/// Capped to [`super::MAX_SAMPLE_S`]. Reads the library, the index and
-/// audio paths on disk, so call on a background executor.
+/// Capped to [`super::MAX_SAMPLE_S`]. Reads the library and audio paths on
+/// disk, so call on a background executor.
 pub fn reference_clip(
     lib: &Library,
     cache_dir: &Path,
@@ -664,33 +663,37 @@ pub fn reference_clip(
             Ok(ClipFiles::Found { .. })
         )
     };
-    let enrollment = lib.load_voiceprints(person).ok().and_then(|prints| {
-        prints
-            .embeddings
-            .iter()
-            .rev()
-            .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
-            .filter_map(|print| clip_of(person, &print.source))
-            .find(found)
-    });
+    let prints = lib.load_voiceprints(person).ok()?;
+    let enrollment = prints
+        .embeddings
+        .iter()
+        .rev()
+        .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
+        .filter_map(|print| clip_of(person, &print.source))
+        .find(found);
     if let Some(clip) = enrollment {
         return Some(Clip {
             end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
             ..clip
         });
     }
-    let index = Index::open_readonly(lib.root()).ok()?;
-    index
-        .person_meeting_candidates(person)
-        .ok()?
+    // Meetings where someone confirmed this voice, newest sample first: an
+    // automatic name alone never makes a meeting a source.
+    let mut meetings: Vec<&MeetingId> = Vec::new();
+    for print in prints.embeddings.iter().rev() {
+        if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
+            print.strength == schema::Strength::Confirmed
+                && !exclude_meetings.contains(id)
+                && !meetings.contains(id)
+        }) {
+            meetings.push(id);
+        }
+    }
+    meetings
         .into_iter()
-        .filter(|c| {
-            c.relations.contains(&PersonRelation::Speaker)
-                && !exclude_meetings.contains(&c.meeting_id)
-        })
         .take(REFERENCE_MEETINGS)
-        .find_map(|c| {
-            let meeting = lib.load_meeting(&c.meeting_id).ok()?;
+        .find_map(|id| {
+            let meeting = lib.load_meeting(id).ok()?;
             let source = ClipSource::Meeting {
                 meeting_id: meeting.id.clone(),
                 sha256: Some(meeting.recording.as_ref()?.sha256.clone()),
