@@ -172,8 +172,13 @@ impl Run<'_> {
         // the repair of what was written.
         if broscribe_core::ops::has_pending_unconfirms(&lib) {
             let mut index = Index::open(tx.root())?;
-            if broscribe_core::ops::finish_pending_unconfirms(tx, &mut index)? > 0 {
+            let drained = broscribe_core::ops::finish_pending_unconfirms(tx, &mut index)?;
+            if !drained.is_empty() {
                 self.evidence = None;
+                for revision in drained {
+                    self.changed.push(revision.meeting().clone());
+                    self.publications.push(revision);
+                }
             }
         }
         if let Some(mut flight) = input.in_flight.take() {

@@ -3879,9 +3879,13 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         })
         .unwrap();
 
-        // Verify destructive_hint contract on unconfirm_speaker and remove_voice_sample.
+        // Verify destructive_hint contract on unconfirm_speaker, remove_voice_sample, and edit_meeting_session.
         let tools = client.list_all_tools().await.unwrap();
-        for destructive_tool in ["unconfirm_speaker", "remove_voice_sample"] {
+        for destructive_tool in [
+            "unconfirm_speaker",
+            "remove_voice_sample",
+            "edit_meeting_session",
+        ] {
             let tool = tools
                 .iter()
                 .find(|t| t.name == destructive_tool)
@@ -4399,7 +4403,7 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
             .join(broscribe_core::paths::PEOPLE_DIR)
             .join(".unconfirm-pending.json");
         let pending_json = json!({
-            format!("{mid}/{s1}"): {
+            format!("{mid}/{s1}/{ana}", ana = ana.id): {
                 "meeting_id": mid,
                 "speaker_id": s1,
                 "speaker_namespace": loaded.speaker_namespace,

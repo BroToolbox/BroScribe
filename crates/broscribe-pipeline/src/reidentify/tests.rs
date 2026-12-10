@@ -1207,7 +1207,7 @@ fn reidentify_finishes_pending_unconfirm_cleanup_before_sweeping() {
         .join(paths::PEOPLE_DIR)
         .join(".unconfirm-pending.json");
     let pending_json = serde_json::json!({
-        format!("{a}/{s1}"): {
+        format!("{a}/{s1}/{ana}"): {
             "meeting_id": a,
             "speaker_id": s1,
             "speaker_namespace": meeting_a.speaker_namespace,
@@ -1219,7 +1219,13 @@ fn reidentify_finishes_pending_unconfirm_cleanup_before_sweeping() {
             "before_state": before,
             "original_fence": fence,
             "original_revisions": { "S1": rev },
-            "separated": []
+            "separated": [{
+                "speaker_id": "S2",
+                "kept": s1,
+                "reason": "captions",
+                "person_id": ana,
+                "message": "S2 was separated"
+            }]
         }
     });
     std::fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
@@ -1235,6 +1241,16 @@ fn reidentify_finishes_pending_unconfirm_cleanup_before_sweeping() {
             .iter()
             .all(|v| v.source.meeting_id.as_ref() != Some(&a)),
         "reidentify must drain pending unconfirm and remove Ana's rejected sample"
+    );
+    let vector_jobs = lab
+        .queue()
+        .list(broscribe_core::queue::VECTORS_KIND)
+        .unwrap();
+    assert!(
+        vector_jobs
+            .iter()
+            .any(|job| job.input["meeting_id"] == a.as_str()),
+        "reidentify drain must queue refresh-vectors for separated pending unconfirm: {vector_jobs:?}"
     );
     // Because Ana lost her only confirmed sample before the sweep, `b/S1` is no
     // longer auto-named as Ana.

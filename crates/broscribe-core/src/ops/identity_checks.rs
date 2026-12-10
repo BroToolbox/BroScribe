@@ -2104,6 +2104,15 @@ pub fn remove_voice_sample_preview(
 /// sample keeps its underlying `enrollment/<sha>.wav` file on disk so session
 /// Undo can restore playable audio and other models can still reference it;
 /// `Forget voice` deletes enrollment audio via the provenance ledger.
+#[cfg(test)]
+type RemoveSampleHook = Box<dyn FnOnce() -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::ops) static AFTER_REMOVE_SAMPLE_KEPT_WRITE: std::cell::RefCell<Option<RemoveSampleHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn remove_voice_sample(
     tx: &mut WriteTx<'_>,
     person_id: &PersonId,
@@ -2113,16 +2122,34 @@ pub fn remove_voice_sample(
     let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let removed = vps.embeddings.remove(pos);
     let sample_ids = BTreeSet::from([removed.id.clone()]);
-    let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|mut kept| {
-        let before = kept.len();
-        kept.retain(|k, _| !sample_key_matches(k, &sample_ids));
-        (kept.len() != before).then_some(kept)
+    let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|kept| {
+        let mut next = kept.clone();
+        next.retain(|k, _| !sample_key_matches(k, &sample_ids));
+        (next.len() != kept.len()).then_some((kept, next))
     });
 
     let learning = learning::request(tx, &removed.model, removed.source.meeting_id.as_ref())?;
-    tx.save_voiceprints(&vps)?;
-    if let Some(kept) = updated_kept {
-        write_kept(tx, person_id, &kept)?;
+    // Update `identity-checks.json` before saving `voiceprints.json` so a
+    // failure between the two writes leaves the sample present (and rolls back
+    // the kept record best-effort), ensuring retry and session Undo remain usable.
+    if let Some((before_kept, after_kept)) = updated_kept {
+        if let Some(edit) = &mut tx.review_edit {
+            edit.person(&lib, person_id)?;
+        }
+        write_kept(tx, person_id, &after_kept)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_REMOVE_SAMPLE_KEPT_WRITE.with(|cell| cell.borrow_mut().take())
+            && let Err(error) = hook()
+        {
+            let _ = write_kept(tx, person_id, &before_kept);
+            return Err(error);
+        }
+        if let Err(error) = tx.save_voiceprints(&vps) {
+            let _ = write_kept(tx, person_id, &before_kept);
+            return Err(error);
+        }
+    } else {
+        tx.save_voiceprints(&vps)?;
     }
     Ok(RemoveSampleOutcome {
         person_id: person_id.clone(),

@@ -3391,16 +3391,38 @@ mod tests {
             if tool.annotations.and_then(|a| a.destructive_hint) == Some(true)
                 && tool.name != "undo_live_speaker_name"
             {
-                assert_eq!(
-                    schema["properties"]["confirm"]["type"], "boolean",
-                    "{}",
-                    tool.name
-                );
-                assert_eq!(
-                    schema["properties"]["confirm"]["default"], false,
-                    "{}",
-                    tool.name
-                );
+                if tool.name == "edit_meeting_session" {
+                    let variants = schema["$defs"]["SessionEdit"]["oneOf"]
+                        .as_array()
+                        .expect("edit_meeting_session SessionEdit oneOf variants");
+                    for action in ["unconfirm", "remove_sample"] {
+                        let variant = variants
+                            .iter()
+                            .find(|v| v["properties"]["action"]["const"] == action)
+                            .unwrap_or_else(|| {
+                                panic!("edit_meeting_session missing {action} variant")
+                            });
+                        assert_eq!(
+                            variant["properties"]["confirm"]["type"], "boolean",
+                            "edit_meeting_session.{action}"
+                        );
+                        assert_eq!(
+                            variant["properties"]["confirm"]["default"], false,
+                            "edit_meeting_session.{action}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        schema["properties"]["confirm"]["type"], "boolean",
+                        "{}",
+                        tool.name
+                    );
+                    assert_eq!(
+                        schema["properties"]["confirm"]["default"], false,
+                        "{}",
+                        tool.name
+                    );
+                }
             }
             if tool.name == "enable_consent_reminder" {
                 assert!(schema["properties"].get("enabled").is_none());

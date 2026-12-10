@@ -514,6 +514,12 @@ pub fn merge_people(
     let lib = tx.library().clone();
     let path = file(&lib, PENDING);
     let existing = read_optional::<PendingMerge>(&lib, PENDING)?;
+    // Finish any pending unconfirms touching `source` or `keep` before
+    // capturing the merge baseline or validating its preview, so a rejected
+    // sample cannot be copied onto the surviving profile and stranded.
+    if existing.is_none() {
+        super::finish_pending_unconfirms_for_people(tx, index, &[&request.source, &request.keep])?;
+    }
     // A resumed merge may already have published part of its original state.
     if let Some(edit) = &mut tx.review_edit {
         edit.incomplete_baseline = existing.is_some();

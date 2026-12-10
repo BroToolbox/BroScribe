@@ -176,7 +176,7 @@ impl Server {
         description = "Apply, undo or redo an identity or meeting edit in this MCP connection. Destructive actions (`unconfirm`, `remove_sample`) return a read-only preview unless `confirm: true` is set. Returns the CLI edit-session result and whether undo and redo are available.",
         annotations(
             read_only_hint = false,
-            destructive_hint = false,
+            destructive_hint = true,
             open_world_hint = false
         )
     )]
