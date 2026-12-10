@@ -1915,6 +1915,38 @@ fn reference_clip_takes_the_newest_confirmation_after_a_profile_merge() {
 }
 
 #[test]
+fn reference_clip_never_takes_an_enrollment_from_the_meeting_under_review() {
+    // Setup enrolled Ana from a stretch of meeting A; when A is under
+    // review, that stretch must not be her known voice.
+    let a = ana_and_bruno(MA, 12, &[(0.0, 4.0)], &[]);
+    let b = ana_and_bruno(MB, 10, &[(30.0, 33.0)], &[]);
+    let enrolled = |lib: &Library| {
+        let mut print = new_voiceprint(
+            &pid(ANA),
+            MODEL,
+            &a,
+            &basis(0),
+            0.0,
+            4.0,
+            VoiceprintKind::Enrollment,
+            Strength::Confirmed,
+        );
+        print.created_at = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z").unwrap();
+        lib.write(|tx| tx.upsert_voiceprints(&pid(ANA), vec![print]))
+            .unwrap();
+    };
+    let (tmp, lib) = known_voice_library(vec![a.clone(), b]);
+    enrolled(&lib);
+    assert_eq!(
+        known_voice(&tmp, &lib, &[MA]),
+        Some((MB.into(), 30.0, 33.0))
+    );
+    let (tmp, lib) = known_voice_library(vec![a.clone()]);
+    enrolled(&lib);
+    assert_eq!(known_voice(&tmp, &lib, &[MA]), None);
+}
+
+#[test]
 fn reference_clip_plays_a_clean_line_of_another_meeting_newest_first() {
     let mut older = ana_and_bruno(MB, 10, &[(0.0, 10.0), (20.0, 24.0)], &[(2.0, 8.0)]);
     // Overlapping voices on the system track have no assigned speaker.

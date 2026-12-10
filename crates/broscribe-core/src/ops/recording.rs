@@ -668,9 +668,19 @@ pub fn reference_clip(
     // the other profile's older samples after the newer ones.
     let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
     newest.sort_by_key(|print| std::cmp::Reverse(print.created_at));
+    // Never a meeting under review: setup can enroll someone from a stretch
+    // of a meeting, and that stretch must not be compared with itself.
+    let outside = |print: &&&schema::Voiceprint| {
+        print
+            .source
+            .meeting_id
+            .as_ref()
+            .is_none_or(|id| !exclude_meetings.contains(id))
+    };
     let enrollment = newest
         .iter()
         .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
+        .filter(outside)
         .filter_map(|print| clip_of(person, &print.source))
         .find(found);
     if let Some(clip) = enrollment {
