@@ -69,23 +69,34 @@ if [[ $# -gt 0 ]]; then
   packages="$(printf '%q ' "$@")"
   prev=""
   app_excluded=false
+  spec_matches_app() {
+    local pat="${1%%@*}"
+    # shellcheck disable=SC2053
+    [[ -n "$pat" && "broscribe-app" == $pat ]]
+  }
   for arg in "$@"; do
     case "$arg" in
       --workspace|--all)
         full_workspace=true
         link_app_bin=true
         ;;
-      -pbroscribe-app|-pbroscribe-app@*|-p=broscribe-app|-p=broscribe-app@*|--package=broscribe-app|--package=broscribe-app@*)
-        link_app_bin=true
+      -p=*)
+        if spec_matches_app "${arg#-p=}"; then link_app_bin=true; fi
         ;;
-      --exclude=broscribe-app|--exclude=broscribe-app@*)
-        app_excluded=true
+      -p?*)
+        if spec_matches_app "${arg#-p}"; then link_app_bin=true; fi
+        ;;
+      --package=*)
+        if spec_matches_app "${arg#--package=}"; then link_app_bin=true; fi
+        ;;
+      --exclude=*)
+        if spec_matches_app "${arg#--exclude=}"; then app_excluded=true; fi
         ;;
     esac
-    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && [[ "$arg" == "broscribe-app" || "$arg" == broscribe-app@* ]]; then
+    if [[ "$prev" == "-p" || "$prev" == "--package" ]] && spec_matches_app "$arg"; then
       link_app_bin=true
     fi
-    if [[ "$prev" == "--exclude" ]] && [[ "$arg" == "broscribe-app" || "$arg" == broscribe-app@* ]]; then
+    if [[ "$prev" == "--exclude" ]] && spec_matches_app "$arg"; then
       app_excluded=true
     fi
     prev="$arg"

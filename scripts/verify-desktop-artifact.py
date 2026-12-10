@@ -201,16 +201,13 @@ def check_pe(data: bytes) -> bool:
             while pos < cert_size:
                 if pos + 8 > cert_size:
                     raise ValueError("malformed PE security directory")
-                dw_len = struct.unpack_from("<I", data, cert_offset + pos)[0]
-                if dw_len < 8 or pos + dw_len > cert_size:
+                dw_len, w_rev, w_type = struct.unpack_from("<IHH", data, cert_offset + pos)
+                if dw_len < 8 or w_rev != 0x0200 or w_type != 0x0002:
                     raise ValueError("malformed PE security directory")
-                entries += 1
-                if pos + dw_len == cert_size:
-                    pos = cert_size
-                    break
                 padded = (dw_len + 7) & ~7
                 if pos + padded > cert_size:
                     raise ValueError("malformed PE security directory")
+                entries += 1
                 pos += padded
             if entries == 0 or pos != cert_size:
                 raise ValueError("malformed PE security directory")

@@ -120,15 +120,14 @@ if [[ ! -f "$ARCHIVE" ]]; then
     else
       rc=$?
     fi
-    if (( attempt >= 4 )); then
+    if (( attempt >= 4 || rc == 63 )); then
       exit "$rc"
     fi
     remaining=$((deadline - SECONDS))
-    if (( remaining <= 0 )); then
+    delay=$((2 * attempt))
+    if (( remaining <= delay )); then
       exit "$rc"
     fi
-    delay=$((2 * attempt))
-    (( delay > remaining )) && delay=$remaining
     sleep "$delay"
     attempt=$((attempt + 1))
   done

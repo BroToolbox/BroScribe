@@ -984,6 +984,20 @@ jobs:
             done
           }
 
+          require_draft_state() {
+            local out_json="$1" err_file="$2"
+            if ! lookup_tag_release "$out_json" "$err_file"; then
+              [[ -s "$err_file" ]] && cat "$err_file" >&2
+              exit 1
+            fi
+            local state
+            state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$out_json")"
+            if [[ "$state" != "draft" ]]; then
+              echo "Refusing to modify non-draft release state '$state' for $GITHUB_REF_NAME." >&2
+              exit 1
+            fi
+          }
+
           if ! lookup_tag_release "$existing_json" "$existing_err"; then
             [[ -s "$existing_err" ]] && cat "$existing_err" >&2
             exit 1
@@ -996,7 +1010,8 @@ jobs:
 
           if [[ "$initial_state" == "draft" ]]; then
             for attempt in 1 2 3; do
-              if gh release edit "$GITHUB_REF_NAME" --draft --title "BroScribe $GITHUB_REF_NAME" \
+              require_draft_state "$RUNNER_TEMP/pre-edit.json" "$existing_err"
+              if gh release edit "$GITHUB_REF_NAME" --title "BroScribe $GITHUB_REF_NAME" \
                 --notes-file "$release_notes"; then
                 break
               fi
@@ -1017,19 +1032,14 @@ jobs:
             while IFS= read -r stale; do
               [[ -n "$stale" ]] || continue
               for attempt in 1 2 3; do
+                require_draft_state "$RUNNER_TEMP/pre-delete.json" "$existing_err"
                 if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
                   break
                 fi
-                # If GitHub deleted the asset but the runner lost the response, confirm the
-                # release is still a draft and the asset is absent.
-                recheck_gone=false
-                if lookup_tag_release "$RUNNER_TEMP/recheck-assets.json" "$existing_err"; then
-                  recheck_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNNER_TEMP/recheck-assets.json")"
-                  if [[ "$recheck_state" == "published" ]]; then
-                    echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
-                    exit 1
-                  fi
-                  if [[ "$recheck_state" == "draft" ]] && python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
+                # Confirm the release is still a draft before checking whether deletion
+                # actually succeeded on GitHub or retrying; fail closed if lookup fails.
+                require_draft_state "$RUNNER_TEMP/recheck-assets.json" "$existing_err"
+                if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -1038,11 +1048,7 @@ jobs:
           names = {a["name"] for a in data.get("assets", [])}
           raise SystemExit(0 if data.get("state") == "draft" and sys.argv[2] not in names else 1)
           PY
-                  then
-                    recheck_gone=true
-                  fi
-                fi
-                if [[ "$recheck_gone" == true ]]; then
+                then
                   break
                 fi
                 [[ "$attempt" -lt 3 ]] || exit 1
@@ -1076,15 +1082,7 @@ jobs:
           fi
 
           for attempt in 1 2 3; do
-            if ! lookup_tag_release "$RUNNER_TEMP/pre-upload.json" "$existing_err"; then
-              [[ -s "$existing_err" ]] && cat "$existing_err" >&2
-              exit 1
-            fi
-            upload_state="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$RUNNER_TEMP/pre-upload.json")"
-            if [[ "$upload_state" != "draft" ]]; then
-              echo "Refusing to upload to non-draft release state '$upload_state' for $GITHUB_REF_NAME." >&2
-              exit 1
-            fi
+            require_draft_state "$RUNNER_TEMP/pre-upload.json" "$existing_err"
             if gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber; then
               break
             fi

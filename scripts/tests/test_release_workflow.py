@@ -96,7 +96,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn(gate + ' ${envelope[@]+"${envelope[@]}"} "${assets[@]}"', publication)
         self.assertIn('envelope=(--envelope)', publication)
         self.assertIn("gh release delete-asset", publication)
-        self.assertIn("recheck_gone=true", publication)
+        self.assertIn("require_draft_state", publication)
         self.assertIn("Downloaded staged digest mismatch", publication)
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
@@ -343,11 +343,13 @@ class ReleaseWorkflow(unittest.TestCase):
                     "    sf.write_text(json.dumps(st))\n"
                     "    sys.exit(0)\n"
                     "if cmd == 'delete-asset':\n"
+                    "    st['delete_count'] = st.get('delete_count', 0) + 1\n"
                     "    name = args[3]\n"
-                    "    st.get('assets', {}).pop(name, None)\n"
-                    "    lost = st.pop('delete_lost_response', False)\n"
+                    "    outcome = st.get('delete_outcomes', []).pop(0) if st.get('delete_outcomes') else ('lost_deleted' if st.pop('delete_lost_response', False) else 'ok')\n"
+                    "    if outcome in ('ok', 'lost_deleted'):\n"
+                    "        st.get('assets', {}).pop(name, None)\n"
                     "    sf.write_text(json.dumps(st))\n"
-                    "    sys.exit(1 if lost else 0)\n"
+                    "    sys.exit(0 if outcome == 'ok' else 1)\n"
                     "if cmd == 'create':\n"
                     "    st['create_count'] = st.get('create_count', 0) + 1\n"
                     "    outcome = st.get('create_outcomes', ['ok']).pop(0) if st.get('create_outcomes') else 'ok'\n"
@@ -356,6 +358,11 @@ class ReleaseWorkflow(unittest.TestCase):
                     "    sf.write_text(json.dumps(st))\n"
                     "    sys.exit(0 if outcome == 'ok' else 1)\n"
                     "if cmd == 'upload':\n"
+                    "    st['upload_count'] = st.get('upload_count', 0) + 1\n"
+                    "    outcome = st.get('upload_outcomes', ['ok']).pop(0) if st.get('upload_outcomes') else 'ok'\n"
+                    "    if outcome != 'ok':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.exit(1)\n"
                     "    for p in args[3:]:\n"
                     "        if p == '--clobber': continue\n"
                     "        path = Path(p)\n"
@@ -469,17 +476,18 @@ class ReleaseWorkflow(unittest.TestCase):
                 self.assertNotEqual(rc, 0, out)
                 self.assertEqual(final.get("create_count"), 1, out)
 
-        # 8. Owner publishes draft mid-staging before delete recheck -> must refuse upload to published release.
+        # 8. Owner publishes draft mid-staging before delete recheck -> refuses with no second delete or upload.
         rc, out, final = run_scenario({
             "exists": True,
             "is_draft": True,
-            "api_modes": [None, "published"],
+            "api_modes": [None, None, None, "published"],
             "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
-            "delete_lost_response": True,
+            "delete_outcomes": ["failed_still_present"],
         })
         self.assertNotEqual(rc, 0, out)
-        self.assertIn("Refusing to modify an already published release", out)
-        self.assertFalse(any(call[:2] == ["release", "upload"] for call in final.get("calls", [])))
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
 
         # 9. Already-published release on initial lookup is refused untouched.
         rc, out, final = run_scenario({
@@ -489,7 +497,55 @@ class ReleaseWorkflow(unittest.TestCase):
         })
         self.assertNotEqual(rc, 0, out)
         self.assertIn("Refusing to modify an already published release", out)
-        self.assertFalse(any(call[:2] == ["release", "upload"] for call in final.get("calls", [])))
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 10. Failed delete followed by API 500 lookup aborts immediately without retrying delete.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "500", "500", "500"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_outcomes": ["failed_still_present"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 11. Failed delete followed by missing-release lookup aborts immediately without retrying delete or upload.
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "missing"],
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_outcomes": ["failed_still_present"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'missing'", out)
+        self.assertEqual(final.get("delete_count"), 1, out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 12. Pre-upload draft gate refuses when release is published after edit (no stale assets).
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, "published"],
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("upload_count", 0), 0, out)
+
+        # 13. Failed upload attempt 1 followed by publication refuses upload retry (upload_count == 1).
+        rc, out, final = run_scenario({
+            "exists": True,
+            "is_draft": True,
+            "api_modes": [None, None, None, "published"],
+            "assets": {},
+            "upload_outcomes": ["fail", "ok"],
+        })
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("Refusing to modify non-draft release state 'published'", out)
+        self.assertEqual(final.get("upload_count"), 1, out)
 
 
 refresh = load_script("refresh-update.py")

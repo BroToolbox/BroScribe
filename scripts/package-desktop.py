@@ -314,7 +314,7 @@ def _validate_pdb(path: Path) -> None:
     block_size, _free_block_map, num_blocks, num_dir_bytes = struct.unpack_from("<IIII", header, 32)
     if block_size not in (512, 1024, 2048, 4096, 8192, 16384, 32768):
         raise ValueError(f"invalid MSF block size in Windows PDB symbol file: {path.name}")
-    if num_blocks < 3 or num_dir_bytes == 0 or size != num_blocks * block_size:
+    if num_blocks < 3 or num_dir_bytes == 0 or num_dir_bytes > size or size != num_blocks * block_size:
         raise ValueError(f"truncated or malformed Windows PDB symbol file: {path.name}")
 
 

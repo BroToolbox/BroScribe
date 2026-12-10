@@ -594,11 +594,13 @@ def render_spdx_sbom(inventory: dict, version: str,
 
     for idx, pkg in enumerate(inventory["packages"]):
         spdx_id = safe_id("Crate", f"{pkg['name']}-{pkg['version']}", idx)
+        raw_url = pkg.get("source_url") or ""
+        download_loc = raw_url if raw_url.startswith(("http://", "https://")) else "NOASSERTION"
         packages.append({
             "SPDXID": spdx_id,
             "name": pkg["name"],
             "versionInfo": pkg["version"],
-            "downloadLocation": pkg["source_url"],
+            "downloadLocation": download_loc,
             "licenseConcluded": spdx_license(pkg["license"]),
             "licenseDeclared": spdx_license(pkg["declared_license"]),
             "filesAnalyzed": False,

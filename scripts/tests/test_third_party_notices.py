@@ -368,7 +368,22 @@ class GenerateTests(unittest.TestCase):
     def test_spdx_sbom_emits_extracted_licensing_infos_for_license_refs(self):
         inventory = {
             "target": "x86_64-unknown-linux-gnu",
-            "packages": [],
+            "packages": [
+                {
+                    "name": "gpui-pre",
+                    "version": "0.3.12",
+                    "source_url": "path+gpui-pre@0.3.12",
+                    "license": "Apache-2.0",
+                    "declared_license": "Apache-2.0",
+                },
+                {
+                    "name": "serde",
+                    "version": "1.0.228",
+                    "source_url": "https://crates.io/crates/serde/1.0.228",
+                    "license": "MIT",
+                    "declared_license": "MIT OR Apache-2.0",
+                },
+            ],
             "native": [{
                 "library": "libutf8proc.a",
                 "project": "utf8proc",
@@ -382,6 +397,9 @@ class GenerateTests(unittest.TestCase):
             inventory, "0.4.0",
             extracted_licenses={"LicenseRef-utf8proc-Unicode-data": "Unicode Data Files License text"},
         )
+        by_name = {pkg["name"]: pkg for pkg in sbom["packages"]}
+        self.assertEqual(by_name["gpui-pre"]["downloadLocation"], "NOASSERTION")
+        self.assertEqual(by_name["serde"]["downloadLocation"], "https://crates.io/crates/serde/1.0.228")
         infos = sbom.get("hasExtractedLicensingInfos", [])
         self.assertEqual(len(infos), 1)
         self.assertEqual(infos[0]["licenseId"], "LicenseRef-utf8proc-Unicode-data")

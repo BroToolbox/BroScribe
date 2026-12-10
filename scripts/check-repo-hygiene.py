@@ -49,6 +49,7 @@ def check_files(repo: Path, paths: list[str]) -> list[str]:
         if not full.is_file() or rel in ALLOWED_PEM_FILES:
             continue
         if full.stat().st_size > MAX_SCAN_BYTES:
+            problems.append(f"{rel}: tracked file exceeds {MAX_SCAN_BYTES} bytes scan limit")
             continue
         data = full.read_bytes()
         if PRIVATE_KEY_HEADER.search(data):

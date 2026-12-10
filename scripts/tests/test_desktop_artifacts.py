@@ -880,6 +880,18 @@ class DesktopArtifacts(unittest.TestCase):
             with self.subTest(bad_dw_len=bad_dw_len):
                 with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
                     verify.check_pe(bytes(malformed))
+        # Unpadded final WIN_CERTIFICATE entry and wrong revision/type must also fail closed.
+        for label, cert_sz, dw_len, w_rev, w_type in (
+            ("unpadded-final", 25, 25, 0x0200, 0x0002),
+            ("bad-revision", 32, 32, 0x0100, 0x0002),
+            ("bad-cert-type", 32, 32, 0x0200, 0x0001),
+        ):
+            malformed = bytearray(make_pe_with_dll(b"KERNEL32.dll", with_security=True))
+            struct.pack_into("<II", malformed, 0x80 + 24 + 112 + 4 * 8, 0x480, cert_sz)
+            struct.pack_into("<IHH", malformed, 0x480, dw_len, w_rev, w_type)
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, "malformed PE security directory"):
+                    verify.check_pe(bytes(malformed))
 
     def test_legacy_v0_4_0_windows_provenance_without_signing_key(self):
         build, files = self.fixture(WINDOWS)
@@ -906,10 +918,11 @@ class DesktopArtifacts(unittest.TestCase):
             verify.elf_runpath(newer, 62, max_glibc=verify.parse_glibc("2.39"))
 
     def test_stage_debug_symbols_validates_format_and_preserves_dist_on_failure(self):
-        def make_pdb(block_size: int = 4096, num_blocks: int = 3, *, truncate_to: int | None = None) -> bytes:
+        def make_pdb(block_size: int = 4096, num_blocks: int = 3, *,
+                     num_dir_bytes: int = 64, truncate_to: int | None = None) -> bytes:
             buf = bytearray(block_size * num_blocks)
             buf[:32] = package.MSF7_MAGIC
-            struct.pack_into("<IIII", buf, 32, block_size, 1, num_blocks, 64)
+            struct.pack_into("<IIII", buf, 32, block_size, 1, num_blocks, num_dir_bytes)
             return bytes(buf[:truncate_to]) if truncate_to is not None else bytes(buf)
 
         def make_elf_debug(*, include_debug_line: bool = True, line_type: int = 1, line_size: int = 16) -> bytes:
@@ -958,9 +971,15 @@ class DesktopArtifacts(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "empty or non-PROGBITS"):
                         package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 else:
-                    last.write_bytes(make_pdb(block_size=4096, num_blocks=16, truncate_to=56))
-                    with self.assertRaisesRegex(ValueError, "truncated or malformed Windows PDB"):
-                        package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
+                    for bad_pdb in (
+                        make_pdb(block_size=4096, num_blocks=16, truncate_to=56),
+                        make_pdb(block_size=4096, num_blocks=2),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=0),
+                        make_pdb(block_size=4096, num_blocks=3, num_dir_bytes=1048576),
+                    ):
+                        last.write_bytes(bad_pdb)
+                        with self.assertRaisesRegex(ValueError, "truncated or malformed Windows PDB"):
+                            package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 last.write_bytes(valid_bytes)
                 archive_path = package.stage_debug_symbols(sym_src, self.work / f"stage-{target}", build)
                 self.assertTrue(archive_path.name.endswith("-symbols.zip"))
@@ -1052,6 +1071,11 @@ class DesktopArtifacts(unittest.TestCase):
         bad_size_prov["disk_image"]["size"] += 1
         zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(bad_size_prov))
         with self.assertRaisesRegex(metadata.MetadataError, "disagrees with provenance disk_image"):
+            metadata.combined_manifest(packages, "v1.2.3", NOW)
+        unstapled_dmg_prov = deepcopy(record)
+        unstapled_dmg_prov["disk_image"]["notarization"]["stapled"] = False
+        zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(unstapled_dmg_prov))
+        with self.assertRaisesRegex(metadata.MetadataError, "notarized and stapled"):
             metadata.combined_manifest(packages, "v1.2.3", NOW)
         zip_path.with_suffix(".provenance.json").write_bytes(json_bytes(record))
         dmg.write_bytes(b"tampered disk image")
