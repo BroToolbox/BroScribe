@@ -1353,9 +1353,36 @@ async fn google_calendar_authority_reports_only_the_google_generation() {
     );
 }
 
+/// Starts background tasks and waits for the first retention pass's orphan
+/// sweep to finish and release capture admission, so an immediate
+/// `RecordStart` cannot race `sweep_orphans` and see `busy`.
+async fn start_background_and_wait_initial_sweep(d: &Daemon, data_dir: &Path) {
+    use broscribe_core::lifecycle::{discard_intent_path, journal_root};
+    // The first retention pass reserves capture admission during orphan
+    // recovery. It publishes journal issues after releasing that admission.
+    // Add this fixture after startup so only the background sweep can see it.
+    let session = "s-20260101-000003-abcd";
+    let intent = discard_intent_path(&journal_root(data_dir), session).unwrap();
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, b"invalid discard intent").unwrap();
+    d.start_background();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !d
+            .state()
+            .journal_issues
+            .iter()
+            .any(|issue| issue.session_id == session)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial retention sweep completed");
+    let _ = std::fs::remove_file(&intent);
+}
+
 #[tokio::test]
 async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed_in_caches() {
-    use broscribe_core::lifecycle::{discard_intent_path, journal_root};
     use broscribe_integrations::{
         AccountState, AccountStatus, CalendarCache, CalendarEvent, IntegrationId,
     };
@@ -1417,27 +1444,14 @@ async fn record_start_kicks_stale_calendar_maintenance_and_snapshots_only_signed
     }
     let ticks = Arc::new(CalendarTicks::default());
     d.set_integrations(ticks.clone());
-    // The first retention pass reserves capture admission during orphan
-    // recovery. It publishes journal issues after releasing that admission.
-    // Add this fixture after startup so only the background sweep can see it.
-    let session = "s-20260101-000003-abcd";
-    let intent = discard_intent_path(&journal_root(&tmp.path().join("data")), session).unwrap();
-    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
-    std::fs::write(&intent, b"invalid discard intent").unwrap();
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while ticks.0.load(Ordering::SeqCst) == 0
-            || !d
-                .state()
-                .journal_issues
-                .iter()
-                .any(|issue| issue.session_id == session)
-        {
+        while ticks.0.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("initial calendar tick and retention sweep completed");
+    .expect("initial calendar tick completed");
     let initial = ticks.0.load(Ordering::SeqCst);
     let result = d
         .handle(Request::new(Call::RecordStart(RecordStartParams {
@@ -1572,7 +1586,7 @@ async fn recording_snapshot_revokes_only_the_target_account_and_keeps_native_goo
         ));
     }
     d.set_integrations(ticks.clone());
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     let started = d
         .handle(Request::new(Call::RecordStart(Default::default())))
         .await
@@ -1725,7 +1739,7 @@ async fn record_system_calendar_prompt_never_blocks_capture_and_revocation_fence
     );
     broscribed::integrations::IntegrationMaintenance::reload(accounts.as_ref()).unwrap();
     d.set_integrations(accounts);
-    d.start_background();
+    start_background_and_wait_initial_sweep(&d, &tmp.path().join("data")).await;
     let native = |action| Request::new(Call::SystemCalendar { action });
     let status =
         |value: serde_json::Value| -> IntegrationStatus { serde_json::from_value(value).unwrap() };
