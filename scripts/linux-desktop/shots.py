@@ -14,18 +14,27 @@ and a zlib stream that ends exactly where the image data ends.
                                                print "publish" or "unchanged"
     shots.py source-commit <published manifest>
                                                print its source commit, if valid
-    shots.py pr-comment <new manifest> [<published manifest>] --commit <sha> --run-url <url> [--artifact-url <url>]
+    shots.py pr-comment <new manifest> [<published manifest>] --commit <sha> --run-url <url> [--artifact-url <url>] [--preview-url <url>] [--baseline-url <url>]
                                                render a Markdown PR summary comment
+    shots.py upload-r2 <dir> [<published manifest>] --commit <sha> --prefix <prefix>
+                                               upload changed/new PNGs to Cloudflare R2 (credentials via env)
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
+import os
 import re
 import struct
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 from pathlib import Path
 
@@ -64,6 +73,11 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # transparency, palettes, gamma) is refused rather than half-supported.
 ALLOWED_CHUNKS = frozenset({b"IHDR", b"IDAT", b"IEND"})
 COMMIT = re.compile(r"[0-9a-f]{40}")
+R2_ACCOUNT_ID = re.compile(r"[0-9a-f]{32}")
+R2_BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
+R2_PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9/_-]{0,127}")
+R2_CACHE_CONTROL = "public, max-age=1209600, immutable"
+TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 class Invalid(ValueError):
@@ -312,6 +326,216 @@ def _validate_http_url(url: str, label: str) -> str:
     return url
 
 
+def _validate_base_url(url: str, label: str) -> str:
+    cleaned = _validate_http_url(url, label).rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise Invalid(f"{label} must be an https base URL without query or fragment")
+    return cleaned
+
+
+def _validate_r2_prefix(prefix: str) -> str:
+    if not R2_PREFIX.fullmatch(prefix) or prefix.endswith("/") or "//" in prefix or ".." in prefix.split("/"):
+        raise Invalid("prefix must be a clean relative object path without '..' or leading/trailing '/'")
+    return prefix
+
+
+def changed_and_new(new: dict, published: dict | None) -> tuple[list[str], list[str]]:
+    """Return `(changed, added)` screen names relative to `published`."""
+    current = pixel_map(new)
+    if current is None:
+        raise Invalid("new manifest has no pixel hashes")
+    baseline = published_pixel_map(published)
+    if baseline is None:
+        return [], list(IMAGES)
+    changed = [name for name in IMAGES if name in baseline and current[name] != baseline[name]]
+    added = [name for name in IMAGES if name not in baseline]
+    return changed, added
+
+
+def _hmac_sha256(key: bytes, message: str) -> bytes:
+    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _sign_sigv4(
+    *,
+    method: str,
+    host: str,
+    canonical_uri: str,
+    headers: dict[str, str],
+    payload_sha256: str,
+    access_key_id: str,
+    secret_access_key: str,
+    amz_date: str,
+    region: str = "auto",
+    service: str = "s3",
+    canonical_querystring: str = "",
+) -> tuple[str, str]:
+    """Compute AWS Signature Version 4 `(signed_headers, authorization)`."""
+    date_stamp = amz_date[:8]
+    canonical_items = sorted((k.lower(), " ".join(v.strip().split())) for k, v in headers.items())
+    canonical_headers = "".join(f"{k}:{v}\n" for k, v in canonical_items)
+    signed_headers = ";".join(k for k, _ in canonical_items)
+    canonical_request = "\n".join(
+        [
+            method.upper(),
+            canonical_uri,
+            canonical_querystring,
+            canonical_headers,
+            signed_headers,
+            payload_sha256,
+        ]
+    )
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+    k_date = _hmac_sha256(f"AWS4{secret_access_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, service)
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    authorization = (
+        f"AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return signed_headers, authorization
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"unexpected redirect ({code})", headers, fp)
+
+
+def upload_r2(
+    folder: Path,
+    *,
+    commit: str,
+    published: dict | None,
+    prefix: str,
+    account_id: str,
+    bucket: str,
+    public_url: str,
+    access_key_id: str,
+    secret_access_key: str,
+    retries: int = 3,
+    retry_delay: float = 2.0,
+    timeout: float = 30.0,
+    total_timeout: float = 120.0,
+    _endpoint_override: str | None = None,
+) -> tuple[str | None, list[str]]:
+    """Validate `folder` as data and PUT changed/new PNGs to Cloudflare R2.
+
+    Returns `(preview_base_url, uploaded_names)`, or `(None, [])` when every
+    image matches the published baseline.
+    """
+    manifest = validate(folder, commit)
+    account_id = account_id.lower()
+    if not R2_ACCOUNT_ID.fullmatch(account_id):
+        raise Invalid("R2_ACCOUNT_ID must be 32 hex digits")
+    if not R2_BUCKET.fullmatch(bucket):
+        raise Invalid("R2_BUCKET must be a valid lowercase bucket name")
+    clean_prefix = _validate_r2_prefix(prefix)
+    clean_public_url = _validate_base_url(public_url, "R2_PUBLIC_URL")
+    if not access_key_id or not secret_access_key:
+        raise Invalid("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be set")
+    if timeout <= 0 or total_timeout <= 0:
+        raise Invalid("upload timeouts must be positive")
+
+    changed, added = changed_and_new(manifest, published)
+    selected = set(changed) | set(added)
+    to_upload = [name for name in IMAGES if name in selected]
+    if not to_upload:
+        return None, []
+
+    if _endpoint_override is not None:
+        endpoint = _endpoint_override.rstrip("/")
+        host = urllib.parse.urlsplit(endpoint).netloc
+    else:
+        host = f"{account_id}.r2.cloudflarestorage.com"
+        endpoint = f"https://{host}"
+
+    deadline = time.monotonic() + total_timeout
+    opener = urllib.request.build_opener(_NoRedirect())
+    for name in to_upload:
+        data = _read_limited(folder / name, MAX_IMAGE_BYTES)
+        payload_sha256 = hashlib.sha256(data).hexdigest()
+        key = f"{clean_prefix}/{name}"
+        canonical_uri = "/" + urllib.parse.quote(f"{bucket}/{key}", safe="/-_.~")
+        url = f"{endpoint}{canonical_uri}"
+        for attempt in range(1, retries + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Invalid(f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline")
+            request_timeout = min(timeout, remaining)
+            amz_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            signed_headers_map = {
+                "cache-control": R2_CACHE_CONTROL,
+                "content-type": "image/png",
+                "host": host,
+                "x-amz-content-sha256": payload_sha256,
+                "x-amz-date": amz_date,
+            }
+            _, authorization = _sign_sigv4(
+                method="PUT",
+                host=host,
+                canonical_uri=canonical_uri,
+                headers=signed_headers_map,
+                payload_sha256=payload_sha256,
+                access_key_id=access_key_id,
+                secret_access_key=secret_access_key,
+                amz_date=amz_date,
+            )
+            request = urllib.request.Request(
+                url,
+                data=data,
+                method="PUT",
+                headers={
+                    "Host": host,
+                    "Content-Type": "image/png",
+                    "Cache-Control": R2_CACHE_CONTROL,
+                    "x-amz-content-sha256": payload_sha256,
+                    "x-amz-date": amz_date,
+                    "Authorization": authorization,
+                },
+            )
+            try:
+                with opener.open(request, timeout=request_timeout) as response:
+                    status = getattr(response, "status", 200)
+                    if not 200 <= status < 300:
+                        raise Invalid(f"R2 upload of {name} returned HTTP {status}")
+                break
+            except urllib.error.HTTPError as error:
+                code = error.code
+                error.close()
+                if code in TRANSIENT_HTTP_STATUS and attempt < retries:
+                    delay = retry_delay * attempt
+                    if time.monotonic() + delay >= deadline:
+                        raise Invalid(
+                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
+                        ) from None
+                    time.sleep(delay)
+                    continue
+                raise Invalid(f"R2 upload of {name} failed with HTTP {code}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                if attempt < retries:
+                    delay = retry_delay * attempt
+                    if time.monotonic() + delay >= deadline:
+                        raise Invalid(
+                            f"R2 upload of {name} exceeded overall {total_timeout:g}s deadline"
+                        ) from None
+                    time.sleep(delay)
+                    continue
+                raise Invalid(f"R2 upload of {name} failed: {type(error).__name__}") from None
+
+    return f"{clean_public_url}/{clean_prefix}", to_upload
+
+
 def pr_comment(
     new: dict,
     published: dict | None,
@@ -319,6 +543,8 @@ def pr_comment(
     commit: str,
     run_url: str,
     artifact_url: str | None = None,
+    preview_url: str | None = None,
+    baseline_url: str | None = None,
 ) -> str:
     """Render a sticky Markdown PR summary comparing captured pixels to the baseline."""
     if not COMMIT.fullmatch(commit):
@@ -328,14 +554,15 @@ def pr_comment(
         raise Invalid("new manifest has no pixel hashes")
     _validate_http_url(run_url, "run_url")
     clean_artifact_url = _validate_http_url(artifact_url, "artifact_url") if artifact_url else None
+    clean_preview_url = _validate_base_url(preview_url, "preview_url") if preview_url else None
+    clean_baseline_url = _validate_base_url(baseline_url, "baseline_url") if baseline_url else None
 
     baseline = published_pixel_map(published)
     baseline_commit = source_commit(published)
     short_commit = commit[:7]
+    changed, added = changed_and_new(new, published)
 
     if baseline is not None:
-        changed = [name for name in IMAGES if name in baseline and current[name] != baseline[name]]
-        added = [name for name in IMAGES if name not in baseline]
         removed = sorted(set(baseline) - set(IMAGES))
         if not changed and not added and not removed:
             headline = "### Screenshots — no visual changes"
@@ -380,12 +607,40 @@ def pr_comment(
             hashes = f"`{new_hash}`"
         rows.append(f"| {label} | `{name}` | {status} | {hashes} |")
 
+    previews: list[str] = []
+    if clean_preview_url and (changed or added):
+        before_label = f"Before (`{baseline_commit[:7]}`)" if baseline_commit else "Before"
+        after_label = f"After (`{short_commit}`)"
+        for name in IMAGES:
+            label = SCREEN_LABELS[name]
+            if name in changed:
+                previews.extend(["", f"#### {label} (`{name}`) — Changed", ""])
+                if clean_baseline_url:
+                    previews.extend(
+                        [
+                            f"| {before_label} | {after_label} |",
+                            "| --- | --- |",
+                            f"| ![Before: {label}]({clean_baseline_url}/{name}) | ![After: {label}]({clean_preview_url}/{name}) |",
+                        ]
+                    )
+                else:
+                    previews.append(f"![After: {label}]({clean_preview_url}/{name})")
+            elif name in added:
+                previews.extend(
+                    [
+                        "",
+                        f"#### {label} (`{name}`) — New",
+                        "",
+                        f"![{label}]({clean_preview_url}/{name})",
+                    ]
+                )
+
     if clean_artifact_url:
         footer = f"[Download screenshots artifact]({clean_artifact_url}) · [View workflow run]({run_url})"
     else:
         footer = f"[View workflow run and screenshots artifact]({run_url})"
 
-    return "\n".join([PR_COMMENT_MARKER, headline, "", subtitle, "", *rows, "", footer]) + "\n"
+    return "\n".join([PR_COMMENT_MARKER, headline, "", subtitle, "", *rows, *previews, "", footer]) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -406,6 +661,14 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--commit", required=True)
     command.add_argument("--run-url", required=True)
     command.add_argument("--artifact-url", default="")
+    command.add_argument("--preview-url", default="")
+    command.add_argument("--baseline-url", default="")
+    command = commands.add_parser("upload-r2", help="upload changed/new PNGs to Cloudflare R2")
+    command.add_argument("folder", type=Path)
+    command.add_argument("published", type=Path, nargs="?")
+    command.add_argument("--commit", required=True)
+    command.add_argument("--prefix", required=True)
+    command.add_argument("--timeout", type=float, default=120.0, help="overall upload deadline in seconds")
     args = parser.parse_args(argv)
     try:
         if args.command == "manifest":
@@ -415,6 +678,24 @@ def main(argv: list[str] | None = None) -> int:
             print("artifact valid")
         elif args.command == "source-commit":
             print(source_commit(read_published(args.published)))
+        elif args.command == "upload-r2":
+            preview_url, uploaded = upload_r2(
+                args.folder,
+                commit=args.commit,
+                published=read_published(args.published),
+                prefix=args.prefix,
+                account_id=os.environ.get("R2_ACCOUNT_ID", "").strip(),
+                bucket=os.environ.get("R2_BUCKET", "").strip(),
+                public_url=os.environ.get("R2_PUBLIC_URL", "").strip(),
+                access_key_id=os.environ.get("R2_ACCESS_KEY_ID", "").strip(),
+                secret_access_key=os.environ.get("R2_SECRET_ACCESS_KEY", "").strip(),
+                total_timeout=args.timeout,
+            )
+            if preview_url:
+                print(preview_url)
+                print(f"uploaded {len(uploaded)} screenshot(s) to R2: {', '.join(uploaded)}", file=sys.stderr)
+            else:
+                print("no changed or new screenshots to upload to R2", file=sys.stderr)
         elif args.command == "pr-comment":
             sys.stdout.write(
                 pr_comment(
@@ -423,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
                     commit=args.commit,
                     run_url=args.run_url,
                     artifact_url=args.artifact_url or None,
+                    preview_url=args.preview_url or None,
+                    baseline_url=args.baseline_url or None,
                 )
             )
         else:

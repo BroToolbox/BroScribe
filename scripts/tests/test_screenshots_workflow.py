@@ -1,6 +1,7 @@
 """Validate the screenshots workflow and its manifest helper offline."""
 
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
@@ -12,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -389,7 +392,36 @@ class Workflow(unittest.TestCase):
         self.assertIn("    permissions:\n      contents: write\n", self.jobs["publish"])
         self.assertEqual(1, len(re.findall(r"(?m)^ +contents: write$", self.workflow)))
         self.assertEqual(1, len(re.findall(r"(?m)^ +pull-requests: write$", self.workflow)))
-        self.assertNotIn("secrets.", self.workflow)
+        for job in ("capture", "publish"):
+            self.assertNotIn("secrets.", self.jobs[job])
+            self.assertNotIn("vars.", self.jobs[job])
+            self.assertNotIn("environment:", self.jobs[job])
+        self.assertIn("    environment: screenshots-preview\n", self.jobs["comment"])
+        self.assertEqual(
+            ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"],
+            sorted(set(re.findall(r"secrets\.([A-Z0-9_]+)", self.workflow))),
+        )
+        self.assertEqual(
+            ["R2_ACCOUNT_ID", "R2_BUCKET", "R2_PUBLIC_URL"],
+            sorted(set(re.findall(r"vars\.([A-Z0-9_]+)", self.workflow))),
+        )
+        # R2 credentials stay confined to the bounded upload step; GitHub token stays out of it.
+        prep_step = self.jobs["comment"].split("      - name: Check PR head and fetch baseline\n", 1)[1].split(
+            "      - name: Upload changed screenshots to R2\n", 1
+        )[0]
+        r2_step = self.jobs["comment"].split("      - name: Upload changed screenshots to R2\n", 1)[1].split(
+            "      - name: Post or update the PR screenshot summary\n", 1
+        )[0]
+        post_step = self.jobs["comment"].split("      - name: Post or update the PR screenshot summary\n", 1)[1]
+        for non_r2_step in (prep_step, post_step):
+            self.assertNotIn("secrets.R2_", non_r2_step)
+            self.assertNotIn("vars.R2_", non_r2_step)
+        self.assertNotIn("github.token", r2_step)
+        self.assertNotIn("GH_TOKEN", r2_step)
+        self.assertNotIn("READ_TOKEN", r2_step)
+        self.assertIn("        timeout-minutes: 2\n", r2_step)
+        self.assertIn("        continue-on-error: true\n", r2_step)
+        self.assertIn("--timeout 90", r2_step)
 
     def test_publish_and_comment_guards_are_exact(self):
         self.assertIn(
@@ -427,7 +459,9 @@ class Workflow(unittest.TestCase):
         for job in ("capture", "comment", "publish"):
             self.assertEqual(ci_checkout, self.jobs[job].split(marker, 1)[1].split("      - name:", 1)[0])
         for section in (
-            self.jobs["comment"].split("      - name: Post or update the PR screenshot summary", 1)[1],
+            self.jobs["comment"].split("      - name: Check PR head and fetch baseline", 1)[1].split(
+                "      - name: Upload changed screenshots to R2", 1
+            )[0],
             self.jobs["publish"].split("      - name: Replace the screenshots branch", 1)[1],
         ):
             self.assertIn('echo "::add-mask::${auth}"', section)
@@ -801,6 +835,264 @@ class PrComment(unittest.TestCase):
                 shots.pr_comment(same, None, commit=COMMIT, run_url=bad_url)
             with self.subTest(("artifact", bad_url)), self.assertRaises(shots.Invalid):
                 shots.pr_comment(same, None, commit=COMMIT, run_url="https://example.invalid/run", artifact_url=bad_url)
+        for bad_base in (
+            "http://pub-example.r2.dev/pr-1",
+            "https://pub-example.r2.dev/pr-1?token=1",
+            "https://pub-example.r2.dev/pr-1#frag",
+            "https://pub-example.r2.dev/a)b",
+        ):
+            with self.subTest(("preview", bad_base)), self.assertRaises(shots.Invalid):
+                shots.pr_comment(
+                    same, None, commit=COMMIT, run_url="https://example.invalid/run", preview_url=bad_base
+                )
+            with self.subTest(("baseline", bad_base)), self.assertRaises(shots.Invalid):
+                shots.pr_comment(
+                    same, None, commit=COMMIT, run_url="https://example.invalid/run", baseline_url=bad_base
+                )
+
+    def test_renders_inline_before_after_and_new_previews_when_preview_url_is_given(self):
+        base = self.manifest(10, commit="b" * 40)
+        same = self.manifest(10, commit=COMMIT)
+        # Unchanged PR stays compact with zero inline images even if URLs are passed.
+        unchanged = shots.pr_comment(
+            same,
+            base,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+            preview_url="https://pub-example.r2.dev/pr-26/42-1/",
+            baseline_url="https://raw.githubusercontent.com/BroToolbox/BroScribe/" + "d" * 40,
+        )
+        self.assertNotIn("![", unchanged)
+
+        # Changed + New renders Before/After table for Changed and inline image for New, omitting Unchanged.
+        partial = json.loads(json.dumps(same))
+        partial["images"]["meeting-dark.png"]["pixels_sha256"] = "1" * 64
+        legacy_base = json.loads(json.dumps(base))
+        legacy_base["images"].pop("settings.png")
+        rendered = shots.pr_comment(
+            partial,
+            legacy_base,
+            commit=COMMIT,
+            run_url="https://github.com/BroToolbox/BroScribe/actions/runs/42",
+            preview_url="https://pub-example.r2.dev/pr-26/42-1/",
+            baseline_url="https://raw.githubusercontent.com/BroToolbox/BroScribe/" + "d" * 40,
+        )
+        self.assertIn("#### Meeting (dark) (`meeting-dark.png`) — Changed", rendered)
+        self.assertIn("| Before (`bbbbbbb`) | After (`aaaaaaa`) |", rendered)
+        self.assertIn(
+            f"| ![Before: Meeting (dark)](https://raw.githubusercontent.com/BroToolbox/BroScribe/{'d' * 40}/meeting-dark.png) "
+            "| ![After: Meeting (dark)](https://pub-example.r2.dev/pr-26/42-1/meeting-dark.png) |",
+            rendered,
+        )
+        self.assertIn("#### Settings (Privacy) (`settings.png`) — New", rendered)
+        self.assertIn("![Settings (Privacy)](https://pub-example.r2.dev/pr-26/42-1/settings.png)", rendered)
+        self.assertNotIn("#### Today (`library.png`)", rendered)
+
+
+class R2Upload(unittest.TestCase):
+    ACCOUNT = "0123456789abcdef0123456789abcdef"
+    BUCKET = "broscribe-screenshots-preview"
+    PUBLIC_URL = "https://pub-synthetic.r2.dev"
+
+    def test_sigv4_matches_aws_specification_vector(self):
+        # Official AWS S3 SigV4 GET Object test vector.
+        empty_sha256 = hashlib.sha256(b"").hexdigest()
+        signed_headers, authorization = shots._sign_sigv4(
+            method="GET",
+            host="examplebucket.s3.amazonaws.com",
+            canonical_uri="/test.txt",
+            headers={
+                "host": "examplebucket.s3.amazonaws.com",
+                "range": "bytes=0-9",
+                "x-amz-content-sha256": empty_sha256,
+                "x-amz-date": "20130524T000000Z",
+            },
+            payload_sha256=empty_sha256,
+            access_key_id="AKIAIOSFODNN7EXAMPLE",
+            secret_access_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            amz_date="20130524T000000Z",
+            region="us-east-1",
+            service="s3",
+        )
+        self.assertEqual("host;range;x-amz-content-sha256;x-amz-date", signed_headers)
+        self.assertEqual(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
+            "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, "
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+            authorization,
+        )
+
+    def start_server(self, statuses, *, delay=0.0):
+        received = []
+        queue = list(statuses)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                received.append(
+                    {
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                        "body": body,
+                    }
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                code = queue.pop(0) if queue else 200
+                try:
+                    self.send_response(code)
+                    if code in (301, 302, 307, 308):
+                        self.send_header("Location", "http://127.0.0.1:1/redirected")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return f"http://127.0.0.1:{server.server_port}", received
+
+    def test_uploads_only_changed_and_new_pngs_with_sigv4_headers_and_retries(self):
+        endpoint, received = self.start_server([503, 200, 200])
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "artifact"
+            write_artifact(folder, commit=COMMIT, shade=10)
+            baseline = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+
+            # When nothing changed, zero HTTP requests are made.
+            url, uploaded = shots.upload_r2(
+                folder,
+                commit=COMMIT,
+                published=baseline,
+                prefix="pr-26/42-1",
+                account_id=self.ACCOUNT,
+                bucket=self.BUCKET,
+                public_url=self.PUBLIC_URL,
+                access_key_id="synthetic-ak",
+                secret_access_key="synthetic-sk",
+                retry_delay=0.01,
+                _endpoint_override=endpoint,
+            )
+            self.assertIsNone(url)
+            self.assertEqual([], uploaded)
+            self.assertEqual([], received)
+
+            # Mutate one screen and remove one from baseline -> uploads exactly those 2 (retrying initial 503).
+            (folder / "people.png").write_bytes(solid(99))
+            shots.write_manifest(folder, COMMIT)
+            baseline["images"].pop("settings.png")
+            url, uploaded = shots.upload_r2(
+                folder,
+                commit=COMMIT,
+                published=baseline,
+                prefix="pr-26/42-1",
+                account_id=self.ACCOUNT.upper(),
+                bucket=self.BUCKET,
+                public_url=self.PUBLIC_URL + "/",
+                access_key_id="synthetic-ak",
+                secret_access_key="synthetic-sk",
+                retry_delay=0.01,
+                _endpoint_override=endpoint,
+            )
+            self.assertEqual(f"{self.PUBLIC_URL}/pr-26/42-1", url)
+            self.assertEqual(["people.png", "settings.png"], uploaded)
+            # 1 failed attempt (503) + 2 successful PUTs = 3 total requests.
+            self.assertEqual(3, len(received))
+            self.assertEqual(f"/{self.BUCKET}/pr-26/42-1/people.png", received[0]["path"])
+            self.assertEqual(f"/{self.BUCKET}/pr-26/42-1/people.png", received[1]["path"])
+            self.assertEqual(f"/{self.BUCKET}/pr-26/42-1/settings.png", received[2]["path"])
+            for req, name in ((received[1], "people.png"), (received[2], "settings.png")):
+                raw = (folder / name).read_bytes()
+                self.assertEqual(raw, req["body"])
+                self.assertEqual("image/png", req["headers"]["content-type"])
+                self.assertEqual(shots.R2_CACHE_CONTROL, req["headers"]["cache-control"])
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), req["headers"]["x-amz-content-sha256"])
+                self.assertIn("/auto/s3/aws4_request", req["headers"]["authorization"])
+                self.assertIn("SignedHeaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date", req["headers"]["authorization"])
+
+    def test_refuses_redirects_permanent_4xx_and_invalid_inputs_without_leaking_secrets(self):
+        for code in (403, 302):
+            with self.subTest(code=code):
+                endpoint, received = self.start_server([code])
+                with tempfile.TemporaryDirectory() as root:
+                    folder = Path(root) / "artifact"
+                    write_artifact(folder, commit=COMMIT, shade=10)
+                    with self.assertRaises(shots.Invalid) as ctx:
+                        shots.upload_r2(
+                            folder,
+                            commit=COMMIT,
+                            published=None,
+                            prefix="pr-26/42-1",
+                            account_id=self.ACCOUNT,
+                            bucket=self.BUCKET,
+                            public_url=self.PUBLIC_URL,
+                            access_key_id="TOP_SECRET_AK",
+                            secret_access_key="TOP_SECRET_SK",
+                            retry_delay=0.01,
+                            _endpoint_override=endpoint,
+                        )
+                    self.assertEqual(1, len(received))
+                    self.assertNotIn("TOP_SECRET_AK", str(ctx.exception))
+                    self.assertNotIn("TOP_SECRET_SK", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "artifact"
+            write_artifact(folder, commit=COMMIT, shade=10)
+            bad_cases = [
+                {"account_id": "not-hex"},
+                {"bucket": "Bad_Bucket"},
+                {"prefix": "../escape"},
+                {"prefix": "/leading-slash"},
+                {"public_url": "http://insecure.example.invalid"},
+                {"access_key_id": ""},
+            ]
+            for overrides in bad_cases:
+                kwargs = dict(
+                    commit=COMMIT,
+                    published=None,
+                    prefix="pr-26/42-1",
+                    account_id=self.ACCOUNT,
+                    bucket=self.BUCKET,
+                    public_url=self.PUBLIC_URL,
+                    access_key_id="synthetic-ak",
+                    secret_access_key="synthetic-sk",
+                )
+                kwargs.update(overrides)
+                with self.subTest(overrides=overrides), self.assertRaises(shots.Invalid):
+                    shots.upload_r2(folder, **kwargs)
+
+    def test_enforces_overall_upload_deadline(self):
+        endpoint, received = self.start_server([503] * 10, delay=0.05)
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "artifact"
+            write_artifact(folder, commit=COMMIT, shade=10)
+            started = time.monotonic()
+            with self.assertRaisesRegex(shots.Invalid, "exceeded overall"):
+                shots.upload_r2(
+                    folder,
+                    commit=COMMIT,
+                    published=None,
+                    prefix="pr-26/42-1",
+                    account_id=self.ACCOUNT,
+                    bucket=self.BUCKET,
+                    public_url=self.PUBLIC_URL,
+                    access_key_id="synthetic-ak",
+                    secret_access_key="synthetic-sk",
+                    retries=3,
+                    retry_delay=0.5,
+                    timeout=5.0,
+                    total_timeout=0.15,
+                    _endpoint_override=endpoint,
+                )
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(1, len(received))
 
 
 @unittest.skipUnless(
@@ -808,13 +1100,21 @@ class PrComment(unittest.TestCase):
     "POSIX bash and git are required",
 )
 class CommentStep(unittest.TestCase):
-    """Run the PR comment step's script against a local bare repository and stub gh CLI."""
+    """Run the PR comment steps' scripts against a local bare repository and stub gh CLI."""
 
     def setUp(self):
         workflow = (REPO / ".github/workflows/screenshots.yml").read_text(encoding="utf-8")
         comment_job = workflow.split("\n  comment:\n", 1)[1].split("\n  publish:\n", 1)[0]
-        step = comment_job.split("      - name: Post or update the PR screenshot summary\n", 1)[1]
-        self.script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        prep = comment_job.split("      - name: Check PR head and fetch baseline\n", 1)[1].split(
+            "      - name: Upload changed screenshots to R2\n", 1
+        )[0]
+        r2 = comment_job.split("      - name: Upload changed screenshots to R2\n", 1)[1].split(
+            "      - name: Post or update the PR screenshot summary\n", 1
+        )[0]
+        post = comment_job.split("      - name: Post or update the PR screenshot summary\n", 1)[1]
+        self.prep_script = textwrap.dedent(prep.split("        run: |\n", 1)[1])
+        self.r2_script = textwrap.dedent(r2.split("        run: |\n", 1)[1])
+        self.post_script = textwrap.dedent(post.split("        run: |\n", 1)[1])
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.server = self.root / "server"
@@ -850,7 +1150,17 @@ class CommentStep(unittest.TestCase):
         self.git("commit", "--quiet", "-m", "baseline", cwd=branch)
         self.git("push", "--quiet", "--force", str(self.remote), "HEAD:refs/heads/screenshots", cwd=branch)
 
-    def run_comment(self, *, pr_head, api_head, shade, existing_comments=None, artifact_id="777", succeed=True):
+    def run_comment(
+        self,
+        *,
+        pr_head,
+        api_head,
+        shade,
+        existing_comments=None,
+        artifact_id="777",
+        extra_env=None,
+        succeed=True,
+    ):
         self.runs = getattr(self, "runs", 0) + 1
         run = self.root / f"run-{self.runs}"
         checkout = run / "checkout"
@@ -908,15 +1218,15 @@ class CommentStep(unittest.TestCase):
         )
         gh_stub.chmod(0o755)
         summary = run / "summary.md"
-        env = {
+        base_env = {
             **os.environ,
             "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
             "GH_STUB_STATE": str(state_file),
-            "GH_TOKEN": "synthetic-gh-token",
-            "READ_TOKEN": "synthetic-read-token",
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_SHA": self.base_commit,
             "GITHUB_RUN_ID": "12345",
+            "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_STEP_SUMMARY": str(summary),
             "RUNNER_TEMP": str(run),
             "PR_NUMBER": "20",
@@ -925,14 +1235,69 @@ class CommentStep(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
         }
-        result = subprocess.run(["bash", "-c", self.script], cwd=checkout, env=env, capture_output=True, text=True)
+
+        def parse_outputs(path: Path) -> dict[str, str]:
+            outputs: dict[str, str] = {}
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        outputs[k] = v
+            return outputs
+
+        # Step 1: Check PR head and fetch baseline (GitHub token only; no R2 env).
+        prep_out = run / "prep-output.txt"
+        prep_env = {
+            **base_env,
+            "GITHUB_OUTPUT": str(prep_out),
+            "GH_TOKEN": "synthetic-gh-token",
+            "READ_TOKEN": "synthetic-read-token",
+        }
+        prep_res = subprocess.run(["bash", "-c", self.prep_script], cwd=checkout, env=prep_env, capture_output=True, text=True)
+        combined = prep_res.stdout + prep_res.stderr
         if succeed:
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        else:
-            self.assertNotEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertNotIn("synthetic-gh-token", result.stdout + result.stderr)
-        self.assertNotIn("synthetic-read-token", result.stdout + result.stderr)
-        return result.stdout + result.stderr, json.loads(state_file.read_text(encoding="utf-8")), summary
+            self.assertEqual(0, prep_res.returncode, combined)
+        elif prep_res.returncode != 0:
+            return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
+        prep_outputs = parse_outputs(prep_out)
+
+        if prep_outputs.get("skip") != "true":
+            # Step 2: Upload changed screenshots to R2 (R2 env only; no GitHub tokens; continue-on-error).
+            r2_out = run / "r2-output.txt"
+            r2_env = {
+                **base_env,
+                "GITHUB_OUTPUT": str(r2_out),
+                "R2_ACCOUNT_ID": "",
+                "R2_BUCKET": "",
+                "R2_PUBLIC_URL": "",
+                "R2_ACCESS_KEY_ID": "",
+                "R2_SECRET_ACCESS_KEY": "",
+            }
+            if extra_env:
+                r2_env.update(extra_env)
+            r2_res = subprocess.run(["bash", "-c", self.r2_script], cwd=checkout, env=r2_env, capture_output=True, text=True)
+            combined += r2_res.stdout + r2_res.stderr
+            r2_outputs = parse_outputs(r2_out)
+            r2_outcome = "success" if r2_res.returncode == 0 else "failure"
+
+            # Step 3: Post or update the PR screenshot summary (GitHub token only; no R2 env).
+            post_env = {
+                **base_env,
+                "GH_TOKEN": "synthetic-gh-token",
+                "BASELINE_URL": prep_outputs.get("baseline_url", ""),
+                "PREVIEW_URL": r2_outputs.get("preview_url", "") if r2_outcome == "success" else "",
+                "R2_OUTCOME": r2_outcome,
+            }
+            post_res = subprocess.run(["bash", "-c", self.post_script], cwd=checkout, env=post_env, capture_output=True, text=True)
+            combined += post_res.stdout + post_res.stderr
+            if succeed:
+                self.assertEqual(0, post_res.returncode, combined)
+            else:
+                self.assertNotEqual(0, post_res.returncode, combined)
+
+        self.assertNotIn("synthetic-gh-token", combined)
+        self.assertNotIn("synthetic-read-token", combined)
+        return combined, json.loads(state_file.read_text(encoding="utf-8")), summary
 
     def test_posts_new_comment_and_updates_sticky_bot_comment_in_place(self):
         self.publish_baseline(shade=10)
@@ -983,6 +1348,40 @@ class CommentStep(unittest.TestCase):
         self.assertEqual(1, len(writes))
         self.assertIn("no published baseline", writes[0]["body"])
         self.assertIn("https://github.com/owner/repo/actions/runs/12345)", writes[0]["body"])
+
+    def test_warns_and_falls_back_when_r2_config_is_partial_or_upload_fails(self):
+        self.publish_baseline(shade=10)
+        head = "f" * 40
+        out, state, _ = self.run_comment(
+            pr_head=head,
+            api_head=head,
+            shade=25,
+            extra_env={"R2_BUCKET": "broscribe-screenshots-preview", "R2_PUBLIC_URL": "https://pub-x.r2.dev"},
+        )
+        self.assertIn("::warning::Incomplete R2 configuration", out)
+        writes = [c for c in state["calls"] if c["method"] == "POST"]
+        self.assertEqual(1, len(writes))
+        self.assertNotIn("![", writes[0]["body"])
+
+        # All 5 set with invalid account id -> upload-r2 fails cleanly, warns, never leaks secrets, still posts.
+        out2, state2, _ = self.run_comment(
+            pr_head=head,
+            api_head=head,
+            shade=25,
+            extra_env={
+                "R2_ACCOUNT_ID": "invalid-account",
+                "R2_BUCKET": "broscribe-screenshots-preview",
+                "R2_PUBLIC_URL": "https://pub-x.r2.dev",
+                "R2_ACCESS_KEY_ID": "synthetic-r2-ak",
+                "R2_SECRET_ACCESS_KEY": "synthetic-r2-sk",
+            },
+        )
+        self.assertIn("::warning::R2 screenshot preview upload failed", out2)
+        self.assertNotIn("synthetic-r2-ak", out2)
+        self.assertNotIn("synthetic-r2-sk", out2)
+        writes2 = [c for c in state2["calls"] if c["method"] == "POST"]
+        self.assertEqual(1, len(writes2))
+        self.assertNotIn("![", writes2[0]["body"])
 
 
 if __name__ == "__main__":
