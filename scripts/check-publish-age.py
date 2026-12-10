@@ -222,7 +222,8 @@ class Index:
             raise CheckError("--offline needs --index-dir")
         self.directory = directory
         self.offline = offline
-        parsed = urlparse(INDEX)
+        self.base_url = INDEX.rstrip("/")
+        parsed = urlparse(self.base_url)
         self._host = parsed.netloc
         self._base_path = parsed.path.rstrip("/")
         self._ssl_context = ssl.create_default_context()

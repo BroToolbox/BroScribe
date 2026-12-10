@@ -139,8 +139,6 @@ unpack_bz2_tar() {
         local candidate
         candidate="$(cygpath -u "${PROGRAMFILES:-C:\\Program Files}/7-Zip/7z.exe")"
         [[ -x "$candidate" ]] && seven_zip="$candidate"
-      elif [[ -x "/c/Program Files/7-Zip/7z.exe" ]]; then
-        seven_zip="/c/Program Files/7-Zip/7z.exe"
       fi
       if [[ -n "$seven_zip" ]]; then
         if command -v cygpath >/dev/null 2>&1; then

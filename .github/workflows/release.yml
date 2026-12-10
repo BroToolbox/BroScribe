@@ -800,9 +800,22 @@ jobs:
           install -m 700 target/release/broscribe-update-sign "$RUNNER_TEMP/broscribe-update-sign"
           git diff --exit-code -- Cargo.lock
 
-      - name: Download verified packages
+      - name: Download verified macOS package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          pattern: macos-arm64-*
+          path: downloads
+
+      - name: Download verified Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: linux-*
+          path: downloads
+
+      - name: Download verified Windows package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: windows-x64-*
           path: downloads
 
       - name: Build the combined update manifest
@@ -959,16 +972,7 @@ jobs:
               sleep $((attempt * 5))
             done
             # Remove stale assets from any prior build number or signing mode on this draft.
-            while IFS= read -r stale; do
-              [[ -n "$stale" ]] || continue
-              for attempt in 1 2 3; do
-                if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
-                  break
-                fi
-                [[ "$attempt" -lt 3 ]] || exit 1
-                sleep $((attempt * 5))
-              done
-            done < <(python3 - "$existing_json" "${assets[@]}" <<'PY'
+            python3 - "$existing_json" "${assets[@]}" > "$RUNNER_TEMP/stale-assets.txt" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -978,7 +982,39 @@ jobs:
           for name in sorted(existing - desired):
               print(name)
           PY
-            )
+            while IFS= read -r stale; do
+              [[ -n "$stale" ]] || continue
+              for attempt in 1 2 3; do
+                if gh release delete-asset "$GITHUB_REF_NAME" "$stale" --yes; then
+                  break
+                fi
+                # If GitHub deleted the asset but the runner lost the response, confirm it is absent.
+                recheck_gone=false
+                for view_attempt in 1 2 3; do
+                  if gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/recheck-assets.json" 2>/dev/null; then
+                    if python3 - "$RUNNER_TEMP/recheck-assets.json" "$stale" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          names = {a["name"] for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("assets", [])}
+          raise SystemExit(0 if sys.argv[2] not in names else 1)
+          PY
+                    then
+                      recheck_gone=true
+                    fi
+                    break
+                  fi
+                  [[ "$view_attempt" -lt 3 ]] || break
+                  sleep $((view_attempt * 5))
+                done
+                if [[ "$recheck_gone" == true ]]; then
+                  break
+                fi
+                [[ "$attempt" -lt 3 ]] || exit 1
+                sleep $((attempt * 5))
+              done
+            done < "$RUNNER_TEMP/stale-assets.txt"
           else
             # Create the empty draft first so an upload retry never creates duplicate drafts.
             for attempt in 1 2 3; do
@@ -986,9 +1022,32 @@ jobs:
                 --notes-file "$release_notes"; then
                 break
               fi
-              if gh release view "$GITHUB_REF_NAME" --json isDraft > "$existing_json" 2>/dev/null \
-                && [[ "$(jq -r .isDraft "$existing_json")" == "true" ]]; then
+              # Only retry create if GitHub confirms the release is still absent (404);
+              # fail closed on ambiguous API errors to avoid creating duplicate drafts.
+              view_state="error"
+              for view_attempt in 1 2 3; do
+                if gh release view "$GITHUB_REF_NAME" --json isDraft > "$existing_json" 2> "$existing_err"; then
+                  if [[ "$(jq -r .isDraft "$existing_json")" == "true" ]]; then
+                    view_state="draft"
+                  else
+                    view_state="published"
+                  fi
+                  break
+                fi
+                if grep -qiE 'release not found|HTTP 404' "$existing_err"; then
+                  view_state="missing"
+                  break
+                fi
+                [[ "$view_attempt" -lt 3 ]] || break
+                sleep $((view_attempt * 5))
+              done
+              if [[ "$view_state" == "draft" ]]; then
                 break
+              fi
+              if [[ "$view_state" != "missing" ]]; then
+                [[ "$view_state" == "published" ]] && echo "Refusing to modify an already published release for $GITHUB_REF_NAME." >&2
+                [[ -s "$existing_err" ]] && cat "$existing_err" >&2
+                exit 1
               fi
               [[ "$attempt" -lt 3 ]] || exit 1
               sleep $((attempt * 5))
@@ -1018,6 +1077,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import time
 
           staged = {a["name"]: a for a in json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["assets"]}
           tag = sys.argv[2]
@@ -1035,10 +1095,17 @@ jobs:
                       raise SystemExit(f"Staged digest mismatch for {name}: {digest} != {expected}")
               else:
                   with tempfile.TemporaryDirectory() as tmp:
-                      subprocess.run(
-                          ["gh", "release", "download", tag, "--pattern", name, "--dir", tmp, "--clobber"],
-                          check=True,
-                      )
+                      for attempt in (1, 2, 3):
+                          try:
+                              subprocess.run(
+                                  ["gh", "release", "download", tag, "--pattern", name, "--dir", tmp, "--clobber"],
+                                  check=True,
+                              )
+                              break
+                          except subprocess.CalledProcessError:
+                              if attempt == 3:
+                                  raise
+                              time.sleep(attempt * 5)
                       actual = "sha256:" + hashlib.sha256((Path(tmp) / name).read_bytes()).hexdigest()
                   if actual != expected:
                       raise SystemExit(f"Downloaded staged digest mismatch for {name}: {actual} != {expected}")

@@ -523,6 +523,10 @@ def check_draft_assets(tag: str, files: list[Path], envelope: bool) -> list[str]
         if label == "macos-arm64" and parent != ("macos-arm64-adhoc" if package.endswith("-adhoc")
                                                  else "macos-arm64-notarized"):
             raise MetadataError(f"{parent} disagrees with its macOS assets ({package})")
+        if label == "windows-x64" and parent not in (
+                "windows-x64-unsigned", "windows-x64-authenticode-untimestamped",
+                "windows-x64-authenticode-timestamped"):
+            raise MetadataError(f"{parent} is not a recognized Windows signing folder")
     return names
 
 
@@ -570,19 +574,30 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
             if adhoc:
                 continue  # The verified preview is useful as a manual download only.
             dmg = artifact.with_suffix(".dmg")
-            if dmg.is_file():
-                dmg_problems = mac_verifier.check_checksum(dmg, None)
-                if dmg_problems:
-                    raise MetadataError("; ".join(dmg_problems))
-                disk_image = record.get("disk_image")
-                if isinstance(disk_image, dict) and disk_image.get("sha256"):
-                    actual_dmg_sha = sha256_file(dmg)
-                    if actual_dmg_sha != disk_image["sha256"]:
-                        raise MetadataError(f"{dmg.name} SHA-256 disagrees with provenance disk_image")
+            if not dmg.is_file():
+                raise MetadataError(f"notarized macOS package is missing {dmg.name}")
+            dmg_problems = mac_verifier.check_checksum(dmg, None)
+            if dmg_problems:
+                raise MetadataError("; ".join(dmg_problems))
+            disk_image = record.get("disk_image")
+            if not isinstance(disk_image, dict):
+                raise MetadataError(f"{artifact.name} provenance is missing disk_image metadata")
+            if (disk_image.get("name") != dmg.name
+                    or disk_image.get("size") != dmg.stat().st_size
+                    or not is_hex(disk_image.get("sha256"), 64)
+                    or sha256_file(dmg) != disk_image["sha256"]):
+                raise MetadataError(f"{dmg.name} disagrees with provenance disk_image")
             if record.get("signing", {}).get("team_identifier") != MACOS_TEAM:
                 raise MetadataError("the macOS artifact is signed by a different team than the updater pins")
             artifacts.append(macos_update_artifact(artifact, record, url))
             continue
+        if label == "windows-x64" and folder.name.startswith("windows-x64-"):
+            expected_status = folder.name.removeprefix("windows-x64-")
+            actual_status = record.get("signing", {}).get("status") if isinstance(record.get("signing"), dict) else None
+            if actual_status != expected_status:
+                raise MetadataError(
+                    f"{folder.name} disagrees with Windows provenance signing status ({actual_status})"
+                )
         verifier = load_sibling("verify-desktop-artifact.py")
         verifier.verify(artifact, allow_legacy_layout=allow_legacy_layout)
         entry = record["artifact"]

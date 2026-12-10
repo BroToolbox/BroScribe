@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from support import load_script
 
@@ -269,6 +270,27 @@ class PublishAgeTests(unittest.TestCase):
             self.assertTrue(any("cert.p12" in p for p in problems))
             self.assertTrue(any("leak.txt" in p for p in problems))
             self.assertTrue(any("tests/leak.txt" in p for p in problems))
+
+    def test_index_download_supports_proxy_env_and_redirects(self):
+        idx = age.Index(None, offline=False)
+        self.addCleanup(idx.close)
+        expected_url = f"{age.INDEX.rstrip('/')}/wi/dg/widget"
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:8080"}, clear=False):
+            with patch.object(idx, "_download_via_urllib", return_value="{}") as via_urllib:
+                self.assertEqual(idx._download("widget"), "{}")
+                via_urllib.assert_called_once_with(expected_url, "widget")
+        fake_response = MagicMock(status=302)
+        fake_response.read.return_value = b""
+        fake_response.getheader.return_value = None
+        fake_conn = MagicMock()
+        fake_conn.getresponse.return_value = fake_response
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")}
+        with patch.dict(os.environ, clean_env, clear=True):
+            with patch.object(idx, "_connection", return_value=fake_conn):
+                with patch.object(idx, "_download_via_urllib", return_value="{}") as via_urllib:
+                    self.assertEqual(idx._download("widget"), "{}")
+                    via_urllib.assert_called_once_with(expected_url, "widget")
 
 
 class RequirementTests(unittest.TestCase):

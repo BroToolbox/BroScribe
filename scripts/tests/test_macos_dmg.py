@@ -687,6 +687,9 @@ class ReleaseAssetSetTests(unittest.TestCase):
                 (self.draft_files("adhoc", folder="macos-arm64-notarized", dmg=(False, False)), "disagrees"),
                 ([*self.draft_files()[:-1], Path("artifacts/linux-x86_64") / self.draft_files()[-1].name],
                  "split across artifact folders"),
+                ([Path("artifacts/windows-x64-bogus") / p.name if "windows-x64" in p.name else p
+                  for p in self.draft_files()],
+                 "not a recognized Windows signing folder"),
                 (self.draft_files(dmg=(True, False)), "needs both"),
                 (self.draft_files(envelope=True), "unsigned release")):
             with self.subTest(message), self.assertRaisesRegex(metadata.MetadataError, message):

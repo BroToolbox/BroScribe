@@ -2682,11 +2682,18 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
 
     let bin = env!("CARGO_BIN_EXE_broscribe-update-sign");
 
-    // Bad/missing flags and flag-like key paths fail non-zero.
+    // Bad/missing flags and flag-like key paths fail non-zero with usage diagnostics.
     for bad_args in [
         &[][..],
         &["sign-manifest"],
         &["update", "sign-manifest", "--key-file", "--manifest-stdin"],
+        &[
+            "update",
+            "sign-manifest",
+            "--key-file",
+            "--bogus",
+            "--manifest-stdin",
+        ],
         &["update", "verify-manifest"],
         &["update", "verify-manifest", "--envelope-stdin", "--bogus"],
     ] {
@@ -2694,6 +2701,11 @@ fn broscribe_update_sign_binary_enforces_cli_contract_and_fail_closed_verificati
         assert!(
             !out.status.success(),
             "expected failure for args {bad_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("usage:"),
+            "expected usage diagnostic for args {bad_args:?}, got: {stderr}"
         );
     }
 

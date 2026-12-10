@@ -35,7 +35,8 @@ PINS = REPO / "third_party/sherpa-onnx"
 
 
 def run(*command, **kwargs):
-    return subprocess.run(command, check=True, cwd=REPO, **kwargs)
+    kwargs.setdefault("cwd", REPO)
+    return subprocess.run(command, check=True, **kwargs)
 
 
 def output(*command, **kwargs) -> str:
@@ -255,6 +256,8 @@ def write_release(dist: Path, work: Path, build: dict, files: dict, forbid: list
         if record["git"]["commit"] != build["git"]["commit"] and record["build"] >= build["build"]:
             raise ValueError(f"build number must increase over {previous.name}")
     entries, installed = write_archive(artifact, files, linux)
+    if not linux and signing is None:
+        signing = {"status": "unsigned"}
     record = artifact_record(artifact, build, files["third-party-inventory.json"][0], entries, installed,
                              signing=signing)
     provenance.write_bytes(json_bytes(record))
@@ -289,11 +292,12 @@ def prepare_linux_binaries(release_dir: Path, stripped_dir: Path, symbols_stage:
         stripped = stripped_dir / name
         run(objcopy, "--only-keep-debug", str(source), str(debug_file))
         run(objcopy, "--strip-debug", str(source), str(stripped))
+        run(objcopy, f"--add-gnu-debuglink={debug_file.name}", str(stripped.resolve()), cwd=symbols_stage)
         stripped.chmod(0o755)
 
 
-def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> Path:
-    """Archive debug symbols (.pdb on Windows, .debug on Linux) for every shipping binary."""
+def stage_debug_symbols(symbols_source_dir: Path, stage_dir: Path, build: dict) -> Path:
+    """Validate and stage debug symbols (.pdb on Windows, .debug on Linux) for every shipping binary."""
     suffix = TARGETS[build["target"]][1]
     ext = ".debug" if suffix.startswith("linux-") else ".pdb"
     found: list[Path] = []
@@ -309,9 +313,8 @@ def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> 
         raise ValueError(
             f"missing {ext} debug symbols for shipping binaries: {', '.join(missing)}"
         )
-    symbols_dir = dist / "symbols"
-    symbols_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = symbols_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}.zip"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = stage_dir / f"BroScribe-{build['version']}-{build['build']}-{suffix}.zip"
     with zipfile.ZipFile(archive_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(found, key=lambda p: p.name):
             info = zipfile.ZipInfo(path.name)
@@ -321,6 +324,17 @@ def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> 
             with path.open("rb") as handle, archive.open(info, "w") as member:
                 shutil.copyfileobj(handle, member, length=1 << 20)
     return archive_path
+
+
+def archive_debug_symbols(symbols_source_dir: Path, dist: Path, build: dict) -> Path:
+    """Archive debug symbols (.pdb on Windows, .debug on Linux) into dist/symbols/."""
+    symbols_dir = dist / "symbols"
+    symbols_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".broscribe-symbols-", dir=symbols_dir) as tmp:
+        staged = stage_debug_symbols(symbols_source_dir, Path(tmp), build)
+        final = symbols_dir / staged.name
+        staged.replace(final)
+        return final
 
 
 def package(args) -> None:
@@ -383,10 +397,14 @@ def package(args) -> None:
         if clean_commit() != commit:
             raise ValueError("checkout changed during licence generation")
         max_glibc = verifier.parse_glibc(args.max_glibc) if args.max_glibc else None
+        # Validate and stage debug symbols before placing any release files into dist.
+        staged_symbols = stage_debug_symbols(symbols_source, work / "symbols-archive", build)
         artifact = write_release(dist, work, build, files,
                                  [*builder_paths(TARGETS[args.target][0], remaps), *args.forbid],
                                  signing=signing, max_glibc=max_glibc)
-        archive_debug_symbols(symbols_source, dist, build)
+        symbols_dir = dist / "symbols"
+        symbols_dir.mkdir(parents=True, exist_ok=True)
+        staged_symbols.replace(symbols_dir / staged_symbols.name)
         print(artifact)
 
 

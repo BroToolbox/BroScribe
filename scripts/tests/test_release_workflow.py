@@ -76,6 +76,9 @@ class ReleaseWorkflow(unittest.TestCase):
         preparation, signing = draft.split("      - name: Sign and verify the update envelope", 1)
         signing, publication = signing.split("      - name: Stage draft for owner review", 1)
         self.assertIn("actions/download-artifact@", preparation)
+        self.assertIn("pattern: macos-arm64-*", preparation)
+        self.assertIn("pattern: linux-*", preparation)
+        self.assertIn("pattern: windows-x64-*", preparation)
         self.assertIn("cargo build --locked --release -p broscribe-updates --bin broscribe-update-sign", preparation)
         self.assertIn("--packages artifacts", preparation)
         self.assertIn("--expected-commit \"$GITHUB_SHA\"", preparation)
@@ -93,6 +96,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn(gate + ' ${envelope[@]+"${envelope[@]}"} "${assets[@]}"', publication)
         self.assertIn('envelope=(--envelope)', publication)
         self.assertIn("gh release delete-asset", publication)
+        self.assertIn("recheck_gone=true", publication)
         self.assertIn("Downloaded staged digest mismatch", publication)
         self.assertNotRegex(draft, r"#assets\[@\]\}\" == \"?1[0-9]")
         self.assertIn('assets+=("$RUNNER_TEMP/broscribe-update.json")', publication)
@@ -236,6 +240,171 @@ class ReleaseWorkflow(unittest.TestCase):
                       signing)
         self.assertIn("$timestamp.Count -and !$signed.TimeStamperCertificate", signing)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX bash")
+    def test_draft_staging_handles_lost_delete_response_double_fault_create_and_digest_retry(self):
+        stage_section = self.jobs["draft"].split("      - name: Stage draft for owner review", 1)[1]
+        script = textwrap.dedent(stage_section.split("run: |\n", 1)[1])
+
+        def run_scenario(state: dict) -> tuple[int, str, dict]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                runner_temp = root / "temp"
+                runner_temp.mkdir()
+                (runner_temp / "changelog-notes.md").write_text("- Synthetic release note\n", encoding="utf-8")
+                (runner_temp / "broscribe-update.json").write_text('{"signed":true}\n', encoding="utf-8")
+                # Build exact 12-asset adhoc layout matching release-metadata.py assets gate.
+                folders = {
+                    "macos-arm64-adhoc": [
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.zip",
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.zip.sha256",
+                        "BroScribe-1.2.3-42-macos-arm64-adhoc.provenance.json",
+                    ],
+                    "linux-x86_64": [
+                        "BroScribe-1.2.3-42-linux-x86_64.tar.gz",
+                        "BroScribe-1.2.3-42-linux-x86_64.tar.gz.sha256",
+                        "BroScribe-1.2.3-42-linux-x86_64.provenance.json",
+                    ],
+                    "linux-aarch64": [
+                        "BroScribe-1.2.3-42-linux-aarch64.tar.gz",
+                        "BroScribe-1.2.3-42-linux-aarch64.tar.gz.sha256",
+                        "BroScribe-1.2.3-42-linux-aarch64.provenance.json",
+                    ],
+                    "windows-x64-unsigned": [
+                        "BroScribe-1.2.3-42-windows-x64.zip",
+                        "BroScribe-1.2.3-42-windows-x64.zip.sha256",
+                        "BroScribe-1.2.3-42-windows-x64.provenance.json",
+                    ],
+                }
+                for folder, names in folders.items():
+                    (root / "artifacts" / folder).mkdir(parents=True)
+                    for name in names:
+                        (root / "artifacts" / folder / name).write_text(f"payload:{name}\n", encoding="utf-8")
+                (root / "scripts").symlink_to(REPO / "scripts")
+                state_file = root / "state.json"
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (bin_dir / "sleep").chmod(0o755)
+                (bin_dir / "jq").write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "data = json.loads(open(sys.argv[3]).read())\n"
+                    "print('true' if data.get('isDraft') else 'false')\n",
+                    encoding="utf-8",
+                )
+                (bin_dir / "jq").chmod(0o755)
+                (bin_dir / "gh").write_text(
+                    f"#!{sys.executable}\n"
+                    "import base64, hashlib, json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "sf = Path(os.environ['STUB_STATE'])\n"
+                    "st = json.loads(sf.read_text())\n"
+                    "args = sys.argv[1:]\n"
+                    "st.setdefault('calls', []).append(args)\n"
+                    "cmd = args[1] if len(args) > 1 else ''\n"
+                    "if cmd == 'view':\n"
+                    "    mode = st.get('view_modes', []).pop(0) if st.get('view_modes') else None\n"
+                    "    if mode == '404':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.stderr.write('release not found\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    if mode == '500':\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.stderr.write('HTTP 500 internal error\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    assets = []\n"
+                    "    for name, b64 in sorted(st.get('assets', {}).items()):\n"
+                    "        raw = base64.b64decode(b64)\n"
+                    "        entry = {'name': name, 'size': len(raw)}\n"
+                    "        if not st.get('omit_digest'):\n"
+                    "            entry['digest'] = 'sha256:' + hashlib.sha256(raw).hexdigest()\n"
+                    "        assets.append(entry)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    print(json.dumps({'isDraft': st.get('is_draft', True), 'assets': assets}))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'edit':\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'delete-asset':\n"
+                    "    name = args[3]\n"
+                    "    st.get('assets', {}).pop(name, None)\n"
+                    "    lost = st.pop('delete_lost_response', False)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(1 if lost else 0)\n"
+                    "if cmd == 'create':\n"
+                    "    st['create_count'] = st.get('create_count', 0) + 1\n"
+                    "    fail = st.pop('create_lost_response', False)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(1 if fail else 0)\n"
+                    "if cmd == 'upload':\n"
+                    "    for p in args[3:]:\n"
+                    "        if p == '--clobber': continue\n"
+                    "        path = Path(p)\n"
+                    "        st.setdefault('assets', {})[path.name] = base64.b64encode(path.read_bytes()).decode()\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "if cmd == 'download':\n"
+                    "    name = args[args.index('--pattern') + 1]\n"
+                    "    out_dir = Path(args[args.index('--dir') + 1])\n"
+                    "    if st.get('download_failures', 0) > 0:\n"
+                    "        st['download_failures'] -= 1\n"
+                    "        sf.write_text(json.dumps(st))\n"
+                    "        sys.exit(1)\n"
+                    "    raw = base64.b64decode(st['assets'][name])\n"
+                    "    if st.get('tamper_download') == name:\n"
+                    "        raw = b'X' * len(raw)\n"
+                    "    (out_dir / name).write_bytes(raw)\n"
+                    "    sf.write_text(json.dumps(st))\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                (bin_dir / "gh").chmod(0o755)
+                env = {
+                    **os.environ,
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_REF_NAME": "v1.2.3",
+                    "GH_TOKEN": "synthetic",
+                    "GH_REPO": "BroToolbox/BroScribe",
+                    "UPDATE_SIGNED": "true",
+                    "STUB_STATE": str(state_file),
+                }
+                res = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                return res.returncode, res.stdout + res.stderr, json.loads(state_file.read_text())
+
+        # 1. Stale asset deleted on server with lost response + missing remote digest + flaky fallback download.
+        rc, out, final = run_scenario({
+            "is_draft": True,
+            "assets": {"stale-old.zip": base64.b64encode(b"old").decode()},
+            "delete_lost_response": True,
+            "omit_digest": True,
+            "download_failures": 1,
+        })
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("stale-old.zip", final["assets"])
+        self.assertIn("verified 13 staged release assets", out)
+
+        # 2. Missing remote digest with tampered fallback download fails closed.
+        rc, out, _ = run_scenario({
+            "is_draft": True,
+            "assets": {},
+            "omit_digest": True,
+            "tamper_download": "broscribe-update.json",
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Downloaded staged digest mismatch", out)
+
+        # 3. Double fault on create (create loses response, follow-up view returns 500) must NOT retry create.
+        rc, out, final = run_scenario({
+            "view_modes": ["404", "500", "500", "500"],
+            "create_lost_response": True,
+            "assets": {},
+        })
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(final.get("create_count"), 1, out)
+
 
 refresh = load_script("refresh-update.py")
 CLI = Path("/synthetic/broscribe")
@@ -318,3 +487,32 @@ class RefreshUpdate(unittest.TestCase):
                             refresh.publish_envelope("v1.2.3", CLI, signed, backup)
                         self.assertEqual([signed, backup], uploaded)
                         self.assertEqual((backup.read_bytes(), True), verified[-1])
+
+    def test_publish_envelope_retries_transient_upload_and_download_failures(self):
+        for transient in ("upload", "download"):
+            with self.subTest(transient=transient), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                backup = root / "previous" / refresh.ENVELOPE
+                backup.parent.mkdir()
+                backup.write_bytes(envelope("2000-01-01T00:00:00Z"))
+                signed = root / refresh.ENVELOPE
+                signed.write_bytes(envelope("2026-11-26T00:00:00Z"))
+                counts = {"upload": 0, "download": 0}
+
+                def run(command, *, input=None, **_):
+                    if input is not None:
+                        return
+                    if command[2] == "upload":
+                        counts["upload"] += 1
+                        if transient == "upload" and counts["upload"] == 1:
+                            raise subprocess.CalledProcessError(1, command)
+                    elif command[2] == "download":
+                        counts["download"] += 1
+                        if transient == "download" and counts["download"] == 1:
+                            raise subprocess.CalledProcessError(1, command)
+                        public = Path(command[command.index("--dir") + 1]) / refresh.ENVELOPE
+                        public.write_bytes(signed.read_bytes())
+
+                with patch.object(refresh.time, "sleep"), patch.object(refresh.subprocess, "run", side_effect=run):
+                    refresh.publish_envelope("v1.2.3", CLI, signed, backup, retries=3)
+                self.assertEqual(counts[transient], 2)

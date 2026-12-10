@@ -8,10 +8,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 from desktop_artifacts import (
@@ -131,13 +134,7 @@ def check_pe(data: bytes) -> bool:
             or struct.unpack_from("<H", data, header + 24)[0] != 0x20B):
         raise ValueError("expected a Windows x64 PE32+ executable")
     opt_start = header + 24
-    if opt_start + opt_size > len(data):
-        raise ValueError("truncated PE optional header")
-    # Minimal 2-byte optional header (magic only) is accepted solely for synthetic
-    # offline test fixtures; any larger optional header must be a complete PE32+ header.
-    if opt_size == 2:
-        return False
-    if opt_size < 128:
+    if opt_size < 128 or opt_start + opt_size > len(data):
         raise ValueError("truncated PE optional header")
     num_rva = struct.unpack_from("<I", data, opt_start + 108)[0]
     if opt_start + 112 + min(num_rva, 16) * 8 > opt_start + opt_size:
@@ -187,8 +184,9 @@ def check_pe(data: bytes) -> bool:
                 if attrs == 0 and name_rva == 0 and mod_handle == 0 and iat == 0 and int_rva == 0:
                     terminated = True
                     break
-                if attrs & 1:
-                    _pe_check_dll_name(data, name_rva, sections)
+                if not (attrs & 1):
+                    raise ValueError("unsupported non-RVA PE delay-load import descriptor")
+                _pe_check_dll_name(data, name_rva, sections)
                 offset += 32
             if not terminated:
                 raise ValueError("unterminated PE delay-load import directory")
@@ -326,13 +324,77 @@ def inspect(artifact: Path, suffix: str, target: str, machine: int, forbid: list
     return build, inventory_bytes, entries, installed, pe_authenticode
 
 
-def validate_windows_signing(signing: object, pe_authenticode: dict[str, bool]) -> None:
+def verify_windows_authenticode(artifact: Path, signing: dict) -> None:
+    """Verify Authenticode validity, signer thumbprint, and timestamp on Windows hosts."""
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        raise ValueError("PowerShell is required on Windows to verify Authenticode signatures")
+    want_timestamp = signing["status"] == "authenticode-timestamped"
+    want_thumbprint = signing["thumbprint"].strip().upper()
+    with tempfile.TemporaryDirectory(prefix="broscribe-authenticode-") as tmp:
+        stage = Path(tmp)
+        paths: list[str] = []
+        with zipfile.ZipFile(artifact) as archive:
+            for name in sorted(BINARIES):
+                exe = f"{name}.exe"
+                target = stage / exe
+                target.write_bytes(archive.read(f"{ROOT}{exe}"))
+                paths.append(str(target))
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$paths = ($input | Out-String | ConvertFrom-Json); "
+            "$rows = foreach ($p in @($paths)) { "
+            "$s = Get-AuthenticodeSignature -LiteralPath $p; "
+            "[PSCustomObject]@{ "
+            "name = [IO.Path]::GetFileName($p); "
+            "status = [string]$s.Status; "
+            "thumbprint = if ($s.SignerCertificate) { [string]$s.SignerCertificate.Thumbprint } else { '' }; "
+            "has_timestamp = [bool]$s.TimeStamperCertificate "
+            "} }; "
+            "ConvertTo-Json -InputObject @($rows) -Compress"
+        )
+        result = subprocess.run(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+            input=json.dumps(paths),
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode != 0:
+            raise ValueError(f"Windows Authenticode inspection failed (exit {result.returncode})")
+        rows = json.loads(result.stdout or "[]")
+        if isinstance(rows, dict):
+            rows = [rows]
+        by_name = {row["name"]: row for row in rows}
+        expected_names = {f"{name}.exe" for name in BINARIES}
+        if set(by_name) != expected_names:
+            raise ValueError("Windows Authenticode inspection did not return every shipping executable")
+        for exe in sorted(expected_names):
+            row = by_name[exe]
+            if row.get("status") != "Valid":
+                raise ValueError(f"{exe}: Authenticode signature status is {row.get('status')!r}, expected 'Valid'")
+            if str(row.get("thumbprint", "")).strip().upper() != want_thumbprint:
+                raise ValueError(f"{exe}: Authenticode signer thumbprint disagrees with provenance")
+            has_ts = bool(row.get("has_timestamp"))
+            if want_timestamp and not has_ts:
+                raise ValueError(f"{exe}: provenance claims {signing['status']} but executable is not timestamped")
+            if not want_timestamp and has_ts:
+                raise ValueError(f"{exe}: provenance claims {signing['status']} but executable carries a timestamp")
+
+
+def validate_windows_signing(signing: object, pe_authenticode: dict[str, bool], *,
+                             artifact: Path | None = None,
+                             check_authenticode: bool | None = None) -> None:
     if not isinstance(signing, dict):
-        raise ValueError("unexpected signing metadata in desktop provenance")
+        raise ValueError("missing or invalid signing metadata in Windows provenance")
     status = signing.get("status")
     if status == "unsigned":
         if set(signing) != {"status"}:
             raise ValueError("unsigned Windows provenance must contain only status")
+        signed_bins = sorted(name for name, signed in pe_authenticode.items() if signed)
+        if signed_bins:
+            raise ValueError(
+                "Windows provenance claims unsigned but executables carry a PE security directory: "
+                + ", ".join(signed_bins)
+            )
         return
     if status not in ("authenticode-untimestamped", "authenticode-timestamped"):
         raise ValueError("invalid Windows signing status in provenance")
@@ -350,6 +412,12 @@ def validate_windows_signing(signing: object, pe_authenticode: dict[str, bool]) 
             f"Windows provenance claims {status} but executables lack a PE security directory: "
             + ", ".join(unsigned_bins)
         )
+    if check_authenticode is None:
+        check_authenticode = sys.platform == "win32" and artifact is not None
+    if check_authenticode:
+        if artifact is None:
+            raise ValueError("artifact path is required for Windows Authenticode verification")
+        verify_windows_authenticode(artifact, signing)
 
 
 def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (),
@@ -379,10 +447,10 @@ def verify(artifact: Path, provenance: Path | None = None, forbid: list[str] = (
         raise ValueError("provenance contains a forbidden builder or home path")
     actual = json_object(raw)
     signing = actual.get("signing")
-    if signing is not None:
-        if not suffix.startswith("windows-"):
-            raise ValueError("unexpected signing metadata in desktop provenance")
-        validate_windows_signing(signing, pe_authenticode)
+    if suffix.startswith("windows-"):
+        validate_windows_signing(signing, pe_authenticode, artifact=artifact)
+    elif signing is not None:
+        raise ValueError("unexpected signing metadata in desktop provenance")
     expected = artifact_record(artifact, build, inventory, entries, installed, signing=signing)
     if actual != expected:
         raise ValueError("provenance disagrees with archive or build information")

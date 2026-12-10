@@ -64,13 +64,20 @@ notary_wall_seconds() {
 }
 
 # Runs a native tool for at most $1 seconds: exit 124 when it has to be stopped.
+# When BROSCRIBE_BOUNDED_STDERR is set, redirects only the child's stderr to that
+# path while keeping bounded's own timeout diagnostic on stderr.
 bounded() {
-  python3 -c 'import subprocess, sys
+  python3 -c 'import os, subprocess, sys
+err_path = os.environ.get("BROSCRIBE_BOUNDED_STDERR")
+err_file = open(err_path, "wb") if err_path else None
 try:
-    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)
+    sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1]), stderr=err_file).returncode)
 except subprocess.TimeoutExpired:
     print(f"{sys.argv[2]} did not finish within {sys.argv[1]} s", file=sys.stderr)
-    sys.exit(124)' "$@"
+    sys.exit(124)
+finally:
+    if err_file is not None:
+        err_file.close()' "$@"
 }
 
 # Runs a command up to $1 times with $2*attempt second pause between transient failures.
@@ -118,9 +125,10 @@ notarize_and_log() {
   local retry_delay="${BROSCRIBE_NOTARY_RETRY_DELAY:-15}"
   local attempt=1 submit_status=1 submission="" status=""
   while true; do
-    rm -f "$work/submit.json"
+    rm -f "$work/submit.json" "$work/submit.stderr"
     set +e
-    bounded "$wall" xcrun notarytool submit "$artifact" "${notary_auth[@]}" --wait --timeout "$timeout" \
+    BROSCRIBE_BOUNDED_STDERR="$work/submit.stderr" bounded "$wall" \
+      xcrun notarytool submit "$artifact" "${notary_auth[@]}" --wait --timeout "$timeout" \
       --output-format json >"$work/submit.json"
     submit_status=$?
     set -e
@@ -150,7 +158,7 @@ except (OSError, ValueError):
   if [[ "$status" != Accepted ]]; then
     echo "${label} ${status:-failed} (notarytool exit ${submit_status})" >&2
     if [[ "$submission" =~ ^[0-9A-Fa-f-]{36}$ ]]; then
-      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null; then
+      if xcrun notarytool log "$submission" "${notary_auth[@]}" "$work/notary-log.json" >/dev/null 2>"$work/log.stderr"; then
         local redact=(--redact "$HOME" --redact "$repo" --redact "$target_dir")
         if [[ -n "${USER:-}" ]]; then redact+=(--redact "$USER"); fi
         if [[ -n "${RUNNER_TEMP:-}" ]]; then redact+=(--redact "$RUNNER_TEMP"); fi
@@ -174,7 +182,7 @@ PY
         local log="$dist/${log_prefix}-${submission}.log"
         python3 "$repo/scripts/release-metadata.py" notary-log \
           --in "$work/notary-log.json" --out "$log" "${redact[@]}"
-        echo "sanitized notarization log saved to: $log" >&2
+        echo "sanitized notarization log saved: ${log##*/}" >&2
       else
         echo "could not retrieve the notarization log for submission $submission" >&2
       fi
