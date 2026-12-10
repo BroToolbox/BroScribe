@@ -31,7 +31,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
@@ -784,6 +784,32 @@ fn launch_reader_thread(
         .map(drop)
 }
 
+/// Spawns a CLI child command.
+///
+/// In test builds, parallel tests create executable scripts while other threads
+/// `fork()`, which can transiently return `ExecutableFileBusy` (`ETXTBSY`) on
+/// Linux until the concurrent forked child completes `execve` and drops its
+/// inherited `O_CLOEXEC` writable descriptor. Retry that transient error only
+/// in tests; production builds call `command.spawn()` directly.
+fn spawn_command(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(not(test))]
+    {
+        command.spawn()
+    }
+    #[cfg(test)]
+    {
+        for attempt in 0..10 {
+            match command.spawn() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+        unreachable!("loop returns on the final attempt")
+    }
+}
+
 /// Runs the worker child to its end. Its progress lines are forwarded
 /// through `tx` as they come (bounded per line, never logged raw); its
 /// stderr is discarded, so nothing it writes there is kept or logged and a
@@ -791,13 +817,13 @@ fn launch_reader_thread(
 /// [`OUTPUT_DRAIN_GRACE`] to close (a stray descendant may hold it), then
 /// the exit is reported and later lines of this run are dropped.
 fn run_worker_child(runner: &CliRunner, args: &[OsString], tx: &WorkerSender) {
-    let spawned = runner
-        .profile_command()
+    let mut command = runner.profile_command();
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    let spawned = spawn_command(&mut command);
     let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
@@ -1967,8 +1993,7 @@ impl CliRunner {
         if contained {
             self.tree.prepare(&mut command).map_err(contain_error)?;
         }
-        let mut child = command
-            .spawn()
+        let mut child = spawn_command(&mut command)
             .map_err(|e| CliError::new("spawn", format!("{}: {e}", self.cli.display())))?;
         let mut tree = if contained {
             match self.tree.attach(&child) {
@@ -2134,12 +2159,12 @@ impl CliRunner {
         if let Some(fake) = &self.fake {
             return self.run_fake(fake.as_ref(), args, None, Some(on_stderr));
         }
-        let mut child = self
-            .command(args, true)
+        let mut command = self.command(args, true);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_command(&mut command)
             .map_err(|e| CliError::new("spawn", format!("{}: {e}", self.cli.display())))?;
         let out_rx =
             spawn_output_reader(child.stdout.take(), self.max_output, self.admission.clone());
@@ -3690,10 +3715,6 @@ exit 3
         let gate = dir.path().join("release-command");
         let dir_sh = dir.path().to_str().unwrap().replace('\'', "'\\''");
         let gate_sh = gate.to_str().unwrap().replace('\'', "'\\''");
-        let setup = {
-            let cli = cli.clone();
-            std::thread::spawn(move || cli.run_blocking(&["setup".into()], ChildKind::Setup))
-        };
         let mut quick = crate::test_support::runner(
             synthetic_cli(
                 &dir.path().join("quick"),
@@ -3704,11 +3725,20 @@ exit 3
             dir.path().into(),
         );
         quick.children = cli.children().clone();
+        let setup = {
+            let cli = cli.clone();
+            std::thread::spawn(move || cli.run_blocking(&["setup".into()], ChildKind::Setup))
+        };
         let command = std::thread::spawn(move || quick.run_blocking(&[], ChildKind::Command));
         wait_for("the setup child", || {
+            assert!(!setup.is_finished(), "setup child exited early");
             dir.path().join("started-setup").exists()
         });
-        wait_for("both runs", || cli.children().len() == 2);
+        wait_for("both runs", || {
+            assert!(!setup.is_finished(), "setup child exited early");
+            assert!(!command.is_finished(), "ordinary command exited early");
+            cli.children().len() == 2
+        });
         let stopping = cli.children().cancel_setup_children();
         assert_eq!(stopping.count(), 1);
         block_on_ready(stopping.finished());
