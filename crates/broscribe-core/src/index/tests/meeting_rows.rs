@@ -584,11 +584,13 @@ fn interrupted_layout_9_backfill_can_retry_after_an_unreadable_meeting_is_restor
     let contents = fs::read(&path).unwrap();
     fs::write(&path, b"{").unwrap();
 
-    assert_eq!(
-        lib.write(|tx| Index::upgrade_review_evidence(tx))
-            .unwrap_err()
-            .code(),
-        "index_upgrade_incomplete"
+    let error = lib
+        .write(|tx| Index::upgrade_review_evidence(tx))
+        .unwrap_err();
+    assert_eq!(error.code(), "index_upgrade_incomplete");
+    assert!(
+        error.to_string().contains(&*path.to_string_lossy()),
+        "{error}"
     );
     assert!(Index::review_upgrade_pending(lib.root()).unwrap());
     assert!(pending(&lib).rebuild);

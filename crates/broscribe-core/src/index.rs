@@ -544,14 +544,16 @@ impl Index {
             report.meetings += 1;
             report.utterances += meeting.segments.len();
         }
-        if review_backfill && !report.skipped.is_empty() {
+        if review_backfill && let Some(skipped) = report.skipped.first() {
             // Keep the existing keyword rows and revision together. The
             // schema still marks the backfill pending, so it can retry.
             t.rollback().map_err(db)?;
             return Err(Error::Service {
                 code: "index_upgrade_incomplete",
-                message: "Some library files could not be read. Check the library and retry."
-                    .into(),
+                message: format!(
+                    "The index could not include {}. Check the file and retry.",
+                    skipped.path.display()
+                ),
             });
         }
         // Listed before the marks that make the database complete and

@@ -9478,6 +9478,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn voice_review_undo_restores_a_group_with_a_previously_dismissed_member(
+        cx: &mut TestAppContext,
+    ) {
+        let earlier = broscribe_core::schema::now() - chrono::Duration::minutes(1);
+        let (view, visual, _, lib, fixture, _dir) = open_edited_rooted(cx, |meeting, fixture| {
+            identity_conflict_meeting(meeting, fixture);
+            meeting.speaker_mut(sid(3)).unwrap().review_dismissed_at = Some(earlier);
+        });
+        view.update(visual, |view, cx| view.set_tab(MeetingTab::Speakers, cx));
+        let card = "voice-review-card-1";
+        let draw = crate::ui::a11y_tree::draw_and_read;
+        assert!(!visual.update(draw).all(card).is_empty());
+
+        assert!(kit::tab_to(
+            visual,
+            "Can't tell: dismiss Voice 1 from review"
+        ));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(visual.update(draw).all(card).is_empty());
+
+        assert!(kit::tab_to(
+            visual,
+            "Undo: return Voice 1 to the review queue"
+        ));
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        assert!(!visual.update(draw).all(card).is_empty());
+        let meeting = lib.load_meeting(&fixture.meeting).unwrap();
+        assert_eq!(meeting.speaker(sid(1)).unwrap().review_dismissed_at, None);
+        assert_eq!(
+            meeting.speaker(sid(3)).unwrap().review_dismissed_at,
+            Some(earlier)
+        );
+        assert!(meeting.review_notes.iter().any(|note| {
+            note.source == ReviewSource::SpeakerIdentity && note.text.starts_with("Review Voice 1")
+        }));
+    }
+
+    #[gpui::test]
     fn reference_voice_failure_appears_on_the_card_and_speaker_row(cx: &mut TestAppContext) {
         use crate::ui::{a11y_tree::draw_and_read, kit::tab_to};
         use broscribe_platform::fakes::FakeAudioPlayer;

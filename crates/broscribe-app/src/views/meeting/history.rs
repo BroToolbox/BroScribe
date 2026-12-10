@@ -236,11 +236,12 @@ impl FieldEdit {
                     }
                     (Scope::Dismiss { speaker, fence }, Value::Dismiss(members)) => {
                         if members.iter().all(|(_, at)| at.is_some()) {
+                            // A fresh dismissal starts a new retention grace period.
                             ops::dismiss_review(tx, index, id, *speaker, fence)?;
-                        } else if members.iter().all(|(_, at)| at.is_none()) {
-                            ops::restore_review(tx, index, id, *speaker, fence)?;
                         } else {
-                            return Err(changed());
+                            ops::restore_review_dismissals(
+                                tx, index, id, *speaker, fence, members,
+                            )?;
                         }
                     }
                     _ => return Err(changed()),

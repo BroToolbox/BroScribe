@@ -118,7 +118,8 @@ pub use recording::{
 pub use review::{
     DismissOutcome, DismissedRow, MAX_SAMPLE_S, MAX_SAMPLES, SampleClip, dismiss_review,
     dismissed_speakers, dismissed_speakers_using, first_speaker_segment, restore_review,
-    review_dismissed, review_dismissed_at, review_dismissed_count, sample_clips,
+    restore_review_dismissals, review_dismissed, review_dismissed_at, review_dismissed_count,
+    sample_clips,
 };
 pub(crate) use review_history::ReviewCapture;
 pub use review_history::{ReviewEdit, record_review_edit};

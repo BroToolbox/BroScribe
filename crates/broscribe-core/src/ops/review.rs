@@ -20,7 +20,7 @@ use super::{
 };
 use crate::index::Index;
 use crate::schema::{self, Assignment, Meeting, Segment};
-use crate::{Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
+use crate::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 
 // ---- voice samples ----
 
@@ -232,7 +232,7 @@ pub fn dismiss_review(
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
 ) -> Result<DismissOutcome> {
-    set_dismissed(tx, index, meeting_id, speaker_id, fence, true)
+    set_dismissed(tx, index, meeting_id, speaker_id, fence, Dismissal::Set)
 }
 
 /// Undoes [`dismiss_review`]: clears the flag on every speaker of the
@@ -245,7 +245,33 @@ pub fn restore_review(
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
 ) -> Result<DismissOutcome> {
-    set_dismissed(tx, index, meeting_id, speaker_id, fence, false)
+    set_dismissed(tx, index, meeting_id, speaker_id, fence, Dismissal::Clear)
+}
+
+/// Replays the saved per-member flags for the whole group under the same
+/// fence and write checks as [`restore_review`].
+pub fn restore_review_dismissals(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    fence: &SpeakerFence,
+    members: &[(SpeakerId, Option<DateTime<FixedOffset>>)],
+) -> Result<DismissOutcome> {
+    set_dismissed(
+        tx,
+        index,
+        meeting_id,
+        speaker_id,
+        fence,
+        Dismissal::Replay(members),
+    )
+}
+
+enum Dismissal<'a> {
+    Set,
+    Clear,
+    Replay(&'a [(SpeakerId, Option<DateTime<FixedOffset>>)]),
 }
 
 fn set_dismissed(
@@ -254,7 +280,7 @@ fn set_dismissed(
     meeting_id: &MeetingId,
     speaker_id: SpeakerId,
     fence: &SpeakerFence,
-    dismiss: bool,
+    dismissal: Dismissal<'_>,
 ) -> Result<DismissOutcome> {
     let mut meeting = writable_meeting(tx, meeting_id)?;
     check_speaker_fence(&meeting, fence)?;
@@ -263,17 +289,32 @@ fn set_dismissed(
     }
     let shown = effective_speaker(&meeting, speaker_id);
     let speakers = shown_group(&meeting, shown);
+    let mismatched_group =
+        || Error::InvalidInput("Dismissal history does not match the speaker group.".into());
+    if let Dismissal::Replay(members) = dismissal
+        && members.len() != speakers.len()
+    {
+        return Err(mismatched_group());
+    }
     let at = schema::now();
     let mut changed = false;
     for id in &speakers {
         let s = meeting
             .speaker_mut(*id)
             .ok_or_else(|| speaker_not_found(meeting_id, *id))?;
-        if dismiss && s.review_dismissed_at.is_none() {
-            s.review_dismissed_at = Some(at);
-            changed = true;
-        } else if !dismiss && s.review_dismissed_at.is_some() {
-            s.review_dismissed_at = None;
+        let next = match dismissal {
+            Dismissal::Set => s.review_dismissed_at.or(Some(at)),
+            Dismissal::Clear => None,
+            Dismissal::Replay(members) => {
+                members
+                    .iter()
+                    .find(|(member, _)| member == id)
+                    .ok_or_else(mismatched_group)?
+                    .1
+            }
+        };
+        if s.review_dismissed_at != next {
+            s.review_dismissed_at = next;
             changed = true;
         }
     }
@@ -286,7 +327,7 @@ fn set_dismissed(
         speaker_id: shown,
         redirected_from: (shown != speaker_id).then_some(speaker_id),
         speakers,
-        dismissed: dismiss,
+        dismissed: review_dismissed(&meeting, shown),
         changed,
     })
 }

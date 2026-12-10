@@ -38,6 +38,11 @@ pub(super) const STORED_VOICE_TALLY_VERSION: u32 = 10;
 ///   needed;
 /// - 9 → 10 added meeting-row and Review evidence that needs to be
 ///   backfilled from meeting files. Person relations are already current.
+/// - 10 → 11 removed the stored unnamed-voice tally in favor of Review
+///   placement computed from that evidence.
+/// - 11 → 12 backfilled precise UTC sort keys from the stored meeting dates.
+/// - 12 → 13 rebuilds Review evidence from library files so visible identity
+///   conflicts stay actionable even without transcript or sample evidence.
 pub(super) const OLDEST_MIGRATABLE: u32 = 4;
 
 /// Whether [`migrate`] upgrades layout `v` in place.
