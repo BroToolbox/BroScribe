@@ -829,6 +829,7 @@ fn r12_person_trailing_links_reveal_their_own_bounds(cx: &mut TestAppContext) {
                 meeting_title: None,
                 meeting_date: None,
                 clip: None,
+                outlier: None,
             })
             .collect();
         cx.notify();
@@ -2194,4 +2195,149 @@ fn r76_people_discard_question_is_not_clipped_at_largest(cx: &mut TestAppContext
         discard.top() >= viewport.top() && discard.bottom() <= viewport.bottom(),
         "person-discard ({discard:?}) must fit completely inside person-detail-viewport ({viewport:?}) at Largest"
     );
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut TestAppContext) {
+    use broscribe_core::schema::{
+        Centroid, ProcessingStatus, Speaker, Voiceprint, encode_vector, now,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = Library::open(dir.path().join("library")).unwrap();
+    let config = broscribe_core::config::Config::default();
+    let model = config.profile.speaker_embedding.clone();
+    let person = Person::new(PersonId::parse("p-000010").unwrap(), "Synthetic Lee");
+    save_people(&lib, &[&person]);
+
+    let sid1 = broscribe_core::SpeakerId::new(1).unwrap();
+    for (n, voice) in [
+        (1, [0.0f32, 1.0]),
+        (2, [0.0, 1.0]),
+        (3, [0.0, 1.0]),
+        (4, [1.0, 0.0]),
+    ] {
+        let id = MeetingId::parse(&format!("m-00020{n}")).unwrap();
+        let mut m = Meeting::new(
+            id.clone(),
+            Source::Import,
+            chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+        );
+        m.title = Some(format!("Synthetic check {n}"));
+        m.processing.status = ProcessingStatus::Done;
+        let mut sp = Speaker::new(sid1, "t0");
+        sp.talk_s = 6.0;
+        sp.centroid = Some(Centroid::new(&model, &voice, 2));
+        m.speakers.push(sp);
+        ops::with_index(&lib, |tx, index| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            ops::name_speaker(tx, index, &id, sid1, person.id.as_str(), vec![], &model)?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    // Add a standalone outlier enrollment sample before keeping m-000204 so
+    // the kept decision's evidence revision matches the current voiceprints.
+    lib.write(|tx| {
+        tx.upsert_voiceprints(
+            &person.id,
+            vec![Voiceprint {
+                id: "vp-people-outlier".into(),
+                model: model.clone(),
+                dim: 2,
+                vector_b64: encode_vector(&[1.0, 0.0]),
+                source: VoiceprintSource {
+                    kind: VoiceprintKind::Enrollment,
+                    meeting_id: None,
+                    sha256: Some("bb".repeat(32)),
+                    start: 0.0,
+                    end: 4.0,
+                    ranges: Vec::new(),
+                    speaker_id: None,
+                    speaker_namespace: String::new(),
+                    line: None,
+                },
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: now(),
+            }],
+        )
+    })
+    .unwrap();
+
+    // Keep the mismatch on m-000204 so it appears in kept identifications.
+    let initial_checks = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(initial_checks.alerts.len(), 1);
+    lib.write(|tx| ops::keep_identification(tx, &initial_checks.alerts[0].decision, &config))
+        .unwrap();
+
+    let app = state(dir.path(), lib.clone(), dir.path().join("unused"), cx);
+    let (people, window) = mounted(&app, cx);
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    select(&people, &person, &mut visual);
+
+    // Outlier sample surfaces at row 0 with "Sounds different" and status banner.
+    visual.update(|window, cx| {
+        let tree = draw_and_read(window, cx);
+        tree.find("person-voice-outliers");
+        assert!(
+            tree.read(tree.find("sample-row-0"))
+                .1
+                .contains("Sounds different")
+        );
+        tree.find("person-kept-identifications-toggle");
+    });
+
+    // Remove the flagged sample and undo it.
+    let sample_id_0 = people.read_with(&visual, |view, _| {
+        let detail = view.detail.as_ref().unwrap();
+        detail
+            .samples
+            .iter()
+            .find(|s| s.outlier.is_some())
+            .unwrap()
+            .id
+            .clone()
+    });
+    click(&mut visual, "sample-remove-0", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        !lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        lib.load_voiceprints(&person.id)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == sample_id_0)
+    );
+
+    // Expand kept identifications, reopen the kept check, and undo reopening.
+    click(
+        &mut visual,
+        "person-kept-identifications-toggle",
+        Role::Button,
+    );
+    visual.run_until_parked();
+    click(&mut visual, "person-kept-reopen-0", Role::Button);
+    visual.run_until_parked();
+    let after_reopen = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert_eq!(after_reopen.alerts.len(), 1);
+    assert!(after_reopen.kept.is_empty());
+
+    click(&mut visual, "person-undo-identity-action", Role::Button);
+    visual.run_until_parked();
+    let after_undo_reopen = ops::identity_checks(&lib, Some(&person.id), &config).unwrap();
+    assert!(after_undo_reopen.alerts.is_empty());
+    assert_eq!(after_undo_reopen.kept.len(), 1);
 }

@@ -269,9 +269,14 @@ fn review_needs(work: ops::ReviewWork) -> Vec<ReviewNeed> {
     if let Ok(checks) = work.identity_checks
         && let Some(check) = checks.groups.first()
     {
+        let detail = match (check.meeting_count, check.sample_outlier_indices.len()) {
+            (0, s) if s > 0 => plural(s, "voice sample"),
+            (m, 0) => plural(m, "meeting"),
+            (m, s) => format!("{} · {}", plural(m, "meeting"), plural(s, "voice sample")),
+        };
         rows.push(ReviewNeed {
             title: format!("Double-check {}", check.person_name),
-            detail: Some(plural(check.meeting_count, "meeting")),
+            detail: Some(detail),
             destination: ReviewDestination::Review,
         });
     }

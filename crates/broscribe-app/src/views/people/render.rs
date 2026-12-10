@@ -596,6 +596,14 @@ impl PeopleView {
             if this.editor.is_none() && this.undo.is_some() {
                 this.undo_edit(cx);
                 cx.stop_propagation();
+            } else if this.editor.is_none()
+                && matches!(
+                    &this.identity_undo,
+                    Some(IdentityUndo::Ready { person, .. }) if this.selected.as_ref() == Some(person)
+                )
+            {
+                this.undo_identity_action(cx);
+                cx.stop_propagation();
             } else {
                 cx.propagate();
             }
@@ -669,6 +677,24 @@ impl PeopleView {
                             "Undo voice identification",
                             cx,
                             |this: &mut Self, _, cx| this.undo_own_voice(cx),
+                        ))
+                    },
+                )
+                .when_some(
+                    match &self.identity_undo {
+                        Some(IdentityUndo::Ready { person, label, .. })
+                            if self.selected.as_ref() == Some(person) =>
+                        {
+                            Some(*label)
+                        }
+                        _ => None,
+                    },
+                    |line, label| {
+                        line.child(kit::text_action(
+                            "person-undo-identity-action",
+                            label,
+                            cx,
+                            |this: &mut Self, _, cx| this.undo_identity_action(cx),
                         ))
                     },
                 )
@@ -779,6 +805,22 @@ impl PeopleView {
 
     fn person_voice(&self, detail: &PersonDetail, name: &str, cx: &Context<Self>) -> Div {
         let empty = detail.samples.is_empty();
+        let outlier_count = detail
+            .samples
+            .iter()
+            .filter(|sample| sample.outlier.is_some())
+            .count();
+        let ordered_samples: Vec<&VoiceSample> = detail
+            .samples
+            .iter()
+            .filter(|sample| sample.outlier.is_some())
+            .chain(
+                detail
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.outlier.is_none()),
+            )
+            .collect();
         let section = kit::stack()
             .w_full()
             .gap(kit::SPACE_2)
@@ -806,18 +848,34 @@ impl PeopleView {
                 .samples
                 .iter()
                 .any(|sample| sample.strength == Strength::Confirmed);
-            section.child(
-                text_line(
-                    "person-voice-status",
-                    Role::Label,
-                    if confirmed {
-                        "Has confirmed voice samples"
-                    } else {
-                        "Has unconfirmed voice samples"
-                    },
+            section
+                .child(
+                    text_line(
+                        "person-voice-status",
+                        Role::Label,
+                        if confirmed {
+                            "Has confirmed voice samples"
+                        } else {
+                            "Has unconfirmed voice samples"
+                        },
+                    )
+                    .debug_selector(|| "person-voice-status".into()),
                 )
-                .debug_selector(|| "person-voice-status".into()),
-            )
+                .when(outlier_count > 0, |section| {
+                    section.child(kit::status_line(
+                        "person-voice-outliers",
+                        StatusKind::Attention,
+                        format!(
+                            "{} from this person’s other recordings.",
+                            count(
+                                outlier_count as u64,
+                                "voice sample sounds different",
+                                "voice samples sound different",
+                            )
+                        ),
+                        cx,
+                    ))
+                })
         };
         section
             .when(detail.person.is_self, |section| {
@@ -857,9 +915,8 @@ impl PeopleView {
                             .flex()
                             .flex_col()
                             .children(
-                                detail
-                                    .samples
-                                    .iter()
+                                ordered_samples
+                                    .into_iter()
                                     .take(if self.samples_expanded {
                                         usize::MAX
                                     } else {
@@ -867,7 +924,12 @@ impl PeopleView {
                                     })
                                     .enumerate()
                                     .map(|(ix, sample)| {
-                                        kit::focus_target(self.sample_row(ix, sample, cx))
+                                        kit::focus_target(self.sample_row(
+                                            ix,
+                                            &detail.person.id,
+                                            sample,
+                                            cx,
+                                        ))
                                     }),
                             ),
                     )
@@ -1015,22 +1077,62 @@ impl PeopleView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let checks = detail.identity_checks.as_ref();
+        let ok_checks = checks.and_then(|result| result.as_ref().ok());
+        let standalone_outliers: usize = ok_checks
+            .map(|checks| {
+                checks
+                    .groups
+                    .iter()
+                    .map(|group| group.sample_outlier_indices.len())
+                    .sum()
+            })
+            .unwrap_or(0);
+        let has_actionable =
+            ok_checks.is_some_and(|checks| !checks.alerts.is_empty() || standalone_outliers > 0);
+        let kept_list = ok_checks
+            .map(|checks| checks.kept.as_slice())
+            .unwrap_or(&[]);
         let message = match checks {
             _ if self.detail_loading => "Checking confirmed identifications…".into(),
+            Some(Ok(checks)) if !checks.alerts.is_empty() && standalone_outliers > 0 => format!(
+                "{} and {}",
+                count(
+                    checks.alerts.len() as u64,
+                    "confirmed name",
+                    "confirmed names",
+                ),
+                count(
+                    standalone_outliers as u64,
+                    "voice sample to check",
+                    "voice samples to check",
+                )
+            ),
             Some(Ok(checks)) if !checks.alerts.is_empty() => count(
                 checks.alerts.len() as u64,
                 "confirmed name to check",
                 "confirmed names to check",
             ),
+            Some(Ok(_)) if standalone_outliers > 0 => count(
+                standalone_outliers as u64,
+                "voice sample to check",
+                "voice samples to check",
+            ),
             Some(Ok(checks)) if checks.compared > 0 => {
                 "No mismatches found in the voices checked.".into()
             }
-            Some(Ok(_)) => "No confirmed identifications had enough speech and reference recordings to compare.".into(),
+            Some(Ok(_)) => {
+                "No confirmed identifications had enough speech and reference recordings to compare."
+                    .into()
+            }
             Some(Err(error)) => {
                 failure_text("Couldn't check confirmed identifications.", error, "")
             }
             None => String::new(),
         };
+        let can_mutate = !self.identity_action_busy
+            && !self.forgetting_selected()
+            && !self.merge_blocks_selected();
+        let person_id = detail.person.id.clone();
         div()
             .flex()
             .flex_col()
@@ -1052,28 +1154,21 @@ impl PeopleView {
                         )
                         .outline(),
                     )
-                    .when(
-                        checks.is_some_and(|result| {
-                            result
-                                .as_ref()
-                                .is_ok_and(|checks| !checks.alerts.is_empty())
-                        }),
-                        |el| {
-                            el.child(
-                                button(
-                                    "person-open-identification-review",
-                                    "Open Review",
-                                    true,
-                                    cx,
-                                    |this: &mut Self, _, cx| {
-                                        this.playback.stop(&this.state, cx);
-                                        this.state.update(cx, |state, cx| state.open_review(cx));
-                                    },
-                                )
-                                .link(),
+                    .when(has_actionable, |el| {
+                        el.child(
+                            button(
+                                "person-open-identification-review",
+                                "Open Review",
+                                true,
+                                cx,
+                                |this: &mut Self, _, cx| {
+                                    this.playback.stop(&this.state, cx);
+                                    this.state.update(cx, |state, cx| state.open_review(cx));
+                                },
                             )
-                        },
-                    ),
+                            .link(),
+                        )
+                    }),
             )
             .children((!message.is_empty()).then(|| {
                 kit::status_line(
@@ -1090,8 +1185,7 @@ impl PeopleView {
                 )
             }))
             .children(
-                checks
-                    .and_then(|result| result.as_ref().ok())
+                ok_checks
                     .filter(|checks| checks.unreadable_meetings > 0)
                     .map(|checks| {
                         muted(
@@ -1104,6 +1198,206 @@ impl PeopleView {
                             cx,
                         )
                     }),
+            )
+            .when(!kept_list.is_empty(), |section| {
+                let open = self.show_kept_checks;
+                let kept_count = kept_list.len();
+                let toggle_label = if open {
+                    format!("Hide kept identifications ({kept_count})")
+                } else {
+                    format!("Show kept identifications ({kept_count})")
+                };
+                let reopen_all_person = person_id.clone();
+                section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                kit::disclosure(
+                                    "person-kept-identifications-toggle",
+                                    toggle_label.clone(),
+                                    open,
+                                    cx,
+                                    |this: &mut Self, _, cx| {
+                                        this.playback.stop(&this.state, cx);
+                                        this.show_kept_checks = !this.show_kept_checks;
+                                        cx.notify();
+                                    },
+                                )
+                                .accessibility_label(toggle_label),
+                            )
+                            .when(kept_count > 1, |row| {
+                                row.child(
+                                    button(
+                                        "person-kept-identifications-reopen-all",
+                                        "Reopen all",
+                                        can_mutate,
+                                        cx,
+                                        move |this: &mut Self, _, cx| {
+                                            this.reopen_kept_check(
+                                                reopen_all_person.clone(),
+                                                None,
+                                                None,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                    .ghost()
+                                    .small(),
+                                )
+                            }),
+                    )
+                    .when(open, |section| {
+                        section.child(
+                            kit::as_inset(div(), cx)
+                                .id("person-kept-identifications-list")
+                                .w_full()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .role(Role::List)
+                                .aria_label("Kept identifications")
+                                .flex()
+                                .flex_col()
+                                .children(kept_list.iter().enumerate().map(|(ix, kept)| {
+                                    self.kept_identification_row(ix, kept, can_mutate, cx)
+                                })),
+                        )
+                    })
+            })
+    }
+
+    fn kept_identification_row(
+        &self,
+        ix: usize,
+        kept: &ops::IdentityAlert,
+        can_mutate: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui::assets::IconName;
+        let decision = &kept.decision;
+        let meeting_title = kept.meeting_title.as_deref().unwrap_or("Untitled meeting");
+        let speaker_label = crate::ui::format::voice_label(decision.speaker_id);
+        let label = format!("{speaker_label} · {meeting_title}");
+        let reason = format!(
+            "Voice similarity was low against {} of {}.",
+            kept.recordings_below_floor,
+            count(
+                kept.reference_recordings as u64,
+                "reference recording",
+                "reference recordings",
+            )
+        );
+        let closer_line = kept.closer_person.as_ref().map(|closer| {
+            format!(
+                "Sounds closer to {} · voice {:.2}.",
+                closer.person_name, closer.score
+            )
+        });
+        let play_clip = |suffix: &'static str, action_label: &'static str, clip: Clip| {
+            let key: SharedString = format!(
+                "kept-{}-{}-{}-{}",
+                decision.meeting_id, decision.speaker_id, suffix, ix
+            )
+            .into();
+            let status = self.playback.status_of(&key);
+            let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
+            let playing = self.playback.is_playing(&key) || pending;
+            let (btn_label, icon) = if playing {
+                ("Stop", IconName::Square)
+            } else {
+                (action_label, IconName::Play)
+            };
+            let btn_id: SharedString = format!("person-kept-{suffix}-{ix}").into();
+            button(
+                btn_id,
+                btn_label,
+                true,
+                cx,
+                move |this: &mut Self, _, cx| {
+                    let state = this.state.clone();
+                    this.playback
+                        .toggle(key.clone(), clip.clone(), &state, cx, playback_of);
+                },
+            )
+            .icon(icon)
+            .ghost()
+            .small()
+        };
+        let person_id = decision.person_id.clone();
+        let meeting_id = decision.meeting_id.clone();
+        let open_meeting_id = decision.meeting_id.clone();
+        let speaker_id = decision.speaker_id;
+        div()
+            .id(("person-kept-row", ix))
+            .role(Role::ListItem)
+            .when(ix > 0, |row| {
+                row.border_t_1().border_color(cx.theme().border)
+            })
+            .p(kit::SPACE_2)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(text_line(
+                ("person-kept-label", ix),
+                Role::Label,
+                label.clone(),
+            ))
+            .child(muted(("person-kept-reason", ix), reason, cx))
+            .children(closer_line.map(|line| muted(("person-kept-closer", ix), line, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .children(
+                        kept.occurrence_sample
+                            .as_ref()
+                            .and_then(|src| clip_of(&decision.person_id, src))
+                            .map(|clip| play_clip("occurrence", "Play meeting voice", clip)),
+                    )
+                    .children(
+                        clip_of(&decision.person_id, &kept.reference_sample)
+                            .map(|clip| play_clip("reference", "Play comparison voice", clip)),
+                    )
+                    .child(
+                        button(
+                            ("person-kept-reopen", ix),
+                            "Reopen check",
+                            can_mutate,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                this.reopen_kept_check(
+                                    person_id.clone(),
+                                    Some(meeting_id.clone()),
+                                    Some(speaker_id),
+                                    cx,
+                                );
+                            },
+                        )
+                        .outline()
+                        .small()
+                        .accessibility_label(format!("Reopen check for {label}")),
+                    )
+                    .child(
+                        button(
+                            ("person-kept-meeting", ix),
+                            "Open meeting",
+                            true,
+                            cx,
+                            move |this: &mut Self, _, cx| {
+                                this.playback.stop(&this.state, cx);
+                                this.state.update(cx, |state, cx| {
+                                    state.open_meeting(open_meeting_id.clone(), cx)
+                                });
+                            },
+                        )
+                        .link()
+                        .small(),
+                    ),
             )
     }
 
@@ -1242,6 +1536,7 @@ impl PeopleView {
     pub(super) fn sample_row(
         &self,
         ix: usize,
+        person_id: &PersonId,
         sample: &VoiceSample,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -1283,10 +1578,31 @@ impl PeopleView {
         if weak {
             spoken_facts.push("Unconfirmed".into());
         }
+        if sample.outlier.is_some() {
+            spoken_facts.push("Sounds different".into());
+        }
         let spoken = std::iter::once(title.to_owned())
             .chain(spoken_facts)
             .collect::<Vec<_>>()
             .join(", ");
+        let outlier_detail = sample.outlier.as_ref().map(|outlier| {
+            let mut line = format!(
+                "Voice similarity was low against {} of {}.",
+                outlier.recordings_below_floor,
+                count(
+                    outlier.reference_recordings as u64,
+                    "reference recording",
+                    "reference recordings",
+                )
+            );
+            if let Some(closer) = &outlier.closer_person {
+                line.push_str(&format!(
+                    " Sounds closer to {} · voice {:.2}.",
+                    closer.person_name, closer.score
+                ));
+            }
+            line
+        });
         let key: SharedString = format!("sample-{}", sample.id).into();
         let status = self.playback.status_of(&key);
         let pending = status.is_some_and(|words| matches!(words, LOADING | PREPARING_CACHE));
@@ -1314,6 +1630,23 @@ impl PeopleView {
             .accessibility_label(format!("{label} sample: {spoken}"))
             .debug_selector(move || format!("person-sample-play-{ix}"))
         });
+        let remove_person = person_id.clone();
+        let remove_sample_id = sample.id.clone();
+        let remove = button(
+            ("sample-remove", ix),
+            "Remove sample",
+            !self.identity_action_busy
+                && !self.forgetting_selected()
+                && !self.merge_blocks_selected(),
+            cx,
+            move |this: &mut Self, _, cx| {
+                this.remove_sample(remove_person.clone(), remove_sample_id.clone(), cx);
+            },
+        )
+        .ghost()
+        .small()
+        .accessibility_label(format!("Remove sample: {spoken}"))
+        .debug_selector(move || format!("person-sample-remove-{ix}"));
         let title = if let Some(meeting) = &sample.meeting_id {
             let meeting = meeting.clone();
             button(
@@ -1361,9 +1694,19 @@ impl PeopleView {
                             .child(title)
                             .when(weak, |row| {
                                 row.child(kit::badge(kit::BadgeTone::Outline, "Unconfirmed", cx))
+                            })
+                            .when(sample.outlier.is_some(), |row| {
+                                row.child(kit::badge(
+                                    kit::BadgeTone::Attention,
+                                    "Sounds different",
+                                    cx,
+                                ))
                             }),
                     )
                     .child(muted(("sample-facts", ix), facts.join(" · "), cx))
+                    .children(
+                        outlier_detail.map(|line| muted(("sample-outlier-detail", ix), line, cx)),
+                    )
                     .children(status.map(|words| {
                         if pending {
                             kit::status_line(
@@ -1397,6 +1740,7 @@ impl PeopleView {
                         }
                     })),
             )
+            .child(remove)
     }
 
     pub(super) fn directory_popover(&self, name: &str, cx: &Context<Self>) -> impl IntoElement {

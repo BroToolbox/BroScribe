@@ -1557,3 +1557,191 @@ fn review_identity_buttons_undo_and_redo_an_accepted_name(cx: &mut TestAppContex
     click(&mut visual, "review-identity-redo", Role::Button);
     assert_eq!(named(&lib, &s, 2), (Assignment::Confirmed, Some(s.jose)));
 }
+
+#[gpui::test]
+fn to_double_check_supports_change_to_closer_unconfirm_keep_reopen_and_outlier_removal(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::kit::dialog_gate::click;
+    use broscribe_core::schema::{
+        Centroid, Meeting, ProcessingStatus, Source, Speaker, Strength, Voiceprint, VoiceprintKind,
+        VoiceprintSource, encode_vector, now,
+    };
+
+    let model = broscribe_core::config::Config::default()
+        .profile
+        .speaker_embedding;
+    let m_outlier_1 = MeetingId::parse("m-000101").unwrap();
+    let m_outlier_2 = MeetingId::parse("m-000102").unwrap();
+    let (window, _app, lib, s, _dir) = open_review_with(cx, |lib, s| {
+        let seed_confirmed = |id_str: &str, title: &str, person: &PersonId, voice: [f32; 2]| {
+            let id = MeetingId::parse(id_str).unwrap();
+            let mut m = Meeting::new(
+                id.clone(),
+                Source::Import,
+                chrono::DateTime::parse_from_rfc3339("2026-11-01T10:00:00Z").unwrap(),
+            );
+            m.title = Some(title.into());
+            m.processing.status = ProcessingStatus::Done;
+            let mut sp = Speaker::new(sid(1), "t0");
+            sp.talk_s = 6.0;
+            sp.centroid = Some(Centroid::new(&model, &voice, 2));
+            m.speakers.push(sp);
+            ops::with_index(lib, |tx, index| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                ops::name_speaker(tx, index, &id, sid(1), person.as_str(), vec![], &model)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        // Three consistent recordings of Ana ([0, 1]) and two of José ([1, 0]).
+        seed_confirmed("m-000111", "Ana ref one", &s.ana, [0.0, 1.0]);
+        seed_confirmed("m-000112", "Ana ref two", &s.ana, [0.0, 1.0]);
+        seed_confirmed("m-000113", "Ana ref three", &s.ana, [0.0, 1.0]);
+        seed_confirmed("m-000121", "Jose ref one", &s.jose, [1.0, 0.0]);
+        seed_confirmed("m-000122", "Jose ref two", &s.jose, [1.0, 0.0]);
+        // Two mis-confirmed meetings on Ana that sound exactly like José.
+        seed_confirmed(m_outlier_1.as_str(), "Wrong sync one", &s.ana, [1.0, 0.0]);
+        seed_confirmed(m_outlier_2.as_str(), "Wrong sync two", &s.ana, [1.0, 0.0]);
+        // Plus one standalone outlier enrollment sample on Ana.
+        lib.write(|tx| {
+            tx.upsert_voiceprints(
+                &s.ana,
+                vec![Voiceprint {
+                    id: "vp-bad-enroll".into(),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[1.0, 0.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Enrollment,
+                        meeting_id: None,
+                        sha256: Some("aa".repeat(32)),
+                        start: 0.0,
+                        end: 4.0,
+                        ranges: Vec::new(),
+                        speaker_id: None,
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now(),
+                }],
+            )
+        })
+        .unwrap();
+    });
+
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(gpui::size(1280.0.into(), 1200.0.into()));
+    visual.run_until_parked();
+
+    let toggle_id = format!("identity-check-toggle/{}", s.ana);
+    click(&mut visual, &toggle_id, Role::Button);
+    visual.run_until_parked();
+
+    // Closer person line renders for the mis-confirmed meeting.
+    let closer_id = format!("identity-check/{m_outlier_1}/S1/closer");
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        let text = tree.read(tree.find(&closer_id)).1;
+        assert!(
+            text.contains("José Pereira") && text.contains("voice 1.00"),
+            "{text}"
+        );
+    });
+
+    // 1. One-click "Change to José Pereira" + Undo + Redo.
+    let change_id = format!("identity-check/{m_outlier_1}/S1/change-closer");
+    click(&mut visual, &change_id, Role::Button);
+    visual.run_until_parked();
+    assert_eq!(
+        lib.load_meeting(&m_outlier_1)
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id
+            .as_ref(),
+        Some(&s.jose)
+    );
+    click(&mut visual, "review-identity-undo", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(
+        lib.load_meeting(&m_outlier_1)
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id
+            .as_ref(),
+        Some(&s.ana)
+    );
+    click(&mut visual, "review-identity-redo", Role::Button);
+    visual.run_until_parked();
+    assert_eq!(
+        lib.load_meeting(&m_outlier_1)
+            .unwrap()
+            .speaker(sid(1))
+            .unwrap()
+            .person_id
+            .as_ref(),
+        Some(&s.jose)
+    );
+
+    // 2. Keep identification on m_outlier_2, Undo brings it back, Keep again, then Reopen from kept disclosure.
+    let keep_id = format!("identity-check/{m_outlier_2}/S1/keep");
+    click(&mut visual, &keep_id, Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        assert!(tree.all(&keep_id).is_empty());
+        tree.find("identity-checks-kept-toggle");
+    });
+    click(&mut visual, "review-identity-undo", Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.find(&keep_id);
+    });
+    click(&mut visual, &keep_id, Role::Button);
+    visual.run_until_parked();
+    click(&mut visual, "identity-checks-kept-toggle", Role::Button);
+    visual.run_until_parked();
+    let reopen_id = format!("identity-check-kept/{m_outlier_2}/S1/reopen");
+    click(&mut visual, &reopen_id, Role::Button);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        let tree = crate::ui::a11y_tree::draw_and_read(window, cx);
+        tree.find(&keep_id);
+    });
+
+    // 3. "Not Ana" unconfirms m_outlier_2 S1, drops its sample, and records Ana in rejected_person_ids.
+    let not_person_id = format!("identity-check/{m_outlier_2}/S1/not-person");
+    click(&mut visual, &not_person_id, Role::Button);
+    visual.run_until_parked();
+    let unconfirmed = lib.load_meeting(&m_outlier_2).unwrap();
+    let sp = unconfirmed.speaker(sid(1)).unwrap();
+    assert_ne!(sp.assignment, Assignment::Confirmed);
+    assert!(sp.rejected_person_ids.contains(&s.ana));
+
+    // 4. Standalone outlier enrollment sample can be removed and undone.
+    let remove_sample_id = format!("identity-check/sample/{}/vp-bad-enroll/remove", s.ana);
+    click(&mut visual, &remove_sample_id, Role::Button);
+    visual.run_until_parked();
+    assert!(
+        !lib.load_voiceprints(&s.ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == "vp-bad-enroll")
+    );
+    click(&mut visual, "review-identity-undo", Role::Button);
+    visual.run_until_parked();
+    assert!(
+        lib.load_voiceprints(&s.ana)
+            .unwrap()
+            .embeddings
+            .iter()
+            .any(|e| e.id == "vp-bad-enroll")
+    );
+}

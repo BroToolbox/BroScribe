@@ -330,6 +330,8 @@ pub struct SpeakerRow {
     /// The named person, else `Voice N`.
     pub label: String,
     pub assignment: Assignment,
+    /// Confirmed person ID, when `assignment == Assignment::Confirmed`.
+    pub confirmed_person: Option<PersonId>,
     /// The group's total for a merged group.
     pub talk_s: f64,
     pub proposal: Option<Proposal>,
@@ -385,6 +387,9 @@ pub fn speaker_rows(meeting: &Meeting, people: &PeopleLookup) -> Vec<SpeakerRow>
                 id: s.id,
                 label: speaker_label(meeting, s.id, people),
                 assignment: state.assignment,
+                confirmed_person: (state.assignment == Assignment::Confirmed)
+                    .then(|| state.person_id.clone())
+                    .flatten(),
                 talk_s: ops::effective_talk_s(meeting, s.id),
                 proposal,
                 live_source: s
@@ -1400,6 +1405,136 @@ fn queue_vector_refresh(
     }
     broscribe_core::queue::request_vectors(tx, meeting_id, None)?;
     Ok(true)
+}
+
+/// Renames a confirmed speaker from Review › To double-check while checking
+/// that the analysis namespace and confirmation still match what was shown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rename_confirmed_with_history(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: &PersonId,
+    expected_namespace: &str,
+    person_ref: &str,
+    model: &str,
+) -> Result<(Naming, Option<ops::ReviewEdit>)> {
+    let (outcome, edit) = ops::with_index(lib, |tx, index| {
+        ops::record_review_edit(tx, index, model, |tx, index| {
+            let meeting = tx.library().load_meeting(meeting_id)?;
+            if meeting.speaker_namespace != expected_namespace {
+                return Err(Error::Service {
+                    code: "speakers_reanalysed",
+                    message: "This meeting was reanalysed. Check the speaker again.".into(),
+                });
+            }
+            let effective = ops::effective_speaker(&meeting, speaker_id);
+            let still_confirmed = meeting.speaker(effective).is_some_and(|speaker| {
+                speaker.assignment == Assignment::Confirmed
+                    && speaker.person_id.as_ref() == Some(expected_person)
+            });
+            if !still_confirmed {
+                return Err(Error::InvalidInput(
+                    "The identification changed. Check it again.".into(),
+                ));
+            }
+            let outcome = ops::name_speaker(
+                tx,
+                index,
+                meeting_id,
+                speaker_id,
+                person_ref,
+                Vec::new(),
+                model,
+            )?;
+            let named = outcome.speaker_id;
+            let key = confirm_samples_key(meeting_id, named, &outcome.person_id, model);
+            let revision = super::TranscriptRevision::capture(&tx.load_meeting(meeting_id)?)?;
+            Queue::open(tx.root())?.enqueue_confirmation(
+                tx,
+                &key,
+                json!({
+                    "meeting_id": meeting_id,
+                    "speaker_id": named.to_string(),
+                    "person_id": outcome.person_id,
+                    "model": model,
+                }),
+                &revision,
+            )?;
+            queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
+            Ok(outcome)
+        })
+    })?;
+    let people = lib.people_lookup()?;
+    Ok((
+        Naming {
+            speaker_id: outcome.speaker_id,
+            person_name: person_name(&people, &outcome.person_id),
+            voiceprint_added: outcome.voiceprint_added,
+            learning: outcome.learning,
+            separated: outcome
+                .separated
+                .iter()
+                .map(|s| s.message.clone())
+                .collect(),
+        },
+        edit,
+    ))
+}
+
+/// Unconfirms a confirmed speaker ("not this person"), capturing an Undo
+/// receipt and queuing vector refresh / retention as needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unconfirm_with_history(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: &PersonId,
+    expected_namespace: Option<&str>,
+    fence: Option<&SpeakerFence>,
+    model: &str,
+    thresholds: Option<&Thresholds>,
+    cli: &crate::jobs::CliRunner,
+) -> Result<(
+    ops::UnconfirmOutcome,
+    Option<String>,
+    Option<ops::ReviewEdit>,
+)> {
+    let ((outcome, publication), edit) = ops::with_index(lib, |tx, index| {
+        ops::record_review_edit(tx, index, model, |tx, index| {
+            let meeting = tx.library().load_meeting(meeting_id)?;
+            if let Some(fence) = fence {
+                ops::check_speaker_fence(&meeting, fence)?;
+            }
+            if let Some(ns) = expected_namespace
+                && meeting.speaker_namespace != ns
+            {
+                return Err(Error::Service {
+                    code: "speakers_reanalysed",
+                    message: "This meeting was reanalysed. Check the speaker again.".into(),
+                });
+            }
+            let outcome = ops::unconfirm_speaker(
+                tx,
+                index,
+                meeting_id,
+                speaker_id,
+                Some(expected_person.as_str()),
+                model,
+                thresholds,
+            )?;
+            queue_vector_refresh(tx, meeting_id, &outcome.separated)?;
+            let publication = super::TranscriptRevision::capture(&tx.load_meeting(meeting_id)?)?;
+            Ok((outcome, publication))
+        })
+    })?;
+    super::apply_retention_after_edit(cli, [&publication]);
+    let after_name = outcome.after.person_id.as_ref().and_then(|id| {
+        lib.people_lookup()
+            .ok()
+            .map(|lookup| person_name(&lookup, id))
+    });
+    Ok((outcome, after_name, edit))
 }
 
 /// Rejects the speaker's current suggestion or auto-name, refused (nothing
@@ -4161,6 +4296,71 @@ impl MeetingView {
                     Notice::Info(rejected)
                 }
                 Err(e) => Notice::Error(identity_failure("Couldn't reject the suggestion.", &e)),
+            },
+        );
+    }
+
+    pub fn unconfirm_speaker(
+        &mut self,
+        speaker_id: SpeakerId,
+        person: PersonId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.shown_fence() else {
+            return;
+        };
+        let Some(name) = self.data.as_ref().and_then(|data| {
+            let row = data.speakers.iter().find(|row| row.id == speaker_id)?;
+            (row.confirmed_person.as_ref() == Some(&person)).then(|| row.label.clone())
+        }) else {
+            return;
+        };
+        let (model, thresholds) = self.model_and_thresholds(cx);
+        let id = self.meeting_id.clone();
+        let cli = self.state.read(cx).cli().clone();
+        self.run_write_then(
+            EditTarget::Speaker(speaker_id),
+            "Wait until the confirmation is removed.",
+            window,
+            cx,
+            move |lib| {
+                unconfirm_with_history(
+                    lib,
+                    &id,
+                    speaker_id,
+                    &person,
+                    None,
+                    Some(&fence),
+                    &model,
+                    thresholds.as_ref(),
+                    &cli,
+                )
+            },
+            move |view, result, _, cx| match result {
+                Ok((outcome, after_name, edit)) => {
+                    view.remember_identity(
+                        EditTarget::Speaker(speaker_id),
+                        "Removed identification",
+                        edit,
+                    );
+                    view.state.update(cx, |s, cx| {
+                        s.recheck_requested(outcome.learning, cx);
+                        s.refresh_review_count(cx);
+                    });
+                    let voice = voice_label(outcome.speaker_id);
+                    let status = match (outcome.after.assignment, after_name) {
+                        (Assignment::Suggested, Some(other)) => {
+                            format!("{voice} is no longer {name}. Suggested as {other}.")
+                        }
+                        (Assignment::Auto, Some(other)) => {
+                            format!("{voice} is no longer {name}. Named automatically as {other}.")
+                        }
+                        _ => format!("{voice} is no longer {name}. Returned to Review."),
+                    };
+                    Notice::Info(status)
+                }
+                Err(e) => Notice::Error(identity_failure("Couldn't remove the confirmation.", &e)),
             },
         );
     }

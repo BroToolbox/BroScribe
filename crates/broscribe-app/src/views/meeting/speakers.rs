@@ -942,6 +942,32 @@ impl MeetingView {
             );
             actions =
                 actions.child(self.speaker_naming_trigger(speaker, None, trigger, window, cx));
+            if decision == Decision::Confirmed
+                && let Some(person) = row.confirmed_person.clone()
+            {
+                let tip = format!("Remove {label} from this speaker and stop suggesting them here");
+                actions = actions.child(
+                    button(
+                        ("speaker-unconfirm", id),
+                        "Not this person",
+                        true,
+                        cx,
+                        move |this, window, cx| {
+                            this.select_speaker(speaker, cx);
+                            this.unconfirm_speaker(speaker, person.clone(), window, cx);
+                        },
+                    )
+                    .small()
+                    .ghost()
+                    .tab_stop(selected)
+                    .track_focus(focus(SpeakerControl::Reject))
+                    .tooltip(tip)
+                    .accessibility_label(format!(
+                        "Not this person: remove confirmation of {label} for {}",
+                        voice_label(speaker)
+                    )),
+                );
+            }
         }
         if matches!(decision, Decision::Dismissed | Decision::Unnamed) {
             let restore = decision == Decision::Dismissed;
@@ -2173,5 +2199,51 @@ mod tests {
         app.update(&mut visual, |state, cx| state.refresh_recheck(cx));
         visual.run_until_parked();
         assert_eq!(visual.update(draw_and_read).all("speaker-recheck").len(), 1);
+    }
+
+    #[gpui::test]
+    fn confirmed_speaker_offers_not_this_person_and_supports_undo_redo(cx: &mut TestAppContext) {
+        let (handle, _, lib, fixture, _dir) = open_edited(cx, |m, s| {
+            let sp = m.speaker_mut(sid(1)).unwrap();
+            sp.assignment = Assignment::Confirmed;
+            sp.person_id = Some(s.ana.clone());
+        });
+        speakers_tab(&handle, cx);
+        let mut visual = VisualTestContext::from_window(handle.into(), cx);
+        visual.simulate_resize(gpui::size(px(1280.), px(1100.)));
+        handle
+            .update(&mut visual, |view, _, cx| view.select_speaker(sid(1), cx))
+            .unwrap();
+        let tree = visual.update(draw_and_read);
+        tree.assert_button_label("speaker-unconfirm-1", "Not this person");
+
+        click_meeting_control(&mut visual, "speaker-unconfirm-1");
+        visual.run_until_parked();
+        let after = lib.load_meeting(&fixture.meeting).unwrap();
+        let sp = after.speaker(sid(1)).unwrap();
+        assert_ne!(sp.assignment, Assignment::Confirmed);
+        assert!(sp.rejected_person_ids.contains(&fixture.ana));
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.replay_edit(false, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let undone = lib.load_meeting(&fixture.meeting).unwrap();
+        let sp_undone = undone.speaker(sid(1)).unwrap();
+        assert_eq!(sp_undone.assignment, Assignment::Confirmed);
+        assert_eq!(sp_undone.person_id.as_ref(), Some(&fixture.ana));
+
+        handle
+            .update(&mut visual, |view, window, cx| {
+                view.replay_edit(true, window, cx)
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let redone = lib.load_meeting(&fixture.meeting).unwrap();
+        let sp_redone = redone.speaker(sid(1)).unwrap();
+        assert_ne!(sp_redone.assignment, Assignment::Confirmed);
+        assert!(sp_redone.rejected_person_ids.contains(&fixture.ana));
     }
 }

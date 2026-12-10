@@ -1408,7 +1408,7 @@ impl Render for ReviewView {
         }
         let no_work = self.without_transcript.is_empty()
             && self.live.is_empty()
-            && checks.is_none()
+            && !self.has_actionable_identity_checks()
             && self.short_count() == 0
             && !duplicates;
         let start = kit::design_button(
@@ -1464,6 +1464,7 @@ impl Render for ReviewView {
             .on_action(cx.listener(move |this, _: &Undo, _, cx| {
                 if let Some(target) = &undo
                     && this.naming.is_none()
+                    && this.check_naming.is_none()
                 {
                     this.replay_shown(false, target, cx);
                 } else {
@@ -1473,6 +1474,7 @@ impl Render for ReviewView {
             .on_action(cx.listener(move |this, _: &Redo, _, cx| {
                 if let Some(target) = &redo
                     && this.naming.is_none()
+                    && this.check_naming.is_none()
                 {
                     this.replay_shown(true, target, cx);
                 } else {

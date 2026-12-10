@@ -843,6 +843,8 @@ pub struct VoiceSample {
     pub meeting_date: Option<DateTime<FixedOffset>>,
     /// `None` when the sample has no playable source range.
     pub clip: Option<Clip>,
+    /// Set when this sample sounds unlike the person's other recordings.
+    pub outlier: Option<ops::SampleOutlier>,
 }
 
 /// The selected person.
@@ -940,6 +942,7 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
             meeting_title,
             meeting_date,
             clip: clip_of(id, &vp.source),
+            outlier: None,
         });
     }
     Ok(PersonDetail {
@@ -1845,6 +1848,18 @@ struct PersonUndo {
     _expiry: Task<()>,
 }
 
+/// Undo of a removed voice sample or reopened kept identification.
+pub(super) enum IdentityUndo {
+    Ready {
+        person: PersonId,
+        label: &'static str,
+        undone_message: &'static str,
+        fail_prefix: &'static str,
+        edit: Box<ops::ReviewEdit>,
+    },
+    Replaying(u64),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct PeopleMessage {
     words: String,
@@ -1923,6 +1938,10 @@ pub struct PeopleView {
     own_voice_focus: FocusHandle,
     own_voice_serial: u64,
     own_voice_undo: Option<own_voice::VoiceUndo>,
+    show_kept_checks: bool,
+    identity_action_busy: bool,
+    identity_undo: Option<IdentityUndo>,
+    identity_undo_serial: u64,
     samples_expanded: bool,
     more: kit::KitPopover,
     more_focus: FocusHandle,
@@ -2042,8 +2061,12 @@ impl PeopleView {
     }
 
     pub(crate) fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
+        let has_identity_undo = matches!(
+            &self.identity_undo,
+            Some(IdentityUndo::Ready { person, .. }) if self.selected.as_ref() == Some(person)
+        );
         self.editor.is_none()
-            && self.undo.as_ref().is_some_and(|undo| !undo.running)
+            && (self.undo.as_ref().is_some_and(|undo| !undo.running) || has_identity_undo)
             && self.detail_focus.contains_focused(window, cx)
     }
 
@@ -2137,6 +2160,7 @@ impl PeopleView {
                         window.close_dialog(cx);
                     }
                     this.own_voice_undo = None;
+                    this.identity_undo = None;
                     if let Some(undo) = this.undo.take()
                         && this.message_kind == StatusKind::Done
                         && this.message.as_ref().map(PeopleMessage::words)
@@ -2216,6 +2240,10 @@ impl PeopleView {
             own_voice_focus: cx.focus_handle(),
             own_voice_serial: 0,
             own_voice_undo: None,
+            show_kept_checks: false,
+            identity_action_busy: false,
+            identity_undo: None,
+            identity_undo_serial: 0,
             samples_expanded: false,
             more,
             more_focus,
@@ -2316,6 +2344,8 @@ impl PeopleView {
         self.message = None;
         self.record_after_forget = false;
         self.own_voice_undo = None;
+        self.show_kept_checks = false;
+        self.identity_undo = None;
         self.samples_expanded = false;
         self.undo = None;
         self.pending_selection = None;
@@ -2778,10 +2808,18 @@ impl PeopleView {
                     },
                     result => result?,
                 };
-                detail.identity_checks = Some(
-                    ops::identity_checks(&lib, Some(&detail.person.id), &config)
-                        .map_err(|error| core_user_text(&error)),
-                );
+                let checks = ops::identity_checks(&lib, Some(&detail.person.id), &config)
+                    .map_err(|error| core_user_text(&error));
+                if let Ok(ref checks) = checks {
+                    for sample in &mut detail.samples {
+                        sample.outlier = checks
+                            .sample_outliers
+                            .iter()
+                            .find(|outlier| outlier.sample_id == sample.id)
+                            .cloned();
+                    }
+                }
+                detail.identity_checks = Some(checks);
                 Ok(detail)
             }
         });
@@ -2927,6 +2965,7 @@ impl PeopleView {
         self.message = None;
         self.record_after_forget = false;
         self.undo = None;
+        self.identity_undo = None;
         self.editor_generation += 1;
         let mut subscriptions: Vec<_> = [&name, &aliases, &emails]
             .into_iter()
@@ -3290,6 +3329,229 @@ impl PeopleView {
         if result.is_ok() {
             self.reload(cx);
         }
+        cx.notify();
+    }
+
+    // ---- voice samples and kept identifications ----
+
+    pub(super) fn remove_sample(
+        &mut self,
+        person_id: PersonId,
+        sample_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity_action_busy
+            || self.forgetting.contains(&person_id)
+            || self.merge_blocks_selected()
+        {
+            return;
+        }
+        self.identity_action_busy = true;
+        self.playback.stop(&self.state, cx);
+        let state = self.state.read(cx);
+        let lib = state.library().clone();
+        let model = state.config().profile.speaker_embedding.clone();
+        let target_person = person_id.clone();
+        let target_sample = sample_id.clone();
+        let task = cx.background_executor().spawn(async move {
+            ops::with_index(&lib, |tx, index| {
+                ops::record_review_edit(tx, index, &model, |tx, _| {
+                    ops::remove_voice_sample(tx, &target_person, &target_sample)
+                })
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.identity_action_busy = false;
+                match result {
+                    Ok((outcome, edit)) => {
+                        view.own_voice_undo = None;
+                        view.identity_undo = edit.map(|edit| IdentityUndo::Ready {
+                            person: person_id.clone(),
+                            label: "Undo sample removal",
+                            undone_message: "Voice sample restored.",
+                            fail_prefix: "Couldn't undo removing the voice sample.",
+                            edit: Box::new(edit),
+                        });
+                        if view.selected.as_ref() == Some(&person_id) {
+                            view.message =
+                                Some("Voice sample removed. Checking other speakers.".into());
+                            view.message_kind = StatusKind::Done;
+                        }
+                        view.forget_recheck = Some(outcome.learning.clone());
+                        view.state.update(cx, |state, cx| {
+                            state.recheck_requested(outcome.learning, cx);
+                            state.refresh_review_count(cx);
+                        });
+                        view.reload(cx);
+                    }
+                    Err(error) => {
+                        if view.selected.as_ref() == Some(&person_id) {
+                            view.message = Some(
+                                failure_text(
+                                    "Couldn't remove the voice sample.",
+                                    &core_user_text(&error),
+                                    "",
+                                )
+                                .into(),
+                            );
+                            view.message_kind = StatusKind::Failed;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn reopen_kept_check(
+        &mut self,
+        person_id: PersonId,
+        meeting_id: Option<MeetingId>,
+        speaker_id: Option<broscribe_core::SpeakerId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.identity_action_busy
+            || self.forgetting.contains(&person_id)
+            || self.merge_blocks_selected()
+        {
+            return;
+        }
+        self.identity_action_busy = true;
+        self.playback.stop(&self.state, cx);
+        let state = self.state.read(cx);
+        let lib = state.library().clone();
+        let model = state.config().profile.speaker_embedding.clone();
+        let target_person = person_id.clone();
+        let task = cx.background_executor().spawn(async move {
+            ops::with_index(&lib, |tx, index| {
+                ops::record_review_edit(tx, index, &model, |tx, _| {
+                    ops::reopen_identification(
+                        tx,
+                        &target_person,
+                        meeting_id.as_ref(),
+                        speaker_id,
+                        &model,
+                    )
+                })
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.identity_action_busy = false;
+                match result {
+                    Ok((reopened, edit)) => {
+                        view.own_voice_undo = None;
+                        view.identity_undo = edit.map(|edit| IdentityUndo::Ready {
+                            person: person_id.clone(),
+                            label: "Undo reopen",
+                            undone_message: "Kept identification restored.",
+                            fail_prefix: "Couldn't undo reopening the identification.",
+                            edit: Box::new(edit),
+                        });
+                        if view.selected.as_ref() == Some(&person_id) {
+                            let words = if reopened == 1 {
+                                "Reopened identification for review.".to_owned()
+                            } else {
+                                format!(
+                                    "Reopened {} for review.",
+                                    count(reopened as u64, "identification", "identifications")
+                                )
+                            };
+                            view.message = Some(words.into());
+                            view.message_kind = StatusKind::Done;
+                        }
+                        view.state
+                            .update(cx, |state, cx| state.refresh_review_count(cx));
+                        view.reload(cx);
+                    }
+                    Err(error) => {
+                        if view.selected.as_ref() == Some(&person_id) {
+                            view.message = Some(
+                                failure_text(
+                                    "Couldn't reopen the identification.",
+                                    &core_user_text(&error),
+                                    "",
+                                )
+                                .into(),
+                            );
+                            view.message_kind = StatusKind::Failed;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn undo_identity_action(&mut self, cx: &mut Context<Self>) {
+        let (person, label, undone_message, fail_prefix, mut edit) = match self.identity_undo.take()
+        {
+            Some(IdentityUndo::Ready {
+                person,
+                label,
+                undone_message,
+                fail_prefix,
+                edit,
+            }) => (person, label, undone_message, fail_prefix, edit),
+            undo => {
+                self.identity_undo = undo;
+                return;
+            }
+        };
+        self.identity_undo_serial += 1;
+        let request = self.identity_undo_serial;
+        self.identity_undo = Some(IdentityUndo::Replaying(request));
+        let lib = self.state.read(cx).library().clone();
+        self.message = Some("Undoing…".into());
+        self.message_kind = StatusKind::Pending;
+        let work = cx.background_executor().spawn(async move {
+            let result = edit.replay(&lib, false);
+            (edit, result)
+        });
+        cx.spawn(async move |view, cx| {
+            let (edit, result) = work.await;
+            let _ = view.update(cx, |view, cx| {
+                if result.is_ok() {
+                    view.state.update(cx, |state, cx| {
+                        state.kick_jobs(cx);
+                        state.refresh_review_count(cx);
+                    });
+                    view.reload(cx);
+                }
+                if !matches!(view.identity_undo, Some(IdentityUndo::Replaying(id)) if id == request)
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        view.identity_undo = None;
+                        view.message = Some(undone_message.into());
+                        view.message_kind = StatusKind::Done;
+                    }
+                    Err(error) => {
+                        view.identity_undo = Some(IdentityUndo::Ready {
+                            person,
+                            label,
+                            undone_message,
+                            fail_prefix,
+                            edit,
+                        });
+                        view.message =
+                            Some(failure_text(fail_prefix, &core_user_text(&error), "").into());
+                        view.message_kind = StatusKind::Failed;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4989,9 +5251,13 @@ mod tests {
                     meeting_title: Some("Synthetic meeting".into()),
                     meeting_date: Some(at),
                     clip: None,
+                    outlier: None,
                 };
+                let synthetic_person = PersonId::parse("p-000001").unwrap();
                 let read = |sample: &VoiceSample| {
-                    let element = view.sample_row(0, sample, cx).into_element();
+                    let element = view
+                        .sample_row(0, &synthetic_person, sample, cx)
+                        .into_element();
                     assert_eq!(gpui::Element::a11y_role(&element), Some(Role::ListItem));
                     let mut node = gpui::accesskit::Node::new(Role::ListItem);
                     gpui::Element::write_a11y_info(&element, &mut node);
