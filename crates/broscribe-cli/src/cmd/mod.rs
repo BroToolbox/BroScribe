@@ -217,6 +217,23 @@ pub(crate) fn dispatch(ctx: &mut Ctx<'_>, command: Command) -> Result<()> {
             Some(PeopleCmd::KeepIdentification { .. }) => {
                 identity_checks::keep(ctx, read_stdin("people keep-identification")?)
             }
+            Some(PeopleCmd::ReopenIdentification {
+                person,
+                meeting,
+                speaker,
+                all,
+                spec_stdin,
+            }) => identity_checks::reopen(
+                ctx,
+                person.as_deref(),
+                meeting.as_deref(),
+                speaker.as_deref(),
+                all,
+                spec_stdin,
+            ),
+            Some(PeopleCmd::RemoveSample { person, sample }) => {
+                identity_checks::remove_sample(ctx, &person, &sample)
+            }
             Some(PeopleCmd::Review) => identity_review::review(ctx),
             Some(PeopleCmd::Identify { .. }) => {
                 identity_review::identify(ctx, read_stdin("people identify")?)

@@ -251,6 +251,8 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         "preview_short_speaker_reviews",
         "recheck_identifications",
         "reject_speaker",
+        "remove_voice_sample",
+        "reopen_identification",
         "restore_generation",
         "restore_speaker_review",
         "search_meetings",
@@ -260,6 +262,7 @@ async fn script(client: Client, id: MeetingId, data_dir: std::path::PathBuf) {
         "speaker_duplicates",
         "speaker_voice_matches",
         "tag_meeting",
+        "unconfirm_speaker",
         "undo_live_speaker_name",
         "update_action_status",
     ] {
@@ -3801,5 +3804,153 @@ fn people_review_orders_group_members_with_the_active_configuration() {
             "the active minimum keeps the longer voice first"
         );
         assert_eq!(occurrences[1]["speaker_id"], "S2");
+    });
+}
+
+#[test]
+fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
+    use broscribe_core::schema::{
+        Meeting, Person, ProcessingStatus, Source, Speaker, Strength, Voiceprint, VoiceprintKind,
+        VoiceprintSource, encode_vector, now,
+    };
+    use broscribe_core::{MeetingId, PersonId, SpeakerId, ops};
+
+    with_parity_client(|client, root, _| async move {
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        let model = Config::load(&root.join("data"))
+            .unwrap()
+            .profile
+            .speaker_embedding;
+        let person = Person::new(PersonId::parse("p-009901").unwrap(), "Synthetic Robin");
+        let other = Person::new(PersonId::parse("p-009902").unwrap(), "Synthetic Jules");
+        lib.write(|tx| {
+            tx.save_person(&person)?;
+            tx.save_person(&other)
+        })
+        .unwrap();
+        let sid = SpeakerId::new(1).unwrap();
+        for n in 1..=4 {
+            let mid = MeetingId::parse(&format!("m-00990{n}")).unwrap();
+            let mut m = Meeting::new(
+                mid.clone(),
+                Source::Import,
+                chrono::DateTime::parse_from_rfc3339("2026-11-02T10:00:00Z").unwrap(),
+            );
+            m.processing.status = ProcessingStatus::Done;
+            let mut s = Speaker::new(sid, "t0");
+            s.talk_s = 5.0;
+            let vec = if n == 1 { [1.0, 0.0] } else { [0.0, 1.0] };
+            s.centroid = Some(Centroid::new(&model, &vec, 1));
+            m.speakers.push(s);
+            ops::with_index(&lib, |tx, index| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)?;
+                ops::name_speaker(tx, index, &mid, sid, person.id.as_str(), vec![], &model)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        // Give `other` two independent recordings matching m-009901 ([1.0, 0.0]).
+        lib.write(|tx| {
+            let prints = ["m-009911", "m-009912"]
+                .into_iter()
+                .map(|m_id| Voiceprint {
+                    id: format!("vp-{m_id}"),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[1.0, 0.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Confirmation,
+                        meeting_id: Some(MeetingId::parse(m_id).unwrap()),
+                        sha256: None,
+                        start: 0.0,
+                        end: 3.0,
+                        ranges: Vec::new(),
+                        speaker_id: Some(sid),
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now(),
+                })
+                .collect();
+            tx.upsert_voiceprints(&other.id, prints)
+        })
+        .unwrap();
+
+        let checks = ok(
+            &client,
+            "recheck_identifications",
+            json!({"person": person.id}),
+        )
+        .await;
+        assert_eq!(checks["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            checks["alerts"][0]["closer_person"]["person_id"],
+            other.id.as_str()
+        );
+        let decision = checks["alerts"][0]["decision"].clone();
+        let _ = ok(&client, "keep_identification", decision.clone()).await;
+        let after_keep = ok(
+            &client,
+            "recheck_identifications",
+            json!({"person": person.id}),
+        )
+        .await;
+        assert!(after_keep["alerts"].as_array().unwrap().is_empty());
+        assert_eq!(after_keep["kept"].as_array().unwrap().len(), 1);
+
+        let reopened = ok(
+            &client,
+            "reopen_identification",
+            json!({"person": person.id, "meeting_id": "m-009901", "speaker_id": "S1"}),
+        )
+        .await;
+        assert_eq!(reopened["reopened"], 1);
+
+        let unconfirmed = ok(
+            &client,
+            "unconfirm_speaker",
+            json!({"meeting_id": "m-009901", "speaker_id": "S1", "person": person.id}),
+        )
+        .await;
+        assert_eq!(unconfirmed["previous_person_id"], person.id.as_str());
+        assert_eq!(unconfirmed["samples_removed"], 1);
+
+        // Add and remove an outlier enrollment sample via MCP.
+        lib.write(|tx| {
+            tx.upsert_voiceprints(
+                &person.id,
+                vec![Voiceprint {
+                    id: "vp-mcp-outlier".into(),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[1.0, 0.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Enrollment,
+                        meeting_id: None,
+                        sha256: Some("aa".repeat(32)),
+                        start: 0.0,
+                        end: 3.0,
+                        ranges: Vec::new(),
+                        speaker_id: None,
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now(),
+                }],
+            )
+        })
+        .unwrap();
+        let removed = ok(
+            &client,
+            "remove_voice_sample",
+            json!({"person": person.id, "sample_id": "vp-mcp-outlier"}),
+        )
+        .await;
+        assert_eq!(removed["sample_id"], "vp-mcp-outlier");
     });
 }

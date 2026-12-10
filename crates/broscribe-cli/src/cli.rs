@@ -1828,6 +1828,32 @@ pub(crate) enum PeopleCmd {
         #[arg(long, required = true)]
         spec_stdin: bool,
     },
+    /// Reopen one kept identification (--meeting and --speaker) or all kept
+    /// identifications for a person (--all), or pass JSON via --spec-stdin.
+    ReopenIdentification {
+        /// Person ID, e-mail, name or alias.
+        #[arg(required_unless_present = "spec_stdin", conflicts_with = "spec_stdin")]
+        person: Option<String>,
+        /// Meeting ID to reopen (requires --speaker).
+        #[arg(long, requires = "speaker", conflicts_with_all = ["all", "spec_stdin"])]
+        meeting: Option<String>,
+        /// Speaker ID to reopen (S1, S2, …; requires --meeting).
+        #[arg(long, requires = "meeting", conflicts_with_all = ["all", "spec_stdin"])]
+        speaker: Option<String>,
+        /// Reopen every kept identification for this person on the active model.
+        #[arg(long, conflicts_with_all = ["meeting", "speaker", "spec_stdin"])]
+        all: bool,
+        /// Read `{person_id, meeting_id?, speaker_id?, all?}` as JSON from stdin.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
+    /// Remove a single stored voice sample from a person by its ID.
+    RemoveSample {
+        /// Person ID, e-mail, name or alias.
+        person: String,
+        /// Sample ID from `people samples` or `people recheck`.
+        sample: String,
+    },
     /// Review recurring voices and possible duplicate profiles.
     Review,
     /// Confirm a reviewed set of voice occurrences from a JSON spec.
@@ -2035,6 +2061,19 @@ pub(crate) enum SpeakersCmd {
         meeting: String,
         speaker: String,
         person: Option<String>,
+    },
+    /// Remove a confirmed speaker assignment ("not this person"), add them to
+    /// rejections, drop that speaker's samples from them and re-resolve.
+    Unconfirm {
+        meeting: String,
+        /// S1, S2, … (a merged member's ID acts on its group).
+        speaker: String,
+        /// Refuse unless still confirmed as this person (ID, e-mail, name or alias).
+        #[arg(long)]
+        person: Option<String>,
+        /// Read a SpeakerFence JSON from stdin and refuse if speakers changed.
+        #[arg(long)]
+        fence_stdin: bool,
     },
     /// People whose stored voice is closest to a speaker's, best first
     /// (raw similarity, not a probability).
