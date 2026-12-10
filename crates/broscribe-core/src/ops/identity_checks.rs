@@ -126,6 +126,16 @@ pub struct RemoveSampleOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RemoveSamplePreview {
+    pub preview: bool,
+    pub person_id: PersonId,
+    pub sample_id: String,
+    pub model: String,
+    pub kind: VoiceprintKind,
+    pub strength: Strength,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentityCheckGroup {
     pub person_id: PersonId,
     pub person_name: String,
@@ -217,6 +227,7 @@ struct Profile {
     name: Option<Arc<str>>,
     data: Arc<CachedIdentityProfile>,
     kept: Arc<Kept>,
+    kept_unreadable: bool,
 }
 
 fn kept_path(lib: &Library, person: &PersonId) -> PathBuf {
@@ -389,21 +400,32 @@ fn load_profile(
     person: &PersonId,
     model: &str,
     below: Option<f32>,
+    load_name: bool,
     load_kept: bool,
+    allow_unreadable_kept: bool,
 ) -> Result<Profile> {
-    let loaded = lib.load_person(person)?;
-    let name: Arc<str> = Arc::from(super::review_person_name(&loaded));
+    let name = if load_name {
+        let loaded = lib.load_person(person)?;
+        Some(Arc::from(super::review_person_name(&loaded)))
+    } else {
+        None
+    };
     let prints = lib.load_voiceprints(person)?;
     let data = Arc::new(build_cached_profile(person, model, below, &prints)?);
-    let kept = if load_kept {
-        Arc::new(read_kept(lib, person)?)
+    let (kept, kept_unreadable) = if load_kept {
+        match read_kept(lib, person) {
+            Ok(kept) => (Arc::new(kept), false),
+            Err(_) if allow_unreadable_kept => (Arc::new(Kept::new()), true),
+            Err(error) => return Err(error),
+        }
     } else {
-        Arc::new(Kept::new())
+        (Arc::new(Kept::new()), false)
     };
     Ok(Profile {
-        name: Some(name),
+        name,
         data,
         kept,
+        kept_unreadable,
     })
 }
 
@@ -413,20 +435,26 @@ fn load_profile_cached(
     model: &str,
     below: Option<f32>,
     load_kept: bool,
+    allow_unreadable_kept: bool,
 ) -> Result<Profile> {
     let data =
         super::review_voice_files::read_identity_profile(lib, person, model, below, |prints| {
             build_cached_profile(person, model, below, prints)
         })?;
-    let kept = if load_kept {
-        super::review_voice_files::read_kept(lib, person)?
+    let (kept, kept_unreadable) = if load_kept {
+        match super::review_voice_files::read_kept(lib, person) {
+            Ok(kept) => (kept, false),
+            Err(_) if allow_unreadable_kept => (Arc::new(Kept::new()), true),
+            Err(error) => return Err(error),
+        }
     } else {
-        Arc::new(Kept::new())
+        (Arc::new(Kept::new()), false)
     };
     Ok(Profile {
         name: None,
         data,
         kept,
+        kept_unreadable,
     })
 }
 
@@ -885,12 +913,12 @@ fn evaluate_alert(
     if !triggered {
         return Ok(None);
     }
-    *compared += 1;
     let Some(person_name) =
         resolve_person_name(lib, &input.person, profile, names, unreadable_profiles)
     else {
         return Ok(None);
     };
+    *compared += 1;
     let evidence: Vec<_> = self_stats
         .comparisons
         .iter()
@@ -938,6 +966,9 @@ fn compare(
     unreadable_meetings: &mut BTreeSet<MeetingId>,
     checks: &mut IdentityChecks,
 ) -> Result<()> {
+    if profile.kept_unreadable {
+        return Ok(());
+    }
     let model = &config.profile.speaker_embedding;
     let Some((alert, base_revision)) = evaluate_alert(
         lib,
@@ -1091,6 +1122,9 @@ fn collect_sample_outliers(
         let Some(profile) = all_profiles.get(person_id) else {
             continue;
         };
+        if profile.kept_unreadable {
+            continue;
+        }
         for &index in &profile.data.low_self_samples {
             let (print, vector) = &profile.data.samples[index];
             let owned_rejected;
@@ -1297,12 +1331,15 @@ fn load_all_profiles(
             continue;
         }
         let loaded = if cached {
-            load_profile_cached(lib, &id, model, below, load_kept_for_others)
+            load_profile_cached(lib, &id, model, below, load_kept_for_others, true)
         } else {
-            load_profile(lib, &id, model, below, load_kept_for_others)
+            load_profile(lib, &id, model, below, false, load_kept_for_others, true)
         };
         match loaded {
             Ok(profile) => {
+                if profile.kept_unreadable {
+                    unreadable_profiles.insert(id.clone());
+                }
                 if !profile.data.samples.is_empty() {
                     all.insert(id, profile);
                 }
@@ -1392,7 +1429,7 @@ fn run_indexed_checks(
     let below = config.identity_checks.similarity_floor;
     let preloaded = if let Some(id) = only_person {
         let name = super::review_voice_files::read_person_name(lib, id)?;
-        let mut profile = load_profile_cached(lib, id, model, Some(below), true)?;
+        let mut profile = load_profile_cached(lib, id, model, Some(below), true, false)?;
         profile.name = Some(name);
         if profile.data.samples.is_empty() {
             return Ok(IdentityChecks::default());
@@ -1578,7 +1615,7 @@ pub fn identity_checks_for_person_indexed(
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
     let _ = super::review_voice_files::read_person_name(lib, person)?;
-    let profile = load_profile_cached(lib, person, model, Some(below), true)?;
+    let profile = load_profile_cached(lib, person, model, Some(below), true, false)?;
     if profile.data.samples.is_empty() {
         return Ok(IdentityChecks::default());
     }
@@ -1638,7 +1675,7 @@ pub fn identity_checks(
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
     let preloaded = if let Some(id) = person {
-        let profile = load_profile(lib, id, model, Some(below), true)?;
+        let profile = load_profile(lib, id, model, Some(below), true, true, false)?;
         if profile.data.samples.is_empty() {
             return Ok(IdentityChecks::default());
         }
@@ -1738,7 +1775,7 @@ pub fn keep_identification(
     super::check_profile_write(&lib, &decision.person_id)?;
     let meeting = lib.load_meeting(&decision.meeting_id)?;
     let model = &config.profile.speaker_embedding;
-    let profile = load_profile(&lib, &decision.person_id, model, None, true)?;
+    let profile = load_profile(&lib, &decision.person_id, model, None, true, true, false)?;
     let mut kept_map = (*profile.kept).clone();
     let key = key(&decision.meeting_id, decision.speaker_id, model);
     let kept = kept_map.remove(&key);
@@ -1754,6 +1791,7 @@ pub fn keep_identification(
                 name: profile.name.clone(),
                 data: Arc::clone(&profile.data),
                 kept: Arc::clone(&profile.kept),
+                kept_unreadable: false,
             },
         )),
     )?;
@@ -1811,7 +1849,15 @@ pub fn keep_sample_outlier(
     super::check_profile_write(&lib, &decision.person_id)?;
     let model = &config.profile.speaker_embedding;
     let below = config.identity_checks.similarity_floor;
-    let profile = load_profile(&lib, &decision.person_id, model, Some(below), true)?;
+    let profile = load_profile(
+        &lib,
+        &decision.person_id,
+        model,
+        Some(below),
+        true,
+        true,
+        false,
+    )?;
     let Some((print, vector)) = profile
         .data
         .samples
@@ -1829,6 +1875,7 @@ pub fn keep_sample_outlier(
         name: profile.name.clone(),
         data: Arc::clone(&profile.data),
         kept: Arc::new(kept_map.clone()),
+        kept_unreadable: false,
     };
     let (all_profiles, mut unreadable_profile_ids) = load_all_profiles(
         &lib,
@@ -1842,6 +1889,7 @@ pub fn keep_sample_outlier(
                 name: profile.name.clone(),
                 data: Arc::clone(&profile.data),
                 kept: Arc::clone(&profile.kept),
+                kept_unreadable: false,
             },
         )),
     )?;
@@ -2001,6 +2049,52 @@ pub fn is_live_auto_sample(
     is_live_auto_sample_in_meeting(&meeting, person_id, print)
 }
 
+fn preflight_remove_voice_sample(
+    lib: &Library,
+    person_id: &PersonId,
+    sample_id: &str,
+) -> Result<(Voiceprints, usize)> {
+    super::check_profile_write(lib, person_id)?;
+    let _ = lib.load_person(person_id)?;
+    let vps = lib.load_voiceprints(person_id)?;
+    super::validate_voiceprints_owner(person_id, &vps)?;
+    let Some(pos) = vps.embeddings.iter().position(|e| e.id == sample_id) else {
+        return Err(Error::NotFound(format!("voice sample {sample_id}")));
+    };
+    if is_live_auto_sample(lib, person_id, &vps.embeddings[pos])? {
+        let meeting = vps.embeddings[pos]
+            .source
+            .meeting_id
+            .as_ref()
+            .map(MeetingId::as_str)
+            .unwrap_or("its meeting");
+        return Err(Error::InvalidInput(format!(
+            "This unconfirmed sample comes from an automatic name in {meeting}; reject that speaker in the meeting instead."
+        )));
+    }
+    Ok((vps, pos))
+}
+
+/// Validates and previews removing a single stored voice sample from
+/// `person_id`, running the exact same ownership, profile-write and live-auto
+/// checks as [`remove_voice_sample`] without writing any files.
+pub fn remove_voice_sample_preview(
+    lib: &Library,
+    person_id: &PersonId,
+    sample_id: &str,
+) -> Result<RemoveSamplePreview> {
+    let (vps, pos) = preflight_remove_voice_sample(lib, person_id, sample_id)?;
+    let sample = &vps.embeddings[pos];
+    Ok(RemoveSamplePreview {
+        preview: true,
+        person_id: person_id.clone(),
+        sample_id: sample.id.clone(),
+        model: sample.model.clone(),
+        kind: sample.source.kind,
+        strength: sample.strength,
+    })
+}
+
 /// Remove a single stored voice sample from `person_id` by sample ID and
 /// request background reevaluation for its embedding model.
 ///
@@ -2016,24 +2110,7 @@ pub fn remove_voice_sample(
     sample_id: &str,
 ) -> Result<RemoveSampleOutcome> {
     let lib = tx.library().clone();
-    super::check_profile_write(&lib, person_id)?;
-    let _ = lib.load_person(person_id)?;
-    let mut vps = lib.load_voiceprints(person_id)?;
-    super::validate_voiceprints_owner(person_id, &vps)?;
-    let Some(pos) = vps.embeddings.iter().position(|e| e.id == sample_id) else {
-        return Err(Error::NotFound(format!("voice sample {sample_id}")));
-    };
-    if is_live_auto_sample(&lib, person_id, &vps.embeddings[pos])? {
-        let meeting = vps.embeddings[pos]
-            .source
-            .meeting_id
-            .as_ref()
-            .map(MeetingId::as_str)
-            .unwrap_or("its meeting");
-        return Err(Error::InvalidInput(format!(
-            "This unconfirmed sample comes from an automatic name in {meeting}; reject that speaker in the meeting instead."
-        )));
-    }
+    let (mut vps, pos) = preflight_remove_voice_sample(&lib, person_id, sample_id)?;
     let removed = vps.embeddings.remove(pos);
     let sample_ids = BTreeSet::from([removed.id.clone()]);
     let updated_kept = read_kept_or_warn(&lib, person_id).and_then(|mut kept| {

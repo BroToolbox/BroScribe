@@ -593,7 +593,7 @@ impl PeopleView {
         .track_focus(&self.detail_focus)
         .key_context("PeopleDetail")
         .on_action(cx.listener(|this, _: &Undo, _, cx| {
-            if this.editor.is_none() && this.undo.is_some() {
+            if this.editor.is_none() && !this.identity_busy() && this.undo.is_some() {
                 this.undo_edit(cx);
                 cx.stop_propagation();
             } else if this.editor.is_none()
@@ -658,7 +658,7 @@ impl PeopleView {
                     button(
                         "person-undo-edit",
                         if undo.running { "Undoing…" } else { "Undo" },
-                        !undo.running,
+                        !undo.running && !self.identity_busy(),
                         cx,
                         |this: &mut Self, _, cx| this.undo_edit(cx),
                     )

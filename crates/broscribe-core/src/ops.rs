@@ -59,10 +59,10 @@ pub(crate) use identity_review::GroupEvidence;
 
 pub use identity_checks::{
     CloserPerson, IdentityAlert, IdentityCheckDecision, IdentityCheckGroup, IdentityChecks,
-    RemoveSampleOutcome, SampleOutlier, SampleOutlierDecision, identity_checks,
-    identity_checks_for_person_indexed, is_live_auto_sample, is_live_auto_sample_in_meeting,
-    keep_identification, keep_sample_outlier, remove_voice_sample, reopen_identification,
-    reopen_sample_outlier,
+    RemoveSampleOutcome, RemoveSamplePreview, SampleOutlier, SampleOutlierDecision,
+    identity_checks, identity_checks_for_person_indexed, is_live_auto_sample,
+    is_live_auto_sample_in_meeting, keep_identification, keep_sample_outlier, remove_voice_sample,
+    remove_voice_sample_preview, reopen_identification, reopen_sample_outlier,
 };
 
 pub use attribution::{
@@ -205,7 +205,7 @@ pub struct NameOutcome {
 }
 
 /// Why a grouped member was taken out of its group by an identity write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeparationReason {
     /// The member was marked not to be the person its group was named as.
@@ -217,7 +217,7 @@ pub enum SeparationReason {
 /// A member an identity write separated from its group; it is remembered in
 /// `not_same` with the kept speaker and every remaining member, so it is
 /// not grouped back with any of them automatically.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Separation {
     pub speaker_id: SpeakerId,
     /// The group's kept speaker.
@@ -296,6 +296,20 @@ pub struct RejectOutcome {
     /// group (identity unchanged).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub separated: Vec<Separation>,
+}
+
+/// Preflight summary of [`check_unconfirm_request`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UnconfirmPreview {
+    pub meeting_id: MeetingId,
+    pub speaker_id: SpeakerId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirected_from: Option<SpeakerId>,
+    pub previous_person_id: PersonId,
+    /// True when the meeting already published this unconfirm and retrying
+    /// will finish interrupted meeting-output, index, or profile cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resuming_pending: bool,
 }
 
 /// Result of [`unconfirm_speaker`].
@@ -672,9 +686,10 @@ impl PeopleSamples {
 
 pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints) -> Result<()> {
     if prints.person_id != *person {
-        return Err(Error::InvalidInput(
-            "Voice samples belong to a different profile.".into(),
-        ));
+        return Err(Error::InvalidInput(format!(
+            "Voice samples for {person} belong to a different profile ({}).",
+            prints.person_id
+        )));
     }
     Ok(())
 }
@@ -682,12 +697,22 @@ pub(crate) fn validate_voiceprints_owner(person: &PersonId, prints: &Voiceprints
 /// Every person's stored samples for embedding `model` (confirmed and weak);
 /// people without samples for that model are left out. A stored sample
 /// that is not a finite vector is skipped: it never ranks or names anyone
-/// ([`identity_check`] reports it, [`repair_identity`] removes it).
+/// ([`identity_check`] reports it, [`repair_identity`] removes it). A profile
+/// whose embedded `voiceprints.json` owner does not match its folder is logged
+/// and skipped so one misplaced file cannot block identification for the rest
+/// of the library.
 pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> {
     let mut out = PeopleSamples::default();
     for person in lib.list_people()? {
         let vps = lib.load_voiceprints(&person.id)?;
-        validate_voiceprints_owner(&person.id, &vps)?;
+        if vps.person_id != person.id {
+            tracing::warn!(
+                person = %person.id,
+                owner = %vps.person_id,
+                "skipping voiceprints whose embedded person_id belongs to a different profile"
+            );
+            continue;
+        }
         let mut samples = PersonSamples {
             person_id: person.id.clone(),
             confirmed: Vec::new(),
@@ -1367,6 +1392,7 @@ pub fn name_speaker(
     embedder_model: &str,
 ) -> Result<NameOutcome> {
     let lib = tx.library().clone();
+    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
     let mut meeting = lib.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));
@@ -1665,6 +1691,7 @@ pub fn reject_suggestion(
     thresholds: Option<&Thresholds>,
 ) -> Result<RejectOutcome> {
     let lib = tx.library().clone();
+    finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
     let mut meeting = lib.load_meeting(meeting_id)?;
     if meeting.speaker(speaker_id).is_none() {
         return Err(speaker_not_found(meeting_id, speaker_id));
@@ -1810,38 +1837,62 @@ type UnconfirmSaveHook = Box<dyn FnOnce() -> Result<()>>;
 thread_local! {
     pub(in crate::ops) static AFTER_UNCONFIRM_MEETING_SAVE: std::cell::RefCell<Option<UnconfirmSaveHook>> =
         const { std::cell::RefCell::new(None) };
+    pub(in crate::ops) static AFTER_UNCONFIRM_VOICEPRINTS_SAVE: std::cell::RefCell<Option<UnconfirmSaveHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PendingUnconfirm {
     meeting_id: MeetingId,
     speaker_id: SpeakerId,
+    speaker_namespace: String,
     previous_person_id: PersonId,
     affected_speakers: Vec<SpeakerId>,
-    #[serde(default)]
+    removed_sample_ids: BTreeSet<String>,
     model: String,
-    #[serde(default)]
     dropped_models: BTreeSet<String>,
-    #[serde(default)]
-    before_state: Option<SpeakerState>,
+    before_state: SpeakerState,
+    original_fence: SpeakerFence,
+    original_revisions: BTreeMap<SpeakerId, String>,
+    separated: Vec<Separation>,
 }
 
-fn pending_unconfirm_path(lib: &Library) -> std::path::PathBuf {
+fn pending_unconfirm_path(lib: &Library) -> PathBuf {
     lib.root()
         .join(paths::PEOPLE_DIR)
         .join(PENDING_UNCONFIRM_FILE)
+}
+
+/// Whether `people/.unconfirm-pending.json` exists on disk.
+pub fn has_pending_unconfirms(lib: &Library) -> bool {
+    pending_unconfirm_path(lib).is_file()
 }
 
 fn pending_unconfirm_key(meeting_id: &MeetingId, speaker_id: SpeakerId) -> String {
     format!("{meeting_id}/{speaker_id}")
 }
 
-fn read_pending_unconfirms(lib: &Library) -> Result<BTreeMap<String, PendingUnconfirm>> {
+fn read_pending_unconfirms_strict(lib: &Library) -> Result<BTreeMap<String, PendingUnconfirm>> {
     let path = pending_unconfirm_path(lib);
     match fsutil::read_json(&path) {
         Ok(map) => Ok(map),
         Err(Error::NotFound(_)) => Ok(BTreeMap::new()),
         Err(error) => Err(error),
+    }
+}
+
+fn read_pending_unconfirms_or_warn(lib: &Library) -> BTreeMap<String, PendingUnconfirm> {
+    let path = pending_unconfirm_path(lib);
+    match read_pending_unconfirms_strict(lib) {
+        Ok(map) => map,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "ignoring unreadable pending unconfirm journal"
+            );
+            BTreeMap::new()
+        }
     }
 }
 
@@ -1852,9 +1903,9 @@ fn write_pending_unconfirms(
     let people_dir = tx.library().root().join(paths::PEOPLE_DIR);
     let path = people_dir.join(PENDING_UNCONFIRM_FILE);
     if map.is_empty() {
-        match std::fs::remove_file(&path) {
+        match fs::remove_file(&path) {
             Ok(()) => fsutil::sync_dir(&people_dir),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io_at(&path, e)),
         }
     } else {
@@ -1863,10 +1914,107 @@ fn write_pending_unconfirms(
     }
 }
 
+fn clear_pending_unconfirm_best_effort(
+    tx: &WriteTx<'_>,
+    pending_map: &mut BTreeMap<String, PendingUnconfirm>,
+    pending_key: &str,
+    meeting_id: &MeetingId,
+    previous: &PersonId,
+) {
+    pending_map.remove(pending_key);
+    if let Err(error) = write_pending_unconfirms(tx, pending_map) {
+        tracing::warn!(
+            meeting = %meeting_id,
+            person = %previous,
+            error = %error,
+            "failed to clear pending unconfirm marker after completing cleanup"
+        );
+    }
+}
+
+fn check_expected_person(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    previous: &PersonId,
+    expected_person: Option<&str>,
+) -> Result<()> {
+    if let Some(expected_ref) = expected_person {
+        let expected = match find_person(lib, expected_ref)? {
+            Some(p) => p.id,
+            None => return Err(Error::NotFound(format!("person {}", expected_ref.trim()))),
+        };
+        if expected != *previous {
+            return Err(Error::InvalidInput(format!(
+                "{meeting_id} {speaker_id} is no longer confirmed as {expected}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_pending_fence(
+    meeting_id: &MeetingId,
+    expected: &SpeakerFence,
+    provided: &SpeakerFence,
+) -> Result<()> {
+    if expected.speaker_namespace != provided.speaker_namespace {
+        return Err(Error::Service {
+            code: "speakers_reanalysed",
+            message: format!("the speakers of {meeting_id} were reanalysed; review again"),
+        });
+    }
+    if expected.grouping_revision != provided.grouping_revision {
+        return Err(Error::Service {
+            code: "speakers_regrouped",
+            message: format!("the speakers of {meeting_id} were regrouped; review again"),
+        });
+    }
+    Ok(())
+}
+
+fn pending_matches_published_unconfirm(meeting: &Meeting, pending: &PendingUnconfirm) -> bool {
+    if meeting.id != pending.meeting_id || meeting.speaker_namespace != pending.speaker_namespace {
+        return false;
+    }
+    meeting.speaker(pending.speaker_id).is_some_and(|speaker| {
+        !(speaker.assignment == Assignment::Confirmed
+            && speaker.person_id.as_ref() == Some(&pending.previous_person_id))
+            && speaker
+                .rejected_person_ids
+                .contains(&pending.previous_person_id)
+    })
+}
+
+fn find_resumable_pending(
+    pending_map: &BTreeMap<String, PendingUnconfirm>,
+    meeting: &Meeting,
+    requested: SpeakerId,
+) -> Option<(String, PendingUnconfirm)> {
+    let effective = effective_speaker(meeting, requested);
+    let direct_key = pending_unconfirm_key(&meeting.id, effective);
+    if let Some(pending) = pending_map.get(&direct_key)
+        && pending_matches_published_unconfirm(meeting, pending)
+    {
+        return Some((direct_key, pending.clone()));
+    }
+    // A caption-proven member separated during the interrupted unconfirm is no
+    // longer in the kept speaker's group, so match it via `original_revisions`.
+    pending_map
+        .iter()
+        .find(|(_, pending)| {
+            pending.meeting_id == meeting.id
+                && pending.original_revisions.contains_key(&requested)
+                && pending_matches_published_unconfirm(meeting, pending)
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+}
+
 struct StagedUnconfirmProfile {
     voiceprints: Voiceprints,
     samples_removed: usize,
     dropped_models: BTreeSet<String>,
+    removed_sample_ids: BTreeSet<String>,
     kept: Option<(identity_checks::Kept, bool)>,
 }
 
@@ -1875,6 +2023,7 @@ fn stage_unconfirm_profile_cleanup(
     previous: &PersonId,
     meeting: &Meeting,
     affected_speakers: &[SpeakerId],
+    extra_removed_sample_ids: &BTreeSet<String>,
 ) -> Result<StagedUnconfirmProfile> {
     let mut prev_vps = lib.load_voiceprints(previous)?;
     validate_voiceprints_owner(previous, &prev_vps)?;
@@ -1884,7 +2033,7 @@ fn stage_unconfirm_profile_cleanup(
     }
     let before_vp_len = prev_vps.embeddings.len();
     let mut dropped_models = BTreeSet::new();
-    let mut removed_sample_ids = BTreeSet::new();
+    let mut removed_sample_ids = extra_removed_sample_ids.clone();
     prev_vps.embeddings.retain(|e| {
         let matched = auto_ids
             .iter()
@@ -1914,8 +2063,312 @@ fn stage_unconfirm_profile_cleanup(
         voiceprints: prev_vps,
         samples_removed,
         dropped_models,
+        removed_sample_ids,
         kept: prev_kept,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_unconfirm_cleanup(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &Meeting,
+    previous: &PersonId,
+    staged_profile: Option<StagedUnconfirmProfile>,
+    mut staged_weak: StagedWeakEdits,
+    pending_map: &mut BTreeMap<String, PendingUnconfirm>,
+    pending_key: &str,
+) -> Result<usize> {
+    let lib = tx.library().clone();
+    index.upsert_meeting(tx, meeting)?;
+    let samples_removed = if let Some(staged_profile) = staged_profile {
+        if let Some(merged) = staged_weak.updates.remove(previous) {
+            tx.save_voiceprints(&merged)?;
+        } else if staged_profile.samples_removed > 0 {
+            tx.save_voiceprints(&staged_profile.voiceprints)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_UNCONFIRM_VOICEPRINTS_SAVE.with(|cell| cell.borrow_mut().take()) {
+            hook()?;
+        }
+        if let Some((prev_kept, true)) = staged_profile.kept {
+            if let Some(edit) = &mut tx.review_edit {
+                edit.person(&lib, previous)?;
+            }
+            identity_checks::write_kept(tx, previous, &prev_kept)?;
+        }
+        staged_profile.samples_removed
+    } else {
+        0
+    };
+    staged_weak.commit(tx, meeting)?;
+    clear_pending_unconfirm_best_effort(tx, pending_map, pending_key, &meeting.id, previous);
+    Ok(samples_removed)
+}
+
+fn resume_pending_unconfirm(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting: &Meeting,
+    pending: &PendingUnconfirm,
+    pending_map: &mut BTreeMap<String, PendingUnconfirm>,
+    pending_key: &str,
+    resave_meeting: bool,
+) -> Result<(usize, TranscriptRevision, LearningRequest)> {
+    let lib = tx.library().clone();
+    let previous = &pending.previous_person_id;
+    let previous_active = lib.person_dir(previous).join(paths::PERSON_MD).is_file();
+    if previous_active {
+        check_profile_write(&lib, previous)?;
+    }
+    let staged_profile = if previous_active {
+        Some(stage_unconfirm_profile_cleanup(
+            &lib,
+            previous,
+            meeting,
+            &pending.affected_speakers,
+            &pending.removed_sample_ids,
+        )?)
+    } else {
+        None
+    };
+    let mut dropped_models = pending.dropped_models.clone();
+    if let Some(profile) = &staged_profile {
+        dropped_models.extend(profile.dropped_models.iter().cloned());
+    }
+    let current = SpeakerState::of(
+        meeting
+            .speaker(pending.speaker_id)
+            .ok_or_else(|| speaker_not_found(&meeting.id, pending.speaker_id))?,
+    );
+    let changes = vec![SpeakerChange {
+        meeting_id: meeting.id.clone(),
+        speaker_id: pending.speaker_id,
+        before: pending.before_state.clone(),
+        after: current,
+    }];
+    let base_overrides = staged_profile
+        .as_ref()
+        .map(|profile| BTreeMap::from([(previous.clone(), &profile.voiceprints)]))
+        .unwrap_or_default();
+    let staged_weak = stage_weak_samples_with_base(&lib, meeting, &changes, &base_overrides)?;
+    let revision = TranscriptRevision::capture(meeting)?;
+    let recheck_model = pending.model.as_str();
+    let learning = learning::request_for_publication(tx, recheck_model, &revision)?;
+    dropped_models.remove(recheck_model);
+    if !dropped_models.is_empty() {
+        learning::request_all(tx, dropped_models)?;
+    }
+    if resave_meeting {
+        tx.save_meeting(meeting)?;
+    }
+    let samples_removed = finish_unconfirm_cleanup(
+        tx,
+        index,
+        meeting,
+        previous,
+        staged_profile,
+        staged_weak,
+        pending_map,
+        pending_key,
+    )?;
+    Ok((samples_removed, revision, learning))
+}
+
+/// Drains pending interrupted unconfirm cleanups (all meetings, or one
+/// `only_meeting`). Stale markers whose canonical meeting no longer exists,
+/// was reanalysed into another speaker namespace, or still confirms the
+/// previous person (crash before `meeting.json` was published) are expired.
+///
+/// Suspends any active `tx.review_edit` while draining prior background
+/// cleanup so undoing a subsequent edit cannot resurrect already-unconfirmed
+/// samples.
+fn drain_pending_unconfirms(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    only_meeting: Option<&MeetingId>,
+) -> Result<usize> {
+    let lib = tx.library().clone();
+    if !has_pending_unconfirms(&lib) {
+        return Ok(0);
+    }
+    let mut pending_map = match read_pending_unconfirms_strict(&lib) {
+        Ok(map) => map,
+        Err(error) => {
+            tracing::warn!(
+                path = %pending_unconfirm_path(&lib).display(),
+                error = %error,
+                "clearing unreadable pending unconfirm journal"
+            );
+            let _ = write_pending_unconfirms(tx, &BTreeMap::new());
+            return Ok(0);
+        }
+    };
+    let keys: Vec<String> = pending_map
+        .iter()
+        .filter(|(_, pending)| only_meeting.is_none_or(|mid| pending.meeting_id == *mid))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let saved_edit = tx.review_edit.take();
+    let result = (|| -> Result<usize> {
+        let mut finished = 0;
+        for key in keys {
+            let Some(pending) = pending_map.get(&key).cloned() else {
+                continue;
+            };
+            let meeting = match lib.load_meeting(&pending.meeting_id) {
+                Ok(meeting) => meeting,
+                Err(Error::NotFound(_)) => {
+                    clear_pending_unconfirm_best_effort(
+                        tx,
+                        &mut pending_map,
+                        &key,
+                        &pending.meeting_id,
+                        &pending.previous_person_id,
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if !pending_matches_published_unconfirm(&meeting, &pending) {
+                // Either the crash happened before `meeting.json` was written,
+                // the meeting was reanalysed, or the speaker was re-confirmed
+                // as the same person: expire the stale entry.
+                clear_pending_unconfirm_best_effort(
+                    tx,
+                    &mut pending_map,
+                    &key,
+                    &pending.meeting_id,
+                    &pending.previous_person_id,
+                );
+                continue;
+            }
+            check_meeting_write(&lib, &meeting)?;
+            let speaker_confirmed_elsewhere = meeting
+                .speaker(pending.speaker_id)
+                .is_some_and(|speaker| speaker.assignment == Assignment::Confirmed);
+            resume_pending_unconfirm(
+                tx,
+                index,
+                &meeting,
+                &pending,
+                &mut pending_map,
+                &key,
+                !speaker_confirmed_elsewhere,
+            )?;
+            finished += 1;
+        }
+        Ok(finished)
+    })();
+    tx.review_edit = saved_edit;
+    result
+}
+
+/// Finishes any interrupted unconfirm cleanups recorded in
+/// `people/.unconfirm-pending.json`. Safe to call repeatedly under the writer
+/// lock (for example at the start of background `reidentify`).
+pub fn finish_pending_unconfirms(tx: &mut WriteTx<'_>, index: &mut Index) -> Result<usize> {
+    drain_pending_unconfirms(tx, index, None)
+}
+
+fn finish_pending_unconfirms_for_meeting(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+) -> Result<usize> {
+    drain_pending_unconfirms(tx, index, Some(meeting_id))
+}
+
+/// Validates a fenced/revision-checked unconfirm request (for previews and
+/// before calling [`unconfirm_speaker`]).
+///
+/// When the speaker is still confirmed, validates `fence`, `revision` and
+/// `expected_person` against the canonical meeting. When the meeting already
+/// published an unconfirm that stopped before finishing profile/index cleanup,
+/// allows an exact retry matching the persisted original fence, revision and
+/// previous person while still refusing stale or mismatched requests.
+pub fn check_unconfirm_request(
+    lib: &Library,
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    expected_person: Option<&str>,
+    fence: Option<&SpeakerFence>,
+    revision: Option<&str>,
+) -> Result<UnconfirmPreview> {
+    let meeting = lib.load_meeting(meeting_id)?;
+    if meeting.speaker(speaker_id).is_none() {
+        return Err(speaker_not_found(meeting_id, speaker_id));
+    }
+    let requested = speaker_id;
+    let effective = effective_speaker(&meeting, requested);
+    let speaker = meeting
+        .speaker(effective)
+        .ok_or_else(|| speaker_not_found(meeting_id, effective))?;
+    if speaker.assignment == Assignment::Confirmed
+        && let Some(previous) = speaker.person_id.as_ref()
+    {
+        if let Some(fence) = fence {
+            check_speaker_fence(&meeting, fence)?;
+        }
+        if let Some(expected_rev) = revision {
+            check_speaker_revision(&meeting, requested, expected_rev)?;
+        }
+        check_expected_person(lib, meeting_id, effective, previous, expected_person)?;
+        return Ok(UnconfirmPreview {
+            meeting_id: meeting_id.clone(),
+            speaker_id: effective,
+            redirected_from: (effective != requested).then_some(requested),
+            previous_person_id: previous.clone(),
+            resuming_pending: false,
+        });
+    }
+
+    let pending_map = read_pending_unconfirms_or_warn(lib);
+    if let Some((_, pending)) = find_resumable_pending(&pending_map, &meeting, requested) {
+        if let Some(fence) = fence {
+            check_pending_fence(meeting_id, &pending.original_fence, fence)?;
+        }
+        if let Some(expected_rev) = revision
+            && pending
+                .original_revisions
+                .get(&requested)
+                .map(String::as_str)
+                != Some(expected_rev)
+        {
+            return Err(Error::Service {
+                code: "speaker_changed",
+                message: "The speaker or suggestion changed. Read the meeting again before naming the speaker."
+                    .into(),
+            });
+        }
+        check_expected_person(
+            lib,
+            meeting_id,
+            pending.speaker_id,
+            &pending.previous_person_id,
+            expected_person,
+        )?;
+        return Ok(UnconfirmPreview {
+            meeting_id: meeting_id.clone(),
+            speaker_id: pending.speaker_id,
+            redirected_from: (pending.speaker_id != requested).then_some(requested),
+            previous_person_id: pending.previous_person_id,
+            resuming_pending: true,
+        });
+    }
+
+    if let Some(fence) = fence {
+        check_speaker_fence(&meeting, fence)?;
+    }
+    if let Some(expected_rev) = revision {
+        check_speaker_revision(&meeting, requested, expected_rev)?;
+    }
+    Err(Error::InvalidInput(format!(
+        "{meeting_id} {effective} is not confirmed"
+    )))
 }
 
 /// Removes a confirmed speaker assignment ("not this person"), remembers the
@@ -1927,7 +2380,8 @@ fn stage_unconfirm_profile_cleanup(
 /// When `expected_person` is given (ID, e-mail or name), refuses if the speaker
 /// is no longer confirmed as that person. If an earlier unconfirm was
 /// interrupted after publishing the canonical meeting, retrying resumes and
-/// finishes the pending profile/index cleanup under the writer lock.
+/// finishes the pending meeting-output/index/profile cleanup under the writer
+/// lock.
 #[allow(clippy::too_many_arguments)]
 pub fn unconfirm_speaker(
     tx: &mut WriteTx<'_>,
@@ -1952,115 +2406,84 @@ pub fn unconfirm_speaker(
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
     let current = SpeakerState::of(speaker);
     let pending_key = pending_unconfirm_key(meeting_id, speaker_id);
-    let mut pending_map = read_pending_unconfirms(&lib)?;
+    let mut pending_map = read_pending_unconfirms_or_warn(&lib);
 
     let previous = match (&current.assignment, &current.person_id) {
-        (Assignment::Confirmed, Some(p)) => p.clone(),
+        (Assignment::Confirmed, Some(p)) => {
+            // If a different previous person still has an unfinished unconfirm
+            // for this meeting/speaker, finish cleaning it up before starting
+            // a new unconfirm so its pending entry can never be overwritten.
+            if pending_map
+                .get(&pending_key)
+                .is_some_and(|pending| pending.previous_person_id != *p)
+            {
+                finish_pending_unconfirms_for_meeting(tx, index, meeting_id)?;
+                pending_map = read_pending_unconfirms_or_warn(&lib);
+            }
+            p.clone()
+        }
         _ => {
             // If an earlier unconfirm published the meeting but failed before
-            // completing SQLite indexing or profile cleanup, finish it on retry.
-            let Some(pending) = pending_map.get(&pending_key).cloned().filter(|pending| {
-                pending.meeting_id == *meeting_id
-                    && pending.speaker_id == speaker_id
-                    && speaker
-                        .rejected_person_ids
-                        .contains(&pending.previous_person_id)
-            }) else {
+            // completing meeting outputs, SQLite indexing or profile cleanup,
+            // finish it on retry.
+            let Some((matched_key, pending)) =
+                find_resumable_pending(&pending_map, &meeting, requested)
+            else {
                 return Err(Error::InvalidInput(format!(
                     "{meeting_id} {speaker_id} is not confirmed"
                 )));
             };
-            let previous = pending.previous_person_id.clone();
-            if let Some(expected_ref) = expected_person {
-                let expected = match find_person(&lib, expected_ref)? {
-                    Some(p) => p.id,
-                    None => return Err(Error::NotFound(format!("person {}", expected_ref.trim()))),
-                };
-                if expected != previous {
-                    return Err(Error::InvalidInput(format!(
-                        "{meeting_id} {speaker_id} is no longer confirmed as {expected}"
-                    )));
-                }
-            }
-            check_profile_write(&lib, &previous)?;
+            check_expected_person(
+                &lib,
+                meeting_id,
+                pending.speaker_id,
+                &pending.previous_person_id,
+                expected_person,
+            )?;
             // A resumed unconfirm already published the meeting before retry, so
             // Undo cannot safely capture the pre-unconfirm baseline.
             if let Some(edit) = &mut tx.review_edit {
                 edit.incomplete_baseline = true;
             }
-            let StagedUnconfirmProfile {
-                voiceprints: prev_vps,
-                samples_removed,
-                mut dropped_models,
-                kept: prev_kept,
-            } = stage_unconfirm_profile_cleanup(
-                &lib,
-                &previous,
+            let (samples_removed, revision, learning) = resume_pending_unconfirm(
+                tx,
+                index,
                 &meeting,
-                &pending.affected_speakers,
+                &pending,
+                &mut pending_map,
+                &matched_key,
+                true,
             )?;
-            dropped_models.extend(pending.dropped_models.iter().cloned());
-            let changes = pending
-                .before_state
-                .map(|before| {
-                    vec![SpeakerChange {
-                        meeting_id: meeting_id.clone(),
-                        speaker_id,
-                        before,
-                        after: current.clone(),
-                    }]
-                })
-                .unwrap_or_default();
-            let base_overrides = BTreeMap::from([(previous.clone(), &prev_vps)]);
-            let mut staged_weak =
-                stage_weak_samples_with_base(&lib, &meeting, &changes, &base_overrides)?;
-            let revision = TranscriptRevision::capture(&meeting)?;
-            let recheck_model = if pending.model.is_empty() {
-                model
-            } else {
-                pending.model.as_str()
-            };
-            let learning = learning::request_for_publication(tx, recheck_model, &revision)?;
-            dropped_models.remove(recheck_model);
-            if !dropped_models.is_empty() {
-                learning::request_all(tx, dropped_models)?;
-            }
-            index.upsert_meeting(tx, &meeting)?;
-            if let Some(merged) = staged_weak.updates.remove(&previous) {
-                tx.save_voiceprints(&merged)?;
-            } else if samples_removed > 0 {
-                tx.save_voiceprints(&prev_vps)?;
-            }
-            if let Some((kept, true)) = prev_kept {
-                identity_checks::write_kept(tx, &previous, &kept)?;
-            }
-            staged_weak.commit(tx, &meeting)?;
-            pending_map.remove(&pending_key);
-            write_pending_unconfirms(tx, &pending_map)?;
+            let after = SpeakerState::of(
+                meeting
+                    .speaker(pending.speaker_id)
+                    .ok_or_else(|| speaker_not_found(meeting_id, pending.speaker_id))?,
+            );
             return Ok(UnconfirmOutcome {
                 retention: revision.retention_target(),
-                previous_person_id: previous,
-                speaker_id,
-                redirected_from,
-                after: current,
-                separated: Vec::new(),
+                previous_person_id: pending.previous_person_id,
+                speaker_id: pending.speaker_id,
+                redirected_from: (pending.speaker_id != requested).then_some(requested),
+                after,
+                separated: pending.separated,
                 samples_removed,
                 learning,
             });
         }
     };
-    if let Some(expected_ref) = expected_person {
-        let expected = match find_person(&lib, expected_ref)? {
-            Some(p) => p.id,
-            None => return Err(Error::NotFound(format!("person {}", expected_ref.trim()))),
-        };
-        if expected != previous {
-            return Err(Error::InvalidInput(format!(
-                "{meeting_id} {speaker_id} is no longer confirmed as {expected}"
-            )));
+    check_expected_person(&lib, meeting_id, speaker_id, &previous, expected_person)?;
+    check_profile_write(&lib, &previous)?;
+
+    let original_fence = SpeakerFence::of(&meeting);
+    let mut original_revisions = BTreeMap::new();
+    original_revisions.insert(speaker_id, speaker_revision(&meeting, speaker));
+    if let Some(group) = meeting.speaker_groups.iter().find(|g| g.kept == speaker_id) {
+        for &m in &group.members {
+            if let Some(ms) = meeting.speaker(m) {
+                original_revisions.insert(m, speaker_revision(&meeting, ms));
+            }
         }
     }
-    check_profile_write(&lib, &previous)?;
 
     let mut separated = Vec::new();
     let mut unconfirmed_members = Vec::new();
@@ -2091,12 +2514,13 @@ pub fn unconfirm_speaker(
     let affected_speakers: Vec<SpeakerId> = std::iter::once(speaker_id)
         .chain(unconfirmed_members.iter().copied())
         .collect();
-    let StagedUnconfirmProfile {
-        voiceprints: prev_vps,
-        samples_removed,
-        mut dropped_models,
-        kept: prev_kept,
-    } = stage_unconfirm_profile_cleanup(&lib, &previous, &meeting, &affected_speakers)?;
+    let staged_profile = stage_unconfirm_profile_cleanup(
+        &lib,
+        &previous,
+        &meeting,
+        &affected_speakers,
+        &BTreeSet::new(),
+    )?;
 
     // Clear the group's confirmations and remember the rejection in memory
     // before re-resolving against the remaining non-rejected people.
@@ -2174,15 +2598,16 @@ pub fn unconfirm_speaker(
     }];
     // Stage and validate every weak-sample reconciliation target before
     // publishing any file so a mismatched target profile aborts cleanly.
-    let base_overrides = BTreeMap::from([(previous.clone(), &prev_vps)]);
-    let mut staged_weak = stage_weak_samples_with_base(&lib, &meeting, &changes, &base_overrides)?;
+    let base_overrides = BTreeMap::from([(previous.clone(), &staged_profile.voiceprints)]);
+    let staged_weak = stage_weak_samples_with_base(&lib, &meeting, &changes, &base_overrides)?;
 
     meeting.set_generated_stale();
     refresh_identity_conflict_notes(&lib, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
     // Record recheck requests before publishing any file changes.
     let learning = learning::request_for_publication(tx, model, &revision)?;
-    let extra_models: BTreeSet<String> = dropped_models
+    let extra_models: BTreeSet<String> = staged_profile
+        .dropped_models
         .iter()
         .filter(|m| m.as_str() != model)
         .cloned()
@@ -2192,46 +2617,59 @@ pub fn unconfirm_speaker(
     }
 
     // Persist pending cleanup state before saving the canonical meeting so any
-    // failure after meeting publication can be resumed safely on retry.
+    // failure during or after meeting publication can be resumed safely.
     pending_map.insert(
         pending_key.clone(),
         PendingUnconfirm {
             meeting_id: meeting_id.clone(),
             speaker_id,
+            speaker_namespace: meeting.speaker_namespace.clone(),
             previous_person_id: previous.clone(),
             affected_speakers,
+            removed_sample_ids: staged_profile.removed_sample_ids.clone(),
             model: model.to_owned(),
-            dropped_models: std::mem::take(&mut dropped_models),
-            before_state: Some(current),
+            dropped_models: staged_profile.dropped_models.clone(),
+            before_state: current,
+            original_fence,
+            original_revisions,
+            separated: separated.clone(),
         },
     );
     write_pending_unconfirms(tx, &pending_map)?;
 
     meeting.updated_at = schema::now();
     if let Err(error) = tx.save_meeting(&meeting) {
-        pending_map.remove(&pending_key);
-        let _ = write_pending_unconfirms(tx, &pending_map);
+        // `save_meeting` writes canonical `meeting.json` before `meeting.md`,
+        // templates, and the ledger. Only discard the pending marker if the
+        // canonical meeting still confirms `previous`; if `meeting.json` was
+        // already updated, keep the marker so retry or auto-recovery finishes
+        // the remaining outputs, index, and profile cleanup.
+        let still_confirmed = lib.load_meeting(meeting_id).is_ok_and(|saved| {
+            saved.speaker_namespace == meeting.speaker_namespace
+                && saved.speaker(speaker_id).is_some_and(|s| {
+                    s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(&previous)
+                })
+        });
+        if still_confirmed {
+            pending_map.remove(&pending_key);
+            let _ = write_pending_unconfirms(tx, &pending_map);
+        }
         return Err(error);
     }
     #[cfg(test)]
     if let Some(hook) = AFTER_UNCONFIRM_MEETING_SAVE.with(|cell| cell.borrow_mut().take()) {
         hook()?;
     }
-    index.upsert_meeting(tx, &meeting)?;
-    if let Some(merged) = staged_weak.updates.remove(&previous) {
-        tx.save_voiceprints(&merged)?;
-    } else if samples_removed > 0 {
-        tx.save_voiceprints(&prev_vps)?;
-    }
-    if let Some((prev_kept, true)) = prev_kept {
-        if let Some(edit) = &mut tx.review_edit {
-            edit.person(&lib, &previous)?;
-        }
-        identity_checks::write_kept(tx, &previous, &prev_kept)?;
-    }
-    staged_weak.commit(tx, &meeting)?;
-    pending_map.remove(&pending_key);
-    write_pending_unconfirms(tx, &pending_map)?;
+    let samples_removed = finish_unconfirm_cleanup(
+        tx,
+        index,
+        &meeting,
+        &previous,
+        Some(staged_profile),
+        staged_weak,
+        &mut pending_map,
+        &pending_key,
+    )?;
 
     Ok(UnconfirmOutcome {
         retention: revision.retention_target(),

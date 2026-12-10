@@ -2337,47 +2337,17 @@ impl Server {
             let meeting = id.clone();
             return self
                 .gated(ctx, move |lib, _| {
-                    let m = lib.load_meeting(&meeting)?;
-                    if let Some(fence) = &fence {
-                        ops::check_speaker_fence(&m, fence)?;
-                    }
-                    if let Some(expected) = &p.revision {
-                        ops::check_speaker_revision(&m, speaker, expected)?;
-                    }
-                    if m.speaker(speaker).is_none() {
-                        return Err(Error::NotFound(format!("speaker {speaker} in {meeting}")));
-                    }
-                    let effective = ops::effective_speaker(&m, speaker);
-                    let current = m.speaker(effective).ok_or_else(|| {
-                        Error::NotFound(format!("speaker {effective} in {meeting}"))
-                    })?;
-                    let previous = match (current.assignment, &current.person_id) {
-                        (broscribe_core::schema::Assignment::Confirmed, Some(pid)) => pid.clone(),
-                        _ => {
-                            return Err(Error::InvalidInput(format!(
-                                "{meeting} {effective} is not confirmed"
-                            )));
-                        }
-                    };
-                    if let Some(expected_ref) = p.person.as_deref() {
-                        let expected = ops::find_person(&lib, expected_ref)?
-                            .map(|person| person.id)
-                            .ok_or_else(|| {
-                                Error::NotFound(format!("person {}", expected_ref.trim()))
-                            })?;
-                        if expected != previous {
-                            return Err(Error::InvalidInput(format!(
-                                "{meeting} {effective} is no longer confirmed as {expected}"
-                            )));
-                        }
-                    }
-                    Ok(json!({
-                        "preview": true,
-                        "meeting_id": meeting,
-                        "speaker_id": effective,
-                        "redirected_from": (effective != speaker).then_some(speaker),
-                        "previous_person_id": previous,
-                    }))
+                    let preview = ops::check_unconfirm_request(
+                        &lib,
+                        &meeting,
+                        speaker,
+                        p.person.as_deref(),
+                        fence.as_ref(),
+                        p.revision.as_deref(),
+                    )?;
+                    let mut value = crate::to_value(&preview)?;
+                    value["preview"] = json!(true);
+                    Ok(value)
                 })
                 .await;
         }
@@ -2389,13 +2359,14 @@ impl Server {
                     &lib,
                     || cancel.check(),
                     |tx, index| {
-                        let current = tx.library().load_meeting(&meeting)?;
-                        if let Some(fence) = &fence {
-                            ops::check_speaker_fence(&current, fence)?;
-                        }
-                        if let Some(expected) = &p.revision {
-                            ops::check_speaker_revision(&current, speaker, expected)?;
-                        }
+                        ops::check_unconfirm_request(
+                            tx.library(),
+                            &meeting,
+                            speaker,
+                            p.person.as_deref(),
+                            fence.as_ref(),
+                            p.revision.as_deref(),
+                        )?;
                         ops::unconfirm_speaker(
                             tx,
                             index,

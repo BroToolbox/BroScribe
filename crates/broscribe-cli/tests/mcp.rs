@@ -4062,3 +4062,430 @@ fn mcp_identity_checks_keep_reopen_unconfirm_and_remove_sample() {
         assert_eq!(removed["sample_id"], "vp-mcp-outlier");
     });
 }
+
+#[test]
+fn mcp_edit_meeting_session_replays_unconfirm_and_remove_sample_with_confirm_gate() {
+    use broscribe_core::{
+        MeetingId, PersonId, SpeakerId,
+        schema::{
+            Assignment, Centroid, Meeting, Person, ProcessingStatus, Source, Speaker, Strength,
+            Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector, now,
+        },
+    };
+
+    with_parity_client(|client, root, _| async move {
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        let config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        let ana = Person::new(PersonId::parse("p-009801").unwrap(), "Ana Session");
+        let sid = SpeakerId::new(1).unwrap();
+        let mid = MeetingId::parse("m-009801").unwrap();
+        let mut m = Meeting::new(mid.clone(), Source::Import, now());
+        m.processing.status = ProcessingStatus::Done;
+        m.duration_s = 12.0;
+        let mut sp = Speaker::new(sid, "t0");
+        sp.talk_s = 10.0;
+        sp.centroid = Some(Centroid {
+            model: model.clone(),
+            dim: 2,
+            vector_b64: encode_vector(&[1.0, 0.0]),
+            n_turns: 1,
+            ranges: Vec::new(),
+        });
+        m.speakers.push(sp);
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        broscribe_core::ops::with_index(&lib, |tx, index| {
+            broscribe_core::ops::name_speaker(
+                tx,
+                index,
+                &mid,
+                sid,
+                ana.id.as_str(),
+                Vec::new(),
+                &model,
+            )
+        })
+        .unwrap();
+        lib.write(|tx| {
+            tx.upsert_voiceprints(
+                &ana.id,
+                vec![Voiceprint {
+                    id: "vp-mcp-session-enroll".into(),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[0.0, 1.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Enrollment,
+                        meeting_id: None,
+                        sha256: Some("dd".repeat(32)),
+                        start: 0.0,
+                        end: 4.0,
+                        ranges: Vec::new(),
+                        speaker_id: None,
+                        speaker_namespace: String::new(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now(),
+                }],
+            )
+        })
+        .unwrap();
+
+        // 1. remove_sample without confirm:true returns read-only preview and leaves sample intact.
+        let sample_preview = ok(
+            &client,
+            "edit_meeting_session",
+            json!({
+                "edit": {
+                    "action": "remove_sample",
+                    "person": ana.id,
+                    "sample_id": "vp-mcp-session-enroll",
+                }
+            }),
+        )
+        .await;
+        assert_eq!(sample_preview["result"]["preview"], true);
+        assert_eq!(sample_preview["can_undo"], false);
+        assert!(
+            lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-mcp-session-enroll")
+        );
+
+        // 2. remove_sample with confirm:true -> undo -> redo.
+        let removed = ok(
+            &client,
+            "edit_meeting_session",
+            json!({
+                "edit": {
+                    "action": "remove_sample",
+                    "person": ana.id,
+                    "sample_id": "vp-mcp-session-enroll",
+                    "confirm": true,
+                }
+            }),
+        )
+        .await;
+        assert_eq!(removed["can_undo"], true);
+        assert!(
+            !lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-mcp-session-enroll")
+        );
+
+        let undone = ok(
+            &client,
+            "edit_meeting_session",
+            json!({"edit": {"action": "undo"}}),
+        )
+        .await;
+        assert_eq!(undone["result"], "undone");
+        assert!(
+            lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-mcp-session-enroll")
+        );
+
+        let redone = ok(
+            &client,
+            "edit_meeting_session",
+            json!({"edit": {"action": "redo"}}),
+        )
+        .await;
+        assert_eq!(redone["result"], "redone");
+        assert!(
+            !lib.load_voiceprints(&ana.id)
+                .unwrap()
+                .embeddings
+                .iter()
+                .any(|e| e.id == "vp-mcp-session-enroll")
+        );
+
+        // 3. unconfirm without confirm:true returns read-only preview; confirm:true -> undo -> redo.
+        let unconfirm_preview = ok(
+            &client,
+            "edit_meeting_session",
+            json!({
+                "edit": {
+                    "action": "unconfirm",
+                    "meeting": mid,
+                    "speaker": "S1",
+                    "person": ana.id,
+                }
+            }),
+        )
+        .await;
+        assert_eq!(unconfirm_preview["result"]["preview"], true);
+        assert_eq!(
+            lib.load_meeting(&mid)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::Confirmed
+        );
+
+        let unconfirmed = ok(
+            &client,
+            "edit_meeting_session",
+            json!({
+                "edit": {
+                    "action": "unconfirm",
+                    "meeting": mid,
+                    "speaker": "S1",
+                    "person": ana.id,
+                    "confirm": true,
+                }
+            }),
+        )
+        .await;
+        assert_eq!(unconfirmed["can_undo"], true);
+        assert_eq!(
+            lib.load_meeting(&mid)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::None
+        );
+
+        let _ = ok(
+            &client,
+            "edit_meeting_session",
+            json!({"edit": {"action": "undo"}}),
+        )
+        .await;
+        assert_eq!(
+            lib.load_meeting(&mid)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::Confirmed
+        );
+
+        let _ = ok(
+            &client,
+            "edit_meeting_session",
+            json!({"edit": {"action": "redo"}}),
+        )
+        .await;
+        assert_eq!(
+            lib.load_meeting(&mid)
+                .unwrap()
+                .speaker(sid)
+                .unwrap()
+                .assignment,
+            Assignment::None
+        );
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
+    use broscribe_core::{
+        MeetingId, PersonId, SpeakerId,
+        schema::{
+            Assignment, Centroid, GroupOrigin, Meeting, Person, ProcessingStatus, Source, Speaker,
+            SpeakerGroup, Strength, Voiceprint, VoiceprintKind, VoiceprintSource, encode_vector,
+            now,
+        },
+    };
+
+    with_parity_client(|client, root, _| async move {
+        let lib = Library::open_existing(root.join("library")).unwrap();
+        let config = Config::default();
+        let model = config.profile.speaker_embedding.clone();
+        let ana = Person::new(PersonId::parse("p-009701").unwrap(), "Ana Grouped");
+        let s1 = SpeakerId::new(1).unwrap();
+        let s2 = SpeakerId::new(2).unwrap();
+        let mid = MeetingId::parse("m-009701").unwrap();
+        let mut m = Meeting::new(mid.clone(), Source::Import, now());
+        m.processing.status = ProcessingStatus::Done;
+        m.duration_s = 12.0;
+        let mut sp1 = Speaker::new(s1, "t0");
+        sp1.talk_s = 10.0;
+        sp1.assignment = Assignment::Confirmed;
+        sp1.person_id = Some(ana.id.clone());
+        sp1.centroid = Some(Centroid {
+            model: model.clone(),
+            dim: 2,
+            vector_b64: encode_vector(&[1.0, 0.0]),
+            n_turns: 1,
+            ranges: Vec::new(),
+        });
+        let mut sp2 = Speaker::new(s2, "t0");
+        sp2.talk_s = 8.0;
+        sp2.assignment = Assignment::Auto;
+        sp2.person_id = Some(ana.id.clone());
+        sp2.centroid = Some(Centroid {
+            model: model.clone(),
+            dim: 2,
+            vector_b64: encode_vector(&[0.0, 1.0]),
+            n_turns: 1,
+            ranges: Vec::new(),
+        });
+        m.speakers.extend([sp1, sp2]);
+        m.speaker_groups.push(SpeakerGroup {
+            id: "G1".into(),
+            kept: s1,
+            members: vec![s2],
+            origin: GroupOrigin::User,
+            at: now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+        let loaded = lib.load_meeting(&mid).unwrap();
+        let original_fence = broscribe_core::ops::SpeakerFence::of(&loaded);
+        let rev_s1 = broscribe_core::ops::speaker_revision(&loaded, loaded.speaker(s1).unwrap());
+        let before_state = broscribe_core::ops::SpeakerState::of(loaded.speaker(s1).unwrap());
+
+        lib.write(|tx| {
+            tx.upsert_voiceprints(
+                &ana.id,
+                vec![Voiceprint {
+                    id: "vp-s1-grouped".into(),
+                    model: model.clone(),
+                    dim: 2,
+                    vector_b64: encode_vector(&[1.0, 0.0]),
+                    source: VoiceprintSource {
+                        kind: VoiceprintKind::Confirmation,
+                        meeting_id: Some(mid.clone()),
+                        sha256: None,
+                        start: 0.0,
+                        end: 4.0,
+                        ranges: Vec::new(),
+                        speaker_id: Some(s1),
+                        speaker_namespace: loaded.speaker_namespace.clone(),
+                        line: None,
+                    },
+                    device: None,
+                    strength: Strength::Confirmed,
+                    created_at: now(),
+                }],
+            )
+        })
+        .unwrap();
+
+        // Simulate a crash immediately after `save_meeting`: S1 is unconfirmed,
+        // S2 was separated, Ana still owns `vp-s1-grouped`, and pending marker exists.
+        let mut published = loaded.clone();
+        published.speaker_groups.clear();
+        let sp = published.speaker_mut(s1).unwrap();
+        sp.assignment = Assignment::None;
+        sp.person_id = None;
+        sp.rejected_person_ids.push(ana.id.clone());
+        lib.write(|tx| tx.save_meeting(&published)).unwrap();
+        let pending_path = lib
+            .root()
+            .join(broscribe_core::paths::PEOPLE_DIR)
+            .join(".unconfirm-pending.json");
+        let pending_json = json!({
+            format!("{mid}/{s1}"): {
+                "meeting_id": mid,
+                "speaker_id": s1,
+                "speaker_namespace": loaded.speaker_namespace,
+                "previous_person_id": ana.id,
+                "affected_speakers": [s1],
+                "removed_sample_ids": ["vp-s1-grouped"],
+                "model": model,
+                "dropped_models": [model],
+                "before_state": before_state,
+                "original_fence": original_fence,
+                "original_revisions": { "S1": rev_s1 },
+                "separated": [{
+                    "speaker_id": s2,
+                    "kept": s1,
+                    "reason": "captions",
+                    "person_id": ana.id,
+                    "message": "S2 was separated"
+                }]
+            }
+        });
+        std::fs::write(&pending_path, serde_json::to_vec(&pending_json).unwrap()).unwrap();
+
+        // 1. Preview with exact fence+revision reports `resuming_pending: true`.
+        let preview = ok(
+            &client,
+            "unconfirm_speaker",
+            json!({
+                "meeting_id": mid,
+                "speaker_id": "S1",
+                "person": ana.id,
+                "fence": original_fence,
+                "revision": rev_s1,
+                "confirm": false,
+            }),
+        )
+        .await;
+        assert_eq!(preview["preview"], true);
+        assert_eq!(preview["resuming_pending"], true);
+
+        // 2. Wrong revision is still rejected with `speaker_changed`.
+        let stale = call(
+            &client,
+            "unconfirm_speaker",
+            json!({
+                "meeting_id": mid,
+                "speaker_id": "S1",
+                "person": ana.id,
+                "fence": original_fence,
+                "revision": "wrong-rev",
+                "confirm": true,
+            }),
+        )
+        .await;
+        assert_eq!(stale.is_error, Some(true));
+        assert_eq!(
+            stale.structured_content.unwrap()["error"]["code"],
+            "speaker_changed"
+        );
+
+        // 3. Exact fenced retry completes cleanup and preserves `separated`.
+        let resumed = ok(
+            &client,
+            "unconfirm_speaker",
+            json!({
+                "meeting_id": mid,
+                "speaker_id": "S1",
+                "person": ana.id,
+                "fence": original_fence,
+                "revision": rev_s1,
+                "confirm": true,
+            }),
+        )
+        .await;
+        assert_eq!(resumed["samples_removed"], 1);
+        assert_eq!(resumed["separated"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed["separated"][0]["speaker_id"], "S2");
+        assert!(!pending_path.exists());
+        let remaining = lib.load_voiceprints(&ana.id).unwrap().embeddings;
+        assert!(
+            !remaining.iter().any(|e| e.id == "vp-s1-grouped"),
+            "S1's rejected sample must be removed on retry"
+        );
+        assert!(
+            remaining.iter().all(|e| e.source.speaker_id == Some(s2)),
+            "only separated S2's reconciled weak sample may remain: {remaining:?}"
+        );
+        client.cancel().await.unwrap();
+    });
+}

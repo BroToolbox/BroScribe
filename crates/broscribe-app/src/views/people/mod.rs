@@ -944,6 +944,8 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
             && vp.source.kind == VoiceprintKind::Auto
             && let Some(mid) = &vp.source.meeting_id
         {
+            // Fast path for button visibility only; `ops::remove_voice_sample`
+            // always re-checks canonical `meeting.json` under the writer lock.
             let indexed_not_auto = index
                 .as_ref()
                 .filter(|_| !pending.contains(mid))
@@ -2104,12 +2106,14 @@ impl PeopleView {
     }
 
     pub(crate) fn can_undo_for_focus(&self, window: &Window, cx: &App) -> bool {
+        if self.editor.is_some() || self.identity_busy() {
+            return false;
+        }
         let has_identity_undo = matches!(
             &self.identity_undo,
             Some(IdentityUndo::Ready { person, .. }) if self.selected.as_ref() == Some(person)
         );
-        self.editor.is_none()
-            && (self.undo.as_ref().is_some_and(|undo| !undo.running) || has_identity_undo)
+        (self.undo.as_ref().is_some_and(|undo| !undo.running) || has_identity_undo)
             && self.detail_focus.contains_focused(window, cx)
     }
 
@@ -3318,6 +3322,9 @@ impl PeopleView {
     /// undo-edit`; core refuses once those fields changed again or the
     /// person was forgotten, and never touches voice evidence.
     fn undo_edit(&mut self, cx: &mut Context<Self>) {
+        if self.identity_busy() {
+            return;
+        }
         let Some(undo) = self.undo.as_mut() else {
             return;
         };

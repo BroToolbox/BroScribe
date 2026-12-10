@@ -260,21 +260,26 @@ pub(super) fn read_identity_profile(
         let mut cache = IDENTITY_PROFILE_CACHE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(position) = cache.iter().position(|entry| {
-            entry.path == path && entry.model == model && entry.below_bits == below_bits
-        }) {
-            cache.remove(position);
+        let existing_richer = below_bits.is_none()
+            && cache.iter().any(|entry| {
+                entry.path == path
+                    && entry.model == model
+                    && entry.below_bits.is_some()
+                    && entry.stamp == stamp
+            });
+        if !existing_richer {
+            cache.retain(|entry| !(entry.path == path && entry.model == model));
+            if cache.len() == MAX_CACHED_PROFILES {
+                cache.pop_front();
+            }
+            cache.push_back(IdentityProfileEntry {
+                path,
+                model: model.to_owned(),
+                below_bits,
+                stamp,
+                profile: Arc::clone(&profile),
+            });
         }
-        if cache.len() == MAX_CACHED_PROFILES {
-            cache.pop_front();
-        }
-        cache.push_back(IdentityProfileEntry {
-            path,
-            model: model.to_owned(),
-            below_bits,
-            stamp,
-            profile: Arc::clone(&profile),
-        });
     }
     Ok(profile)
 }
@@ -386,6 +391,30 @@ mod tests {
             assert_eq!(builds, 1);
             assert!(Arc::ptr_eq(&p1, &p2));
             assert!(Arc::ptr_eq(&p1, &p3));
+            // Inserting a `None` build followed by a `Some` build for another
+            // model must still retain at most one entry per `(path, model)`.
+            let _ = read_identity_profile(&lib, &person, "synthetic-model-2", None, |_| {
+                Ok(CachedIdentityProfile {
+                    samples: Vec::new(),
+                    low_self_samples: Vec::new(),
+                })
+            })
+            .unwrap();
+            let _ = read_identity_profile(&lib, &person, "synthetic-model-2", Some(0.35), |_| {
+                Ok(CachedIdentityProfile {
+                    samples: Vec::new(),
+                    low_self_samples: Vec::new(),
+                })
+            })
+            .unwrap();
+            let cache = IDENTITY_PROFILE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entries = cache
+                .iter()
+                .filter(|e| e.path == vp_path && e.model == "synthetic-model-2")
+                .count();
+            assert_eq!(entries, 1);
         }
     }
 }

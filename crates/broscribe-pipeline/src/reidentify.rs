@@ -166,9 +166,16 @@ impl Run<'_> {
             .as_ref()
             .map_or(input.processed, |p| p.generation);
 
-        // 1. An interrupted publication, before anything may end the job:
-        // its changes may already be in `meeting.json`, and a model switch
-        // makes further work moot, never the repair of what was written.
+        // 1. Interrupted publications and pending unconfirm cleanups, before
+        // anything may end the job: their changes may already be in
+        // `meeting.json`, and a model switch makes further work moot, never
+        // the repair of what was written.
+        if broscribe_core::ops::has_pending_unconfirms(&lib) {
+            let mut index = Index::open(tx.root())?;
+            if broscribe_core::ops::finish_pending_unconfirms(tx, &mut index)? > 0 {
+                self.evidence = None;
+            }
+        }
         if let Some(mut flight) = input.in_flight.take() {
             if flight.search_confirmation.as_deref() != Some(&search_confirmation) {
                 // A request made since the interrupted publication can

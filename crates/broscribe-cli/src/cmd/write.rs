@@ -993,10 +993,14 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
             let sid = speaker_id(&speaker)?;
             let fence = read_fence(fence_stdin, "speakers unconfirm")?;
             let outcome = ops::with_index(&lib, |tx, index| {
-                if let Some(fence) = &fence {
-                    let saved = tx.load_meeting(&mid)?;
-                    ops::check_speaker_fence(&saved, fence)?;
-                }
+                ops::check_unconfirm_request(
+                    tx.library(),
+                    &mid,
+                    sid,
+                    person.as_deref(),
+                    fence.as_ref(),
+                    None,
+                )?;
                 ops::unconfirm_speaker(
                     tx,
                     index,

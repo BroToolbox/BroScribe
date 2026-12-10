@@ -2415,27 +2415,52 @@ fn people_flags_outlier_sample_removes_with_undo_and_reopens_kept_check(cx: &mut
     )));
     people.update(&mut visual, |view, cx| {
         view.identity_action_busy = true;
+        // Also install an earlier profile-edit Undo offer: while an identity
+        // action is in flight, BOTH profile-edit Undo and identity Undo (button,
+        // keyboard shortcut, and menu `can_undo_for_focus`) must be blocked.
+        view.undo = Some(PersonUndo {
+            person: person.id.clone(),
+            undo_id: "synthetic-undo-id".into(),
+            running: false,
+            saved_message: "Saved.".into(),
+            _expiry: Task::ready(()),
+        });
+        view.message = Some(PeopleMessage {
+            words: "Saved.".into(),
+            copy: None,
+        });
         cx.notify();
     });
     visual.run_until_parked();
-    click(&mut visual, "person-undo-identity-action", Role::Button);
     people.update_in(&mut visual, |view, window, cx| {
         view.detail_focus.focus(window, cx);
+        assert!(
+            !view.can_undo_for_focus(window, cx),
+            "Edit → Undo menu state must be disabled while identity_action_busy is true"
+        );
     });
+    click(&mut visual, "person-undo-edit", Role::Button);
+    click(&mut visual, "person-undo-identity-action", Role::Button);
     visual.dispatch_action(gpui::component::input::Undo);
     people.update(&mut visual, |view, cx| {
+        view.undo_edit(cx);
         view.undo_identity_action(cx);
     });
     visual.run_until_parked();
     assert!(
-        people.read_with(&visual, |view, _| matches!(
-            view.identity_undo,
-            Some(IdentityUndo::Ready { .. })
-        )),
-        "Undo must stay untouched and not start replay while identity_action_busy is true"
+        people.read_with(&visual, |view, _| {
+            matches!(view.identity_undo, Some(IdentityUndo::Ready { .. }))
+                && view.undo.as_ref().is_some_and(|u| !u.running)
+        }),
+        "both profile-edit Undo and identity Undo must stay untouched while identity_action_busy is true"
     );
-    people.update(&mut visual, |view, cx| {
+    people.update_in(&mut visual, |view, window, cx| {
         view.identity_action_busy = false;
+        assert!(
+            view.can_undo_for_focus(window, cx),
+            "Edit → Undo menu state must re-enable once identity_action_busy clears"
+        );
+        view.undo = None;
         cx.notify();
     });
 
