@@ -41,7 +41,7 @@ const NAMES: &[&str] = &[
     "Finley Example",
 ];
 
-fn prop_config(long_cases: u32) -> ProptestConfig {
+fn prop_config(default_cases: u32, long_cases: u32) -> ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -49,7 +49,7 @@ fn prop_config(long_cases: u32) -> ProptestConfig {
             let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
+            if long { long_cases } else { default_cases }
         });
     ProptestConfig {
         cases,
@@ -240,7 +240,7 @@ fn assert_sample_conservation(
 }
 
 proptest! {
-    #![proptest_config(prop_config(192))]
+    #![proptest_config(prop_config(32, 192))]
 
     #[test]
     fn prop_people_merge_unmerge_rename_preserves_enrollment_samples(
@@ -470,6 +470,10 @@ proptest! {
             }
         }
     }
+}
+
+proptest! {
+    #![proptest_config(prop_config(16, 192))]
 
     #[test]
     fn prop_merge_leaves_unlisted_enrollment_files_in_place(

@@ -1,11 +1,18 @@
 //! Audio check analysis on synthetic recordings.
 
+use std::sync::OnceLock;
+
 use broscribe_dsp::synth::{noise, room_impulse_response};
 use broscribe_dsp::{
     AudioCheckThresholds, EchoHandling, TestSignalSpec, analyze_audio_check, convolve, test_signal,
 };
 
 const RATE: u32 = 48_000;
+
+fn played_signal() -> &'static [f32] {
+    static PLAYED: OnceLock<Vec<f32>> = OnceLock::new();
+    PLAYED.get_or_init(|| test_signal(&TestSignalSpec::new(RATE)))
+}
 
 /// What a mic records: lead-in, the played signal through a room at `gain_db`, noise.
 fn record(played: &[f32], delay_s: f64, gain_db: f32) -> Vec<f32> {
@@ -22,10 +29,10 @@ fn record(played: &[f32], delay_s: f64, gain_db: f32) -> Vec<f32> {
 
 #[test]
 fn laptop_speakers_need_full_aec() {
-    let played = test_signal(&TestSignalSpec::new(RATE));
-    let rec = record(&played, 0.020, -8.0);
+    let played = played_signal();
+    let rec = record(played, 0.020, -8.0);
     let r = analyze_audio_check(
-        &played,
+        played,
         &rec,
         RATE,
         Some(48_000),
@@ -39,10 +46,10 @@ fn laptop_speakers_need_full_aec() {
 
 #[test]
 fn speakerphone_residue_needs_gating() {
-    let played = test_signal(&TestSignalSpec::new(RATE));
-    let rec = record(&played, 0.012, -35.0);
+    let played = played_signal();
+    let rec = record(played, 0.012, -35.0);
     let r = analyze_audio_check(
-        &played,
+        played,
         &rec,
         RATE,
         Some(48_000),
@@ -53,10 +60,10 @@ fn speakerphone_residue_needs_gating() {
 
 #[test]
 fn headphones_need_nothing_and_call_profile_warns() {
-    let played = test_signal(&TestSignalSpec::new(RATE));
+    let played = played_signal();
     let rec = noise(played.len() + RATE as usize / 2, -70.0, 5);
     let r = analyze_audio_check(
-        &played,
+        played,
         &rec,
         RATE,
         Some(16_000),
@@ -68,12 +75,12 @@ fn headphones_need_nothing_and_call_profile_warns() {
 
 #[test]
 fn a_signal_before_playback_stays_inconclusive() {
-    let played = test_signal(&TestSignalSpec::new(RATE));
+    let played = played_signal();
     let advance = 1; // An earlier integer peak, not the zero peak's refinement.
     let mut recorded = played[advance..].to_vec();
     recorded.resize(played.len(), 0.0);
     let report = analyze_audio_check(
-        &played,
+        played,
         &recorded,
         RATE,
         None,
@@ -86,14 +93,14 @@ fn a_signal_before_playback_stays_inconclusive() {
 
 #[test]
 fn fractional_refinement_of_the_zero_peak_reports_zero_delay() {
-    let played = test_signal(&TestSignalSpec::new(RATE));
+    let played = played_signal();
     let mut recorded = Vec::with_capacity(played.len());
     // Advance by a quarter sample: the sampled peak is still at zero,
     // with a deterministic negative refinement rather than platform roundoff.
     recorded.extend(played.windows(2).map(|p| p[0] * 0.75 + p[1] * 0.25));
     recorded.push(0.0);
     let report = analyze_audio_check(
-        &played,
+        played,
         &recorded,
         RATE,
         None,

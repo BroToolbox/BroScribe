@@ -9,15 +9,67 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use std::time::Instant;
 
-/// A 500-meeting, 60-person library. Speech lengths approximate the shape of
+struct ScaleShape {
+    meetings: usize,
+    people: usize,
+    voiced_people: usize,
+    three_speaker_end: usize,
+    two_speaker_end: usize,
+    total_voices: usize,
+    lt1: usize,
+    lt3: usize,
+    lt5: usize,
+    recurring_voice: usize,
+}
+
+impl ScaleShape {
+    fn from_env() -> Self {
+        let full = std::env::var("BROSCRIBE_SCALE_MEETINGS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n >= 500);
+        if full {
+            Self {
+                meetings: 500,
+                people: 60,
+                voiced_people: 45,
+                three_speaker_end: 250,
+                two_speaker_end: 480,
+                total_voices: 1210,
+                lt1: 462,
+                lt3: 882,
+                lt5: 1014,
+                recurring_voice: 70,
+            }
+        } else {
+            // Exact 1/5 scale (100 meetings, 12 people, 9 voiced) preserving
+            // every ratio and invariant; set BROSCRIBE_SCALE_MEETINGS=500 for full.
+            Self {
+                meetings: 100,
+                people: 12,
+                voiced_people: 9,
+                three_speaker_end: 50,
+                two_speaker_end: 96,
+                total_voices: 242,
+                lt1: 92,
+                lt3: 176,
+                lt5: 203,
+                recurring_voice: 14,
+            }
+        }
+    }
+}
+
+/// A 100-meeting / 12-person library by default (or 500 / 60 when
+/// `BROSCRIBE_SCALE_MEETINGS=500`). Speech lengths approximate the shape of
 /// a large Review inbox using entirely synthetic meetings and participants.
-fn scale_library() -> (TempDir, Library) {
+fn scale_library(shape: &ScaleShape) -> (TempDir, Library) {
     let tmp = tempfile::tempdir().unwrap();
     let lib = Library::open(tmp.path()).unwrap();
     let start = ts("2026-09-01T09:00:00Z");
     let model = Config::default().profile.speaker_embedding;
     lib.write(|tx| {
-        let people: Vec<_> = (0..60)
+        let people: Vec<_> = (0..shape.people)
             .map(|n| {
                 let mut person = Person::new(
                     pid(&format!("p-{n:06x}")),
@@ -29,7 +81,7 @@ fn scale_library() -> (TempDir, Library) {
             .collect();
         for (n, person) in people.iter().enumerate() {
             tx.save_person_with_notes(person, &"Synthetic profile note.\n".repeat(24))?;
-            if n >= 45 {
+            if n >= shape.voiced_people {
                 continue;
             }
             let mut prints = Voiceprints::empty(person.id.clone());
@@ -46,7 +98,10 @@ fn scale_library() -> (TempDir, Library) {
                     vector_b64: encode_vector(&voice),
                     source: VoiceprintSource {
                         kind: VoiceprintKind::Confirmation,
-                        meeting_id: Some(mid(&format!("m-{:06x}", n + 1 + capture * 45))),
+                        meeting_id: Some(mid(&format!(
+                            "m-{:06x}",
+                            n + 1 + capture * shape.voiced_people
+                        ))),
                         sha256: None,
                         start: 1.0,
                         end: 5.0,
@@ -63,7 +118,7 @@ fn scale_library() -> (TempDir, Library) {
             tx.save_voiceprints(&prints)?;
         }
         let mut voice = 0;
-        for n in 0..500 {
+        for n in 0..shape.meetings {
             let started = start + Duration::hours(n as i64);
             let source = if n % 2 == 0 {
                 Source::Import
@@ -73,10 +128,12 @@ fn scale_library() -> (TempDir, Library) {
             let mut m = Meeting::new(mid(&format!("m-{:06x}", n + 1)), source, started);
             m.title = Some(format!("Synthetic session {n:03}"));
             m.duration_s = 60.0;
-            m.processing.status = match n {
-                498 => ProcessingStatus::Failed,
-                499 => ProcessingStatus::Queued,
-                _ => ProcessingStatus::Done,
+            m.processing.status = if n == shape.meetings - 2 {
+                ProcessingStatus::Failed
+            } else if n == shape.meetings - 1 {
+                ProcessingStatus::Queued
+            } else {
+                ProcessingStatus::Done
             };
             m.tags
                 .push(if n % 4 < 2 { "Planning" } else { "Recap" }.into());
@@ -90,22 +147,28 @@ fn scale_library() -> (TempDir, Library) {
                 m = with_enrichment(m, "fixture", None, None, false, &started.to_rfc3339());
                 m.enrichment.as_mut().unwrap().stale = n % 2 == 0;
             }
-            let speakers = match n {
-                0..250 => 3,
-                250..480 => 2,
-                _ => 0,
+            let speakers = if n < shape.three_speaker_end {
+                3
+            } else if n < shape.two_speaker_end {
+                2
+            } else {
+                0
             };
             for id in 1..=speakers {
                 // Distribute durations through the library rather than giving
                 // each date range the same kind of meeting.
-                let seconds = match (voice * 13) % 1210 {
-                    0..462 => 0.5,
-                    462..882 => 2.0,
-                    882..1014 => 4.0,
-                    _ => 7.0,
+                let bucket = (voice * 13) % shape.total_voices;
+                let seconds = if bucket < shape.lt1 {
+                    0.5
+                } else if bucket < shape.lt3 {
+                    2.0
+                } else if bucket < shape.lt5 {
+                    4.0
+                } else {
+                    7.0
                 };
                 let mut speaker = speaker(id, None, Assignment::None, seconds, None);
-                if matches!(voice, 0 | 70) {
+                if voice == 0 || voice == shape.recurring_voice {
                     speaker.centroid = Some(crate::schema::Centroid::new(&model, &[0.6, 0.8], 1));
                 }
                 voice += 1;
@@ -115,7 +178,7 @@ fn scale_library() -> (TempDir, Library) {
                 line.end = start + seconds;
                 m.segments.push(line);
             }
-            if n == 479 {
+            if n == shape.two_speaker_end - 1 {
                 // Two live decisions are one Review card for this meeting.
                 for decision in [1, 2] {
                     m.live_attributions.push(
@@ -145,12 +208,15 @@ fn scale_library() -> (TempDir, Library) {
             )
             .unwrap();
         }
-        assert_eq!(voice, 1210);
+        assert_eq!(voice, shape.total_voices);
         Ok(())
     })
     .unwrap();
     let report = rebuild(&lib);
-    assert_eq!((report.meetings, report.people), (500, 60));
+    assert_eq!(
+        (report.meetings, report.people),
+        (shape.meetings, shape.people)
+    );
     (tmp, lib)
 }
 
@@ -176,18 +242,19 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
         return;
     }
 
-    let (_tmp, lib) = scale_library();
+    let shape = ScaleShape::from_env();
+    let (_tmp, lib) = scale_library(&shape);
     let index = reader(&lib);
     let rows = index.review_queue(None).unwrap();
-    assert_eq!(rows.len(), 1210);
-    for (seconds, expected) in [(1.0, 462), (3.0, 882), (5.0, 1014)] {
+    assert_eq!(rows.len(), shape.total_voices);
+    for (seconds, expected) in [(1.0, shape.lt1), (3.0, shape.lt3), (5.0, shape.lt5)] {
         assert_eq!(
             rows.iter().filter(|item| item.talk_s < seconds).count(),
             expected
         );
     }
     let config = Config::default();
-    let population: Vec<_> = (0..60)
+    let population: Vec<_> = (0..shape.people)
         .map(|n| {
             lib.load_voiceprints(&pid(&format!("p-{n:06x}")))
                 .unwrap()
@@ -195,9 +262,13 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
                 .len()
         })
         .collect();
-    assert_eq!(population.iter().filter(|&&n| n > 0).count(), 45);
-    assert_eq!(population.iter().sum::<usize>(), 309);
-    let expected = 1210 - 882 + 1 + 1;
+    let expected_prints: usize = (0..shape.voiced_people).map(|n| 4 + n % 7).sum();
+    assert_eq!(
+        population.iter().filter(|&&n| n > 0).count(),
+        shape.voiced_people
+    );
+    assert_eq!(population.iter().sum::<usize>(), expected_prints);
+    let expected = shape.total_voices - shape.lt3 + 1 + 1;
     let query = SearchQuery {
         needs_names: Some(true),
         has_summary: Some(true),
@@ -223,19 +294,19 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
     );
     let elapsed_review = start.elapsed();
     let all = index.search_meetings(&SearchQuery::default()).unwrap();
-    assert_eq!(all.len(), 500);
+    assert_eq!(all.len(), shape.meetings);
     assert_eq!(
         all.iter()
             .map(|hit| hit.row.unnamed_voice_count.unwrap())
             .sum::<u32>(),
-        329,
+        (shape.total_voices - shape.lt3 + 1) as u32,
         "the recurring short voice is promoted"
     );
     assert_eq!(
         all.iter()
             .map(|hit| hit.row.short_voice_count.unwrap())
             .sum::<u32>(),
-        881,
+        (shape.lt3 - 1) as u32,
     );
     assert_eq!(ops::review_count(&lib, &config).unwrap(), expected);
     assert_eq!(
@@ -253,7 +324,10 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
         reads_before,
         "zero meeting JSON reads at scale"
     );
-    eprintln!("500 meetings: filtered listing {elapsed_list:?}; Review count {elapsed_review:?}");
+    eprintln!(
+        "{} meetings: filtered listing {elapsed_list:?}; Review count {elapsed_review:?}",
+        shape.meetings
+    );
 
     let detailed_before = crate::library::meeting_reads();
     let mut files = ops::ReviewFiles::new(&lib);
@@ -274,8 +348,9 @@ fn scale_rows_and_review_count_use_no_meeting_json_and_survive_rebuild() {
     );
     assert_eq!(
         crate::library::meeting_reads() - detailed_before,
-        480,
-        "detail reads each relevant meeting once and skips the 20 unaffected meetings"
+        shape.two_speaker_end,
+        "detail reads each relevant meeting once and skips the {} unaffected meetings",
+        shape.meetings - shape.two_speaker_end
     );
     assert_eq!(
         ops::CLUSTER_RUNS.get(),

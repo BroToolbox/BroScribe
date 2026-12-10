@@ -1,8 +1,8 @@
 //! All data is synthetic. Local TCP peers exercise the real HTTP/OAuth boundary.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -53,6 +53,7 @@ fn reply(status: u16, body: Value) -> Response {
 }
 
 struct Server {
+    addr: SocketAddr,
     base: String,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -61,8 +62,8 @@ struct Server {
 impl Server {
     fn new(handler: impl Fn(&Request) -> Response + Send + 'static) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -71,24 +72,24 @@ impl Server {
             while !done.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
                         stream
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
                         let r = read_request(&mut stream);
                         recorded.lock().unwrap().push(r.clone());
                         let response = handler(&r);
-                        write!(stream,"HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.status,response.body.len()).unwrap();
-                        stream.write_all(&response.body).unwrap();
+                        write_response(&mut stream, &response);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2))
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => panic!("mock listener: {e}"),
                 }
             }
         });
         Self {
+            addr,
             base,
             stop,
             thread: Some(thread),
@@ -108,28 +109,43 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
         let result = self.thread.take().unwrap().join();
         if !std::thread::panicking() {
             result.unwrap();
         }
     }
 }
+fn write_response(stream: &mut TcpStream, response: &Response) {
+    let head = format!(
+        "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.status,
+        response.body.len()
+    );
+    let mut buf = Vec::with_capacity(head.len() + response.body.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(&response.body);
+    let _ = stream.set_nodelay(true);
+    stream.write_all(&buf).unwrap();
+}
 fn read_request(stream: &mut TcpStream) -> Request {
-    let mut bytes = Vec::new();
-    let mut byte = [0];
-    while !bytes.ends_with(b"\r\n\r\n") {
-        stream.read_exact(&mut byte).unwrap();
-        bytes.push(byte[0]);
-    }
-    let header = String::from_utf8(bytes).unwrap();
-    let mut first = header.lines().next().unwrap().split_whitespace();
+    let mut reader = BufReader::new(stream);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let mut first = first_line.split_whitespace();
     let method = first.next().unwrap().to_owned();
     let target = first.next().unwrap().to_owned();
     let mut length = 0;
     let mut authorization = None;
     let mut host = String::new();
-    for line in header.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
             if k.eq_ignore_ascii_case("Content-Length") {
                 length = v.trim().parse().unwrap();
             }
@@ -142,7 +158,7 @@ fn read_request(stream: &mut TcpStream) -> Request {
         }
     }
     let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
+    reader.read_exact(&mut body).unwrap();
     Request {
         method,
         target,
@@ -1453,11 +1469,14 @@ fn generation_commit_holds_off_sign_out_and_refuses_a_replaced_account() {
             // A sign-out from another facade starts while the commit runs.
             let other = open();
             let done = signed_out.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
             let logout = thread::spawn(move || {
+                let _ = started_tx.send(());
                 other.logout(id).unwrap();
                 done.store(true, Ordering::SeqCst);
             });
-            thread::sleep(Duration::from_millis(200));
+            started_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(100));
             assert!(
                 !signed_out.load(Ordering::SeqCst),
                 "sign-out waits for the commit"

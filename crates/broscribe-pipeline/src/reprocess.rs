@@ -2975,7 +2975,17 @@ mod tests {
     }
 
     fn level_speech(level: f32, seed: u64) -> Vec<f32> {
-        broscribe_dsp::synth::speech_like(
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        type SpeechKey = (u32, u64);
+        type SpeechCache = Mutex<HashMap<SpeechKey, Vec<f32>>>;
+        static CACHE: OnceLock<SpeechCache> = OnceLock::new();
+        let key: SpeechKey = (level.to_bits(), seed);
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache.lock().unwrap().get(&key) {
+            return cached.clone();
+        }
+        let generated = broscribe_dsp::synth::speech_like(
             16000,
             2.0,
             broscribe_dsp::synth::Voice {
@@ -2983,7 +2993,9 @@ mod tests {
                 f0_hz: 130.0 + seed as f64 * 10.0,
                 level_dbfs: level,
             },
-        )
+        );
+        cache.lock().unwrap().insert(key, generated.clone());
+        generated
     }
 
     /// A recorded mic + system meeting (reference tracks) with Me enrolled

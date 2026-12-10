@@ -1,6 +1,7 @@
 //! Blocking HTTP over `ureq`. Errors name the failure kind only: ureq
 //! messages can carry URLs, and bodies of token requests carry secrets.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{IntegrationError, Result};
@@ -40,10 +41,15 @@ pub(crate) struct Http {
     agent: Option<ureq::Agent>,
 }
 
+static DEFAULT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
 impl Http {
     /// Verifies TLS against the bundled public (WebPKI) roots.
     pub fn new() -> Self {
-        Self::with_tls(ureq::tls::TlsConfig::default())
+        let agent = DEFAULT_AGENT
+            .get_or_init(|| Self::build_agent(ureq::tls::TlsConfig::default()))
+            .clone();
+        Self { agent: Some(agent) }
     }
 
     /// Use the platform-selected strategy, or an exact injected root snapshot.
@@ -79,16 +85,21 @@ impl Http {
         }
     }
 
-    fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+    fn build_agent(tls: ureq::tls::TlsConfig) -> ureq::Agent {
+        ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .http_status_as_error(false)
             .max_redirects(0)
             .tls_config(tls)
             .user_agent(concat!("broscribe/", env!("CARGO_PKG_VERSION")))
             .build()
-            .into();
-        Self { agent: Some(agent) }
+            .into()
+    }
+
+    fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
+        Self {
+            agent: Some(Self::build_agent(tls)),
+        }
     }
 
     /// The transport, or `trust_store_unavailable` when no trust anchors could be read.

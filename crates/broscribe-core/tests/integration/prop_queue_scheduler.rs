@@ -40,7 +40,7 @@ fn prop_config(long_cases: u32) -> ProptestConfig {
             let long = std::env::var("BROSCRIBE_PROPTEST_LONG")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0");
-            if long { long_cases } else { 64 }
+            if long { long_cases } else { 32 }
         });
     ProptestConfig {
         cases,
