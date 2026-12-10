@@ -10,8 +10,10 @@ bundle_ids = [
 verified = false
 structural_verified = false
 # Chromium web content (the observed `hangup-button` is a DOM id):
-# AXManualAccessibility is enabled while reading if the app reports it off.
+# AXManualAccessibility and AXEnhancedUserInterface are leased while reading
+# when reported off, and restored when the last reader on the process stops.
 manual_accessibility = true
+enhanced_user_interface = true
 
 [self_labels]
 en = ["You", "Me"]
@@ -42,6 +44,14 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+# Candidate participant tile rule (Teams desktop): verify in a live call.
+[tiles]
+items = 'AXGroup[identifier^="tile-"]'
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
 
 # Call state (plan H). The Leave control (AXButton, DOM id `hangup-button`,
 # description "Leave") was observed read-only in a real Teams call on macOS;

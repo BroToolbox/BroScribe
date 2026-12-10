@@ -232,6 +232,45 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 |out| writeln!(out, "The consent reminder is {state}."),
             )
         }
+        SettingsCmd::SpeakerActivity { value } => {
+            let config = if let Some(value) = value {
+                let mode: broscribe_core::config::UiSpeakerNaming = value.into();
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.readers.speaker_activity = Some(mode);
+                    Ok(())
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let mode = config.readers.speaker_activity_mode();
+            ctx.emit(json!({"speaker_activity": mode}), |out| {
+                writeln!(
+                    out,
+                    "Meeting-app speaker activity naming: {}",
+                    mode.as_str()
+                )
+            })
+        }
+        SettingsCmd::VisualFallback { value } => {
+            let config = if let Some(value) = value {
+                let on = matches!(value, OnOff::On);
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.readers.visual_fallback = Some(on);
+                    Ok(())
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let on = config.readers.visual_fallback_enabled();
+            let state = if on { "on" } else { "off" };
+            ctx.emit(json!({"visual_fallback": on}), |out| {
+                writeln!(out, "Meeting-app visual/OCR fallback is {state}.")
+            })
+        }
     }
 }
 

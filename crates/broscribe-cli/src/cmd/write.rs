@@ -1379,7 +1379,13 @@ pub(super) fn re_resolve(
     let preview = |config: &Config| {
         let model = &config.profile.speaker_embedding;
         let thresholds = config.thresholds(model);
-        let planned = reresolve::preview(&lib, model, thresholds.as_ref(), &config.live)?;
+        let planned = reresolve::preview(
+            &lib,
+            model,
+            thresholds.as_ref(),
+            &config.live,
+            config.readers.speaker_activity_mode(),
+        )?;
         let plans = &planned.meetings;
         let recovery = &planned.recovery;
         let touched: Vec<_> = plans

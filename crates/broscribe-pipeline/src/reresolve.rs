@@ -33,7 +33,7 @@ use std::ops::AddAssign;
 use std::path::{Path, PathBuf};
 
 use broscribe_core::activity::CleanupReceipt;
-use broscribe_core::config::{Config, Thresholds};
+use broscribe_core::config::{Config, Thresholds, UiSpeakerNaming};
 use broscribe_core::index::Index;
 use broscribe_core::learning::{InFlight, evidence_fingerprint};
 use broscribe_core::library::MeetingLookup;
@@ -332,6 +332,7 @@ fn plan_meeting(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
     mut caption_people: Option<&mut Vec<Person>>,
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Option<Planned>> {
@@ -355,6 +356,7 @@ fn plan_meeting(
             &mut meeting,
             &RangeEmbeddings::default(),
             &[],
+            activity_mode,
             &mut captions,
         )?;
         *kept_captions = kept;
@@ -369,6 +371,18 @@ fn plan_meeting(
         .as_deref()
         .map_or(captions.created.as_slice(), Vec::as_slice);
     ops::refresh_identity_conflict_notes_with_people(lib, &mut meeting, planned_people)?;
+    // Do not rewrite pre-upgrade meetings solely to backfill `auto_source`
+    // when a speaker kept the exact same assignment and person.
+    for speaker in &mut meeting.speakers {
+        if let Some(prev) = base.speaker(speaker.id)
+            && prev.auto_source.is_none()
+            && prev.assignment == speaker.assignment
+            && prev.person_id == speaker.person_id
+            && prev.suggestion == speaker.suggestion
+        {
+            speaker.auto_source = None;
+        }
+    }
     let changes = caption_replay::speaker_changes(&meeting, states);
     if meeting == *base && captions == CaptionWrites::default() {
         return Ok(None);
@@ -440,6 +454,7 @@ impl<'a> Meetings<'a> {
 /// (found through the pass's `meetings`), checks it is `done` and idle
 /// (ignoring [`IGNORED_BUSY`] jobs), refreshes `evidence` when someone else
 /// changed it ([`Evidence::check`]) and plans it ([`plan_meeting`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn visit(
     lib: &Library,
     meetings: &Meetings<'_>,
@@ -447,6 +462,7 @@ pub(crate) fn visit(
     evidence: &mut Evidence,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Visit> {
     let (dir, meeting) = match meetings.find(lib, id) {
@@ -472,6 +488,7 @@ pub(crate) fn visit(
         &evidence.model,
         thresholds,
         live,
+        activity_mode,
         None,
         kept_captions,
     ) {
@@ -688,7 +705,13 @@ pub fn plan(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Vec<MeetingPlan>> {
-    plan_with_live(lib, model, thresholds, &Default::default())
+    plan_with_live(
+        lib,
+        model,
+        thresholds,
+        &Default::default(),
+        UiSpeakerNaming::Auto,
+    )
 }
 
 pub fn plan_with_live(
@@ -696,8 +719,9 @@ pub fn plan_with_live(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
 ) -> Result<Vec<MeetingPlan>> {
-    plan_meetings(lib, model, thresholds, live, &mut Vec::new())
+    plan_meetings(lib, model, thresholds, live, activity_mode, &mut Vec::new())
 }
 
 fn plan_meetings(
@@ -705,6 +729,7 @@ fn plan_meetings(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
     kept_unchanged: &mut Vec<PathBuf>,
 ) -> Result<Vec<MeetingPlan>> {
     let people = ops::load_person_samples(lib, model)?;
@@ -741,6 +766,7 @@ fn plan_meetings(
             model,
             thresholds,
             live,
+            activity_mode,
             Some(&mut caption_people),
             &mut kept,
         )? {
@@ -775,7 +801,13 @@ pub fn re_resolve(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Vec<MeetingPlan>> {
-    re_resolve_with_live(lib, model, thresholds, &Default::default())
+    re_resolve_with_live(
+        lib,
+        model,
+        thresholds,
+        &Default::default(),
+        UiSpeakerNaming::Auto,
+    )
 }
 
 pub fn re_resolve_with_live(
@@ -783,9 +815,19 @@ pub fn re_resolve_with_live(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
 ) -> Result<Vec<MeetingPlan>> {
     let repaired = lib.write(repair_interrupted)?;
-    re_resolve_remaining(lib, model, thresholds, live, None, repaired, None)
+    re_resolve_remaining(
+        lib,
+        model,
+        thresholds,
+        live,
+        activity_mode,
+        None,
+        repaired,
+        None,
+    )
 }
 
 pub struct ReresolveAdmission {
@@ -807,10 +849,18 @@ pub fn preview(
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
 ) -> Result<ReresolvePreview> {
     let mut kept_captions = Vec::new();
     Ok(ReresolvePreview {
-        meetings: plan_meetings(lib, model, thresholds, live, &mut kept_captions)?,
+        meetings: plan_meetings(
+            lib,
+            model,
+            thresholds,
+            live,
+            activity_mode,
+            &mut kept_captions,
+        )?,
         recovery: preview_recovery(lib)?,
         kept_captions,
     })
@@ -857,6 +907,7 @@ pub fn re_resolve_confirmed(
         model,
         thresholds.as_ref(),
         &config.live,
+        config.readers.speaker_activity_mode(),
         Some(&search),
         repaired,
         preview,
@@ -864,11 +915,13 @@ pub fn re_resolve_confirmed(
     Ok((plans, config, search))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn re_resolve_remaining(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
+    activity_mode: UiSpeakerNaming,
     search_confirmation: Option<&str>,
     repaired: Option<MeetingPlan>,
     preview: Option<ReresolvePreview>,
@@ -907,6 +960,7 @@ fn re_resolve_remaining(
                 &mut evidence,
                 thresholds,
                 live,
+                activity_mode,
                 &mut kept,
             )?;
             kept_captions.extend(kept);
@@ -1386,7 +1440,15 @@ mod tests {
             .unwrap();
         let approved = fx
             .lib
-            .admit(|| super::preview(&fx.lib, "fake", Some(&strict()), &Default::default()))
+            .admit(|| {
+                super::preview(
+                    &fx.lib,
+                    "fake",
+                    Some(&strict()),
+                    &Default::default(),
+                    super::UiSpeakerNaming::Auto,
+                )
+            })
             .unwrap();
         assert_eq!(ReresolveCounts::total(&approved.meetings).skipped_busy, 1);
         assert_eq!(ReresolveCounts::total(&approved.meetings).demoted, 2);
@@ -1428,6 +1490,7 @@ mod tests {
             "fake",
             Some(&strict()),
             &Default::default(),
+            super::UiSpeakerNaming::Auto,
             Some(&approval),
             None,
             Some(approved),
@@ -1578,6 +1641,7 @@ mod tests {
             &config.profile.speaker_embedding,
             None,
             &config.live,
+            config.readers.speaker_activity_mode(),
         )
         .unwrap();
         let (results, _, _) = super::re_resolve_confirmed(&fx.lib, || {
@@ -1586,6 +1650,7 @@ mod tests {
                 &config.profile.speaker_embedding,
                 None,
                 &config.live,
+                config.readers.speaker_activity_mode(),
             )?;
             assert_ne!(
                 shown[0].changes, current[0].changes,

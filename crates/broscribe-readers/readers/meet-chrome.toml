@@ -10,6 +10,7 @@ bundle_ids = [
 verified = false
 structural_verified = false
 manual_accessibility = true
+visual_fallback = true
 
 [self_labels]
 en = ["You", "Me"]
@@ -40,6 +41,16 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+# Candidate participant tile rule (Meet): verify in a live call. Visual/OCR
+# fallback inspects tile regions in memory when Screen Recording is already
+# granted and AX alone does not expose speaking cues or tile names.
+[tiles]
+items = 'AXWebArea AXGroup[identifier^="tile-"]'
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
 
 # Call state (plan H): candidates from Meet's public accessible names, to be
 # verified in a synthetic call. In call: the web content's Leave button. Post

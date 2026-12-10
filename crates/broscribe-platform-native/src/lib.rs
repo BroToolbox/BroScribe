@@ -134,6 +134,18 @@ impl NativePlatform {
         Box::new(imp::MacAppUiReader::default())
     }
 
+    /// Optional non-prompting visual/OCR tile fallback on macOS (design §9).
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        Self::visual_tile_reader_for(&Self::paths().data_dir())
+    }
+
+    /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`.
+    pub fn visual_tile_reader_for(
+        _data_dir: &std::path::Path,
+    ) -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(imp::MacVisualTileReader::default())
+    }
+
     /// Main-thread player (`!Send`).
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(imp::MacAudioPlayer::new())
@@ -255,6 +267,16 @@ impl NativePlatform {
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::WinAppUiReader)
     }
+    /// Optional non-prompting visual/OCR tile fallback on Windows (design §9).
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        Self::visual_tile_reader_for(&Self::paths().data_dir())
+    }
+    /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`.
+    pub fn visual_tile_reader_for(
+        _data_dir: &std::path::Path,
+    ) -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(imp::WinVisualTileReader::default())
+    }
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(imp::audio_player())
     }
@@ -359,6 +381,17 @@ impl NativePlatform {
     }
     pub fn app_ui_reader() -> Box<dyn AppUiReader> {
         Box::new(imp::LinuxAppUiReader)
+    }
+    /// Optional non-prompting visual/OCR tile fallback on Linux X11 (design §9).
+    pub fn visual_tile_reader() -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        Self::visual_tile_reader_for(&Self::paths().data_dir())
+    }
+    /// Optional non-prompting visual/OCR tile fallback scoped to `data_dir`
+    /// so Linux OCR loads `<data_dir>/models/ocrs-latin` when installed.
+    pub fn visual_tile_reader_for(
+        data_dir: &std::path::Path,
+    ) -> std::sync::Arc<dyn broscribe_platform::VisualTileReader> {
+        std::sync::Arc::new(imp::LinuxVisualTileReader::new(data_dir.join("models")))
     }
     pub fn audio_player() -> Box<dyn AudioPlayer> {
         Box::new(broscribe_platform::ffmpeg_player::FfplayPlayer::locate())

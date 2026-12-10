@@ -28,6 +28,7 @@ pub mod ui;
 pub mod uninstall;
 pub mod update;
 pub mod verbatim;
+pub mod visual;
 pub mod watch;
 
 pub use broscribe_core::fsutil::write_atomic_with_mode;
@@ -64,10 +65,11 @@ pub use system::{
 pub use trust::{TlsTrust, TrustStore};
 pub use ui::{
     AX_ROLES, AX_TRANSIENT, AnnouncementPriority, Announcer, AppUiReader, AxChange,
-    AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxScope, AxScopePolicy,
-    AxTree, DialogButtonOrder, DisplayAccessibility, DisplayPreferences, DocumentContext,
-    MenuItemSpec, NoDisplayAccessibility, NoopAnnouncer, StatusClickSender, StatusIcon, StatusItem,
-    TaskbarState, WindowInfo, WindowInspector, ax_transient, is_ax_transient,
+    AxChangeCallback, AxIncomplete, AxLimits, AxNode, AxObservation, AxRect, AxScope,
+    AxScopePolicy, AxTree, DialogButtonOrder, DisplayAccessibility, DisplayPreferences,
+    DocumentContext, MenuItemSpec, NoDisplayAccessibility, NoVisualTileReader, NoopAnnouncer,
+    StatusClickSender, StatusIcon, StatusItem, TaskbarState, VisualInspectOutcome, VisualTileQuery,
+    VisualTileReader, VisualTileResult, WindowInfo, WindowInspector, ax_transient, is_ax_transient,
 };
 pub use verbatim::plain_verbatim;
 pub use watch::{ChangeCallback, LibraryWatcher, WatchHandle};

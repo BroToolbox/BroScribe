@@ -691,6 +691,10 @@ pub struct FakeAppUiReader {
     pub manual: Mutex<HashMap<u32, bool>>,
     /// Every `set_manual_accessibility` call, in order.
     pub manual_calls: Mutex<Vec<(u32, bool)>>,
+    /// Apps supporting `AXEnhancedUserInterface`, with its current value.
+    pub enhanced: Mutex<HashMap<u32, bool>>,
+    /// Every `set_enhanced_user_interface` call, in order.
+    pub enhanced_calls: Mutex<Vec<(u32, bool)>>,
     pub trust_requests: AtomicUsize,
     observers: Arc<Mutex<Vec<FakeObserver>>>,
     next_observer: AtomicU64,
@@ -801,6 +805,67 @@ impl AppUiReader for FakeAppUiReader {
         *value = enabled;
         lock(&self.manual_calls).push((pid, enabled));
         Ok(())
+    }
+
+    fn enhanced_user_interface(&self, pid: u32) -> Result<Option<bool>> {
+        self.check_trusted()?;
+        Ok(lock(&self.enhanced).get(&pid).copied())
+    }
+
+    fn set_enhanced_user_interface(&self, pid: u32, enabled: bool) -> Result<()> {
+        self.check_trusted()?;
+        let mut enhanced = lock(&self.enhanced);
+        let Some(value) = enhanced.get_mut(&pid) else {
+            return Err(Error::Unsupported(format!(
+                "pid {pid} has no AXEnhancedUserInterface"
+            )));
+        };
+        *value = enabled;
+        lock(&self.enhanced_calls).push((pid, enabled));
+        Ok(())
+    }
+}
+
+/// Fake [`crate::VisualTileReader`] returning configured tile observations.
+#[derive(Default)]
+pub struct FakeVisualTileReader {
+    pub permitted: bool,
+    pub throttled: std::sync::atomic::AtomicBool,
+    pub results: Mutex<HashMap<u32, Vec<crate::VisualTileResult>>>,
+    pub calls: Mutex<Vec<(u32, Vec<crate::VisualTileQuery>)>>,
+    pub cleared_pids: Mutex<Vec<Option<u32>>>,
+}
+
+impl FakeVisualTileReader {
+    pub fn set_results(&self, pid: u32, results: Vec<crate::VisualTileResult>) {
+        lock(&self.results).insert(pid, results);
+    }
+}
+
+impl crate::VisualTileReader for FakeVisualTileReader {
+    fn screen_capture_permitted(&self) -> bool {
+        self.permitted
+    }
+
+    fn inspect_tiles(
+        &self,
+        pid: u32,
+        queries: &[crate::VisualTileQuery],
+    ) -> Result<crate::VisualInspectOutcome> {
+        if !self.permitted || queries.is_empty() {
+            return Ok(crate::VisualInspectOutcome::default());
+        }
+        lock(&self.calls).push((pid, queries.to_vec()));
+        let throttled = self.throttled.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(crate::VisualInspectOutcome {
+            captured: !throttled,
+            active: true,
+            results: lock(&self.results).get(&pid).cloned().unwrap_or_default(),
+        })
+    }
+
+    fn clear_cache(&self, pid: Option<u32>) {
+        lock(&self.cleared_pids).push(pid);
     }
 }
 

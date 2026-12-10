@@ -1404,6 +1404,32 @@ pub(crate) enum SettingsCmd {
     ConsentReminder { value: Option<OnOff> },
     /// Summarise single imported recordings automatically when a provider is available.
     AutomaticSummaries { value: Option<OnOff> },
+    /// Report or set how meeting-app speaking indicators name speakers without captions.
+    SpeakerActivity { value: Option<UiSpeakerNamingArg> },
+    /// Report or set in-memory visual/OCR fallback for meeting-app tiles.
+    VisualFallback { value: Option<OnOff> },
+}
+
+/// `config::UiSpeakerNaming`.
+#[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UiSpeakerNamingArg {
+    /// Name speakers automatically from speaking-indicator intervals (weak voiceprint).
+    Auto,
+    /// Offer matched people as one-click suggestions without auto-naming.
+    Suggest,
+    /// Disable speaker naming from meeting-app speaking indicators.
+    Off,
+}
+
+impl From<UiSpeakerNamingArg> for broscribe_core::config::UiSpeakerNaming {
+    fn from(value: UiSpeakerNamingArg) -> Self {
+        match value {
+            UiSpeakerNamingArg::Auto => Self::Auto,
+            UiSpeakerNamingArg::Suggest => Self::Suggest,
+            UiSpeakerNamingArg::Off => Self::Off,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]

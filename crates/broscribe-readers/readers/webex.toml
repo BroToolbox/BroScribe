@@ -10,6 +10,7 @@ bundle_ids = [
 verified = false
 structural_verified = false
 manual_accessibility = false
+enhanced_user_interface = true
 
 [self_labels]
 en = ["You", "Me"]
@@ -40,3 +41,29 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+# Candidate active-speaker banner across UI locales: verify in a live Webex call.
+[active_speaker]
+items = 'AXStaticText[value^="Speaking:"]'
+extra_items = [
+    'AXStaticText[value^="Falando:"]',
+    'AXStaticText[value^="Hablando:"]',
+    'AXStaticText[value^="Parle :"]',
+    'AXStaticText[value^="Spricht:"]',
+]
+[active_speaker.name]
+attribute = "value"
+strip_prefixes = ["Speaking:", "Falando:", "Hablando:", "Parle :", "Spricht:"]
+
+# Candidate participant rows and video tiles: verify in a live Webex call.
+[tiles]
+items = 'AXOutline[identifier="participants"] AXRow'
+extra_items = ['AXGroup[identifier^="video-tile-"]']
+speaking = ['AXGroup[identifier="speaking-indicator"]']
+muted = ['AXGroup[identifier="muted-indicator"]']
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
+[tiles.fallback_name]
+attribute = "description"

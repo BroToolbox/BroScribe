@@ -1,8 +1,8 @@
 //! The `broscribed` protocol (design §3.1, plan M4 §2, §12–§14).
 //!
 //! - [`protocol`]: newline-delimited JSON between clients (CLI, app, MCP)
-//!   and the daemon: requests `{"v":8,"id","method","params"}`, responses
-//!   `{"v":8,"id","ok","result"|"error"}` and events `{"v":8,"event",…}`.
+//!   and the daemon: requests `{"v":9,"id","method","params"}`, responses
+//!   `{"v":9,"id","ok","result"|"error"}` and events `{"v":9,"event",…}`.
 //!   Every request carries a request ID; a client that lost the response of
 //!   a mutating request asks `request.status` for that ID instead of running
 //!   the operation again (plan §14.5).
@@ -68,7 +68,10 @@ pub use protocol::{
 /// serves only control metadata/shutdown and never fabricates normal state.
 /// Older peers cannot prove this boundary and are refused in both directions.
 /// Version 8 adds the restarted-agent stop hold and confirmed legacy journal resolution.
-pub const PROTOCOL_VERSION: u32 = 8;
+/// Version 9 adds meeting-app speaker-activity intervals (`speaker_activity` reader events)
+/// and extended reader health diagnostics (`enhanced_user_interface`, `silent_selector_warning`,
+/// `visual_fallback_active`).
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// Longest accepted protocol line, newline included. Longer lines are a
 /// protocol error and close the connection.

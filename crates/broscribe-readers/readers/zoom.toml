@@ -39,9 +39,27 @@ index = 1
 
 [active_speaker]
 items = 'AXStaticText[value^="Talking:"]'
+extra_items = [
+    'AXStaticText[value^="Falando:"]',
+    'AXStaticText[value^="Hablando:"]',
+    'AXStaticText[value^="Parle :"]',
+    'AXStaticText[value^="Spricht:"]',
+    'AXStaticText[value^="Sta parlando:"]',
+]
 [active_speaker.name]
 attribute = "value"
 strip_prefix = "Talking:"
+strip_prefixes = ["Falando:", "Hablando:", "Parle :", "Spricht:", "Sta parlando:"]
+
+# Candidate video tile rule (Zoom desktop): AXTabGroup tiles carry a description
+# with optional trailing "active speaker" marker (verify in a live call).
+[tiles]
+items = 'AXTabGroup[description]'
+description_active_suffix = "active speaker"
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
 
 # Call state (plan H): in-call only, candidates from the meeting window's
 # public Leave/End controls (English), to verify in a synthetic call. No

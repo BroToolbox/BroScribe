@@ -27,19 +27,40 @@ pub(super) enum AppSetting {
     HideControlsFromScreenSharing,
     LiveIdentity,
     UncalibratedMeSuggestions,
+    VisualFallback,
 }
 
 impl AppSetting {
     pub(super) fn command(self, state: SwitchArg) -> Command {
-        let action = match self {
-            Self::OpenAtLogin => AppCmd::OpenAtLogin { state },
-            Self::StatusItem => AppCmd::StatusItem { state },
-            Self::PanelCompact => AppCmd::PanelCompact { state },
-            Self::HideControlsFromScreenSharing => AppCmd::HideControlsFromScreenSharing { state },
-            Self::LiveIdentity => AppCmd::LiveIdentity { state },
-            Self::UncalibratedMeSuggestions => AppCmd::UncalibratedMeSuggestions { state },
-        };
-        Command::App { action }
+        match self {
+            Self::OpenAtLogin => Command::App {
+                action: AppCmd::OpenAtLogin { state },
+            },
+            Self::StatusItem => Command::App {
+                action: AppCmd::StatusItem { state },
+            },
+            Self::PanelCompact => Command::App {
+                action: AppCmd::PanelCompact { state },
+            },
+            Self::HideControlsFromScreenSharing => Command::App {
+                action: AppCmd::HideControlsFromScreenSharing { state },
+            },
+            Self::LiveIdentity => Command::App {
+                action: AppCmd::LiveIdentity { state },
+            },
+            Self::UncalibratedMeSuggestions => Command::App {
+                action: AppCmd::UncalibratedMeSuggestions { state },
+            },
+            Self::VisualFallback => Command::Settings {
+                action: SettingsCmd::VisualFallback {
+                    value: match state {
+                        SwitchArg::On => Some(crate::cli::OnOff::On),
+                        SwitchArg::Off => Some(crate::cli::OnOff::Off),
+                        SwitchArg::Status => None,
+                    },
+                },
+            },
+        }
     }
 }
 

@@ -7934,6 +7934,7 @@ mod tests {
                         &config.profile.speaker_embedding,
                         None,
                         &config.live,
+                        config.readers.speaker_activity_mode(),
                     )?;
                     assert!(preview.meetings.is_empty());
                     Ok(ReresolveAdmission {

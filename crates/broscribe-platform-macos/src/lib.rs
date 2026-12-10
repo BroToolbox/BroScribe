@@ -25,6 +25,7 @@ mod system_info;
 mod tap;
 pub mod uninstall;
 mod update;
+mod visual;
 mod watcher;
 mod windows;
 
@@ -62,6 +63,7 @@ pub use status_item::MacStatusItem;
 pub use system_info::MacSystemInfo;
 pub use tap::MacSystemAudioCapture;
 pub use update::MacUpdatePlatform;
+pub use visual::MacVisualTileReader;
 pub use watcher::MacLibraryWatcher;
 pub use windows::MacWindowInspector;
 

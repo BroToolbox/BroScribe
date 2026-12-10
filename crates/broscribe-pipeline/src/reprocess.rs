@@ -862,6 +862,7 @@ fn reprocess_published(
                 meeting_id,
                 &caption_embeddings,
                 &plan.provisional,
+                env.config.readers.speaker_activity_mode(),
             )?;
             // Groups last: with every name known, a caption-proven speaker
             // never ends up hidden under someone else.

@@ -1704,6 +1704,7 @@ impl PeopleView {
             VoiceprintKind::Hint => "From an import",
             VoiceprintKind::Auto => "Named automatically",
             VoiceprintKind::Captions => "Named from captions",
+            VoiceprintKind::UiActivity => "Named from meeting app",
         };
         let title = sample.meeting_title.as_deref().unwrap_or(
             if sample.kind == VoiceprintKind::Enrollment {

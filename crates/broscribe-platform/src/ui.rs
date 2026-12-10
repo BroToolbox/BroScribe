@@ -182,13 +182,49 @@ pub const AX_ROLES: &[&str] = &[
     "AXProgressIndicator",
 ];
 
+/// Screen-coordinate rectangle in points (`AXPosition` + `AXSize`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AxRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl AxRect {
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+
+    pub fn area(&self) -> f64 {
+        if self.is_valid() {
+            self.width * self.height
+        } else {
+            0.0
+        }
+    }
+
+    pub fn max_x(&self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn max_y(&self) -> f64 {
+        self.y + self.height
+    }
+}
+
 /// One element of an application's accessibility tree (macOS AX, Windows UI
 /// Automation, Linux AT-SPI), reduced to what meeting-app readers match on.
 /// Roles use the macOS names ([`AX_ROLES`]); other platforms map their roles
 /// onto them. Attributes follow macOS Chromium semantics: `title` and
 /// `description` both carry the accessible name where a platform exposes a
 /// single computed name, and static text carries its text as `value`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AxNode {
     pub role: String,
     pub subrole: Option<String>,
@@ -201,6 +237,8 @@ pub struct AxNode {
     pub identifier: Option<String>,
     /// Web content only: the DOM class list.
     pub classes: Vec<String>,
+    /// Screen-coordinate bounding box when the platform exposes it.
+    pub frame: Option<AxRect>,
     /// Web documents (`AXWebArea`) and the application's top-level windows
     /// (`AXWindow` children of the root) only: which element this is
     /// (call-identity checks, plan H). Never selectable, printed or stored.
@@ -391,7 +429,7 @@ impl AxIncomplete {
 }
 
 /// A capped snapshot of one application's accessibility tree.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AxTree {
     /// The application element; its children are the app's windows.
     pub root: AxNode,
@@ -628,6 +666,95 @@ pub trait AppUiReader: Send + Sync {
     /// Electron apps build their web accessibility tree without a screen
     /// reader running.
     fn set_manual_accessibility(&self, pid: u32, enabled: bool) -> Result<()>;
+
+    /// macOS `AXEnhancedUserInterface` on `pid`'s application element: `None`
+    /// when the platform or app does not support it.
+    fn enhanced_user_interface(&self, _pid: u32) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
+    /// Sets `AXEnhancedUserInterface` (used by apps such as Teams desktop that
+    /// expose full web-view accessibility trees only while it is enabled).
+    /// Callers must lease and restore the previous value when done.
+    fn set_enhanced_user_interface(&self, _pid: u32, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Request to visually inspect one meeting tile when accessibility alone does
+/// not expose its speaking indicator or display name (in-memory only; images
+/// never touch disk or network).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualTileQuery {
+    /// Caller-chosen correlation id for this tile within one batch.
+    pub tile_id: String,
+    /// Full tile bounds in screen points.
+    pub frame: AxRect,
+    /// Optional explicit speaking-badge region in screen points. When absent,
+    /// the platform reader inspects the standard upper-right indicator corner.
+    pub badge_frame: Option<AxRect>,
+    /// Whether to inspect pixels for an active speaking badge.
+    pub needs_speaking: bool,
+    /// Whether to run local OCR on the tile's nameplate region.
+    pub needs_name: bool,
+}
+
+/// Result of visually inspecting one meeting tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualTileResult {
+    pub tile_id: String,
+    pub speaking: bool,
+    pub ocr_name: Option<String>,
+}
+
+/// Outcome of [`VisualTileReader::inspect_tiles`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisualInspectOutcome {
+    /// True only when a fresh frame capture actually succeeded (false on
+    /// throttled, backed-off, unpermitted, or failed ticks).
+    pub captured: bool,
+    /// True while visual fallback is healthy and active (including throttled
+    /// ticks serving held/cached observations after a successful capture);
+    /// false when unpermitted, disabled, backed off, or after a capture error.
+    pub active: bool,
+    /// Per-tile speaking and/or OCR name observations (may carry held speaking
+    /// state and cached OCR names during rate-limited throttle intervals).
+    pub results: Vec<VisualTileResult>,
+}
+
+/// Optional, non-prompting visual/OCR fallback for meeting tiles (design §9).
+/// Captures the matching app window once per poll in memory when screen capture
+/// is already permitted, crops requested tile regions in memory, never prompts
+/// for permission, and never writes images to disk or network.
+pub trait VisualTileReader: Send + Sync {
+    /// Whether screen capture is already granted without prompting the user.
+    fn screen_capture_permitted(&self) -> bool;
+
+    /// Inspects `queries` on `pid`'s on-screen meeting window. Returns an empty
+    /// outcome when permission is absent or no matching window is visible.
+    fn inspect_tiles(&self, pid: u32, queries: &[VisualTileQuery]) -> Result<VisualInspectOutcome>;
+
+    /// Clears cached visual/OCR observations (for one `pid` or all processes),
+    /// called when a reader session stops so names never cross meetings.
+    fn clear_cache(&self, _pid: Option<u32>) {}
+}
+
+/// No-op [`VisualTileReader`] for platforms or tests without visual fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoVisualTileReader;
+
+impl VisualTileReader for NoVisualTileReader {
+    fn screen_capture_permitted(&self) -> bool {
+        false
+    }
+
+    fn inspect_tiles(
+        &self,
+        _pid: u32,
+        _queries: &[VisualTileQuery],
+    ) -> Result<VisualInspectOutcome> {
+        Ok(VisualInspectOutcome::default())
+    }
 }
 
 /// Where the status item sends the [`MenuItemSpec::id`] of each clicked menu

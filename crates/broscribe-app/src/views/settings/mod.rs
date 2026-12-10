@@ -2248,6 +2248,12 @@ impl SettingsView {
                 self.load_mics(cx);
                 self.load_meeting_apps(cx);
                 self.load_permissions(cx);
+                if broscribe_platform_native::NativePlatform::host_platform()
+                    == broscribe_platform::HostPlatform::Linux
+                    && self.models.list.rows.is_empty()
+                {
+                    self.load_models(cx);
+                }
             }
             SettingsPage::Storage => self.measure_disk_use(cx),
             SettingsPage::SummariesAndTemplates => {
@@ -3180,6 +3186,26 @@ impl SettingsView {
 
     fn set_live_identity(&mut self, on: bool, cx: &mut Context<Self>) {
         self.apply_setting("live-identity", move |c| c.live.identity = Some(on), cx);
+    }
+
+    fn set_speaker_activity(
+        &mut self,
+        mode: broscribe_core::config::UiSpeakerNaming,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_setting(
+            "speaker-activity",
+            move |c| c.readers.speaker_activity = Some(mode),
+            cx,
+        );
+    }
+
+    fn set_visual_fallback(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.apply_setting(
+            "visual-fallback",
+            move |c| c.readers.visual_fallback = Some(on),
+            cx,
+        );
     }
 
     fn set_auto_enrich(&mut self, value: AutoEnrich, cx: &mut Context<Self>) {
@@ -4359,6 +4385,7 @@ pub(crate) fn role_label(role: &str) -> String {
         "diarization" => "Speaker separation".into(),
         "speaker_embedding" => "Speaker recognition".into(),
         "text_embedding" => "Search".into(),
+        "ocr" => "Tile OCR".into(),
         "llm" => "Language model".into(),
         _ => "Other models".into(),
     }

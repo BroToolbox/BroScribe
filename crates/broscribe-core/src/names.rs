@@ -45,6 +45,279 @@ pub fn validate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// Longest UI-observed speaker display name accepted after cleaning.
+pub const UI_NAME_MAX_CHARS: usize = 80;
+
+/// Trailing bracketed role tokens stripped from meeting-app UI labels
+/// (case- and accent-folded, multi-language).
+const TRAILING_ROLE_WORDS: &[&str] = &[
+    "guest",
+    "external",
+    "host",
+    "co-host",
+    "cohost",
+    "presenter",
+    "organizer",
+    "organiser",
+    "moderator",
+    "admin",
+    "administrator",
+    "me",
+    "you",
+    "self",
+    "unverified",
+    "convidado",
+    "convidada",
+    "externo",
+    "externa",
+    "anfitriao",
+    "anfitria",
+    "apresentador",
+    "apresentadora",
+    "organizador",
+    "organizadora",
+    "voce",
+    "eu",
+    "invitado",
+    "invitada",
+    "anfitrion",
+    "presentador",
+    "hote",
+    "invite",
+    "externe",
+    "gast",
+    "extern",
+    "moderatorin",
+    "ospite",
+    "esterno",
+];
+
+/// Trailing bracketed pronoun markers stripped from UI labels.
+const PRONOUN_TOKENS: &[&str] = &[
+    "he", "him", "his", "she", "her", "hers", "they", "them", "theirs", "ze", "zir", "ele", "dele",
+    "ela", "dela", "elu", "delu", "el", "ella", "elle", "il", "lui", "er", "ihn", "sie", "ihr",
+];
+
+/// Generic placeholder / device display names that must never name a speaker.
+const GENERIC_SPEAKER_NAMES: &[&str] = &[
+    "guest",
+    "external",
+    "user",
+    "unknown",
+    "anonymous",
+    "host",
+    "co-host",
+    "cohost",
+    "presenter",
+    "organizer",
+    "organiser",
+    "moderator",
+    "participant",
+    "attendee",
+    "meeting",
+    "admin",
+    "iphone",
+    "ipad",
+    "android",
+    "phone",
+    "mobile",
+    "caller",
+    "conference",
+    "conference room",
+    "meeting room",
+    "room",
+    "convidado",
+    "convidada",
+    "usuario",
+    "desconhecido",
+    "participante",
+    "telefone",
+    "celular",
+    "sala",
+    "invitado",
+    "gast",
+];
+
+fn is_ui_invisible(c: char) -> bool {
+    is_name_control(c)
+        || matches!(
+            c,
+            '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+}
+
+fn is_role_or_pronoun_tag(inner: &str) -> bool {
+    let folded = fold_search_text(inner);
+    let trimmed = folded.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if TRAILING_ROLE_WORDS.contains(&trimmed) {
+        return true;
+    }
+    // Multi-word role tags like "external guest" or "meeting host".
+    let words: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !words.is_empty()
+        && words
+            .iter()
+            .all(|w| TRAILING_ROLE_WORDS.contains(w) || *w == "meeting" || *w == "call")
+    {
+        return true;
+    }
+    // Pronoun lists such as "he/him", "she/her/hers", "they / them", "ele/dele".
+    if trimmed.contains('/') {
+        let parts: Vec<&str> = trimmed
+            .split('/')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2 && parts.iter().all(|p| PRONOUN_TOKENS.contains(p)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Self-identity role markers that indicate the local user when appearing in
+/// trailing brackets (e.g. `"Ana Silva (You)"`, `"Marco (Eu)"`).
+const SELF_ROLE_WORDS: &[&str] = &[
+    "me", "you", "self", "voce", "eu", "tu", "yo", "vous", "moi", "du", "ich",
+];
+
+/// Returns true if `raw` carries an explicit trailing bracketed self marker
+/// such as `(You)`, `(Me)`, `(Você)`, `(Eu)` before role stripping removes it.
+pub fn has_self_tag(raw: &str) -> bool {
+    let mut text: String = raw
+        .nfkc()
+        .map(|c| {
+            if is_ui_invisible(c) || c == '\u{00A0}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    for _ in 0..3 {
+        let trimmed = text.trim_end();
+        let pair = if trimmed.ends_with(')') {
+            Some('(')
+        } else if trimmed.ends_with(']') {
+            Some('[')
+        } else {
+            None
+        };
+        let Some(open) = pair else { break };
+        let Some(open_idx) = trimmed.rfind(open) else {
+            break;
+        };
+        let inner = &trimmed[open_idx + open.len_utf8()..trimmed.len() - 1];
+        let folded = fold_search_text(inner);
+        let tag = folded.trim();
+        if SELF_ROLE_WORDS.contains(&tag) {
+            return true;
+        }
+        if !is_role_or_pronoun_tag(inner) {
+            break;
+        }
+        text = trimmed[..open_idx].trim_end().to_owned();
+    }
+    false
+}
+
+/// Strips up to `max_strips` trailing `(...)` or `[...]` role/pronoun tags.
+fn strip_trailing_role_brackets(mut text: String, max_strips: usize) -> String {
+    for _ in 0..max_strips {
+        let trimmed = text.trim_end();
+        let pair = if trimmed.ends_with(')') {
+            Some(('(', ')'))
+        } else if trimmed.ends_with(']') {
+            Some(('[', ']'))
+        } else {
+            None
+        };
+        let Some((open, _close)) = pair else { break };
+        let Some(open_idx) = trimmed.rfind(open) else {
+            break;
+        };
+        let inner = &trimmed[open_idx + open.len_utf8()..trimmed.len() - 1];
+        if !is_role_or_pronoun_tag(inner) {
+            break;
+        }
+        text = trimmed[..open_idx].trim_end().to_owned();
+    }
+    text
+}
+
+/// Whether `name` is a generic placeholder or device label (e.g. "iPhone",
+/// "Guest", "User", "Conference Room") that must never auto-name a speaker.
+pub fn is_generic_speaker_name(name: &str) -> bool {
+    let folded = fold_search_text(name);
+    let collapsed = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return true;
+    }
+    if GENERIC_SPEAKER_NAMES.contains(&collapsed.as_str()) {
+        return true;
+    }
+    // Numbered placeholders such as "Guest 1", "User 2", "iPhone 15", "Caller 3".
+    let parts: Vec<&str> = collapsed.split_whitespace().collect();
+    parts.len() == 2
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+        && matches!(
+            parts[0],
+            "guest"
+                | "user"
+                | "caller"
+                | "participant"
+                | "speaker"
+                | "iphone"
+                | "ipad"
+                | "phone"
+                | "room"
+                | "convidado"
+                | "usuario"
+                | "participante"
+        )
+}
+
+/// Cleans a display name observed from a meeting app's UI (tiles, active
+/// speaker indicator, OCR): NFKC-normalizes, removes invisible/bidi controls,
+/// strips up to three trailing role/pronoun brackets, collapses whitespace,
+/// and rejects empty, overlong (> [`UI_NAME_MAX_CHARS`]), letterless or
+/// generic placeholder names.
+pub fn clean_ui_speaker_name(raw: &str) -> Option<String> {
+    let nfkc: String = raw
+        .nfkc()
+        .map(|c| {
+            if is_ui_invisible(c) || c == '\u{00A0}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stripped = strip_trailing_role_brackets(nfkc, 3);
+    let mut name = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Strip trailing unbracketed "Unverified" marker (e.g. Teams web).
+    if let Some(prefix) = name
+        .strip_suffix(" Unverified")
+        .or_else(|| name.strip_suffix(" unverified"))
+    {
+        name = prefix.trim().to_owned();
+    }
+    if name.is_empty()
+        || name.chars().count() > UI_NAME_MAX_CHARS
+        || !name.chars().any(char::is_alphabetic)
+        || is_generic_speaker_name(&name)
+    {
+        return None;
+    }
+    Some(name)
+}
+
 /// Strips trailing `(Guest)`/`(External)` markers, reorders "Last, First",
 /// treats [`is_name_control`] characters as spaces and collapses whitespace;
 /// case and accents are kept for display.
@@ -170,5 +443,46 @@ mod tests {
         // Accents, apostrophes and Markdown-significant characters are names'
         // business; escaping them is the renderer's (`render`, `export`).
         assert_eq!(validate_name("D'Ária *Solís*").unwrap(), "D'Ária *Solís*");
+    }
+
+    #[test]
+    fn ui_speaker_name_cleaning_strips_roles_pronouns_and_rejects_generics() {
+        assert_eq!(
+            clean_ui_speaker_name("  Ａｎａ\u{200B} Silva (she/her) [External] (Host) "),
+            Some("Ana Silva".into())
+        );
+        assert_eq!(
+            clean_ui_speaker_name("Marco\u{00A0}Costa (Convidado) (ele/dele)"),
+            Some("Marco Costa".into())
+        );
+        assert_eq!(
+            clean_ui_speaker_name("Daria Solis Unverified"),
+            Some("Daria Solis".into())
+        );
+        // Preserves non-role parentheticals (e.g. company/team name).
+        assert_eq!(
+            clean_ui_speaker_name("Niko Lind (Design)"),
+            Some("Niko Lind (Design)".into())
+        );
+        assert!(has_self_tag("Ana Silva (You)"));
+        assert!(has_self_tag("Ana Silva (Você) [Host]"));
+        assert!(!has_self_tag("Ana Silva (Host)"));
+        assert!(!has_self_tag("Ana Silva (Design)"));
+        for rejected in [
+            "",
+            "   ",
+            "12345",
+            "iPhone",
+            "iPhone 15",
+            "Guest",
+            "Guest 2",
+            "Convidado",
+            "User",
+            "Conference Room",
+            "Unknown",
+            &"a".repeat(UI_NAME_MAX_CHARS + 1),
+        ] {
+            assert_eq!(clean_ui_speaker_name(rejected), None, "{rejected:?}");
+        }
     }
 }

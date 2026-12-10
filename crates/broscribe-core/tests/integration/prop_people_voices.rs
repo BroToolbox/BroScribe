@@ -291,6 +291,7 @@ proptest! {
                     centroid: None,
                     person_id: Some(pid.clone()),
                     assignment: Assignment::Confirmed,
+                    auto_source: None,
                     score: None,
                     suggestion: None,
                     live_suggestion_lines: None,

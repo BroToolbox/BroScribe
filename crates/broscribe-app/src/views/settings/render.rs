@@ -226,6 +226,8 @@ impl SettingsView {
                 .child(self.render_theme_choice(cx))
                 .child(self.render_reading_size(false, cx))
                 .child(self.render_live_identity(cx))
+                .child(self.render_speaker_activity(cx))
+                .child(self.render_visual_fallback(cx))
                 .child(
                     Button::new("open-updates")
                         .self_start()
@@ -327,6 +329,198 @@ impl SettingsView {
             control,
             cx,
         ).children(self.setting_notice("live-identity", cx))
+    }
+
+    /// `[readers] speaker_activity` (`auto` | `suggest` | `off`).
+    fn render_speaker_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use broscribe_core::config::UiSpeakerNaming;
+        let current = self.state.read(cx).config().readers.speaker_activity_mode();
+        let saving = self.saving.contains("speaker-activity");
+        let mut group = ChoiceGroup::new(
+            kit::choice_row(),
+            "settings-speaker-activity",
+            "Name speakers from meeting app",
+        );
+        for (ix, (choice, label)) in [
+            (UiSpeakerNaming::Auto, "Automatic"),
+            (UiSpeakerNaming::Suggest, "Suggest only"),
+            (UiSpeakerNaming::Off, "Off"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            group = group.option(kit::radio_option(
+                ("speaker-activity", ix),
+                label,
+                choice == current,
+                !saving,
+                cx,
+                move |this, _, cx| this.set_speaker_activity(choice, cx),
+            ));
+        }
+        kit::field_heading(
+            "settings-speaker-activity-title",
+            "Name speakers from meeting app",
+            Some((
+                "settings-speaker-activity-note".into(),
+                "Uses who is shown speaking in Zoom, Meet, Teams or Slack when live captions are off. Confirmed names and rejections always win.".into(),
+            )),
+            |_| group,
+            cx,
+        )
+        .children(self.setting_notice("speaker-activity", cx))
+    }
+
+    /// `[readers] visual_fallback` (`true` | `false`).
+    fn render_visual_fallback(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self
+            .state
+            .read(cx)
+            .config()
+            .readers
+            .visual_fallback_enabled();
+        let host = broscribe_platform_native::NativePlatform::host_platform();
+        let note = match host {
+            broscribe_platform::HostPlatform::MacOs => {
+                "When Screen Recording is already granted and a meeting app does not expose speaking cues over Accessibility, BroScribe inspects tile badges and nameplates in memory only (never prompts or writes images to disk)."
+            }
+            broscribe_platform::HostPlatform::Windows => {
+                "When a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges and runs local Windows OCR in memory only (never prompts or writes images to disk)."
+            }
+            broscribe_platform::HostPlatform::Linux => {
+                "On X11, when a meeting app does not expose speaking cues or tile names over Accessibility, BroScribe inspects tile badges in memory and uses the optional local OCR model for unnamed tiles (Wayland uses Accessibility only; never writes images to disk)."
+            }
+        };
+        let control = Switch::new("visual-fallback")
+            .when(self.use_vertical_fields(cx), |switch| switch.large())
+            .checked(on)
+            .disabled(self.saving.contains("visual-fallback"))
+            .on_change(cx.listener(|this, checked, _, cx| this.set_visual_fallback(*checked, cx)));
+        switch_setting(
+            "settings-visual-fallback-title",
+            "settings-visual-fallback-state",
+            "Visual speaker fallback",
+            ("settings-visual-fallback-note", note),
+            on,
+            control,
+            cx,
+        )
+        .children(self.setting_notice("visual-fallback", cx))
+        .when(host == broscribe_platform::HostPlatform::Linux, |el| {
+            el.child(self.render_linux_ocr_install(cx))
+        })
+    }
+
+    /// Optional local OCR model install status & action on Linux.
+    fn render_linux_ocr_install(&self, cx: &mut Context<Self>) -> Div {
+        use broscribe_platform::visual::{LINUX_OCR_MODEL_BYTES, LINUX_OCR_MODEL_ID};
+        let row = self
+            .models
+            .list
+            .rows
+            .iter()
+            .find(|r| r.id == LINUX_OCR_MODEL_ID);
+        let installed = row.is_some_and(ModelRow::installed);
+        let size = row.map_or(LINUX_OCR_MODEL_BYTES, |r| r.bytes);
+        let pull = self.models.pulls.get(LINUX_OCR_MODEL_ID);
+        let mut box_el = div().flex().flex_col().gap_1().pt_1();
+        match pull {
+            Some(PullState::Running(pct)) => {
+                let label = match pct {
+                    Some(p) => format!(
+                        "Downloading Linux tile OCR model… {}",
+                        crate::ui::format::percent(*p)
+                    ),
+                    None => "Downloading Linux tile OCR model…".into(),
+                };
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Pending,
+                            label,
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-cancel")
+                                .label("Cancel")
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_pull(LINUX_OCR_MODEL_ID, cx);
+                                })),
+                        ),
+                );
+            }
+            Some(PullState::Cancelling) => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Pending,
+                    "Cancelling OCR download…",
+                    cx,
+                ));
+            }
+            _ if installed => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Done,
+                    "Linux tile OCR model installed",
+                    cx,
+                ));
+            }
+            _ if !broscribe_platform_native::NativePlatform::window_titles_available() => {
+                box_el = box_el.child(kit::status_line(
+                    "settings-linux-ocr-status",
+                    kit::StatusKind::Attention,
+                    "Tile OCR is unavailable on Wayland or headless sessions (Accessibility only).",
+                    cx,
+                ));
+            }
+            _ => {
+                let bytes = crate::ui::format::bytes(size);
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(kit::status_line(
+                            "settings-linux-ocr-status",
+                            kit::StatusKind::Attention,
+                            format!(
+                                "Optional tile OCR model not installed ({bytes}, CC-BY-SA-4.0)"
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            Button::new("settings-linux-ocr-download")
+                                .label("Download OCR model")
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pull_model(
+                                        LINUX_OCR_MODEL_ID.into(),
+                                        false,
+                                        None,
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+                if let Some(PullState::Failed(err)) = pull {
+                    box_el = box_el.child(kit::status_line(
+                        "settings-linux-ocr-error",
+                        kit::StatusKind::Failed,
+                        err.clone(),
+                        cx,
+                    ));
+                }
+            }
+        }
+        box_el
     }
 
     fn mic_choices(&self, label: SharedString, cx: &Context<Self>) -> crate::ui::select::Picker {
@@ -2447,7 +2641,9 @@ impl SettingsView {
                 .child(group(cx)
                     .child(heading("settings-while-recording", "While recording"))
                     .child(self.render_consent_reminder(cx))
-                    .child(self.render_live_identity(cx)))
+                    .child(self.render_live_identity(cx))
+                .child(self.render_speaker_activity(cx))
+                .child(self.render_visual_fallback(cx)))
                 .child(group(cx).child(self.render_system_checks(cx))),
             SettingsPage::Transcription => content.children(TranscriptionCard::ORDER.map(|card| {
                 let card_group = group(cx);

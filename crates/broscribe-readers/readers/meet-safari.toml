@@ -5,6 +5,7 @@ bundle_ids = ["com.apple.Safari"]
 verified = false
 structural_verified = false
 manual_accessibility = false
+visual_fallback = true
 
 [self_labels]
 en = ["You", "Me"]
@@ -35,6 +36,13 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+[tiles]
+items = 'AXWebArea AXGroup[identifier^="tile-"]'
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
 
 # Call state (plan H): as meet-chrome; candidates to verify in a synthetic call.
 [call]

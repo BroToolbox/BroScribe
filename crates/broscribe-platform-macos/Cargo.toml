@@ -119,6 +119,7 @@ objc2-core-media = { workspace = true, features = [
 # Library watcher: FSEvents on a private dispatch queue.
 objc2-core-foundation = { workspace = true, features = [
     "CFArray",
+    "CFCGTypes",
     "CFString",
     "CFDate",
     "CFDictionary",
@@ -135,7 +136,13 @@ security-framework.workspace = true
 # Meeting detection: Core Audio process objects (mic usage) and the
 # CoreGraphics window list (owners; titles only with Screen Recording).
 objc2-core-audio = { workspace = true, features = ["AudioHardware", "HostTime", "objc2", "objc2-foundation", "objc2-core-audio-types"] }
-objc2-core-graphics = { workspace = true, features = ["CGWindow"] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+    "CGWindow",
+] }
 # Meeting-app readers: AXUIElement snapshots and AXObserver notifications.
 objc2-application-services = { workspace = true, features = [
     "AXError",

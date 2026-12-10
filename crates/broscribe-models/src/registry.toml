@@ -660,3 +660,33 @@ url = "https://huggingface.co/minishlab/blink-multilingual-64M-int8/resolve/de97
 sha256 = "07b3e49b8367ff035905f8aafeddbcdaad03199e56611158ba1fc68f619f5387"
 bytes = 84
 archive = false
+
+# Pure-Rust local OCR models for Linux meeting-tile nameplates (design §9).
+# Trained on HierText (CC-BY-SA-4.0) and synthetic data; downloaded only when
+# the user installs Linux visual OCR from Setup, Settings or `models pull`.
+[[model]]
+id = "ocrs-latin"
+display_name = "Ocrs Tile OCR (Linux)"
+roles = ["ocr"]
+runtime = "ocrs"
+platforms = ["linux"]
+languages = ["*"]
+license = "CC-BY-SA-4.0"
+license_verified = true
+accepts_hotwords = false
+
+[model.params]
+detection = "text-detection-ssfbcj81.onnx"
+recognition = "text-rec-checkpoint-s52qdbqt.onnx"
+
+[[model.files]]
+url = "https://huggingface.co/robertknight/ocrs/resolve/df0edd170279ab971b53e094c627255a87e1a503/text-detection-ssfbcj81.onnx"
+sha256 = "c15df092060abe9417929b04eaf552b98946e15144036b3c83b09a3bf4d5d5a7"
+bytes = 2518158
+archive = false
+
+[[model.files]]
+url = "https://huggingface.co/robertknight/ocrs/resolve/df0edd170279ab971b53e094c627255a87e1a503/text-rec-checkpoint-s52qdbqt.onnx"
+sha256 = "3774cdfe8ba082a17c181d5ab0698f3ff2fd0def07cd2b9134faec9b1a191919"
+bytes = 9713787
+archive = false

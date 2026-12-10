@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 const BUILTIN: &str = include_str!("registry.toml");
 pub const USER_REGISTRY_FILE: &str = "models.toml";
+/// Runtime name for pure-Rust `ocrs` ONNX OCR models.
+pub const OCRS_RUNTIME: &str = "ocrs";
 
 /// Checks that `id` is usable as a model folder name: a single path
 /// component of ASCII `[a-z0-9._-]`, not `.` or `..`. Model IDs name folders
@@ -44,6 +46,7 @@ pub enum Role {
     Aec,
     Llm,
     TextEmbedding,
+    Ocr,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -363,6 +366,7 @@ fn role_runtimes(role: Role) -> &'static [&'static str] {
             &[crate::sherpa::RUNTIME]
         }
         Role::TextEmbedding => &[crate::text_embedding::MODEL2VEC_RUNTIME],
+        Role::Ocr => &[OCRS_RUNTIME],
         Role::Joint | Role::Aec | Role::Llm => &[],
     }
 }

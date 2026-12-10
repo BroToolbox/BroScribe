@@ -88,6 +88,7 @@ fn make_speaker(num: u32, talk_s: f64, axis: usize, suggestion: Option<PersonId>
         centroid: Some(Centroid::new(TEST_MODEL, &unit_vec(8, axis), 2)),
         person_id: None,
         assignment: Assignment::None,
+        auto_source: None,
         score: None,
         suggestion: suggestion.map(|person_id| Suggestion {
             person_id,

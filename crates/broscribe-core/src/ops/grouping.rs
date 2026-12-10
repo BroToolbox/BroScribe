@@ -90,7 +90,10 @@ pub fn caption_proven(lib: &Library, meeting: &Meeting) -> Result<BTreeMap<Speak
             prints.insert(person.clone(), lib.load_voiceprints(person)?);
         }
         if prints[person].embeddings.iter().any(|e| {
-            e.source.kind == VoiceprintKind::Captions && sample_of_speaker(e, meeting, s.id, None)
+            matches!(
+                e.source.kind,
+                VoiceprintKind::Captions | VoiceprintKind::UiActivity
+            ) && sample_of_speaker(e, meeting, s.id, None)
         }) {
             out.insert(s.id, person.clone());
         }

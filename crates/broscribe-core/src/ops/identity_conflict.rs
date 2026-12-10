@@ -309,7 +309,10 @@ impl UserSpeakerEvidence {
         for speaker in speakers {
             if matches!(
                 kind,
-                VoiceprintKind::Auto | VoiceprintKind::Captions | VoiceprintKind::LiveConfirmation
+                VoiceprintKind::Auto
+                    | VoiceprintKind::Captions
+                    | VoiceprintKind::UiActivity
+                    | VoiceprintKind::LiveConfirmation
             ) && speaker.assignment != crate::schema::Assignment::Confirmed
                 && self.conflict(meeting, speaker.id, Some(person)).is_some()
             {

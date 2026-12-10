@@ -1,11 +1,16 @@
-//! `readers dump`: the redacted accessibility structure of a running meeting
-//! app, for writing reader rules. Only structure, AX roles and hashed
-//! identifiers are printed; names, captions and titles never are.
+//! `readers dump` and `readers probe`: diagnostic tools for meeting-app
+//! readers. `dump` prints only redacted accessibility structure (never text);
+//! `probe` samples a live call in memory to report speaking/active transitions
+//! and sample timing without writing meeting data to disk.
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use broscribe_core::{Error, Result};
-use broscribe_platform::{AppUiReader, MicUsageMonitor, WindowInspector};
+use broscribe_platform::{AppUiReader, MicUsageMonitor, VisualTileReader, WindowInspector};
 use broscribe_platform_native::NativePlatform;
+use broscribe_readers::probe::{ProbeOptions, ProbeReport, run_probe_cancellable};
 use clap::{ArgGroup, Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -17,6 +22,42 @@ pub(crate) enum ReadersCmd {
     /// the Accessibility permission; never requests it. Chromium browsers
     /// expose their page structure only while accessibility is enabled.
     Dump(DumpArgs),
+    /// Sample a running meeting app's reader live and print participant /
+    /// speaking transitions and timing metrics. Restores any AX switches it
+    /// enables and writes nothing to disk.
+    Probe(ProbeArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("target").required(true).args(["app", "pid"])))]
+pub(crate) struct ProbeArgs {
+    /// macOS bundle id, Linux application id / binary name or Windows
+    /// executable file name of a running app (e.g. us.zoom.xos).
+    #[arg(long)]
+    pub app: Option<String>,
+    /// Process ID to probe instead of `--app`.
+    #[arg(long)]
+    pub pid: Option<u32>,
+    /// Built-in reader rule id (e.g. `zoom`, `teams`, `meet-chrome`). Required
+    /// when passing `--pid` without `--app`.
+    #[arg(long)]
+    pub rule: Option<String>,
+    /// How many seconds to sample (default 10, max 300).
+    #[arg(long, default_value_t = 10.0)]
+    pub seconds: f64,
+    /// Polling interval in milliseconds (default 250, min 100).
+    #[arg(long, default_value_t = 250)]
+    pub interval_ms: u64,
+    /// Allow non-prompting visual/OCR tile fallback when Screen Recording is
+    /// already granted and the rule supports it (explicitly overrides
+    /// `[readers] visual_fallback = false` for this diagnostic run).
+    #[arg(long)]
+    pub visual: bool,
+    /// Temporarily turn on the rule's AX switches (AXManualAccessibility /
+    /// AXEnhancedUserInterface) for the probe and restore them on exit. Use
+    /// only when no BroScribe recording is reading the same app.
+    #[arg(long)]
+    pub enable_ax: bool,
 }
 
 #[derive(Debug, Args)]
@@ -63,7 +104,108 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: ReadersCmd) -> Result<()> {
                 ),
             })
         }
+        ReadersCmd::Probe(args) => {
+            let reader = NativePlatform::app_ui_reader();
+            let visual = NativePlatform::visual_tile_reader_for(ctx.data_dir());
+            let monitor = NativePlatform::mic_usage_monitor();
+            let inspector = NativePlatform::window_inspector();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            super::enrich::watch_interrupts(
+                Arc::clone(&cancelled),
+                "stopping probe and restoring any enabled accessibility switches",
+                ctx.background_notes(),
+            );
+            let report = probe(
+                reader.as_ref(),
+                visual.as_ref(),
+                monitor.as_ref(),
+                inspector.as_ref(),
+                &args,
+                Some(&cancelled),
+            )?;
+            let value = serde_json::to_value(&report)
+                .map_err(|e| Error::Internal(format!("serializing probe report: {e}")))?;
+            ctx.emit(value, |out| {
+                for tr in &report.transitions {
+                    writeln!(out, "t={:6.2}  {}", tr.elapsed_s, tr.summary)?;
+                }
+                writeln!(
+                    out,
+                    "rule={} pid={} samples={} failed={} truncated={} mean={:.1}ms slowest={:.1}ms visual={}({}) silent_warning={}",
+                    report.rule_id,
+                    report.pid,
+                    report.samples,
+                    report.failed_samples,
+                    report.truncated_samples,
+                    report.mean_ms,
+                    report.slowest_ms,
+                    if report.visual_permitted { "permitted" } else { "off" },
+                    report.visual_samples,
+                    report.silent_selector_warning,
+                )
+            })
+        }
     }
+}
+
+fn probe(
+    reader: &dyn AppUiReader,
+    visual: &dyn VisualTileReader,
+    monitor: &dyn MicUsageMonitor,
+    inspector: &dyn WindowInspector,
+    args: &ProbeArgs,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProbeReport> {
+    if !args.seconds.is_finite() || args.seconds <= 0.0 || args.seconds > 300.0 {
+        return Err(Error::InvalidInput(
+            "--seconds must be between 0 and 300".into(),
+        ));
+    }
+    if args.interval_ms < 100 {
+        return Err(Error::InvalidInput(
+            "--interval-ms must be at least 100".into(),
+        ));
+    }
+    let pid = match (args.pid, args.app.as_deref()) {
+        (Some(pid), _) => pid,
+        (None, Some(app)) => {
+            let users = monitor.mic_users().unwrap_or_default();
+            let windows = inspector.windows().unwrap_or_default();
+            broscribe_readers::dump::find_pid(app, &users, &windows).ok_or_else(|| {
+                Error::NotFound(format!(
+                    "no running process for {app:?}; pass --pid to choose one"
+                ))
+            })?
+        }
+        (None, None) => return Err(Error::InvalidInput("pass --app or --pid".into())),
+    };
+    let rules = broscribe_readers::builtin_rules()?;
+    let rule = if let Some(rule_id) = args.rule.as_deref() {
+        rules
+            .into_iter()
+            .find(|r| r.id.eq_ignore_ascii_case(rule_id))
+            .ok_or_else(|| Error::NotFound(format!("unknown reader rule {rule_id:?}")))?
+    } else if let Some(app) = args.app.as_deref() {
+        broscribe_readers::rules::reader_for_app(&rules, app)
+            .cloned()
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "no built-in reader rule matches {app:?}; pass --rule to choose one"
+                ))
+            })?
+    } else {
+        return Err(Error::InvalidInput(
+            "pass --rule when probing by --pid without --app".into(),
+        ));
+    };
+    let options = ProbeOptions {
+        pid,
+        duration: Duration::from_secs_f64(args.seconds),
+        interval: Duration::from_millis(args.interval_ms),
+        visual: args.visual,
+        enable_ax_switches: args.enable_ax,
+    };
+    run_probe_cancellable(reader, visual, rule, &options, cancel, |_| {})
 }
 
 /// The JSON report and, without `--output`, the redacted dump to print.
@@ -221,5 +363,51 @@ mod tests {
             dump(&denied, &monitor, &NoWindows, &args),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn readers_probe_runs_with_rule_and_reports_timing() {
+        let reader = FakeAppUiReader::default();
+        reader.set_tree(
+            77,
+            AxTree {
+                root: AxNode {
+                    children: vec![AxNode {
+                        value: Some("Talking: Ana Silva".into()),
+                        ..AxNode::new("AXStaticText")
+                    }],
+                    ..AxNode::new("AXApplication")
+                },
+                incomplete: Default::default(),
+            },
+        );
+        let visual = broscribe_platform::NoVisualTileReader;
+        let args = ProbeArgs {
+            app: None,
+            pid: Some(77),
+            rule: Some("zoom".into()),
+            seconds: 0.01,
+            interval_ms: 100,
+            visual: false,
+            enable_ax: false,
+        };
+        let report = probe(
+            &reader,
+            &visual,
+            &FakeMicUsageMonitor::default(),
+            &NoWindows,
+            &args,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.rule_id, "zoom");
+        assert_eq!(report.pid, 77);
+        assert!(report.samples >= 1);
+        assert!(
+            report
+                .transitions
+                .iter()
+                .any(|t| t.speaking.contains(&"Ana Silva".to_owned()))
+        );
     }
 }

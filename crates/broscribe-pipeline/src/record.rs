@@ -335,6 +335,7 @@ pub(crate) fn analyze_tracks_with(
             if is_me {
                 speaker.person_id.clone_from(&me.person);
                 speaker.assignment = Assignment::Auto;
+                speaker.auto_source = Some(schema::AutoNameSource::Microphone);
                 speaker.score = score.me_score;
             }
             speakers.push(speaker);
@@ -1248,8 +1249,17 @@ fn publish_pass(
         &meeting,
         setup,
     )?;
-    // Caption samples come from the agreed clean speech, embedded here,
-    // outside the library lock, from the tracks the recording stores.
+    let known_people_for_activity = env.lib.list_people()?;
+    let self_names = self_names_for(&known_people_for_activity, &roster);
+    let activity_mode = env.config.readers.speaker_activity_mode();
+    let activity_names = if activity_mode == broscribe_core::config::UiSpeakerNaming::Off {
+        Vec::new()
+    } else {
+        reader_activity_evidence_bytes(evidence.captions.as_deref(), &meeting, setup, &self_names)?
+    };
+    // Caption and UI-activity samples come from the agreed clean speech,
+    // embedded here, outside the library lock, from the tracks the recording
+    // stores.
     let caption_embeddings = crate::caption_replay::embed_caption_ranges(
         &meeting,
         &caption_names,
@@ -1262,6 +1272,22 @@ fn publish_pass(
             })
         },
     )?;
+    let activity_embeddings = if activity_mode == broscribe_core::config::UiSpeakerNaming::Auto {
+        crate::caption_replay::embed_activity_ranges(
+            &meeting,
+            &activity_names,
+            models.embedder.as_ref(),
+            |track| {
+                Ok(match track {
+                    "mic" => Some((std::borrow::Cow::Borrowed(mic.as_slice()), 0.0)),
+                    "system" => Some((std::borrow::Cow::Borrowed(system.as_slice()), 0.0)),
+                    _ => None,
+                })
+            },
+        )?
+    } else {
+        broscribe_readers::alignment::RangeEmbeddings::new(models.embedder.model_id())
+    };
     drop((mic, system));
     let known_people = env.lib.list_people()?;
     let removed: Vec<_> = manifest
@@ -1481,9 +1507,10 @@ fn publish_pass(
             }
         }
         let mut index = Index::open(tx.root())?;
+        let people_now = tx.library().list_people()?;
         let caption_names = crate::caption_replay::drop_forgotten(
             tx.library(),
-            &tx.library().list_people()?,
+            &people_now,
             &meeting,
             &roster,
             &caption_names,
@@ -1496,6 +1523,23 @@ fn publish_pass(
             &roster,
             &caption_names,
             &caption_embeddings,
+        )?;
+        let activity_names = crate::caption_replay::drop_forgotten_activity(
+            tx.library(),
+            &tx.library().list_people()?,
+            &meeting,
+            &roster,
+            &activity_names,
+        )?;
+        apply_activity_names(
+            tx,
+            &mut index,
+            &mut meeting,
+            None,
+            &roster,
+            &activity_names,
+            &activity_embeddings,
+            activity_mode,
         )?;
         ops::guard_automatic_names(&mut meeting);
         // The final pass groups over-split voices once names are known
@@ -1777,7 +1821,7 @@ fn carry_review(
 /// Carries the user's review from the meeting an earlier pass published,
 /// and the participants its captions linked (so a rename or forget since
 /// that pass is honoured). Returns the (earlier, new) speaker pairs it matched.
-fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerId, SpeakerId)> {
+pub(crate) fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerId, SpeakerId)> {
     let mut carried = Vec::new();
     // A calendar title is recomputed from the currently authorized snapshot.
     // Only independent metadata can survive a revoked provisional prior.
@@ -1854,34 +1898,31 @@ fn preserve_review(old: &Meeting, new: &mut Meeting) -> Vec<(SpeakerId, SpeakerI
 
 fn carry_caption_participants(old: &Meeting, new: &mut Meeting) {
     use broscribe_readers::captions::folded_name;
-    let has_captions = |p: &schema::Participant| p.evidence.iter().any(|e| e == "captions");
-    for prior in old.participants.iter().filter(|p| has_captions(p)) {
-        let Some(name) = prior.name.as_deref().map(folded_name) else {
-            continue;
-        };
-        let same_name =
-            |p: &schema::Participant| p.name.as_deref().is_some_and(|n| folded_name(n) == name);
-        if new
-            .participants
-            .iter()
-            .any(|p| has_captions(p) && same_name(p))
-        {
-            continue;
-        }
-        // A forgotten link (no person) stays separate: it must not mark an
-        // unlinked roster entry of the same name.
-        let linked = new
-            .participants
-            .iter_mut()
-            .find(|p| prior.person_id.is_some() && p.person_id == prior.person_id && same_name(p));
-        match linked {
-            Some(p) => p.evidence.push("captions".into()),
-            None => new.participants.push(schema::Participant {
-                name: prior.name.clone(),
-                person_id: prior.person_id.clone(),
-                evidence: vec!["captions".into()],
-                ..schema::Participant::default()
-            }),
+    for tag in ["captions", "ui_activity"] {
+        let has_tag = |p: &schema::Participant| p.evidence.iter().any(|e| e == tag);
+        for prior in old.participants.iter().filter(|p| has_tag(p)) {
+            let Some(name) = prior.name.as_deref().map(folded_name) else {
+                continue;
+            };
+            let same_name =
+                |p: &schema::Participant| p.name.as_deref().is_some_and(|n| folded_name(n) == name);
+            if new.participants.iter().any(|p| has_tag(p) && same_name(p)) {
+                continue;
+            }
+            // A forgotten link (no person) stays separate: it must not mark an
+            // unlinked roster entry of the same name.
+            let linked = new.participants.iter_mut().find(|p| {
+                prior.person_id.is_some() && p.person_id == prior.person_id && same_name(p)
+            });
+            match linked {
+                Some(p) => p.evidence.push(tag.into()),
+                None => new.participants.push(schema::Participant {
+                    name: prior.name.clone(),
+                    person_id: prior.person_id.clone(),
+                    evidence: vec![tag.into()],
+                    ..schema::Participant::default()
+                }),
+            }
         }
     }
 }
@@ -1976,6 +2017,332 @@ pub(crate) fn evidence_names(
         _ => ReaderSetup::Speakerphone,
     };
     Ok((roster, aligner.names(&spans, setup)))
+}
+
+/// Self display names and aliases gathered from People and the session roster,
+/// for behavioural and label-based self exclusion during UI activity alignment.
+pub(crate) fn self_names_for(
+    people: &[schema::Person],
+    roster: &[broscribe_readers::RosterMember],
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for person in people.iter().filter(|p| p.is_self) {
+        names.push(person.name.clone());
+        names.extend(person.aliases.iter().cloned());
+    }
+    for member in roster.iter().filter(|m| m.is_self) {
+        names.push(member.name.clone());
+    }
+    names
+}
+
+/// Aligns saved UI speaking-activity and legacy active-speaker events in
+/// `dir/captions.jsonl` against `meeting`'s diarized speaker turns.
+#[allow(dead_code)]
+pub(crate) fn reader_activity_evidence(
+    dir: &std::path::Path,
+    meeting: &Meeting,
+    setup: Setup,
+    self_names: &[String],
+) -> Result<Vec<broscribe_readers::ActivityNaming>> {
+    let captions = dir.join("captions.jsonl");
+    if !captions.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = std::fs::read(&captions).map_err(|e| Error::io_at(&captions, e))?;
+    reader_activity_evidence_bytes(Some(&bytes), meeting, setup, self_names)
+}
+
+/// Aligns verified `captions.jsonl` bytes (speaker-activity and legacy
+/// active-speaker events) against `meeting`'s diarized speaker turns.
+pub(crate) fn reader_activity_evidence_bytes(
+    captions: Option<&[u8]>,
+    meeting: &Meeting,
+    setup: Setup,
+    self_names: &[String],
+) -> Result<Vec<broscribe_readers::ActivityNaming>> {
+    use broscribe_readers::{
+        ActivityAligner, ReaderEvent, SpeakerTurn,
+        alignment::{Setup as ReaderSetup, Track as ReaderTrack},
+    };
+    let Some(captions) = captions else {
+        return Ok(Vec::new());
+    };
+    let mut aligner = ActivityAligner::default();
+    let mut saw_activity = false;
+    let mut legacy_active = Vec::new();
+    use std::io::BufRead;
+    for line in captions.lines() {
+        let line = line.map_err(|e| Error::Schema(format!("captions: {e}")))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<ReaderEvent>(&line) else {
+            continue;
+        };
+        match event {
+            ReaderEvent::SpeakerActivity(activity) if activity.start_s <= meeting.duration_s => {
+                saw_activity = true;
+                aligner.ingest(activity);
+            }
+            ReaderEvent::ActiveSpeaker(active) if active.observed_s <= meeting.duration_s => {
+                legacy_active.push(active);
+            }
+            _ => {}
+        }
+    }
+    // Use legacy `ActiveSpeaker` events only for older journals that lack
+    // `SpeakerActivity` intervals; otherwise a multi-speaker banner such as
+    // "Ana, Marco" would be counted alongside the split per-speaker intervals.
+    if !saw_activity {
+        for active in &legacy_active {
+            aligner.ingest_legacy_active(active);
+        }
+    }
+    if aligner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turns: Vec<SpeakerTurn> = meeting
+        .segments
+        .iter()
+        .filter_map(|s| {
+            s.speaker.map(|speaker_id| SpeakerTurn {
+                speaker_id,
+                track: if s.track == "mic" {
+                    ReaderTrack::Mic
+                } else {
+                    ReaderTrack::System
+                },
+                start_s: s.start,
+                end_s: s.end,
+            })
+        })
+        .collect();
+    let setup = match setup {
+        Setup::Headphones | Setup::BluetoothCall => ReaderSetup::Headphones,
+        Setup::HybridRoom => ReaderSetup::HybridRoom,
+        Setup::InPerson => ReaderSetup::InPerson,
+        _ => ReaderSetup::Speakerphone,
+    };
+    Ok(aligner.align(&turns, setup, self_names).namings)
+}
+
+/// The meeting's own participant linked by an earlier UI-activity naming.
+pub(crate) fn activity_participant<'a>(
+    meeting: &'a Meeting,
+    naming: &broscribe_readers::ActivityNaming,
+) -> Option<&'a schema::Participant> {
+    use broscribe_readers::captions::folded_name;
+    let name = folded_name(&naming.name);
+    meeting.participants.iter().find(|p| {
+        p.evidence.iter().any(|e| e == "ui_activity")
+            && p.name.as_deref().is_some_and(|n| folded_name(n) == name)
+    })
+}
+
+fn link_activity_participant(
+    meeting: &mut Meeting,
+    person: &schema::Person,
+    naming: &broscribe_readers::ActivityNaming,
+) {
+    use broscribe_readers::captions::{folded_name, normalize_name};
+    if activity_participant(meeting, naming).is_some() {
+        return;
+    }
+    let name = folded_name(&naming.name);
+    let same = meeting.participants.iter_mut().find(|p| {
+        p.person_id.as_ref() == Some(&person.id)
+            && p.name.as_deref().is_some_and(|n| folded_name(n) == name)
+    });
+    match same {
+        Some(p) => p.evidence.push("ui_activity".into()),
+        None => meeting.participants.push(schema::Participant {
+            name: Some(normalize_name(&naming.name)),
+            person_id: Some(person.id.clone()),
+            evidence: vec!["ui_activity".into()],
+            ..schema::Participant::default()
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_activity_names(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    index: &mut Index,
+    meeting: &mut Meeting,
+    view: Option<&Meeting>,
+    roster: &[broscribe_readers::RosterMember],
+    names: &[broscribe_readers::ActivityNaming],
+    embeddings: &broscribe_readers::alignment::RangeEmbeddings,
+    mode: broscribe_core::config::UiSpeakerNaming,
+) -> Result<()> {
+    if names.is_empty() || mode == broscribe_core::config::UiSpeakerNaming::Off {
+        return Ok(());
+    }
+    let mut people = tx.library().list_people()?;
+    let mut writes = CaptionWrites::default();
+    plan_activity_names(
+        tx.library(),
+        &mut people,
+        meeting,
+        view,
+        roster,
+        names,
+        embeddings,
+        mode,
+        &mut writes,
+    )?;
+    write_caption_names(tx, index, &people, &writes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_activity_names(
+    lib: &broscribe_core::Library,
+    people: &mut Vec<schema::Person>,
+    meeting: &mut Meeting,
+    view: Option<&Meeting>,
+    roster: &[broscribe_readers::RosterMember],
+    names: &[broscribe_readers::ActivityNaming],
+    embeddings: &broscribe_readers::alignment::RangeEmbeddings,
+    mode: broscribe_core::config::UiSpeakerNaming,
+    writes: &mut CaptionWrites,
+) -> Result<()> {
+    use broscribe_core::config::UiSpeakerNaming;
+    use broscribe_readers::activity;
+    if names.is_empty() || mode == UiSpeakerNaming::Off {
+        return Ok(());
+    }
+    let user = ops::UserSpeakerEvidence::of(meeting);
+    let folded_user = view.map(ops::UserSpeakerEvidence::of);
+    for naming in names {
+        let Some(existing_speaker) = meeting.speaker(naming.speaker_id) else {
+            continue;
+        };
+        // Sole-visible presence is strictly suggestion-only even in Auto mode:
+        // it never creates People records or weak voiceprints.
+        let effective_mode = match naming.source {
+            broscribe_readers::ActivitySource::SoleVisiblePresence => UiSpeakerNaming::Suggest,
+            _ => mode,
+        };
+        // Never overwrite an already-confirmed or auto-named speaker (voice,
+        // captions, microphone, or earlier activity) or a grouped member; in
+        // Suggest mode also leave existing suggestions untouched.
+        let already_settled = match effective_mode {
+            UiSpeakerNaming::Off => true,
+            UiSpeakerNaming::Auto => matches!(
+                existing_speaker.assignment,
+                Assignment::Confirmed | Assignment::Auto
+            ),
+            UiSpeakerNaming::Suggest => existing_speaker.assignment != Assignment::None,
+        };
+        if already_settled || ops::is_grouped_member(meeting, naming.speaker_id) {
+            continue;
+        }
+        let linked = activity_participant(meeting, naming)
+            .and_then(|p| p.person_id.as_ref())
+            .and_then(|id| people.iter().find(|p| p.id == *id));
+        let matched = linked
+            .or_else(|| {
+                activity::match_person_deterministic(
+                    &naming.name,
+                    people,
+                    roster,
+                    &meeting.participants,
+                )
+            })
+            .cloned();
+        let (person, created) = if let Some(person) = matched {
+            (person, None)
+        } else {
+            // In Suggest mode never pollute People with unconfirmed name-only
+            // records; only suggest existing or calendar-linked people.
+            if effective_mode == UiSpeakerNaming::Suggest {
+                continue;
+            }
+            use broscribe_readers::captions::folded_name;
+            let name = folded_name(&naming.name);
+            if people.iter().any(|p| {
+                folded_name(&p.name) == name || p.aliases.iter().any(|a| folded_name(a) == name)
+            }) {
+                continue;
+            }
+            let mut id = lib.new_person_id();
+            while people.iter().any(|p| p.id == id) {
+                id = lib.new_person_id();
+            }
+            let mut created = activity::new_activity_person(id, &naming.name);
+            created.person.needs_review = created.needs_review;
+            (created.person.clone(), Some(created))
+        };
+        let conflict = user
+            .conflict(meeting, naming.speaker_id, Some(&person.id))
+            .or_else(|| {
+                folded_user.as_ref().zip(view).and_then(|(user, view)| {
+                    user.conflict(view, naming.speaker_id, Some(&person.id))
+                })
+            });
+        if let Some(mut conflict) = conflict {
+            if effective_mode == UiSpeakerNaming::Suggest {
+                // Suggestion-only sources never clear state or raise conflicts.
+                continue;
+            }
+            if created.is_some() {
+                conflict.candidate = None;
+                conflict.unlinked_caption = Some(person.name.clone());
+            }
+            let speaker = meeting
+                .speaker_mut(naming.speaker_id)
+                .expect("checked above");
+            speaker.identity_conflict = Some(conflict);
+            speaker.assignment = Assignment::None;
+            speaker.person_id = None;
+            speaker.auto_source = None;
+            speaker.suggestion = None;
+            speaker.live_suggestion_lines = None;
+            speaker.score = None;
+            continue;
+        }
+        if user.has_live_line(naming.speaker_id)
+            || folded_user
+                .as_ref()
+                .is_some_and(|user| user.has_live_line(naming.speaker_id))
+        {
+            continue;
+        }
+        let (meeting_id, namespace) = (meeting.id.clone(), meeting.speaker_namespace.clone());
+        let Some(speaker) = meeting.speaker_mut(naming.speaker_id) else {
+            continue;
+        };
+        if !activity::apply_activity_naming(speaker, &person, naming, effective_mode) {
+            continue;
+        }
+        if effective_mode == UiSpeakerNaming::Auto {
+            let mut sampled = speaker.clone();
+            if let Some(c) = view
+                .and_then(|v| v.speaker(naming.speaker_id))
+                .and_then(|s| s.centroid.clone())
+            {
+                sampled.centroid = Some(c);
+            }
+            let print = activity::activity_voiceprint(
+                &sampled,
+                &person.id,
+                &meeting_id,
+                &namespace,
+                naming,
+                embeddings,
+            );
+            if let Some(created) = created {
+                meeting.participants.push(created.participant);
+                writes.created.push(created.person.clone());
+                people.push(created.person);
+            } else {
+                link_activity_participant(meeting, &person, naming);
+            }
+            writes.prints.extend(print.map(|p| (person.id.clone(), p)));
+        }
+    }
+    Ok(())
 }
 
 /// The meeting's own participant an earlier caption naming of `naming`'s
@@ -2141,6 +2508,7 @@ pub(crate) fn plan_caption_names(
             // for review when the user's lines conflict with this naming.
             speaker.assignment = Assignment::None;
             speaker.person_id = None;
+            speaker.auto_source = None;
             speaker.suggestion = None;
             speaker.live_suggestion_lines = None;
             speaker.score = None;
@@ -2215,6 +2583,12 @@ pub(crate) fn write_caption_names(
             }
         }
         alignment::promote_captions(&mut prints.embeddings, &model, &between, false)?;
+        broscribe_readers::activity::promote_activity(
+            &mut prints.embeddings,
+            &model,
+            &between,
+            false,
+        )?;
         tx.save_voiceprints(&prints)?;
     }
     Ok(())

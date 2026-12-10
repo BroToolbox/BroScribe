@@ -743,7 +743,9 @@ pub fn load_person_samples(lib: &Library, model: &str) -> Result<PeopleSamples> 
                     auto_meeting.push(
                         matches!(
                             vp.source.kind,
-                            VoiceprintKind::Auto | VoiceprintKind::Captions
+                            VoiceprintKind::Auto
+                                | VoiceprintKind::Captions
+                                | VoiceprintKind::UiActivity
                         )
                         .then(|| vp.source.meeting_id.clone())
                         .flatten(),
@@ -775,11 +777,13 @@ pub fn apply_resolution(speaker: &mut Speaker, res: &Resolution) -> bool {
         (Assignment::Auto, Some(p)) => {
             speaker.person_id = Some(p.clone());
             speaker.assignment = Assignment::Auto;
+            speaker.auto_source = Some(crate::schema::AutoNameSource::Voice);
             speaker.suggestion = None;
         }
         (Assignment::Suggested, Some(p)) => {
             speaker.person_id = None;
             speaker.assignment = Assignment::Suggested;
+            speaker.auto_source = Some(crate::schema::AutoNameSource::Voice);
             speaker.suggestion = Some(Suggestion {
                 person_id: p.clone(),
                 score: res.score.unwrap_or(0.0),
@@ -788,6 +792,7 @@ pub fn apply_resolution(speaker: &mut Speaker, res: &Resolution) -> bool {
         _ => {
             speaker.person_id = None;
             speaker.assignment = Assignment::None;
+            speaker.auto_source = None;
             speaker.suggestion = None;
         }
     }
@@ -1294,7 +1299,9 @@ fn stage_weak_samples_with_base(
                     let conflicts =
                         matches!(
                             print.source.kind,
-                            VoiceprintKind::Auto | VoiceprintKind::Captions
+                            VoiceprintKind::Auto
+                                | VoiceprintKind::Captions
+                                | VoiceprintKind::UiActivity
                         ) && sample_of_speaker(print, meeting, speaker, auto_id.as_ref());
                     if conflicts {
                         staged.conflict_models.insert(print.model.clone());
@@ -1495,6 +1502,7 @@ pub fn name_speaker(
         .ok_or_else(|| speaker_not_found(meeting_id, speaker_id))?;
     s.person_id = Some(pid.clone());
     s.assignment = Assignment::Confirmed;
+    s.auto_source = None;
     s.score = None;
     s.suggestion = None;
     s.live_suggestion_lines = None;
@@ -4234,6 +4242,7 @@ fn forget_records(
                 if anonymise {
                     s.person_id = None;
                     s.assignment = Assignment::None;
+                    s.auto_source = None;
                     s.score = None;
                     s.suggestion = None;
                 }
@@ -4242,6 +4251,7 @@ fn forget_records(
                 s.suggestion = None;
                 if s.assignment == Assignment::Suggested {
                     s.assignment = Assignment::None;
+                    s.auto_source = None;
                     s.score = None;
                 }
             }
@@ -5179,7 +5189,8 @@ fn sample_of_speaker(
         VoiceprintKind::Auto
         | VoiceprintKind::Confirmation
         | VoiceprintKind::LiveConfirmation
-        | VoiceprintKind::Captions => legacy_ranges_of_speaker(&e.source, meeting, speaker),
+        | VoiceprintKind::Captions
+        | VoiceprintKind::UiActivity => legacy_ranges_of_speaker(&e.source, meeting, speaker),
         VoiceprintKind::Hint | VoiceprintKind::Enrollment => false,
     }
 }

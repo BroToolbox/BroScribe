@@ -162,6 +162,7 @@ pub fn reconcile_live_speakers(
                             .map_or_else(schema::now, |old| old.at),
                     });
                     speaker.assignment = Assignment::Confirmed;
+                    speaker.auto_source = None;
                     speaker.person_id = Some(person.clone());
                     speaker.score = None;
                     speaker.suggestion = None;
@@ -230,6 +231,7 @@ fn supporting_decisions(
 
 fn clear_name(speaker: &mut Speaker) {
     speaker.assignment = Assignment::None;
+    speaker.auto_source = None;
     speaker.person_id = None;
     speaker.score = None;
     speaker.suggestion = None;

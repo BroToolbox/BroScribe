@@ -1,11 +1,20 @@
 # Candidate structural anchors only. Owner must verify these in a synthetic call.
+# Covers both the Electron client (`class="voiceParticipants"`, leased
+# `AXManualAccessibility`) and candidate native Rust/GPUI (AccessKit `AXList`/`AXRow`)
+# selectors without Chromium CSS classes (*verify* against live client rollout).
 id = "discord"
 # macOS bundle ids, Linux PipeWire application ids / binary names and Windows
 # executable file names (detect.toml identities), matched case-insensitively.
-bundle_ids = ["com.hnc.Discord", "discord", "com.discordapp.Discord", "discord.exe"]
+bundle_ids = [
+    "com.hnc.Discord", "com.hnc.DiscordPTB", "com.hnc.DiscordCanary",
+    "discord", "discord-ptb", "discord-canary",
+    "com.discordapp.Discord", "com.discordapp.DiscordCanary",
+    "discord.exe", "discordptb.exe", "discordcanary.exe",
+]
 verified = false
 structural_verified = false
-# Electron: AXManualAccessibility is enabled while reading if the app reports it off.
+# Electron needs AXManualAccessibility while reading; native GPUI/AccessKit
+# ignores unsupported switches cleanly without error.
 manual_accessibility = true
 
 [self_labels]
@@ -37,3 +46,18 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+# Candidate voice-participant tiles for both Electron (`voiceParticipants`) and
+# native Rust/GPUI AccessKit (`voice-participants` list rows): verify in a live
+# voice channel / call.
+[tiles]
+items = 'AXGroup[class="voiceParticipants"] > AXGroup'
+extra_items = ['AXList[identifier="voice-participants"] > AXRow']
+speaking = ['AXGroup[class="speaking"]', 'AXGroup[identifier="speaking-indicator"]']
+muted = ['AXGroup[class="muted"]', 'AXGroup[identifier="muted-indicator"]']
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0
+[tiles.fallback_name]
+attribute = "description"

@@ -14,6 +14,7 @@ mod services;
 mod status;
 pub mod uninstall;
 mod update;
+mod visual;
 mod watcher;
 
 pub use about::LinuxAboutReader;
@@ -33,6 +34,7 @@ pub use services::{
 };
 pub use status::LinuxStatusItem;
 pub use update::LinuxUpdatePlatform;
+pub use visual::LinuxVisualTileReader;
 pub use watcher::LinuxLibraryWatcher;
 
 /// Linux keeps a decorated floating window and accounts for the main window

@@ -14,14 +14,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use broscribe_core::config::UiSpeakerNaming;
 use broscribe_core::index::Index;
 use broscribe_core::ledger::Store;
 use broscribe_core::schema::{Meeting, Person, SpeakerGroup};
 use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx, cleanup, ops};
 use broscribe_models::SpeakerEmbedder;
-use broscribe_readers::RosterMember;
 use broscribe_readers::alignment::{self, CaptionNaming, RangeEmbeddings};
 use broscribe_readers::captions::folded_name;
+use broscribe_readers::{ActivityNaming, RosterMember, activity};
 
 use crate::Env;
 use crate::record::CaptionWrites;
@@ -41,6 +42,7 @@ pub(crate) fn realign(
     meeting_id: &MeetingId,
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
+    activity_mode: UiSpeakerNaming,
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
     let participants = meeting.participants.clone();
@@ -56,6 +58,7 @@ pub(crate) fn realign(
         &mut meeting,
         embeddings,
         provisional,
+        activity_mode,
         &mut writes,
     )?;
     crate::record::write_caption_names(tx, index, &people, &writes)?;
@@ -83,6 +86,7 @@ pub(crate) fn realign(
 /// memory and adds the people and samples to store to `writes`
 /// ([`crate::record::write_caption_names`]). `people` is the library's
 /// people, extended with those this plan creates.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_saved_captions(
     lib: &Library,
     dir: &std::path::Path,
@@ -90,6 +94,7 @@ pub(crate) fn plan_saved_captions(
     meeting: &mut Meeting,
     embeddings: &RangeEmbeddings,
     provisional: &[SpeakerGroup],
+    activity_mode: UiSpeakerNaming,
     writes: &mut CaptionWrites,
 ) -> Result<(bool, Option<PathBuf>)> {
     let mut kept = None;
@@ -98,31 +103,92 @@ pub(crate) fn plan_saved_captions(
     };
     let raw = drop_forgotten(lib, people, meeting, &saved.roster, &saved.raw)?;
     let folded = drop_forgotten(lib, people, meeting, &saved.roster, &saved.folded)?;
-    if raw.is_empty() && folded.is_empty() {
-        return Ok((false, None));
-    }
+    let mut any = false;
     let roster = &saved.roster;
-    crate::record::plan_caption_names(
-        lib, people, meeting, None, roster, &raw, embeddings, writes,
-    )?;
-    if !folded.is_empty() {
+    if !raw.is_empty() || !folded.is_empty() {
+        any = true;
         crate::record::plan_caption_names(
-            lib,
-            people,
-            meeting,
-            saved.view.as_ref(),
-            roster,
-            &folded,
-            embeddings,
-            writes,
+            lib, people, meeting, None, roster, &raw, embeddings, writes,
         )?;
+        if !folded.is_empty() {
+            crate::record::plan_caption_names(
+                lib,
+                people,
+                meeting,
+                saved.view.as_ref(),
+                roster,
+                &folded,
+                embeddings,
+                writes,
+            )?;
+        }
     }
-    Ok((true, None))
+    if activity_mode != UiSpeakerNaming::Off {
+        let setup = meeting_setup(meeting);
+        let self_names = crate::record::self_names_for(people, roster);
+        let raw_act = crate::record::reader_activity_evidence_bytes(
+            Some(&saved.captions_bytes),
+            meeting,
+            setup,
+            &self_names,
+        )?;
+        let raw_act = drop_forgotten_activity(lib, people, meeting, roster, &raw_act)?;
+        if !raw_act.is_empty() {
+            any = true;
+            crate::record::plan_activity_names(
+                lib,
+                people,
+                meeting,
+                None,
+                roster,
+                &raw_act,
+                embeddings,
+                activity_mode,
+                writes,
+            )?;
+        }
+        if let Some(view) = saved.view.as_ref() {
+            let folded_act = crate::record::reader_activity_evidence_bytes(
+                Some(&saved.captions_bytes),
+                view,
+                setup,
+                &self_names,
+            )?;
+            let named_act: std::collections::BTreeSet<SpeakerId> =
+                raw_act.iter().map(|n| n.speaker_id).collect();
+            let folded_act: Vec<_> = folded_act
+                .into_iter()
+                .filter(|n| {
+                    provisional.iter().any(|g| {
+                        g.kept == n.speaker_id && !g.speakers().any(|s| named_act.contains(&s))
+                    })
+                })
+                .collect();
+            let folded_act = drop_forgotten_activity(lib, people, meeting, roster, &folded_act)?;
+            if !folded_act.is_empty() {
+                any = true;
+                crate::record::plan_activity_names(
+                    lib,
+                    people,
+                    meeting,
+                    Some(view),
+                    roster,
+                    &folded_act,
+                    embeddings,
+                    activity_mode,
+                    writes,
+                )?;
+            }
+        }
+    }
+    Ok((any, None))
 }
 
 /// The namings of a meeting folder's saved captions.
 struct SavedNamings {
     roster: Vec<RosterMember>,
+    /// Verified `captions.jsonl` bytes (also holds `SpeakerActivity` intervals).
+    captions_bytes: Vec<u8>,
     /// Aligned against the speakers as they are.
     raw: Vec<CaptionNaming>,
     /// The meeting with the `provisional` groups folded, when there are any.
@@ -162,6 +228,7 @@ fn saved_namings(
     if provisional.is_empty() {
         return Ok(Some(SavedNamings {
             roster,
+            captions_bytes: captions,
             raw,
             view: None,
             folded: Vec::new(),
@@ -180,6 +247,7 @@ fn saved_namings(
         .collect();
     Ok(Some(SavedNamings {
         roster,
+        captions_bytes: captions,
         raw,
         view: Some(view),
         folded,
@@ -231,18 +299,66 @@ pub(crate) fn embed_saved_captions(
     let Some(saved) = saved_namings(env.lib, &dir, meeting, provisional, &mut None)? else {
         return Ok(RangeEmbeddings::new(embedder.model_id()));
     };
-    let named = saved
-        .raw
-        .iter()
-        .filter_map(|n| meeting.speaker(n.speaker_id).map(|s| (s, n)))
-        .chain(saved.view.iter().flat_map(|view| {
-            saved
-                .folded
-                .iter()
-                .filter_map(|n| view.speaker(n.speaker_id).map(|s| (s, n)))
-        }));
+    let mut wanted_ranges: BTreeMap<String, Vec<[f32; 2]>> = BTreeMap::new();
+    let mut collect_caption = |s: &broscribe_core::schema::Speaker, n: &CaptionNaming| {
+        wanted_ranges
+            .entry(s.track.clone())
+            .or_default()
+            .extend(alignment::agreed_clean_ranges(s, n));
+    };
+    for n in &saved.raw {
+        if let Some(s) = meeting.speaker(n.speaker_id) {
+            collect_caption(s, n);
+        }
+    }
+    if let Some(view) = saved.view.as_ref() {
+        for n in &saved.folded {
+            if let Some(s) = view.speaker(n.speaker_id) {
+                collect_caption(s, n);
+            }
+        }
+    }
+    if env.config.readers.speaker_activity_mode() == UiSpeakerNaming::Auto {
+        let setup = meeting_setup(meeting);
+        let people = env.lib.list_people()?;
+        let self_names = crate::record::self_names_for(&people, &saved.roster);
+        for n in crate::record::reader_activity_evidence_bytes(
+            Some(&saved.captions_bytes),
+            meeting,
+            setup,
+            &self_names,
+        )? {
+            if n.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
+                continue;
+            }
+            if let Some(s) = meeting.speaker(n.speaker_id) {
+                wanted_ranges
+                    .entry(s.track.clone())
+                    .or_default()
+                    .extend(activity::agreed_clean_ranges(s, &n));
+            }
+        }
+        if let Some(view) = saved.view.as_ref() {
+            for n in crate::record::reader_activity_evidence_bytes(
+                Some(&saved.captions_bytes),
+                view,
+                setup,
+                &self_names,
+            )? {
+                if n.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
+                    continue;
+                }
+                if let Some(s) = view.speaker(n.speaker_id) {
+                    wanted_ranges
+                        .entry(s.track.clone())
+                        .or_default()
+                        .extend(activity::agreed_clean_ranges(s, &n));
+                }
+            }
+        }
+    }
     let sources = crate::audio::meeting_tracks(meeting);
-    embed_named_ranges(named, embedder, |track| {
+    embed_wanted_ranges(wanted_ranges, embedder, |track| {
         // As re-embedding: a single source stands for any track label.
         let source = sources
             .iter()
@@ -266,33 +382,51 @@ pub(crate) fn embed_caption_ranges<'a>(
     embedder: &dyn SpeakerEmbedder,
     track_audio: impl FnMut(&str) -> Result<Option<(Cow<'a, [f32]>, f64)>>,
 ) -> Result<RangeEmbeddings> {
-    embed_named_ranges(
-        names
-            .iter()
-            .filter_map(|n| meeting.speaker(n.speaker_id).map(|s| (s, n))),
-        embedder,
-        track_audio,
-    )
+    let mut wanted: BTreeMap<String, Vec<[f32; 2]>> = BTreeMap::new();
+    for naming in names {
+        if let Some(speaker) = meeting.speaker(naming.speaker_id) {
+            wanted
+                .entry(speaker.track.clone())
+                .or_default()
+                .extend(alignment::agreed_clean_ranges(speaker, naming));
+        }
+    }
+    embed_wanted_ranges(wanted, embedder, track_audio)
 }
 
-/// [`embed_caption_ranges`] of `(speaker, naming)` pairs.
-fn embed_named_ranges<'a, 'm>(
-    named: impl IntoIterator<Item = (&'m broscribe_core::schema::Speaker, &'m CaptionNaming)>,
+/// Embeds the agreed clean ranges of UI-activity namings, outside the library
+/// lock.
+pub(crate) fn embed_activity_ranges<'a>(
+    meeting: &Meeting,
+    names: &[ActivityNaming],
+    embedder: &dyn SpeakerEmbedder,
+    track_audio: impl FnMut(&str) -> Result<Option<(Cow<'a, [f32]>, f64)>>,
+) -> Result<RangeEmbeddings> {
+    let mut wanted: BTreeMap<String, Vec<[f32; 2]>> = BTreeMap::new();
+    for naming in names {
+        if naming.source == broscribe_readers::ActivitySource::SoleVisiblePresence {
+            continue;
+        }
+        if let Some(speaker) = meeting.speaker(naming.speaker_id) {
+            wanted
+                .entry(speaker.track.clone())
+                .or_default()
+                .extend(activity::agreed_clean_ranges(speaker, naming));
+        }
+    }
+    embed_wanted_ranges(wanted, embedder, track_audio)
+}
+
+fn embed_wanted_ranges<'a>(
+    wanted: BTreeMap<String, Vec<[f32; 2]>>,
     embedder: &dyn SpeakerEmbedder,
     mut track_audio: impl FnMut(&str) -> Result<Option<(Cow<'a, [f32]>, f64)>>,
 ) -> Result<RangeEmbeddings> {
-    let mut wanted: BTreeMap<&str, Vec<[f32; 2]>> = BTreeMap::new();
-    for (speaker, naming) in named {
-        wanted
-            .entry(speaker.track.as_str())
-            .or_default()
-            .extend(alignment::agreed_clean_ranges(speaker, naming));
-    }
     let mut out = RangeEmbeddings::new(embedder.model_id());
     for (track, mut ranges) in wanted {
         ranges.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
         ranges.dedup();
-        let Some((samples, offset)) = track_audio(track)? else {
+        let Some((samples, offset)) = track_audio(&track)? else {
             continue;
         };
         for range in ranges {
@@ -303,7 +437,7 @@ fn embed_named_ranges<'a, 'm>(
                 .map(|(_, vector)| vector.as_slice())
                 .collect();
             if let Some(vector) = broscribe_core::identity::mean_normalized(&vectors) {
-                out.insert(track, range, vector);
+                out.insert(&track, range, vector);
             }
         }
     }
@@ -421,6 +555,69 @@ pub(crate) fn drop_forgotten(
     Ok(kept)
 }
 
+/// Drops UI-activity namings whose identity was forgotten since `meeting`
+/// started, matching [`drop_forgotten`].
+pub(crate) fn drop_forgotten_activity(
+    lib: &Library,
+    people: &[Person],
+    meeting: &Meeting,
+    roster: &[RosterMember],
+    names: &[ActivityNaming],
+) -> Result<Vec<ActivityNaming>> {
+    let mut kept = Vec::with_capacity(names.len());
+    'naming: for naming in names {
+        let mut keys: Vec<&str> = Vec::new();
+        let mut name_keys: Vec<&str> = Vec::new();
+        let person = match crate::record::activity_participant(meeting, naming) {
+            Some(participant) => match &participant.person_id {
+                Some(id) => match people.iter().find(|p| p.id == *id) {
+                    Some(p) => Some(p),
+                    None => continue,
+                },
+                None => continue,
+            },
+            None => {
+                let name = folded_name(&naming.name);
+                name_keys.push(&naming.name);
+                keys.extend(
+                    roster
+                        .iter()
+                        .filter(|r| folded_name(&r.name) == name)
+                        .filter_map(|r| r.email.as_deref()),
+                );
+                activity::match_person_deterministic(
+                    &naming.name,
+                    people,
+                    roster,
+                    &meeting.participants,
+                )
+            }
+        };
+        if let Some(p) = person {
+            keys.push(p.id.as_str());
+            keys.extend(p.emails.iter().map(String::as_str));
+            name_keys.extend(
+                std::iter::once(&p.name)
+                    .chain(&p.aliases)
+                    .map(String::as_str),
+            );
+        }
+        let forgotten = |at: Option<_>| at.is_some_and(|at| at >= meeting.started_at);
+        for key in keys {
+            if forgotten(ops::forgotten_since(lib, key)?) {
+                continue 'naming;
+            }
+        }
+        for name in name_keys {
+            if forgotten(ops::name_forgotten_since(lib, name)?) {
+                continue 'naming;
+            }
+        }
+        kept.push(naming.clone());
+    }
+    Ok(kept)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use broscribe_core::ledger::{Kind, Owner};
@@ -455,7 +652,7 @@ pub(crate) mod tests {
         // The record path's naming, on the imported transcript.
         let embeddings = caption_embeddings(fx, &id);
         let (named, _) = ops::with_index(&fx.lib, |tx, index| {
-            realign(tx, index, &id, &embeddings, &[])
+            realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)
         })
         .unwrap();
         assert_eq!(named, 1);
@@ -567,7 +764,7 @@ pub(crate) mod tests {
             let embeddings = caption_embeddings(&fx, &id);
             assert!(embeddings.is_empty(), "changed={changed}");
             let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
-                realign(tx, index, &id, &embeddings, &[])
+                realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)
             })
             .unwrap();
             assert_eq!(named, 0, "changed={changed}");
@@ -671,8 +868,14 @@ pub(crate) mod tests {
             config.profile.speaker_embedding = caption_models().embedder.model_id().to_owned();
             let model = &config.profile.speaker_embedding;
             if confirmed {
-                let preview =
-                    crate::reresolve::preview(&fx.lib, model, None, &config.live).unwrap();
+                let preview = crate::reresolve::preview(
+                    &fx.lib,
+                    model,
+                    None,
+                    &config.live,
+                    UiSpeakerNaming::Auto,
+                )
+                .unwrap();
                 crate::reresolve::re_resolve_confirmed(&fx.lib, || {
                     Ok(crate::reresolve::ReresolveAdmission {
                         config,
@@ -987,7 +1190,7 @@ pub(crate) mod tests {
         let embeddings = caption_embeddings(&fx, &id);
         assert!(embeddings.is_empty());
         let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
-            realign(tx, index, &id, &embeddings, &[])
+            realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)
         })
         .unwrap();
         assert_eq!(named, 0);
@@ -997,7 +1200,14 @@ pub(crate) mod tests {
         std::fs::write(&path, &original).unwrap();
         std::fs::write(store.file(&owner), b"{damaged").unwrap();
         let (named, kept) = ops::with_index(&fx.lib, |tx, index| {
-            realign(tx, index, &id, &RangeEmbeddings::default(), &[])
+            realign(
+                tx,
+                index,
+                &id,
+                &RangeEmbeddings::default(),
+                &[],
+                UiSpeakerNaming::Auto,
+            )
         })
         .unwrap();
         assert_eq!(named, 0);
@@ -1026,8 +1236,14 @@ pub(crate) mod tests {
         let ledger_before = std::fs::read(&ledger_file).unwrap();
 
         // Read-only preview resolves the renamed folder in memory without rewriting the ledger.
-        let preview =
-            crate::reresolve::preview(&fx.lib, &model, None, &Default::default()).unwrap();
+        let preview = crate::reresolve::preview(
+            &fx.lib,
+            &model,
+            None,
+            &Default::default(),
+            UiSpeakerNaming::Auto,
+        )
+        .unwrap();
         assert_eq!(
             crate::reresolve::ReresolveCounts::total(&preview.meetings).auto_named,
             1
@@ -1066,7 +1282,7 @@ pub(crate) mod tests {
         );
         let embeddings = caption_embeddings(&fx, &id);
         let (named, _) = ops::with_index(&fx.lib, |tx, index| {
-            realign(tx, index, &id, &embeddings, &[])
+            realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)
         })
         .unwrap();
         assert_eq!(named, 1);
@@ -1172,9 +1388,15 @@ pub(crate) mod tests {
             // Only this meeting's own samples exist: they must not name it.
             let resolved = tx.library().load_meeting(&id)?;
             assert!(resolved.speakers.iter().all(|s| s.person_id.is_none()));
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 1);
+            assert_eq!(
+                realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)?.0,
+                1
+            );
             // Idempotent once applied.
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
+            assert_eq!(
+                realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)?.0,
+                0
+            );
             Ok(())
         })
         .unwrap();
@@ -1202,7 +1424,10 @@ pub(crate) mod tests {
             speaker.assignment = Assignment::None;
             speaker.rejected_person_ids = vec![person.id.clone()];
             tx.save_meeting(&meeting)?;
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
+            assert_eq!(
+                realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)?.0,
+                0
+            );
             Ok(())
         })
         .unwrap();
@@ -1245,7 +1470,10 @@ pub(crate) mod tests {
             tx.save_voiceprints(&broscribe_core::schema::Voiceprints::empty(
                 caption_person.id.clone(),
             ))?;
-            assert_eq!(realign(tx, index, &id, &embeddings, &[])?.0, 0);
+            assert_eq!(
+                realign(tx, index, &id, &embeddings, &[], UiSpeakerNaming::Auto)?.0,
+                0
+            );
             Ok(())
         })
         .unwrap();
@@ -1713,5 +1941,269 @@ mod bounded_caption_tests {
             (vector[1] - 0.70710677).abs() < 1e-5,
             "must not use only the last part"
         );
+    }
+
+    #[test]
+    fn activity_naming_respects_modes_voice_precedence_and_presence_guard() {
+        use broscribe_core::config::{LiveConfig, UiSpeakerNaming};
+        use broscribe_core::schema::{Assignment, AutoNameSource, Person, Segment, VoiceprintKind};
+        use broscribe_readers::{ActivitySignal, ReaderEvent, SpeakerActivityEvent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = broscribe_core::Library::open(dir.path()).unwrap();
+
+        let existing_person_id = lib.new_person_id();
+        let existing_person = Person::new(existing_person_id.clone(), "Carla Mendes");
+        let voice_person_id = lib.new_person_id();
+        let voice_person = Person::new(voice_person_id.clone(), "Diego Souza");
+        lib.write(|tx| {
+            tx.save_person(&existing_person)?;
+            tx.save_person(&voice_person)
+        })
+        .unwrap();
+
+        let make_meeting = |id: MeetingId,
+                            voice_named: bool,
+                            events: &[ReaderEvent]|
+         -> broscribe_core::MeetingId {
+            let mut m = Meeting::new(id.clone(), Source::Import, broscribe_core::schema::now());
+            m.duration_s = 20.0;
+            m.processing.status = broscribe_core::schema::ProcessingStatus::Done;
+            let spk = SpeakerId::new(1).unwrap();
+            let mut s = Speaker::new(spk, "system");
+            s.talk_s = 12.0;
+            s.centroid = Some(Centroid::new("test-embed", &[1.0, 0.0], 1));
+            if voice_named {
+                s.assignment = Assignment::Auto;
+                s.person_id = Some(voice_person_id.clone());
+                s.auto_source = Some(AutoNameSource::Voice);
+                s.score = Some(0.88);
+            }
+            m.speakers.push(s);
+            for (idx, (a, b)) in [(1.0, 5.0), (6.0, 10.0), (11.0, 15.0)]
+                .into_iter()
+                .enumerate()
+            {
+                m.segments.push(Segment {
+                    id: (idx as u32) + 1,
+                    start: a,
+                    end: b,
+                    text: "synthetic remote turn".into(),
+                    speaker: Some(spk),
+                    track: "system".into(),
+                    words: Vec::new(),
+                    speech_overlap: Vec::new(),
+                });
+            }
+            lib.write(|tx| {
+                tx.create_meeting_dir(&m)?;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+            let mdir = lib.meeting_dir(&id).unwrap();
+            let mut body = String::new();
+            for ev in events {
+                body.push_str(&serde_json::to_string(ev).unwrap());
+                body.push('\n');
+            }
+            let path = mdir.join("captions.jsonl");
+            std::fs::write(&path, &body).unwrap();
+            Store::library(lib.root())
+                .record_mark(
+                    &broscribe_core::ledger::Owner::Meeting(id.clone()),
+                    &path,
+                    broscribe_core::ledger::Kind::Sidecar,
+                    broscribe_core::ledger::full_bytes_mark(body.as_bytes()),
+                )
+                .unwrap();
+            id
+        };
+
+        let speaking_events = vec![
+            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: "carla mendes".into(),
+                display_name: "Carla Mendes".into(),
+                is_self: false,
+                signal: ActivitySignal::Speaking,
+                start_s: 1.0,
+                end_s: 5.0,
+            }),
+            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: "carla mendes".into(),
+                display_name: "Carla Mendes".into(),
+                is_self: false,
+                signal: ActivitySignal::Speaking,
+                start_s: 6.0,
+                end_s: 10.0,
+            }),
+            ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: "carla mendes".into(),
+                display_name: "Carla Mendes".into(),
+                is_self: false,
+                signal: ActivitySignal::Speaking,
+                start_s: 11.0,
+                end_s: 15.0,
+            }),
+        ];
+
+        // 1. `reresolve` with `Off` must leave the speaker untouched and create no people.
+        let m_off = make_meeting(MeetingId::random(), false, &speaking_events);
+        crate::reresolve::re_resolve_with_live(
+            &lib,
+            "test-embed",
+            None,
+            &LiveConfig::default(),
+            UiSpeakerNaming::Off,
+        )
+        .unwrap();
+        let loaded = lib.load_meeting(&m_off).unwrap();
+        let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
+        assert_eq!(spk.assignment, Assignment::None);
+        assert!(spk.person_id.is_none());
+
+        // 2. `reresolve` with `Suggest` suggests an existing person without auto-naming.
+        crate::reresolve::re_resolve_with_live(
+            &lib,
+            "test-embed",
+            None,
+            &LiveConfig::default(),
+            UiSpeakerNaming::Suggest,
+        )
+        .unwrap();
+        let loaded = lib.load_meeting(&m_off).unwrap();
+        let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
+        assert_eq!(spk.assignment, Assignment::Suggested);
+        assert_eq!(
+            spk.suggestion.as_ref().map(|s| &s.person_id),
+            Some(&existing_person_id)
+        );
+        assert!(spk.person_id.is_none());
+        assert_eq!(spk.auto_source, Some(AutoNameSource::UiActivity));
+
+        // 3. `SoleVisiblePresence` stays suggestion-only even in `Auto` mode and
+        //    never creates new People records or UiActivity voiceprints.
+        let presence_only = vec![ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+            participant_key: "carla mendes".into(),
+            display_name: "Carla Mendes".into(),
+            is_self: false,
+            signal: ActivitySignal::Present,
+            start_s: 0.0,
+            end_s: 20.0,
+        })];
+        let m_presence = make_meeting(MeetingId::random(), false, &presence_only);
+        crate::reresolve::re_resolve_with_live(
+            &lib,
+            "test-embed",
+            None,
+            &LiveConfig::default(),
+            UiSpeakerNaming::Auto,
+        )
+        .unwrap();
+        let loaded = lib.load_meeting(&m_presence).unwrap();
+        let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
+        assert_eq!(spk.assignment, Assignment::Suggested);
+        assert_eq!(
+            spk.suggestion.as_ref().map(|s| &s.person_id),
+            Some(&existing_person_id)
+        );
+        assert!(spk.person_id.is_none());
+        let vp = lib.load_voiceprints(&existing_person_id).unwrap();
+        assert!(
+            !vp.embeddings
+                .iter()
+                .any(|e| e.source.kind == VoiceprintKind::UiActivity),
+            "SoleVisiblePresence must never enroll a UiActivity voiceprint"
+        );
+
+        // 4. Existing Voice auto-name is never overwritten by UI activity even in Auto mode.
+        let m_voice = make_meeting(MeetingId::random(), true, &speaking_events);
+        let mut meeting = lib.load_meeting(&m_voice).unwrap();
+        let mut people = lib.list_people().unwrap();
+        let mut writes = crate::record::CaptionWrites::default();
+        let mdir = lib.meeting_dir(&m_voice).unwrap();
+        plan_saved_captions(
+            &lib,
+            &mdir,
+            &mut people,
+            &mut meeting,
+            &RangeEmbeddings::default(),
+            &[],
+            UiSpeakerNaming::Auto,
+            &mut writes,
+        )
+        .unwrap();
+        let spk = meeting.speaker(SpeakerId::new(1).unwrap()).unwrap();
+        assert_eq!(spk.assignment, Assignment::Auto);
+        assert_eq!(spk.person_id.as_ref(), Some(&voice_person_id));
+        assert_eq!(spk.auto_source, Some(AutoNameSource::Voice));
+
+        // 5. Legacy `ActiveSpeaker` events in a journal that already carries
+        //    `SpeakerActivity` intervals must be ignored so a combined Zoom
+        //    banner ("Carla Mendes, Marco") never dilutes dominance.
+        let mut mixed_events = speaking_events;
+        mixed_events.push(ReaderEvent::ActiveSpeaker(
+            broscribe_readers::ActiveSpeakerEvent {
+                observed_s: 2.0,
+                speaker_name: "Carla Mendes, Marco".into(),
+            },
+        ));
+        mixed_events.push(ReaderEvent::ActiveSpeaker(
+            broscribe_readers::ActiveSpeakerEvent {
+                observed_s: 7.0,
+                speaker_name: "Carla Mendes, Marco".into(),
+            },
+        ));
+        let m_mixed = make_meeting(MeetingId::random(), false, &mixed_events);
+        crate::reresolve::re_resolve_with_live(
+            &lib,
+            "test-embed",
+            None,
+            &LiveConfig::default(),
+            UiSpeakerNaming::Auto,
+        )
+        .unwrap();
+        let loaded = lib.load_meeting(&m_mixed).unwrap();
+        let spk = loaded.speaker(SpeakerId::new(1).unwrap()).unwrap();
+        assert_eq!(spk.assignment, Assignment::Auto);
+        assert_eq!(spk.person_id.as_ref(), Some(&existing_person_id));
+        assert_eq!(spk.auto_source, Some(AutoNameSource::UiActivity));
+
+        // 6. Republish (`preserve_review`) carries `"ui_activity"` participant
+        //    links (both renamed and forgotten `person_id: None`) so a user
+        //    rename or rename+forget between provisional and final passes is
+        //    honoured instead of recreating the raw UI-activity name.
+        let mut prior = loaded;
+        prior
+            .participants
+            .push(broscribe_core::schema::Participant {
+                name: Some("Ana S".into()),
+                person_id: Some(existing_person_id.clone()),
+                evidence: vec!["ui_activity".into()],
+                ..Default::default()
+            });
+        prior
+            .participants
+            .push(broscribe_core::schema::Participant {
+                name: Some("Forgotten Guest".into()),
+                person_id: None,
+                evidence: vec!["ui_activity".into()],
+                ..Default::default()
+            });
+        let mut republished = Meeting::new(
+            prior.id.clone(),
+            Source::Import,
+            broscribe_core::schema::now(),
+        );
+        crate::record::preserve_review(&prior, &mut republished);
+        assert!(republished.participants.iter().any(|p| {
+            p.name.as_deref() == Some("Ana S")
+                && p.person_id.as_ref() == Some(&existing_person_id)
+                && p.evidence.iter().any(|e| e == "ui_activity")
+        }));
+        assert!(republished.participants.iter().any(|p| {
+            p.name.as_deref() == Some("Forgotten Guest")
+                && p.person_id.is_none()
+                && p.evidence.iter().any(|e| e == "ui_activity")
+        }));
     }
 }

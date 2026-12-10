@@ -37,3 +37,11 @@ index = 0
 selector = 'AXStaticText'
 attribute = "value"
 index = 1
+
+# Candidate huddle tile rule (Slack): verify in a live huddle.
+[tiles]
+items = 'AXGroup[identifier="huddle-participants"] > AXGroup'
+[tiles.name]
+selector = 'AXStaticText'
+attribute = "value"
+index = 0

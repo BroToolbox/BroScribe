@@ -1,13 +1,18 @@
 //! Embedded, structural-only reader rules. `verified` and
 //! `structural_verified` are separate from owner-run in-call verification.
+use crate::activity::{IntervalBuilder, SampleParticipant};
 use crate::captions::{RawCaption, folded_name, normalize_name};
 use crate::selector::Selector;
 use crate::{ActiveSpeakerEvent, CaptionTracker, ReaderEvent, RosterEvent, RosterMember};
+use broscribe_core::names::has_self_tag;
 use broscribe_core::schema::sha256_hex;
 use broscribe_core::{Error, Result};
 use broscribe_platform::ui::url_origin;
-use broscribe_platform::{AxNode, AxScopePolicy, AxTree};
+use broscribe_platform::{
+    AxNode, AxRect, AxScopePolicy, AxTree, VisualTileQuery, VisualTileResult,
+};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Synthetic per-rule, per-platform conformance matrix for the platform
@@ -16,6 +21,7 @@ use std::sync::Arc;
 pub mod conformance;
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Field {
     pub selector: Option<Selector>,
     #[serde(default = "default_attribute")]
@@ -23,6 +29,9 @@ pub struct Field {
     #[serde(default)]
     pub index: usize,
     pub strip_prefix: Option<String>,
+    /// Additional locale prefixes to strip (first match wins, case-insensitive).
+    #[serde(default)]
+    pub strip_prefixes: Vec<String>,
 }
 fn default_attribute() -> String {
     "value".into()
@@ -43,10 +52,20 @@ impl Field {
             "identifier" => node.identifier.as_ref(),
             _ => None,
         }?;
-        let value = self.strip_prefix.as_ref().map_or(value.as_str(), |prefix| {
-            value.strip_prefix(prefix).unwrap_or(value)
-        });
-        (!value.trim().is_empty()).then(|| value.trim().to_owned())
+        let mut text = value.as_str();
+        if let Some(prefix) = &self.strip_prefix
+            && let Some(stripped) = strip_prefix_ci(text, prefix)
+        {
+            text = stripped;
+        } else {
+            for prefix in &self.strip_prefixes {
+                if let Some(stripped) = strip_prefix_ci(text, prefix) {
+                    text = stripped;
+                    break;
+                }
+            }
+        }
+        (!text.trim().is_empty()).then(|| text.trim().to_owned())
     }
 
     /// Whether reading it may need a web document's own value: a value read
@@ -75,9 +94,48 @@ pub struct CaptionRule {
     pub id: Option<Field>,
 }
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActiveRule {
     pub items: Selector,
+    #[serde(default)]
+    pub extra_items: Vec<Selector>,
     pub name: Field,
+}
+
+/// Data-driven participant tile extraction for speaking/active/muted/self
+/// intervals and optional visual/OCR fallback (design §9).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TileRule {
+    pub items: Selector,
+    /// Optional additional tile container selectors (e.g. supporting both
+    /// Electron DOM trees and native AccessKit/GPUI trees under one app rule).
+    #[serde(default)]
+    pub extra_items: Vec<Selector>,
+    pub name: Field,
+    #[serde(default)]
+    pub fallback_name: Option<Field>,
+    #[serde(default)]
+    pub speaking: Vec<Selector>,
+    #[serde(default)]
+    pub active: Vec<Selector>,
+    #[serde(default)]
+    pub muted: Vec<Selector>,
+    #[serde(default)]
+    pub self_marker: Vec<Selector>,
+    /// Optional AX node whose `frame` locates the tile's speaking badge for
+    /// visual fallback.
+    #[serde(default)]
+    pub visual_badge: Option<Selector>,
+    /// Optional case-insensitive suffix in a tile's description marking it as
+    /// active speaker (e.g. Zoom's `"active speaker"`).
+    #[serde(default)]
+    pub description_active_suffix: Option<String>,
+    /// When set and exactly two named tiles exist without an explicit active
+    /// marker, the larger tile marks `active` if its area is at least
+    /// `area_active_ratio` times the smaller.
+    #[serde(default)]
+    pub area_active_ratio: Option<f64>,
 }
 /// Call-state selectors (plan H): positive, structural and scoped to a
 /// recognised call or post-call surface, never chat or caption text.
@@ -184,14 +242,39 @@ pub struct ReaderRule {
     /// restored when the last reader of that process stops.
     #[serde(default)]
     pub manual_accessibility: bool,
+    /// Apps such as Teams desktop that expose participant tiles and controls
+    /// only when `AXEnhancedUserInterface` is enabled; leased per process and
+    /// restored when the last reader stops.
+    #[serde(default)]
+    pub enhanced_user_interface: bool,
+    /// Whether this rule may use the non-prompting visual/OCR tile fallback
+    /// when AX alone lacks speaking indicators or tile names.
+    #[serde(default)]
+    pub visual_fallback: bool,
     /// Language -> self-labels. Unknown language uses all configured labels.
     pub self_labels: std::collections::BTreeMap<String, Vec<String>>,
     pub roster: RosterRule,
     pub captions: Option<CaptionRule>,
     pub active_speaker: Option<ActiveRule>,
+    /// Optional participant tile rules for speaking/active/presence intervals.
+    #[serde(default)]
+    pub tiles: Option<TileRule>,
     /// Without it the reader reports no call state (always unknown).
     #[serde(default)]
     pub call: Option<CallRule>,
+}
+
+/// One tile extracted from an accessibility tree before visual fallback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractedTile {
+    pub tile_id: String,
+    pub name: Option<String>,
+    pub is_self: bool,
+    pub speaking: bool,
+    pub active: bool,
+    pub muted: bool,
+    pub frame: Option<AxRect>,
+    pub badge_frame: Option<AxRect>,
 }
 
 /// What one snapshot shows to a rule before the reader's history is
@@ -205,6 +288,29 @@ pub struct Extracted {
     whole: bool,
     captions: Vec<RawCaption>,
     active: Option<String>,
+    tiles: Vec<ExtractedTile>,
+}
+
+impl Extracted {
+    /// Visual/OCR fallback queries for tiles that have a screen frame and
+    /// either lack an AX speaking indicator or lack an AX display name.
+    pub fn visual_queries(&self) -> Vec<VisualTileQuery> {
+        self.tiles
+            .iter()
+            .filter_map(|t| {
+                let frame = t.frame.filter(AxRect::is_valid)?;
+                let needs_name = t.name.is_none();
+                let needs_speaking = !t.is_self && !t.muted && !t.speaking;
+                (needs_name || needs_speaking).then(|| VisualTileQuery {
+                    tile_id: t.tile_id.clone(),
+                    frame,
+                    badge_frame: t.badge_frame,
+                    needs_speaking,
+                    needs_name,
+                })
+            })
+            .collect()
+    }
 }
 
 impl ReaderRule {
@@ -244,7 +350,19 @@ impl ReaderRule {
         }
         if let Some(a) = &self.active_speaker {
             out.push(&a.items);
+            out.extend(&a.extra_items);
             out.extend(field(&a.name));
+        }
+        if let Some(t) = &self.tiles {
+            out.push(&t.items);
+            out.extend(&t.extra_items);
+            out.extend(field(&t.name));
+            out.extend(t.fallback_name.as_ref().and_then(field));
+            out.extend(&t.speaking);
+            out.extend(&t.active);
+            out.extend(&t.muted);
+            out.extend(&t.self_marker);
+            out.extend(t.visual_badge.as_ref());
         }
         if let Some(call) = &self.call {
             out.extend(&call.active);
@@ -265,6 +383,10 @@ impl ReaderRule {
         }
         if let Some(a) = &self.active_speaker {
             fields.push((&a.name, &a.items));
+        }
+        if let Some(t) = &self.tiles {
+            fields.push((&t.name, &t.items));
+            fields.extend(t.fallback_name.iter().map(|f| (f, &t.items)));
         }
         self.selectors().iter().any(|s| s.reads_document_value())
             || fields
@@ -386,17 +508,54 @@ impl ReaderRule {
             })
             .unwrap_or_default();
         let active = self.active_speaker.as_ref().and_then(|rule| {
-            rule.items
-                .select(&tree.root)
-                .into_iter()
+            std::iter::once(&rule.items)
+                .chain(&rule.extra_items)
+                .flat_map(|sel| sel.select(&tree.root))
                 .find_map(|item| rule.name.read(item))
-                .map(|n| normalize_name(&n))
+                .map(|raw| {
+                    raw.split(", ")
+                        .map(normalize_name)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
         });
+        let mut tiles = self
+            .tiles
+            .as_ref()
+            .map(|rule| extract_tiles(rule, tree))
+            .unwrap_or_default();
+        // Apply two-tile area ratio heuristic when configured and no explicit
+        // active tile was marked.
+        if let Some(ratio) = self.tiles.as_ref().and_then(|t| t.area_active_ratio)
+            && ratio > 1.0
+            && !tiles.iter().any(|t| t.active || t.speaking)
+        {
+            let named: Vec<(usize, f64)> = tiles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    (t.name.is_some() && !t.muted)
+                        .then(|| t.frame.filter(AxRect::is_valid).map(|r| (i, r.area())))?
+                })
+                .collect();
+            if named.len() == 2 {
+                let (i0, a0) = named[0];
+                let (i1, a1) = named[1];
+                if a0 >= a1 * ratio {
+                    tiles[i0].active = true;
+                } else if a1 >= a0 * ratio {
+                    tiles[i1].active = true;
+                }
+            }
+        }
         Extracted {
             roster,
             whole: !tree.truncated(),
             captions,
             active,
+            tiles,
         }
     }
 }
@@ -435,6 +594,7 @@ pub struct RuleEngine {
     roster: Option<Vec<RosterMember>>,
     active: Option<String>,
     folded_self: Vec<String>,
+    intervals: IntervalBuilder,
 }
 impl RuleEngine {
     pub fn new(rule: ReaderRule) -> Self {
@@ -448,6 +608,7 @@ impl RuleEngine {
             roster: None,
             active: None,
             folded_self: Vec::new(),
+            intervals: IntervalBuilder::default(),
         };
         engine.set_self_aliases(Vec::new());
         engine
@@ -473,16 +634,149 @@ impl RuleEngine {
         let extracted = self.rule.extract(tree);
         self.apply(extracted, observed_s)
     }
+    /// Whether this rule has any non-visual AX speaking/active indicator.
+    pub fn has_ax_speaking_source(&self) -> bool {
+        self.rule.active_speaker.is_some()
+            || self.rule.tiles.as_ref().is_some_and(|t| {
+                !t.speaking.is_empty()
+                    || !t.active.is_empty()
+                    || t.description_active_suffix.is_some()
+            })
+    }
+    /// Whether remote participants have been seen on the roster for several
+    /// minutes without any speaking/active indicator (selector-health metric).
+    /// Always `false` for rules that define no speaking/active/visual source.
+    pub fn silent_selector_warning(&self) -> bool {
+        let has_speaking_source = self.has_ax_speaking_source() || self.rule.visual_fallback;
+        has_speaking_source && self.intervals.silent_selector_warning()
+    }
+    /// Current open speaking and active participant names (for diagnostics).
+    pub fn current_speaking_and_active(&self) -> (Vec<String>, Vec<String>) {
+        self.intervals.current_speaking_and_active()
+    }
+    /// Closes any open activity intervals (e.g. on unavailable snapshot or stop).
+    pub fn close_intervals(&mut self) -> Vec<ReaderEvent> {
+        self.intervals
+            .close_all()
+            .into_iter()
+            .map(ReaderEvent::SpeakerActivity)
+            .collect()
+    }
     /// Applies what one snapshot showed ([`ReaderRule::extract`]) to this
     /// reader's history: changed roster, new caption revisions, a changed
-    /// active speaker.
+    /// active speaker, and hysteresis-smoothed speaker-activity intervals.
     pub fn apply(&mut self, extracted: Extracted, observed_s: f64) -> Vec<ReaderEvent> {
+        self.apply_with_visual(extracted, &[], observed_s)
+    }
+    /// Like [`Self::apply`], merging optional visual/OCR fallback observations
+    /// additively (never removing AX detections, skipping muted tiles).
+    pub fn apply_with_visual(
+        &mut self,
+        extracted: Extracted,
+        visual: &[VisualTileResult],
+        observed_s: f64,
+    ) -> Vec<ReaderEvent> {
         let mut events = Vec::new();
+        let visual_by_id: HashMap<&str, &VisualTileResult> =
+            visual.iter().map(|r| (r.tile_id.as_str(), r)).collect();
+
+        // Build per-snapshot participants for the interval builder from tiles,
+        // roster, and active_speaker ("Talking:" banner). Roster events stay
+        // strictly from `[roster]` selectors so OCR misreads or tile labels
+        // never pollute `roster.json`.
+        let mut samples: Vec<SampleParticipant> = Vec::new();
+        let mut anonymous_remote_tiles = 0usize;
+
+        for tile in &extracted.tiles {
+            let vis = tile
+                .frame
+                .is_some()
+                .then(|| visual_by_id.get(tile.tile_id.as_str()).copied())
+                .flatten();
+            let raw_name = tile
+                .name
+                .as_deref()
+                .or_else(|| vis.and_then(|v| v.ocr_name.as_deref()));
+            let Some(raw) = raw_name else {
+                if !tile.is_self {
+                    anonymous_remote_tiles += 1;
+                }
+                continue;
+            };
+            let explicit_self = tile.is_self || has_self_tag(raw);
+            let normalized = normalize_name(raw);
+            if normalized.is_empty() {
+                if !explicit_self {
+                    anonymous_remote_tiles += 1;
+                }
+                continue;
+            }
+            let is_self = explicit_self || self.folded_self.contains(&folded_name(&normalized));
+            let speaking = !tile.muted && (tile.speaking || vis.is_some_and(|v| v.speaking));
+            let active = !tile.muted && tile.active;
+            samples.push(SampleParticipant {
+                display_name: normalized,
+                is_self,
+                speaking,
+                active,
+                muted: tile.muted,
+            });
+        }
+        // Include roster entries that did not appear as tiles (presence).
+        for (name, _) in &extracted.roster {
+            let key = IntervalBuilder::participant_key(name);
+            if !samples
+                .iter()
+                .any(|s| IntervalBuilder::participant_key(&s.display_name) == key)
+            {
+                let is_self = has_self_tag(name) || self.folded_self.contains(&folded_name(name));
+                samples.push(SampleParticipant {
+                    display_name: name.clone(),
+                    is_self,
+                    speaking: false,
+                    active: false,
+                    muted: false,
+                });
+            }
+        }
+        // Merge active-speaker banner (e.g. Zoom "Talking: Ana, Marco").
+        if let Some(active_name) = &extracted.active {
+            for part in active_name.split(", ") {
+                let explicit_self = has_self_tag(part);
+                let normalized = normalize_name(part);
+                if normalized.is_empty() {
+                    continue;
+                }
+                let key = IntervalBuilder::participant_key(&normalized);
+                if let Some(existing) = samples
+                    .iter_mut()
+                    .find(|s| IntervalBuilder::participant_key(&s.display_name) == key)
+                {
+                    if explicit_self {
+                        existing.is_self = true;
+                    }
+                    if !existing.muted {
+                        existing.speaking = true;
+                    }
+                } else {
+                    let is_self =
+                        explicit_self || self.folded_self.contains(&folded_name(&normalized));
+                    samples.push(SampleParticipant {
+                        display_name: normalized,
+                        is_self,
+                        speaking: true,
+                        active: false,
+                        muted: false,
+                    });
+                }
+            }
+        }
+
         let members: Vec<RosterMember> = extracted
             .roster
             .into_iter()
             .map(|(name, email)| RosterMember {
-                is_self: self.folded_self.contains(&folded_name(&name)),
+                is_self: has_self_tag(&name) || self.folded_self.contains(&folded_name(&name)),
                 name,
                 email,
             })
@@ -503,6 +797,7 @@ impl RuleEngine {
                     .map(ReaderEvent::Caption),
             );
         }
+        let has_active = extracted.active.is_some();
         if self.rule.active_speaker.is_some() && extracted.active != self.active {
             if let Some(name) = &extracted.active {
                 events.push(ReaderEvent::ActiveSpeaker(ActiveSpeakerEvent {
@@ -512,8 +807,139 @@ impl RuleEngine {
             }
             self.active = extracted.active;
         }
+        // Emit hysteresis-smoothed speaker-activity intervals when tile,
+        // visual, or active-speaker evidence is observed (or while closing
+        // previously opened intervals). `extracted.whole` gates `Present`
+        // emissions so truncated snapshots never imply a complete participant
+        // list.
+        let has_activity_source = !extracted.tiles.is_empty() || has_active || !visual.is_empty();
+        if has_activity_source || self.intervals.has_open() {
+            let activity_events = self.intervals.observe_with_occupants(
+                observed_s,
+                true,
+                extracted.whole,
+                &samples,
+                anonymous_remote_tiles,
+            );
+            events.extend(
+                activity_events
+                    .into_iter()
+                    .map(ReaderEvent::SpeakerActivity),
+            );
+        }
         events
     }
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut prefix_chars = prefix.chars().flat_map(char::to_lowercase);
+    let mut pending: Option<char> = prefix_chars.next();
+    if pending.is_none() {
+        return Some(text);
+    }
+    for (byte_idx, ch) in text.char_indices() {
+        let mut lower = ch.to_lowercase();
+        while let Some(lc) = lower.next() {
+            let expected = pending?;
+            if lc != expected {
+                return None;
+            }
+            pending = prefix_chars.next();
+            if pending.is_none() {
+                if lower.next().is_some() {
+                    return None;
+                }
+                return Some(&text[byte_idx + ch.len_utf8()..]);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `target` (by node pointer inside `root`) sits under a minimized or
+/// hidden `AXWindow`/`AXWebArea`. Tiles inside hidden windows never request
+/// visual/OCR capture so an unrelated window at the same coordinates cannot be
+/// captured instead.
+fn is_in_hidden_subtree(root: &AxNode, target: *const AxNode, parent_hidden: bool) -> Option<bool> {
+    let hidden = parent_hidden || root.document.as_ref().is_some_and(|d| d.hidden());
+    if std::ptr::eq(root, target) {
+        return Some(hidden);
+    }
+    for child in &root.children {
+        if let Some(found) = is_in_hidden_subtree(child, target, hidden) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn extract_tiles(rule: &TileRule, tree: &AxTree) -> Vec<ExtractedTile> {
+    let mut out = Vec::new();
+    let mut seen_ptrs = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let selectors = std::iter::once(&rule.items).chain(rule.extra_items.iter());
+    for sel in selectors {
+        for item in sel.select(&tree.root) {
+            if !seen_ptrs.insert(std::ptr::from_ref(item)) {
+                continue;
+            }
+            let idx = out.len();
+            let hidden = is_in_hidden_subtree(&tree.root, item, false).unwrap_or(false);
+            let mut name = rule
+                .name
+                .read(item)
+                .or_else(|| rule.fallback_name.as_ref().and_then(|f| f.read(item)));
+            let mut active = rule.active.iter().any(|s| s.any(item));
+            if let Some(suffix) = &rule.description_active_suffix
+                && let Some(desc) = item.description.as_deref()
+            {
+                let parts: Vec<&str> = desc.split(", ").map(str::trim).collect();
+                if parts.last().is_some_and(|p| p.eq_ignore_ascii_case(suffix)) {
+                    active = true;
+                }
+                if name.is_none() && !parts.is_empty() && !parts[0].is_empty() {
+                    name = Some(parts[0].to_owned());
+                }
+            }
+            let speaking = rule.speaking.iter().any(|s| s.any(item));
+            let muted = rule.muted.iter().any(|s| s.any(item));
+            let is_self = rule.self_marker.iter().any(|s| s.any(item));
+            let badge_frame = if hidden {
+                None
+            } else {
+                rule.visual_badge
+                    .as_ref()
+                    .and_then(|sel| sel.select_within(item).into_iter().find_map(|n| n.frame))
+            };
+            let base_id = item
+                .identifier
+                .clone()
+                .unwrap_or_else(|| format!("tile-{idx}"));
+            let tile_id = if seen_ids.insert(base_id.clone()) {
+                base_id
+            } else {
+                let mut n = idx;
+                loop {
+                    let candidate = format!("{base_id}#{n}");
+                    if seen_ids.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                    n += 1;
+                }
+            };
+            out.push(ExtractedTile {
+                tile_id,
+                name,
+                is_self,
+                speaking,
+                active,
+                muted,
+                frame: (!hidden).then_some(item.frame).flatten(),
+                badge_frame,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -997,5 +1423,251 @@ mod tests {
         );
         // Applying the same extraction again changes nothing.
         assert!(engine.apply(again, 3.0).is_empty());
+    }
+
+    #[test]
+    fn zoom_simultaneous_banner_splits_before_name_normalization() {
+        let r = rule("zoom");
+        let mut engine = RuleEngine::new(r);
+        let tree = AxTree {
+            root: node(
+                "AXApplication",
+                "",
+                "",
+                vec![node("AXStaticText", "", "Talking: Ana, Marco", vec![])],
+            ),
+            incomplete: Default::default(),
+        };
+        let events = engine.read(&tree, 5.0);
+        let active: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ReaderEvent::ActiveSpeaker(a) => Some(a.speaker_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active, vec!["Ana, Marco"]);
+        let speaking: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                ReaderEvent::SpeakerActivity(a) if a.signal == crate::ActivitySignal::Speaking => {
+                    Some(a.display_name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(speaking.contains(&"Ana"), "got {speaking:?}");
+        assert!(speaking.contains(&"Marco"), "got {speaking:?}");
+        assert!(
+            !speaking.iter().any(|s| s.contains("Marco Ana")),
+            "must not mangle comma-separated banner into Last, First: {speaking:?}"
+        );
+    }
+
+    #[test]
+    fn self_tag_unnamed_tile_and_truncation_guard_presence_and_roster() {
+        let r = rule("meet-chrome");
+        let mut engine = RuleEngine::new(r.clone());
+        let tile = |id: &str, name: Option<&str>| AxNode {
+            role: "AXGroup".into(),
+            identifier: Some(id.into()),
+            frame: Some(AxRect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 150.0,
+            }),
+            children: name
+                .map(|n| vec![node("AXStaticText", "", n, vec![])])
+                .unwrap_or_default(),
+            ..AxNode::new("AXGroup")
+        };
+        let web = AxNode {
+            role: "AXWebArea".into(),
+            children: vec![
+                tile("tile-self", Some("Ana Silva (You)")),
+                tile("tile-remote", Some("Bruno Costa")),
+                tile("tile-anon", None),
+            ],
+            ..AxNode::new("AXWebArea")
+        };
+        // Truncated snapshot must not emit `Present` events.
+        let mut truncated = AxTree {
+            root: node("AXApplication", "", "", vec![web.clone()]),
+            incomplete: Default::default(),
+        };
+        truncated.incomplete.node_cap = true;
+        let events = engine.read(&truncated, 1.0);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a) if a.signal == crate::ActivitySignal::Present
+            )),
+            "truncated snapshot must not emit Present: {events:?}"
+        );
+
+        // Complete snapshot with an unnamed tile plus OCR result must NOT leak
+        // tile/OCR names into `ReaderEvent::Roster`, and the explicit `(You)`
+        // tile must be marked `is_self` (never emitted as a remote participant).
+        let whole = AxTree {
+            root: node("AXApplication", "", "", vec![web]),
+            incomplete: Default::default(),
+        };
+        let extracted = r.extract(&whole);
+        let vis = vec![VisualTileResult {
+            tile_id: "tile-anon".into(),
+            speaking: true,
+            ocr_name: Some("Ocr Noise".into()),
+        }];
+        let events = engine.apply_with_visual(extracted, &vis, 2.0);
+        let rosters: Vec<&[RosterMember]> = events
+            .iter()
+            .filter_map(|e| match e {
+                ReaderEvent::Roster(r) => Some(r.members.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rosters,
+            vec![&[][..]],
+            "OCR/tile names must not enter roster"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a) if a.display_name.contains("Ana Silva") && !a.is_self
+            )),
+            "(You) tile must be flagged is_self: {events:?}"
+        );
+
+        // Tiles inside a hidden/minimized window must never emit visual/OCR queries.
+        let mut hidden_win = AxNode {
+            role: "AXWindow".into(),
+            children: vec![AxNode {
+                role: "AXWebArea".into(),
+                children: vec![tile("tile-hidden", None)],
+                ..AxNode::new("AXWebArea")
+            }],
+            ..AxNode::new("AXWindow")
+        };
+        hidden_win.document = Some(broscribe_platform::DocumentContext::new(
+            None,
+            Some("win-hidden".into()),
+            true,
+        ));
+        let hidden_tree = AxTree {
+            root: node("AXApplication", "", "", vec![hidden_win]),
+            incomplete: Default::default(),
+        };
+        assert!(
+            r.extract(&hidden_tree).visual_queries().is_empty(),
+            "tiles in a minimized/hidden window must not produce visual/OCR queries"
+        );
+
+        // Duplicate DOM tile_id across a minimized window and a visible window
+        // must never let the visible tile's visual result mark the minimized tile
+        // as speaking.
+        let mut hidden_dup = AxNode {
+            role: "AXWindow".into(),
+            children: vec![AxNode {
+                role: "AXWebArea".into(),
+                children: vec![tile("tile-1", Some("Hidden Person"))],
+                ..AxNode::new("AXWebArea")
+            }],
+            ..AxNode::new("AXWindow")
+        };
+        hidden_dup.document = Some(broscribe_platform::DocumentContext::new(
+            None,
+            Some("win-hidden-dup".into()),
+            true,
+        ));
+        let mut visible_dup = AxNode {
+            role: "AXWindow".into(),
+            children: vec![AxNode {
+                role: "AXWebArea".into(),
+                children: vec![tile("tile-1", Some("Visible Person"))],
+                ..AxNode::new("AXWebArea")
+            }],
+            ..AxNode::new("AXWindow")
+        };
+        visible_dup.document = Some(broscribe_platform::DocumentContext::new(
+            None,
+            Some("win-visible-dup".into()),
+            false,
+        ));
+        let dup_tree = AxTree {
+            root: node("AXApplication", "", "", vec![hidden_dup, visible_dup]),
+            incomplete: Default::default(),
+        };
+        let dup_extracted = r.extract(&dup_tree);
+        let queries = dup_extracted.visual_queries();
+        assert_eq!(queries.len(), 1, "only visible tile should query visual");
+        let vis_dup = vec![broscribe_platform::VisualTileResult {
+            tile_id: queries[0].tile_id.clone(),
+            speaking: true,
+            ocr_name: None,
+        }];
+        let mut dup_engine = RuleEngine::new(r.clone());
+        let dup_events = dup_engine.apply_with_visual(dup_extracted, &vis_dup, 5.0);
+        assert!(
+            dup_events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Visible Person"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "visible tile must receive its speaking result: {dup_events:?}"
+        );
+        assert!(
+            !dup_events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Hidden Person"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "hidden tile must not inherit another window's speaking result: {dup_events:?}"
+        );
+    }
+
+    #[test]
+    fn discord_rule_extracts_both_electron_and_native_gpui_voice_tiles() {
+        let rules = builtin_rules().unwrap();
+        let r = reader_for_app(&rules, "com.hnc.DiscordCanary").expect("discord canary matches");
+        // Native Rust/GPUI (Project Phoenix / AccessKit) voice list without CSS classes.
+        let native_row = AxNode {
+            role: "AXRow".into(),
+            description: Some("Marco Diaz".into()),
+            children: vec![AxNode {
+                role: "AXGroup".into(),
+                identifier: Some("speaking-indicator".into()),
+                ..AxNode::new("AXGroup")
+            }],
+            ..AxNode::new("AXRow")
+        };
+        let tree = AxTree {
+            root: node(
+                "AXApplication",
+                "",
+                "",
+                vec![AxNode {
+                    role: "AXList".into(),
+                    identifier: Some("voice-participants".into()),
+                    children: vec![native_row],
+                    ..AxNode::new("AXList")
+                }],
+            ),
+            incomplete: Default::default(),
+        };
+        let mut engine = RuleEngine::new(r.clone());
+        let events = engine.apply(r.extract(&tree), 4.0);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ReaderEvent::SpeakerActivity(a)
+                    if a.display_name == "Marco Diaz"
+                        && a.signal == crate::ActivitySignal::Speaking
+            )),
+            "native Discord voice list should emit speaking interval: {events:?}"
+        );
     }
 }
