@@ -1832,6 +1832,9 @@ pub(crate) struct TranscriptArgs {
     /// Find literal text or speaker labels in saved lines. Read the query from stdin.
     #[arg(long)]
     pub find_stdin: bool,
+    /// Include word timings, track, text_sha256 and original_text in JSON output.
+    #[arg(long)]
+    pub words: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1861,6 +1864,80 @@ pub(crate) enum TranscriptCmd {
         /// Show the speaker's name again on these lines.
         #[arg(long)]
         clear: bool,
+    },
+    /// Correct saved transcript text, or restore the original transcription.
+    /// Replacement text is always read from stdin (never in argv).
+    #[command(group(ArgGroup::new("mode").required(true).args(["text_stdin", "restore", "spec_stdin"])))]
+    Edit {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Segment ID (as `transcript --json` lists it).
+        #[arg(
+            long = "segment",
+            value_name = "ID",
+            conflicts_with = "spec_stdin",
+            required_unless_present = "spec_stdin"
+        )]
+        segment: Option<u32>,
+        /// Read replacement text for `--segment` from stdin (never in argv).
+        #[arg(long, conflicts_with_all = ["restore", "spec_stdin"])]
+        text_stdin: bool,
+        /// Restore `--segment` to its original transcribed text.
+        #[arg(long, conflicts_with_all = ["text_stdin", "spec_stdin"])]
+        restore: bool,
+        /// Read a JSON spec from stdin: `{"edits":[{"fingerprint":{…},"text":"…"}], "fence"?: {…}}`
+        /// or `{"restore":[{…}], "fence"?: {…}}`.
+        #[arg(long)]
+        spec_stdin: bool,
+    },
+    /// Split a merged speech turn at a word boundary into a new or existing speaker.
+    #[command(group(ArgGroup::new("source").required(true).args(["segment", "spec_stdin"])))]
+    Split {
+        /// Meeting ID (m-…).
+        meeting: String,
+        /// Segment ID to split (as `transcript --json` lists it).
+        #[arg(
+            long = "segment",
+            value_name = "ID",
+            requires = "at_word",
+            conflicts_with = "spec_stdin"
+        )]
+        segment: Option<u32>,
+        /// Zero-based word index where the second voice starts (must be >= 1).
+        #[arg(
+            long = "at-word",
+            value_name = "INDEX",
+            requires = "segment",
+            conflicts_with = "spec_stdin"
+        )]
+        at_word: Option<usize>,
+        /// Optional explicit split time in seconds (strictly inside the segment).
+        #[arg(
+            long = "at-seconds",
+            value_name = "SECONDS",
+            requires = "segment",
+            conflicts_with = "spec_stdin"
+        )]
+        at_seconds: Option<f64>,
+        /// Trailing segment IDs from the same line to move with the second voice.
+        #[arg(
+            long = "trailing",
+            value_name = "ID",
+            num_args = 1..,
+            requires = "segment",
+            conflicts_with = "spec_stdin"
+        )]
+        trailing: Vec<u32>,
+        /// Existing same-track speaker ID (S1, S2, …) to assign to the second part; omit to create a new voice.
+        #[arg(
+            long = "speaker",
+            value_name = "SPEAKER",
+            conflicts_with = "spec_stdin"
+        )]
+        speaker: Option<String>,
+        /// Read a JSON `SplitSegmentSpec` from stdin instead.
+        #[arg(long)]
+        spec_stdin: bool,
     },
 }
 

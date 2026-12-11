@@ -88,6 +88,10 @@ pub struct TranscriptSegment<'m> {
     pub label: String,
     /// The text, trimmed.
     pub text: &'m str,
+    /// Whether the user edited this segment's text.
+    pub edited: bool,
+    /// The original ASR text before manual editing, when edited.
+    pub original_text: Option<&'m str>,
 }
 
 impl TranscriptSegment<'_> {
@@ -282,6 +286,8 @@ pub fn transcript<'m>(
                 overlapping_speech,
                 label,
                 text: seg.text.trim(),
+                edited: seg.original_text.is_some(),
+                original_text: seg.original_text.as_deref(),
             }
         })
         .filter(|s| filter.selects(s))
@@ -306,6 +312,8 @@ pub struct TranscriptLine {
     pub text: String,
     /// The merged segments, in order: the scope of "Only this line".
     pub segment_ids: Vec<u32>,
+    /// Whether any segment in this line had its text manually edited.
+    pub edited: bool,
 }
 
 impl TranscriptLine {
@@ -362,10 +370,13 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             && last.line_person.as_ref() == s.line_person()
             && last.overlapping_speech == s.overlapping_speech
         {
-            last.text.push(' ');
+            if !last.text.is_empty() && !s.text.is_empty() {
+                last.text.push(' ');
+            }
             last.text.push_str(s.text);
             last.end = last.end.max(s.end);
             last.segment_ids.push(s.segment_id);
+            last.edited |= s.edited;
             continue;
         }
         lines.push(TranscriptLine {
@@ -378,9 +389,126 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             label: s.label.clone(),
             text: s.text.to_owned(),
             segment_ids: vec![s.segment_id],
+            edited: s.edited,
         });
     }
     lines
+}
+
+/// Maps each non-empty segment ID that borders one or more emptied edited
+/// segments (`text` empty, `original_text` present) in the same
+/// `(effective_speaker, overlapping_speech)` chronological turn to those
+/// emptied segment IDs (in chronological order).
+///
+/// This keeps deleted sentences from both attributed and unattributed merged
+/// lines attached to their visible turn for `edited` badges and Restore
+/// without retaining active `utterance_people` voice evidence on empty text.
+pub(crate) fn emptied_edit_attachments(
+    meeting: &Meeting,
+) -> std::collections::BTreeMap<u32, Vec<u32>> {
+    let mut attachments = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+    if !meeting
+        .segments
+        .iter()
+        .any(|s| s.text.trim().is_empty() && s.original_text.is_some())
+    {
+        return attachments;
+    }
+    let attribution = ops::effective_attribution(meeting);
+    let mut all_order: Vec<usize> = (0..meeting.segments.len()).collect();
+    all_order.sort_by(|&a, &b| {
+        meeting.segments[a]
+            .start
+            .total_cmp(&meeting.segments[b].start)
+            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+    });
+    let turn_key = |i: usize| {
+        let seg = &meeting.segments[i];
+        (
+            seg.speaker.map(|id| ops::effective_speaker(meeting, id)),
+            !seg.speech_overlap.is_empty(),
+        )
+    };
+    let mut run_start = 0;
+    while run_start < all_order.len() {
+        let key = turn_key(all_order[run_start]);
+        let mut run_end = run_start + 1;
+        while run_end < all_order.len() && turn_key(all_order[run_end]) == key {
+            run_end += 1;
+        }
+        let run = &all_order[run_start..run_end];
+        let mut pos = 0;
+        while pos < run.len() {
+            let seg = &meeting.segments[run[pos]];
+            if !seg.text.trim().is_empty() || seg.original_text.is_none() {
+                pos += 1;
+                continue;
+            }
+            let gap_start = pos;
+            let mut emptied_ids = Vec::new();
+            while pos < run.len() && meeting.segments[run[pos]].text.trim().is_empty() {
+                if meeting.segments[run[pos]].original_text.is_some() {
+                    emptied_ids.push(meeting.segments[run[pos]].id);
+                }
+                pos += 1;
+            }
+            let gap_end = pos;
+            if emptied_ids.is_empty() {
+                continue;
+            }
+            let left = (0..gap_start)
+                .rev()
+                .map(|k| run[k])
+                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let right = (gap_end..run.len())
+                .map(|k| run[k])
+                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let mut targets = Vec::new();
+            match (left, right) {
+                (Some(l), Some(r))
+                    if attribution[l].line_person() == attribution[r].line_person() =>
+                {
+                    targets.push(meeting.segments[l].id);
+                }
+                (Some(l), Some(r)) => {
+                    targets.push(meeting.segments[l].id);
+                    targets.push(meeting.segments[r].id);
+                }
+                (Some(l), None) => targets.push(meeting.segments[l].id),
+                (None, Some(r)) => targets.push(meeting.segments[r].id),
+                (None, None) => {}
+            }
+            for target_id in targets {
+                let entry = attachments.entry(target_id).or_default();
+                for &empty_id in &emptied_ids {
+                    if !entry.contains(&empty_id) {
+                        entry.push(empty_id);
+                    }
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    attachments
+}
+
+/// Marks merged lines as `edited` when an adjacent segment of the same turn
+/// was emptied by an edit (`text` empty, `original_text` present).
+pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
+    let attachments = emptied_edit_attachments(meeting);
+    if attachments.is_empty() {
+        return;
+    }
+    for line in lines {
+        if !line.edited
+            && line
+                .segment_ids
+                .iter()
+                .any(|id| attachments.contains_key(id))
+        {
+            line.edited = true;
+        }
+    }
 }
 
 /// `[hh:mm:ss] Label: text`, the label written as `style` (`Plain` for

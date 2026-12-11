@@ -4483,6 +4483,7 @@ fn uninstall_allowlist_covers_profile_writers_and_preserves_only_unknown_entries
             "provider":"synthetic", "created_at":meeting.started_at, "markdown":"Synthetic generated note"
         })).unwrap());
         meeting.segments.push(schema::Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 0,
             track: "t0".into(),

@@ -302,6 +302,7 @@ proptest! {
                     review_dismissed_at: None,
                 });
                 m.segments.push(Segment {
+                    original_text: None,
                     id: (idx + 1) as u32,
                     track: "system".into(),
                     speaker: Some(sid),

@@ -327,6 +327,356 @@ pub(super) fn attribute(
     )
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditTranscriptSpecStdin {
+    #[serde(default)]
+    edits: Vec<ops::SegmentTextEdit>,
+    #[serde(default)]
+    restore: Vec<ops::SegmentFingerprint>,
+    #[serde(default)]
+    fence: Option<ops::SpeakerFence>,
+}
+
+pub(super) fn apply_transcript_text_spec(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    index: &mut broscribe_core::index::Index,
+    id: &broscribe_core::MeetingId,
+    edits: &[ops::SegmentTextEdit],
+    restore: &[ops::SegmentFingerprint],
+    fence: Option<&ops::SpeakerFence>,
+    model: Option<&str>,
+) -> Result<ops::EditTextOutcome> {
+    ops::apply_transcript_text_edits(tx, index, id, edits, restore, fence, model)
+}
+
+/// `transcript edit <meeting> (--segment <id> (--text-stdin | --restore) | --spec-stdin)`:
+/// correct saved transcript text or restore original ASR text. Text never passes in argv.
+pub(super) fn edit_transcript(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    segment: Option<u32>,
+    text_stdin: bool,
+    restore: bool,
+    spec_stdin: bool,
+) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let id = meeting_id(meeting)?;
+    let model = config.profile.speaker_embedding.clone();
+
+    enum Request {
+        Spec {
+            edits: Vec<ops::SegmentTextEdit>,
+            restore: Vec<ops::SegmentFingerprint>,
+            fence: Option<ops::SpeakerFence>,
+        },
+        SegmentText(u32, String),
+        SegmentRestore(u32),
+    }
+
+    let request = if spec_stdin {
+        let spec: EditTranscriptSpecStdin = ctx.input_json("transcript edit")?;
+        if spec.edits.is_empty() && spec.restore.is_empty() {
+            return Err(Error::InvalidInput(
+                "give at least one entry in `edits` or `restore`".into(),
+            ));
+        }
+        Request::Spec {
+            edits: spec.edits,
+            restore: spec.restore,
+            fence: spec.fence,
+        }
+    } else if text_stdin {
+        let seg_id = segment
+            .ok_or_else(|| Error::InvalidInput("give --segment with --text-stdin".into()))?;
+        let bytes = ctx.input_bytes("transcript text", ops::MAX_SEGMENT_TEXT_BYTES as u64)?;
+        if bytes.len() > ops::MAX_SEGMENT_TEXT_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "Transcript text is too long (at most {} bytes).",
+                ops::MAX_SEGMENT_TEXT_BYTES
+            )));
+        }
+        let raw = String::from_utf8(bytes)
+            .map_err(|_| Error::InvalidInput("Transcript text must be valid UTF-8.".into()))?;
+        let text = ops::validate_transcript_text(&raw)?;
+        Request::SegmentText(seg_id, text)
+    } else if restore {
+        let seg_id =
+            segment.ok_or_else(|| Error::InvalidInput("give --segment with --restore".into()))?;
+        Request::SegmentRestore(seg_id)
+    } else {
+        return Err(Error::InvalidInput(
+            "give --text-stdin, --restore or --spec-stdin".into(),
+        ));
+    };
+
+    let is_restore = match &request {
+        Request::SegmentRestore(_) => true,
+        Request::Spec { edits, restore, .. } => edits.is_empty() && !restore.is_empty(),
+        Request::SegmentText(_, _) => false,
+    };
+    let (outcome, publication) = ops::with_index_checked(
+        &lib,
+        || ctx.check_request_cancelled(),
+        |tx, index| {
+            let outcome = match &request {
+                Request::Spec {
+                    edits,
+                    restore,
+                    fence,
+                } => apply_transcript_text_spec(
+                    tx,
+                    index,
+                    &id,
+                    edits,
+                    restore,
+                    fence.as_ref(),
+                    Some(&model),
+                )?,
+                Request::SegmentText(seg_id, text) => {
+                    let before = tx.load_meeting(&id)?;
+                    let seg = before
+                        .segments
+                        .iter()
+                        .find(|s| s.id == *seg_id)
+                        .ok_or_else(|| {
+                            Error::InvalidInput(format!(
+                                "segment {seg_id} is not in {id}; the transcript changed; reload"
+                            ))
+                        })?;
+                    let edit = ops::SegmentTextEdit {
+                        fingerprint: ops::segment_fingerprint(seg),
+                        text: text.clone(),
+                    };
+                    ops::edit_transcript_text(tx, index, &id, &[edit], None, Some(&model))?
+                }
+                Request::SegmentRestore(seg_id) => {
+                    let before = tx.load_meeting(&id)?;
+                    let seg = before
+                        .segments
+                        .iter()
+                        .find(|s| s.id == *seg_id)
+                        .ok_or_else(|| {
+                            Error::InvalidInput(format!(
+                                "segment {seg_id} is not in {id}; the transcript changed; reload"
+                            ))
+                        })?;
+                    let fp = ops::segment_fingerprint(seg);
+                    ops::restore_transcript_text(tx, index, &id, &[fp], None, Some(&model))?
+                }
+            };
+            let after = tx.load_meeting(&id)?;
+            let publication = TranscriptRevision::capture(&after)?;
+            Ok((outcome, publication))
+        },
+    )?;
+
+    if outcome.changed {
+        super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+    }
+
+    let list = outcome
+        .segments
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.emit(
+        json!({
+            "meeting_id": outcome.meeting_id,
+            "segments": outcome.segments,
+            "changed": outcome.changed,
+            "restored": is_restore,
+        }),
+        |out| {
+            if !outcome.changed {
+                writeln!(out, "{id}: no transcript text changed")
+            } else if is_restore {
+                writeln!(out, "{id}: restored original text for segment(s) {list}")
+            } else {
+                writeln!(out, "{id}: updated transcript text for segment(s) {list}")
+            }
+        },
+    )
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LineSplitSpec {
+    pub fingerprints: Vec<ops::SegmentFingerprint>,
+    pub word_index: usize,
+    #[serde(default)]
+    pub split_at_s: Option<f64>,
+    #[serde(default)]
+    pub speaker_id: Option<SpeakerId>,
+    #[serde(default)]
+    pub fence: Option<ops::SpeakerFence>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum SplitStdin {
+    Line(LineSplitSpec),
+    Spec(ops::SplitSegmentSpec),
+}
+
+pub(super) fn resolve_split_stdin(
+    meeting: &broscribe_core::schema::Meeting,
+    input: &SplitStdin,
+) -> Result<ops::SplitSegmentSpec> {
+    match input {
+        SplitStdin::Spec(spec) => Ok(spec.clone()),
+        SplitStdin::Line(line) => {
+            if let Some(fence) = &line.fence {
+                ops::check_speaker_fence(meeting, fence)?;
+            }
+            if line.fingerprints.is_empty() {
+                return Err(Error::InvalidInput(
+                    "give at least one segment fingerprint to split".into(),
+                ));
+            }
+            let mut seg_ids = Vec::with_capacity(line.fingerprints.len());
+            for fp in &line.fingerprints {
+                let seg = meeting
+                    .segments
+                    .iter()
+                    .find(|s| ops::segment_fingerprint(s) == *fp)
+                    .ok_or_else(|| {
+                        Error::InvalidInput(
+                            "the transcript changed since these lines were read; reload".into(),
+                        )
+                    })?;
+                seg_ids.push(seg.id);
+            }
+            let target = match line.speaker_id {
+                Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
+                None => ops::SplitSpeakerTarget::NewSpeaker,
+            };
+            let mut spec = ops::plan_line_split(meeting, &seg_ids, line.word_index, target)?;
+            if let Some(t) = line.split_at_s {
+                let Some(point) = spec.split_segment.as_mut() else {
+                    return Err(Error::InvalidInput(
+                        "split_at_s applies only when splitting inside a segment".into(),
+                    ));
+                };
+                point.split_at_s = Some(t);
+            }
+            spec.fence = line.fence.clone();
+            Ok(spec)
+        }
+    }
+}
+
+/// `transcript split <meeting> (--segment <id> --at-word <n> [--at-seconds <f>] [--trailing <id>…] [--speaker <S#>] | --spec-stdin)`:
+/// split a merged turn at a word boundary into a new or existing speaker.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn split_transcript(
+    ctx: &mut Ctx<'_>,
+    meeting: &str,
+    segment: Option<u32>,
+    at_word: Option<usize>,
+    at_seconds: Option<f64>,
+    trailing: &[u32],
+    speaker: Option<&str>,
+    spec_stdin: bool,
+) -> Result<()> {
+    let config = ctx.config()?;
+    let lib = ctx.library_existing(&config)?;
+    let id = meeting_id(meeting)?;
+    let model = config.profile.speaker_embedding.clone();
+
+    let given_spec: Option<SplitStdin> = if spec_stdin {
+        Some(ctx.input_json("transcript split")?)
+    } else {
+        None
+    };
+    let target_speaker = match speaker {
+        Some(raw) => ops::SplitSpeakerTarget::Speaker {
+            speaker_id: speaker_id(raw)?,
+        },
+        None => ops::SplitSpeakerTarget::NewSpeaker,
+    };
+
+    let (outcome, publication) = ops::with_index_checked(
+        &lib,
+        || ctx.check_request_cancelled(),
+        |tx, index| {
+            let spec = match &given_spec {
+                Some(spec) => {
+                    let before = tx.load_meeting(&id)?;
+                    resolve_split_stdin(&before, spec)?
+                }
+                None => {
+                    let seg_id = segment.ok_or_else(|| {
+                        Error::InvalidInput("give --segment and --at-word, or --spec-stdin".into())
+                    })?;
+                    let word_index = at_word.ok_or_else(|| {
+                        Error::InvalidInput("give --at-word with --segment".into())
+                    })?;
+                    let before = tx.load_meeting(&id)?;
+                    let seg = before
+                        .segments
+                        .iter()
+                        .find(|s| s.id == seg_id)
+                        .ok_or_else(|| {
+                            Error::InvalidInput(format!(
+                                "segment {seg_id} is not in {id}; the transcript changed; reload"
+                            ))
+                        })?;
+                    let mut trailing_fps = Vec::with_capacity(trailing.len());
+                    for &tid in trailing {
+                        let tseg = before
+                            .segments
+                            .iter()
+                            .find(|s| s.id == tid)
+                            .ok_or_else(|| {
+                                Error::InvalidInput(format!(
+                                    "trailing segment {tid} is not in {id}; the transcript changed; reload"
+                                ))
+                            })?;
+                        trailing_fps.push(ops::segment_fingerprint(tseg));
+                    }
+                    ops::SplitSegmentSpec {
+                        split_segment: Some(ops::SegmentSplitPoint {
+                            fingerprint: ops::segment_fingerprint(seg),
+                            word_index,
+                            split_at_s: at_seconds,
+                        }),
+                        trailing_fingerprints: trailing_fps,
+                        target: target_speaker.clone(),
+                        fence: None,
+                    }
+                }
+            };
+            let outcome = ops::split_transcript_line(tx, index, &id, &spec, &model)?;
+            let after = tx.load_meeting(&id)?;
+            let publication = TranscriptRevision::capture(&after)?;
+            Ok((outcome, publication))
+        },
+    )?;
+
+    super::after_identity(ctx, &lib, &config, std::slice::from_ref(&publication));
+    let needs_worker = outcome.reembed_queued || outcome.voiceprints_withdrawn > 0;
+    let agent_notified = needs_worker && matches!(super::kick_agent(ctx), Ok(true));
+    let mut value = to_value(&outcome)?;
+    value["agent_notified"] = json!(agent_notified);
+    let right_ids = outcome
+        .right_segment_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.emit(value, |out| {
+        writeln!(
+            out,
+            "{id}: split at {} -> {} (segment(s) {right_ids})",
+            format_hms(outcome.split_at_s),
+            outcome.new_speaker
+        )
+    })
+}
+
 /// `--expect-generation INTEGRATION:N`.
 fn expected_generation(
     text: &str,

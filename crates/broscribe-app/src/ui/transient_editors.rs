@@ -100,6 +100,7 @@ const SURFACES: &[Surface] = &[
     ("views/meeting/overview.rs", "overview_actions", Menu, 2, Component),
     ("ui/naming_popover.rs", "open", Popover, 1, Component),
     ("views/meeting/saved_transcript.rs", "open_transcript_menu", Menu, 1, Component),
+    ("views/meeting/saved_transcript.rs", "open_transcript_text_edit", Field, 1, In("Transcript text editor")),
     ("views/meeting/speakers.rs", "open_speaker_menu", Menu, 2, Component),
     ("views/meeting/speakers.rs", "toggle_speaker_details", Popover, 1, Component),
     ("views/panel/dock_view.rs", "person_actions", Menu, 1, Component),

@@ -551,6 +551,7 @@ mod tests {
         );
         for s in &speakers {
             m.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: s.id.number(),
                 track: "t0".into(),

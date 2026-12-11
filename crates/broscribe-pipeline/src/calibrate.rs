@@ -677,6 +677,7 @@ fn merged_view(d: &CalData, model: &str, merge: Option<f32>) -> Result<(Vec<Spea
         .iter()
         .enumerate()
         .map(|(i, t)| Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: u32::try_from(i).unwrap_or(u32::MAX),
             track: TRACK_ID.to_owned(),

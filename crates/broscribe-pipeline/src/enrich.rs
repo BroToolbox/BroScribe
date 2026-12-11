@@ -2272,6 +2272,7 @@ mod tests {
 
     fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
         Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id,
             track: "t0".into(),
@@ -5009,6 +5010,7 @@ endpoint = "chat/completions"
             schema::now(),
         );
         let unknown_seg = |id: u32, start: f64, text: &str| schema::Segment {
+            original_text: None,
             id,
             track: "t0".into(),
             speaker: None,

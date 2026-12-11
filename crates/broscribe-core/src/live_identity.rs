@@ -1165,6 +1165,7 @@ mod tests {
         );
         meeting.processing.status = ProcessingStatus::Done;
         meeting.segments = vec![Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 0,
             track: "system".into(),

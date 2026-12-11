@@ -720,6 +720,7 @@ fn record_live_forget_voice_ends_suggestions_from_session_samples() {
 
 fn segment(id: u32, start: f64, end: f64, text: &str) -> Segment {
     Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id,
         track: "system".into(),

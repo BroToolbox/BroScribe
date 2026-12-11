@@ -1448,6 +1448,7 @@ mod tests {
             ghost.assignment = Assignment::Confirmed;
             m.speakers.push(ghost);
             m.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 900,
                 track: "t0".into(),
@@ -1715,6 +1716,7 @@ mod tests {
             ghost.assignment = Assignment::Confirmed;
             m.speakers.push(ghost);
             m.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 900,
                 track: "t0".into(),
@@ -2062,6 +2064,7 @@ mod tests {
                 }
                 m.segments = vec![
                     Segment {
+                        original_text: None,
                         speech_overlap: Vec::new(),
                         id: 0,
                         track: "t0".into(),
@@ -2072,6 +2075,7 @@ mod tests {
                         words: vec![],
                     },
                     Segment {
+                        original_text: None,
                         speech_overlap: Vec::new(),
                         id: 1,
                         track: "t1".into(),
@@ -2339,6 +2343,7 @@ mod tests {
         ];
         m.speaker_groups = vec![SpeakerGroup::new(sid(2), [sid(3)], GroupOrigin::User)];
         let seg = |id: u32, track: &str, speaker: u32| Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id,
             track: track.into(),

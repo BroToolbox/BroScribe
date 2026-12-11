@@ -142,6 +142,32 @@ enum SessionCommand {
         fingerprints: Vec<ops::SegmentFingerprint>,
         person: Option<String>,
     },
+    EditTranscriptText {
+        meeting: broscribe_core::MeetingId,
+        #[serde(default)]
+        edits: Vec<ops::SegmentTextEdit>,
+        #[serde(default)]
+        restore: Vec<ops::SegmentFingerprint>,
+        fence: Option<ops::SpeakerFence>,
+    },
+    SplitTranscriptLine {
+        meeting: broscribe_core::MeetingId,
+        #[serde(default)]
+        fingerprints: Vec<ops::SegmentFingerprint>,
+        #[serde(default)]
+        word_index: Option<usize>,
+        #[serde(default)]
+        split_at_s: Option<f64>,
+        #[serde(default)]
+        speaker_id: Option<broscribe_core::SpeakerId>,
+        #[serde(default)]
+        split_segment: Option<ops::SegmentSplitPoint>,
+        #[serde(default)]
+        trailing_fingerprints: Vec<ops::SegmentFingerprint>,
+        #[serde(default)]
+        target: Option<ops::SplitSpeakerTarget>,
+        fence: Option<ops::SpeakerFence>,
+    },
     ActionStatus {
         meeting: broscribe_core::MeetingId,
         id: String,
@@ -391,6 +417,65 @@ fn session_command(
                     )?;
                     vectors(tx, &meeting)?;
                     json!({ "meeting_id": meeting, "lines": fingerprints.len() })
+                }
+                SessionCommand::EditTranscriptText {
+                    meeting,
+                    edits,
+                    restore,
+                    fence,
+                } => {
+                    let outcome = super::write::apply_transcript_text_spec(
+                        tx,
+                        index,
+                        &meeting,
+                        &edits,
+                        &restore,
+                        fence.as_ref(),
+                        Some(model),
+                    )?;
+                    if outcome.changed {
+                        vectors(tx, &meeting)?;
+                    }
+                    json!(outcome)
+                }
+                SessionCommand::SplitTranscriptLine {
+                    meeting,
+                    fingerprints,
+                    word_index,
+                    split_at_s,
+                    speaker_id,
+                    split_segment,
+                    trailing_fingerprints,
+                    target,
+                    fence,
+                } => {
+                    let spec = if !fingerprints.is_empty() {
+                        let word_index = word_index.ok_or_else(|| {
+                            Error::InvalidInput(
+                                "give `word_index` with `fingerprints` to split a line".into(),
+                            )
+                        })?;
+                        super::write::SplitStdin::Line(super::write::LineSplitSpec {
+                            fingerprints,
+                            word_index,
+                            split_at_s,
+                            speaker_id,
+                            fence,
+                        })
+                    } else {
+                        super::write::SplitStdin::Spec(ops::SplitSegmentSpec {
+                            split_segment,
+                            trailing_fingerprints,
+                            target: target.unwrap_or_default(),
+                            fence,
+                        })
+                    };
+                    let before = tx.load_meeting(&meeting)?;
+                    let resolved = super::write::resolve_split_stdin(&before, &spec)?;
+                    let outcome =
+                        ops::split_transcript_line(tx, index, &meeting, &resolved, model)?;
+                    vectors(tx, &meeting)?;
+                    json!(outcome)
                 }
                 SessionCommand::ActionStatus {
                     meeting,
@@ -732,6 +817,7 @@ mod tests {
             .speakers
             .push(Speaker::new(SpeakerId::new(1).unwrap(), "t0"));
         let segment = broscribe_core::schema::Segment {
+            original_text: None,
             id: 1,
             track: "t0".into(),
             speaker: Some(SpeakerId::new(1).unwrap()),

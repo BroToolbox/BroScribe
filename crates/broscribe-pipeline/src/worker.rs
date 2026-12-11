@@ -43,7 +43,7 @@
 //! a later job). `done` jobs of the confirm, playback and vectors kinds are
 //! removed right away, so enqueueing the same key later runs it again.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -51,8 +51,8 @@ use broscribe_core::identity;
 use broscribe_core::index::Index;
 use broscribe_core::ops::{
     ConfirmationSample, HINTS_JSON, LineConfirmationInput, SegmentFingerprint,
-    cap_confirmed_voiceprints, line_sample_supported, playback_cache_candidate,
-    ready_playback_cache,
+    SpeakerCentroidsInput, cap_confirmed_voiceprints, line_sample_supported,
+    playback_cache_candidate, ready_playback_cache,
 };
 use broscribe_core::process::ProcessProbe;
 use broscribe_core::publication::{RetentionTarget, TranscriptRevision};
@@ -70,6 +70,7 @@ use broscribe_models::{ModelProvider, ModelSet};
 use serde::{Deserialize, Serialize};
 
 use crate::Env;
+use crate::analyze::{centroid_of, stored_clean_turns};
 use crate::audio::TARGET_RATE;
 use crate::batch::{BatchSummary, MeetingFailure, job_batch_active, resume_batches};
 #[cfg(test)]
@@ -1717,6 +1718,9 @@ fn confirm_job(
     emit: EventSink<'_>,
 ) -> Result<(String, Option<RetentionTarget>)> {
     let publication: ConfirmationPublication = input(job)?;
+    if job.input.get("speakers").is_some() {
+        return confirm_centroids_job(env, provider, lease, job, data_dir, emit, &publication);
+    }
     if job.input.get("lines").is_some() {
         return confirm_lines_job(env, provider, lease, job, data_dir, emit, &publication);
     }
@@ -1871,6 +1875,254 @@ fn confirm_lines_job(
     })
 }
 
+fn centroids_meeting(
+    lib: &Library,
+    data_dir: &Path,
+    inp: &SpeakerCentroidsInput,
+) -> Result<Option<Meeting>> {
+    let active = broscribe_core::config::Config::load(data_dir)?
+        .profile
+        .speaker_embedding;
+    if inp.model != active {
+        return Ok(None);
+    }
+    match lib.load_meeting(&inp.meeting_id) {
+        Ok(meeting)
+            if meeting.speaker_namespace == inp.speaker_namespace
+                && meeting.processing.status == schema::ProcessingStatus::Done =>
+        {
+            Ok(Some(meeting))
+        }
+        Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn speaker_centroid_turns(meeting: &Meeting, speaker_id: SpeakerId) -> Vec<(f64, f64)> {
+    let mut turns = stored_clean_turns(meeting, speaker_id);
+    if let Some(person) = meeting.speaker(speaker_id).and_then(|s| s.named_person()) {
+        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
+        turns.retain(|&(a, b)| evidence.allows_sample(speaker_id, person, a, b));
+    } else if !meeting.utterance_people.is_empty() {
+        let evidence = broscribe_core::ops::UserSpeakerEvidence::of(meeting);
+        let named = evidence.raw_lines(speaker_id);
+        if !named.is_empty() {
+            turns.retain(|&(a, b)| named.iter().all(|line| b <= line.start || a >= line.end));
+        }
+    }
+    turns
+}
+
+fn centroid_speaker_forgotten(
+    lib: &Library,
+    inp: &SpeakerCentroidsInput,
+    meeting: &Meeting,
+    id: SpeakerId,
+) -> Result<bool> {
+    let Some(sp) = meeting.speaker(id) else {
+        return Ok(true);
+    };
+    if let Some((pid, fence)) = inp.forget_fences.get(&id)
+        && (sp.named_person() != Some(pid)
+            || broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != *fence)
+    {
+        return Ok(true);
+    }
+    if let Some(pid) = sp.named_person() {
+        let expected = inp
+            .person_forget_fences
+            .get(pid)
+            .map(String::as_str)
+            .unwrap_or(broscribe_core::live_identity::NEVER_FORGOTTEN);
+        if broscribe_core::live_identity::forget_fence(lib, pid.as_str())? != expected {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn confirm_centroids_job(
+    env: &Env<'_>,
+    provider: &dyn ModelProvider,
+    lease: &LeaseHandle,
+    job: &Job,
+    data_dir: &Path,
+    emit: EventSink<'_>,
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
+    let inp: SpeakerCentroidsInput = input(job)?;
+    let snapshot = env
+        .lib
+        .write(|tx| centroids_meeting(tx.library(), data_dir, &inp))?;
+    let Some(snapshot) = snapshot else {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok((
+            "skipped: speaker centroid refresh is no longer current".into(),
+            None,
+        ));
+    };
+    struct CentroidTarget {
+        id: SpeakerId,
+        track: String,
+        turns: Vec<(f64, f64)>,
+    }
+    let mut targets = Vec::new();
+    for &id in &inp.speakers {
+        let Some(sp) = snapshot.speaker(id) else {
+            continue;
+        };
+        if sp.centroid.is_some() || centroid_speaker_forgotten(env.lib, &inp, &snapshot, id)? {
+            continue;
+        }
+        let turns = speaker_centroid_turns(&snapshot, id);
+        if !turns.is_empty() {
+            targets.push(CentroidTarget {
+                id,
+                track: sp.track.clone(),
+                turns,
+            });
+        }
+    }
+    if targets.is_empty() {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok(("no speakers needing centroid refresh".into(), None));
+    }
+    let track_sources: BTreeMap<String, crate::audio::TrackSource> =
+        crate::audio::meeting_tracks(&snapshot)
+            .into_iter()
+            .map(|s| (s.track.clone(), s))
+            .collect();
+    let mut decoded: BTreeMap<String, (crate::audio::TrackSource, Vec<f32>)> = BTreeMap::new();
+    for target in &targets {
+        if decoded.contains_key(&target.track) {
+            continue;
+        }
+        let Some(source) = track_sources.get(&target.track) else {
+            continue;
+        };
+        if let Some(samples) = decode_confirmation_track(env.lib, env.decoders, &snapshot, source)?
+        {
+            decoded.insert(target.track.clone(), (source.clone(), samples));
+        }
+    }
+    if decoded.is_empty() {
+        lease.commit(env.lib, JobState::Done, |_, _| Ok(()))?;
+        return Ok(("recording unavailable for centroid refresh".into(), None));
+    }
+    emit(&WorkerEvent::job(
+        WorkerEventKind::Progress,
+        job,
+        Some(0.1),
+        Some("embedding split speakers".into()),
+    ));
+    let embedder = provider.load_embedder(&inp.model)?;
+    let mut centroids: Vec<(SpeakerId, schema::Centroid)> = Vec::new();
+    for target in &targets {
+        let Some((source, samples)) = decoded.get(&target.track) else {
+            continue;
+        };
+        let local_turns: Vec<_> = target
+            .turns
+            .iter()
+            .map(|&(a, b)| ((a - source.offset_s).max(0.0), b - source.offset_s))
+            .filter(|&(a, b)| b > a)
+            .collect();
+        if let Some(mut c) = centroid_of(samples, &local_turns, embedder.as_ref())? {
+            for range in &mut c.ranges {
+                *range = range.map(|t| (f64::from(t) + source.offset_s) as f32);
+            }
+            centroids.push((target.id, c));
+        }
+    }
+    emit(&WorkerEvent::job(
+        WorkerEventKind::Progress,
+        job,
+        Some(0.9),
+        Some("saving updated speaker centroids".into()),
+    ));
+    lease.commit(env.lib, JobState::Done, |tx, _| {
+        commit_speaker_centroids(tx, data_dir, &inp, &snapshot, &centroids, publication)
+    })
+}
+
+fn commit_speaker_centroids(
+    tx: &mut broscribe_core::WriteTx<'_>,
+    data_dir: &Path,
+    inp: &SpeakerCentroidsInput,
+    snapshot: &Meeting,
+    centroids: &[(SpeakerId, schema::Centroid)],
+    publication: &ConfirmationPublication,
+) -> Result<(String, Option<RetentionTarget>)> {
+    let Some(mut meeting) = centroids_meeting(tx.library(), data_dir, inp)? else {
+        return Ok((
+            "skipped: speaker centroid refresh is no longer current".into(),
+            None,
+        ));
+    };
+    let same_recording = meeting.recording.as_ref().map(|r| &r.sha256)
+        == snapshot.recording.as_ref().map(|r| &r.sha256);
+    if !same_recording {
+        return Ok(("skipped: the recording changed".into(), None));
+    }
+    let lib = tx.library().clone();
+    let mut updated_ids = Vec::new();
+    for (id, c) in centroids {
+        if centroid_speaker_forgotten(&lib, inp, &meeting, *id)? {
+            continue;
+        }
+        let unchanged = meeting.speaker(*id).is_some_and(|s| s.centroid.is_none())
+            && speaker_centroid_turns(&meeting, *id) == speaker_centroid_turns(snapshot, *id);
+        if unchanged && let Some(sp) = meeting.speaker_mut(*id) {
+            sp.centroid = Some(c.clone());
+            updated_ids.push(*id);
+        }
+    }
+    let updated = updated_ids.len();
+    if updated == 0 {
+        return Ok(("no speaker centroids updated".into(), None));
+    }
+    meeting.updated_at = schema::now();
+    tx.save_meeting(&meeting)?;
+    let mut index = Index::open(tx.root())?;
+    index.upsert_meeting(tx, &meeting)?;
+    let revision = TranscriptRevision::capture(&meeting)?;
+    // Now that the clean centroid is saved, queue confirmation refresh for any
+    // confirmed affected speaker whose voice wasn't forgotten meanwhile.
+    if !inp.reconfirm_speakers.is_empty() {
+        let queue = Queue::open(tx.root())?;
+        for &sp_id in &updated_ids {
+            let Some((pid, fence)) = inp.reconfirm_speakers.get(&sp_id) else {
+                continue;
+            };
+            let still_confirmed = meeting.speaker(sp_id).is_some_and(|s| {
+                s.assignment == Assignment::Confirmed && s.named_person() == Some(pid)
+            });
+            if !still_confirmed
+                || broscribe_core::live_identity::forget_fence(&lib, pid.as_str())? != *fence
+            {
+                continue;
+            }
+            let key = broscribe_core::ops::reconfirm_job_key(&meeting.id, sp_id, pid, &inp.model);
+            queue.enqueue_confirmation(
+                tx,
+                &key,
+                serde_json::json!({
+                    "meeting_id": meeting.id,
+                    "speaker_id": sp_id,
+                    "person_id": pid,
+                    "model": inp.model,
+                }),
+                &revision,
+            )?;
+        }
+    }
+    if let Some(approval) = &publication.search_confirmation {
+        tx.bind_learning_search(approval);
+    }
+    broscribe_core::learning::request_for_publication(tx, &inp.model, &revision)?;
+    Ok((format!("{updated} speaker centroids refreshed"), None))
+}
+
 fn commit_line_confirmation(
     tx: &mut broscribe_core::WriteTx<'_>,
     data_dir: &Path,
@@ -1992,15 +2244,24 @@ fn commit_confirmation(
         .map(|c| c.vector())
         .transpose()?;
     let user = broscribe_core::ops::UserSpeakerEvidence::of(&meeting);
+    let shown_speaker = broscribe_core::ops::effective_speaker(&meeting, inp.speaker_id);
+    let current_runs =
+        crate::analyze::speaker_ranges(&crate::analyze::segment_runs(&meeting), shown_speaker);
+    let rounding = broscribe_core::live_identity::ROUNDING_S;
     let prints: Vec<Voiceprint> = samples
         .iter()
         .filter(|s| {
-            user.allows_sample(
-                inp.speaker_id,
-                &inp.person_id,
-                f64::from(s.start),
-                f64::from(s.end),
-            )
+            let range_owned = current_runs.iter().any(|&(from, to)| {
+                f64::from(s.start.next_up()) >= from - rounding
+                    && f64::from(s.end.next_down()) <= to + rounding
+            });
+            range_owned
+                && user.allows_sample(
+                    inp.speaker_id,
+                    &inp.person_id,
+                    f64::from(s.start),
+                    f64::from(s.end),
+                )
         })
         .map(|s| {
             sample_voiceprint(
@@ -2318,7 +2579,7 @@ mod tests {
     use broscribe_core::ops;
     use broscribe_models::fakes::FakeModelProvider;
 
-    fn run(fx: &Fixture, cache: &Path) -> (WorkerSummary, Vec<WorkerEvent>) {
+    pub(super) fn run(fx: &Fixture, cache: &Path) -> (WorkerSummary, Vec<WorkerEvent>) {
         let mut events = Vec::new();
         let summary = work_queue(
             &fx.env(),
@@ -5814,5 +6075,382 @@ mod follow_up_tests {
         );
         lease.release(&fx.lib).unwrap();
         assert_eq!(queue.get(&job).unwrap().state, JobState::Done);
+    }
+
+    #[test]
+    fn split_merged_voices_reembeds_clean_centroids_and_recognises_second_person() {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil::models;
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let model = fx.config.profile.speaker_embedding.clone();
+        assert!(
+            fx.config
+                .thresholds(&model)
+                .and_then(|t| t.auto_name)
+                .is_some()
+        );
+
+        let cache = fx._tmp.path().join("cache");
+        let mut m = models();
+        let s1 = SpeakerId::new(1).unwrap();
+
+        // Enrol Ana (voice 0) and Bruno (voice 1) from separate clean meetings.
+        let ana_wav = fx.wav("ana.wav", &[(Some(0), 4.0)]);
+        let ana_out = import_file(&fx.env(), &mut m, &ana_wav, &ImportOptions::default()).unwrap();
+        let ana = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                m.embedder.as_ref(),
+                &ana_out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &ana_out.meeting_id,
+                s1,
+                "Ana Example",
+                samples,
+                &model,
+            )
+        })
+        .unwrap();
+
+        let bruno_wav = fx.wav("bruno.wav", &[(Some(3), 4.0)]);
+        let bruno_out =
+            import_file(&fx.env(), &mut m, &bruno_wav, &ImportOptions::default()).unwrap();
+        let bruno = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                m.embedder.as_ref(),
+                &bruno_out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &bruno_out.meeting_id,
+                s1,
+                "Bruno Example",
+                samples,
+                &model,
+            )
+        })
+        .unwrap();
+
+        let ana_vec = fx.lib.load_voiceprints(&ana.person_id).unwrap().embeddings[0]
+            .vector()
+            .unwrap();
+        let bruno_vec = fx
+            .lib
+            .load_voiceprints(&bruno.person_id)
+            .unwrap()
+            .embeddings[0]
+            .vector()
+            .unwrap();
+        let ab = identity::cosine(&ana_vec, &bruno_vec);
+        assert!(
+            ab < 0.5,
+            "Ana and Bruno should be distinct voices, got cosine {ab}"
+        );
+
+        // Import a meeting containing Ana [0..3s] followed immediately by Bruno [3..6s].
+        // Simulate diarization having merged both voices into a single S1 segment.
+        let mixed_wav = fx.wav("mixed.wav", &[(Some(0), 3.0), (Some(3), 3.0)]);
+        let mixed_out =
+            import_file(&fx.env(), &mut m, &mixed_wav, &ImportOptions::default()).unwrap();
+        let words = vec![
+            schema::Word {
+                text: "Ana".into(),
+                start: 0.0,
+                end: 1.5,
+            },
+            schema::Word {
+                text: "speaks.".into(),
+                start: 1.5,
+                end: 3.0,
+            },
+            schema::Word {
+                text: "Bruno".into(),
+                start: 3.0,
+                end: 4.5,
+            },
+            schema::Word {
+                text: "replies.".into(),
+                start: 4.5,
+                end: 6.0,
+            },
+        ];
+        fx.lib
+            .write(|tx| {
+                let mut meeting = tx.library().load_meeting(&mixed_out.meeting_id)?;
+                let track = meeting.speakers[0].track.clone();
+                let mut sp1 = schema::Speaker::new(s1, &track);
+                sp1.talk_s = 6.0;
+                sp1.clean_speech = vec![[0.0, 6.0]];
+                sp1.centroid = meeting.speakers[0].centroid.clone();
+                meeting.speakers = vec![sp1];
+                meeting.segments = vec![schema::Segment {
+                    id: 0,
+                    track,
+                    speaker: Some(s1),
+                    start: 0.0,
+                    end: 6.0,
+                    text: "Ana speaks. Bruno replies.".into(),
+                    original_text: None,
+                    words,
+                    speech_overlap: Vec::new(),
+                }];
+                tx.save_meeting(&meeting)?;
+                Index::open(tx.root())?.upsert_meeting(tx, &meeting)
+            })
+            .unwrap();
+
+        // Confirm S1 as Ana before splitting — this stores a contaminated [0..6s] sample.
+        ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                m.embedder.as_ref(),
+                &mixed_out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(
+                tx,
+                idx,
+                &mixed_out.meeting_id,
+                s1,
+                "Ana Example",
+                samples,
+                &model,
+            )
+        })
+        .unwrap();
+        super::tests::run(&fx, &cache);
+
+        // Now split the merged line at word 2 ("Bruno", t = 3.0s) into a new voice!
+        let before_split = fx.lib.load_meeting(&mixed_out.meeting_id).unwrap();
+        let spec =
+            ops::plan_line_split(&before_split, &[0], 2, ops::SplitSpeakerTarget::NewSpeaker)
+                .unwrap();
+        let outcome = ops::with_index(&fx.lib, |tx, idx| {
+            ops::split_transcript_line(tx, idx, &mixed_out.meeting_id, &spec, &model)
+        })
+        .unwrap();
+        assert!(outcome.speaker_created);
+        assert!(outcome.voiceprints_withdrawn >= 1);
+        assert!(outcome.reembed_queued);
+
+        // Run the background worker: it refreshes centroids for S1 and S2, refreshes
+        // Ana's confirmation sample using only [0..3s], and runs reidentify.
+        let (summary, events) = super::tests::run(&fx, &cache);
+        assert!(summary.done >= 2, "{events:?}");
+
+        let after = fx.lib.load_meeting(&mixed_out.meeting_id).unwrap();
+        let sp1 = after.speaker(s1).unwrap();
+        let sp2 = after.speaker(outcome.new_speaker).unwrap();
+        // S1 has a clean voice-0 centroid, S2 has a clean voice-1 centroid.
+        let c1 = sp1
+            .centroid
+            .as_ref()
+            .expect("S1 centroid refreshed")
+            .vector()
+            .unwrap();
+        let c2 = sp2
+            .centroid
+            .as_ref()
+            .expect("S2 centroid computed")
+            .vector()
+            .unwrap();
+        assert!(identity::cosine(&c1, &ana_vec) > 0.9, "S1 matches Ana");
+        assert!(identity::cosine(&c2, &bruno_vec) > 0.9, "S2 matches Bruno");
+        assert!(identity::cosine(&c1, &c2) < 0.5, "S1 and S2 are distinct");
+
+        // Reidentify automatically recognised S2 as Bruno!
+        assert_eq!(sp2.person_id.as_ref(), Some(&bruno.person_id));
+        assert_eq!(sp2.assignment, Assignment::Auto);
+
+        // Ana's samples from this meeting cover only [0..3s] (no Bruno contamination).
+        let ana_vps = fx.lib.load_voiceprints(&ana.person_id).unwrap();
+        let mixed_samples: Vec<_> = ana_vps
+            .embeddings
+            .iter()
+            .filter(|vp| vp.source.meeting_id.as_ref() == Some(&mixed_out.meeting_id))
+            .collect();
+        assert!(!mixed_samples.is_empty());
+        assert!(
+            mixed_samples.iter().all(|vp| vp.source.end <= 3.05),
+            "Ana's samples must not include Bruno's audio: {mixed_samples:?}"
+        );
+    }
+
+    #[test]
+    fn split_centroid_job_never_rebuilds_a_forgotten_voice_and_drops_stale_in_flight_confirmation()
+    {
+        use crate::import::{ImportOptions, import_file};
+        use crate::testutil;
+        use broscribe_core::ops;
+
+        let fx = Fixture::new();
+        let cache = fx._tmp.path().join("cache");
+        let model = fx.config.profile.speaker_embedding.clone();
+        let mut m = testutil::models();
+
+        // Import a meeting with voice 0 [0..3s] and voice 3 [3..6s] merged on one segment.
+        let wav = fx.wav("merged.wav", &[(Some(0), 3.0), (Some(3), 3.0)]);
+        let out = import_file(&fx.env(), &mut m, &wav, &ImportOptions::default()).unwrap();
+        let s1 = SpeakerId::new(1).unwrap();
+        let mut meeting = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        meeting.speakers.truncate(1);
+        meeting.speakers[0].id = s1;
+        meeting.speakers[0].clean_speech = vec![[0.0, 6.0]];
+        meeting.speakers[0].talk_s = 6.0;
+        let audio = testutil::conversation(&[(Some(0), 3.0), (Some(3), 3.0)]);
+        meeting.speakers[0].centroid =
+            crate::analyze::centroid_of(&audio, &[(0.0, 6.0)], m.embedder.as_ref()).unwrap();
+        meeting.segments = vec![schema::Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(s1),
+            start: 0.0,
+            end: 6.0,
+            text: "First voice. Second voice.".into(),
+            original_text: None,
+            words: vec![
+                schema::Word {
+                    text: "First".into(),
+                    start: 0.0,
+                    end: 1.5,
+                },
+                schema::Word {
+                    text: "voice.".into(),
+                    start: 1.5,
+                    end: 3.0,
+                },
+                schema::Word {
+                    text: "Second".into(),
+                    start: 3.0,
+                    end: 4.5,
+                },
+                schema::Word {
+                    text: "voice.".into(),
+                    start: 4.5,
+                    end: 6.0,
+                },
+            ],
+            speech_overlap: Vec::new(),
+        }];
+        fx.lib
+            .write(|tx| {
+                tx.save_meeting(&meeting)?;
+                Index::rebuild(tx)
+            })
+            .unwrap();
+
+        let ana = ops::with_index(&fx.lib, |tx, idx| {
+            let samples = confirmation_samples(
+                tx.library(),
+                &fx.chain,
+                m.embedder.as_ref(),
+                &out.meeting_id,
+                s1,
+            )?;
+            ops::name_speaker(tx, idx, &out.meeting_id, s1, "Ana Example", samples, &model)
+        })
+        .unwrap();
+        // Capture pre-split confirmation samples (covering [0..6s]) before splitting.
+        let pre_split_samples =
+            confirmation_samples(&fx.lib, &fx.chain, m.embedder.as_ref(), &out.meeting_id, s1)
+                .unwrap();
+        assert!(!pre_split_samples.is_empty());
+
+        // Split [0..6s] at word 2 (3.0s) — queues centroid refresh & deferred reconfirm for S1.
+        let before_split = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        let spec =
+            ops::plan_line_split(&before_split, &[0], 2, ops::SplitSpeakerTarget::NewSpeaker)
+                .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::split_transcript_line(tx, idx, &out.meeting_id, &spec, &model)
+        })
+        .unwrap();
+
+        // An in-flight confirmation job that sampled [0..6s] before the split must NOT commit.
+        let confirm = ConfirmInput {
+            meeting_id: out.meeting_id.clone(),
+            speaker_id: s1,
+            person_id: ana.person_id.clone(),
+            model: model.clone(),
+        };
+        let ns = fx
+            .lib
+            .load_meeting(&out.meeting_id)
+            .unwrap()
+            .speaker_namespace;
+        // Temporarily restore a dummy centroid so confirm_stale_reason doesn't short-circuit first,
+        // exercising the range-ownership filter directly.
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&out.meeting_id)?;
+                m.speaker_mut(s1).unwrap().centroid =
+                    Some(schema::Centroid::new(&model, &[1.0, 0.0, 0.0, 0.0], 1));
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        let (msg, _) = fx
+            .lib
+            .write(|tx| {
+                commit_confirmation(
+                    tx,
+                    &confirm,
+                    &model,
+                    &ns,
+                    &pre_split_samples,
+                    &LiveConfirmationFence::default(),
+                    &ConfirmationPublication::default(),
+                )
+            })
+            .unwrap();
+        assert_eq!(msg, "no eligible audio to sample");
+        // Restore centroid to None, then run forget-voice for Ana BEFORE queue work runs.
+        fx.lib
+            .write(|tx| {
+                let mut m = tx.library().load_meeting(&out.meeting_id)?;
+                m.speaker_mut(s1).unwrap().centroid = None;
+                tx.save_meeting(&m)
+            })
+            .unwrap();
+        ops::with_index(&fx.lib, |tx, idx| {
+            ops::forget_voice(tx, idx, ana.person_id.as_str())
+        })
+        .unwrap();
+
+        // Now run the queued centroid worker: S1 (Ana, forgotten) must stay centroid=None
+        // and Ana must stay with 0 voiceprints, while S2 (unnamed) still gets its centroid.
+        let _ = super::tests::run(&fx, &cache);
+        let after = fx.lib.load_meeting(&out.meeting_id).unwrap();
+        assert!(
+            after.speaker(s1).unwrap().centroid.is_none(),
+            "forgotten voice centroid must not be recreated"
+        );
+        assert!(
+            fx.lib
+                .load_voiceprints(&ana.person_id)
+                .unwrap()
+                .embeddings
+                .is_empty(),
+            "forgotten voice must not receive new confirmation samples"
+        );
+        assert!(
+            after
+                .speaker(SpeakerId::new(2).unwrap())
+                .unwrap()
+                .centroid
+                .is_some(),
+            "unforgotten newly split speaker still receives its centroid"
+        );
     }
 }

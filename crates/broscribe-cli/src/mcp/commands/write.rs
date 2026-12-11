@@ -471,6 +471,88 @@ impl Server {
     }
 
     #[tool(
+        description = "Edit or restore saved transcript text. Refuses stale fingerprints.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn edit_transcript_text(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<EditTranscriptTextInput>,
+    ) -> CallToolResult {
+        let mut edits = Vec::new();
+        let mut restore = Vec::new();
+        for entry in p.edits {
+            match entry.text {
+                Some(text) => edits.push(json!({ "fingerprint": entry.fingerprint, "text": text })),
+                None => restore.push(entry.fingerprint),
+            }
+        }
+        if edits.is_empty() && restore.is_empty() {
+            return reply::<Value>(Err(Error::InvalidInput(
+                "supply at least one edit entry".into(),
+            )));
+        }
+        self.command_write(
+            &ctx,
+            Command::Transcript {
+                action: Some(TranscriptCmd::Edit {
+                    meeting: p.meeting_id,
+                    segment: None,
+                    text_stdin: false,
+                    restore: false,
+                    spec_stdin: true,
+                }),
+                args: TranscriptArgs::default(),
+            },
+            Some(json!({ "edits": edits, "restore": restore, "fence": p.fence }).to_string()),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Split a merged speech turn into a new or existing speaker.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn split_transcript_line(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SplitTranscriptLineInput>,
+    ) -> CallToolResult {
+        let spec = json!({
+            "fingerprints": p.fingerprints,
+            "word_index": p.word_index,
+            "split_at_s": p.split_at_s,
+            "speaker_id": p.speaker_id,
+            "fence": p.fence,
+        });
+        self.command_write(
+            &ctx,
+            Command::Transcript {
+                action: Some(TranscriptCmd::Split {
+                    meeting: p.meeting_id,
+                    segment: None,
+                    at_word: None,
+                    at_seconds: None,
+                    trailing: vec![],
+                    speaker: None,
+                    spec_stdin: true,
+                }),
+                args: TranscriptArgs::default(),
+            },
+            Some(spec.to_string()),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Queue transcription or full reprocessing of an existing meeting.",
         annotations(
             read_only_hint = false,

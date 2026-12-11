@@ -90,6 +90,34 @@ fn speaker_identity(speaker: &Speaker) -> Speaker {
     identity
 }
 
+/// Checks whether `current` matches `expected`, permitting background voice-only
+/// `reidentify` output (`Auto(Voice)` or non-live `Suggested`) when `expected`
+/// was left unnamed (`Assignment::None`) by a split. Manual confirmations,
+/// rejections, dismissals and non-voice assignments stay strictly fenced.
+fn speaker_matches_allowing_reidentify(current: &Speaker, expected: &Speaker) -> bool {
+    let cur_id = speaker_identity(current);
+    let exp_id = speaker_identity(expected);
+    if cur_id == exp_id {
+        return true;
+    }
+    if exp_id.assignment != Assignment::None {
+        return false;
+    }
+    let is_bg_reidentify = (cur_id.assignment == Assignment::Auto
+        && cur_id.auto_source == Some(schema::AutoNameSource::Voice))
+        || (cur_id.assignment == Assignment::Suggested && cur_id.live_suggestion_lines.is_none());
+    if !is_bg_reidentify {
+        return false;
+    }
+    let mut stripped = cur_id;
+    stripped.assignment = Assignment::None;
+    stripped.person_id = None;
+    stripped.auto_source = None;
+    stripped.score = None;
+    stripped.suggestion = None;
+    stripped == exp_id
+}
+
 fn line_maps(meeting: &Meeting) -> LineMaps {
     meeting
         .generated()
@@ -126,6 +154,7 @@ struct MeetingState {
     groups: Vec<SpeakerGroup>,
     separated: Vec<[SpeakerId; 2]>,
     participants: Vec<Participant>,
+    segments: Vec<Segment>,
     lines: Vec<UtterancePerson>,
     live: Vec<LiveAttribution>,
     generated: LineMaps,
@@ -141,10 +170,11 @@ impl MeetingState {
                 .as_ref()
                 .map(|e| (e.created_at, e.actions.clone())),
             namespace: meeting.speaker_namespace.clone(),
-            speakers: meeting.speakers.iter().map(speaker_identity).collect(),
+            speakers: meeting.speakers.clone(),
             groups: meeting.speaker_groups.clone(),
             separated: meeting.not_same.clone(),
             participants: meeting.participants.clone(),
+            segments: meeting.segments.clone(),
             lines: meeting.utterance_people.clone(),
             live: meeting.live_attributions.clone(),
             generated: line_maps(meeting),
@@ -160,9 +190,14 @@ struct MeetingChange {
     actions_revision: Option<DateTime<FixedOffset>>,
     namespace: String,
     speakers: Vec<Change<Speaker>>,
+    speakers_added: Vec<Speaker>,
+    speakers_removed: Vec<Speaker>,
+    speaker_clean_speech: BTreeMap<SpeakerId, Change<Vec<[f64; 2]>>>,
+    speaker_centroids: BTreeMap<SpeakerId, Change<Option<schema::Centroid>>>,
     groups: Option<Change<Vec<SpeakerGroup>>>,
     separated: Option<Change<Vec<[SpeakerId; 2]>>>,
     participants: Option<Change<Vec<Participant>>>,
+    segments: BTreeMap<u32, Change<Option<Segment>>>,
     lines: Option<Change<Vec<UtterancePerson>>>,
     live: Option<Change<Vec<LiveAttribution>>>,
     generated: Option<Change<LineMaps>>,
@@ -183,21 +218,83 @@ impl MeetingChange {
             }
             _ => (Vec::new(), None),
         };
+        let mut after_speakers: BTreeMap<SpeakerId, Speaker> =
+            after.speakers.into_iter().map(|s| (s.id, s)).collect();
+        let mut speakers = Vec::new();
+        let mut speakers_removed = Vec::new();
+        let mut speaker_clean_speech = BTreeMap::new();
+        let mut speaker_centroids = BTreeMap::new();
+        for old in before.speakers {
+            match after_speakers.remove(&old.id) {
+                Some(new) => {
+                    if let Some(c) = Change::between(speaker_identity(&old), speaker_identity(&new))
+                    {
+                        speakers.push(c);
+                    }
+                    if let Some(c) = Change::between(old.clean_speech, new.clean_speech) {
+                        speaker_clean_speech.insert(old.id, c);
+                        if old.centroid.is_none() && new.centroid.is_none() {
+                            // A background worker may populate this speaker's centroid from
+                            // the post-edit clean_speech before Undo/Redo runs; record the
+                            // `None` centroid so replay clears any worker-computed centroid
+                            // and queues re-embedding from the restored clean_speech.
+                            speaker_centroids.insert(
+                                old.id,
+                                Change {
+                                    before: None,
+                                    after: None,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(c) = Change::between(old.centroid, new.centroid) {
+                        speaker_centroids.insert(old.id, c);
+                    }
+                }
+                None => speakers_removed.push(old),
+            }
+        }
+        let speakers_added: Vec<Speaker> = after_speakers.into_values().collect();
+
+        let segments = if before.segments == after.segments {
+            BTreeMap::new()
+        } else {
+            let mut after_segs: BTreeMap<u32, Segment> =
+                after.segments.into_iter().map(|s| (s.id, s)).collect();
+            let mut diff = BTreeMap::new();
+            for old in before.segments {
+                let id = old.id;
+                if let Some(c) = Change::between(Some(old), after_segs.remove(&id)) {
+                    diff.insert(id, c);
+                }
+            }
+            for (id, new) in after_segs {
+                diff.insert(
+                    id,
+                    Change {
+                        before: None,
+                        after: Some(new),
+                    },
+                );
+            }
+            diff
+        };
+
         let change = Self {
             title: Change::between(before.title, after.title),
             tags: Change::between(before.tags, after.tags),
             actions,
             actions_revision,
             namespace: before.namespace,
-            speakers: before
-                .speakers
-                .into_iter()
-                .zip(after.speakers)
-                .filter_map(|(before, after)| Change::between(before, after))
-                .collect(),
+            speakers,
+            speakers_added,
+            speakers_removed,
+            speaker_clean_speech,
+            speaker_centroids,
             groups: Change::between(before.groups, after.groups),
             separated: Change::between(before.separated, after.separated),
             participants: Change::between(before.participants, after.participants),
+            segments,
             lines: Change::between(before.lines, after.lines),
             live: Change::between(before.live, after.live),
             generated: Change::between(before.generated, after.generated),
@@ -206,9 +303,14 @@ impl MeetingChange {
             || change.tags.is_some()
             || !change.actions.is_empty()
             || !change.speakers.is_empty()
+            || !change.speakers_added.is_empty()
+            || !change.speakers_removed.is_empty()
+            || !change.speaker_clean_speech.is_empty()
+            || !change.speaker_centroids.is_empty()
             || change.groups.is_some()
             || change.separated.is_some()
             || change.participants.is_some()
+            || !change.segments.is_empty()
             || change.lines.is_some()
             || change.live.is_some()
             || change.generated.is_some())
@@ -217,6 +319,9 @@ impl MeetingChange {
 
     fn affects_identity(&self) -> bool {
         !self.speakers.is_empty()
+            || !self.speakers_added.is_empty()
+            || !self.speakers_removed.is_empty()
+            || !self.speaker_clean_speech.is_empty()
             || self.groups.is_some()
             || self.separated.is_some()
             || self.participants.is_some()
@@ -253,6 +358,74 @@ impl MeetingChange {
                 change.replace(action, redo, retry)?;
             }
         }
+        for (seg_id, change) in &self.segments {
+            let pos = meeting.segments.iter().position(|s| s.id == *seg_id);
+            let mut current = pos.map(|i| meeting.segments[i].clone());
+            change.replace(&mut current, redo, retry)?;
+            match (pos, current) {
+                (Some(i), Some(seg)) => meeting.segments[i] = seg,
+                (Some(i), None) => {
+                    meeting.segments.remove(i);
+                }
+                (None, Some(seg)) => {
+                    let at = meeting.segments.partition_point(|other| {
+                        other
+                            .start
+                            .total_cmp(&seg.start)
+                            .then(other.id.cmp(&seg.id))
+                            .is_le()
+                    });
+                    meeting.segments.insert(at, seg);
+                }
+                (None, None) => {}
+            }
+        }
+        let allow_reidentify = !self.segments.is_empty();
+        let (to_add, to_remove) = if redo {
+            (&self.speakers_added, &self.speakers_removed)
+        } else {
+            (&self.speakers_removed, &self.speakers_added)
+        };
+        for removed in to_remove {
+            if let Some(pos) = meeting.speakers.iter().position(|s| s.id == removed.id) {
+                let current = &meeting.speakers[pos];
+                let mut expected_removed = removed.clone();
+                // Undoing a later confirmation preserves `live_speaker_override`;
+                // allow removing an unnamed split speaker when only that flag changed.
+                if current.live_speaker_override
+                    && current.live_promotion.is_none()
+                    && expected_removed.live_promotion.is_none()
+                {
+                    expected_removed.live_speaker_override = true;
+                }
+                let identity_ok = if allow_reidentify {
+                    speaker_matches_allowing_reidentify(current, &expected_removed)
+                } else {
+                    speaker_identity(current) == speaker_identity(&expected_removed)
+                };
+                if !identity_ok || current.clean_speech != removed.clean_speech {
+                    return Err(changed());
+                }
+                meeting.speakers.remove(pos);
+            } else if !retry {
+                return Err(changed());
+            }
+        }
+        for added in to_add {
+            if let Some(existing) = meeting.speaker(added.id) {
+                if !retry
+                    || speaker_identity(existing) != speaker_identity(added)
+                    || existing.clean_speech != added.clean_speech
+                {
+                    return Err(changed());
+                }
+            } else {
+                let at = meeting
+                    .speakers
+                    .partition_point(|other| other.id < added.id);
+                meeting.speakers.insert(at, added.clone());
+            }
+        }
         for change in &self.speakers {
             let speaker = meeting.speaker_mut(change.before.id).ok_or_else(changed)?;
             let mut identity = speaker_identity(speaker);
@@ -267,13 +440,27 @@ impl MeetingChange {
             };
             let expected = preserve_explicit_edit(expected.clone());
             let desired = preserve_explicit_edit(desired.clone());
-            if identity != expected && !(retry && identity == desired) {
+            let identity_ok = identity == expected
+                || (retry && identity == desired)
+                || (allow_reidentify && speaker_matches_allowing_reidentify(&identity, &expected));
+            if !identity_ok {
                 return Err(changed());
             }
             identity = desired;
             identity.centroid = speaker.centroid.take();
             identity.clean_speech = std::mem::take(&mut speaker.clean_speech);
             *speaker = identity;
+        }
+        for (id, change) in &self.speaker_clean_speech {
+            let speaker = meeting.speaker_mut(*id).ok_or_else(changed)?;
+            change.replace(&mut speaker.clean_speech, redo, retry)?;
+        }
+        for (id, change) in &self.speaker_centroids {
+            let speaker = meeting.speaker_mut(*id).ok_or_else(changed)?;
+            let (_, desired) = change.sides(redo);
+            // Background centroid refresh may have populated a cleared centroid;
+            // restore the exact saved centroid when segments & clean_speech matched.
+            speaker.centroid.clone_from(desired);
         }
         replace(&self.groups, &mut meeting.speaker_groups, redo, retry)?;
         replace(&self.separated, &mut meeting.not_same, redo, retry)?;
@@ -349,7 +536,7 @@ struct ProfileChange {
     details: Option<Change<Option<(Person, String)>>>,
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
-    known_prints: BTreeSet<String>,
+    known_prints: BTreeMap<String, Voiceprint>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
@@ -371,7 +558,7 @@ impl ProfileChange {
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
-        let known_prints = new.keys().cloned().collect();
+        let known_prints = new.clone();
         let prints = old
             .into_iter()
             .filter_map(|(id, print)| {
@@ -754,6 +941,7 @@ impl ReviewCapture {
             sample_meetings,
             merge: self.merge,
             model: model.to_owned(),
+            pending_auto_withdrawals: BTreeMap::new(),
             retrying: false,
         }))
     }
@@ -774,6 +962,7 @@ pub struct ReviewEdit {
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
     model: String,
+    pending_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
     retrying: bool,
 }
 
@@ -807,10 +996,28 @@ impl ReviewEdit {
     /// Replay a decision once its complete preflight has passed. If an I/O
     /// error interrupts publication, the receipt can finish that same write.
     pub fn replay(&mut self, lib: &Library, redo: bool) -> Result<()> {
+        if let Some(err) = self.replay_with_followup(lib, redo)? {
+            tracing::warn!(
+                code = err.code(),
+                "replay saved; search vector refresh could not be queued"
+            );
+        }
+        Ok(())
+    }
+
+    /// Replay a decision and return any non-fatal follow-up error (such as
+    /// failing to enqueue the meeting's search-vector refresh) separately from
+    /// replay failure so callers keep their Undo/Redo stacks aligned with disk.
+    pub fn replay_with_followup(&mut self, lib: &Library, redo: bool) -> Result<Option<Error>> {
         with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
     }
 
-    fn replay_locked(&mut self, tx: &mut WriteTx<'_>, index: &mut Index, redo: bool) -> Result<()> {
+    fn replay_locked(
+        &mut self,
+        tx: &mut WriteTx<'_>,
+        index: &mut Index,
+        redo: bool,
+    ) -> Result<Option<Error>> {
         let lib = tx.library().clone();
         if person_merge::pending_person_merge(&lib)?.is_some() {
             return Err(Error::LibraryBusy(
@@ -838,8 +1045,14 @@ impl ReviewEdit {
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
             let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
-            queue
-                .check_meeting_idle_except(&meeting, &[queue::CONFIRM_KIND, queue::VECTORS_KIND])?;
+            queue.check_meeting_idle_except(
+                &meeting,
+                &[
+                    queue::CONFIRM_KIND,
+                    queue::VECTORS_KIND,
+                    queue::PLAYBACK_KIND,
+                ],
+            )?;
             originals.insert(id.clone(), meeting.clone());
             change.apply(&mut meeting, redo, self.retrying)?;
             check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
@@ -847,39 +1060,139 @@ impl ReviewEdit {
             meetings.insert(id.clone(), meeting);
         }
         // The confirmation worker may have learned from a fresh sample of
-        // the exact speaker this edit named. Include those samples in Undo.
+        // the exact speaker this edit named or gave new clean speech to (split).
+        // Likewise, background `reidentify` after a split may have auto-named
+        // a split speaker and written a weak `Auto` sample. Include those in Undo.
         let mut people = self.people.clone();
-        if !redo && self.merge.is_none() && !self.retrying {
+        let mut extra_auto_withdrawals = if self.retrying {
+            self.pending_auto_withdrawals.clone()
+        } else {
+            BTreeMap::new()
+        };
+        if self.merge.is_none() && !self.retrying {
             for (id, change) in &self.meetings {
                 let meeting = &originals[id];
-                for change in &change.speakers {
-                    let Some(person) = change.after.named_person() else {
-                        continue;
-                    };
-                    if change.after.assignment != Assignment::Confirmed
-                        || change.before.assignment == Assignment::Confirmed
-                            && change.before.person_id == change.after.person_id
-                    {
-                        continue;
-                    }
-                    let Some(profile) = people.get_mut(person) else {
-                        continue;
-                    };
-                    for print in lib.load_voiceprints(person)?.embeddings {
-                        if print.strength == Strength::Confirmed
-                            && print.source.kind == VoiceprintKind::Confirmation
-                            && sample_of_speaker(&print, meeting, change.after.id, None)
-                        {
-                            if let Some(sample) = profile.prints.get_mut(&print.id) {
-                                sample.after = Some(print);
-                            } else if !profile.known_prints.contains(&print.id) {
+                let after_replay = &meetings[id];
+                let is_split = !change.segments.is_empty();
+                if !redo {
+                    for sp_change in &change.speakers {
+                        let Some(person) = sp_change.after.named_person() else {
+                            continue;
+                        };
+                        let newly_confirmed = sp_change.after.assignment == Assignment::Confirmed
+                            && (sp_change.before.assignment != Assignment::Confirmed
+                                || sp_change.before.person_id != sp_change.after.person_id);
+                        let split_confirmed = is_split
+                            && sp_change.after.assignment == Assignment::Confirmed
+                            && change
+                                .speaker_clean_speech
+                                .contains_key(&sp_change.after.id);
+                        if !newly_confirmed && !split_confirmed {
+                            continue;
+                        }
+                        let Some(profile) = people.get_mut(person) else {
+                            continue;
+                        };
+                        let current_embeddings = lib.load_voiceprints(person)?.embeddings;
+                        let current_ids: BTreeSet<String> =
+                            current_embeddings.iter().map(|p| p.id.clone()).collect();
+                        let mut added_replacement_sample = false;
+                        for print in current_embeddings {
+                            if print.strength == Strength::Confirmed
+                                && print.source.kind == VoiceprintKind::Confirmation
+                                && sample_of_speaker(&print, meeting, sp_change.after.id, None)
+                            {
+                                if let Some(sample) = profile.prints.get_mut(&print.id) {
+                                    sample.after = Some(print);
+                                } else if !profile.known_prints.contains_key(&print.id) {
+                                    added_replacement_sample = true;
+                                    profile.prints.insert(
+                                        print.id.clone(),
+                                        Change {
+                                            before: None,
+                                            after: Some(print),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        // If the split's background confirmation added new samples and
+                        // evicted an older pre-split confirmation sample (e.g. centroid-only),
+                        // restore that pre-split sample on Undo without resurrecting a
+                        // sample removed by an unrelated `forget-voice`.
+                        if split_confirmed && added_replacement_sample {
+                            let evicted: Vec<(String, Voiceprint)> = profile
+                                .known_prints
+                                .iter()
+                                .filter(|(vp_id, orig)| {
+                                    orig.strength == Strength::Confirmed
+                                        && orig.source.kind == VoiceprintKind::Confirmation
+                                        && sample_of_speaker(
+                                            orig,
+                                            meeting,
+                                            sp_change.after.id,
+                                            None,
+                                        )
+                                        && !current_ids.contains(vp_id.as_str())
+                                        && !profile.prints.contains_key(vp_id.as_str())
+                                })
+                                .map(|(vp_id, orig)| (vp_id.clone(), orig.clone()))
+                                .collect();
+                            for (vp_id, orig) in evicted {
                                 profile.prints.insert(
-                                    print.id.clone(),
+                                    vp_id,
                                     Change {
-                                        before: None,
-                                        after: Some(print),
+                                        before: Some(orig),
+                                        after: None,
                                     },
                                 );
+                            }
+                        }
+                    }
+                }
+                if is_split {
+                    for orig_sp in &meeting.speakers {
+                        if orig_sp.assignment != Assignment::Auto
+                            || orig_sp.auto_source != Some(schema::AutoNameSource::Voice)
+                        {
+                            continue;
+                        }
+                        let Some(person) = orig_sp.named_person() else {
+                            continue;
+                        };
+                        let still_same_auto = after_replay.speaker(orig_sp.id).is_some_and(|s| {
+                            s.assignment == Assignment::Auto
+                                && s.auto_source == Some(schema::AutoNameSource::Voice)
+                                && s.named_person() == Some(person)
+                        });
+                        if still_same_auto {
+                            continue;
+                        }
+                        let auto_id = super::unique_weak_sample_id(meeting, orig_sp.id, person)?;
+                        let vps = lib.load_voiceprints(person)?;
+                        super::validate_voiceprints_owner(person, &vps)?;
+                        for print in vps.embeddings {
+                            if print.source.kind == VoiceprintKind::Auto
+                                && sample_of_speaker(&print, meeting, orig_sp.id, auto_id.as_ref())
+                            {
+                                if !redo && let Some(profile) = people.get_mut(person) {
+                                    if let Some(sample) = profile.prints.get_mut(&print.id) {
+                                        sample.after = Some(print);
+                                    } else if !profile.known_prints.contains_key(&print.id) {
+                                        profile.prints.insert(
+                                            print.id.clone(),
+                                            Change {
+                                                before: None,
+                                                after: Some(print),
+                                            },
+                                        );
+                                    }
+                                } else {
+                                    extra_auto_withdrawals
+                                        .entry(person.clone())
+                                        .or_default()
+                                        .insert(print.id);
+                                }
                             }
                         }
                     }
@@ -956,11 +1269,8 @@ impl ReviewEdit {
         }
 
         self.people = people;
+        self.pending_auto_withdrawals = extra_auto_withdrawals;
         self.retrying = true;
-        if self.meetings.values().any(MeetingChange::affects_identity) || !models.is_empty() {
-            models.insert(self.model.clone());
-            learning::request_all(tx, models)?;
-        }
         for profile in profiles.iter().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
             let change = &self.people[&person.id];
@@ -975,6 +1285,25 @@ impl ReviewEdit {
                 identity_checks::write_kept(tx, &person.id, &profile.kept_checks)?;
             }
         }
+        for (person_id, drop_ids) in &self.pending_auto_withdrawals {
+            let mut vps = lib.load_voiceprints(person_id)?;
+            for vp in &vps.embeddings {
+                if drop_ids.contains(&vp.id) {
+                    models.insert(vp.model.clone());
+                }
+            }
+            let before = vps.embeddings.len();
+            vps.embeddings.retain(|vp| !drop_ids.contains(&vp.id));
+            if vps.embeddings.len() != before {
+                tx.save_voiceprints(&vps)?;
+            }
+            // Clear kept checks even if a prior interrupted attempt already removed the print.
+            identity_checks::clear_sample_kept_checks(tx, person_id, drop_ids)?;
+        }
+        if self.meetings.values().any(MeetingChange::affects_identity) || !models.is_empty() {
+            models.insert(self.model.clone());
+            learning::request_all(tx, models)?;
+        }
         if let Some(store) = &store {
             for (path, bytes, present) in &copies {
                 person_merge::copy_enrollment(store, path, bytes, *present)?;
@@ -985,12 +1314,13 @@ impl ReviewEdit {
             .is_some()
             .then(|| person_names(&lib))
             .transpose()?;
+        let mut vector_err: Option<Error> = None;
         for mut meeting in meetings.into_values() {
             if let Some(names) = &names {
                 live_identity::refresh_review_notes(&mut meeting, names);
             }
             let change = &self.meetings[&meeting.id];
-            if change.affects_identity() {
+            if change.affects_identity() || !change.segments.is_empty() {
                 meeting.set_generated_stale();
             }
             if change.lines.is_some() && self.merge.is_none() {
@@ -1008,9 +1338,63 @@ impl ReviewEdit {
                 super::withdraw_line_samples(tx, before, &meeting, Some(&revision))?;
             }
             save_and_index(tx, index, &mut meeting)?;
-            // Reindex search windows when the shown speaker or line attribution changed.
-            if change.groups.is_some() || change.lines.is_some() {
-                queue::request_vectors(tx, &meeting.id, None)?;
+            // Reindex search windows when the shown speaker, line attribution or text changed.
+            // Keep vector scheduling errors as a follow-up warning so Undo/Redo stacks stay in
+            // sync with the already-saved meeting.
+            if (change.groups.is_some() || change.lines.is_some() || !change.segments.is_empty())
+                && let Err(err) = queue::request_vectors(tx, &meeting.id, None)
+            {
+                vector_err.get_or_insert(err);
+            }
+            // Re-embed any newly added or cleared-centroid speakers when audio is available.
+            if (!change.speakers_added.is_empty() || !change.speaker_centroids.is_empty())
+                && meeting
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.state == RecordingState::Available)
+            {
+                let needs_centroid: Vec<SpeakerId> = change
+                    .speakers_added
+                    .iter()
+                    .map(|s| s.id)
+                    .chain(change.speaker_centroids.keys().copied())
+                    .filter(|&id| meeting.speaker(id).is_some_and(|s| s.centroid.is_none()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if !needs_centroid.is_empty() {
+                    let revision = crate::publication::TranscriptRevision::capture(&meeting)?;
+                    let mut forget_fences = BTreeMap::new();
+                    let mut reconfirm_speakers = BTreeMap::new();
+                    for &sp_id in &needs_centroid {
+                        if let Some(sp) = meeting.speaker(sp_id)
+                            && let Some(pid) = sp.named_person()
+                        {
+                            let fence = live_identity::forget_fence(&lib, pid.as_str())?;
+                            forget_fences.insert(sp_id, (pid.clone(), fence.clone()));
+                            if sp.assignment == Assignment::Confirmed
+                                && (super::effective_speaker(&meeting, sp_id) == sp_id
+                                    || super::group_of(&meeting, sp_id).is_none())
+                            {
+                                reconfirm_speakers.insert(sp_id, (pid.clone(), fence));
+                            }
+                        }
+                    }
+                    let input = super::SpeakerCentroidsInput {
+                        meeting_id: meeting.id.clone(),
+                        model: self.model.clone(),
+                        speaker_namespace: meeting.speaker_namespace.clone(),
+                        speakers: needs_centroid,
+                        forget_fences,
+                        person_forget_fences: live_identity::forget_fences(&lib)?,
+                        reconfirm_speakers,
+                    };
+                    if let Ok(value) = serde_json::to_value(&input) {
+                        let key =
+                            format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
+                        queue.enqueue_confirmation(tx, &key, value, &revision)?;
+                    }
+                }
             }
         }
         for sidecar in sidecars {
@@ -1056,8 +1440,9 @@ impl ReviewEdit {
         {
             merge.clean_keep(&lib)?;
         }
+        self.pending_auto_withdrawals.clear();
         self.retrying = false;
-        Ok(())
+        Ok(vector_err)
     }
 }
 

@@ -3171,6 +3171,7 @@ mod tests {
                         popup_line: Some((
                             index,
                             broscribe_core::transcript::TranscriptLine {
+                                edited: false,
                                 start: index as f64,
                                 end: index as f64 + 0.5,
                                 speaker: None,

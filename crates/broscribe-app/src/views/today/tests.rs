@@ -82,6 +82,7 @@ mod cases {
             ));
             meeting.speakers.push(voice);
             meeting.segments.push(Segment {
+                original_text: None,
                 id: 1,
                 track: "system".to_owned(),
                 speaker: Some(speaker),
@@ -492,6 +493,7 @@ mod cases {
             }
             meeting.speakers.push(voice);
             meeting.segments.push(Segment {
+                original_text: None,
                 id: number,
                 track: "system".into(),
                 speaker: Some(speaker),

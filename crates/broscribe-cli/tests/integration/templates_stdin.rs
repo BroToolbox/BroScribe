@@ -40,6 +40,7 @@ fn seed(lib_dir: &Path) -> String {
     .enumerate()
     {
         m.segments.push(Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: i as u32,
             track: "mixed".into(),

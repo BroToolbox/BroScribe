@@ -1272,6 +1272,9 @@ pub struct Segment {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// Original ASR text before the user's first manual edit; omitted when unedited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_text: Option<String>,
     #[serde(default)]
     pub words: Vec<Word>,
     /// Concurrent voices on this track, clipped to the segment in meeting time.
@@ -1735,6 +1738,7 @@ pub(crate) mod tests {
         m.speakers = vec![s1, s2];
         m.segments = vec![
             Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 0,
                 track: "t0".into(),
@@ -1756,6 +1760,7 @@ pub(crate) mod tests {
                 ],
             },
             Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 1,
                 track: "t0".into(),
@@ -1766,6 +1771,7 @@ pub(crate) mod tests {
                 words: vec![],
             },
             Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 2,
                 track: "t0".into(),

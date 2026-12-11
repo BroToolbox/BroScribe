@@ -102,6 +102,7 @@ fn navigation_focuses_each_views_main_target(cx: &mut TestAppContext) {
     broscribe_core::ops::with_index(&library, |tx, index| {
         let mut meeting = tx.library().load_meeting(&newer)?;
         meeting.segments.push(broscribe_core::schema::Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 0,
             track: "mixed".into(),

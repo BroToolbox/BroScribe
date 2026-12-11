@@ -61,6 +61,19 @@ enum SessionEdit {
         /// Person ref; omit to clear.
         person: Option<String>,
     },
+    EditTranscriptText {
+        meeting: String,
+        edits: Vec<TranscriptTextEditEntry>,
+        fence: Option<TranscriptFence>,
+    },
+    SplitTranscriptLine {
+        meeting: String,
+        fingerprints: Vec<Fingerprint>,
+        word_index: usize,
+        split_at_s: Option<f64>,
+        speaker_id: Option<String>,
+        fence: Option<TranscriptFence>,
+    },
     ActionStatus {
         meeting: String,
         id: String,
@@ -232,6 +245,46 @@ impl Server {
                 "action": "remove_sample",
                 "person": person,
                 "sample_id": sample_id,
+            }),
+            SessionEdit::EditTranscriptText {
+                meeting,
+                edits,
+                fence,
+            } => {
+                let mut text_edits = Vec::new();
+                let mut restore = Vec::new();
+                for entry in edits {
+                    match entry.text {
+                        Some(text) => {
+                            text_edits
+                                .push(json!({ "fingerprint": entry.fingerprint, "text": text }));
+                        }
+                        None => restore.push(entry.fingerprint),
+                    }
+                }
+                json!({
+                    "action": "edit_transcript_text",
+                    "meeting": meeting,
+                    "edits": text_edits,
+                    "restore": restore,
+                    "fence": fence,
+                })
+            }
+            SessionEdit::SplitTranscriptLine {
+                meeting,
+                fingerprints,
+                word_index,
+                split_at_s,
+                speaker_id,
+                fence,
+            } => json!({
+                "action": "split_transcript_line",
+                "meeting": meeting,
+                "fingerprints": fingerprints,
+                "word_index": word_index,
+                "split_at_s": split_at_s,
+                "speaker_id": speaker_id,
+                "fence": fence,
             }),
             other => json!(other),
         };

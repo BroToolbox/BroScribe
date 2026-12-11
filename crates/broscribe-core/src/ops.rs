@@ -51,6 +51,7 @@ mod review;
 mod review_history;
 mod review_voice_files;
 mod short_review;
+mod transcript_edits;
 
 pub(crate) use identity_checks::{CheckEvidence, KEPT_FILE as IDENTITY_CHECKS_FILE};
 #[cfg(test)]
@@ -130,6 +131,13 @@ pub use review_history::{ReviewEdit, record_review_edit};
 pub use short_review::{
     BulkDismiss, ShortReviewOutcome, ShortReviewPreview, ShortReviewTarget, dismiss_short_reviews,
     preview_short_reviews,
+};
+pub use transcript_edits::{
+    EditTextOutcome, LineWordSlot, MAX_SEGMENT_TEXT_BYTES, SegmentSplitPoint, SegmentTextEdit,
+    SpeakerCentroidsInput, SplitOutcome, SplitSegmentSpec, SplitSpeakerTarget,
+    apply_transcript_text_edits, edit_transcript_text, line_restore_fingerprints, line_word_slots,
+    plan_line_split, plan_line_text_edits, realign_words, reconfirm_job_key,
+    restore_transcript_text, split_transcript_line, validate_transcript_text,
 };
 
 /// File a manifest-import job keeps hint embeddings in, inside its queue folder.
@@ -501,6 +509,9 @@ pub(crate) enum EditBusy {
     AnyMeetingJob,
     /// Search vectors are keyed by the current windows and may refresh concurrently.
     ExceptVectors,
+    /// Confirmation-sample / centroid jobs, search vectors and playback caches
+    /// revalidate against the saved meeting and may run concurrently.
+    ExceptConfirmAndVectors,
     /// Only its enrichment: a line correction lets template jobs run
     /// (their result is stored stale).
     Enrichment,
@@ -535,6 +546,14 @@ pub(crate) fn editable_meeting(
         EditBusy::ExceptVectors => {
             queue.check_meeting_idle_except(&meeting, &[crate::queue::VECTORS_KIND])?
         }
+        EditBusy::ExceptConfirmAndVectors => queue.check_meeting_idle_except(
+            &meeting,
+            &[
+                crate::queue::CONFIRM_KIND,
+                crate::queue::VECTORS_KIND,
+                crate::queue::PLAYBACK_KIND,
+            ],
+        )?,
         EditBusy::Enrichment => {
             queue.check_idle(crate::queue::ENRICH_KIND, meeting_id.as_str())?;
         }

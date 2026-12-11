@@ -117,6 +117,7 @@ fn seed_meeting(id: MeetingId, people: &[PersonId], speaker_talk_s: f64) -> Meet
             .push(make_speaker(i, speaker_talk_s, i as usize, suggestion));
         let start = f64::from((i - 1) * 15);
         meeting.segments.push(Segment {
+            original_text: None,
             id: i,
             track: "system".into(),
             speaker: Some(SpeakerId::new(i).unwrap()),

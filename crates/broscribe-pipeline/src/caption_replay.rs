@@ -1005,6 +1005,7 @@ pub(crate) mod tests {
         meeting.speakers = vec![sp0, sp1];
         meeting.segments = vec![
             Segment {
+                original_text: None,
                 id: 1,
                 track: "system".into(),
                 speaker: Some(s0),
@@ -1015,6 +1016,7 @@ pub(crate) mod tests {
                 speech_overlap: vec![],
             },
             Segment {
+                original_text: None,
                 id: 2,
                 track: "system".into(),
                 speaker: Some(s1),
@@ -1999,6 +2001,7 @@ mod bounded_caption_tests {
                 .enumerate()
             {
                 m.segments.push(Segment {
+                    original_text: None,
                     id: (idx as u32) + 1,
                     start: a,
                     end: b,

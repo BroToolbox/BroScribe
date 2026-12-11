@@ -350,6 +350,7 @@ impl MeetingView {
             &step.target,
             EditTarget::Speaker(speaker) if self.voice_review_owns_status(*speaker)
         );
+        let notice_target = step.target.clone();
         self.run_write_then(
             step.target.clone(),
             "Wait until the edit is saved.",
@@ -357,8 +358,12 @@ impl MeetingView {
             cx,
             move |lib| {
                 let result = match &mut step.operation {
-                    Operation::Fields(edit) => edit.apply(lib, &data_dir, &id).map(Some),
-                    Operation::Identity(edit) => edit.replay(lib, redo).map(|()| None),
+                    Operation::Fields(edit) => edit
+                        .apply(lib, &data_dir, &id)
+                        .map(|current| (Some(current), None)),
+                    Operation::Identity(edit) => edit
+                        .replay_with_followup(lib, redo)
+                        .map(|vector_err| (None, vector_err)),
                     Operation::RecordingKeep(_) => {
                         unreachable!("recording history uses its checked write")
                     }
@@ -377,7 +382,7 @@ impl MeetingView {
                 };
                 from.pop();
                 match result {
-                    Ok(current) => {
+                    Ok((current, vector_err)) => {
                         if let (Operation::Fields(edit), Some(current)) =
                             (&mut step.operation, current)
                         {
@@ -402,12 +407,14 @@ impl MeetingView {
                         );
                         to.push(step);
                         if recheck {
-                            view.state.update(cx, |state, cx| {
-                                state.kick_jobs(cx);
-                                state.refresh_recheck(cx);
-                            });
+                            view.state.update(cx, |state, cx| state.refresh_recheck(cx));
                         }
-                        Notice::Info(if redo { "Redone." } else { "Undone." }.to_owned())
+                        let base = if redo { "Redone." } else { "Undone." };
+                        if vector_err.is_some() || recheck {
+                            view.finish_vector_refresh(notice_target, vector_err, base, cx)
+                        } else {
+                            Notice::Info(base.to_owned())
+                        }
                     }
                     Err(error)
                         if matches!(
