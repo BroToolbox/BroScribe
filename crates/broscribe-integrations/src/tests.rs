@@ -598,7 +598,7 @@ fn google_login_checks_pkce_and_state_then_preserves_calendar_when_directory_den
     );
     assert!(
         events.query()["fields"]
-            .starts_with("items(id,status,summary,start(dateTime,date),end(dateTime,date)")
+            .starts_with("etag,items(id,status,summary,start(dateTime,date),end(dateTime,date)")
     );
     assert!(!events.query()["fields"].contains("description"));
     assert_eq!(

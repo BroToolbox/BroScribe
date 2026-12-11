@@ -36,8 +36,12 @@ pub struct GoogleCalendar {
 }
 
 /// The Google event fields BroScribe reads; descriptions, locations, time zones and
-/// attachments are never requested.
-const GOOGLE_EVENT_FIELDS: &str = "items(id,status,summary,start(dateTime,date),end(dateTime,date),visibility,hangoutLink,conferenceData/entryPoints(entryPointType,uri),attendees(email,displayName,self,resource,responseStatus),iCalUID,originalStartTime(dateTime,date)),nextPageToken";
+/// attachments are never requested. Top-level `etag` is included so single-page
+/// conditional revalidation still works if an intermediary strips the HTTP `ETag` header.
+const GOOGLE_EVENT_FIELDS: &str = "etag,items(id,status,summary,start(dateTime,date),end(dateTime,date),visibility,hangoutLink,conferenceData/entryPoints(entryPointType,uri),attendees(email,displayName,self,resource,responseStatus),iCalUID,originalStartTime(dateTime,date)),nextPageToken";
+
+const GOOGLE_EVENTS_MAX_RESULTS: &str = "2500";
+const GOOGLE_EVENTS_FALLBACK_MAX_RESULTS: &str = "250";
 
 /// The Google People fields BroScribe reads alongside `readMask`; omits unused metadata.
 const GOOGLE_PEOPLE_FIELDS: &str =
@@ -141,7 +145,10 @@ fn graph_people_search_url_with_top(base: &str, query: &str, top: usize) -> Stri
         "{base}/me/people?{}",
         build_query(&[
             ("$search", &search),
-            ("$select", "id,displayName,scoredEmailAddresses"),
+            (
+                "$select",
+                "id,displayName,userPrincipalName,scoredEmailAddresses",
+            ),
             ("$top", &top),
         ])
     )
@@ -231,7 +238,7 @@ impl Backend<'_> {
             404 if self.id == IntegrationId::Google => {
                 IntegrationError::Core(broscribe_core::Error::NotFound("Google resource".into()))
             }
-            403 | 429 | 500..=599 => {
+            403 | 408 | 429 | 500..=599 => {
                 IntegrationError::Transient(format!("provider API HTTP {}", reply.status))
             }
             _ => IntegrationError::Service(format!("provider API HTTP {}", reply.status)),
@@ -334,11 +341,17 @@ impl Backend<'_> {
             let (page, etag) = self.get_json_conditional(&url, token, cond)?;
             let Some(page) = page else {
                 return Ok(GoogleEventPages::NotModified {
-                    etag: etag.or_else(|| if_none_match.map(str::to_owned)),
+                    etag: etag
+                        .filter(|tag| crate::service::is_valid_http_etag(tag))
+                        .or_else(|| if_none_match.map(str::to_owned)),
                 });
             };
             if first_page {
-                first_etag = etag;
+                first_etag = etag
+                    .filter(|tag| crate::service::is_valid_http_etag(tag))
+                    .or_else(|| {
+                        text(&page, "etag").filter(|tag| crate::service::is_valid_http_etag(tag))
+                    });
                 first_page = false;
             }
             if let Some(items) = page.get("items").and_then(Value::as_array) {
@@ -474,20 +487,40 @@ impl Backend<'_> {
         let mut read = GoogleCalendarRead::default();
         let mut any_read = false;
         let mut refused = false;
-        for calendar_id in calendar_ids {
-            let url = format!(
+        let events_url = |calendar_id: &str, max_results: &str| {
+            format!(
                 "{base}/calendars/{}/events?{}",
                 pct_encode(calendar_id),
                 build_query(&[
                     ("timeMin", &from),
                     ("timeMax", &to),
                     ("singleEvents", "true"),
-                    ("maxResults", "2500"),
+                    ("maxResults", max_results),
                     ("fields", GOOGLE_EVENT_FIELDS),
                 ])
-            );
+            )
+        };
+        for calendar_id in calendar_ids {
+            let url = events_url(calendar_id, GOOGLE_EVENTS_MAX_RESULTS);
             let if_none_match = cached.etags.get(calendar_id).map(String::as_str);
-            match self.google_event_pages(url, &self.endpoints.api, token, if_none_match) {
+            let result =
+                match self.google_event_pages(url, &self.endpoints.api, token, if_none_match) {
+                    Err(error) if crate::http::is_reply_too_large(&error) => {
+                        // A very dense 2,500-event page exceeded the 16 MiB response cap:
+                        // retry from page 1 with the smaller legacy page size (without reusing
+                        // an ETag cached for `maxResults=2500`).
+                        let fallback = events_url(calendar_id, GOOGLE_EVENTS_FALLBACK_MAX_RESULTS);
+                        self.google_event_pages(fallback, &self.endpoints.api, token, None)
+                            .map(|pages| match pages {
+                                GoogleEventPages::Modified { items, .. } => {
+                                    GoogleEventPages::Modified { items, etag: None }
+                                }
+                                other => other,
+                            })
+                    }
+                    other => other,
+                };
+            match result {
                 Ok(GoogleEventPages::NotModified { etag }) => {
                     any_read = true;
                     if let Some(events) = cached.events_by_calendar.get(calendar_id) {
@@ -689,14 +722,15 @@ impl Backend<'_> {
     }
 
     pub fn directory(&self, token: &str, query: &str) -> Result<Vec<DirectoryPerson>> {
-        self.directory_with_options(token, query, 100, None)
+        self.directory_with_options(token, query, 100, None, None)
     }
 
     /// Bounded exact-email directory lookup (used for standalone photo caching): uses a
-    /// smaller page size and stops paginating as soon as a page contains an exact
-    /// case-insensitive match for `email`.
+    /// smaller page size, stops paginating as soon as a page contains an exact
+    /// case-insensitive match for `email`, and caps pagination at 2 pages so a non-matching
+    /// alias never issues dozens of small requests.
     pub fn directory_for_email(&self, token: &str, email: &str) -> Result<Vec<DirectoryPerson>> {
-        self.directory_with_options(token, email, 10, Some(email))
+        self.directory_with_options(token, email, 10, Some(email), Some(2))
     }
 
     /// Minimal single-page (`$top=1`) directory check for incremental permission verification.
@@ -719,6 +753,7 @@ impl Backend<'_> {
         query: &str,
         page_size: usize,
         stop_on_email: Option<&str>,
+        max_pages: Option<usize>,
     ) -> Result<Vec<DirectoryPerson>> {
         let base = self.endpoints.directory_api.trim_end_matches('/');
         let initial = self.directory_url(base, query, page_size);
@@ -774,7 +809,7 @@ impl Backend<'_> {
                     }
                 }
             }
-            if matched {
+            if matched || max_pages.is_some_and(|cap| seen.len() >= cap) {
                 break;
             }
             if self.id.is_graph() {
@@ -854,7 +889,7 @@ mod tests {
         assert_eq!(
             name,
             format!(
-                "{base}/me/people?%24search=%22Mira%20Example%22&%24select=id%2CdisplayName%2CscoredEmailAddresses&%24top=100"
+                "{base}/me/people?%24search=%22Mira%20Example%22&%24select=id%2CdisplayName%2CuserPrincipalName%2CscoredEmailAddresses&%24top=100"
             )
         );
         assert_eq!(search_of(&name), "\"Mira Example\"");

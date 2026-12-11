@@ -245,6 +245,35 @@ struct GoogleSyncCache {
     etags: BTreeMap<String, String>,
     /// Calendar ID owning each entry in `events` (1:1 by index).
     event_calendars: Vec<String>,
+    /// Events inside the snapped `[window_min, window_max]` fetch that fell outside the
+    /// caller's exact `[from, to]` interval, retained only so a later `304 Not Modified`
+    /// within the same snapped hour can surface them if `[from, to]` advances over them.
+    /// Never placed in top-level `events` (the published calendar copy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    window_edge_events: Vec<CalendarEvent>,
+    /// Calendar ID owning each entry in `window_edge_events` (1:1 by index).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    window_edge_calendars: Vec<String>,
+}
+
+/// Validates a cached or received HTTP entity-tag before sending it in `If-None-Match`.
+/// Requires RFC 9110 entity-tag syntax (`"..."` or `W/"..."`), `<= 512` bytes, no ASCII
+/// control characters (including CR/LF), never `*`, and a valid `HeaderValue`.
+pub(crate) fn is_valid_http_etag(etag: &str) -> bool {
+    if etag.is_empty() || etag.len() > 512 || etag == "*" {
+        return false;
+    }
+    if etag.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let quoted = etag.strip_prefix("W/").unwrap_or(etag);
+    let Some(inner) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    if inner.is_empty() || inner.contains('"') {
+        return false;
+    }
+    ureq::http::HeaderValue::from_str(etag).is_ok()
 }
 
 fn floor_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
@@ -1868,10 +1897,21 @@ impl Integrations {
         let cutoff = Utc::now() - chrono::Duration::days(30);
         let mut events = Vec::with_capacity(read.events.len());
         let mut event_calendars = Vec::with_capacity(read.event_calendars.len());
+        let mut window_edge_events = Vec::new();
+        let mut window_edge_calendars = Vec::new();
         for (event, calendar_id) in read.events.into_iter().zip(read.event_calendars) {
-            if event.end >= cutoff {
+            if event.end < cutoff {
+                continue;
+            }
+            // Google's `timeMin`/`timeMax` overlap semantics (`end > from && start < to`):
+            // only events overlapping the caller's exact `[from, to]` interval are published
+            // or returned; snapped-hour edge events stay private to `google_sync` for `304`.
+            if event.end > from && event.start < to {
                 events.push(event);
                 event_calendars.push(calendar_id);
+            } else {
+                window_edge_events.push(event);
+                window_edge_calendars.push(calendar_id);
             }
         }
         let mut etags = read.etags;
@@ -1879,7 +1919,7 @@ impl Integrations {
             Self::fence_google_read(id, &grant, &tx.s)?;
             let live = if !read.lost.is_empty() {
                 let live = Self::withdraw_google_calendars(tx, &grant, &read.lost)?;
-                for event in &mut events {
+                for event in events.iter_mut().chain(window_edge_events.iter_mut()) {
                     event.google = Some(live);
                 }
                 etags.retain(|calendar_id, _| tx.s.native_calendar_ids.contains(calendar_id));
@@ -1895,6 +1935,8 @@ impl Integrations {
                 window_max,
                 etags,
                 event_calendars,
+                window_edge_events,
+                window_edge_calendars,
             });
             let cache_file = GoogleCalendarCacheFile {
                 events: events.clone(),
@@ -1937,26 +1979,32 @@ impl Integrations {
             || sync.window_min != window_min
             || sync.window_max != window_max
             || sync.event_calendars.len() != file.events.len()
+            || sync.window_edge_calendars.len() != sync.window_edge_events.len()
         {
             return GoogleConditionalCache::default();
         }
         if file
             .events
             .iter()
+            .chain(sync.window_edge_events.iter())
             .any(|e| e.integration != id || e.google != Some(stamp))
         {
             return GoogleConditionalCache::default();
         }
         let mut out = GoogleConditionalCache::default();
         for (calendar_id, etag) in sync.etags {
-            if !etag.is_empty() && grant.calendars.contains(&calendar_id) {
+            if is_valid_http_etag(&etag) && grant.calendars.contains(&calendar_id) {
                 out.etags.insert(calendar_id, etag);
             }
         }
         if out.etags.is_empty() {
             return out;
         }
-        for (event, calendar_id) in file.events.into_iter().zip(sync.event_calendars) {
+        for (event, calendar_id) in file.events.into_iter().zip(sync.event_calendars).chain(
+            sync.window_edge_events
+                .into_iter()
+                .zip(sync.window_edge_calendars),
+        ) {
             if out.etags.contains_key(&calendar_id) {
                 out.events_by_calendar
                     .entry(calendar_id)

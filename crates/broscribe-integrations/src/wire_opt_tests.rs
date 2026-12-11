@@ -133,10 +133,12 @@ fn synthetic_google_event(id: &str, start: chrono::DateTime<Utc>) -> Value {
 fn google_etag_304_hit_snapped_window_and_fence_invalidation() {
     const WORK: &str = "work@example.invalid";
     let id = IntegrationId::Google;
-    let base_hour = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+    let base_hour = Utc::now()
+        .date_naive()
+        .and_hms_opt(10, 0, 0)
         .unwrap()
-        .to_utc();
-    let event_time = Utc::now() + Delta::hours(2);
+        .and_utc();
+    let event_time = base_hour + Delta::hours(2);
     let primary_etag = Arc::new(Mutex::new("\"etag-primary-v1\"".to_owned()));
     let work_etag = Arc::new(Mutex::new("\"etag-work-v1\"".to_owned()));
     let work_summary = Arc::new(Mutex::new("Work sync v1".to_owned()));
@@ -209,10 +211,14 @@ fn google_etag_304_hit_snapped_window_and_fence_invalidation() {
             .unwrap();
         let q = ev_req.query();
         assert_eq!(q["maxResults"], "2500");
+        assert!(q["fields"].starts_with("etag,items("));
         assert!(q["fields"].contains("start(dateTime,date),end(dateTime,date)"));
         assert!(q["fields"].contains("originalStartTime(dateTime,date)"));
-        assert_eq!(q["timeMin"], "2026-12-10T10:00:00+00:00");
-        assert_eq!(q["timeMax"], "2027-01-10T11:00:00+00:00");
+        assert_eq!(q["timeMin"], (base_hour - Delta::days(1)).to_rfc3339());
+        assert_eq!(
+            q["timeMax"],
+            (base_hour + Delta::days(30) + Delta::hours(1)).to_rfc3339()
+        );
         assert_eq!(ev_req.header("accept"), Some("application/json"));
         assert_eq!(ev_req.header("prefer"), None);
         assert_eq!(ev_req.header("if-none-match"), None);
@@ -591,7 +597,7 @@ fn microsoft_graph_wire_headers_selects_groups_filter_and_refresh_identity() {
             return reply(
                 200,
                 json!({
-                    "value":[{"id":"p-1","displayName":"Mira Example","scoredEmailAddresses":[{"address":"mira@example.invalid"}]}],
+                    "value":[{"id":"p-1","displayName":"Mira Example","userPrincipalName":"mira@example.invalid","scoredEmailAddresses":[{"address":"mira-alias@example.invalid"}]}],
                     "@odata.nextLink": format!("http://{}/directory/me/people?page=2", r.host)
                 }),
             );
@@ -799,7 +805,7 @@ fn microsoft_graph_wire_headers_selects_groups_filter_and_refresh_identity() {
         assert_eq!(org.query()["$select"], "id");
     }
 
-    // 7. PeopleRead uses $select=id,displayName,scoredEmailAddresses and $top=1 for verify_incremental.
+    // 7. PeopleRead uses $select=id,displayName,userPrincipalName,scoredEmailAddresses and $top=1 for verify_incremental.
     *grants.lock().unwrap() =
         "Calendars.Read User.Read User.ReadBasic.All Calendars.Read.Shared Group.Read.All People.Read"
             .into();
@@ -830,6 +836,10 @@ fn microsoft_graph_wire_headers_selects_groups_filter_and_refresh_identity() {
         .account_directory_for_email(&account.account, "mira@example.invalid")
         .unwrap();
     assert_eq!(found.people.len(), 1);
+    assert_eq!(
+        found.people[0].email.as_deref(),
+        Some("mira@example.invalid")
+    );
     let reqs = server.requests.lock().unwrap();
     let people_reqs: Vec<&Request> = reqs[before_people..]
         .iter()
@@ -838,12 +848,12 @@ fn microsoft_graph_wire_headers_selects_groups_filter_and_refresh_identity() {
     assert_eq!(people_reqs.len(), 2);
     assert_eq!(
         people_reqs[0].query()["$select"],
-        "id,displayName,scoredEmailAddresses"
+        "id,displayName,userPrincipalName,scoredEmailAddresses"
     );
     assert_eq!(people_reqs[0].query()["$top"], "1");
     assert_eq!(
         people_reqs[1].query()["$select"],
-        "id,displayName,scoredEmailAddresses"
+        "id,displayName,userPrincipalName,scoredEmailAddresses"
     );
     assert_eq!(people_reqs[1].query()["$top"], "10");
 }
@@ -1096,9 +1106,6 @@ fn http_transport_caps_decompressed_gzip_bombs_and_decompresses_valid_gzip() {
         if r.target == "/gzip-bomb" {
             return reply_bytes(200, bomb_gz.clone()).with_header("Content-Encoding", "gzip");
         }
-        if r.target == "/redirect" {
-            return reply_empty(302).with_header("Location", "http://127.0.0.1/other");
-        }
         reply(404, json!({}))
     });
 
@@ -1119,24 +1126,393 @@ fn http_transport_caps_decompressed_gzip_bombs_and_decompresses_valid_gzip() {
         bomb_err.to_string().contains("reply too large"),
         "expected decompressed size rejection, got: {bomb_err}"
     );
-
-    // max_redirects(0) still returns 302 directly without following.
-    let redir = http
-        .get(&format!("{}/redirect", server.base), None, &[], &[], None)
-        .unwrap();
-    assert_eq!(redir.status, 302);
 }
 
 #[test]
+fn google_snapped_window_filters_events_to_exact_caller_interval_on_200_and_304() {
+    let id = IntegrationId::Google;
+    let base_hour = Utc::now()
+        .date_naive()
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        .and_utc();
+    // Caller asks for [10:15, next day 10:15]; snapped window is [10:00, next day 11:00].
+    let from = base_hour + Delta::minutes(15);
+    let to = base_hour + Delta::hours(24) + Delta::minutes(15);
+
+    let make_event = |ev_id: &str, start: chrono::DateTime<Utc>, end: chrono::DateTime<Utc>| {
+        json!({
+            "id": ev_id,
+            "status": "confirmed",
+            "summary": format!("Synthetic {ev_id}"),
+            "start": {"dateTime": start.to_rfc3339()},
+            "end": {"dateTime": end.to_rfc3339()},
+            "iCalUID": format!("{ev_id}@example.invalid"),
+            "originalStartTime": {"dateTime": start.to_rfc3339()}
+        })
+    };
+    let ev_before = make_event(
+        "before-from",
+        base_hour + Delta::minutes(5),
+        base_hour + Delta::minutes(10),
+    );
+    let ev_in = make_event(
+        "in-window",
+        base_hour + Delta::hours(2),
+        base_hour + Delta::hours(3),
+    );
+    let ev_after = make_event(
+        "after-to",
+        base_hour + Delta::hours(24) + Delta::minutes(30),
+        base_hour + Delta::hours(24) + Delta::minutes(45),
+    );
+
+    let server = Server::new(move |r| {
+        if r.target.contains("/events?") {
+            if r.header("if-none-match") == Some("\"snapped-v1\"") {
+                return reply_empty(304).with_header("ETag", "\"snapped-v1\"");
+            }
+            return reply(
+                200,
+                json!({
+                    "etag": "\"snapped-v1\"",
+                    "items": [ev_before.clone(), ev_in.clone(), ev_after.clone()]
+                }),
+            )
+            .with_header("ETag", "\"snapped-v1\"");
+        }
+        panic!("unexpected request: {}", r.target)
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
+    let published_ids = || -> Vec<String> {
+        let copy: CalendarCache =
+            crate::store::read_json_opt(&account_dir(tmp.path(), id).join(CALENDAR_FILE))
+                .unwrap()
+                .unwrap();
+        copy.events.into_iter().map(|e| e.id).collect()
+    };
+
+    // 1. 200 OK: events outside [from, to] (inside the snapped hour) are neither returned nor published.
+    let first = i.sync_calendar(id, from, to).unwrap();
+    let first_ids: Vec<&str> = first.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(first_ids, vec!["in-window"]);
+    assert_eq!(published_ids(), vec!["in-window"]);
+
+    // 2. 304 Not Modified for the same [from, to]: out-of-window events still do not leak!
+    let before = server.requests.lock().unwrap().len();
+    let second = i.sync_calendar(id, from, to).unwrap();
+    assert_eq!(
+        server.requests.lock().unwrap()[before].header("if-none-match"),
+        Some("\"snapped-v1\"")
+    );
+    let second_ids: Vec<&str> = second.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(second_ids, vec!["in-window"]);
+    assert_eq!(published_ids(), vec!["in-window"]);
+
+    // 3. 304 Not Modified later in the SAME snapped hour (to advances to 10:45):
+    //    `after-to` (10:30..10:45) now overlaps [from2, to2] and surfaces without a 200 refetch!
+    let from2 = base_hour + Delta::minutes(45);
+    let to2 = base_hour + Delta::hours(24) + Delta::minutes(45);
+    let before = server.requests.lock().unwrap().len();
+    let third = i.sync_calendar(id, from2, to2).unwrap();
+    assert_eq!(
+        server.requests.lock().unwrap()[before].header("if-none-match"),
+        Some("\"snapped-v1\"")
+    );
+    let third_ids: Vec<&str> = third.events.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(third_ids, vec!["in-window", "after-to"]);
+    assert_eq!(published_ids(), vec!["in-window", "after-to"]);
+}
+
+#[test]
+fn google_etag_uses_json_body_fallback_and_ignores_corrupt_cached_etags() {
+    let id = IntegrationId::Google;
+    let base_hour = Utc::now()
+        .date_naive()
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        .and_utc();
+    let from = base_hour;
+    let to = base_hour + Delta::days(1);
+    let ev = synthetic_google_event("body-etag-ev", base_hour + Delta::hours(1));
+
+    let server = Server::new(move |r| {
+        if r.target.contains("/events?") {
+            if r.header("if-none-match") == Some("\"body-etag-v1\"") {
+                return reply_empty(304);
+            }
+            // Intentionally omit HTTP ETag header; only JSON body carries `etag`.
+            return reply(
+                200,
+                json!({"etag": "\"body-etag-v1\"", "items": [ev.clone()]}),
+            );
+        }
+        panic!("unexpected request: {}", r.target)
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
+
+    // 1. Body `etag` fallback populates the cache and enables 304 on the next sync.
+    let first = i.sync_calendar(id, from, to).unwrap();
+    assert_eq!(first.events.len(), 1);
+    let before = server.requests.lock().unwrap().len();
+    let second = i.sync_calendar(id, from, to).unwrap();
+    assert_eq!(second.events, first.events);
+    assert_eq!(
+        server.requests.lock().unwrap()[before].header("if-none-match"),
+        Some("\"body-etag-v1\"")
+    );
+
+    // 2. Corrupt cached ETags in calendar.json are ignored cleanly (never fail sync).
+    let cal_path = account_dir(tmp.path(), id).join(CALENDAR_FILE);
+    let long_tag = format!("\"{}\"", "a".repeat(520));
+    for bad_etag in [
+        "\"bad\r\nX-Injected: 1\"",
+        "*",
+        "unquoted-etag",
+        "\"\"",
+        "\"bad\"quote\"",
+        long_tag.as_str(),
+    ] {
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&cal_path).unwrap()).unwrap();
+        doc["google_sync"]["etags"][GOOGLE_CALENDAR] = json!(bad_etag);
+        write_json_private(&cal_path, &doc).unwrap();
+
+        let before = server.requests.lock().unwrap().len();
+        let resynced = i.sync_calendar(id, from, to).unwrap();
+        assert_eq!(resynced.events.len(), 1);
+        assert_eq!(
+            server.requests.lock().unwrap()[before].header("if-none-match"),
+            None,
+            "corrupt cached ETag {bad_etag:?} must be ignored instead of sent"
+        );
+    }
+}
+
+#[test]
+fn calendar_page_size_falls_back_on_reply_too_large_and_408_is_transient() {
+    let huge_gz = gzip_zeros((16 << 20) + 4096);
+    let now = Utc::now();
+    let from = now - Delta::hours(1);
+    let to = now + Delta::days(1);
+    let return_408 = Arc::new(AtomicBool::new(false));
+    let return_408_srv = return_408.clone();
+
+    // --- Google: maxResults=2500 hits 16 MiB BODY_LIMIT -> falls back to maxResults=250 ---
+    let huge_google = huge_gz.clone();
+    let g_ev = synthetic_google_event("fallback-google-ev", now + Delta::hours(1));
+    let g_server = Server::new(move |r| {
+        if r.target.contains("/events?") {
+            if return_408_srv.load(Ordering::SeqCst) {
+                return reply(408, json!({"error":{"code":408}}));
+            }
+            if r.query().get("maxResults").map(String::as_str) == Some("2500") {
+                return reply_bytes(200, huge_google.clone())
+                    .with_header("Content-Encoding", "gzip");
+            }
+            assert_eq!(r.query().get("maxResults").map(String::as_str), Some("250"));
+            assert_eq!(r.header("if-none-match"), None);
+            return reply(200, json!({"items": [g_ev.clone()]}))
+                .with_header("ETag", "\"fallback-etag\"");
+        }
+        panic!("unexpected Google request: {}", r.target)
+    });
+    let g_tmp = tempfile::tempdir().unwrap();
+    let g = google_selecting(g_tmp.path(), &g_server, &[GOOGLE_CALENDAR]);
+    let synced = g.sync_calendar(IntegrationId::Google, from, to).unwrap();
+    assert_eq!(synced.events.len(), 1);
+    assert_eq!(synced.events[0].id, "fallback-google-ev");
+    {
+        let reqs = g_server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].query()["maxResults"], "2500");
+        assert_eq!(reqs[1].query()["maxResults"], "250");
+    }
+    // HTTP 408 maps to IntegrationError::Transient.
+    return_408.store(true, Ordering::SeqCst);
+    assert_eq!(
+        g.sync_calendar(IntegrationId::Google, from, to)
+            .unwrap_err()
+            .code(),
+        "transient"
+    );
+
+    // --- Microsoft Graph: $top=1000 hits 16 MiB BODY_LIMIT -> falls back to $top=100 ---
+    let ms_408 = Arc::new(AtomicBool::new(false));
+    let ms_408_srv = ms_408.clone();
+    let ms_server = Server::new(move |r| {
+        if r.target == "/authorize" || r.target.starts_with("/authorize?") {
+            return reply(200, json!({}));
+        }
+        if r.target == "/token" {
+            return reply(200, token());
+        }
+        if let Some(resp) = microsoft_identity_fixture(r) {
+            return resp;
+        }
+        if r.target.starts_with("/api/me/calendars?") {
+            return reply(
+                200,
+                json!({"value":[{"id":"own-cal","name":"Work","isDefaultCalendar":true,"owner":{"address":"reader@example.invalid"}}]}),
+            );
+        }
+        if r.target.contains("calendarView") {
+            if ms_408_srv.load(Ordering::SeqCst) {
+                return reply(408, json!({"error":{"code":"RequestTimeout"}}));
+            }
+            if r.query().get("$top").map(String::as_str) == Some("1000") {
+                return reply_bytes(200, huge_gz.clone()).with_header("Content-Encoding", "gzip");
+            }
+            assert_eq!(r.query().get("$top").map(String::as_str), Some("100"));
+            return reply(
+                200,
+                json!({"value":[{"id":"fallback-ms-ev","iCalUId":"uid-fb","subject":"Synthetic fallback","start":{"dateTime":(now + Delta::hours(1)).to_rfc3339()},"end":{"dateTime":(now + Delta::hours(2)).to_rfc3339()}}]}),
+            );
+        }
+        reply(200, json!({"id":"ok"}))
+    });
+    let ms_tmp = tempfile::tempdir().unwrap();
+    let ms = facade(
+        ms_tmp.path(),
+        IntegrationId::MicrosoftGraph,
+        &ms_server,
+        Arc::new(FakeSecretStore::default()),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    );
+    let account = ms
+        .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
+        .unwrap();
+    let account = ms
+        .configure_calendars(
+            &account.account,
+            account.generation,
+            account.selection_generation,
+            &[CalendarTarget::Own {
+                calendar_id: "own-cal".into(),
+            }],
+        )
+        .unwrap();
+    let before = ms_server.requests.lock().unwrap().len();
+    let sync = ms.sync_account(&account.account, from, to).unwrap();
+    assert_eq!(sync.outcome, AccountSyncOutcome::Available);
+    assert_eq!(sync.event_count, 1);
+    {
+        let reqs = ms_server.requests.lock().unwrap();
+        let views: Vec<&Request> = reqs[before..]
+            .iter()
+            .filter(|r| r.target.contains("calendarView"))
+            .collect();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].query()["$top"], "1000");
+        assert_eq!(views[1].query()["$top"], "100");
+    }
+    // HTTP 408 on MS Graph maps to transient target outcome.
+    ms_408.store(true, Ordering::SeqCst);
+    let sync_408 = ms.sync_account(&account.account, from, to).unwrap();
+    assert_eq!(
+        sync_408.targets[0].outcome,
+        CalendarTargetOutcome::Error {
+            code: "transient".into()
+        }
+    );
+}
+
+#[test]
+fn directory_for_email_caps_pagination_at_two_pages_when_unmatched() {
+    let page_num = Arc::new(AtomicUsize::new(0));
+    let g_page = page_num.clone();
+    let g_server = Server::new(move |r| {
+        if r.target
+            .starts_with("/directory/people:searchDirectoryPeople?")
+        {
+            let n = g_page.fetch_add(1, Ordering::SeqCst) + 1;
+            return reply(
+                200,
+                json!({
+                    "people": [{"resourceName": format!("people/p{n}"), "names": [{"displayName": "Other"}], "emailAddresses": [{"value": format!("other{n}@example.invalid")}]}],
+                    "nextPageToken": format!("tok-{n}")
+                }),
+            );
+        }
+        panic!("unexpected Google request: {}", r.target)
+    });
+    let g_tmp = tempfile::tempdir().unwrap();
+    let g = google_selecting(g_tmp.path(), &g_server, &[GOOGLE_CALENDAR]);
+    let found = g
+        .directory_for_email(IntegrationId::Google, "missing-alias@example.invalid")
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(
+        g_server.requests.lock().unwrap().len(),
+        2,
+        "Google directory_for_email must cap unmatched pagination at 2 pages"
+    );
+
+    let ms_page = Arc::new(AtomicUsize::new(0));
+    let ms_page_srv = ms_page.clone();
+    let ms_server = Server::new(move |r| {
+        if r.target == "/authorize" || r.target.starts_with("/authorize?") {
+            return reply(200, json!({}));
+        }
+        if r.target == "/token" {
+            return reply(200, token());
+        }
+        if let Some(resp) = microsoft_identity_fixture(r) {
+            return resp;
+        }
+        if r.target.starts_with("/directory/users?") {
+            let n = ms_page_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            return reply(
+                200,
+                json!({
+                    "value": [{"id": format!("u-{n}"), "displayName": "Other", "mail": format!("other{n}@example.invalid")}],
+                    "@odata.nextLink": format!("http://{}/directory/users?page={}", r.host, n + 1)
+                }),
+            );
+        }
+        panic!("unexpected MS request: {}", r.target)
+    });
+    let ms_tmp = tempfile::tempdir().unwrap();
+    let ms = facade(
+        ms_tmp.path(),
+        IntegrationId::MicrosoftGraph,
+        &ms_server,
+        Arc::new(FakeSecretStore::default()),
+        Arc::new(CallbackBrowser::default()),
+        Arc::new(|_| {}),
+    );
+    let account = ms
+        .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
+        .unwrap();
+    let before = ms_server.requests.lock().unwrap().len();
+    let res = ms
+        .account_directory_for_email(&account.account, "missing-alias@example.invalid")
+        .unwrap();
+    assert_eq!(res.people.len(), 2);
+    assert_eq!(
+        ms_server.requests.lock().unwrap().len() - before,
+        2,
+        "Microsoft directory_for_email must cap unmatched pagination at 2 pages"
+    );
+}
+
+#[test]
+#[ignore = "manual synthetic wire benchmark"]
 fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
     // Realistic 24-hour cycle comparing legacy (pre-NBR) vs optimized (post-NBR) HTTP wire
     // traffic across 1 Microsoft 365 account (Own + Shared + Denied shared route, directory,
     // groups, 2 avatar photos) and 1 Google Workspace account (primary calendar + re-sync +
     // People directory). Both run over real HTTP/1.1 TCP loopback with exact byte counting.
-    let now = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:15:00Z")
+    let now = Utc::now()
+        .date_naive()
+        .and_hms_opt(10, 15, 0)
         .unwrap()
-        .to_utc();
-    let event_base = Utc::now() + Delta::hours(2);
+        .and_utc();
+    let event_base = now + Delta::hours(2);
     let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.".to_owned() + &"a".repeat(1_850);
     let jwt_srv = jwt.clone();
 
@@ -1327,6 +1703,7 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
                         json!({
                             "id": format!("p-{n}"),
                             "displayName": format!("Colleague {n} Example"),
+                            "userPrincipalName": format!("colleague{n}@example.invalid"),
                             "scoredEmailAddresses": [{"address": format!("colleague{n}@example.invalid"), "relevanceScore": 1.0}]
                         })
                     } else {

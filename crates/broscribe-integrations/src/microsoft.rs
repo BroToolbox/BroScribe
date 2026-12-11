@@ -13,6 +13,9 @@ const GRAPH_OWN_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,
 /// rather than the authenticated reader and is never inspected, so it is omitted.
 const GRAPH_SHARED_EVENT_SELECT: &str = "id,subject,start,end,isCancelled,isAllDay,sensitivity,attendees,organizer,onlineMeeting,onlineMeetingUrl,iCalUId,originalStart";
 
+const GRAPH_CALENDAR_VIEW_TOP: &str = "1000";
+const GRAPH_CALENDAR_VIEW_FALLBACK_TOP: &str = "100";
+
 impl Backend<'_> {
     pub(crate) fn microsoft_identity(
         &self,
@@ -194,6 +197,15 @@ impl Backend<'_> {
                 ("$top", "999"),
             ])
         );
+        let unfiltered = || {
+            format!(
+                "{base}/me/memberOf/microsoft.graph.group?{}",
+                build_query(&[
+                    ("$select", "id,displayName,groupTypes,mail"),
+                    ("$top", "999"),
+                ])
+            )
+        };
         let items = match self.pages_with_headers(
             filtered,
             base,
@@ -202,30 +214,14 @@ impl Backend<'_> {
             &[("ConsistencyLevel", "eventual")],
         ) {
             Ok(items) => items,
-            Err(IntegrationError::Service(msg)) if msg == "provider API HTTP 400" => self.pages(
-                format!(
-                    "{base}/me/memberOf/microsoft.graph.group?{}",
-                    build_query(&[
-                        ("$select", "id,displayName,groupTypes,mail"),
-                        ("$top", "999"),
-                    ])
-                ),
-                base,
-                token,
-                "value",
-            )?,
-            Err(IntegrationError::Transient(msg)) if msg == "provider API HTTP 501" => self.pages(
-                format!(
-                    "{base}/me/memberOf/microsoft.graph.group?{}",
-                    build_query(&[
-                        ("$select", "id,displayName,groupTypes,mail"),
-                        ("$top", "999"),
-                    ])
-                ),
-                base,
-                token,
-                "value",
-            )?,
+            Err(IntegrationError::Service(ref msg) | IntegrationError::Transient(ref msg))
+                if matches!(
+                    msg.as_str(),
+                    "provider API HTTP 400" | "provider API HTTP 501"
+                ) =>
+            {
+                self.pages(unfiltered(), base, token, "value")?
+            }
             Err(error) => return Err(error),
         };
         items
@@ -325,21 +321,41 @@ impl Backend<'_> {
         } else {
             GRAPH_SHARED_EVENT_SELECT
         };
-        let items = self.pages_with_headers(
+        let start_str = start.to_rfc3339();
+        let end_str = end.to_rfc3339();
+        let view_url = |top: &str| {
             format!(
                 "{base}{route}?{}",
                 build_query(&[
-                    ("startDateTime", &start.to_rfc3339()),
-                    ("endDateTime", &end.to_rfc3339()),
+                    ("startDateTime", &start_str),
+                    ("endDateTime", &end_str),
                     ("$select", select),
-                    ("$top", "1000")
+                    ("$top", top),
                 ])
-            ),
+            )
+        };
+        let headers = [("Prefer", "outlook.timezone=\"UTC\"")];
+        let items = match self.pages_with_headers(
+            view_url(GRAPH_CALENDAR_VIEW_TOP),
             base,
             token,
             "value",
-            &[("Prefer", "outlook.timezone=\"UTC\"")],
-        )?;
+            &headers,
+        ) {
+            Ok(items) => items,
+            Err(error) if crate::http::is_reply_too_large(&error) => {
+                // A very dense 1,000-event page exceeded the 16 MiB response cap:
+                // retry from page 1 with the smaller legacy page size.
+                self.pages_with_headers(
+                    view_url(GRAPH_CALENDAR_VIEW_FALLBACK_TOP),
+                    base,
+                    token,
+                    "value",
+                    &headers,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
         let reader = |email: &str| {
             identity
                 .verified_addresses

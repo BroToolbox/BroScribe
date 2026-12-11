@@ -212,10 +212,11 @@ fn provider_contexts() -> impl Iterator<Item = IntegrationId> {
         .filter(|id| id.is_native_calendar() || *id == IntegrationId::Google)
 }
 
-/// A transiently failing account is retried after 2, 4, 8 … minutes, at most hourly,
-/// rather than on every one-minute maintenance tick; a forced (user) sync ignores it.
-/// Permanent denials (HTTP 403 / `Denied` routes with no transient failure) do not enter
-/// the hourly retry loop and instead wait for the normal 24-hour daily sync (`daily_only`).
+/// A failing account is retried after 2, 4, 8 … minutes, at most hourly, rather than on
+/// every one-minute maintenance tick; a forced (user) sync ignores it. Only affirmative
+/// permanent denials / auth blocks (`Forbidden`, `insufficient_grant`, `Denied` routes with
+/// no non-denial route error, `ReauthRequired`, `ConditionalAccessBlocked`) stay out of the
+/// hourly retry loop and instead wait for the normal 24-hour daily sync (`daily_only`).
 /// Either cooldown belongs to one sign-in and selection: a new generation, selection
 /// generation or configuration reload starts afresh.
 #[derive(Clone, Copy)]
@@ -249,21 +250,30 @@ enum SyncDisposition {
     },
 }
 
-fn is_transient_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
+/// Only affirmative permanent-denial / auth-blocked sync errors wait for the 24-hour daily
+/// sync. Every other failure (`account_identity_unavailable`, `transient`, `timeout`,
+/// `library_busy`, `io`, `invalid_provider_response`, etc.) keeps exponential backoff.
+fn is_permanent_denial_sync_error(error: &broscribe_integrations::IntegrationError) -> bool {
     matches!(
         error,
-        broscribe_integrations::IntegrationError::Transient(_)
-            | broscribe_integrations::IntegrationError::Timeout
-            | broscribe_integrations::IntegrationError::Core(broscribe_core::Error::LibraryBusy(_))
-    )
+        broscribe_integrations::IntegrationError::Forbidden(_)
+            | broscribe_integrations::IntegrationError::ReauthRequired(_)
+            | broscribe_integrations::IntegrationError::ConditionalAccessBlocked
+    ) || error.code() == "insufficient_grant"
 }
 
-fn is_transient_target_outcome(outcome: &broscribe_integrations::CalendarTargetOutcome) -> bool {
-    matches!(
-        outcome,
-        broscribe_integrations::CalendarTargetOutcome::Error { code }
-            if matches!(code.as_str(), "transient" | "timeout" | "library_busy")
-    )
+/// Whether one Microsoft route outcome is affirmatively a permanent denial or auth block.
+fn is_permanent_denial_target_outcome(
+    outcome: &broscribe_integrations::CalendarTargetOutcome,
+) -> bool {
+    match outcome {
+        broscribe_integrations::CalendarTargetOutcome::Denied { .. } => true,
+        broscribe_integrations::CalendarTargetOutcome::Error { code } => matches!(
+            code.as_str(),
+            "forbidden" | "insufficient_grant" | "reauth_required" | "conditional_access_blocked"
+        ),
+        broscribe_integrations::CalendarTargetOutcome::Available { .. } => false,
+    }
 }
 
 fn sign_in_notice(request: broscribe_integrations::ReauthNotification) -> NotificationRequest {
@@ -565,19 +575,34 @@ impl IntegrationMaintenance for AccountMaintenance {
                                 AccountSyncOutcome::Available | AccountSyncOutcome::NoSelection
                             ) {
                                 SyncDisposition::Clear
-                            } else if outcome
-                                .targets
-                                .iter()
-                                .any(|t| is_transient_target_outcome(&t.outcome))
-                            {
-                                SyncDisposition::Exponential {
-                                    generation: outcome.generation,
-                                    selection_generation: outcome.selection_generation,
-                                }
                             } else {
-                                SyncDisposition::DailyWait {
-                                    generation: outcome.generation,
-                                    selection_generation: outcome.selection_generation,
+                                let mut saw_failure = false;
+                                let mut all_failures_permanent = true;
+                                for target in &outcome.targets {
+                                    if !matches!(
+                                        target.outcome,
+                                        CalendarTargetOutcome::Available { .. }
+                                    ) {
+                                        saw_failure = true;
+                                        if !is_permanent_denial_target_outcome(&target.outcome) {
+                                            all_failures_permanent = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_failures_permanent
+                                    && (saw_failure
+                                        || outcome.outcome == AccountSyncOutcome::Denied)
+                                {
+                                    SyncDisposition::DailyWait {
+                                        generation: outcome.generation,
+                                        selection_generation: outcome.selection_generation,
+                                    }
+                                } else {
+                                    SyncDisposition::Exponential {
+                                        generation: outcome.generation,
+                                        selection_generation: outcome.selection_generation,
+                                    }
                                 }
                             };
                             (SyncRow::Account(outcome), disposition)
@@ -607,12 +632,8 @@ impl IntegrationMaintenance for AccountMaintenance {
                             broscribe_integrations::IntegrationError::Superseded(_)
                         ) {
                             SyncDisposition::Clear
-                        } else if id.is_native_calendar() || is_transient_sync_error(&error) {
-                            SyncDisposition::Exponential {
-                                generation: state.generation,
-                                selection_generation,
-                            }
-                        } else {
+                        } else if !id.is_native_calendar() && is_permanent_denial_sync_error(&error)
+                        {
                             // A Google account-wide denial bumps `selection_generation` inside its
                             // denial transaction. Use the stamp committed by that transaction
                             // directly (never a later mutable state read) so a concurrent
@@ -624,6 +645,11 @@ impl IntegrationMaintenance for AccountMaintenance {
                             SyncDisposition::DailyWait {
                                 generation,
                                 selection_generation: sel_gen,
+                            }
+                        } else {
+                            SyncDisposition::Exponential {
+                                generation: state.generation,
+                                selection_generation,
                             }
                         };
                         if selected.is_some() && id != IntegrationId::MicrosoftGraph {
@@ -4123,5 +4149,307 @@ mod tests {
         *lock(&clock) = start + chrono::Duration::minutes(60);
         maintenance.sync(None, false).unwrap();
         assert_eq!(svc.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn non_denial_errors_including_account_identity_unavailable_keep_exponential_backoff() {
+        use broscribe_integrations::{
+            AccountSyncOutcome, CalendarTargetOutcome, CalendarTargetResult, IntegrationError,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let clock = Arc::new(Mutex::new(start));
+
+        enum OutcomeSpec {
+            Err(fn() -> IntegrationError),
+            Sync(AccountSyncOutcome, Vec<CalendarTargetResult>),
+        }
+
+        struct ClassifiedAccounts {
+            accounts: Mutex<BTreeMap<AccountRef, broscribe_integrations::MicrosoftAccount>>,
+            specs: BTreeMap<AccountRef, OutcomeSpec>,
+            attempts: Mutex<BTreeMap<AccountRef, usize>>,
+            google_error: fn() -> IntegrationError,
+            google_attempts: Mutex<usize>,
+            clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+        }
+        impl AccountService for ClassifiedAccounts {
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState {
+                    status: if id == IntegrationId::Google {
+                        AccountStatus::Active
+                    } else {
+                        AccountStatus::SignedOut
+                    },
+                    generation: 1,
+                    selection_generation: 1,
+                    last_sync: None,
+                    ..Default::default()
+                })
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
+                *lock(&self.google_attempts) += 1;
+                Err((self.google_error)().into())
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                no_system_calendar()
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+            fn list_accounts(
+                &self,
+            ) -> broscribe_integrations::Result<Vec<broscribe_integrations::MicrosoftAccount>>
+            {
+                Ok(lock(&self.accounts).values().cloned().collect())
+            }
+            fn keep_account_alive(&self, _: &AccountRef) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn sync_account(
+                &self,
+                account: &AccountRef,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountCalendarSync>
+            {
+                *lock(&self.attempts).entry(account.clone()).or_default() += 1;
+                let now = *lock(&self.clock);
+                let mut accounts = lock(&self.accounts);
+                let state = accounts.get_mut(account).unwrap();
+                match self.specs.get(account).unwrap() {
+                    OutcomeSpec::Err(make) => Err(make()),
+                    OutcomeSpec::Sync(outcome, targets) => {
+                        state.last_sync = Some(now);
+                        Ok(broscribe_integrations::AccountCalendarSync {
+                            account: account.clone(),
+                            generation: state.generation,
+                            selection_generation: state.selection_generation,
+                            outcome: *outcome,
+                            targets: targets.clone(),
+                            routes: Vec::new(),
+                            event_count: 1,
+                        })
+                    }
+                }
+            }
+            fn account_authority(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<Option<AccountAuthority>> {
+                Ok(None)
+            }
+            fn cached_account_calendar(
+                &self,
+                _: &AccountRef,
+            ) -> broscribe_integrations::Result<broscribe_integrations::CalendarCache> {
+                Ok(Default::default())
+            }
+        }
+
+        let make_account = |ch: char| {
+            let account = remote_ref(ch);
+            let mut base = remote_fixture(start)
+                .accounts
+                .into_inner()
+                .unwrap()
+                .remove(&remote_ref('a'))
+                .unwrap();
+            base.account = account.clone();
+            base.generation = 1;
+            base.selection_generation = 1;
+            base.last_sync = None;
+            base.access_error = None;
+            (account, base)
+        };
+
+        let mut accounts = BTreeMap::new();
+        let mut specs = BTreeMap::new();
+        // a: Top-level `account_identity_unavailable` (e.g. temporary /organization 503 during lazy refresh) -> Exponential!
+        accounts.extend([make_account('a')]);
+        specs.insert(
+            remote_ref('a'),
+            OutcomeSpec::Err(|| {
+                IntegrationError::Core(broscribe_core::Error::Service {
+                    code: "account_identity_unavailable",
+                    message: "verified resource tenant is unavailable".into(),
+                })
+            }),
+        );
+        // b: Microsoft Partial with a Denied route AND an `account_identity_unavailable` route -> Exponential!
+        accounts.extend([make_account('b')]);
+        specs.insert(
+            remote_ref('b'),
+            OutcomeSpec::Sync(
+                AccountSyncOutcome::Partial,
+                vec![
+                    CalendarTargetResult {
+                        target: own_target("healthy"),
+                        outcome: CalendarTargetOutcome::Available { event_count: 1 },
+                    },
+                    CalendarTargetResult {
+                        target: own_target("revoked"),
+                        outcome: CalendarTargetOutcome::Denied {
+                            code: "forbidden".into(),
+                        },
+                    },
+                    CalendarTargetResult {
+                        target: own_target("org-503"),
+                        outcome: CalendarTargetOutcome::Error {
+                            code: "account_identity_unavailable".into(),
+                        },
+                    },
+                ],
+            ),
+        );
+        // c: Microsoft Partial with `invalid_provider_response` -> Exponential!
+        accounts.extend([make_account('c')]);
+        specs.insert(
+            remote_ref('c'),
+            OutcomeSpec::Sync(
+                AccountSyncOutcome::Partial,
+                vec![
+                    CalendarTargetResult {
+                        target: own_target("healthy"),
+                        outcome: CalendarTargetOutcome::Available { event_count: 1 },
+                    },
+                    CalendarTargetResult {
+                        target: own_target("bad-json"),
+                        outcome: CalendarTargetOutcome::Error {
+                            code: "invalid_provider_response".into(),
+                        },
+                    },
+                ],
+            ),
+        );
+        // d: Top-level local I/O error -> Exponential!
+        accounts.extend([make_account('d')]);
+        specs.insert(
+            remote_ref('d'),
+            OutcomeSpec::Err(|| {
+                IntegrationError::Core(broscribe_core::Error::io_at(
+                    std::path::Path::new("/synthetic/calendar.json"),
+                    std::io::Error::other("synthetic io"),
+                ))
+            }),
+        );
+        // e: Top-level `insufficient_grant` (affirmative permanent denial) -> DailyWait!
+        accounts.extend([make_account('e')]);
+        specs.insert(
+            remote_ref('e'),
+            OutcomeSpec::Err(|| {
+                IntegrationError::Core(broscribe_core::Error::Service {
+                    code: "insufficient_grant",
+                    message: "permission not granted".into(),
+                })
+            }),
+        );
+        // f: Top-level `ReauthRequired` (affirmative auth block) -> DailyWait!
+        accounts.extend([make_account('f')]);
+        specs.insert(
+            remote_ref('f'),
+            OutcomeSpec::Err(|| IntegrationError::ReauthRequired("microsoft-graph".into())),
+        );
+
+        let svc = Arc::new(ClassifiedAccounts {
+            accounts: Mutex::new(accounts),
+            specs,
+            attempts: Mutex::new(BTreeMap::new()),
+            // Google top-level `service` error (non-denial) -> Exponential!
+            google_error: || IntegrationError::Service("provider API HTTP 400".into()),
+            google_attempts: Mutex::new(0),
+            clock: clock.clone(),
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.now = Arc::new({
+            let clock = clock.clone();
+            move || *lock(&clock)
+        });
+        let count = |ch: char| {
+            lock(&svc.attempts)
+                .get(&remote_ref(ch))
+                .copied()
+                .unwrap_or(0)
+        };
+        let tick = |minutes: i64| {
+            *lock(&clock) = start + chrono::Duration::minutes(minutes);
+            maintenance.sync(None, false).unwrap();
+        };
+
+        for mins in [0, 1, 2, 6, 14, 30, 62, 122, 182] {
+            tick(mins);
+        }
+        assert!(
+            count('a') >= 6,
+            "account_identity_unavailable must stay on exponential backoff (got {})",
+            count('a')
+        );
+        assert!(
+            count('b') >= 6,
+            "partial sync with Denied + account_identity_unavailable must stay on exponential backoff (got {})",
+            count('b')
+        );
+        assert!(
+            count('c') >= 6,
+            "partial sync with invalid_provider_response must stay on exponential backoff (got {})",
+            count('c')
+        );
+        assert!(
+            count('d') >= 6,
+            "local I/O sync error must stay on exponential backoff (got {})",
+            count('d')
+        );
+        assert!(
+            *lock(&svc.google_attempts) >= 6,
+            "non-denial Google service error must stay on exponential backoff (got {})",
+            *lock(&svc.google_attempts)
+        );
+        assert_eq!(
+            count('e'),
+            1,
+            "affirmative insufficient_grant must wait 24h instead of retrying hourly"
+        );
+        assert_eq!(
+            count('f'),
+            1,
+            "affirmative reauth_required must wait 24h instead of retrying hourly"
+        );
     }
 }

@@ -218,6 +218,13 @@ fn read_with_limit(
     Ok(Reply { status, body, etag })
 }
 
+pub(crate) fn is_reply_too_large(error: &IntegrationError) -> bool {
+    matches!(
+        error,
+        IntegrationError::Transient(msg) if msg.contains("reply too large")
+    )
+}
+
 fn error_kind(e: &ureq::Error) -> &'static str {
     match e {
         ureq::Error::Timeout(_) => "timed out",
