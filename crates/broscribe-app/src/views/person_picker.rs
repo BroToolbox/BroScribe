@@ -1322,11 +1322,7 @@ impl Render for PersonPicker {
                     muted,
                 )];
             }
-        } else if self.voice_target.is_some()
-            && !self.voices_ready
-            && !self.voice_failed
-            && self.query.trim().is_empty()
-        {
+        } else if self.voices_loading() && self.query.trim().is_empty() {
             if !options.is_empty() {
                 options = vec![option_group(
                     "person-picker-others",

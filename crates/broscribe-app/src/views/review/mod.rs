@@ -1927,7 +1927,6 @@ impl ReviewView {
                         Some(&revision),
                         op,
                     )?;
-                    let before = before.expect("revision checked");
                     let dismissal = if outcome.dismissed && outcome.changed {
                         let after = tx.load_meeting(&meeting_id)?;
                         let saved = after.speaker(speaker_id).ok_or_else(|| {

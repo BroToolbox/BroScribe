@@ -1416,7 +1416,7 @@ mod tests {
             fixtures::enroll_replayable(&lib, &s.ana, &fixtures::voice(1.0));
             fixtures::enroll_replayable(&lib, &s.ana_other, &fixtures::voice(0.6));
             app.update(cx, |state, cx| state.open_identify(None, cx));
-            let (_, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+            let (view, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
                 cx.new(|cx| ReviewView::new(app.clone(), window, cx))
             });
             visual.run_until_parked();
@@ -1468,6 +1468,7 @@ mod tests {
             app.update(visual, |state, cx| {
                 state.library_changed(&other_meeting, cx)
             });
+            view.update(visual, |view, cx| view.load_focus_references(cx));
             let while_loading = visual.update(draw_and_read);
             assert!(
                 while_loading

@@ -255,26 +255,9 @@ impl MeetingView {
         work: impl FnOnce(&Library, Scope) -> Result<(T, Option<FieldEdit>)> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Notice + 'static,
     ) {
-        self.run_reversible_write_from(target, false, scope, name, wait, window, cx, work, finish);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_reversible_write_from<T: Send + 'static>(
-        &mut self,
-        target: EditTarget,
-        from_voice_review: bool,
-        scope: Scope,
-        name: &'static str,
-        wait: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-        work: impl FnOnce(&Library, Scope) -> Result<(T, Option<FieldEdit>)> + Send + 'static,
-        finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Notice + 'static,
-    ) {
         let history_target = target.clone();
-        self.run_write_then_from(
+        self.run_write_then(
             target,
-            from_voice_review,
             wait,
             window,
             cx,
@@ -363,13 +346,12 @@ impl MeetingView {
         }
         let id = self.meeting_id.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
-        let from_voice_review = matches!(
+        self.next_write_from_voice_review = matches!(
             &step.target,
             EditTarget::Speaker(speaker) if self.voice_review_owns_status(*speaker)
         );
-        self.run_write_then_from(
+        self.run_write_then(
             step.target.clone(),
-            from_voice_review,
             "Wait until the edit is saved.",
             window,
             cx,

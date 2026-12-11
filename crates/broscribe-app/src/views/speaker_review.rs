@@ -548,7 +548,7 @@ pub enum ReviewDismissal<'a> {
 
 /// Applies a dismissal change inside an open library write transaction,
 /// checking the speaker fence and optional speaker revision first.
-/// When `revision` is `Some`, also returns the meeting loaded before the write.
+/// Returns the meeting loaded before the write and the dismissal outcome.
 pub fn apply_review_dismissal(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -557,16 +557,13 @@ pub fn apply_review_dismissal(
     fence: &SpeakerFence,
     revision: Option<&str>,
     op: ReviewDismissal<'_>,
-) -> Result<(Option<Meeting>, DismissOutcome)> {
-    let before = if let Some(revision) = revision {
+) -> Result<(Meeting, DismissOutcome)> {
+    let before = tx.load_meeting(meeting_id)?;
+    if let Some(revision) = revision {
         // The fence first: its refusal names a regrouping or reanalysis.
-        let meeting = tx.load_meeting(meeting_id)?;
-        ops::check_speaker_fence(&meeting, fence)?;
-        ops::check_speaker_revision(&meeting, speaker, revision)?;
-        Some(meeting)
-    } else {
-        None
-    };
+        ops::check_speaker_fence(&before, fence)?;
+        ops::check_speaker_revision(&before, speaker, revision)?;
+    }
     let outcome = match op {
         ReviewDismissal::Dismiss => ops::dismiss_review(tx, index, meeting_id, speaker, fence),
         ReviewDismissal::Restore => ops::restore_review(tx, index, meeting_id, speaker, fence),

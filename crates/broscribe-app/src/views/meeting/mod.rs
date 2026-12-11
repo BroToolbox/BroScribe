@@ -2129,6 +2129,8 @@ pub struct MeetingView {
     review_focus: gpui::FocusHandle,
     voice_review_focus: HashMap<SpeakerId, VoiceReviewFocus>,
     voice_review_edit: Option<SpeakerId>,
+    voice_review_status: std::collections::HashSet<SpeakerId>,
+    next_write_from_voice_review: bool,
     reference_voice_origin: Option<ReferenceVoiceOrigin>,
     live_row_focus: HashMap<u64, gpui::FocusHandle>,
     live_first_focus: HashMap<u64, gpui::FocusHandle>,
@@ -2389,6 +2391,8 @@ impl MeetingView {
             review_focus: cx.focus_handle(),
             voice_review_focus: HashMap::new(),
             voice_review_edit: None,
+            voice_review_status: std::collections::HashSet::new(),
+            next_write_from_voice_review: false,
             reference_voice_origin: None,
             live_row_focus: HashMap::new(),
             live_first_focus: HashMap::new(),
@@ -2934,6 +2938,7 @@ impl MeetingView {
                     self.edit_status
                         .insert(target, Notice::Error(message.into()));
                 }
+                self.voice_review_status.insert(speaker);
                 self.voice_review_edit = Some(speaker);
                 if !visible {
                     self.review_focus.focus(window, cx);
@@ -3026,15 +3031,17 @@ impl MeetingView {
             }
         }
         if let Some(origin) = self.reference_voice_origin {
-            let valid = match origin {
-                ReferenceVoiceOrigin::Card(speaker) => review_voices.contains(&speaker),
-                ReferenceVoiceOrigin::Speaker(speaker) => {
-                    data.speakers.iter().any(|row| row.id == speaker)
+            self.reference_voice_origin = match origin {
+                ReferenceVoiceOrigin::Card(speaker) if review_voices.contains(&speaker) => {
+                    Some(ReferenceVoiceOrigin::Card(speaker))
                 }
+                ReferenceVoiceOrigin::Card(speaker) | ReferenceVoiceOrigin::Speaker(speaker)
+                    if data.speakers.iter().any(|row| row.id == speaker) =>
+                {
+                    Some(ReferenceVoiceOrigin::Speaker(speaker))
+                }
+                _ => None,
             };
-            if !valid {
-                self.reference_voice_origin = None;
-            }
         }
         // The current sample follows its clip; a clip that is no longer a
         // candidate stops (its text would describe another clip).
@@ -3841,6 +3848,7 @@ impl MeetingView {
         self.samples.is_playing(&key) || self.samples.is_pending(&key)
     }
 
+    #[cfg(test)]
     fn default_reference_voice_origin(&self, person: &PersonId) -> Option<ReferenceVoiceOrigin> {
         let data = self.data.as_ref()?;
         voice_review_rows(data)
@@ -3875,8 +3883,10 @@ impl MeetingView {
 
     /// Plays (or stops) `person`'s known voice, to
     /// compare it with a speaker of this meeting. Nothing without one.
+    #[cfg(test)]
     pub fn toggle_reference_voice(&mut self, person: &PersonId, cx: &mut Context<Self>) {
-        self.toggle_reference_voice_inner(person, None, cx);
+        let origin = self.default_reference_voice_origin(person);
+        self.toggle_reference_voice_inner(person, origin, cx);
     }
 
     fn toggle_reference_voice_inner(
@@ -3895,11 +3905,7 @@ impl MeetingView {
         };
         let key = reference_voice_key(person);
         let stopping = self.samples.is_playing(&key) || self.samples.is_pending(&key);
-        self.reference_voice_origin = if stopping {
-            None
-        } else {
-            origin.or_else(|| self.default_reference_voice_origin(person))
-        };
+        self.reference_voice_origin = if stopping { None } else { origin };
         self.prepare_sample_player(cx);
         self.samples.toggle(key, clip, &self.state, cx, samples_of);
     }
@@ -4202,6 +4208,27 @@ impl MeetingView {
             .map(IntoElement::into_any_element)
     }
 
+    fn set_speaker_status_owner(
+        &mut self,
+        target: &EditTarget,
+        from_voice_review: bool,
+        update_settled: bool,
+    ) {
+        if let EditTarget::Speaker(speaker) = target {
+            if from_voice_review {
+                self.voice_review_status.insert(*speaker);
+                if update_settled {
+                    self.voice_review_edit = Some(*speaker);
+                }
+            } else {
+                self.voice_review_status.remove(speaker);
+                if self.voice_review_edit == Some(*speaker) {
+                    self.voice_review_edit = None;
+                }
+            }
+        }
+    }
+
     fn write_refused_while_busy(&mut self, target: &EditTarget, cx: &mut Context<Self>) -> bool {
         let Some((active, wait)) = &self.busy else {
             return false;
@@ -4235,11 +4262,10 @@ impl MeetingView {
     /// Whether Needs review (a voice conflict card or its settled notice)
     /// owns `speaker`'s status and Undo controls instead of the Who spoke row.
     pub(super) fn voice_review_owns_status(&self, speaker: SpeakerId) -> bool {
-        self.voice_review_edit == Some(speaker)
+        self.voice_review_status.contains(&speaker)
     }
 
     /// Runs one library edit, reports beside its control, then reloads.
-    #[allow(clippy::too_many_arguments)]
     fn run_write_then<T: Send + 'static>(
         &mut self,
         target: EditTarget,
@@ -4249,23 +4275,8 @@ impl MeetingView {
         work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
         finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Notice + 'static,
     ) {
-        self.run_write_then_from(target, false, wait, window, cx, work, finish);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_write_then_from<T: Send + 'static>(
-        &mut self,
-        target: EditTarget,
-        from_voice_review: bool,
-        wait: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-        work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
-        finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Notice + 'static,
-    ) {
-        self.run_write_then_maybe_from(
+        self.run_write_then_maybe(
             target,
-            from_voice_review,
             wait,
             window,
             cx,
@@ -4285,21 +4296,14 @@ impl MeetingView {
         finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Option<Notice>
         + 'static,
     ) {
-        self.run_write_then_maybe_from(target, false, wait, window, cx, work, finish);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_write_then_maybe_from<T: Send + 'static>(
-        &mut self,
-        target: EditTarget,
-        from_voice_review: bool,
-        wait: &'static str,
-        window: &Window,
-        cx: &mut Context<Self>,
-        work: impl FnOnce(&Library) -> Result<T> + Send + 'static,
-        finish: impl FnOnce(&mut Self, Result<T>, &mut Window, &mut Context<Self>) -> Option<Notice>
-        + 'static,
-    ) {
+        let from_voice_review = std::mem::take(&mut self.next_write_from_voice_review);
+        if self
+            .busy
+            .as_ref()
+            .is_some_and(|(active, _)| active != &target)
+        {
+            self.set_speaker_status_owner(&target, from_voice_review, false);
+        }
         if self.write_refused_while_busy(&target, cx) {
             return;
         }
@@ -4307,10 +4311,14 @@ impl MeetingView {
             EditTarget::Speaker(speaker) => self.speaker_focus_return(*speaker, window, cx),
             _ => None,
         };
-        self.voice_review_edit = match &target {
-            EditTarget::Speaker(speaker) if from_voice_review => Some(*speaker),
+        let previous_voice_review_edit = self.voice_review_edit;
+        let previous_voice_review_owned = match &target {
+            EditTarget::Speaker(speaker) => {
+                Some((*speaker, self.voice_review_status.contains(speaker)))
+            }
             _ => None,
         };
+        self.set_speaker_status_owner(&target, from_voice_review, true);
         self.busy = Some((target.clone(), wait));
         let previous_notice = self.edit_status.remove(&target);
         let previous_undo = self.undo.take();
@@ -4323,6 +4331,14 @@ impl MeetingView {
                 view.busy = None;
                 let Some(notice) = finish(view, result, window, cx) else {
                     view.undo = previous_undo;
+                    view.voice_review_edit = previous_voice_review_edit;
+                    if let Some((speaker, owned)) = previous_voice_review_owned {
+                        if owned {
+                            view.voice_review_status.insert(speaker);
+                        } else {
+                            view.voice_review_status.remove(&speaker);
+                        }
+                    }
                     if let Some(previous) = previous_notice {
                         view.edit_status.insert(target, previous);
                     }
@@ -4502,9 +4518,9 @@ impl MeetingView {
         };
         let line_error = request.line.is_some();
         let picker_generation = request.picker_generation;
-        self.run_write_then_from(
+        self.next_write_from_voice_review = from_voice_review;
+        self.run_write_then(
             target,
-            from_voice_review,
             wait,
             window,
             cx,
@@ -4811,7 +4827,7 @@ impl MeetingView {
             {
                 self.replay_edit(false, window, cx);
             } else {
-                let from_voice_review = self.voice_review_edit == Some(undo.speaker);
+                let from_voice_review = self.voice_review_owns_status(undo.speaker);
                 self.write_dismissed(
                     undo.speaker,
                     undo.label,
@@ -4851,9 +4867,9 @@ impl MeetingView {
             )
         };
         let undo_fence = fence.clone();
-        self.run_reversible_write_from(
+        self.next_write_from_voice_review = from_voice_review;
+        self.run_reversible_write(
             EditTarget::Speaker(speaker),
-            from_voice_review,
             history::Scope::Dismiss {
                 speaker,
                 fence: fence.clone(),
@@ -9957,9 +9973,39 @@ mod tests {
         );
         assert!(tree.all("voice-review-reference-status-1").is_empty());
 
-        // A card decision status appears only in Needs review, never duplicated on Who spoke.
+        // A busy refusal on a voice card stays on the card, not on Who spoke.
+        view.update(visual, |view, cx| {
+            view.busy = Some((EditTarget::Title, "Wait until the title is saved."));
+            cx.notify();
+        });
         assert!(tab_to(visual, "Can't tell: dismiss Voice 1 from review"));
         press_key(visual, "enter");
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("voice-review-status-1")),
+            ("Alert", "Wait until the title is saved.")
+        );
+        assert!(tree.all("speaker-status-1").is_empty());
+        view.update(visual, |view, cx| {
+            view.busy = None;
+            cx.notify();
+        });
+
+        // A card decision status appears only in Needs review, never duplicated on Who spoke,
+        // and stays owned by Needs review across later unrelated writes.
+        press_key(visual, "enter");
+        visual.run_until_parked();
+        let tree = visual.update(draw_and_read);
+        assert_eq!(
+            tree.read(tree.find("settled-voice-review")),
+            ("Status", "Voice 1: dismissed.")
+        );
+        assert!(tree.all("speaker-status-1").is_empty());
+        assert!(tree.all("undo-dismiss-1").is_empty());
+
+        view.update_in(visual, |view, window, cx| {
+            view.add_tags(vec!["sync".into()], window, cx);
+        });
         visual.run_until_parked();
         let tree = visual.update(draw_and_read);
         assert_eq!(
