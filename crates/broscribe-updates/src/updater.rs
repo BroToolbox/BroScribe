@@ -2,7 +2,7 @@
 //! admission, confirm or roll back, and recovery after interruption.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek as _, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use broscribe_core::config::UpdateSettings;
@@ -17,9 +17,12 @@ use sha2::{Digest, Sha256};
 
 use crate::manifest::{digest_of, hex_digest, release_version};
 use crate::state::{
-    ExclusiveLock, InventoryWarning, JOURNAL_SCHEMA, Journal, Phase, StageClaim, StateDir,
-    check_cleanup_slots, cleanup_release_slots, lock_exclusive, remove_stage,
+    ExclusiveLock, FEED_CACHE_SCHEMA, FeedCache, InventoryWarning, JOURNAL_SCHEMA, Journal, Phase,
+    StageClaim, StateDir, check_cleanup_slots, cleanup_release_slots, lock_exclusive, remove_stage,
     remove_unjournaled_stage, validate_swap_tree,
+};
+use crate::transport::{
+    BodySink, FetchOutcome, FetchRequest, RangeRequest, ResponseValidators, select_if_range,
 };
 use crate::{
     Artifact, Cancel, InstallLease, Limits, ReleaseManifest, Transport, UpdateConfig, archive,
@@ -328,28 +331,12 @@ impl<'a> Updater<'a> {
         cancel.check()?;
         let installation = self.platform.installation()?;
         let limits = self.config.limits;
-        let mut body = Vec::new();
+        let scope = self.feed_scope();
         let no_update = || CheckOutcome::NoVerifiedUpdate {
             installed: installation.identity.clone(),
         };
-        match self.transport.fetch(
-            &self.config.feed_url,
-            limits.max_envelope_bytes,
-            &mut body,
-            cancel,
-        ) {
-            Ok(_) => {}
-            Err(Error::NotFound(_))
-                if self.config.feed_url == broscribe_core::config::RELEASE_FEED =>
-            {
-                return Ok(no_update());
-            }
-            Err(error) => return Err(error),
-        }
-        let manifest = match verify_envelope(&body, &self.config.anchors, &limits, now) {
-            Ok(manifest) => manifest,
-            Err(error) if error.code() == codes::EXPIRED => return Ok(no_update()),
-            Err(error) => return Err(error),
+        let Some(manifest) = self.fetch_verified_manifest(&scope, &limits, now, cancel)? else {
+            return Ok(no_update());
         };
         if manifest.channel != self.config.channel {
             return Err(fail(
@@ -391,7 +378,6 @@ impl<'a> Updater<'a> {
                 ".update.lock",
             )?)?)
         };
-        let scope = self.feed_scope();
         let highest = self.highest_seen()?;
         if manifest.build < highest {
             return Err(fail(
@@ -453,6 +439,123 @@ impl<'a> Updater<'a> {
             artifact,
             installation,
         })))
+    }
+
+    fn fetch_verified_manifest(
+        &self,
+        scope: &str,
+        limits: &Limits,
+        now: DateTime<Utc>,
+        cancel: &Cancel,
+    ) -> Result<Option<ReleaseManifest>> {
+        let cached = match self.state.feed_cache() {
+            Ok(Some(cache))
+                if cache.schema == FEED_CACHE_SCHEMA
+                    && cache.feed_scope == scope
+                    && !cache.envelope.is_empty()
+                    && cache.envelope.len() as u64 <= limits.max_envelope_bytes
+                    && (cache.etag.is_some() || cache.last_modified.is_some()) =>
+            {
+                Some(cache)
+            }
+            Ok(Some(_) | None) => None,
+            Err(_) => {
+                // Corrupt or unreadable cache never fails a check; drop and fetch unconditionally.
+                let _ = self.state.clear_feed_cache(self.platform);
+                None
+            }
+        };
+        let fetch_once = |etag: Option<&str>, last_modified: Option<&str>| {
+            let mut body = Vec::new();
+            let request = FetchRequest {
+                url: &self.config.feed_url,
+                limit: limits.max_envelope_bytes,
+                accept_gzip: true,
+                if_none_match: etag,
+                if_modified_since: last_modified,
+                range: None,
+            };
+            let outcome = self.transport.fetch_with(&request, &mut body, cancel);
+            (outcome, body)
+        };
+        let (outcome, body) = fetch_once(
+            cached.as_ref().and_then(|c| c.etag.as_deref()),
+            cached.as_ref().and_then(|c| c.last_modified.as_deref()),
+        );
+        if let Ok(FetchOutcome::NotModified) = outcome {
+            if let Some(cache) = cached {
+                match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now)
+                {
+                    Ok(manifest) => return Ok(Some(manifest)),
+                    Err(error) if error.code() == codes::EXPIRED => return Ok(None),
+                    Err(_) => {
+                        // Tampered or corrupt cached envelope: discard and fall back once
+                        // to an unconditional fetch.
+                        let _ = self.state.clear_feed_cache(self.platform);
+                        let (fallback_outcome, fallback_body) = fetch_once(None, None);
+                        return self.verify_and_cache_fetched(
+                            fallback_outcome,
+                            &fallback_body,
+                            scope,
+                            limits,
+                            now,
+                        );
+                    }
+                }
+            }
+            return Err(fail(
+                codes::TRANSFER_FAILED,
+                "the server answered 304 without a conditional request",
+            ));
+        }
+        self.verify_and_cache_fetched(outcome, &body, scope, limits, now)
+    }
+
+    fn verify_and_cache_fetched(
+        &self,
+        outcome: Result<FetchOutcome>,
+        body: &[u8],
+        scope: &str,
+        limits: &Limits,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ReleaseManifest>> {
+        let validators = match outcome {
+            Ok(FetchOutcome::Body { validators, .. }) => validators,
+            Ok(FetchOutcome::NotModified) => {
+                return Err(fail(
+                    codes::TRANSFER_FAILED,
+                    "the server answered 304 without a conditional request",
+                ));
+            }
+            Err(Error::NotFound(_))
+                if self.config.feed_url == broscribe_core::config::RELEASE_FEED =>
+            {
+                let _ = self.state.clear_feed_cache(self.platform);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let result = match verify_envelope(body, &self.config.anchors, limits, now) {
+            Ok(manifest) => Some(manifest),
+            Err(error) if error.code() == codes::EXPIRED => None,
+            Err(error) => return Err(error),
+        };
+        if (validators.etag.is_some() || validators.last_modified.is_some())
+            && let Ok(envelope) = std::str::from_utf8(body)
+            && !envelope.is_empty()
+        {
+            let cache = FeedCache {
+                schema: FEED_CACHE_SCHEMA,
+                feed_scope: scope.to_owned(),
+                etag: validators.etag,
+                last_modified: validators.last_modified,
+                envelope: envelope.to_owned(),
+            };
+            let _ = self.state.write_feed_cache(&cache, self.platform);
+        } else {
+            let _ = self.state.clear_feed_cache(self.platform);
+        }
+        Ok(result)
     }
 
     /// Downloads, checks, extracts and natively verifies `offer`, leaving a
@@ -537,21 +640,63 @@ impl<'a> Updater<'a> {
         cancel: &Cancel,
         progress: &mut dyn FnMut(u64),
     ) -> Result<StagedUpdate> {
+        const MAX_RESUME_ATTEMPTS: usize = 3;
+
         let artifact = &offer.artifact;
         let download = staging.join("download.zip");
         let mut file = File::create_new(&download).map_err(|e| Error::io_at(&download, e))?;
         let mut sink = HashingSink {
+            path: &download,
             file: &mut file,
             hash: Sha256::new(),
             written: 0,
+            if_range: None,
             progress,
         };
-        let length = self
-            .transport
-            .fetch(&artifact.url, artifact.size, &mut sink, cancel)?;
+        let mut resume_attempts = 0usize;
+        loop {
+            cancel.check()?;
+            let if_range = sink.if_range.clone();
+            let range =
+                (sink.written > 0 && sink.written < artifact.size).then_some(RangeRequest {
+                    offset: sink.written,
+                    total_size: artifact.size,
+                    if_range: if_range.as_deref(),
+                });
+            let request = FetchRequest {
+                url: &artifact.url,
+                limit: artifact.size,
+                accept_gzip: false,
+                if_none_match: None,
+                if_modified_since: None,
+                range,
+            };
+            match self.transport.fetch_with(&request, &mut sink, cancel) {
+                Ok(FetchOutcome::Body { .. }) => break,
+                Ok(FetchOutcome::NotModified) => {
+                    return Err(fail(
+                        codes::TRANSFER_FAILED,
+                        "the server answered 304 for an unconditional archive download",
+                    ));
+                }
+                Err(error) => {
+                    cancel.check()?;
+                    if error.code() == codes::TRANSFER_FAILED
+                        && sink.written > 0
+                        && sink.written < artifact.size
+                        && resume_attempts < MAX_RESUME_ATTEMPTS
+                    {
+                        resume_attempts += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
         // A cancellation that arrived with the last bytes (or from the
         // progress callback) wins before anything is checked or extracted.
         cancel.check()?;
+        let length = sink.written;
         let digest = sink.hash.finalize();
         if length != artifact.size {
             return Err(fail(
@@ -1626,9 +1771,11 @@ fn create_parent(path: &Path) -> Result<()> {
 }
 
 struct HashingSink<'f, 'p> {
+    path: &'f Path,
     file: &'f mut File,
     hash: Sha256,
     written: u64,
+    if_range: Option<String>,
     progress: &'p mut dyn FnMut(u64),
 }
 
@@ -1643,6 +1790,28 @@ impl Write for HashingSink<'_, '_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+
+impl BodySink for HashingSink<'_, '_> {
+    fn on_headers(&mut self, validators: &ResponseValidators) {
+        if let Some(validator) = select_if_range(validators) {
+            self.if_range = Some(validator);
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.file
+            .set_len(0)
+            .map_err(|e| Error::io_at(self.path, e))?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| Error::io_at(self.path, e))?;
+        self.hash = Sha256::new();
+        self.written = 0;
+        self.if_range = None;
+        (self.progress)(0);
+        Ok(())
     }
 }
 

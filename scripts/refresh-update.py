@@ -179,7 +179,7 @@ def main() -> int:
             if old is not None:
                 check_previous(old, manifest)
             verify_disk_image(args.packages)
-            args.out.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            args.out.write_text(json.dumps(manifest, separators=(",", ":"), sort_keys=True), encoding="utf-8")
     except (metadata.MetadataError, ValueError, OSError, KeyError, TypeError,
             subprocess.SubprocessError) as error:
         print(f"refresh-update: {error}", file=sys.stderr)

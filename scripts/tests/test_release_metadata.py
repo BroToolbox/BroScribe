@@ -112,7 +112,10 @@ class ManifestTests(unittest.TestCase):
                                           str(provenance), "--url", URL, "--channel", "beta",
                                           "--expires-days", "7", "--out", str(out)])
         self.assertEqual(code, 0, err)
-        manifest = json.loads(out.read_bytes())
+        raw = out.read_bytes()
+        self.assertNotIn(b"\n", raw, "manifest JSON should be compact without indentation")
+        manifest = json.loads(raw)
+        self.assertEqual(raw, json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode())
         self.assertEqual(manifest["channel"], "beta")
         published = datetime.fromisoformat(manifest["published_at"].replace("Z", "+00:00"))
         expires = datetime.fromisoformat(manifest["expires_at"].replace("Z", "+00:00"))

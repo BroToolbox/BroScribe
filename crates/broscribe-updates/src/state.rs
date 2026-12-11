@@ -31,16 +31,20 @@ const LOCK: &str = ".lock";
 const JOURNAL: &str = "journal.json";
 const INSTALLED_INVENTORY: &str = "installed-inventory.json";
 const SEEN: &str = "seen.json";
+const FEED_CACHE: &str = "feed-cache.json";
 /// The staging folder's owner record; written first, removed last.
 const STAGE_OWNER: &str = "owner.json";
 const STAGE_OWNER_TEMP: &str = "owner.json.tmp";
 const ARCHIVE_ENTRIES: &str = "archive-entries.json";
 const ARCHIVE_ENTRIES_TEMP: &str = "archive-entries.json.tmp";
 const MAX_STATE_BYTES: u64 = 256 * 1024;
+/// Holds a signed envelope (up to 256 KiB raw, JSON-escaped) plus HTTP validators.
+const MAX_FEED_CACHE_BYTES: u64 = 1024 * 1024;
 // Up to the archive entry limit with 1 KiB paths and per-entry metadata.
 const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Schema 2 journals the staged signer (schema 1 did not).
 pub(crate) const JOURNAL_SCHEMA: u32 = 2;
+pub(crate) const FEED_CACHE_SCHEMA: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +157,19 @@ pub(crate) struct Seen {
     pub feed_scope: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub previous_scopes: std::collections::BTreeMap<String, u64>,
+}
+
+/// Cached signed release envelope and HTTP validators for conditional `304` checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeedCache {
+    pub schema: u32,
+    pub feed_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    pub envelope: String,
 }
 
 /// Who a staging folder belongs to: the state folder whose journal owns it
@@ -451,6 +468,23 @@ impl StateDir {
 
     pub fn write_seen(&self, seen: &Seen, platform: &dyn UpdatePlatform) -> Result<()> {
         write_json(&self.dir, SEEN, seen, platform)
+    }
+
+    pub fn feed_cache(&self) -> Result<Option<FeedCache>> {
+        read_json(&self.dir, FEED_CACHE)
+    }
+
+    pub fn write_feed_cache(&self, cache: &FeedCache, platform: &dyn UpdatePlatform) -> Result<()> {
+        write_json(&self.dir, FEED_CACHE, cache, platform)
+    }
+
+    pub fn clear_feed_cache(&self, platform: &dyn UpdatePlatform) -> Result<()> {
+        let path = self.dir.join(FEED_CACHE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => platform.sync_dir(&self.dir),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io_at(&path, e)),
+        }
     }
 }
 
@@ -1231,6 +1265,7 @@ const PROFILE_RECORDS: &[&str] = &[
     JOURNAL,
     INSTALLED_INVENTORY,
     SEEN,
+    FEED_CACHE,
     "install-record.json",
     "runner-handoff.json",
     "runner-report.json",
@@ -1386,6 +1421,8 @@ fn read_json_with<T: serde::de::DeserializeOwned>(
 fn state_limit(name: &str) -> u64 {
     if matches!(name, JOURNAL | INSTALLED_INVENTORY | ARCHIVE_ENTRIES) {
         MAX_JOURNAL_BYTES
+    } else if name == FEED_CACHE {
+        MAX_FEED_CACHE_BYTES
     } else {
         MAX_STATE_BYTES
     }
@@ -1480,23 +1517,30 @@ mod permission_tests {
         let dir = tmp.path().join("updates");
         std::fs::create_dir(&dir).unwrap();
         let seen = dir.join(SEEN);
+        let feed_cache = dir.join(FEED_CACHE);
         let installed = dir.join(INSTALLED_INVENTORY);
         std::fs::write(&seen, r#"{"highest_build":12}"#).unwrap();
+        std::fs::write(&feed_cache, b"synthetic private cache").unwrap();
         std::fs::write(&installed, b"synthetic private record").unwrap();
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
-        for (path, value) in [(&dir, 0o755), (&seen, 0o644), (&installed, 0o644)] {
+        for (path, value) in [
+            (&dir, 0o755),
+            (&seen, 0o644),
+            (&feed_cache, 0o644),
+            (&installed, 0o644),
+        ] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(value)).unwrap();
         }
         inspect_update_directory(&dir).unwrap();
         assert_eq!(
-            (mode(&dir), mode(&seen), mode(&installed)),
-            (0o755, 0o644, 0o644)
+            (mode(&dir), mode(&seen), mode(&feed_cache), mode(&installed)),
+            (0o755, 0o644, 0o644, 0o644)
         );
         let state = StateDir::open(&dir).unwrap();
         assert_eq!(state.seen().unwrap().highest_build, 12);
         assert_eq!(
-            (mode(&dir), mode(&seen), mode(&installed)),
-            (0o700, 0o600, 0o600)
+            (mode(&dir), mode(&seen), mode(&feed_cache), mode(&installed)),
+            (0o700, 0o600, 0o600, 0o600)
         );
         drop(state);
 

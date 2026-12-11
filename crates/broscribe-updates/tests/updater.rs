@@ -2835,3 +2835,230 @@ fn offline_inspection_does_not_create_state_or_require_enabled_settings() {
         "offline inspection bootstrapped updater state"
     );
 }
+
+#[test]
+fn feed_cache_reuses_304_respects_feed_scope_rollback_expiry_and_uninstall_cleanup() {
+    let world = World::new();
+    let (bytes, count, installed_size) = zip_bytes(&payload(&identity("1.1.0", 11), SIGNER));
+    let artifact = artifact_for(&bytes, count, installed_size);
+    let m11 = manifest(world.now, "1.1.0", 11, artifact);
+    let env11 = envelope(&world.key, &m11);
+    world.transport.serve_with_validators(
+        FEED,
+        env11.clone(),
+        Some("W/\"etag-11\""),
+        Some("Thu, 10 Dec 2026 00:00:00 GMT"),
+    );
+
+    let mut updater = world.updater();
+    let first = offer(&mut updater, world.now);
+    assert_eq!(first.manifest.build, 11);
+    assert!(world.state.join("feed-cache.json").is_file());
+
+    // Warm check sends If-None-Match + If-Modified-Since and verifies cached envelope on 304.
+    let second = offer(&mut updater, world.now);
+    assert_eq!(second.manifest.build, 11);
+    let recorded = world.transport.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].if_none_match, None);
+    assert!(recorded[0].accept_gzip);
+    assert_eq!(recorded[1].if_none_match.as_deref(), Some("W/\"etag-11\""));
+    assert_eq!(
+        recorded[1].if_modified_since.as_deref(),
+        Some("Thu, 10 Dec 2026 00:00:00 GMT")
+    );
+
+    // Last-Modified-only origin also caches and hits 304.
+    let lm_only = "Fri, 11 Dec 2026 00:00:00 GMT";
+    world
+        .transport
+        .serve_with_validators(FEED, env11.clone(), None, Some(lm_only));
+    let _ = offer(&mut updater, world.now); // ETag mismatch -> 200 OK, saves Last-Modified only
+    let _ = offer(&mut updater, world.now); // Hits 304 with If-Modified-Since
+    let recorded = world.transport.recorded_requests();
+    assert_eq!(recorded.last().unwrap().if_none_match, None);
+    assert_eq!(
+        recorded.last().unwrap().if_modified_since.as_deref(),
+        Some(lm_only)
+    );
+
+    // Switching feed scope (different URL) must NEVER send validators from the prior feed.
+    let other_feed = "https://updates.example/other.json";
+    world
+        .transport
+        .serve_with_validators(other_feed, env11.clone(), Some("\"other-etag\""), None);
+    drop(updater);
+    let mut other_settings = world.settings.clone();
+    other_settings.feed_url = Some(other_feed.into());
+    let mut other_updater = Updater::open(
+        &world.state,
+        &other_settings,
+        &world.platform,
+        &world.transport,
+    )
+    .unwrap();
+    let _ = offer(&mut other_updater, world.now);
+    let last_other = world.transport.recorded_requests().pop().unwrap();
+    assert_eq!(last_other.url, other_feed);
+    assert_eq!(last_other.if_none_match, None);
+    assert_eq!(last_other.if_modified_since, None);
+    drop(other_updater);
+
+    // Anti-rollback still fires on 304 when seen.json records a newer build for this scope.
+    let mut updater = world.updater();
+    world
+        .transport
+        .serve_with_validators(FEED, env11.clone(), Some("\"etag-rb\""), None);
+    let _ = offer(&mut updater, world.now);
+    let mut seen: Value =
+        serde_json::from_slice(&std::fs::read(world.state.join("seen.json")).unwrap()).unwrap();
+    seen["highest_build"] = json!(12);
+    std::fs::write(
+        world.state.join("seen.json"),
+        serde_json::to_vec(&seen).unwrap(),
+    )
+    .unwrap();
+    let err = updater.check(world.now, &Cancel::new()).unwrap_err();
+    assert_eq!(err.code(), codes::FEED_ROLLBACK);
+
+    // Corrupt feed-cache.json is discarded gracefully without failing check.
+    seen["highest_build"] = json!(11);
+    std::fs::write(
+        world.state.join("seen.json"),
+        serde_json::to_vec(&seen).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(world.state.join("feed-cache.json"), b"{not valid json").unwrap();
+    let recovered = offer(&mut updater, world.now);
+    assert_eq!(recovered.manifest.build, 11);
+
+    // Profile cleanup allowlist recognizes both feed-cache.json and feed-cache.json.tmp.
+    drop(updater);
+    std::fs::write(world.state.join("feed-cache.json.tmp"), b"temp").unwrap();
+    let cleanup =
+        broscribe_platform::profile_cleanup::clean(&world.state, "updates", true, &[], false)
+            .unwrap();
+    assert!(
+        cleanup.kept.is_empty(),
+        "unexpected kept files in updates state dir: {:?}",
+        cleanup.kept
+    );
+    assert!(!world.state.exists());
+}
+
+#[test]
+fn interrupted_download_resumes_in_call_and_cleans_up_on_exhaustion_or_cancel() {
+    let world = World::new();
+    let mut entries = payload(&identity("1.1.0", 11), SIGNER);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let noise: Vec<u8> = (0..180_000)
+        .map(|_| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+        })
+        .collect();
+    entries.push(file("BroScribe.app/noise.bin", noise));
+    let (archive, count, installed_size) = zip_bytes(&entries);
+    let total = archive.len() as u64;
+    let artifact = artifact_for(&archive, count, installed_size);
+    let m11 = manifest(world.now, "1.1.0", 11, artifact);
+    world.transport.serve(FEED, envelope(&world.key, &m11));
+    world.transport.serve_with_validators(
+        ARTIFACT,
+        archive.clone(),
+        Some("\"strong-zip-11\""),
+        Some("Thu, 10 Dec 2026 00:00:00 GMT"),
+    );
+
+    let mut updater = world.updater();
+    let ready = offer(&mut updater, world.now);
+
+    // 1. Multi-drop resume (drop after 40%, then drop after 35% more -> 3 requests, 0 wasted bytes).
+    let cut1 = (total * 2) / 5;
+    let cut2 = (total * 7) / 20;
+    world.transport.drop_after(ARTIFACT, [cut1, cut2]);
+    let mut progress_max = 0u64;
+    let staged = updater
+        .download(&ready, &Cancel::new(), &mut |n| {
+            assert!(
+                n >= progress_max,
+                "progress must not go backwards on 206 resume"
+            );
+            progress_max = n;
+        })
+        .unwrap();
+    assert_eq!(staged.to.build, 11);
+    assert_eq!(progress_max, total);
+    let artifact_reqs: Vec<_> = world
+        .transport
+        .recorded_requests()
+        .into_iter()
+        .filter(|r| r.url == ARTIFACT)
+        .collect();
+    assert_eq!(artifact_reqs.len(), 3);
+    assert_eq!(artifact_reqs[0].range_offset, None);
+    assert_eq!(artifact_reqs[1].range_offset, Some(cut1));
+    assert_eq!(
+        artifact_reqs[1].if_range.as_deref(),
+        Some("\"strong-zip-11\"")
+    );
+    assert_eq!(artifact_reqs[2].range_offset, Some(cut1 + cut2));
+    assert_eq!(
+        artifact_reqs[2].if_range.as_deref(),
+        Some("\"strong-zip-11\"")
+    );
+    updater.discard().unwrap();
+
+    // 2. Origin ignores Range (200 OK reset fallback) still produces exact verified archive.
+    world.transport.ignore_range(ARTIFACT, true);
+    world.transport.drop_after(ARTIFACT, [total / 2]);
+    let staged = updater
+        .download(&ready, &Cancel::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(staged.to.build, 11);
+    updater.discard().unwrap();
+    world.transport.ignore_range(ARTIFACT, false);
+
+    // 3. Exhausting > 3 resume attempts fails with TRANSFER_FAILED and removes staging completely.
+    world
+        .transport
+        .drop_after(ARTIFACT, [10_000, 10_000, 10_000, 10_000]);
+    let err = updater
+        .download(&ready, &Cancel::new(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.code(), codes::TRANSFER_FAILED);
+    assert!(
+        !world.staging().exists(),
+        "exhausted download must clear staging"
+    );
+
+    // 4. Cancel during a dropped transfer never retries and leaves nothing behind.
+    let cancel = Cancel::new();
+    let cancel_cb = cancel.clone();
+    world.transport.drop_after(ARTIFACT, [16_000]);
+    let before_count = world.transport.recorded_requests().len();
+    let err = updater
+        .download(&ready, &cancel, &mut |n| {
+            if n >= 8_000 {
+                cancel_cb.cancel();
+            }
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), codes::CANCELLED);
+    assert_eq!(world.transport.recorded_requests().len(), before_count + 1);
+    assert!(!world.staging().exists());
+
+    // 5. Non-retryable errors (HASH_MISMATCH) are never retried.
+    let mut corrupt = archive.clone();
+    corrupt[100] ^= 0xff;
+    world.transport.serve(ARTIFACT, corrupt);
+    let before_count = world.transport.recorded_requests().len();
+    let err = updater
+        .download(&ready, &Cancel::new(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.code(), codes::HASH_MISMATCH);
+    assert_eq!(world.transport.recorded_requests().len(), before_count + 1);
+    assert!(!world.staging().exists());
+}

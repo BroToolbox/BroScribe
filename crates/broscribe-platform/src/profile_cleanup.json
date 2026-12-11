@@ -267,6 +267,8 @@
       "journal.json.tmp",
       "seen.json",
       "seen.json.tmp",
+      "feed-cache.json",
+      "feed-cache.json.tmp",
       "installed-inventory.json",
       "installed-inventory.json.tmp",
       "install-record.json",
