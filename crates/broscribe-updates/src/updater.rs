@@ -23,7 +23,7 @@ use crate::state::{
 };
 use crate::transport::{
     BodySink, FetchOutcome, FetchRequest, RangeRequest, ResponseValidators, is_strong_etag,
-    is_valid_etag, is_valid_resource_id, is_valid_validator, select_if_range,
+    is_valid_etag, is_valid_http_date, is_valid_resource_id, select_if_range,
 };
 use crate::{
     Artifact, Cancel, InstallLease, Limits, ReleaseManifest, Transport, UpdateConfig, archive,
@@ -462,7 +462,7 @@ impl<'a> Updater<'a> {
                     && cache
                         .last_modified
                         .as_deref()
-                        .is_none_or(is_valid_validator)
+                        .is_none_or(is_valid_http_date)
                     && (cache.etag.is_some() || cache.last_modified.is_some());
                 if !well_formed {
                     // Malformed cache (e.g. invalid validator characters or missing
@@ -507,7 +507,12 @@ impl<'a> Updater<'a> {
             if let Some(cache) = cached {
                 match verify_envelope(cache.envelope.as_bytes(), &self.config.anchors, limits, now)
                 {
-                    Ok(manifest) => return Ok(Some(manifest)),
+                    Ok(manifest) => {
+                        if manifest_has_query_urls(&manifest) {
+                            let _ = self.state.clear_feed_cache(self.platform);
+                        }
+                        return Ok(Some(manifest));
+                    }
                     Err(error) if error.code() == codes::EXPIRED => return Ok(None),
                     Err(_) => {
                         // Tampered or corrupt cached envelope: discard and fall back once
@@ -565,10 +570,14 @@ impl<'a> Updater<'a> {
             Err(error) if error.code() == codes::EXPIRED => None,
             Err(error) => return Err(error),
         };
+        let cacheable_manifest = result
+            .as_ref()
+            .is_some_and(|manifest| !manifest_has_query_urls(manifest));
         let etag = validators.etag.filter(|v| is_valid_etag(v));
-        let last_modified = validators.last_modified.filter(|v| is_valid_validator(v));
+        let last_modified = validators.last_modified.filter(|v| is_valid_http_date(v));
         let resource_id = resource_id.filter(|id| is_valid_resource_id(id));
-        if resource_id.is_some()
+        if cacheable_manifest
+            && resource_id.is_some()
             && (etag.is_some() || last_modified.is_some())
             && let Ok(envelope) = std::str::from_utf8(body)
             && !envelope.is_empty()
@@ -681,6 +690,7 @@ impl<'a> Updater<'a> {
             hash: Sha256::new(),
             written: 0,
             if_range: None,
+            saw_etag: false,
             progress,
         };
         let mut resume_attempts = 0usize;
@@ -1822,12 +1832,20 @@ fn create_parent(path: &Path) -> Result<()> {
     std::fs::create_dir_all(parent).map_err(|e| Error::io_at(parent, e))
 }
 
+fn manifest_has_query_urls(manifest: &ReleaseManifest) -> bool {
+    manifest
+        .artifacts
+        .iter()
+        .any(|artifact| artifact.url.contains('?'))
+}
+
 struct HashingSink<'f, 'p> {
     path: &'f Path,
     file: &'f mut File,
     hash: Sha256,
     written: u64,
     if_range: Option<String>,
+    saw_etag: bool,
     progress: &'p mut dyn FnMut(u64),
 }
 
@@ -1847,15 +1865,32 @@ impl Write for HashingSink<'_, '_> {
 
 impl BodySink for HashingSink<'_, '_> {
     fn on_headers(&mut self, validators: &ResponseValidators) {
-        let Some(candidate) = select_if_range(validators) else {
-            return;
-        };
-        // Keep an existing strong ETag rather than downgrading to Last-Modified
-        // if a subsequent 206 Partial Content response omits ETag.
-        let keep_existing_strong_etag =
-            self.if_range.as_deref().is_some_and(is_strong_etag) && !is_strong_etag(&candidate);
-        if !keep_existing_strong_etag {
-            self.if_range = Some(candidate);
+        if validators.etag.is_some() {
+            self.saw_etag = true;
+        }
+        match select_if_range(validators) {
+            Some(candidate) => {
+                // RFC 9110 §13.1.5: once an ETag has been seen for this
+                // representation, never adopt or downgrade to a Last-Modified
+                // If-Range on a subsequent 206 Partial Content response.
+                if self.saw_etag && !is_strong_etag(&candidate) {
+                    return;
+                }
+                self.if_range = Some(candidate);
+            }
+            None => {
+                // Preserve any previously accepted strong validator across 206
+                // responses that omit headers, unless an ETag (e.g. weak) later
+                // appears for a representation previously using HTTP-date.
+                if validators.etag.is_some()
+                    && self
+                        .if_range
+                        .as_deref()
+                        .is_some_and(|current| !is_strong_etag(current))
+                {
+                    self.if_range = None;
+                }
+            }
         }
     }
 
@@ -1869,6 +1904,7 @@ impl BodySink for HashingSink<'_, '_> {
         self.hash = Sha256::new();
         self.written = 0;
         self.if_range = None;
+        self.saw_etag = false;
         (self.progress)(0);
         Ok(())
     }
@@ -1920,5 +1956,82 @@ mod tests {
             Path::new("/Applications/.BroScribe.app.update")
         );
         assert!(staging_dir(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn hashing_sink_preserves_and_resets_strong_if_range_validators() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("download.zip");
+        let mut file = File::create_new(&path).unwrap();
+        let mut progress = |_| {};
+        let mut sink = HashingSink {
+            path: &path,
+            file: &mut file,
+            hash: Sha256::new(),
+            written: 0,
+            if_range: None,
+            saw_etag: false,
+            progress: &mut progress,
+        };
+        let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let strong_date = "Thu, 10 Dec 2026 00:00:05 GMT";
+
+        // 1. Initial 200 with strong Last-Modified + Date -> preserved when 206 omits headers.
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+        sink.on_headers(&ResponseValidators::default());
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: None,
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
+
+        // 2. Subsequent 206 with strong ETag upgrades If-Range; a later 206 with only
+        //    strong Last-Modified + Date must keep the strong ETag.
+        sink.on_headers(&ResponseValidators {
+            etag: Some("\"strong-2\"".into()),
+            last_modified: None,
+            date: None,
+        });
+        assert_eq!(sink.if_range.as_deref(), Some("\"strong-2\""));
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some("\"strong-2\""));
+
+        // 3. Reset clears both if_range and saw_etag; a weak ETag on the fresh 200
+        //    prevents adopting Last-Modified on a subsequent 206 that omits ETag.
+        sink.reset().unwrap();
+        assert_eq!(sink.if_range, None);
+        assert!(!sink.saw_etag);
+        sink.on_headers(&ResponseValidators {
+            etag: Some("W/\"weak-3\"".into()),
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range, None);
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range, None);
+
+        // 4. After another reset, a fresh 200 without ETag can adopt strong Last-Modified again.
+        sink.reset().unwrap();
+        sink.on_headers(&ResponseValidators {
+            etag: None,
+            last_modified: Some(lm.into()),
+            date: Some(strong_date.into()),
+        });
+        assert_eq!(sink.if_range.as_deref(), Some(lm));
     }
 }

@@ -3062,3 +3062,133 @@ fn interrupted_download_resumes_in_call_and_cleans_up_on_exhaustion_or_cancel() 
     assert_eq!(world.transport.recorded_requests().len(), before_count + 1);
     assert!(!world.staging().exists());
 }
+
+#[test]
+fn query_bearing_manifest_artifact_urls_are_not_persisted_in_feed_cache() {
+    let world = World::new();
+    let (bytes, count, installed_size) = zip_bytes(&payload(&identity("1.1.0", 11), SIGNER));
+    let clean_artifact = artifact_for(&bytes, count, installed_size);
+    let m11 = manifest(world.now, "1.1.0", 11, clean_artifact);
+    world.transport.serve_with_validators(
+        FEED,
+        envelope(&world.key, &m11),
+        Some("\"etag-11\""),
+        Some("Thu, 10 Dec 2026 00:00:00 GMT"),
+    );
+
+    let mut updater = world.updater();
+    let first = offer(&mut updater, world.now);
+    assert_eq!(first.manifest.build, 11);
+    let cache_path = world.state.join("feed-cache.json");
+    assert!(cache_path.is_file(), "clean manifest should be cached");
+
+    // A signed manifest carrying a query-bearing presigned artifact URL must still
+    // work in memory, clear any prior feed-cache.json, and never persist the token.
+    let presigned_url = format!("{ARTIFACT}?token=presigned-secret-xyz");
+    let mut query_artifact = artifact_for(&bytes, count, installed_size);
+    query_artifact["url"] = json!(presigned_url);
+    let m12 = manifest(world.now, "1.2.0", 12, query_artifact);
+    world.transport.serve_with_validators(
+        FEED,
+        envelope(&world.key, &m12),
+        Some("\"etag-12\""),
+        Some("Fri, 11 Dec 2026 00:00:00 GMT"),
+    );
+
+    let second = offer(&mut updater, world.now);
+    assert_eq!(second.manifest.build, 12);
+    assert_eq!(second.artifact.url, presigned_url);
+    assert!(
+        !cache_path.exists(),
+        "query-bearing manifest must clear and skip feed-cache.json"
+    );
+    for entry in std::fs::read_dir(&world.state).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let content = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&content).contains("presigned-secret-xyz"),
+                "query token leaked into {}",
+                path.display()
+            );
+        }
+    }
+
+    // Because nothing was cached, the follow-up check fetches unconditionally.
+    let before = world.transport.recorded_requests().len();
+    let third = offer(&mut updater, world.now);
+    assert_eq!(third.manifest.build, 12);
+    let req = &world.transport.recorded_requests()[before];
+    assert_eq!(req.if_none_match, None);
+    assert_eq!(req.if_modified_since, None);
+    assert!(!cache_path.exists());
+
+    // Even when only another platform's artifact URL carries a query string, skip caching.
+    let clean_target = artifact_for(&bytes, count, installed_size);
+    let mut other_target = artifact_for(&bytes, count, installed_size);
+    other_target["target"] = json!("x86_64-unknown-linux-gnu");
+    other_target["url"] = json!("https://updates.example/linux.tar.gz?sig=other-secret");
+    let mut m13 = manifest(world.now, "1.3.0", 13, clean_target);
+    m13["artifacts"].as_array_mut().unwrap().push(other_target);
+    world.transport.serve_with_validators(
+        FEED,
+        envelope(&world.key, &m13),
+        Some("\"etag-13\""),
+        Some("Fri, 11 Dec 2026 00:00:00 GMT"),
+    );
+    let fourth = offer(&mut updater, world.now);
+    assert_eq!(fourth.manifest.build, 13);
+    assert!(
+        !cache_path.exists(),
+        "any query-bearing artifact URL in the manifest must skip feed-cache.json"
+    );
+}
+
+#[test]
+fn malformed_last_modified_is_ignored_on_write_and_invalidates_cached_feed() {
+    let world = World::new();
+    let (bytes, count, installed_size) = zip_bytes(&payload(&identity("1.1.0", 11), SIGNER));
+    let m11 = manifest(
+        world.now,
+        "1.1.0",
+        11,
+        artifact_for(&bytes, count, installed_size),
+    );
+    let env11 = envelope(&world.key, &m11);
+    let cache_path = world.state.join("feed-cache.json");
+
+    // Response with invalid Last-Modified "*" and no ETag must not write feed-cache.json.
+    world
+        .transport
+        .serve_with_validators(FEED, env11.clone(), None, Some("*"));
+    let mut updater = world.updater();
+    assert_eq!(offer(&mut updater, world.now).manifest.build, 11);
+    assert!(
+        !cache_path.exists(),
+        "invalid Last-Modified '*' must not populate feed-cache.json"
+    );
+
+    // Valid Last-Modified caches normally; corrupting it to "*" clears cache and refetches unconditionally.
+    let valid_lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+    world
+        .transport
+        .serve_with_validators(FEED, env11, None, Some(valid_lm));
+    assert_eq!(offer(&mut updater, world.now).manifest.build, 11);
+    assert!(cache_path.is_file());
+
+    let mut cached: Value = serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    cached["last_modified"] = json!("*");
+    std::fs::write(&cache_path, serde_json::to_vec(&cached).unwrap()).unwrap();
+
+    let before = world.transport.recorded_requests().len();
+    assert_eq!(offer(&mut updater, world.now).manifest.build, 11);
+    let req = &world.transport.recorded_requests()[before];
+    assert_eq!(req.if_none_match, None);
+    assert_eq!(req.if_modified_since, None);
+
+    // Healed cache sends valid If-Modified-Since on the next check.
+    let before = world.transport.recorded_requests().len();
+    assert_eq!(offer(&mut updater, world.now).manifest.build, 11);
+    let req = &world.transport.recorded_requests()[before];
+    assert_eq!(req.if_modified_since.as_deref(), Some(valid_lm));
+}

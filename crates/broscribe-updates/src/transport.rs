@@ -43,6 +43,7 @@ impl Cancel {
 pub struct ResponseValidators {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub date: Option<String>,
 }
 
 /// Byte-range resume parameters for an archive download.
@@ -200,6 +201,24 @@ pub(crate) fn is_strong_etag(etag: &str) -> bool {
     is_valid_validator(etag) && is_opaque_etag(etag)
 }
 
+/// Parses a canonical RFC 9110 §5.6.7 IMF-fixdate (e.g.
+/// `"Sun, 06 Nov 1994 08:49:37 GMT"`), rejecting non-canonical offsets,
+/// wrong weekdays, extra whitespace, or arbitrary strings like `"*"`.
+pub(crate) fn parse_http_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if !is_valid_validator(value) || value.len() != 29 {
+        return None;
+    }
+    let dt = chrono::DateTime::parse_from_rfc2822(value)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    (dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string() == value).then_some(dt)
+}
+
+/// Validates a canonical RFC 9110 §5.6.7 IMF-fixdate HTTP-date header value.
+pub(crate) fn is_valid_http_date(value: &str) -> bool {
+    parse_http_date(value).is_some()
+}
+
 /// Validates a persisted feed resource identity (HTTPS URL with no query string).
 pub(crate) fn is_valid_resource_id(id: &str) -> bool {
     crate::settings::check_https_url(id).is_ok() && !id.contains('?')
@@ -210,16 +229,17 @@ fn strip_query(url: &str) -> &str {
 }
 
 /// Selects a strong `ETag` (never weak `W/` per RFC 9110 §13.1.5), or falls back
-/// to `Last-Modified` only when the server returned no `ETag` header at all.
+/// to `Last-Modified` only when the server returned no `ETag` header at all and
+/// the response `Date` is at least 1 second after `Last-Modified` (RFC 9110
+/// §8.8.2.2 / §13.1.5 strong `Last-Modified` requirement).
 pub(crate) fn select_if_range(validators: &ResponseValidators) -> Option<String> {
     if let Some(etag) = validators.etag.as_deref() {
         return is_strong_etag(etag).then(|| etag.to_owned());
     }
-    validators
-        .last_modified
-        .as_deref()
-        .filter(|value| is_valid_validator(value))
-        .map(str::to_owned)
+    let lm = validators.last_modified.as_deref()?;
+    let lm_dt = parse_http_date(lm)?;
+    let date_dt = parse_http_date(validators.date.as_deref()?)?;
+    (date_dt.signed_duration_since(lm_dt) >= chrono::Duration::seconds(1)).then(|| lm.to_owned())
 }
 
 #[cfg(test)]
@@ -583,7 +603,9 @@ fn header_value(headers: &ureq::http::HeaderMap, name: &str) -> Option<String> {
 fn response_validators(headers: &ureq::http::HeaderMap) -> ResponseValidators {
     ResponseValidators {
         etag: header_value(headers, "etag").filter(|value| is_valid_etag(value)),
-        last_modified: header_value(headers, "last-modified"),
+        last_modified: header_value(headers, "last-modified")
+            .filter(|value| is_valid_http_date(value)),
+        date: header_value(headers, "date").filter(|value| is_valid_http_date(value)),
     }
 }
 
@@ -867,14 +889,29 @@ impl FakeTransport {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) {
+        self.serve_with_response_validators(
+            url,
+            body,
+            ResponseValidators {
+                etag: etag.map(str::to_owned),
+                last_modified: last_modified.map(str::to_owned),
+                date: None,
+            },
+        );
+    }
+
+    /// Serves `body` with explicit [`ResponseValidators`] (including `Date`).
+    pub fn serve_with_response_validators(
+        &self,
+        url: &str,
+        body: Vec<u8>,
+        validators: ResponseValidators,
+    ) {
         self.state.lock().unwrap().bodies.insert(
             url.to_owned(),
             FakeResource {
                 body,
-                validators: ResponseValidators {
-                    etag: etag.map(str::to_owned),
-                    last_modified: last_modified.map(str::to_owned),
-                },
+                validators,
                 ignore_range: false,
             },
         );
@@ -990,12 +1027,14 @@ fn if_range_matches(if_range: &str, validators: &ResponseValidators) -> bool {
             .as_deref()
             .map(str::trim)
             .is_some_and(|etag| is_strong_etag(etag) && etag == if_range)
-    } else {
+    } else if is_valid_http_date(if_range) {
         validators
             .last_modified
             .as_deref()
             .map(str::trim)
-            .is_some_and(|lm| lm == if_range)
+            .is_some_and(|lm| is_valid_http_date(lm) && lm == if_range)
+    } else {
+        false
     }
 }
 
@@ -1244,10 +1283,26 @@ mod tests {
 
     #[test]
     fn validator_and_if_range_rules_follow_rfc9110() {
+        let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let date_same = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let date_earlier = "Wed, 09 Dec 2026 23:59:59 GMT";
+        let date_plus_1s = "Thu, 10 Dec 2026 00:00:01 GMT";
+        let date_later = "Fri, 11 Dec 2026 12:34:56 GMT";
+
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: Some("\"strong-1\"".into()),
-                last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".into()),
+                last_modified: Some(lm.into()),
+                date: Some(date_plus_1s.into()),
+            }),
+            Some("\"strong-1\"".into())
+        );
+        // Strong ETag does not require Date.
+        assert_eq!(
+            select_if_range(&ResponseValidators {
+                etag: Some("\"strong-1\"".into()),
+                last_modified: None,
+                date: None,
             }),
             Some("\"strong-1\"".into())
         );
@@ -1255,7 +1310,8 @@ mod tests {
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: Some("W/\"weak-1\"".into()),
-                last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".into()),
+                last_modified: Some(lm.into()),
+                date: Some(date_later.into()),
             }),
             None
         );
@@ -1263,24 +1319,52 @@ mod tests {
             select_if_range(&ResponseValidators {
                 etag: Some("W/\"weak-1\"".into()),
                 last_modified: None,
+                date: None,
             }),
             None
         );
-        // Only fall back to Last-Modified when no ETag header was sent at all.
+        // RFC 9110 §13.1.5 / §8.8.2.2: without ETag, accept Last-Modified only when
+        // both Last-Modified and Date are valid IMF-fixdates and Date - Last-Modified >= 1s.
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: None,
-                last_modified: Some("Thu, 10 Dec 2026 00:00:00 GMT".into()),
+                last_modified: Some(lm.into()),
+                date: Some(date_plus_1s.into()),
             }),
-            Some("Thu, 10 Dec 2026 00:00:00 GMT".into())
+            Some(lm.into())
         );
         assert_eq!(
             select_if_range(&ResponseValidators {
                 etag: None,
-                last_modified: Some("Thu, 10 Dec 2026\r\nX-Inject: 1".into()),
+                last_modified: Some(lm.into()),
+                date: Some(date_later.into()),
             }),
-            None
+            Some(lm.into())
         );
+        // Omit If-Range when Date is absent, equal to Last-Modified, or earlier than Last-Modified.
+        for bad_date in [None, Some(date_same), Some(date_earlier), Some("*")] {
+            assert_eq!(
+                select_if_range(&ResponseValidators {
+                    etag: None,
+                    last_modified: Some(lm.into()),
+                    date: bad_date.map(str::to_owned),
+                }),
+                None,
+                "date={bad_date:?} must not produce If-Range"
+            );
+        }
+        // Omit If-Range when Last-Modified is invalid even if Date is valid.
+        for bad_lm in ["*", "Thu, 10 Dec 2026\r\nX-Inject: 1", "not-a-date"] {
+            assert_eq!(
+                select_if_range(&ResponseValidators {
+                    etag: None,
+                    last_modified: Some(bad_lm.into()),
+                    date: Some(date_later.into()),
+                }),
+                None,
+                "last_modified={bad_lm:?} must not produce If-Range"
+            );
+        }
 
         assert!(is_strong_etag("\"abc-123\""));
         assert!(is_strong_etag("\"\""));
@@ -1304,7 +1388,33 @@ mod tests {
             assert!(!is_strong_etag(bad_etag), "strong accepted {bad_etag:?}");
             assert!(!is_valid_etag(bad_etag), "valid accepted {bad_etag:?}");
         }
-        assert!(is_valid_validator("Thu, 10 Dec 2026 00:00:00 GMT"));
+
+        // Strict canonical IMF-fixdate HTTP-date validation (RFC 9110 §5.6.7).
+        assert!(is_valid_http_date("Sun, 06 Nov 1994 08:49:37 GMT"));
+        assert!(is_valid_http_date(lm));
+        assert!(is_valid_http_date(date_later));
+        for bad_date in [
+            "",
+            "*",
+            "Thu, 10 Dec 2026 00:00:00 +0000",
+            "Thu, 10 Dec 2026 00:00:00 UTC",
+            "Fri, 10 Dec 2026 00:00:00 GMT", // wrong weekday (Dec 10 2026 is Thu)
+            "Sun, 6 Nov 1994 08:49:37 GMT",  // single-digit day
+            "sun, 06 nov 1994 08:49:37 gmt", // lowercase
+            "Sunday, 06-Nov-94 08:49:37 GMT", // obsolete RFC 850
+            "Sun Nov  6 08:49:37 1994",      // obsolete asctime
+            " Thu, 10 Dec 2026 00:00:00 GMT",
+            "Thu, 10 Dec 2026 00:00:00 GMT ",
+            "Thu, 10 Dec 2026\r\nX-Inject: 1",
+            "Thu, 10 Dec 2026 24:00:00 GMT",
+        ] {
+            assert!(
+                !is_valid_http_date(bad_date),
+                "is_valid_http_date accepted {bad_date:?}"
+            );
+        }
+
+        assert!(is_valid_validator(lm));
         for bad_val in [
             "",
             " leading",
@@ -2334,12 +2444,13 @@ mod tests {
         updater.discard().unwrap();
         drop(updater);
 
-        // 2a. Last-Modified-only server (no ETag) sends If-Range: Last-Modified and
-        //     200 OK resets cleanly!
+        // 2a. Last-Modified-only server (no ETag) with strong Date (>= LM + 1s)
+        //     sends If-Range: Last-Modified and 200 OK resets cleanly!
         let archive_clone = archive.clone();
         let drop_once = Arc::new(AtomicBool::new(true));
         let drop_flag = drop_once.clone();
         let lm_only = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let lm_strong_date = "Thu, 10 Dec 2026 00:00:01 GMT";
         let fallback_server = MockHttpServer::start(move |req| {
             if req.header("range").is_some() {
                 // Server ignores Range (or If-Range mismatched) and answers 200 OK.
@@ -2347,8 +2458,9 @@ mod tests {
                 return MockResponse::ok(archive_clone.clone())
                     .with_header("ETag", "\"new-strong\"");
             }
-            let mut resp =
-                MockResponse::ok(archive_clone.clone()).with_header("Last-Modified", lm_only);
+            let mut resp = MockResponse::ok(archive_clone.clone())
+                .with_header("Last-Modified", lm_only)
+                .with_header("Date", lm_strong_date);
             if drop_flag.swap(false, Ordering::SeqCst) {
                 resp.truncate_after = Some(total / 2);
             }
@@ -2371,7 +2483,8 @@ mod tests {
         updater2.discard().unwrap();
         drop(updater2);
 
-        // 2b. Weak ETag + Last-Modified omits If-Range (RFC 9110 §13.1.5) and still resets cleanly.
+        // 2b. Weak ETag + strong Last-Modified/Date omits If-Range (RFC 9110 §13.1.5)
+        //     and still resets cleanly.
         let archive_clone = archive.clone();
         let drop_once = Arc::new(AtomicBool::new(true));
         let drop_flag = drop_once.clone();
@@ -2382,7 +2495,8 @@ mod tests {
             }
             let mut resp = MockResponse::ok(archive_clone.clone())
                 .with_header("ETag", "W/\"weak-not-for-if-range\"")
-                .with_header("Last-Modified", lm_only);
+                .with_header("Last-Modified", lm_only)
+                .with_header("Date", lm_strong_date);
             if drop_flag.swap(false, Ordering::SeqCst) {
                 resp.truncate_after = Some(total / 2);
             }
@@ -2396,6 +2510,43 @@ mod tests {
             .unwrap();
         assert_eq!(staged_weak.to, next);
         updater_weak.discard().unwrap();
+        drop(updater_weak);
+
+        // 2c. Last-Modified without Date (or with Date < LM + 1s) omits If-Range
+        //     per RFC 9110 §13.1.5 strong Last-Modified rule.
+        for maybe_date in [None, Some(lm_only)] {
+            let archive_clone = archive.clone();
+            let drop_once = Arc::new(AtomicBool::new(true));
+            let drop_flag = drop_once.clone();
+            let weak_lm_server = MockHttpServer::start(move |req| {
+                if req.header("range").is_some() {
+                    assert_eq!(
+                        req.header("if-range"),
+                        None,
+                        "weak Last-Modified (date={maybe_date:?}) must omit If-Range"
+                    );
+                    return MockResponse::ok(archive_clone.clone());
+                }
+                let mut resp =
+                    MockResponse::ok(archive_clone.clone()).with_header("Last-Modified", lm_only);
+                if let Some(date) = maybe_date {
+                    resp = resp.with_header("Date", date);
+                }
+                if drop_flag.swap(false, Ordering::SeqCst) {
+                    resp.truncate_after = Some(total / 2);
+                }
+                resp
+            });
+            let transport_weak_lm =
+                HttpsTransport::for_loopback_test(github.addr, weak_lm_server.addr);
+            let mut updater_weak_lm =
+                Updater::open(&state_dir, &settings, &platform, &transport_weak_lm).unwrap();
+            let staged_weak_lm = updater_weak_lm
+                .download(&offer, &Cancel::new(), &mut |_| {})
+                .unwrap();
+            assert_eq!(staged_weak_lm.to, next);
+            updater_weak_lm.discard().unwrap();
+        }
 
         // 3. Strict Content-Range, Content-Length, and Content-Encoding rejection on 206.
         struct BadPartialCase<'a> {
@@ -2820,6 +2971,18 @@ mod tests {
                     v["last_modified"] = json!("Thu, 10 Dec 2026\r\nX-Evil: 1");
                 }),
             ),
+            (
+                "wildcard-last-modified",
+                Box::new(|v: &mut serde_json::Value| {
+                    v["last_modified"] = json!("*");
+                }),
+            ),
+            (
+                "non-canonical-last-modified",
+                Box::new(|v: &mut serde_json::Value| {
+                    v["last_modified"] = json!("Thu, 10 Dec 2026 00:00:00 +0000");
+                }),
+            ),
         ] {
             let mut corrupted = updated_cache.clone();
             mutate(&mut corrupted);
@@ -2884,6 +3047,7 @@ mod tests {
         let envelope = sign_test_envelope(&key, &manifest, false);
         let strong_etag = "\"zip-strong-v40\"";
         let lm = "Thu, 10 Dec 2026 00:00:00 GMT";
+        let strong_date = "Thu, 10 Dec 2026 00:00:05 GMT";
 
         let github = MockHttpServer::start(|req| {
             if req.target.ends_with("broscribe-update.json") {
@@ -2917,6 +3081,7 @@ mod tests {
                         headers: vec![
                             ("ETag".into(), strong_etag.into()),
                             ("Last-Modified".into(), lm.into()),
+                            ("Date".into(), strong_date.into()),
                         ],
                         body: archive_clone.clone(),
                         truncate_after: Some(cut_50),
@@ -2925,7 +3090,7 @@ mod tests {
                     }
                 }
                 1 => {
-                    // First 206 omits ETag and sends only Last-Modified, then drops after 25%.
+                    // First 206 omits ETag and sends strong Last-Modified + Date, then drops after 25%.
                     assert_eq!(
                         req.header("range"),
                         Some(format!("bytes={cut_50}-").as_str())
@@ -2936,6 +3101,7 @@ mod tests {
                         reason: "Partial Content",
                         headers: vec![
                             ("Last-Modified".into(), lm.into()),
+                            ("Date".into(), strong_date.into()),
                             (
                                 "Content-Range".into(),
                                 format!("bytes {cut_50}-{}/{}", total - 1, total),
