@@ -937,13 +937,17 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
     cargo_lock_path = repo / "Cargo.lock"
     changelog_path = repo / "CHANGELOG.md"
 
+    old_cargo_toml = cargo_toml_path.read_text(encoding="utf-8")
+    old_cargo_lock = cargo_lock_path.read_text(encoding="utf-8")
+    old_changelog = changelog_path.read_text(encoding="utf-8")
+
     new_cargo_toml = update_cargo_toml_text(
-        cargo_toml_path.read_text(encoding="utf-8"),
+        old_cargo_toml,
         plan.current_version,
         plan.next_version,
     )
     new_cargo_lock = update_cargo_lock_text(
-        cargo_lock_path.read_text(encoding="utf-8"),
+        old_cargo_lock,
         workspace_crates,
         plan.current_version,
         plan.next_version,
@@ -954,12 +958,18 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
     changelog_path.write_text(plan.updated_changelog, encoding="utf-8")
 
     if verify_cargo:
-        subprocess.run(
-            ["cargo", "metadata", "--locked", "--format-version", "1"],
-            cwd=repo,
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        try:
+            subprocess.run(
+                ["cargo", "metadata", "--locked", "--format-version", "1"],
+                cwd=repo,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+        except Exception:
+            cargo_toml_path.write_text(old_cargo_toml, encoding="utf-8")
+            cargo_lock_path.write_text(old_cargo_lock, encoding="utf-8")
+            changelog_path.write_text(old_changelog, encoding="utf-8")
+            raise
 
 
 def open_local_pr(repo: Path, plan: ReleasePlan, *, base: str = "main", force: bool = False) -> str:
@@ -1197,6 +1207,50 @@ def cmd_check_tag(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_github_slug(remote_url: str) -> str | None:
+    """Return `owner/repo` when `remote_url` points to github.com, else None."""
+    cleaned = remote_url.strip()
+    m = re.match(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/\s]+/[^/\s]+?)(?:\.git)?/?$", cleaned)
+    return m.group(1) if m else None
+
+
+def _verify_github_ci_passed(repo: Path, slug: str, sha: str, *, branch: str = "main") -> None:
+    """Require a completed successful push/dispatch `ci.yml` run for `sha` on `branch`."""
+    res = subprocess.run(
+        [
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{slug}/actions/workflows/ci.yml/runs?head_sha={sha}&status=completed&per_page=20",
+        ],
+        cwd=repo,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    pages = json.loads(res.stdout or "[]")
+    runs: list[dict] = []
+    for page in pages:
+        if isinstance(page, dict):
+            runs.extend(page.get("workflow_runs", []))
+    passed = [
+        r
+        for r in runs
+        if r.get("head_sha") == sha
+        and r.get("head_branch") == branch
+        and r.get("event") in ("push", "workflow_dispatch")
+        and r.get("status") == "completed"
+        and r.get("conclusion") == "success"
+    ]
+    if not passed:
+        raise ValueError(
+            f"Refusing to push release tag on {sha}: no completed successful push/dispatch "
+            f"'BroScribe CI' run found on {branch} for this exact SHA."
+        )
+
+
 def cmd_tag(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     dirty = run_git(repo, ["status", "--porcelain"]).stdout.strip()
@@ -1204,7 +1258,9 @@ def cmd_tag(args: argparse.Namespace) -> int:
         raise ValueError("Working tree must be clean before creating a release tag.")
 
     # Refuse to tag an unmerged feature branch: require HEAD on origin/main (or local main if no origin).
-    has_origin = run_git(repo, ["remote", "get-url", "origin"], check=False).returncode == 0
+    origin_url_res = run_git(repo, ["remote", "get-url", "origin"], check=False)
+    has_origin = origin_url_res.returncode == 0
+    origin_url = origin_url_res.stdout.strip() if has_origin else ""
     if has_origin:
         run_git(repo, ["fetch", "--quiet", "origin", "main"])
         on_main = run_git(repo, ["merge-base", "--is-ancestor", "HEAD", "origin/main"], check=False)
@@ -1225,6 +1281,10 @@ def cmd_tag(args: argparse.Namespace) -> int:
     tag = str(status["tag"])
     version = str(status["version"])
     head_sha = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    if has_origin and not args.no_push:
+        slug = _parse_github_slug(origin_url)
+        if slug:
+            _verify_github_ci_passed(repo, slug, head_sha)
     local_tag_ref = f"refs/tags/{tag}"
     existing_local = run_git(repo, ["rev-parse", "--verify", "--quiet", local_tag_ref], check=False)
     if existing_local.returncode == 0:

@@ -1,6 +1,7 @@
 """Validate the release workflow's pinning and privilege boundaries offline."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -98,10 +99,54 @@ class ReleaseWorkflow(unittest.TestCase):
         # Upload missing/changed package assets before replacing broscribe-update.json and deleting stale assets.
         self.assertIn("Refusing to clobber live-referenced nightly package", nightly)
         self.assertIn("Failed to verify restoration of previous live broscribe-update.json", nightly)
+        self.assertIn("verify-manifest --envelope-stdin --allow-expired", nightly)
+        self.assertIn("live_envelope_matches", nightly)
         self.assertLess(
             nightly.index('gh release upload nightly "${assets_to_upload[@]}" --clobber'),
             nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
         )
+
+        # Exercise the embedded nightly asset-selector directly against an artifacts[] envelope fixture.
+        selector_block = nightly.split('"$existing_json" "$prev_envelope" "${package_assets[@]}" > "$RUNNER_TEMP/assets-to-upload.txt" <<\'PY\'\n', 1)[1]
+        selector_py = textwrap.dedent(selector_block.split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            same_pkg = root / "BroScribe-0.5.0-300000010-macos-arm64.zip"
+            same_pkg.write_bytes(b"same-bytes")
+            new_pkg = root / "BroScribe-0.5.0-300000010-windows-x64.zip"
+            new_pkg.write_bytes(b"new-bytes")
+            same_digest = "sha256:" + hashlib.sha256(b"same-bytes").hexdigest()
+            env_path = root / "prev-env.json"
+            manifest_str = json.dumps({
+                "artifacts": [
+                    {"url": f"https://github.com/BroToolbox/BroScribe/releases/download/nightly/{same_pkg.name}"},
+                ]
+            })
+            env_path.write_text(json.dumps({"manifest": manifest_str}), encoding="utf-8")
+            existing_path = root / "existing.json"
+            existing_path.write_text(
+                json.dumps({"assets": [{"name": same_pkg.name, "digest": same_digest}]}),
+                encoding="utf-8",
+            )
+            ok = subprocess.run(
+                [sys.executable, "-c", selector_py, str(existing_path), str(env_path), str(same_pkg), str(new_pkg)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip().splitlines(), [str(new_pkg)])
+
+            # Mutate the local package so its digest differs from the live-referenced asset: must refuse.
+            same_pkg.write_bytes(b"rebuilt-different-bytes")
+            blocked = subprocess.run(
+                [sys.executable, "-c", selector_py, str(existing_path), str(env_path), str(same_pkg)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("Refusing to clobber live-referenced nightly package", blocked.stderr)
         self.assertLess(
             nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
             nightly.index('gh release delete-asset nightly "$stale" --yes'),

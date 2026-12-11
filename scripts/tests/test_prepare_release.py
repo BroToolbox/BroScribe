@@ -459,7 +459,7 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("trap cleanup EXIT INT TERM", wf)
         self.assertIn("LC_ALL=C sort", wf)
         self.assertIn("--force-with-lease=", wf)
-        self.assertIn("Refusing to overwrite ${RELEASE_BRANCH} from outdated main commit", wf)
+        self.assertIn("Refusing to publish ${RELEASE_BRANCH} from outdated main commit", wf)
         self.assertIn('--head "$RELEASE_BRANCH" --json number,isCrossRepository --jq \'[.[] | select(.isCrossRepository == false)][0].number // empty\'', wf)
         self.assertIn("scripts/prepare-release.py", wf)
         self.assertIn("scripts/check-repo-hygiene.py", wf)
@@ -532,6 +532,32 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(revoked, ["ghs_minted_token"])
                 self.assertFalse(token_file.exists())
+
+            # Verify apply_release_plan restores all 3 files if cargo metadata fails.
+            old_toml = (repo / "Cargo.toml").read_text(encoding="utf-8")
+            old_lock = (repo / "Cargo.lock").read_text(encoding="utf-8")
+            old_changelog = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            with patch.object(
+                prepare.subprocess,
+                "run",
+                side_effect=subprocess.CalledProcessError(101, ["cargo", "metadata"]),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    prepare.apply_release_plan(repo, plan, verify_cargo=True)
+            self.assertEqual((repo / "Cargo.toml").read_text(encoding="utf-8"), old_toml)
+            self.assertEqual((repo / "Cargo.lock").read_text(encoding="utf-8"), old_lock)
+            self.assertEqual((repo / "CHANGELOG.md").read_text(encoding="utf-8"), old_changelog)
+
+            # Verify GitHub slug parsing and CI check helper.
+            self.assertEqual(
+                prepare._parse_github_slug("https://github.com/BroToolbox/BroScribe.git"),
+                "BroToolbox/BroScribe",
+            )
+            self.assertEqual(
+                prepare._parse_github_slug("git@github.com:BroToolbox/BroScribe.git"),
+                "BroToolbox/BroScribe",
+            )
+            self.assertIsNone(prepare._parse_github_slug("/tmp/local-origin.git"))
 
 
 if __name__ == "__main__":

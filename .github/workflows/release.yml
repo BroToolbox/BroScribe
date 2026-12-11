@@ -1571,19 +1571,25 @@ jobs:
             done
           fi
 
-          # Back up any existing live nightly envelope before replacing it so we can restore on upload failure.
+          # Back up and authenticate any existing live nightly envelope before mutating assets
+          # so we can guard live-referenced archives and restore on upload failure.
           prev_envelope_dir="$RUNNER_TEMP/prev-nightly-envelope"
           prev_envelope="$prev_envelope_dir/broscribe-update.json"
           rm -rf -- "$prev_envelope_dir"
           mkdir -p "$prev_envelope_dir"
           if [[ "$state" == "prerelease" ]] && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json"; then
+            expected_prev_digest="$(python3 -c 'import json, sys; assets = json.load(open(sys.argv[1]))["assets"]; print(next((a.get("digest") or "" for a in assets if a["name"] == "broscribe-update.json"), ""))' "$existing_json")"
             for attempt in 1 2 3; do
               if gh release download nightly --pattern broscribe-update.json --output "$prev_envelope" --clobber && [[ -s "$prev_envelope" ]]; then
-                break
+                actual_prev_digest="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$prev_envelope")"
+                if [[ -z "$expected_prev_digest" || "$actual_prev_digest" == "$expected_prev_digest" ]] \
+                  && "$RUNNER_TEMP/broscribe-update-sign" update verify-manifest --envelope-stdin --allow-expired < "$prev_envelope" >/dev/null; then
+                  break
+                fi
               fi
               rm -f -- "$prev_envelope"
               if [[ "$attempt" -eq 3 ]]; then
-                echo 'Refusing to replace live broscribe-update.json without a verified backup.' >&2
+                echo 'Refusing to replace live broscribe-update.json without a verified, authenticated backup.' >&2
                 exit 1
               fi
               sleep $((attempt * 3))
@@ -1592,40 +1598,52 @@ jobs:
 
           # Upload only missing or differing package assets so retries never delete/clobber
           # already-verified live packages, and refuse to clobber a differing file referenced
-          # by the currently live broscribe-update.json.
+          # by the authenticated live broscribe-update.json (`artifacts[].url`).
           python3 - "$existing_json" "$prev_envelope" "${package_assets[@]}" > "$RUNNER_TEMP/assets-to-upload.txt" <<'PY'
           import hashlib
           import json
           from pathlib import Path
+          import subprocess
           import sys
+          import tempfile
 
           info = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           prev_env_path = Path(sys.argv[2])
           existing = {a["name"]: a.get("digest") for a in info.get("assets", [])}
           live_referenced: set[str] = set()
           if prev_env_path.is_file():
-              try:
-                  env_doc = json.loads(prev_env_path.read_text(encoding="utf-8"))
-                  manifest_raw = env_doc.get("manifest")
-                  manifest = json.loads(manifest_raw) if isinstance(manifest_raw, str) else {}
-                  for pkg in (manifest.get("packages") or {}).values():
-                      url = pkg.get("url", "") if isinstance(pkg, dict) else ""
-                      if url:
-                          live_referenced.add(url.rsplit("/", 1)[-1])
-              except Exception:
-                  pass
+              env_doc = json.loads(prev_env_path.read_text(encoding="utf-8"))
+              manifest_raw = env_doc.get("manifest")
+              if not isinstance(manifest_raw, str):
+                  raise SystemExit("Backed-up live broscribe-update.json is missing its signed manifest string.")
+              manifest = json.loads(manifest_raw)
+              artifacts = manifest.get("artifacts")
+              if not isinstance(artifacts, list):
+                  raise SystemExit("Backed-up live broscribe-update.json manifest is missing its artifacts list.")
+              for entry in artifacts:
+                  url = entry.get("url", "") if isinstance(entry, dict) else ""
+                  if isinstance(url, str) and url:
+                      live_referenced.add(url.rsplit("/", 1)[-1])
 
           for raw_path in sys.argv[3:]:
               p = Path(raw_path)
               expected_digest = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
-              remote_digest = existing.get(p.name)
-              if remote_digest == expected_digest:
-                  continue
-              if remote_digest is not None and p.name in live_referenced:
-                  raise SystemExit(
-                      f"Refusing to clobber live-referenced nightly package {p.name} with mismatched digest "
-                      f"(remote={remote_digest}, local={expected_digest}); dispatch a fresh nightly build."
-                  )
+              if p.name in existing:
+                  remote_digest = existing[p.name]
+                  if remote_digest is None:
+                      with tempfile.TemporaryDirectory() as tmp:
+                          subprocess.run(
+                              ["gh", "release", "download", "nightly", "--pattern", p.name, "--dir", tmp, "--clobber"],
+                              check=True,
+                          )
+                          remote_digest = "sha256:" + hashlib.sha256((Path(tmp) / p.name).read_bytes()).hexdigest()
+                  if remote_digest == expected_digest:
+                      continue
+                  if p.name in live_referenced:
+                      raise SystemExit(
+                          f"Refusing to clobber live-referenced nightly package {p.name} with mismatched digest "
+                          f"(remote={remote_digest}, local={expected_digest}); dispatch a fresh nightly build."
+                      )
               print(raw_path)
           PY
           mapfile -t assets_to_upload < "$RUNNER_TEMP/assets-to-upload.txt"
@@ -1640,6 +1658,27 @@ jobs:
             done
           fi
 
+          live_envelope_matches() {
+            local expected="$1"
+            if lookup_nightly_release "$existing_json" "$existing_err"; then
+              local live_digest
+              live_digest="$(python3 -c 'import json, sys; assets = json.load(open(sys.argv[1]))["assets"]; print(next((a.get("digest") or "" for a in assets if a["name"] == "broscribe-update.json"), ""))' "$existing_json")"
+              if [[ -n "$live_digest" ]]; then
+                [[ "$live_digest" == "$expected" ]]
+                return $?
+              fi
+            fi
+            local probe="$RUNNER_TEMP/probe-broscribe-update.json"
+            rm -f -- "$probe"
+            if gh release download nightly --pattern broscribe-update.json --output "$probe" --clobber && [[ -s "$probe" ]]; then
+              local actual="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$probe")"
+              rm -f -- "$probe"
+              [[ "$actual" == "$expected" ]]
+              return $?
+            fi
+            return 1
+          }
+
           new_envelope_digest="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RUNNER_TEMP/broscribe-update.json")"
           envelope_uploaded=false
           if [[ "$state" == "prerelease" ]] && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$new_envelope_digest"; then
@@ -1650,7 +1689,7 @@ jobs:
                 envelope_uploaded=true
                 break
               fi
-              if lookup_nightly_release "$existing_json" "$existing_err" && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$new_envelope_digest"; then
+              if live_envelope_matches "$new_envelope_digest"; then
                 envelope_uploaded=true
                 break
               fi
@@ -1664,8 +1703,13 @@ jobs:
               echo "::warning::Nightly envelope upload failed; restoring previous broscribe-update.json."
               restored=false
               for restore_attempt in 1 2 3; do
+                # Check live envelope first before repeating a destructive --clobber upload.
+                if live_envelope_matches "$prev_digest"; then
+                  restored=true
+                  break
+                fi
                 gh release upload nightly "$prev_envelope" --clobber || true
-                if lookup_nightly_release "$existing_json" "$existing_err" && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$prev_digest"; then
+                if live_envelope_matches "$prev_digest"; then
                   restored=true
                   break
                 fi

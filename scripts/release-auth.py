@@ -323,6 +323,7 @@ def cmd_mint(args: argparse.Namespace) -> int:
         write_secret_file(token_path, token)
         if args.identity_file:
             Path(args.identity_file).write_text(f"{git_name}\n{git_email}\n", encoding="utf-8")
+        print(kind, flush=True)
     except Exception:
         if kind == "app":
             try:
@@ -335,7 +336,6 @@ def cmd_mint(args: argparse.Namespace) -> int:
         except OSError:
             pass
         raise
-    print(kind)
     return 0
 
 
