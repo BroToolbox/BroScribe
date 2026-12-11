@@ -1,0 +1,2681 @@
+//! Saved transcript text corrections and speech-turn splitting (design §4, §6.4).
+//!
+//! - [`edit_transcript_text`] / [`restore_transcript_text`]: correct ASR errors
+//!   in saved segments while preserving original ASR text (`Segment::original_text`),
+//!   realigning word timestamps, keeping line attributions (`utterance_people`)
+//!   and line-derived voice samples aligned to the updated text hash, marking
+//!   generated summaries/templates stale, and updating `meeting.md` + SQLite FTS.
+//! - [`split_transcript_line`]: split a merged speech segment (and optionally
+//!   trailing segments of the same merged line) at a word boundary into two
+//!   separate turns owned by distinct speakers. Updates `Speaker::clean_speech`
+//!   and `talk_s`, clears contaminated centroids and withdraws contaminated voice
+//!   samples from the original speaker's person, and queues background centroid
+//!   re-embedding + confirmation-sample refreshes so both voices learn cleanly.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use super::attribution::{queue_line_confirmations, segment_fingerprint, withdraw_line_samples};
+use super::{
+    EditBusy, SegmentFingerprint, SpeakerFence, check_speaker_fence, editable_meeting,
+    effective_speaker, group_of, identity_checks, live_speaker, mark_generated_stale,
+    sample_of_speaker, save_and_index, unique_weak_sample_id, validate_voiceprints_owner,
+};
+use crate::index::Index;
+use crate::live_identity;
+use crate::publication::TranscriptRevision;
+use crate::queue::Queue;
+use crate::schema::{
+    self, Assignment, AutoNameSource, Meeting, RecordingState, Segment, Speaker, UtterancePerson,
+    Word, sha256_hex,
+};
+use crate::{Error, MeetingId, PersonId, Result, SpeakerId, WriteTx, learning};
+
+/// Maximum UTF-8 byte length accepted for one edited transcript segment.
+pub const MAX_SEGMENT_TEXT_BYTES: usize = 64 * 1024;
+
+/// Minimum clean-speech fragment kept after subtracting a split range.
+const MIN_CLEAN_FRAGMENT_S: f64 = 1e-4;
+
+// ---- Text editing ----
+
+/// One segment text edit fenced by the segment's current fingerprint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentTextEdit {
+    pub fingerprint: SegmentFingerprint,
+    pub text: String,
+}
+
+/// Result of [`edit_transcript_text`] and [`restore_transcript_text`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EditTextOutcome {
+    pub meeting_id: MeetingId,
+    pub segments: Vec<u32>,
+    pub changed: bool,
+}
+
+/// Normalizes edited transcript text to a single clean line.
+///
+/// Replaces ASCII tabs/newlines with spaces and trims surrounding whitespace.
+/// Refuses other control characters, empty text, and oversized input.
+pub fn validate_transcript_text(raw: &str) -> Result<String> {
+    validate_transcript_text_inner(raw, false)
+}
+
+fn validate_transcript_text_inner(raw: &str, allow_empty: bool) -> Result<String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(Error::InvalidInput(
+            "Transcript text can't contain control characters.".into(),
+        ));
+    }
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !allow_empty && normalized.is_empty() {
+        return Err(Error::InvalidInput(
+            "Transcript text can't be empty.".into(),
+        ));
+    }
+    if normalized.len() > MAX_SEGMENT_TEXT_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "Transcript text is too long (at most {MAX_SEGMENT_TEXT_BYTES} bytes)."
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Realigns word timings after `segment.text` changes from `old_words` to
+/// `new_text`: matching prefix and suffix words keep their exact timings, and
+/// any edited middle span is distributed proportionally by character count.
+/// When words are inserted into a zero-width boundary (for example, appended
+/// right at `seg_end`), the neighbouring word shares its duration proportionally
+/// so inserted words never collapse to zero duration.
+/// Returns an empty list when `old_words` was empty.
+pub fn realign_words(
+    old_words: &[Word],
+    seg_start: f64,
+    seg_end: f64,
+    new_text: &str,
+) -> Vec<Word> {
+    if old_words.is_empty() {
+        return Vec::new();
+    }
+    let new_tokens: Vec<&str> = new_text.split_whitespace().collect();
+    if new_tokens.is_empty() {
+        return Vec::new();
+    }
+    let old_len = old_words.len();
+    let new_len = new_tokens.len();
+
+    let mut prefix = 0;
+    while prefix < old_len && prefix < new_len && old_words[prefix].text == new_tokens[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < (old_len - prefix)
+        && suffix < (new_len - prefix)
+        && old_words[old_len - 1 - suffix].text == new_tokens[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let lo = seg_start.min(seg_end);
+    let hi = seg_start.max(seg_end);
+    // Pure insertion at a zero-width boundary: share the adjacent word's
+    // positive duration so newly appended/prepended words stay split-safe.
+    if prefix < new_len - suffix && prefix == old_len - suffix {
+        let gap_start = if prefix > 0 {
+            old_words[prefix - 1].end.clamp(lo, hi)
+        } else {
+            lo
+        };
+        let gap_end = if suffix > 0 {
+            old_words[old_len - suffix].start.clamp(gap_start, hi)
+        } else {
+            hi
+        };
+        if gap_end <= gap_start {
+            if prefix > 0 && old_words[prefix - 1].end > old_words[prefix - 1].start {
+                prefix -= 1;
+            } else if suffix > 0
+                && old_words[old_len - suffix].end > old_words[old_len - suffix].start
+            {
+                suffix -= 1;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(new_len);
+    for word in &old_words[..prefix] {
+        out.push(word.clone());
+    }
+
+    let mid_tokens = &new_tokens[prefix..new_len - suffix];
+    if !mid_tokens.is_empty() {
+        let (mid_start, mid_end) = if prefix < old_len - suffix {
+            let s = old_words[prefix].start.clamp(lo, hi);
+            let e = old_words[old_len - suffix - 1].end.clamp(s, hi);
+            (s, e)
+        } else {
+            let s = if prefix > 0 {
+                old_words[prefix - 1].end.clamp(lo, hi)
+            } else {
+                lo
+            };
+            let e = if suffix > 0 {
+                old_words[old_len - suffix].start.clamp(s, hi)
+            } else {
+                hi
+            };
+            (s, e)
+        };
+
+        let weights: Vec<usize> = mid_tokens
+            .iter()
+            .map(|t| t.chars().count().max(1))
+            .collect();
+        let total_weight: usize = weights.iter().sum();
+        let span = (mid_end - mid_start).max(0.0);
+        let mut cursor = 0usize;
+        for (token, weight) in mid_tokens.iter().zip(weights) {
+            let start = mid_start + span * (cursor as f64 / total_weight as f64);
+            cursor += weight;
+            let end = if cursor == total_weight {
+                mid_end
+            } else {
+                mid_start + span * (cursor as f64 / total_weight as f64)
+            };
+            out.push(Word {
+                text: (*token).to_owned(),
+                start,
+                end: end.max(start),
+            });
+        }
+    }
+
+    for word in &old_words[old_len - suffix..] {
+        out.push(word.clone());
+    }
+    out
+}
+
+/// Plans minimal per-segment edits for editing a merged `TranscriptLine`
+/// (`segment_ids`) to `new_text`. Unchanged leading and trailing segments are
+/// left untouched so their fingerprints, timings and attributions stay intact.
+pub fn plan_line_text_edits(
+    meeting: &Meeting,
+    segment_ids: &[u32],
+    new_text: &str,
+) -> Result<Vec<SegmentTextEdit>> {
+    let normalized = validate_transcript_text(new_text)?;
+    if segment_ids.is_empty() {
+        return Err(Error::InvalidInput("no transcript line given".into()));
+    }
+    let segs: Vec<&Segment> = segment_ids
+        .iter()
+        .map(|id| {
+            meeting
+                .segments
+                .iter()
+                .find(|s| s.id == *id)
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    if segs.len() == 1 {
+        let seg = segs[0];
+        if seg.text.trim() == normalized {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![SegmentTextEdit {
+            fingerprint: segment_fingerprint(seg),
+            text: normalized,
+        }]);
+    }
+
+    let seg_tokens: Vec<Vec<&str>> = segs
+        .iter()
+        .map(|s| s.text.split_whitespace().collect())
+        .collect();
+    let new_tokens: Vec<&str> = normalized.split_whitespace().collect();
+
+    // Match untouched leading segments.
+    let mut prefix_segs = 0;
+    let mut prefix_tok = 0;
+    while prefix_segs < segs.len() {
+        let toks = &seg_tokens[prefix_segs];
+        if !toks.is_empty()
+            && prefix_tok + toks.len() <= new_tokens.len()
+            && new_tokens[prefix_tok..prefix_tok + toks.len()] == toks[..]
+        {
+            prefix_segs += 1;
+            prefix_tok += toks.len();
+        } else {
+            break;
+        }
+    }
+
+    // Match untouched trailing segments.
+    let mut suffix_segs = 0;
+    let mut suffix_tok = 0;
+    while suffix_segs < segs.len() - prefix_segs {
+        let toks = &seg_tokens[segs.len() - 1 - suffix_segs];
+        if !toks.is_empty()
+            && prefix_tok + suffix_tok + toks.len() <= new_tokens.len()
+            && new_tokens[new_tokens.len() - suffix_tok - toks.len()..new_tokens.len() - suffix_tok]
+                == toks[..]
+        {
+            suffix_segs += 1;
+            suffix_tok += toks.len();
+        } else {
+            break;
+        }
+    }
+
+    // Everything matched unchanged.
+    if prefix_segs + suffix_segs == segs.len() && prefix_tok + suffix_tok == new_tokens.len() {
+        return Ok(Vec::new());
+    }
+
+    // If new tokens were inserted cleanly between two unchanged segments,
+    // attach them to the segment immediately before (or after) the boundary.
+    if prefix_segs + suffix_segs == segs.len() {
+        if prefix_segs > 0 {
+            prefix_segs -= 1;
+            prefix_tok -= seg_tokens[prefix_segs].len();
+        } else {
+            suffix_segs -= 1;
+            suffix_tok -= seg_tokens[segs.len() - 1 - suffix_segs].len();
+        }
+    }
+
+    let mid_segs = &segs[prefix_segs..segs.len() - suffix_segs];
+    let mid_old = &seg_tokens[prefix_segs..segs.len() - suffix_segs];
+    let mid_new = &new_tokens[prefix_tok..new_tokens.len() - suffix_tok];
+
+    if mid_segs.len() == 1 {
+        return Ok(vec![SegmentTextEdit {
+            fingerprint: segment_fingerprint(mid_segs[0]),
+            text: mid_new.join(" "),
+        }]);
+    }
+
+    // Distribute `mid_new` across `mid_segs` proportionally to original token counts.
+    let mut edits = Vec::with_capacity(mid_segs.len());
+    if mid_new.len() >= mid_segs.len() {
+        let weights: Vec<usize> = mid_old.iter().map(|t| t.len().max(1)).collect();
+        let total_w: usize = weights.iter().sum();
+        let extra = mid_new.len() - mid_segs.len();
+        let mut cursor = 0usize;
+        let mut w_cursor = 0usize;
+        for (i, seg) in mid_segs.iter().enumerate() {
+            let take = if i + 1 == mid_segs.len() {
+                mid_new.len() - cursor
+            } else {
+                let prev_extra = (extra * w_cursor) / total_w;
+                w_cursor += weights[i];
+                let next_extra = (extra * w_cursor) / total_w;
+                1 + (next_extra - prev_extra)
+            };
+            let chunk = mid_new[cursor..cursor + take].join(" ");
+            cursor += take;
+            if seg.text.trim() != chunk {
+                edits.push(SegmentTextEdit {
+                    fingerprint: segment_fingerprint(seg),
+                    text: chunk,
+                });
+            }
+        }
+    } else {
+        // Fewer tokens than segments: give one token to each leading middle
+        // segment and empty any surplus middle segments (overall line stays non-empty).
+        for (i, seg) in mid_segs.iter().enumerate() {
+            let chunk = mid_new.get(i).copied().unwrap_or("").to_owned();
+            if seg.text.trim() != chunk {
+                edits.push(SegmentTextEdit {
+                    fingerprint: segment_fingerprint(seg),
+                    text: chunk,
+                });
+            }
+        }
+    }
+    Ok(edits)
+}
+
+/// Groups segment indices of `meeting` into chronological runs sharing one
+/// displayed line key `(effective_speaker, line_person, overlapping_speech)`.
+/// When `include_empty` is false, matches `transcript::merge_lines` exactly.
+fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<usize>> {
+    let attribution = super::effective_attribution(meeting);
+    let mut order: Vec<usize> = (0..meeting.segments.len())
+        .filter(|&i| include_empty || !meeting.segments[i].text.trim().is_empty())
+        .collect();
+    order.sort_by(|&a, &b| {
+        meeting.segments[a]
+            .start
+            .total_cmp(&meeting.segments[b].start)
+            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+    });
+    let key_of = |i: usize| {
+        let seg = &meeting.segments[i];
+        (
+            seg.speaker.map(|id| effective_speaker(meeting, id)),
+            attribution[i].line_person().cloned(),
+            !seg.speech_overlap.is_empty(),
+        )
+    };
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < order.len() {
+        let key = key_of(order[start]);
+        let mut end = start + 1;
+        while end < order.len() && key_of(order[end]) == key {
+            end += 1;
+        }
+        runs.push(order[start..end].to_vec());
+        start = end;
+    }
+    runs
+}
+
+/// Returns fingerprints of every edited segment belonging to the displayed
+/// merged line `segment_ids`, including adjacent segments in the same
+/// chronological turn that were emptied by an earlier edit.
+pub fn line_restore_fingerprints(
+    meeting: &Meeting,
+    segment_ids: &[u32],
+) -> Vec<SegmentFingerprint> {
+    let wanted: BTreeSet<u32> = segment_ids.iter().copied().collect();
+    let mut out = Vec::new();
+    for run in chronological_line_runs(meeting, true) {
+        if !run
+            .iter()
+            .any(|&i| wanted.contains(&meeting.segments[i].id))
+        {
+            continue;
+        }
+        for i in run {
+            let seg = &meeting.segments[i];
+            if seg.original_text.is_some()
+                && (wanted.contains(&seg.id) || seg.text.trim().is_empty())
+            {
+                out.push(segment_fingerprint(seg));
+            }
+        }
+    }
+    out
+}
+
+/// Applies text edits to one or more transcript segments of `meeting_id`.
+///
+/// Preserves original ASR text in `Segment::original_text`, realigns word
+/// timings, keeps matching `utterance_people` and line-derived voiceprints
+/// synchronized with the new text hash (recomputing line sample IDs and
+/// re-queuing eligible line confirmations when `model` is given), marks
+/// generated content stale, and updates `meeting.md` + SQLite index.
+pub fn edit_transcript_text(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    edits: &[SegmentTextEdit],
+    fence: Option<&SpeakerFence>,
+    model: Option<&str>,
+) -> Result<EditTextOutcome> {
+    if edits.is_empty() {
+        return Err(Error::InvalidInput("no transcript edits given".into()));
+    }
+    let lib = tx.library().clone();
+    let mut meeting = editable_meeting(
+        tx,
+        meeting_id,
+        "editing transcript text",
+        EditBusy::ExceptConfirmAndVectors,
+    )?;
+    if let Some(fence) = fence {
+        check_speaker_fence(&meeting, fence)?;
+    }
+
+    let mut normalized = Vec::with_capacity(edits.len());
+    for edit in edits {
+        normalized.push(validate_transcript_text_inner(&edit.text, true)?);
+    }
+
+    // Resolve every fingerprint before mutating anything.
+    let mut resolved_indices = Vec::with_capacity(edits.len());
+    let mut seen_indices = BTreeSet::new();
+    for edit in edits {
+        let Some(idx) = find_segment_by_fingerprint(&meeting, &edit.fingerprint) else {
+            return Err(Error::InvalidInput("the transcript changed; reload".into()));
+        };
+        if !seen_indices.insert(idx) {
+            return Err(Error::InvalidInput(
+                "duplicate segment in transcript edit".into(),
+            ));
+        }
+        resolved_indices.push(idx);
+    }
+
+    // Allow emptying a segment only when its merged displayed line still has at
+    // least one non-empty segment after all edits in this call apply.
+    let new_text_by_idx: BTreeMap<usize, &str> = resolved_indices
+        .iter()
+        .copied()
+        .zip(normalized.iter().map(String::as_str))
+        .collect();
+    if new_text_by_idx.values().any(|text| text.is_empty()) {
+        for run in chronological_line_runs(&meeting, true) {
+            let empties_here = run
+                .iter()
+                .any(|idx| new_text_by_idx.get(idx).is_some_and(|t| t.is_empty()));
+            if !empties_here {
+                continue;
+            }
+            let any_non_empty = run.iter().any(|idx| {
+                let text = new_text_by_idx
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| meeting.segments[*idx].text.trim());
+                !text.is_empty()
+            });
+            if !any_non_empty {
+                return Err(Error::InvalidInput(
+                    "Transcript text can't be empty.".into(),
+                ));
+            }
+        }
+    }
+
+    // Refuse emptying every remaining non-empty segment in the meeting.
+    let has_non_empty_result = meeting.segments.iter().enumerate().any(|(i, s)| {
+        let text = new_text_by_idx
+            .get(&i)
+            .copied()
+            .unwrap_or_else(|| s.text.trim());
+        !text.is_empty()
+    });
+    if !has_non_empty_result {
+        return Err(Error::InvalidInput(
+            "Transcript text can't be empty.".into(),
+        ));
+    }
+
+    // Preflight voiceprint ownership for any person with line attributions on
+    // the edited segments before writing.
+    let mut affected_people = BTreeSet::new();
+    for &idx in &resolved_indices {
+        let old_fp = segment_fingerprint(&meeting.segments[idx]);
+        for up in &meeting.utterance_people {
+            if utterance_matches_fp(up, &old_fp) && up.live_decision.is_none() {
+                affected_people.insert(up.person_id.clone());
+            }
+        }
+    }
+    for person in &affected_people {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
+        }
+    }
+
+    let mut changed = false;
+    let mut segment_ids = Vec::with_capacity(edits.len());
+    let mut line_fp_updates: Vec<(PersonId, SegmentFingerprint, SegmentFingerprint)> = Vec::new();
+    let mut rekeyed_utterances: Vec<UtterancePerson> = Vec::new();
+    let mut empty_line_fps: Vec<SegmentFingerprint> = Vec::new();
+
+    for (edit_pos, &idx) in resolved_indices.iter().enumerate() {
+        let new_text = &normalized[edit_pos];
+        let seg = &mut meeting.segments[idx];
+        segment_ids.push(seg.id);
+        if seg.text == *new_text {
+            continue;
+        }
+        changed = true;
+        let old_fp = segment_fingerprint(seg);
+        match &seg.original_text {
+            None => {
+                seg.original_text = Some(seg.text.clone());
+            }
+            Some(orig) if orig == new_text => {
+                seg.original_text = None;
+            }
+            Some(_) => {}
+        }
+        seg.words = realign_words(&seg.words, seg.start, seg.end, new_text);
+        seg.text.clone_from(new_text);
+        let new_fp = segment_fingerprint(seg);
+        if new_text.is_empty() {
+            empty_line_fps.push(old_fp);
+        } else {
+            for up in &mut meeting.utterance_people {
+                if utterance_matches_fp(up, &old_fp) {
+                    up.text_sha256.clone_from(&new_fp.text_sha256);
+                    if up.live_decision.is_none() {
+                        line_fp_updates.push((
+                            up.person_id.clone(),
+                            old_fp.clone(),
+                            new_fp.clone(),
+                        ));
+                        rekeyed_utterances.push(up.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(EditTextOutcome {
+            meeting_id: meeting.id,
+            segments: segment_ids,
+            changed: false,
+        });
+    }
+
+    let before_utterance_people = meeting.utterance_people.clone();
+    if !empty_line_fps.is_empty() {
+        meeting
+            .utterance_people
+            .retain(|up| !empty_line_fps.iter().any(|fp| utterance_matches_fp(up, fp)));
+    }
+
+    // Keep line-derived voiceprints synchronized with the updated text hash,
+    // recomputing each updated sample's derived ID so re-attributing never duplicates it.
+    if !line_fp_updates.is_empty() {
+        let origin = schema::VoiceprintOrigin::of_meeting(&meeting);
+        let mut by_person: BTreeMap<PersonId, Vec<(SegmentFingerprint, SegmentFingerprint)>> =
+            BTreeMap::new();
+        for (person, old_fp, new_fp) in line_fp_updates {
+            by_person.entry(person).or_default().push((old_fp, new_fp));
+        }
+        for (person, pairs) in by_person {
+            let mut prints = lib.load_voiceprints(&person)?;
+            let mut touched = false;
+            let mut id_renames: Vec<(String, String)> = Vec::new();
+            for print in &mut prints.embeddings {
+                if print.source.meeting_id.as_ref() == Some(&meeting.id)
+                    && let Some(line) = &mut print.source.line
+                    && let Some((_, new_fp)) = pairs.iter().find(|(old_fp, _)| old_fp == line)
+                {
+                    let old_id = print.id.clone();
+                    *line = new_fp.clone();
+                    let new_id = print.source.id_for(&person, &print.model, origin);
+                    print.id.clone_from(&new_id);
+                    if old_id != new_id {
+                        id_renames.push((old_id, new_id));
+                    }
+                    touched = true;
+                }
+            }
+            if touched {
+                let mut seen = BTreeSet::new();
+                prints.embeddings.retain(|vp| seen.insert(vp.id.clone()));
+                tx.save_voiceprints(&prints)?;
+                identity_checks::rename_sample_kept_checks(tx, &person, &id_renames)?;
+            }
+        }
+    }
+
+    if !empty_line_fps.is_empty() {
+        live_speaker::line_evidence_changed(tx, &mut meeting)?;
+        let revision = TranscriptRevision::capture(&meeting)?;
+        withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+    }
+
+    mark_generated_stale(&mut meeting);
+    save_and_index(tx, index, &mut meeting)?;
+
+    // Re-queue eligible line confirmations so an in-flight confirmation holding
+    // the pre-edit fingerprint doesn't silently drop voice learning for this line.
+    if let Some(model) = model
+        && !rekeyed_utterances.is_empty()
+    {
+        let _ = queue_line_confirmations(tx, &meeting, model, rekeyed_utterances.iter())?;
+    }
+
+    Ok(EditTextOutcome {
+        meeting_id: meeting.id,
+        segments: segment_ids,
+        changed: true,
+    })
+}
+
+/// Restores edited segments back to their stored `original_text`.
+pub fn restore_transcript_text(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    fingerprints: &[SegmentFingerprint],
+    fence: Option<&SpeakerFence>,
+    model: Option<&str>,
+) -> Result<EditTextOutcome> {
+    if fingerprints.is_empty() {
+        return Err(Error::InvalidInput("no transcript line given".into()));
+    }
+    let meeting = editable_meeting(
+        tx,
+        meeting_id,
+        "restoring transcript text",
+        EditBusy::ExceptConfirmAndVectors,
+    )?;
+    if let Some(fence) = fence {
+        check_speaker_fence(&meeting, fence)?;
+    }
+    let mut edits = Vec::new();
+    let mut all_ids = Vec::with_capacity(fingerprints.len());
+    for fp in fingerprints {
+        let Some(idx) = find_segment_by_fingerprint(&meeting, fp) else {
+            return Err(Error::InvalidInput("the transcript changed; reload".into()));
+        };
+        let seg = &meeting.segments[idx];
+        all_ids.push(seg.id);
+        if let Some(orig) = &seg.original_text {
+            edits.push(SegmentTextEdit {
+                fingerprint: fp.clone(),
+                text: orig.clone(),
+            });
+        }
+    }
+    if edits.is_empty() {
+        return Ok(EditTextOutcome {
+            meeting_id: meeting.id,
+            segments: all_ids,
+            changed: false,
+        });
+    }
+    edit_transcript_text(tx, index, meeting_id, &edits, fence, model)
+}
+
+// ---- Speech-turn splitting ----
+
+/// Where the second half of a split turn goes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SplitSpeakerTarget {
+    /// Create a new unnamed speaker on the same track (`Voice N`).
+    #[default]
+    NewSpeaker,
+    /// Move the second half to an existing speaker on the same track.
+    Speaker { speaker_id: SpeakerId },
+}
+
+/// The exact segment and word boundary where a split cuts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentSplitPoint {
+    pub fingerprint: SegmentFingerprint,
+    /// Zero-based word index where the second half starts (`1 <= word_index < word_count`).
+    pub word_index: usize,
+    /// Optional explicit timestamp (seconds) when the segment has no word timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_at_s: Option<f64>,
+}
+
+/// Request to split a transcript segment (and/or move trailing segments of the
+/// same merged line) into a separate turn owned by another speaker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitSegmentSpec {
+    /// Segment to split in two; `None` when splitting cleanly between two
+    /// existing segments of a merged line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_segment: Option<SegmentSplitPoint>,
+    /// Subsequent segments from the same merged line that move with the second turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trailing_fingerprints: Vec<SegmentFingerprint>,
+    /// Target speaker for the second turn (default: new speaker on the same track).
+    #[serde(default)]
+    pub target: SplitSpeakerTarget,
+    /// Optional speaker fence from the caller's view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<SpeakerFence>,
+}
+
+/// Result of [`split_transcript_line`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SplitOutcome {
+    pub meeting_id: MeetingId,
+    /// The split segment that stayed in the first turn (keeps its original ID).
+    pub left_segment_id: Option<u32>,
+    /// Segment IDs now belonging to the second turn.
+    pub right_segment_ids: Vec<u32>,
+    /// Original shown speaker of the split line, if any.
+    pub original_speaker: Option<SpeakerId>,
+    /// Shown speaker now owning the second turn.
+    pub new_speaker: SpeakerId,
+    /// Whether a new speaker was added to `meeting.speakers`.
+    pub speaker_created: bool,
+    /// Timestamp (seconds) where the second turn starts.
+    pub split_at_s: f64,
+    /// Contaminated voiceprints withdrawn from the original speaker's person.
+    pub voiceprints_withdrawn: usize,
+    /// Whether a background centroid/voice-learning refresh job was queued.
+    pub reembed_queued: bool,
+}
+
+/// Unique queue key for a post-split confirmation refresh so a still-running
+/// pre-split confirmation job for the same speaker can never swallow it.
+pub fn reconfirm_job_key(
+    meeting_id: &MeetingId,
+    speaker_id: SpeakerId,
+    person_id: &PersonId,
+    model: &str,
+) -> String {
+    format!(
+        "{meeting_id}/reconfirm/{speaker_id}/{person_id}/{model}/{:032x}",
+        rand::random::<u128>()
+    )
+}
+
+/// Queue input (`CONFIRM_KIND`) to recompute clean centroids for specific
+/// speakers of a meeting (e.g. after a split) and trigger identity reevaluation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerCentroidsInput {
+    pub meeting_id: MeetingId,
+    pub model: String,
+    pub speaker_namespace: String,
+    pub speakers: Vec<SpeakerId>,
+    /// Per-speaker `(person_id, forget_fence)` captured for speakers that were
+    /// already named when the job was queued, so `forget-voice` / `forget-person`
+    /// running meanwhile blocks rebuilding a forgotten centroid.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub forget_fences: BTreeMap<SpeakerId, (PersonId, String)>,
+    /// Library-wide forget fences (`people/.forgotten/`) captured at enqueue time,
+    /// protecting speakers that are confirmed and then forgotten before commit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_forget_fences: BTreeMap<PersonId, String>,
+    /// Confirmed speakers whose centroids were cleared by this edit and should
+    /// queue a fresh confirmation job immediately after their clean centroid saves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reconfirm_speakers: BTreeMap<SpeakerId, (PersonId, String)>,
+}
+
+/// Shared word-span interpolation used by both [`line_word_slots`] and
+/// [`split_segment_at_word`] when a segment has no per-word timestamps.
+fn interpolated_word_bounds(seg_start: f64, seg_end: f64, tokens: &[&str]) -> Vec<(f64, f64)> {
+    let weights: Vec<usize> = tokens.iter().map(|t| t.chars().count().max(1)).collect();
+    let total: usize = weights.iter().sum::<usize>().max(1);
+    let span = (seg_end - seg_start).max(0.0);
+    let mut cursor = 0usize;
+    let mut out = Vec::with_capacity(tokens.len());
+    for weight in weights {
+        let start = seg_start + span * (cursor as f64 / total as f64);
+        cursor += weight;
+        let end = if cursor == total {
+            seg_end
+        } else {
+            seg_start + span * (cursor as f64 / total as f64)
+        };
+        out.push((start, end.max(start)));
+    }
+    out
+}
+
+/// Clamps or proportionally rescales `words` so every word lies inside
+/// `[start, end]` in monotonic order.
+fn fit_words_in_span(words: &mut [Word], start: f64, end: f64) {
+    if words.is_empty() {
+        return;
+    }
+    let lo = start.min(end);
+    let hi = start.max(end);
+    let in_bounds = words
+        .iter()
+        .all(|w| w.start >= lo && w.end <= hi && w.end >= w.start);
+    if in_bounds {
+        return;
+    }
+    let tok_refs: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    let bounds = interpolated_word_bounds(lo, hi, &tok_refs);
+    for (w, (ws, we)) in words.iter_mut().zip(bounds) {
+        w.start = ws;
+        w.end = we;
+    }
+}
+
+/// One displayed word in a merged `TranscriptLine`, used by the split UI and
+/// [`plan_line_split`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineWordSlot {
+    pub segment_id: u32,
+    /// Zero-based word index within `segment_id`.
+    pub word_index: usize,
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Expands a `TranscriptLine`'s segments into its ordered word slots with
+/// exact or interpolated timestamps.
+pub fn line_word_slots(meeting: &Meeting, segment_ids: &[u32]) -> Vec<LineWordSlot> {
+    let mut slots = Vec::new();
+    for id in segment_ids {
+        let Some(seg) = meeting.segments.iter().find(|s| s.id == *id) else {
+            continue;
+        };
+        let tokens: Vec<&str> = seg.text.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        if seg.words.len() == tokens.len() {
+            for (i, (tok, w)) in tokens.iter().zip(&seg.words).enumerate() {
+                slots.push(LineWordSlot {
+                    segment_id: seg.id,
+                    word_index: i,
+                    text: (*tok).to_owned(),
+                    start: w.start.clamp(seg.start, seg.end),
+                    end: w.end.clamp(seg.start, seg.end),
+                });
+            }
+        } else {
+            for (i, (tok, (start, end))) in tokens
+                .iter()
+                .zip(interpolated_word_bounds(seg.start, seg.end, &tokens))
+                .enumerate()
+            {
+                slots.push(LineWordSlot {
+                    segment_id: seg.id,
+                    word_index: i,
+                    text: (*tok).to_owned(),
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+    slots
+}
+
+/// Plans a [`SplitSegmentSpec`] for splitting a merged `TranscriptLine`
+/// (`segment_ids`) right before `flat_word_index` in [`line_word_slots`].
+pub fn plan_line_split(
+    meeting: &Meeting,
+    segment_ids: &[u32],
+    flat_word_index: usize,
+    target: SplitSpeakerTarget,
+) -> Result<SplitSegmentSpec> {
+    if segment_ids.is_empty() {
+        return Err(Error::InvalidInput("no transcript line given".into()));
+    }
+    let seg_indices: Vec<usize> = segment_ids
+        .iter()
+        .map(|id| {
+            meeting
+                .segments
+                .iter()
+                .position(|s| s.id == *id)
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if seg_indices.len() > 1 {
+        let line_runs = chronological_line_runs(meeting, false);
+        let contiguous = line_runs.iter().any(|run| {
+            run.windows(seg_indices.len())
+                .any(|window| window == seg_indices.as_slice())
+        });
+        if !contiguous {
+            return Err(Error::InvalidInput(
+                "All segments in a split must be consecutive segments of the same transcript line."
+                    .into(),
+            ));
+        }
+    }
+    let slots = line_word_slots(meeting, segment_ids);
+    if slots.len() < 2 {
+        return Err(Error::InvalidInput(
+            "Need at least two words to split a transcript line.".into(),
+        ));
+    }
+    if flat_word_index == 0 || flat_word_index >= slots.len() {
+        return Err(Error::InvalidInput(
+            "Choose a word after the first word to split the line.".into(),
+        ));
+    }
+    let chosen = &slots[flat_word_index];
+    let seg_pos = segment_ids
+        .iter()
+        .position(|&id| id == chosen.segment_id)
+        .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+    let fp_of = |id: u32| -> Result<SegmentFingerprint> {
+        meeting
+            .segments
+            .iter()
+            .find(|s| s.id == id)
+            .map(segment_fingerprint)
+            .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))
+    };
+    let (split_segment, trailing_start) = if chosen.word_index == 0 {
+        (None, seg_pos)
+    } else {
+        (
+            Some(SegmentSplitPoint {
+                fingerprint: fp_of(chosen.segment_id)?,
+                word_index: chosen.word_index,
+                split_at_s: None,
+            }),
+            seg_pos + 1,
+        )
+    };
+    let trailing_fingerprints = segment_ids[trailing_start..]
+        .iter()
+        .map(|&id| fp_of(id))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SplitSegmentSpec {
+        split_segment,
+        trailing_fingerprints,
+        target,
+        fence: Some(SpeakerFence::of(meeting)),
+    })
+}
+
+/// Splits a speech turn into two segments/turns with separate speakers,
+/// isolating clean audio ranges, withdrawing contaminated voiceprints, and
+/// queuing background embedding refreshes.
+pub fn split_transcript_line(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    spec: &SplitSegmentSpec,
+    model: &str,
+) -> Result<SplitOutcome> {
+    if spec.split_segment.is_none() && spec.trailing_fingerprints.is_empty() {
+        return Err(Error::InvalidInput(
+            "Supply a segment split point or trailing segments to split.".into(),
+        ));
+    }
+    let lib = tx.library().clone();
+    let before_meeting = editable_meeting(
+        tx,
+        meeting_id,
+        "splitting a transcript line",
+        EditBusy::ExceptConfirmAndVectors,
+    )?;
+    if let Some(fence) = &spec.fence {
+        check_speaker_fence(&before_meeting, fence)?;
+    }
+    let mut meeting = before_meeting.clone();
+
+    // Resolve all referenced segments and validate consistency.
+    let split_idx = match &spec.split_segment {
+        Some(point) => Some(
+            find_segment_by_fingerprint(&meeting, &point.fingerprint)
+                .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?,
+        ),
+        None => None,
+    };
+    let mut trailing_indices = Vec::with_capacity(spec.trailing_fingerprints.len());
+    let mut seen_indices = BTreeSet::new();
+    if let Some(idx) = split_idx {
+        seen_indices.insert(idx);
+    }
+    for fp in &spec.trailing_fingerprints {
+        let idx = find_segment_by_fingerprint(&meeting, fp)
+            .ok_or_else(|| Error::InvalidInput("the transcript changed; reload".into()))?;
+        if !seen_indices.insert(idx) {
+            return Err(Error::InvalidInput(
+                "duplicate segment in transcript split".into(),
+            ));
+        }
+        trailing_indices.push(idx);
+    }
+
+    // Verify one track, one shown speaker, no overlapping speech, and that all
+    // affected segments form an ordered, contiguous slice of one displayed line.
+    let mut affected_indices = Vec::with_capacity(trailing_indices.len() + 1);
+    if let Some(idx) = split_idx {
+        affected_indices.push(idx);
+    }
+    affected_indices.extend_from_slice(&trailing_indices);
+
+    let first_idx = affected_indices[0];
+    let track = meeting.segments[first_idx].track.clone();
+    let orig_shown = meeting.segments[first_idx]
+        .speaker
+        .map(|id| effective_speaker(&meeting, id));
+    for &idx in &affected_indices {
+        let seg = &meeting.segments[idx];
+        if !seg.speech_overlap.is_empty() {
+            return Err(Error::InvalidInput(
+                "Overlapping speech lines can't be split.".into(),
+            ));
+        }
+        if seg.track != track {
+            return Err(Error::InvalidInput(
+                "All segments in a split must come from the same audio track.".into(),
+            ));
+        }
+        let shown = seg.speaker.map(|id| effective_speaker(&meeting, id));
+        if shown != orig_shown {
+            return Err(Error::InvalidInput(
+                "All segments in a split must belong to the same speaker.".into(),
+            ));
+        }
+    }
+    if affected_indices.len() > 1 {
+        let line_runs = chronological_line_runs(&meeting, false);
+        let contiguous_in_line = line_runs.iter().any(|run| {
+            run.windows(affected_indices.len())
+                .any(|window| window == affected_indices.as_slice())
+        });
+        if !contiguous_in_line {
+            return Err(Error::InvalidInput(
+                "All segments in a split must be consecutive segments of the same transcript line."
+                    .into(),
+            ));
+        }
+    }
+
+    // If moving whole segments (no intra-segment split) to a brand-new speaker,
+    // require at least one other segment to remain on the original speaker so we
+    // never leave a hollow speaker behind.
+    if split_idx.is_none()
+        && matches!(spec.target, SplitSpeakerTarget::NewSpeaker)
+        && let Some(shown) = orig_shown
+    {
+        let remaining = meeting
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                !seen_indices.contains(i)
+                    && !s.text.trim().is_empty()
+                    && s.speaker
+                        .is_some_and(|id| effective_speaker(&meeting, id) == shown)
+            })
+            .count();
+        if remaining == 0 {
+            return Err(Error::InvalidInput(
+                "Can't move all of a speaker's lines to a new voice; split inside a line or choose another speaker.".into(),
+            ));
+        }
+    }
+
+    // Resolve destination speaker.
+    let (target_speaker_id, speaker_created) = match spec.target {
+        SplitSpeakerTarget::NewSpeaker => {
+            let next_num = meeting
+                .speakers
+                .iter()
+                .map(|s| s.id.number())
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidInput("too many speakers in meeting".into()))?;
+            (SpeakerId::new(next_num)?, true)
+        }
+        SplitSpeakerTarget::Speaker { speaker_id } => {
+            if meeting.speaker(speaker_id).is_none() {
+                return Err(super::speaker_not_found(meeting_id, speaker_id));
+            }
+            let effective = effective_speaker(&meeting, speaker_id);
+            let target_speaker = meeting
+                .speaker(effective)
+                .ok_or_else(|| super::speaker_not_found(meeting_id, effective))?;
+            if target_speaker.track != track {
+                return Err(Error::InvalidInput(format!(
+                    "Speaker {effective} is on another audio track."
+                )));
+            }
+            if Some(effective) == orig_shown {
+                return Err(Error::InvalidInput(
+                    "Choose a different speaker for the second part.".into(),
+                ));
+            }
+            (effective, false)
+        }
+    };
+
+    // Perform pure split calculation before preflighting people/writes.
+    let next_seg_id = meeting
+        .segments
+        .iter()
+        .map(|s| s.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidInput("too many segments in meeting".into()))?;
+
+    let split_result = match (split_idx, &spec.split_segment) {
+        (Some(idx), Some(point)) => {
+            let orig = &meeting.segments[idx];
+            let (left, mut right, split_at) =
+                split_segment_at_word(orig, point.word_index, point.split_at_s, next_seg_id)?;
+            right.speaker = Some(target_speaker_id);
+            Some((idx, orig.clone(), left, right, split_at))
+        }
+        _ => None,
+    };
+
+    // Collect every original raw speaker and time range removed from them.
+    let mut removed_by_speaker: BTreeMap<SpeakerId, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut added_by_speaker: BTreeMap<SpeakerId, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut lost_talk_by_speaker: BTreeMap<SpeakerId, f64> = BTreeMap::new();
+    let mut gained_talk_s: f64 = 0.0;
+
+    if let Some((_, ref orig, ref left, ref right, _)) = split_result {
+        let right_len = (right.end - right.start).max(0.0);
+        gained_talk_s += right_len;
+        if let Some(sp) = orig.speaker {
+            let lost_len = ((orig.end - orig.start) - (left.end - left.start)).max(0.0);
+            *lost_talk_by_speaker.entry(sp).or_default() += lost_len;
+            if orig.end > left.end {
+                removed_by_speaker
+                    .entry(sp)
+                    .or_default()
+                    .push((left.end, orig.end));
+            }
+            if right.end > right.start {
+                added_by_speaker
+                    .entry(sp)
+                    .or_default()
+                    .push((right.start, right.end));
+            }
+        }
+    }
+    for &idx in &trailing_indices {
+        let seg = &meeting.segments[idx];
+        let dur = (seg.end - seg.start).max(0.0);
+        gained_talk_s += dur;
+        if let Some(sp) = seg.speaker {
+            *lost_talk_by_speaker.entry(sp).or_default() += dur;
+            if seg.end > seg.start {
+                removed_by_speaker
+                    .entry(sp)
+                    .or_default()
+                    .push((seg.start, seg.end));
+                added_by_speaker
+                    .entry(sp)
+                    .or_default()
+                    .push((seg.start, seg.end));
+            }
+        }
+    }
+
+    // Collect every person whose voiceprints could be inspected or modified,
+    // and preflight voiceprint ownership + review-edit capture before writing.
+    let mut people_to_check: BTreeSet<PersonId> = BTreeSet::new();
+    let mut candidate_speakers: BTreeSet<SpeakerId> = removed_by_speaker.keys().copied().collect();
+    if let Some(shown) = orig_shown {
+        candidate_speakers.insert(shown);
+    }
+    for &sp in &candidate_speakers {
+        if let Some(person) = meeting.speaker(sp).and_then(Speaker::named_person) {
+            people_to_check.insert(person.clone());
+        }
+    }
+    // Also capture an existing target speaker's person so Undo can withdraw
+    // confirmation samples learned from the newly moved speech.
+    if !speaker_created
+        && let Some(person) = meeting
+            .speaker(target_speaker_id)
+            .and_then(Speaker::named_person)
+    {
+        people_to_check.insert(person.clone());
+    }
+    for up in &meeting.utterance_people {
+        if up.live_decision.is_none() {
+            people_to_check.insert(up.person_id.clone());
+        }
+    }
+    for person in &people_to_check {
+        let prints = lib.load_voiceprints(person)?;
+        validate_voiceprints_owner(person, &prints)?;
+        if let Some(capture) = &mut tx.review_edit {
+            capture.person(&lib, person)?;
+        }
+    }
+
+    // Apply segment mutations.
+    let mut right_segment_ids = Vec::new();
+    let left_segment_id = split_result.as_ref().map(|(_, _, left, _, _)| left.id);
+    let split_at_s = match &split_result {
+        Some((_, _, _, _, t)) => *t,
+        None => trailing_indices
+            .iter()
+            .map(|&i| meeting.segments[i].start)
+            .fold(f64::INFINITY, f64::min),
+    };
+
+    for &idx in &trailing_indices {
+        meeting.segments[idx].speaker = Some(target_speaker_id);
+        right_segment_ids.push(meeting.segments[idx].id);
+    }
+    if let Some((idx, _, left, right, _)) = split_result.clone() {
+        right_segment_ids.insert(0, right.id);
+        meeting.segments[idx] = left;
+        meeting.segments.insert(idx + 1, right);
+    }
+
+    // Update speakers: create target if new, carve clean_speech & talk_s, clear
+    // contaminated centroids and stale voice auto-names/suggestions.
+    if speaker_created {
+        meeting
+            .speakers
+            .push(Speaker::new(target_speaker_id, &track));
+    }
+
+    let mut carved_clean: Vec<[f64; 2]> = Vec::new();
+    let mut speakers_to_reembed: BTreeSet<SpeakerId> = BTreeSet::new();
+
+    for (&sp_id, removed_spans) in &removed_by_speaker {
+        if let Some(orig_before) = before_meeting.speaker(sp_id)
+            && let Some(added_spans) = added_by_speaker.get(&sp_id)
+        {
+            carved_clean.extend(intersect_ranges(&orig_before.clean_speech, added_spans));
+        }
+        if let Some(sp) = meeting.speaker_mut(sp_id) {
+            sp.clean_speech = subtract_ranges(&sp.clean_speech, removed_spans);
+            let lost = lost_talk_by_speaker.get(&sp_id).copied().unwrap_or(0.0);
+            sp.talk_s = (sp.talk_s - lost).max(0.0);
+            if centroid_is_contaminated(sp.centroid.as_ref(), removed_spans) {
+                sp.centroid = None;
+                speakers_to_reembed.insert(sp_id);
+                if sp.assignment == Assignment::Auto
+                    && sp.auto_source == Some(AutoNameSource::Voice)
+                {
+                    sp.assignment = Assignment::None;
+                    sp.person_id = None;
+                    sp.auto_source = None;
+                    sp.score = None;
+                } else if sp.assignment == Assignment::Suggested
+                    && sp.live_suggestion_lines.is_none()
+                {
+                    sp.assignment = Assignment::None;
+                    sp.suggestion = None;
+                }
+            }
+        }
+    }
+
+    // If the split segment came from a grouped member whose kept speaker also
+    // had a contaminated centroid or voice auto-name, handle the kept speaker too.
+    if let Some(shown) = orig_shown
+        && !removed_by_speaker.contains_key(&shown)
+    {
+        let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
+        if let Some(sp) = meeting.speaker_mut(shown)
+            && centroid_is_contaminated(sp.centroid.as_ref(), &all_removed)
+        {
+            sp.centroid = None;
+            speakers_to_reembed.insert(shown);
+            if sp.assignment == Assignment::Auto && sp.auto_source == Some(AutoNameSource::Voice) {
+                sp.assignment = Assignment::None;
+                sp.person_id = None;
+                sp.auto_source = None;
+                sp.score = None;
+            } else if sp.assignment == Assignment::Suggested && sp.live_suggestion_lines.is_none() {
+                sp.assignment = Assignment::None;
+                sp.suggestion = None;
+            }
+        }
+    }
+
+    if let Some(target_sp) = meeting.speaker_mut(target_speaker_id) {
+        let mut combined = std::mem::take(&mut target_sp.clean_speech);
+        combined.extend(carved_clean);
+        target_sp.clean_speech = merge_ranges(combined);
+        target_sp.talk_s += gained_talk_s;
+        if speaker_created || target_sp.centroid.is_none() {
+            speakers_to_reembed.insert(target_speaker_id);
+        }
+    }
+
+    // Update utterance_people: keep attribution on left half of split segment
+    // with its new fingerprint; drop attributions on moved trailing segments.
+    let before_utterance_people = meeting.utterance_people.clone();
+    let mut left_attributed: Option<UtterancePerson> = None;
+    if let Some((_, ref orig, ref left, _, _)) = split_result {
+        let orig_fp = segment_fingerprint(orig);
+        let left_fp = segment_fingerprint(left);
+        for up in &mut meeting.utterance_people {
+            if utterance_matches_fp(up, &orig_fp) {
+                up.start = left_fp.start;
+                up.end = left_fp.end;
+                up.text_sha256.clone_from(&left_fp.text_sha256);
+                if up.live_decision.is_none() {
+                    left_attributed = Some(up.clone());
+                }
+            }
+        }
+    }
+    if !spec.trailing_fingerprints.is_empty() {
+        meeting.utterance_people.retain(|up| {
+            !spec
+                .trailing_fingerprints
+                .iter()
+                .any(|fp| utterance_matches_fp(up, fp))
+        });
+    }
+    meeting.utterance_people.sort_by(|a, b| {
+        a.start
+            .total_cmp(&b.start)
+            .then(a.track.cmp(&b.track))
+            .then(a.end.total_cmp(&b.end))
+    });
+
+    // Revalidate live promotions and speaker identity conflicts against the new lines.
+    live_speaker::line_evidence_changed(tx, &mut meeting)?;
+
+    // Capture publication revision after meeting state changes (used by learning/confirm jobs).
+    let revision = TranscriptRevision::capture(&meeting)?;
+
+    // Withdraw any line samples whose audio/attribution changed.
+    withdraw_line_samples(tx, &before_utterance_people, &meeting, Some(&revision))?;
+
+    // Withdraw contaminated speaker voiceprints from original speaker(s)'s person(s).
+    let all_removed: Vec<(f64, f64)> = removed_by_speaker.values().flatten().copied().collect();
+    let mut voiceprints_withdrawn = 0usize;
+    let mut reconfirm_speakers: BTreeSet<(SpeakerId, PersonId)> = BTreeSet::new();
+
+    for &sp_id in &candidate_speakers {
+        let Some(before_sp) = before_meeting.speaker(sp_id) else {
+            continue;
+        };
+        let Some(person_id) = before_sp.named_person() else {
+            continue;
+        };
+        let auto_id = unique_weak_sample_id(&before_meeting, sp_id, person_id)?;
+        let mut prints = lib.load_voiceprints(person_id)?;
+        let mut removed_ids = BTreeSet::new();
+        let mut affected_models = BTreeSet::new();
+        prints.embeddings.retain(|vp| {
+            let contaminated = sample_of_speaker(vp, &before_meeting, sp_id, auto_id.as_ref())
+                && (vp.source.ranges.is_empty()
+                    || ranges_overlap_any(vp.source.audio_ranges(), &all_removed));
+            if contaminated {
+                removed_ids.insert(vp.id.clone());
+                affected_models.insert(vp.model.clone());
+            }
+            !contaminated
+        });
+        if !removed_ids.is_empty() {
+            voiceprints_withdrawn += removed_ids.len();
+            for m in affected_models {
+                learning::request_for_publication(tx, &m, &revision)?;
+            }
+            tx.save_voiceprints(&prints)?;
+            identity_checks::clear_sample_kept_checks(tx, person_id, &removed_ids)?;
+            // If this speaker is still Confirmed, refresh its confirmed samples
+            // from its remaining clean turns.
+            if let Some(after_sp) = meeting.speaker(sp_id)
+                && after_sp.assignment == Assignment::Confirmed
+                && let Some(pid) = after_sp.named_person()
+            {
+                reconfirm_speakers.insert((sp_id, pid.clone()));
+            }
+        }
+    }
+
+    // If an existing confirmed target speaker gained new clean speech, refresh
+    // its confirmation samples so it can learn from the newly assigned audio too.
+    if !speaker_created
+        && let Some(target_sp) = meeting.speaker(target_speaker_id)
+        && target_sp.assignment == Assignment::Confirmed
+        && let Some(pid) = target_sp.named_person()
+    {
+        reconfirm_speakers.insert((target_speaker_id, pid.clone()));
+    }
+
+    // Mark generated content stale and save meeting + SQLite index.
+    meeting.set_generated_stale();
+    save_and_index(tx, index, &mut meeting)?;
+
+    // Enqueue background embedding / voice-learning follow-ups when audio is available.
+    let mut reembed_queued = false;
+    let audio_available = meeting
+        .recording
+        .as_ref()
+        .is_some_and(|r| r.state == RecordingState::Available);
+    if audio_available {
+        let queue = Queue::open(tx.root())?;
+        let mut deferred_reconfirm = BTreeMap::new();
+        let mut immediate_reconfirm = Vec::new();
+        for (sp_id, pid) in reconfirm_speakers {
+            // Only queue confirmation for shown speakers (grouped members stay frozen).
+            let shown = effective_speaker(&meeting, sp_id);
+            if shown != sp_id && group_of(&meeting, sp_id).is_some() {
+                continue;
+            }
+            if speakers_to_reembed.contains(&sp_id) {
+                let fence = live_identity::forget_fence(&lib, pid.as_str())?;
+                deferred_reconfirm.insert(sp_id, (pid, fence));
+            } else {
+                immediate_reconfirm.push((sp_id, pid));
+            }
+        }
+        if !speakers_to_reembed.is_empty() {
+            let mut forget_fences = BTreeMap::new();
+            for &sp_id in &speakers_to_reembed {
+                if let Some(pid) = meeting.speaker(sp_id).and_then(Speaker::named_person) {
+                    let fence = live_identity::forget_fence(&lib, pid.as_str())?;
+                    forget_fences.insert(sp_id, (pid.clone(), fence));
+                }
+            }
+            let input = SpeakerCentroidsInput {
+                meeting_id: meeting.id.clone(),
+                model: model.to_owned(),
+                speaker_namespace: meeting.speaker_namespace.clone(),
+                speakers: speakers_to_reembed.into_iter().collect(),
+                forget_fences,
+                person_forget_fences: live_identity::forget_fences(&lib)?,
+                reconfirm_speakers: deferred_reconfirm,
+            };
+            let value = serde_json::to_value(&input)
+                .map_err(|e| Error::Internal(format!("speaker centroids input: {e}")))?;
+            let key = format!("{}/centroids/{:032x}", meeting.id, rand::random::<u128>());
+            queue.enqueue_confirmation(tx, &key, value, &revision)?;
+            reembed_queued = true;
+        }
+        for (sp_id, pid) in immediate_reconfirm {
+            // Unique key so an already-running pre-split confirmation job cannot swallow it.
+            let key = reconfirm_job_key(&meeting.id, sp_id, &pid, model);
+            queue.enqueue_confirmation(
+                tx,
+                &key,
+                serde_json::json!({
+                    "meeting_id": meeting.id,
+                    "speaker_id": sp_id,
+                    "person_id": pid,
+                    "model": model,
+                }),
+                &revision,
+            )?;
+            reembed_queued = true;
+        }
+        if let Some(left_up) = &left_attributed {
+            reembed_queued |=
+                queue_line_confirmations(tx, &meeting, model, std::iter::once(left_up))?;
+        }
+    }
+
+    Ok(SplitOutcome {
+        meeting_id: meeting.id,
+        left_segment_id,
+        right_segment_ids,
+        original_speaker: orig_shown,
+        new_speaker: target_speaker_id,
+        speaker_created,
+        split_at_s,
+        voiceprints_withdrawn,
+        reembed_queued,
+    })
+}
+
+/// Pure segment split at `word_index` (1-based boundary between words).
+pub(crate) fn split_segment_at_word(
+    seg: &Segment,
+    word_index: usize,
+    split_at_s: Option<f64>,
+    right_id: u32,
+) -> Result<(Segment, Segment, f64)> {
+    let tokens: Vec<(usize, usize, &str)> = word_byte_spans(&seg.text);
+    if tokens.len() < 2 {
+        return Err(Error::InvalidInput(
+            "Need at least two words to split a segment.".into(),
+        ));
+    }
+    if word_index == 0 || word_index >= tokens.len() {
+        return Err(Error::InvalidInput(format!(
+            "Split word index {word_index} must be between 1 and {}.",
+            tokens.len() - 1
+        )));
+    }
+    if seg.end <= seg.start {
+        return Err(Error::InvalidInput(
+            "This line has no audio duration to split.".into(),
+        ));
+    }
+    if let Some(t) = split_at_s
+        && (!t.is_finite() || t <= seg.start || t >= seg.end)
+    {
+        return Err(Error::InvalidInput(
+            "Explicit split time must lie strictly inside the segment.".into(),
+        ));
+    }
+
+    let left_end_byte = tokens[word_index - 1].1;
+    let right_start_byte = tokens[word_index].0;
+    let left_text = seg.text[..left_end_byte].trim().to_owned();
+    let right_text = seg.text[right_start_byte..].trim().to_owned();
+    let tok_slices: Vec<&str> = tokens.iter().map(|(_, _, s)| *s).collect();
+    let interpolated_split =
+        interpolated_word_bounds(seg.start, seg.end, &tok_slices)[word_index].0;
+
+    let (left_words, right_words, left_end, right_start) = if seg.words.len() == tokens.len() {
+        let mut left_w = seg.words[..word_index].to_vec();
+        let mut right_w = seg.words[word_index..].to_vec();
+        let l_end = left_w
+            .last()
+            .map_or(seg.start, |w| w.end)
+            .clamp(seg.start, seg.end);
+        let r_start = right_w
+            .first()
+            .map_or(seg.end, |w| w.start)
+            .clamp(seg.start, seg.end);
+        let (l_end, r_start) = if let Some(explicit) = split_at_s {
+            (explicit, explicit)
+        } else if l_end <= seg.start || r_start >= seg.end {
+            // Guard against zero-duration halves from degenerate word boundaries.
+            (interpolated_split, interpolated_split)
+        } else if l_end <= r_start {
+            (l_end, r_start)
+        } else {
+            let mid = ((l_end + r_start) / 2.0).clamp(seg.start, seg.end);
+            (mid, mid)
+        };
+        fit_words_in_span(&mut left_w, seg.start, l_end);
+        fit_words_in_span(&mut right_w, r_start, seg.end);
+        (left_w, right_w, l_end, r_start)
+    } else {
+        let split_t = split_at_s.unwrap_or(interpolated_split);
+        let mut left_w: Vec<Word> = seg
+            .words
+            .iter()
+            .filter(|w| w.start < split_t)
+            .cloned()
+            .collect();
+        let mut right_w: Vec<Word> = seg
+            .words
+            .iter()
+            .filter(|w| w.start >= split_t)
+            .cloned()
+            .collect();
+        fit_words_in_span(&mut left_w, seg.start, split_t);
+        fit_words_in_span(&mut right_w, split_t, seg.end);
+        (left_w, right_w, split_t, split_t)
+    };
+
+    let (left_original, right_original) = match &seg.original_text {
+        None => (None, None),
+        Some(orig) => {
+            let orig_tokens = word_byte_spans(orig);
+            if orig_tokens.len() >= 2 {
+                let orig_split = if orig_tokens.len() == tokens.len() {
+                    word_index
+                } else {
+                    ((word_index * orig_tokens.len()) / tokens.len())
+                        .clamp(1, orig_tokens.len() - 1)
+                };
+                let left_orig = orig[..orig_tokens[orig_split - 1].1].trim().to_owned();
+                let right_orig = orig[orig_tokens[orig_split].0..].trim().to_owned();
+                (
+                    (left_orig != left_text).then_some(left_orig),
+                    (right_orig != right_text).then_some(right_orig),
+                )
+            } else {
+                ((orig.trim() != left_text).then(|| orig.clone()), None)
+            }
+        }
+    };
+
+    let clip_overlap = |a: f64, b: f64| -> Vec<[f64; 2]> {
+        seg.speech_overlap
+            .iter()
+            .filter_map(|&[s, e]| {
+                let s = s.max(a);
+                let e = e.min(b);
+                (e > s).then_some([s, e])
+            })
+            .collect()
+    };
+
+    let left = Segment {
+        id: seg.id,
+        track: seg.track.clone(),
+        speaker: seg.speaker,
+        start: seg.start,
+        end: left_end.max(seg.start),
+        text: left_text,
+        original_text: left_original,
+        words: left_words,
+        speech_overlap: clip_overlap(seg.start, left_end),
+    };
+    let right = Segment {
+        id: right_id,
+        track: seg.track.clone(),
+        speaker: seg.speaker,
+        start: right_start.min(seg.end),
+        end: seg.end.max(right_start),
+        text: right_text,
+        original_text: right_original,
+        words: right_words,
+        speech_overlap: clip_overlap(right_start, seg.end),
+    };
+    let split_time = right.start;
+    Ok((left, right, split_time))
+}
+
+/// Byte spans `(start, end, slice)` of whitespace-separated tokens in `text`.
+fn word_byte_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                spans.push((s, idx, &text[s..idx]));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, text.len(), &text[s..]));
+    }
+    spans
+}
+
+fn find_segment_by_fingerprint(meeting: &Meeting, fp: &SegmentFingerprint) -> Option<usize> {
+    meeting.segments.iter().position(|s| {
+        s.track == fp.track
+            && s.start.to_bits() == fp.start.to_bits()
+            && s.end.to_bits() == fp.end.to_bits()
+            && sha256_hex(s.text.as_bytes()) == fp.text_sha256
+    })
+}
+
+fn utterance_matches_fp(up: &UtterancePerson, fp: &SegmentFingerprint) -> bool {
+    up.track == fp.track
+        && up.start.to_bits() == fp.start.to_bits()
+        && up.end.to_bits() == fp.end.to_bits()
+        && up.text_sha256 == fp.text_sha256
+}
+
+fn centroid_is_contaminated(
+    centroid: Option<&schema::Centroid>,
+    removed_spans: &[(f64, f64)],
+) -> bool {
+    let Some(c) = centroid else {
+        return false;
+    };
+    if removed_spans.is_empty() {
+        return false;
+    }
+    c.ranges.is_empty() || ranges_overlap_any(c.ranges.iter().copied(), removed_spans)
+}
+
+fn ranges_overlap_any(ranges: impl Iterator<Item = [f32; 2]>, cut: &[(f64, f64)]) -> bool {
+    let eps = live_identity::ROUNDING_S;
+    ranges.into_iter().any(|[a, b]| {
+        let (a, b) = (f64::from(a), f64::from(b));
+        cut.iter().any(|&(cs, ce)| b.min(ce) - a.max(cs) > eps)
+    })
+}
+
+fn subtract_ranges(base: &[[f64; 2]], cut: &[(f64, f64)]) -> Vec<[f64; 2]> {
+    let mut current: Vec<[f64; 2]> = base
+        .iter()
+        .copied()
+        .filter(|&[a, b]| a.is_finite() && b.is_finite() && b - a >= MIN_CLEAN_FRAGMENT_S)
+        .collect();
+    for &(cs, ce) in cut {
+        if !cs.is_finite() || !ce.is_finite() || ce <= cs {
+            continue;
+        }
+        let mut next = Vec::with_capacity(current.len());
+        for [a, b] in current {
+            if ce <= a || cs >= b {
+                next.push([a, b]);
+            } else {
+                if cs - a >= MIN_CLEAN_FRAGMENT_S {
+                    next.push([a, cs]);
+                }
+                if b - ce >= MIN_CLEAN_FRAGMENT_S {
+                    next.push([ce, b]);
+                }
+            }
+        }
+        current = next;
+    }
+    merge_ranges(current)
+}
+
+fn intersect_ranges(base: &[[f64; 2]], keep: &[(f64, f64)]) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for &[a, b] in base {
+        if !a.is_finite() || !b.is_finite() || b <= a {
+            continue;
+        }
+        for &(ks, ke) in keep {
+            if !ks.is_finite() || !ke.is_finite() || ke <= ks {
+                continue;
+            }
+            let s = a.max(ks);
+            let e = b.min(ke);
+            if e - s >= MIN_CLEAN_FRAGMENT_S {
+                out.push([s, e]);
+            }
+        }
+    }
+    merge_ranges(out)
+}
+
+fn merge_ranges(mut ranges: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    ranges.retain(|&[a, b]| a.is_finite() && b.is_finite() && b - a >= MIN_CLEAN_FRAGMENT_S);
+    ranges.sort_by(|x, y| x[0].total_cmp(&y[0]).then(x[1].total_cmp(&y[1])));
+    let mut merged: Vec<[f64; 2]> = Vec::with_capacity(ranges.len());
+    for [a, b] in ranges {
+        match merged.last_mut() {
+            Some(last) if a <= last[1] + MIN_CLEAN_FRAGMENT_S => last[1] = last[1].max(b),
+            _ => merged.push([a, b]),
+        }
+    }
+    merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::PeopleLookup;
+    use crate::schema::{
+        Centroid, ProcessingStatus, Source, Strength, Voiceprint, VoiceprintKind, VoiceprintSource,
+    };
+    use crate::transcript::{TranscriptFilter, merge_lines, transcript};
+
+    fn sid(n: u32) -> SpeakerId {
+        SpeakerId::new(n).unwrap()
+    }
+
+    fn pid(hex: &str) -> PersonId {
+        PersonId::parse(hex).unwrap()
+    }
+
+    fn make_words(pairs: &[(&str, f64, f64)]) -> Vec<Word> {
+        pairs
+            .iter()
+            .map(|(text, start, end)| Word {
+                text: (*text).to_owned(),
+                start: *start,
+                end: *end,
+            })
+            .collect()
+    }
+
+    fn test_meeting() -> Meeting {
+        let mut m = Meeting::new(
+            MeetingId::parse("m-112233").unwrap(),
+            Source::Import,
+            schema::now(),
+        );
+        m.processing.status = ProcessingStatus::Done;
+        m.duration_s = 20.0;
+        m.tracks = vec![schema::Track {
+            id: "t0".into(),
+            role: schema::TrackRole::Mixed,
+        }];
+        let mut s1 = Speaker::new(sid(1), "t0");
+        s1.talk_s = 10.0;
+        s1.clean_speech = vec![[1.0, 9.0], [12.0, 14.0]];
+        let mut c1 = Centroid::new("nemo-titanet-large", &[0.6, 0.8], 2);
+        c1.ranges = vec![[1.0, 9.0], [12.0, 14.0]];
+        s1.centroid = Some(c1);
+
+        let mut s2 = Speaker::new(sid(2), "t0");
+        s2.talk_s = 3.0;
+        s2.clean_speech = vec![[15.0, 18.0]];
+        m.speakers = vec![s1, s2];
+
+        let words = make_words(&[
+            ("Sim,", 1.0, 1.5),
+            ("concordo.", 1.5, 2.5),
+            ("Beleza,", 3.0, 3.8),
+            ("vou", 3.8, 4.5),
+            ("enviar", 4.5, 6.0),
+            ("hoje.", 6.0, 9.0),
+        ]);
+        m.segments = vec![
+            Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(sid(1)),
+                start: 1.0,
+                end: 9.0,
+                text: "Sim, concordo. Beleza, vou enviar hoje.".into(),
+                original_text: None,
+                words,
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "t0".into(),
+                speaker: Some(sid(1)),
+                start: 12.0,
+                end: 14.0,
+                text: "Outra fala da primeira pessoa.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 2,
+                track: "t0".into(),
+                speaker: Some(sid(2)),
+                start: 15.0,
+                end: 18.0,
+                text: "Combinado então.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        m
+    }
+
+    #[test]
+    fn realign_words_preserves_prefix_and_suffix_timings() {
+        let old = make_words(&[
+            ("Oi", 0.0, 0.4),
+            ("bro", 0.4, 0.7),
+            ("script", 0.7, 1.1),
+            ("tudo", 1.2, 1.6),
+            ("bem?", 1.6, 2.0),
+        ]);
+        let aligned = realign_words(&old, 0.0, 2.0, "Oi BroScribe tudo bem?");
+        assert_eq!(aligned.len(), 4);
+        assert_eq!(aligned[0], old[0]);
+        assert_eq!(aligned[1].text, "BroScribe");
+        assert!((aligned[1].start - 0.4).abs() < 1e-6);
+        assert!((aligned[1].end - 1.1).abs() < 1e-6);
+        assert_eq!(aligned[2], old[3]);
+        assert_eq!(aligned[3], old[4]);
+    }
+
+    #[test]
+    fn edit_and_restore_text_updates_index_utterance_people_and_line_voiceprints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        let fp = segment_fingerprint(&m.segments[0]);
+        m.utterance_people.push(UtterancePerson {
+            track: fp.track.clone(),
+            start: fp.start,
+            end: fp.end,
+            text_sha256: fp.text_sha256.clone(),
+            person_id: ana.id.clone(),
+            at: schema::now(),
+            live_decision: None,
+        });
+        let mut prints = schema::Voiceprints::empty(ana.id.clone());
+        prints.embeddings.push(Voiceprint {
+            id: "vp-line-1".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[1.0, 0.0]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: None,
+                start: 1.0,
+                end: 9.0,
+                ranges: vec![[1.0, 9.0]],
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: Some(fp.clone()),
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_voiceprints(&prints)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let outcome = super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: fp.clone(),
+                    text: "Sim, concordo! Beleza, vou enviar amanhã.".into(),
+                }],
+                None,
+                Some("nemo-titanet-large"),
+            )
+        })
+        .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.segments, vec![0]);
+
+        let loaded = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            loaded.segments[0].text,
+            "Sim, concordo! Beleza, vou enviar amanhã."
+        );
+        assert_eq!(
+            loaded.segments[0].original_text.as_deref(),
+            Some("Sim, concordo. Beleza, vou enviar hoje.")
+        );
+        let new_fp = segment_fingerprint(&loaded.segments[0]);
+        // Line attribution stayed matched to the edited segment.
+        assert_eq!(loaded.utterance_people[0].text_sha256, new_fp.text_sha256);
+        let attr = super::super::effective_attribution(&loaded);
+        assert!(attr[0].line);
+        assert_eq!(attr[0].person_id, Some(ana.id.clone()));
+
+        // Line-derived voiceprint fingerprint AND derived ID updated cleanly.
+        let updated_prints = lib.load_voiceprints(&ana.id).unwrap();
+        assert_eq!(
+            updated_prints.embeddings[0].source.line.as_ref(),
+            Some(&new_fp)
+        );
+        let expected_id = updated_prints.embeddings[0].source.id_for(
+            &ana.id,
+            "nemo-titanet-large",
+            schema::VoiceprintOrigin::of_meeting(&loaded),
+        );
+        assert_eq!(updated_prints.embeddings[0].id, expected_id);
+        assert!(super::super::line_sample_supported(
+            &loaded,
+            &updated_prints.embeddings[0],
+            &ana.id
+        ));
+
+        // Search finds the corrected text in SQLite FTS.
+        let hits = Index::open_readonly(lib.root())
+            .unwrap()
+            .search(&crate::index::SearchQuery {
+                text: Some("amanhã".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        // Restore original text brings everything back cleanly.
+        let restored = super::super::with_index(&lib, |tx, idx| {
+            restore_transcript_text(tx, idx, &m.id, &[new_fp], None, Some("nemo-titanet-large"))
+        })
+        .unwrap();
+        assert!(restored.changed);
+        let loaded = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(
+            loaded.segments[0].text,
+            "Sim, concordo. Beleza, vou enviar hoje."
+        );
+        assert_eq!(loaded.segments[0].original_text, None);
+        assert_eq!(loaded.utterance_people[0].text_sha256, fp.text_sha256);
+    }
+
+    #[test]
+    fn split_separates_voices_cleans_speech_and_withdraws_contaminated_voiceprints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        m.speakers[0].person_id = Some(ana.id.clone());
+        m.speakers[0].assignment = Assignment::Confirmed;
+        m.recording = Some(schema::Recording {
+            state: RecordingState::Available,
+            handling: schema::Handling::Copy,
+            path: "audio.wav".into(),
+            original_path: None,
+            sha256: "aa".repeat(32),
+            bytes: 100,
+            source_sha256: None,
+            sources: Vec::new(),
+            retention_override: None,
+            delete_after: None,
+        });
+
+        let mut prints = schema::Voiceprints::empty(ana.id.clone());
+        // Contaminated sample covering the merged segment [1.0..9.0]
+        prints.embeddings.push(Voiceprint {
+            id: "vp-mixed".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.6, 0.8]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: Some("aa".repeat(32)),
+                start: 1.0,
+                end: 9.0,
+                ranges: vec![[1.0, 9.0]],
+                speaker_id: Some(sid(1)),
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+        // Clean sample covering only [12.0..14.0]
+        prints.embeddings.push(Voiceprint {
+            id: "vp-clean".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.6, 0.8]),
+            source: VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: Some("aa".repeat(32)),
+                start: 12.0,
+                end: 14.0,
+                ranges: vec![[12.0, 14.0]],
+                speaker_id: Some(sid(1)),
+                speaker_namespace: String::new(),
+                line: None,
+            },
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.save_voiceprints(&prints)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+
+        assert!(outcome.speaker_created);
+        assert_eq!(outcome.new_speaker, sid(3));
+        assert_eq!(outcome.left_segment_id, Some(0));
+        assert_eq!(outcome.right_segment_ids, vec![3]);
+        assert!((outcome.split_at_s - 3.0).abs() < 1e-6);
+        assert_eq!(outcome.voiceprints_withdrawn, 1);
+        assert!(outcome.reembed_queued);
+
+        let after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.segments[0].text, "Sim, concordo.");
+        assert_eq!(after.segments[0].speaker, Some(sid(1)));
+        assert!((after.segments[0].end - 2.5).abs() < 1e-6);
+        assert_eq!(after.segments[1].id, 3);
+        assert_eq!(after.segments[1].text, "Beleza, vou enviar hoje.");
+        assert_eq!(after.segments[1].speaker, Some(sid(3)));
+        assert!((after.segments[1].start - 3.0).abs() < 1e-6);
+        assert!((after.segments[1].end - 9.0).abs() < 1e-6);
+
+        // S1 clean_speech no longer includes [2.5..9.0], centroid was cleared, S3 gained [3.0..9.0].
+        let s1 = after.speaker(sid(1)).unwrap();
+        assert_eq!(s1.clean_speech, vec![[1.0, 2.5], [12.0, 14.0]]);
+        assert!(s1.centroid.is_none());
+        let s3 = after.speaker(sid(3)).unwrap();
+        assert_eq!(s3.clean_speech, vec![[3.0, 9.0]]);
+        assert!((s3.talk_s - 6.0).abs() < 1e-6);
+
+        // Contaminated voiceprint was withdrawn; clean sample [12.0..14.0] stayed.
+        let vps = lib.load_voiceprints(&ana.id).unwrap();
+        assert_eq!(vps.embeddings.len(), 1);
+        assert_eq!(vps.embeddings[0].id, "vp-clean");
+
+        // Transcript renders as distinct lines (does NOT re-merge!).
+        let people = PeopleLookup::new(vec![ana.clone()]);
+        let lines = merge_lines(&transcript(&after, &people, &TranscriptFilter::default()));
+        assert_eq!(lines[0].text, "Sim, concordo.");
+        assert_eq!(lines[0].speaker, Some(sid(1)));
+        assert_eq!(lines[1].text, "Beleza, vou enviar hoje.");
+        assert_eq!(lines[1].speaker, Some(sid(3)));
+
+        // Undo restores the exact pre-split state including the withdrawn voiceprint!
+        let mut edit = edit.expect("split produced a ReviewEdit");
+        edit.replay(&lib, false).unwrap();
+        let undone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(undone.segments.len(), 3);
+        assert_eq!(
+            undone.segments[0].text,
+            "Sim, concordo. Beleza, vou enviar hoje."
+        );
+        assert_eq!(undone.speakers.len(), 2);
+        assert_eq!(
+            undone.speaker(sid(1)).unwrap().clean_speech,
+            vec![[1.0, 9.0], [12.0, 14.0]]
+        );
+        assert!(undone.speaker(sid(1)).unwrap().centroid.is_some());
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap().embeddings.len(), 2);
+
+        // Redo re-applies the split cleanly!
+        edit.replay(&lib, true).unwrap();
+        let redone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(redone.segments.len(), 4);
+        assert_eq!(redone.speakers.len(), 3);
+        assert_eq!(lib.load_voiceprints(&ana.id).unwrap().embeddings.len(), 1);
+    }
+
+    #[test]
+    fn split_multi_segment_line_between_segments_moves_tail_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        // Make segments 0 and 1 adjacent on S1 so merge_lines merges them into one line.
+        m.segments[0].text = "First part.".into();
+        m.segments[0].words = make_words(&[("First", 1.0, 1.5), ("part.", 1.5, 2.0)]);
+        m.segments[0].end = 2.0;
+        m.segments[1].start = 2.5;
+        m.segments[1].end = 6.0;
+        m.segments[1].text = "Second part.".into();
+        m.segments[1].words = make_words(&[("Second", 2.5, 4.0), ("part.", 4.0, 6.0)]);
+        m.speakers[0].clean_speech = vec![[1.0, 2.0], [2.5, 6.0]];
+
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Split right before "Second" (flat word index 2 -> segment 1 word 0) into existing S2!
+        let spec = plan_line_split(
+            &m,
+            &[0, 1],
+            2,
+            SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+        )
+        .unwrap();
+        assert!(spec.split_segment.is_none());
+        assert_eq!(spec.trailing_fingerprints.len(), 1);
+
+        let outcome = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap();
+        assert!(!outcome.speaker_created);
+        assert_eq!(outcome.new_speaker, sid(2));
+        assert_eq!(outcome.right_segment_ids, vec![1]);
+
+        let after = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(after.segments[0].speaker, Some(sid(1)));
+        assert_eq!(after.segments[1].speaker, Some(sid(2)));
+        assert_eq!(
+            after.speaker(sid(1)).unwrap().clean_speech,
+            vec![[1.0, 2.0]]
+        );
+        assert_eq!(
+            after.speaker(sid(2)).unwrap().clean_speech,
+            vec![[2.5, 6.0], [15.0, 18.0]]
+        );
+    }
+
+    #[test]
+    fn plan_line_text_edits_keeps_unchanged_segments_untouched() {
+        let mut m = test_meeting();
+        m.segments[0].text = "Hello world.".into();
+        m.segments[1].text = "Second sentence here.".into();
+        let edits =
+            plan_line_text_edits(&m, &[0, 1], "Hello BroScribe. Second sentence here.").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].fingerprint, segment_fingerprint(&m.segments[0]));
+        assert_eq!(edits[0].text, "Hello BroScribe.");
+    }
+
+    #[test]
+    fn split_without_word_timings_interpolates_and_accepts_explicit_time() {
+        let seg = Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(sid(1)),
+            start: 10.0,
+            end: 20.0,
+            text: "aa bbbbbbbb".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        };
+        let (left, right, split_t) = split_segment_at_word(&seg, 1, None, 1).unwrap();
+        assert_eq!(left.text, "aa");
+        assert_eq!(right.text, "bbbbbbbb");
+        // Proportional: 2 / (2 + 8) = 0.2 -> 10.0 + 2.0 = 12.0
+        assert!((split_t - 12.0).abs() < 1e-6);
+        assert!((left.end - 12.0).abs() < 1e-6);
+        assert!((right.start - 12.0).abs() < 1e-6);
+
+        let (left2, right2, split_t2) = split_segment_at_word(&seg, 1, Some(14.5), 1).unwrap();
+        assert!((split_t2 - 14.5).abs() < 1e-6);
+        assert!((left2.end - 14.5).abs() < 1e-6);
+        assert!((right2.start - 14.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn split_refuses_overlapping_speech_and_non_contiguous_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        m.segments[0].speaker = None;
+        m.segments[0].speech_overlap = vec![[2.0, 5.0]];
+        m.speakers[0].clean_speech = vec![[12.0, 14.0]];
+        // Add a third S1 segment after S2 (id=2) to test non-contiguous rejection.
+        m.segments.push(Segment {
+            id: 3,
+            track: "t0".into(),
+            speaker: Some(sid(1)),
+            start: 19.0,
+            end: 20.0,
+            text: "Mais tarde pela primeira voz.".into(),
+            original_text: None,
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        });
+
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        let err = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        // Non-contiguous segments (seg 1 on S1, seg 2 on S2, seg 3 on S1) must be refused.
+        let bad_spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m.segments[1]),
+                word_index: 1,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: vec![segment_fingerprint(&m.segments[3])],
+            target: SplitSpeakerTarget::NewSpeaker,
+            fence: None,
+        };
+        let err = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &bad_spec, "nemo-titanet-large")
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn edit_and_split_refuse_stale_fingerprint_and_stale_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let m = test_meeting();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut stale_fp = segment_fingerprint(&m.segments[0]);
+        stale_fp.text_sha256 = "00".repeat(32);
+        let err = super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: stale_fp.clone(),
+                    text: "Updated".into(),
+                }],
+                None,
+                None,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+
+        let stale_fence = SpeakerFence {
+            speaker_namespace: "wrong-namespace".into(),
+            grouping_revision: String::new(),
+        };
+        let err = super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &[SegmentTextEdit {
+                    fingerprint: segment_fingerprint(&m.segments[0]),
+                    text: "Updated".into(),
+                }],
+                Some(&stale_fence),
+                None,
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Service {
+                code: "speakers_reanalysed",
+                ..
+            }
+        ));
+
+        let mut spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        spec.fence = Some(stale_fence);
+        let err = super::super::with_index(&lib, |tx, idx| {
+            split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Service {
+                code: "speakers_reanalysed",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn undo_split_succeeds_after_background_centroid_worker_populates_centroids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let m = test_meeting();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+
+        // Simulate background centroid worker populating centroids on S1 and S3.
+        lib.write(|tx| {
+            let mut loaded = tx.library().load_meeting(&m.id)?;
+            loaded.speaker_mut(sid(1)).unwrap().centroid =
+                Some(Centroid::new("nemo-titanet-large", &[1.0, 0.0], 1));
+            loaded.speaker_mut(outcome.new_speaker).unwrap().centroid =
+                Some(Centroid::new("nemo-titanet-large", &[0.0, 1.0], 1));
+            tx.save_meeting(&loaded)
+        })
+        .unwrap();
+
+        // Undo must still succeed cleanly and restore S1's original centroid and remove S3.
+        edit.replay(&lib, false).unwrap();
+        let undone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(undone.speakers.len(), 2);
+        assert_eq!(
+            undone.speaker(sid(1)).unwrap().centroid,
+            m.speaker(sid(1)).unwrap().centroid
+        );
+        assert_eq!(undone.segments.len(), 3);
+    }
+
+    #[test]
+    fn undo_split_succeeds_after_background_reidentify_auto_names_new_speaker_and_withdraws_auto_sample()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let m = test_meeting();
+        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        lib.write(|tx| {
+            tx.save_person(&bruno)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = plan_line_split(&m, &[0], 2, SplitSpeakerTarget::NewSpeaker).unwrap();
+        let (outcome, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+
+        // Simulate background centroid refresh + reidentify auto-naming S3 as Bruno + weak sample.
+        lib.write(|tx| {
+            let mut loaded = tx.library().load_meeting(&m.id)?;
+            let sp = loaded.speaker_mut(outcome.new_speaker).unwrap();
+            sp.centroid = Some(Centroid::new("nemo-titanet-large", &[0.0, 1.0], 1));
+            sp.assignment = Assignment::Auto;
+            sp.person_id = Some(bruno.id.clone());
+            sp.auto_source = Some(AutoNameSource::Voice);
+            sp.score = Some(0.92);
+            tx.save_meeting(&loaded)?;
+
+            let mut vps = tx.library().load_voiceprints(&bruno.id)?;
+            let mut src = VoiceprintSource {
+                kind: VoiceprintKind::Auto,
+                meeting_id: Some(m.id.clone()),
+                sha256: None,
+                start: 3.0,
+                end: 9.0,
+                ranges: vec![[3.0, 9.0]],
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: None,
+            };
+            src.set_speaker(&loaded, outcome.new_speaker);
+            vps.embeddings.push(Voiceprint {
+                id: "vp-auto-s3".into(),
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[0.0, 1.0]),
+                source: src,
+                device: None,
+                strength: Strength::Weak,
+                created_at: schema::now(),
+            });
+            tx.save_voiceprints(&vps)
+        })
+        .unwrap();
+
+        // Undo must succeed despite background Auto(Voice) naming AND drop Bruno's weak Auto sample.
+        edit.replay(&lib, false).unwrap();
+        let undone = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(undone.speakers.len(), 2);
+        assert!(
+            lib.load_voiceprints(&bruno.id)
+                .unwrap()
+                .embeddings
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn undo_split_into_existing_confirmed_speaker_withdraws_newly_learned_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        m.speakers[1].person_id = Some(bruno.id.clone());
+        m.speakers[1].assignment = Assignment::Confirmed;
+        let mut existing_vps = schema::Voiceprints::empty(bruno.id.clone());
+        let mut orig_src = VoiceprintSource {
+            kind: VoiceprintKind::Confirmation,
+            meeting_id: Some(m.id.clone()),
+            sha256: None,
+            start: 15.0,
+            end: 18.0,
+            ranges: vec![[15.0, 18.0]],
+            speaker_id: None,
+            speaker_namespace: String::new(),
+            line: None,
+        };
+        orig_src.set_speaker(&m, sid(2));
+        existing_vps.embeddings.push(Voiceprint {
+            id: "vp-bruno-orig".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.0, 1.0]),
+            source: orig_src,
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&bruno)?;
+            tx.save_voiceprints(&existing_vps)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let spec = plan_line_split(
+            &m,
+            &[0],
+            2,
+            SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+        )
+        .unwrap();
+        let (_, edit) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap();
+        let mut edit = edit.unwrap();
+
+        // Simulate confirmation worker saving a new sample from the moved [3..9s] audio on S2.
+        lib.write(|tx| {
+            let loaded = tx.library().load_meeting(&m.id)?;
+            let mut vps = tx.library().load_voiceprints(&bruno.id)?;
+            let mut new_src = VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: None,
+                start: 3.0,
+                end: 9.0,
+                ranges: vec![[3.0, 9.0]],
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: None,
+            };
+            new_src.set_speaker(&loaded, sid(2));
+            vps.embeddings.push(Voiceprint {
+                id: "vp-bruno-moved".into(),
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[1.0, 0.0]),
+                source: new_src,
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: schema::now(),
+            });
+            tx.save_voiceprints(&vps)
+        })
+        .unwrap();
+
+        // Undo must drop the newly learned sample while preserving Bruno's original sample.
+        edit.replay(&lib, false).unwrap();
+        let after_vps = lib.load_voiceprints(&bruno.id).unwrap();
+        assert_eq!(after_vps.embeddings.len(), 1);
+        assert_eq!(after_vps.embeddings[0].id, "vp-bruno-orig");
+    }
+
+    #[test]
+    fn deleting_sentence_from_merged_line_succeeds_and_restores_completely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        m.segments[0].text = "Thank you for watching.".into();
+        m.segments[0].words.clear();
+        m.segments[1].text = "Let's start.".into();
+        m.segments[1].words.clear();
+        lib.write(|tx| {
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let edits = plan_line_text_edits(&m, &[0, 1], "Let's start.").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].text, "");
+        let outcome = super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(tx, idx, &m.id, &edits, None, None)
+        })
+        .unwrap();
+        assert!(outcome.changed);
+
+        let after = lib.load_meeting(&m.id).unwrap();
+        let people = PeopleLookup::new(vec![]);
+        let mut lines = merge_lines(&transcript(&after, &people, &TranscriptFilter::default()));
+        crate::transcript::annotate_emptied_edits(&after, &mut lines);
+        assert_eq!(lines[0].text, "Let's start.");
+        assert!(lines[0].edited);
+
+        // Restoring via line_restore_fingerprints recovers the emptied segment too.
+        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        assert_eq!(restore_fps.len(), 1);
+        super::super::with_index(&lib, |tx, idx| {
+            restore_transcript_text(tx, idx, &m.id, &restore_fps, None, None)
+        })
+        .unwrap();
+        let restored = lib.load_meeting(&m.id).unwrap();
+        let lines = merge_lines(&transcript(
+            &restored,
+            &people,
+            &TranscriptFilter::default(),
+        ));
+        assert_eq!(lines[0].text, "Thank you for watching. Let's start.");
+        assert!(!lines[0].edited);
+    }
+
+    #[test]
+    fn realign_appended_words_and_split_preview_interpolation_and_original_text_preservation() {
+        // Appending words to a timed ASR segment shares the neighbour's duration so split stays positive.
+        let old = make_words(&[("Hello", 0.0, 1.0), ("world", 1.0, 2.0)]);
+        let aligned = realign_words(&old, 0.0, 2.0, "Hello world thanks friend");
+        assert_eq!(aligned.len(), 4);
+        assert!(aligned[2].start < aligned[2].end);
+        assert!(aligned[3].start < aligned[3].end);
+        assert!((aligned[3].end - 2.0).abs() < 1e-6);
+
+        // Untimed segment preview and saved split match exactly (ignoring spaces).
+        let mut m = test_meeting();
+        m.segments[0].text = "a a a bbbbbbbbb".into();
+        m.segments[0].start = 0.0;
+        m.segments[0].end = 10.0;
+        m.segments[0].words.clear();
+        let slots = line_word_slots(&m, &[0]);
+        let (left, right, split_t) = split_segment_at_word(&m.segments[0], 3, None, 99).unwrap();
+        assert!((slots[3].start - split_t).abs() < 1e-6);
+        assert!((left.end - split_t).abs() < 1e-6);
+        assert!((right.start - split_t).abs() < 1e-6);
+
+        // Explicit split time keeps words strictly inside their saved segment bounds.
+        let timed = Segment {
+            id: 0,
+            track: "t0".into(),
+            speaker: Some(sid(1)),
+            start: 0.0,
+            end: 10.0,
+            text: "first second".into(),
+            original_text: Some("first wrong".into()),
+            words: make_words(&[("first", 0.0, 5.0), ("second", 5.0, 10.0)]),
+            speech_overlap: Vec::new(),
+        };
+        let (l, r, t) = split_segment_at_word(&timed, 1, Some(8.0), 5).unwrap();
+        assert!((t - 8.0).abs() < 1e-6);
+        assert!(l.words.iter().all(|w| w.start >= l.start && w.end <= l.end));
+        assert!(r.words.iter().all(|w| w.start >= r.start && w.end <= r.end));
+        // Edited half preserves original_text; unedited half clears it.
+        assert_eq!(l.original_text, None);
+        assert_eq!(r.original_text.as_deref(), Some("wrong"));
+    }
+}

@@ -12,6 +12,7 @@ use crate::transcript::{
 
 fn at(id: u32, track: &str, speaker: Option<u32>, start: f64, text: &str) -> Segment {
     Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id,
         track: track.into(),

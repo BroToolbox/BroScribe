@@ -285,6 +285,7 @@ fn library_meeting_and_transcript_filters_share_the_same_source_and_app() {
         meeting.app = Some(app.into());
         meeting.processing.status = ProcessingStatus::Done;
         meeting.segments.push(Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 1,
             track: "mic".into(),
@@ -5322,6 +5323,7 @@ fn binary_stdin_readers_smoke() {
         .speakers
         .push(Speaker::new(SpeakerId::new(1).unwrap(), "mixed"));
     meeting.segments.push(Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id: 0,
         track: "mixed".into(),

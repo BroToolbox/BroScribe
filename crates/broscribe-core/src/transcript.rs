@@ -88,6 +88,10 @@ pub struct TranscriptSegment<'m> {
     pub label: String,
     /// The text, trimmed.
     pub text: &'m str,
+    /// Whether the user edited this segment's text.
+    pub edited: bool,
+    /// The original ASR text before manual editing, when edited.
+    pub original_text: Option<&'m str>,
 }
 
 impl TranscriptSegment<'_> {
@@ -282,6 +286,8 @@ pub fn transcript<'m>(
                 overlapping_speech,
                 label,
                 text: seg.text.trim(),
+                edited: seg.original_text.is_some(),
+                original_text: seg.original_text.as_deref(),
             }
         })
         .filter(|s| filter.selects(s))
@@ -306,6 +312,8 @@ pub struct TranscriptLine {
     pub text: String,
     /// The merged segments, in order: the scope of "Only this line".
     pub segment_ids: Vec<u32>,
+    /// Whether any segment in this line had its text manually edited.
+    pub edited: bool,
 }
 
 impl TranscriptLine {
@@ -362,10 +370,13 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             && last.line_person.as_ref() == s.line_person()
             && last.overlapping_speech == s.overlapping_speech
         {
-            last.text.push(' ');
+            if !last.text.is_empty() && !s.text.is_empty() {
+                last.text.push(' ');
+            }
             last.text.push_str(s.text);
             last.end = last.end.max(s.end);
             last.segment_ids.push(s.segment_id);
+            last.edited |= s.edited;
             continue;
         }
         lines.push(TranscriptLine {
@@ -378,9 +389,68 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
             label: s.label.clone(),
             text: s.text.to_owned(),
             segment_ids: vec![s.segment_id],
+            edited: s.edited,
         });
     }
     lines
+}
+
+/// Marks merged lines as `edited` when an adjacent segment of the same turn
+/// (same shown speaker, line attribution, and overlap state) was emptied by an
+/// edit (`text` empty, `original_text` present).
+pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
+    if !meeting
+        .segments
+        .iter()
+        .any(|s| s.text.trim().is_empty() && s.original_text.is_some())
+    {
+        return;
+    }
+    let attribution = ops::effective_attribution(meeting);
+    let mut all_order: Vec<usize> = (0..meeting.segments.len()).collect();
+    all_order.sort_by(|&a, &b| {
+        meeting.segments[a]
+            .start
+            .total_cmp(&meeting.segments[b].start)
+            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+    });
+    let key_of = |i: usize| {
+        let seg = &meeting.segments[i];
+        (
+            seg.speaker.map(|id| ops::effective_speaker(meeting, id)),
+            attribution[i].line_person().cloned(),
+            !seg.speech_overlap.is_empty(),
+        )
+    };
+    let mut id_to_run_has_emptied_edit = std::collections::BTreeMap::<u32, bool>::new();
+    let mut start = 0;
+    while start < all_order.len() {
+        let key = key_of(all_order[start]);
+        let mut end = start + 1;
+        while end < all_order.len() && key_of(all_order[end]) == key {
+            end += 1;
+        }
+        let has_emptied_edit = all_order[start..end].iter().any(|&i| {
+            let seg = &meeting.segments[i];
+            seg.text.trim().is_empty() && seg.original_text.is_some()
+        });
+        if has_emptied_edit {
+            for &i in &all_order[start..end] {
+                id_to_run_has_emptied_edit.insert(meeting.segments[i].id, true);
+            }
+        }
+        start = end;
+    }
+    for line in lines {
+        if !line.edited
+            && line
+                .segment_ids
+                .iter()
+                .any(|id| id_to_run_has_emptied_edit.contains_key(id))
+        {
+            line.edited = true;
+        }
+    }
 }
 
 /// `[hh:mm:ss] Label: text`, the label written as `style` (`Plain` for

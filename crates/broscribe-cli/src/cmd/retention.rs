@@ -2129,6 +2129,7 @@ pub(super) mod tests {
         let (other, other_audio) = meeting(root, Handling::Copy, ProcessingStatus::Done);
         let lib = Library::open_existing(root.join("library")).unwrap();
         let segment = Segment {
+            original_text: None,
             id: 1,
             track: "mic".into(),
             speaker: None,

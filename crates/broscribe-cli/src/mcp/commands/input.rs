@@ -560,6 +560,35 @@ pub(super) struct TranscriptAttributeInput {
     pub(super) fence: Option<TranscriptFence>,
 }
 
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TranscriptTextEditEntry {
+    pub(super) fingerprint: Fingerprint,
+    /// Replacement text; omit to restore original.
+    pub(super) text: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditTranscriptTextInput {
+    pub(super) meeting_id: String,
+    pub(super) edits: Vec<TranscriptTextEditEntry>,
+    pub(super) fence: Option<TranscriptFence>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SplitTranscriptLineInput {
+    pub(super) meeting_id: String,
+    pub(super) fingerprints: Vec<Fingerprint>,
+    /// 0-based word index where second voice starts (>= 1).
+    pub(super) word_index: usize,
+    pub(super) split_at_s: Option<f64>,
+    /// Existing speaker ID (`S2`); omit for new voice.
+    pub(super) speaker_id: Option<String>,
+    pub(super) fence: Option<TranscriptFence>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReprocessInput {

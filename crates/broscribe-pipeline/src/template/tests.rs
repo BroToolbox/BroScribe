@@ -19,6 +19,7 @@ fn sid(n: u32) -> SpeakerId {
 
 fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
     Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id,
         track: "t0".into(),

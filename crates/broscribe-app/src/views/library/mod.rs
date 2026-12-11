@@ -2035,6 +2035,7 @@ mod tests {
                 .push(if i == 0 { "inside" } else { "outside" }.into());
             meeting.processing.status = ProcessingStatus::Done;
             meeting.segments.push(Segment {
+                original_text: None,
                 id: 0,
                 start: 0.,
                 end: 1.,
@@ -2174,6 +2175,7 @@ mod tests {
             voice.talk_s = duration;
             meeting.speakers.push(voice);
             meeting.segments.push(broscribe_core::schema::Segment {
+                original_text: None,
                 id: number,
                 track: "system".into(),
                 speaker: Some(speaker),

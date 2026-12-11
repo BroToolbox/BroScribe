@@ -3247,6 +3247,7 @@ mod tests {
         let fixture = Fixture::new();
         let sid = |n: u32| SpeakerId::new(n).unwrap();
         let seg = |id: u32, speaker: u32, start: f64| schema::Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id,
             track: "t0".into(),

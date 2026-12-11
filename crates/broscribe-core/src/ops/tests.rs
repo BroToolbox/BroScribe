@@ -38,6 +38,7 @@ fn spk(n: u32, voice: Option<Vec<f32>>) -> Speaker {
 
 fn seg(id: u32, speaker: u32, start: f64, text: &str) -> Segment {
     Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id,
         track: "t0".into(),
@@ -6950,6 +6951,7 @@ fn unconfirm_preserves_ambiguous_legacy_auto_sample_when_two_tracks_share_span()
     // Both tracks speak over the exact same [0.0, 4.0] span.
     m.segments = vec![
         Segment {
+            original_text: None,
             id: 1,
             track: "t0".into(),
             speaker: Some(sid(1)),
@@ -6960,6 +6962,7 @@ fn unconfirm_preserves_ambiguous_legacy_auto_sample_when_two_tracks_share_span()
             speech_overlap: Vec::new(),
         },
         Segment {
+            original_text: None,
             id: 2,
             track: "t1".into(),
             speaker: Some(sid(2)),
@@ -7510,6 +7513,7 @@ fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_di
     // Distinct transcript segment spans, yet identical centroid ranges -> same weak_sample ID!
     m.segments = vec![
         Segment {
+            original_text: None,
             id: 1,
             track: "t0".into(),
             speaker: Some(sid(1)),
@@ -7520,6 +7524,7 @@ fn unconfirm_preserves_legacy_auto_sample_when_centroid_ranges_collide_across_di
             speech_overlap: Vec::new(),
         },
         Segment {
+            original_text: None,
             id: 2,
             track: "t1".into(),
             speaker: Some(sid(2)),

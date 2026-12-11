@@ -12427,6 +12427,8 @@ mod tests {
                 | "views/review/identity/render.rs" => 1,
                 // Save is the affirmative action of the due-date editor.
                 "views/meeting/overview.rs" => 1,
+                // Save in the inline text editor and Split line in the inline split editor.
+                "views/meeting/saved_transcript.rs" => 2,
                 // Save in the editor and Keep editing in its discard prompt.
                 "views/people/render.rs" => 2,
                 _ => 0,

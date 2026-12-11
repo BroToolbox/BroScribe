@@ -102,6 +102,7 @@ fn review_badge_replaces_pending_live_decisions_in_both_directions() {
 fn jointly_supported() -> (TempDir, Library, SegmentFingerprint) {
     let mut m = meeting(MA, 10, Vec::new());
     m.segments = vec![Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id: 0,
         track: "system".into(),
@@ -735,6 +736,7 @@ fn the_library_review_list_is_every_meetings_open_live_decisions() {
 fn unmapped() -> (TempDir, Library) {
     let mut m = meeting(MA, 10, Vec::new());
     m.segments = vec![Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id: 0,
         track: "system".into(),
@@ -960,6 +962,7 @@ fn clearing_a_jointly_supported_line_overrides_every_supporting_decision() {
 fn forgetting_a_person_regenerates_live_notes_without_their_name() {
     let mut m = meeting(MA, 10, Vec::new());
     m.segments = vec![Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id: 0,
         track: "system".into(),

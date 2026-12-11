@@ -272,6 +272,7 @@ fn build_meeting(
             format!("Confirmed {word_b} ownership with {word_a} followups.")
         };
         meeting.segments.push(Segment {
+            original_text: None,
             id: i,
             track: "system".into(),
             speaker: Some(SpeakerId::new(i).unwrap()),

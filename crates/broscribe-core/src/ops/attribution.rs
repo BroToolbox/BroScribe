@@ -469,13 +469,13 @@ pub(super) fn queue_line_confirmations<'a>(
     meeting: &Meeting,
     model: &str,
     lines: impl Iterator<Item = &'a UtterancePerson>,
-) -> Result<()> {
+) -> Result<bool> {
     if !meeting
         .recording
         .as_ref()
         .is_some_and(|recording| recording.state == schema::RecordingState::Available)
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut by_owner = BTreeMap::<_, Vec<_>>::new();
     for line in lines.filter(|line| {
@@ -491,7 +491,7 @@ pub(super) fn queue_line_confirmations<'a>(
             .push(line.clone());
     }
     if by_owner.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let revision = TranscriptRevision::capture(meeting)?;
     let queue = Queue::open(tx.root())?;
@@ -510,7 +510,7 @@ pub(super) fn queue_line_confirmations<'a>(
         let key = format!("{}/line/{:032x}", meeting.id, rand::random::<u128>());
         queue.enqueue_confirmation(tx, &key, value, &revision)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a line sample still has its explicit attribution and clean audio.

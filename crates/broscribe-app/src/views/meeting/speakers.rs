@@ -1674,6 +1674,7 @@ mod tests {
                 meeting.speakers.push(speaker);
             }
             meeting.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: 100,
                 track: "t0".into(),
@@ -1961,6 +1962,7 @@ mod tests {
             meeting
                 .segments
                 .extend([(1, 24.), (2, 30.)].map(|(n, start)| Segment {
+                    original_text: None,
                     speech_overlap: Vec::new(),
                     id: n + 3,
                     track: "t0".into(),

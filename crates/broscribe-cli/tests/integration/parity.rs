@@ -115,6 +115,7 @@ fn seed_n(lib_dir: &Path, count: usize) -> Vec<MeetingId> {
         ];
         for (k, (spk, start, end, text)) in lines.into_iter().enumerate() {
             m.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: k as u32,
                 track: "mixed".into(),
@@ -323,6 +324,30 @@ impl Fixture {
         let v = serde_json::from_str(&text).unwrap_or(Value::Null);
         assert_eq!(code, 0, "{args:?}: {v}");
         v
+    }
+
+    fn cli_stdin_lines(&self, args: &[&str], input: &str) -> Vec<Value> {
+        let mut argv: Vec<OsString> = vec![
+            "broscribe".into(),
+            "--json".into(),
+            "--library".into(),
+            self.lib().into(),
+        ];
+        argv.extend(args.iter().map(OsString::from));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_input(argv, &self.deps, Some(input.to_owned()), &mut out, &mut err);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            code,
+            0,
+            "{args:?}: {text} {}",
+            String::from_utf8_lossy(&err)
+        );
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     /// Human (non-JSON) stdout of a successful command.
@@ -890,6 +915,7 @@ fn add_split_speaker(lib_dir: &Path, meeting: &MeetingId, similarity: f32) {
         s.centroid = Some(Centroid::new(model.clone(), &voice, 3));
         m.speakers.push(s);
         m.segments.push(Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 2,
             track: "mixed".into(),
@@ -2716,4 +2742,234 @@ fn queue_dismiss_and_mcp_dismiss_failed_job_durably_hide_activity_failures() {
     let after = fixture.cli_ok(&["activity"]);
     assert_eq!(after["items"], json!([]));
     assert_eq!(fixture.mcp(vec![("list_activity", json!({}))]), [after]);
+}
+
+#[test]
+fn transcript_edit_restore_split_and_session_undo_parity() {
+    let fixture = Fixture::new_small();
+    let id = fixture.ids[0].as_str();
+
+    // Default transcript omits words/track/text_sha256; --words / include_words includes them.
+    let default_cli = fixture.cli_ok(&["transcript", id]);
+    assert!(default_cli["segments"][0].get("words").is_none());
+    let words_cli = fixture.cli_ok(&["transcript", id, "--words"]);
+    assert!(words_cli["segments"][0].get("track").is_some());
+    assert!(words_cli["segments"][0].get("text_sha256").is_some());
+    assert!(words_cli["segments"][0].get("words").is_some());
+
+    let mcp_reads = fixture.mcp(vec![
+        ("get_transcript", json!({ "meeting_id": id })),
+        (
+            "get_transcript",
+            json!({ "meeting_id": id, "include_words": true }),
+        ),
+    ]);
+    assert!(mcp_reads[0]["utterances"][0].get("words").is_none());
+    assert_eq!(
+        mcp_reads[1]["utterances"][0]["track"],
+        words_cli["segments"][0]["track"]
+    );
+    assert_eq!(
+        mcp_reads[1]["utterances"][0]["text_sha256"],
+        words_cli["segments"][0]["text_sha256"]
+    );
+
+    // CLI edit via --text-stdin accepts transcripts longer than the 4,000-byte instruction cap.
+    let long_text = format!("{} end", "word ".repeat(900));
+    assert!(long_text.len() > 4_000);
+    let long_edited = fixture.cli_stdin_ok(
+        &["transcript", "edit", id, "--segment", "0", "--text-stdin"],
+        &long_text,
+    );
+    assert_eq!(long_edited["changed"], true);
+    let restored_long = fixture.cli_ok(&["transcript", "edit", id, "--segment", "0", "--restore"]);
+    assert_eq!(restored_long["changed"], true);
+
+    // CLI edit via --text-stdin and restore via --restore.
+    let orig_text = words_cli["segments"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let edited = fixture.cli_stdin_ok(
+        &["transcript", "edit", id, "--segment", "0", "--text-stdin"],
+        "We should ship the updated memo number 0",
+    );
+    assert_eq!(edited["changed"], true);
+    assert_eq!(edited["restored"], false);
+    let after_edit = fixture.cli_ok(&["transcript", id, "--words"]);
+    assert_eq!(
+        after_edit["segments"][0]["text"],
+        "We should ship the updated memo number 0"
+    );
+    assert_eq!(after_edit["segments"][0]["edited"], true);
+    assert_eq!(after_edit["segments"][0]["original_text"], orig_text);
+
+    // Mixed edit + restore in a single MCP `edit_transcript_text` call succeeds atomically.
+    let fp0_after = json!({
+        "track": after_edit["segments"][0]["track"],
+        "start": after_edit["segments"][0]["start"],
+        "end": after_edit["segments"][0]["end"],
+        "text_sha256": after_edit["segments"][0]["text_sha256"],
+    });
+    let fp1_orig = json!({
+        "track": after_edit["segments"][1]["track"],
+        "start": after_edit["segments"][1]["start"],
+        "end": after_edit["segments"][1]["end"],
+        "text_sha256": after_edit["segments"][1]["text_sha256"],
+    });
+    let mcp_mixed = fixture.mcp(vec![(
+        "edit_transcript_text",
+        json!({
+            "meeting_id": id,
+            "edits": [
+                { "fingerprint": fp0_after },
+                { "fingerprint": fp1_orig, "text": "Second line corrected together" }
+            ]
+        }),
+    )]);
+    assert_eq!(mcp_mixed[0]["changed"], true);
+    assert_eq!(mcp_mixed[0]["restored"], false);
+    // Restore segment 1 back so subsequent checks match original state.
+    let restored = fixture.cli_ok(&["transcript", "edit", id, "--segment", "1", "--restore"]);
+    assert_eq!(restored["changed"], true);
+    assert_eq!(restored["restored"], true);
+    let after_restore = fixture.cli_ok(&["transcript", id, "--words"]);
+    assert_eq!(after_restore["segments"][0]["text"], orig_text);
+    assert!(after_restore["segments"][0].get("edited").is_none());
+    assert!(after_restore["segments"][0].get("original_text").is_none());
+
+    // MCP edit_transcript_text (edit then omit text to restore).
+    let fp0 = json!({
+        "track": after_restore["segments"][0]["track"],
+        "start": after_restore["segments"][0]["start"],
+        "end": after_restore["segments"][0]["end"],
+        "text_sha256": after_restore["segments"][0]["text_sha256"],
+    });
+    let mcp_edit = fixture.mcp(vec![(
+        "edit_transcript_text",
+        json!({
+            "meeting_id": id,
+            "edits": [{ "fingerprint": fp0, "text": "Corrected via MCP number 0" }]
+        }),
+    )]);
+    assert_eq!(mcp_edit[0]["changed"], true);
+    let after_mcp_edit = fixture.mcp(vec![(
+        "get_transcript",
+        json!({ "meeting_id": id, "include_words": true }),
+    )]);
+    assert_eq!(
+        after_mcp_edit[0]["utterances"][0]["text"],
+        "Corrected via MCP number 0"
+    );
+    assert_eq!(after_mcp_edit[0]["utterances"][0]["edited"], true);
+    assert_eq!(
+        after_mcp_edit[0]["utterances"][0]["original_text"],
+        orig_text
+    );
+
+    let fp0_edited = json!({
+        "track": after_mcp_edit[0]["utterances"][0]["track"],
+        "start": after_mcp_edit[0]["utterances"][0]["start"],
+        "end": after_mcp_edit[0]["utterances"][0]["end"],
+        "text_sha256": after_mcp_edit[0]["utterances"][0]["text_sha256"],
+    });
+    let mcp_restore = fixture.mcp(vec![(
+        "edit_transcript_text",
+        json!({
+            "meeting_id": id,
+            "edits": [{ "fingerprint": fp0_edited }]
+        }),
+    )]);
+    assert_eq!(mcp_restore[0]["restored"], true);
+
+    // CLI split creates a new speaker S3 (agent_notified stays false with no running agent).
+    let split = fixture.cli_ok(&[
+        "transcript",
+        "split",
+        id,
+        "--segment",
+        "0",
+        "--at-word",
+        "3",
+    ]);
+    assert_eq!(split["speaker_created"], true);
+    assert_eq!(split["new_speaker"], "S3");
+    assert_eq!(split["agent_notified"], false);
+    let after_split = fixture.cli_ok(&["transcript", id, "--words"]);
+    assert_eq!(after_split["segments"].as_array().unwrap().len(), 3);
+    assert_eq!(after_split["segments"][0]["text"], "We should ship");
+    assert_eq!(
+        after_split["segments"][1]["text"],
+        "the pricing memo number 0"
+    );
+    assert_eq!(after_split["segments"][1]["speaker"], "S3");
+
+    // MCP edit_meeting_session supports reversible edit_transcript_text + split_transcript_line + undo/redo,
+    // and CLI `identity edit-session` accepts the documented flat top-level `split_transcript_line` shape.
+    let id2 = fixture.ids[1].as_str();
+    let t2 = fixture.cli_ok(&["transcript", id2, "--words"]);
+    let fp2 = json!({
+        "track": t2["segments"][0]["track"],
+        "start": t2["segments"][0]["start"],
+        "end": t2["segments"][0]["end"],
+        "text_sha256": t2["segments"][0]["text_sha256"],
+    });
+    let session_replies = fixture.mcp(vec![
+        (
+            "edit_meeting_session",
+            json!({
+                "edit": {
+                    "action": "edit_transcript_text",
+                    "meeting": id2,
+                    "edits": [{ "fingerprint": fp2, "text": "Session edited text number 1" }]
+                }
+            }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "undo" } }),
+        ),
+        (
+            "edit_meeting_session",
+            json!({ "edit": { "action": "redo" } }),
+        ),
+    ]);
+    assert_eq!(session_replies[0]["can_undo"], true);
+    assert_eq!(session_replies[1]["result"], "undone");
+    assert_eq!(session_replies[2]["result"], "redone");
+
+    let t2_after = fixture.cli_ok(&["transcript", id2, "--words"]);
+    let fp2_after = json!({
+        "track": t2_after["segments"][0]["track"],
+        "start": t2_after["segments"][0]["start"],
+        "end": t2_after["segments"][0]["end"],
+        "text_sha256": t2_after["segments"][0]["text_sha256"],
+    });
+    // Documented flat CLI `identity edit-session` split + undo round-trip.
+    let cli_session_in = format!(
+        "{}\n{}\n",
+        json!({
+            "action": "split_transcript_line",
+            "meeting": id2,
+            "fingerprints": [fp2_after],
+            "word_index": 2
+        }),
+        json!({ "action": "undo" })
+    );
+    let cli_session_out = fixture.cli_stdin_lines(&["identity", "edit-session"], &cli_session_in);
+    assert_eq!(cli_session_out[0]["can_undo"], true);
+    assert_eq!(cli_session_out[1]["result"], "undone");
+
+    // MCP split_transcript_line into existing speaker S2.
+    let mcp_split = fixture.mcp(vec![(
+        "split_transcript_line",
+        json!({
+            "meeting_id": id2,
+            "fingerprints": [fp2_after],
+            "word_index": 2,
+            "speaker_id": "S2"
+        }),
+    )]);
+    assert_eq!(mcp_split[0]["speaker_created"], false);
+    assert_eq!(mcp_split[0]["new_speaker"], "S2");
 }

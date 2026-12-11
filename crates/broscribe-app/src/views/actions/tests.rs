@@ -285,6 +285,7 @@ fn seed(lib: &Library, extra: usize) -> (MeetingId, MeetingId, PersonId) {
             meeting.title = Some(title);
             meeting.duration_s = 60.;
             meeting.segments = vec![Segment {
+                original_text: None,
                 id: 17,
                 track: "mic".into(),
                 speaker: None,

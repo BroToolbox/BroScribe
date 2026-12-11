@@ -337,6 +337,7 @@ mod tests {
         );
         meeting.duration_s = 5.0;
         meeting.segments.push(Segment {
+            original_text: None,
             speech_overlap: Vec::new(),
             id: 0,
             track: "t0".into(),

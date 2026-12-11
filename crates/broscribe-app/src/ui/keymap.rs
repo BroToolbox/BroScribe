@@ -6,7 +6,10 @@ use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate};
 
 use crate::menu::*;
 use crate::views::library::ImportRecordings;
-use crate::views::meeting::{NameTranscriptLine, PlayTranscriptLine, RemoveMeetingTag};
+use crate::views::meeting::{
+    EditTranscriptLine, NameTranscriptLine, PlayTranscriptLine, RemoveMeetingTag,
+    SplitTranscriptLine,
+};
 
 pub(super) const STARTUP_ERROR: &str = "BroScribeStartupError";
 gpui::actions!(startup, [RetryStartup, QuitFailedStartup]);
@@ -157,6 +160,8 @@ pub(crate) fn shortcuts(host: HostPlatform) -> Vec<Shortcut> {
     group!("Transcript";
         ("Play from the line", PlayTranscriptLine, Some("enter"), Some("Transcript")),
         ("Name the line", NameTranscriptLine, Some("n"), Some("Transcript")),
+        ("Edit line text", EditTranscriptLine, Some("e"), Some("Transcript && !Input")),
+        ("Split line", SplitTranscriptLine, Some("s"), Some("Transcript && !Input")),
     );
     group!("Meeting tags";
         ("Remove focused tag", RemoveMeetingTag, Some("backspace"), Some("MeetingTag")),

@@ -980,6 +980,7 @@ mod tests {
             broscribe_core::schema::now(),
         );
         saved.segments.push(Segment {
+            original_text: None,
             id: 0,
             track: "t0".into(),
             speaker: None,

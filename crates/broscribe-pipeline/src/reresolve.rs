@@ -1397,6 +1397,7 @@ mod tests {
             speaker.talk_s = 5.0;
             meeting.speakers.push(speaker);
             meeting.segments = vec![Segment {
+                original_text: None,
                 id: 1,
                 track: "t0".into(),
                 start: 0.0,

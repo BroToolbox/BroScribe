@@ -444,6 +444,7 @@ async fn naming_over_ipc_queues_a_recheck_that_updates_siblings_source_first() {
             s.centroid = Some(Centroid::new(&model, &[1.0, 0.0], 2));
             m.speakers.push(s);
             m.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: n,
                 track: "t0".into(),

@@ -216,6 +216,7 @@ mod tests {
         meeting.segments = [(4, 10., "First orbit note"), (42, 95., "Second orbit note")]
             .into_iter()
             .map(|(id, start, text)| Segment {
+                original_text: None,
                 id,
                 start,
                 end: start + 1.,

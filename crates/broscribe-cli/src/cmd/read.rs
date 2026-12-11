@@ -626,7 +626,12 @@ pub(super) fn show(ctx: &mut Ctx<'_>, meeting: &str) -> Result<()> {
 /// One transcript segment as `transcript --json` shows it: the core
 /// projection's values raw (names as stored), with the provenance
 /// ([`provenance`]) MCP `get_transcript` reports.
-fn segment_value(s: &TranscriptSegment<'_>, meeting: &Meeting, people: &PeopleLookup) -> Value {
+fn segment_value(
+    s: &TranscriptSegment<'_>,
+    meeting: &Meeting,
+    people: &PeopleLookup,
+    include_words: bool,
+) -> Value {
     let mut v = json!({
         "id": s.segment_id,
         "timestamp": format_hms(s.start),
@@ -638,6 +643,17 @@ fn segment_value(s: &TranscriptSegment<'_>, meeting: &Meeting, people: &PeopleLo
     });
     if let Some(original) = s.original_speaker {
         v["original_speaker"] = json!(original);
+    }
+    if s.edited {
+        v["edited"] = json!(true);
+    }
+    if include_words && let Some(raw) = meeting.segments.iter().find(|seg| seg.id == s.segment_id) {
+        v["track"] = json!(raw.track);
+        v["text_sha256"] = json!(ops::segment_fingerprint(raw).text_sha256);
+        v["words"] = json!(raw.words);
+        if let Some(orig) = s.original_text {
+            v["original_text"] = json!(orig);
+        }
     }
     provenance(s, &mut v);
     v
@@ -696,7 +712,7 @@ pub(super) fn transcript(ctx: &mut Ctx<'_>, a: TranscriptArgs) -> Result<()> {
         "meeting_id": m.id,
         "title": m.title,
         "started_at": m.started_at,
-        "segments": segments.iter().map(|s| segment_value(s, &m, &people)).collect::<Vec<_>>(),
+        "segments": segments.iter().map(|s| segment_value(s, &m, &people, a.words)).collect::<Vec<_>>(),
         "bookmarks": m.bookmarks,
         "notes": m.notes,
     });

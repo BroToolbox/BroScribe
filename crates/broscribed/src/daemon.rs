@@ -5638,6 +5638,7 @@ pub(crate) mod tests {
         voice.person_id = Some(person.id.clone());
         meeting.speakers.push(voice);
         meeting.segments.push(Segment {
+            original_text: None,
             id: 1,
             track: "t0".into(),
             speaker: Some(speaker),

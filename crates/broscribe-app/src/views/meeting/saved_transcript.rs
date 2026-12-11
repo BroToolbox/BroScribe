@@ -11,9 +11,83 @@ use gpui::{
 };
 
 use super::*;
-use crate::ui::kit::{InSet as _, SetSize as _};
+use crate::ui::kit::{InSet as _, SetSize as _, Textarea};
+use gpui::component::input::TextareaState;
 
-gpui::actions!(saved_transcript, [NameTranscriptLine, PlayTranscriptLine]);
+gpui::actions!(
+    saved_transcript,
+    [
+        NameTranscriptLine,
+        PlayTranscriptLine,
+        EditTranscriptLine,
+        SplitTranscriptLine,
+    ]
+);
+
+pub(super) struct TranscriptTextEdit {
+    pub(super) segment_ids: Vec<u32>,
+    pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
+    pub(super) line_start: f64,
+    pub(super) line_end: f64,
+    pub(super) current_text: String,
+    pub(super) was_edited: bool,
+    pub(super) fence: SpeakerFence,
+    pub(super) textarea: Entity<TextareaState>,
+    pub(super) form_focus: gpui::FocusHandle,
+    pub(super) opener: gpui::FocusHandle,
+    pub(super) _subscription: Subscription,
+}
+
+pub(super) struct TranscriptSplitEdit {
+    pub(super) segment_ids: Vec<u32>,
+    pub(super) fingerprints: Vec<ops::SegmentFingerprint>,
+    pub(super) slots: Vec<ops::LineWordSlot>,
+    pub(super) split_index: usize,
+    /// `None` creates a new voice; `Some(id)` moves the second part to `id`.
+    pub(super) target_speaker: Option<SpeakerId>,
+    pub(super) fence: SpeakerFence,
+    pub(super) form_focus: gpui::FocusHandle,
+    pub(super) opener: gpui::FocusHandle,
+}
+
+pub(super) fn line_fingerprints_match(
+    meeting: &Meeting,
+    segment_ids: &[u32],
+    fingerprints: &[ops::SegmentFingerprint],
+) -> bool {
+    segment_ids.len() == fingerprints.len()
+        && segment_ids.iter().zip(fingerprints).all(|(seg_id, fp)| {
+            meeting
+                .segments
+                .iter()
+                .find(|s| s.id == *seg_id)
+                .is_some_and(|s| ops::segment_fingerprint(s) == *fp)
+        })
+}
+
+const EDIT_PREVIEW_KEY: &str = "edit-preview-line";
+const SPLIT_PREVIEW_FIRST_KEY: &str = "split-preview-first";
+const SPLIT_PREVIEW_SECOND_KEY: &str = "split-preview-second";
+
+fn default_split_index(slots: &[ops::LineWordSlot]) -> usize {
+    if slots.len() < 2 {
+        return 1;
+    }
+    // If the line spans multiple segments, prefer the first segment boundary.
+    let first_seg = slots[0].segment_id;
+    if let Some(pos) = slots.iter().position(|slot| slot.segment_id != first_seg)
+        && pos >= 1
+    {
+        return pos;
+    }
+    // Otherwise prefer the word right after an internal sentence break.
+    for (idx, slot) in slots.iter().enumerate().take(slots.len() - 1) {
+        if slot.text.ends_with(['.', '?', '!']) {
+            return idx + 1;
+        }
+    }
+    (slots.len() / 2).max(1)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopyStatus {
@@ -126,14 +200,14 @@ fn segment_ranges(line: &TranscriptLine, data: &MeetingData) -> Vec<(Range<usize
         .iter()
         .filter_map(|id| {
             let segment = data.meeting.segments.get(*data.segment_indices.get(id)?)?;
-            let end = offset + segment.text.trim().len();
+            let text = segment.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let end = offset + text.len();
             let bytes = offset..end;
             offset = end + 1;
-            (!bytes.is_empty() && end <= line.text.len()).then_some((
-                bytes,
-                segment.start,
-                segment.end,
-            ))
+            (end <= line.text.len()).then_some((bytes, segment.start, segment.end))
         })
         .collect()
 }
@@ -309,6 +383,981 @@ impl MeetingView {
         self.transcript_menu = None;
     }
 
+    pub(super) fn remeasure_transcript_line(&mut self, segment_ids: &[u32]) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let Some(ix) = data
+            .lines
+            .iter()
+            .position(|line| line.segment_ids == segment_ids)
+        else {
+            return;
+        };
+        let Some(row) = self.transcript_row(ix) else {
+            return;
+        };
+        let item = self.transcript_item(row);
+        if let Some(handle) = self.transcript_rows.get(row).cloned() {
+            self.transcript_list
+                .splice_focusable(item..item + 1, [Some(handle)]);
+        }
+    }
+
+    pub(super) fn stop_transcript_edit_previews(&mut self, cx: &mut Context<Self>) {
+        if self.samples.active().is_some_and(|key| {
+            matches!(
+                key.as_ref(),
+                EDIT_PREVIEW_KEY | SPLIT_PREVIEW_FIRST_KEY | SPLIT_PREVIEW_SECOND_KEY
+            )
+        }) {
+            self.samples.stop(&self.state, cx);
+        }
+    }
+
+    pub(super) fn open_transcript_text_edit(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = &self.data else { return };
+        if data.meeting.processing.status != ProcessingStatus::Done {
+            return;
+        }
+        let Some(line) = data.lines.get(ix).cloned() else {
+            return;
+        };
+        let fingerprints: Vec<_> = line
+            .segment_ids
+            .iter()
+            .filter_map(|id| {
+                data.segment_indices
+                    .get(id)
+                    .and_then(|&idx| data.meeting.segments.get(idx))
+                    .map(ops::segment_fingerprint)
+            })
+            .collect();
+        if fingerprints.len() != line.segment_ids.len() {
+            return;
+        }
+        let fence = SpeakerFence::of(&data.meeting);
+        self.dismiss_line_naming(window, cx);
+        self.transcript_menu = None;
+        if let Some(prev) = self.transcript_split_edit.take() {
+            self.stop_transcript_edit_previews(cx);
+            self.remeasure_transcript_line(&prev.segment_ids);
+        }
+        if let Some(prev) = self.transcript_text_edit.take() {
+            self.stop_transcript_edit_previews(cx);
+            self.remeasure_transcript_line(&prev.segment_ids);
+        }
+        self.select_transcript_row(ix, window, cx);
+        self.following_transcript = false;
+        let Some(row) = self.transcript_row(ix) else {
+            return;
+        };
+        let opener = self.transcript_rows[row].clone();
+        let form_focus = cx.focus_handle();
+        let initial = line.text.clone();
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Transcript text")
+                .default_value(initial)
+        });
+        textarea.update(cx, |state, cx| state.focus(window, cx));
+        let subscription = cx.subscribe_in(
+            &textarea,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => {
+                    this.submit_transcript_text_edit(window, cx);
+                }
+                _ => {}
+            },
+        );
+        self.edit_status
+            .remove(&EditTarget::Line(line.segment_ids.clone()));
+        let segs = line.segment_ids.clone();
+        self.transcript_text_edit = Some(TranscriptTextEdit {
+            segment_ids: line.segment_ids,
+            fingerprints,
+            line_start: line.start,
+            line_end: line.end,
+            current_text: line.text,
+            was_edited: line.edited,
+            fence,
+            textarea,
+            form_focus,
+            opener,
+            _subscription: subscription,
+        });
+        self.remeasure_transcript_line(&segs);
+        self.reveal_transcript_line(ix);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_transcript_text_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_transcript_text_edit(true, window, cx);
+    }
+
+    fn finish_transcript_text_edit(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.transcript_text_edit.take() else {
+            return;
+        };
+        self.stop_transcript_edit_previews(cx);
+        self.remeasure_transcript_line(&edit.segment_ids);
+        if restore_focus {
+            edit.opener.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn submit_transcript_text_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &self.transcript_text_edit else {
+            return;
+        };
+        let draft = edit.textarea.read(cx).value().trim().to_owned();
+        if draft.is_empty() || draft == edit.current_text.trim() {
+            return;
+        }
+        let segment_ids = edit.segment_ids.clone();
+        let fingerprints = edit.fingerprints.clone();
+        let fence = edit.fence.clone();
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        let target = EditTarget::Line(segment_ids.clone());
+        let history_target = target.clone();
+        self.run_write_then(
+            target,
+            "Wait until the transcript edit is saved.",
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    ops::record_review_edit(tx, index, &model, |tx, index| {
+                        let before = tx.load_meeting(&id)?;
+                        ops::check_speaker_fence(&before, &fence)?;
+                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                            return Err(Error::InvalidInput(
+                                "the transcript changed; reload".into(),
+                            ));
+                        }
+                        let edits = ops::plan_line_text_edits(&before, &segment_ids, &draft)?;
+                        if edits.is_empty() {
+                            return Ok(ops::EditTextOutcome {
+                                meeting_id: id.clone(),
+                                segments: Vec::new(),
+                                changed: false,
+                            });
+                        }
+                        let outcome = ops::edit_transcript_text(
+                            tx,
+                            index,
+                            &id,
+                            &edits,
+                            Some(&fence),
+                            Some(&model),
+                        )?;
+                        if outcome.changed {
+                            broscribe_core::queue::request_vectors(tx, &id, None)?;
+                        }
+                        Ok(outcome)
+                    })
+                })
+            },
+            move |view, result, window, cx| match result {
+                Ok((outcome, edit_receipt)) => {
+                    view.finish_transcript_text_edit(true, window, cx);
+                    view.remember_identity(history_target, "Edit Transcript", edit_receipt);
+                    if outcome.changed {
+                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
+                        Notice::Info("Transcript text saved.".to_owned())
+                    } else {
+                        Notice::Info("No transcript text changed.".to_owned())
+                    }
+                }
+                Err(e) => Notice::Error(failure_text(
+                    "Couldn't save the transcript edit.",
+                    &meeting_user_text(&e),
+                    "",
+                )),
+            },
+        );
+    }
+
+    pub(super) fn restore_transcript_line_text(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = &self.data else { return };
+        if data.meeting.processing.status != ProcessingStatus::Done {
+            return;
+        }
+        let Some(line) = data.lines.get(ix) else {
+            return;
+        };
+        if !line.edited {
+            return;
+        }
+        let segment_ids = line.segment_ids.clone();
+        let fingerprints: Vec<_> = segment_ids
+            .iter()
+            .filter_map(|seg_id| {
+                data.segment_indices
+                    .get(seg_id)
+                    .and_then(|&idx| data.meeting.segments.get(idx))
+                    .map(ops::segment_fingerprint)
+            })
+            .collect();
+        if fingerprints.len() != segment_ids.len() {
+            return;
+        }
+        let fence = SpeakerFence::of(&data.meeting);
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        let target = EditTarget::Line(segment_ids.clone());
+        let history_target = target.clone();
+        let closing_this = self
+            .transcript_text_edit
+            .as_ref()
+            .is_some_and(|e| e.segment_ids == segment_ids);
+        self.run_write_then(
+            target,
+            "Wait until the original text is restored.",
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    ops::record_review_edit(tx, index, &model, |tx, index| {
+                        let before = tx.load_meeting(&id)?;
+                        ops::check_speaker_fence(&before, &fence)?;
+                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                            return Err(Error::InvalidInput(
+                                "the transcript changed; reload".into(),
+                            ));
+                        }
+                        let fps = ops::line_restore_fingerprints(&before, &segment_ids);
+                        if fps.is_empty() {
+                            return Ok(ops::EditTextOutcome {
+                                meeting_id: id.clone(),
+                                segments: Vec::new(),
+                                changed: false,
+                            });
+                        }
+                        let outcome = ops::restore_transcript_text(
+                            tx,
+                            index,
+                            &id,
+                            &fps,
+                            Some(&fence),
+                            Some(&model),
+                        )?;
+                        if outcome.changed {
+                            broscribe_core::queue::request_vectors(tx, &id, None)?;
+                        }
+                        Ok(outcome)
+                    })
+                })
+            },
+            move |view, result, window, cx| match result {
+                Ok((outcome, edit_receipt)) => {
+                    if closing_this {
+                        view.finish_transcript_text_edit(true, window, cx);
+                    }
+                    view.remember_identity(history_target, "Restore Original Text", edit_receipt);
+                    if outcome.changed {
+                        view.state.update(cx, |s, cx| s.kick_jobs(cx));
+                        Notice::Info("Original transcript text restored.".to_owned())
+                    } else {
+                        Notice::Info("Original text was already shown.".to_owned())
+                    }
+                }
+                Err(e) => Notice::Error(failure_text(
+                    "Couldn't restore the original text.",
+                    &meeting_user_text(&e),
+                    "",
+                )),
+            },
+        );
+    }
+
+    pub(super) fn open_transcript_split_edit(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data) = &self.data else { return };
+        if data.meeting.processing.status != ProcessingStatus::Done {
+            return;
+        }
+        let Some(line) = data.lines.get(ix).cloned() else {
+            return;
+        };
+        if line.overlapping_speech {
+            return;
+        }
+        let slots = ops::line_word_slots(&data.meeting, &line.segment_ids);
+        if slots.len() < 2 {
+            return;
+        }
+        let fingerprints: Vec<_> = line
+            .segment_ids
+            .iter()
+            .filter_map(|id| {
+                data.segment_indices
+                    .get(id)
+                    .and_then(|&idx| data.meeting.segments.get(idx))
+                    .map(ops::segment_fingerprint)
+            })
+            .collect();
+        if fingerprints.len() != line.segment_ids.len() {
+            return;
+        }
+        let fence = SpeakerFence::of(&data.meeting);
+        self.dismiss_line_naming(window, cx);
+        self.transcript_menu = None;
+        if let Some(prev) = self.transcript_text_edit.take() {
+            self.stop_transcript_edit_previews(cx);
+            self.remeasure_transcript_line(&prev.segment_ids);
+        }
+        if let Some(prev) = self.transcript_split_edit.take() {
+            self.stop_transcript_edit_previews(cx);
+            self.remeasure_transcript_line(&prev.segment_ids);
+        }
+        self.select_transcript_row(ix, window, cx);
+        self.following_transcript = false;
+        let Some(row) = self.transcript_row(ix) else {
+            return;
+        };
+        let opener = self.transcript_rows[row].clone();
+        let form_focus = cx.focus_handle();
+        form_focus.focus(window, cx);
+        let split_index = default_split_index(&slots);
+        self.edit_status
+            .remove(&EditTarget::Line(line.segment_ids.clone()));
+        let segs = line.segment_ids.clone();
+        self.transcript_split_edit = Some(TranscriptSplitEdit {
+            segment_ids: line.segment_ids,
+            fingerprints,
+            slots,
+            split_index,
+            target_speaker: None,
+            fence,
+            form_focus,
+            opener,
+        });
+        self.remeasure_transcript_line(&segs);
+        self.reveal_transcript_line(ix);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_transcript_split_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_transcript_split_edit(true, window, cx);
+    }
+
+    fn finish_transcript_split_edit(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.transcript_split_edit.take() else {
+            return;
+        };
+        self.stop_transcript_edit_previews(cx);
+        self.remeasure_transcript_line(&edit.segment_ids);
+        if restore_focus {
+            edit.opener.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_split_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.transcript_split_edit else {
+            return;
+        };
+        if edit.slots.len() < 2 {
+            return;
+        }
+        let clamped = index.clamp(1, edit.slots.len() - 1);
+        if edit.split_index != clamped {
+            edit.split_index = clamped;
+            self.stop_transcript_edit_previews(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_split_target_speaker(
+        &mut self,
+        key: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &mut self.transcript_split_edit else {
+            return;
+        };
+        edit.target_speaker = if key.is_empty() {
+            None
+        } else {
+            SpeakerId::parse(key).ok()
+        };
+        cx.notify();
+    }
+
+    fn toggle_edit_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((start, end)) = self
+            .transcript_text_edit
+            .as_ref()
+            .map(|e| (e.line_start, e.line_end))
+        else {
+            return;
+        };
+        let Some(source) = self.sample_source() else {
+            return;
+        };
+        if end <= start {
+            return;
+        }
+        self.reference_voice_origin = None;
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            SharedString::from(EDIT_PREVIEW_KEY),
+            Clip {
+                source,
+                start_s: start,
+                end_s: end,
+            },
+            &self.state,
+            cx,
+            samples_of,
+        );
+    }
+
+    fn toggle_split_preview(&mut self, first_part: bool, cx: &mut Context<Self>) {
+        let Some((start, end)) = self.transcript_split_edit.as_ref().and_then(|edit| {
+            if edit.split_index == 0 || edit.split_index >= edit.slots.len() {
+                return None;
+            }
+            if first_part {
+                Some((edit.slots[0].start, edit.slots[edit.split_index - 1].end))
+            } else {
+                Some((edit.slots[edit.split_index].start, edit.slots.last()?.end))
+            }
+        }) else {
+            return;
+        };
+        let Some(source) = self.sample_source() else {
+            return;
+        };
+        if end <= start {
+            return;
+        }
+        let key = if first_part {
+            SPLIT_PREVIEW_FIRST_KEY
+        } else {
+            SPLIT_PREVIEW_SECOND_KEY
+        };
+        self.reference_voice_origin = None;
+        self.prepare_sample_player(cx);
+        self.samples.toggle(
+            SharedString::from(key),
+            Clip {
+                source,
+                start_s: start,
+                end_s: end,
+            },
+            &self.state,
+            cx,
+            samples_of,
+        );
+    }
+
+    pub(super) fn submit_transcript_split_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = &self.transcript_split_edit else {
+            return;
+        };
+        if edit.slots.len() < 2 {
+            return;
+        }
+        let segment_ids = edit.segment_ids.clone();
+        let fingerprints = edit.fingerprints.clone();
+        let split_index = edit.split_index.clamp(1, edit.slots.len() - 1);
+        let target_speaker = edit.target_speaker;
+        let fence = edit.fence.clone();
+        let id = self.meeting_id.clone();
+        let model = self.model_and_thresholds(cx).0;
+        let target = EditTarget::Line(segment_ids.clone());
+        let history_target = target.clone();
+        self.run_write_then(
+            target,
+            "Wait until the line is split.",
+            window,
+            cx,
+            move |lib| {
+                ops::with_index(lib, |tx, index| {
+                    ops::record_review_edit(tx, index, &model, |tx, index| {
+                        let before = tx.load_meeting(&id)?;
+                        ops::check_speaker_fence(&before, &fence)?;
+                        if !line_fingerprints_match(&before, &segment_ids, &fingerprints) {
+                            return Err(Error::InvalidInput(
+                                "the transcript changed; reload".into(),
+                            ));
+                        }
+                        let speaker_target = match target_speaker {
+                            Some(speaker_id) => ops::SplitSpeakerTarget::Speaker { speaker_id },
+                            None => ops::SplitSpeakerTarget::NewSpeaker,
+                        };
+                        let mut spec = ops::plan_line_split(
+                            &before,
+                            &segment_ids,
+                            split_index,
+                            speaker_target,
+                        )?;
+                        spec.fence = Some(fence.clone());
+                        let outcome = ops::split_transcript_line(tx, index, &id, &spec, &model)?;
+                        broscribe_core::queue::request_vectors(tx, &id, None)?;
+                        Ok(outcome)
+                    })
+                })
+            },
+            move |view, result, window, cx| match result {
+                Ok((outcome, edit_receipt)) => {
+                    view.finish_transcript_split_edit(false, window, cx);
+                    view.pending_focus_segment = outcome.right_segment_ids.first().copied();
+                    view.remember_identity(history_target, "Split Line", edit_receipt);
+                    view.state.update(cx, |s, cx| {
+                        s.kick_jobs(cx);
+                        s.refresh_recheck(cx);
+                    });
+                    let voice = view
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.speakers.iter().find(|r| r.id == outcome.new_speaker))
+                        .map(|r| r.label.clone())
+                        .unwrap_or_else(|| voice_label(outcome.new_speaker));
+                    let suffix = if outcome.reembed_queued {
+                        " Updating voice data in the background."
+                    } else {
+                        ""
+                    };
+                    Notice::Info(format!(
+                        "Split line at {} into {voice}.{suffix}",
+                        format_clock(outcome.split_at_s)
+                    ))
+                }
+                Err(e) => Notice::Error(failure_text(
+                    "Couldn't split the line.",
+                    &meeting_user_text(&e),
+                    "",
+                )),
+            },
+        );
+    }
+
+    fn render_transcript_text_editor(
+        &self,
+        ix: usize,
+        line: &TranscriptLine,
+        edit: &TranscriptTextEdit,
+        can_play: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let draft = edit.textarea.read(cx).value();
+        let trimmed = draft.trim();
+        let can_save =
+            !trimmed.is_empty() && trimmed != edit.current_text.trim() && self.busy.is_none();
+        let playing = self.samples.is_playing(EDIT_PREVIEW_KEY);
+        let note = if edit.was_edited {
+            "Edited text. Restore original to revert to the speech model’s words."
+        } else {
+            "Original text is kept so you can restore it any time."
+        };
+        div()
+            .id(("line-text-editor", ix))
+            .debug_selector(move || format!("line-text-editor-{ix}"))
+            .track_focus(&edit.form_focus)
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_2)
+            .p(kit::SPACE_2)
+            .mt(kit::SPACE_1)
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                Textarea::new(&edit.textarea)
+                    .h(rems(4.5))
+                    .aria_label("Edit transcript text"),
+            )
+            .child(
+                text_line(("line-text-edit-note", ix), Role::Note, note)
+                    .text_role(TextRole::Caption)
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        button(
+                            ("line-text-save", ix),
+                            "Save",
+                            can_save,
+                            cx,
+                            |this, window, cx| this.submit_transcript_text_edit(window, cx),
+                        )
+                        .map(|button| kit::primary(button, !can_save, cx))
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("line-text-cancel", ix),
+                            "Cancel",
+                            true,
+                            cx,
+                            |this, window, cx| this.cancel_transcript_text_edit(window, cx),
+                        )
+                        .ghost()
+                        .small(),
+                    )
+                    .when(can_play && edit.line_end > edit.line_start, |bar| {
+                        bar.child(
+                            button(
+                                ("line-text-play", ix),
+                                if playing { "Stop" } else { "Play line" },
+                                true,
+                                cx,
+                                |this, _, cx| this.toggle_edit_preview(cx),
+                            )
+                            .icon(if playing {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
+                            .ghost()
+                            .small(),
+                        )
+                    })
+                    .when(edit.was_edited, |bar| {
+                        bar.child(
+                            button(
+                                ("line-text-restore", ix),
+                                "Restore original",
+                                self.busy.is_none(),
+                                cx,
+                                move |this, window, cx| {
+                                    this.restore_transcript_line_text(ix, window, cx)
+                                },
+                            )
+                            .icon(IconName::Undo)
+                            .outline()
+                            .small(),
+                        )
+                    }),
+            )
+            .children(self.line_refusal(ix, line, cx))
+            .into_any_element()
+    }
+
+    fn render_transcript_split_editor(
+        &self,
+        ix: usize,
+        line: &TranscriptLine,
+        edit: &TranscriptSplitEdit,
+        data: &MeetingData,
+        can_play: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let split_at = edit
+            .slots
+            .get(edit.split_index)
+            .map_or(line.start, |slot| slot.start);
+        let next_speaker_num = data
+            .meeting
+            .speakers
+            .iter()
+            .map(|s| s.id.number())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let line_track = line
+            .segment_ids
+            .first()
+            .and_then(|id| data.segment_indices.get(id))
+            .and_then(|&idx| data.meeting.segments.get(idx))
+            .map(|seg| seg.track.as_str())
+            .unwrap_or("");
+        let mut speaker_options = vec![OptionItem::new(
+            "",
+            format!("New voice (Voice {next_speaker_num})"),
+        )];
+        for row in &data.speakers {
+            let same_track = data
+                .meeting
+                .speaker(row.id)
+                .is_some_and(|s| s.track == line_track);
+            if same_track && Some(row.id) != line.speaker {
+                speaker_options.push(OptionItem::new(row.id.to_string(), row.label.clone()));
+            }
+        }
+        let selected_target = edit
+            .target_speaker
+            .map_or_else(String::new, |id| id.to_string());
+        let playing_first = self.samples.is_playing(SPLIT_PREVIEW_FIRST_KEY);
+        let playing_second = self.samples.is_playing(SPLIT_PREVIEW_SECOND_KEY);
+
+        let mut words_row = div()
+            .id(("line-split-words", ix))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(kit::SPACE_1)
+            .p(kit::SPACE_2)
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background);
+
+        for (w_ix, slot) in edit.slots.iter().enumerate() {
+            if w_ix == edit.split_index {
+                words_row = words_row.child(
+                    div()
+                        .id(("split-marker", ix))
+                        .flex()
+                        .items_center()
+                        .gap(kit::SPACE_1)
+                        .px(kit::SPACE_1)
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(rems(1.25))
+                                .rounded_full()
+                                .bg(cx.theme().ring),
+                        )
+                        .child(kit::badge(
+                            kit::BadgeTone::Suggested,
+                            format!("Split · {}", format_clock(slot.start)),
+                            cx,
+                        )),
+                );
+            }
+            if w_ix == 0 {
+                words_row = words_row.child(
+                    div()
+                        .px(kit::SPACE_1)
+                        .py(kit::SPACE_HALF)
+                        .text_role(TextRole::Body)
+                        .text_color(cx.theme().foreground)
+                        .child(slot.text.clone()),
+                );
+            } else {
+                let in_second = w_ix >= edit.split_index;
+                let word_btn = Button::new(("split-word", w_ix))
+                    .label(slot.text.clone())
+                    .accessibility_label(format!(
+                        "Split before {} at {}",
+                        slot.text,
+                        format_clock(slot.start)
+                    ))
+                    .small()
+                    .when_else(in_second, |b| b.outline().toggled(true), |b| b.ghost())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_split_index(w_ix, cx);
+                        cx.stop_propagation();
+                    }));
+                words_row = words_row.child(word_btn);
+            }
+        }
+
+        div()
+            .id(("line-split-editor", ix))
+            .debug_selector(move || format!("line-split-editor-{ix}"))
+            .track_focus(&edit.form_focus)
+            .flex()
+            .flex_col()
+            .gap(kit::SPACE_2)
+            .p(kit::SPACE_2)
+            .mt(kit::SPACE_1)
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let Some(current) = this.transcript_split_edit.as_ref().map(|e| e.split_index)
+                else {
+                    return;
+                };
+                match event.keystroke.key.as_str() {
+                    "left" => {
+                        this.set_split_index(current.saturating_sub(1), cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        this.set_split_index(current + 1, cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(crate::ui::heading(
+                ("line-split-heading", ix),
+                format!("Split line at {}", format_clock(split_at)),
+            ))
+            .child(
+                text_line(
+                    ("line-split-caption", ix),
+                    Role::Note,
+                    "Choose the first word spoken by the second voice. Separates voices so naming and voice recognition stay accurate.",
+                )
+                .text_role(TextRole::Caption)
+                .text_color(cx.theme().muted_foreground),
+            )
+            .child(words_row)
+            .when(can_play, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(kit::SPACE_2)
+                        .child(
+                            button(
+                                ("split-play-first", ix),
+                                if playing_first {
+                                    "Stop first part"
+                                } else {
+                                    "Play first part"
+                                },
+                                true,
+                                cx,
+                                |this, _, cx| this.toggle_split_preview(true, cx),
+                            )
+                            .icon(if playing_first {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
+                            .ghost()
+                            .small(),
+                        )
+                        .child(
+                            button(
+                                ("split-play-second", ix),
+                                if playing_second {
+                                    "Stop second part"
+                                } else {
+                                    "Play second part"
+                                },
+                                true,
+                                cx,
+                                |this, _, cx| this.toggle_split_preview(false, cx),
+                            )
+                            .icon(if playing_second {
+                                crate::ui::icons::STOP
+                            } else {
+                                crate::ui::icons::PLAY
+                            })
+                            .ghost()
+                            .small(),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        text_line(("split-target-label", ix), Role::Label, "Second voice")
+                            .text_role(TextRole::Caption)
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div().w(rems(13.)).min_w_0().child(
+                            Picker::new(
+                                ("split-target-picker", ix),
+                                "Second voice",
+                                speaker_options,
+                                &selected_target,
+                                cx,
+                                Self::set_split_target_speaker,
+                            )
+                            .compact(),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(kit::SPACE_2)
+                    .child(
+                        button(
+                            ("split-confirm", ix),
+                            "Split line",
+                            self.busy.is_none(),
+                            cx,
+                            |this, window, cx| this.submit_transcript_split_edit(window, cx),
+                        )
+                        .map(|button| kit::primary(button, self.busy.is_some(), cx))
+                        .small(),
+                    )
+                    .child(
+                        button(
+                            ("split-cancel", ix),
+                            "Cancel",
+                            true,
+                            cx,
+                            |this, window, cx| this.cancel_transcript_split_edit(window, cx),
+                        )
+                        .ghost()
+                        .small(),
+                    ),
+            )
+            .children(self.line_refusal(ix, line, cx))
+            .into_any_element()
+    }
+
     pub(super) fn transcript_row(&self, line: usize) -> Option<usize> {
         self.transcript_line_rows.get(line).copied().flatten()
     }
@@ -329,6 +1378,8 @@ impl MeetingView {
         if self.transcript_speaker == key {
             return;
         }
+        self.finish_transcript_text_edit(false, window, cx);
+        self.finish_transcript_split_edit(false, window, cx);
         self.transcript_speaker = key.to_owned();
         self.sync_transcript_rows(None, self.timeline.clone(), window, cx);
         self.update_find(cx);
@@ -771,6 +1822,11 @@ impl MeetingView {
             return;
         };
         let can_play = !matches!(self.playable(), Playable::Nothing);
+        let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
+        let can_split = can_edit_meeting
+            && !line.overlapping_speech
+            && ops::line_word_slots(&data.meeting, &line.segment_ids).len() >= 2;
+        let line_edited = line.edited;
         let speaker = line.speaker;
         let name_label = speaker.map(|speaker| {
             if data.speakers.iter().any(|row| {
@@ -873,6 +1929,30 @@ impl MeetingView {
                     )
                     .when_some(clear, |menu, label| {
                         menu.item(command(label, Self::clear_line).icon(IconName::Undo))
+                    })
+                    .when(can_edit_meeting, |menu| {
+                        menu.separator()
+                            .item(
+                                command("Edit text…".into(), Self::open_transcript_text_edit)
+                                    .icon(IconName::Pencil)
+                                    .shortcut_for(EditTranscriptLine),
+                            )
+                            .when(line_edited, |menu| {
+                                menu.item(
+                                    command(
+                                        "Restore original text".into(),
+                                        Self::restore_transcript_line_text,
+                                    )
+                                    .icon(IconName::Undo),
+                                )
+                            })
+                            .when(can_split, |menu| {
+                                menu.item(
+                                    command("Split line…".into(), Self::open_transcript_split_edit)
+                                        .icon(IconName::Users)
+                                        .shortcut_for(SplitTranscriptLine),
+                                )
+                            })
                     })
                     .separator()
                     .item(
@@ -1238,6 +2318,20 @@ impl MeetingView {
             .as_ref()
             .filter(|(segment, _)| line.segment_ids.contains(segment));
         let can_play = !matches!(self.playable(), Playable::Nothing);
+        let can_edit_meeting = data.meeting.processing.status == ProcessingStatus::Done;
+        let editing_text = self
+            .transcript_text_edit
+            .as_ref()
+            .filter(|e| e.segment_ids == line.segment_ids);
+        let editing_split = self
+            .transcript_split_edit
+            .as_ref()
+            .filter(|e| e.segment_ids == line.segment_ids);
+        let inline_editor_open = editing_text.is_some() || editing_split.is_some();
+        let can_split = can_edit_meeting
+            && !inline_editor_open
+            && !line.overlapping_speech
+            && line.text.split_whitespace().nth(1).is_some();
         let unknown = unnamed_voice(line).is_some();
         let label = line.speaker_display_name(NameStyle::Plain);
         let spoken_time = spoken_position(line.start);
@@ -1350,6 +2444,60 @@ impl MeetingView {
                 let actions = gpui::base::TestSupportExt::test_support(actions);
                 actions
             });
+        let edit_actions = (can_edit_meeting && !inline_editor_open).then(|| {
+            let show_edit = focused && window.last_input_was_keyboard();
+            let edit_btn = kit::design_button(
+                ("line-edit", ix),
+                "Edit",
+                kit::ActionStyle {
+                    variant: kit::ActionVariant::Link,
+                    size: kit::ActionSize::Small,
+                    ..Default::default()
+                },
+                cx,
+                move |this, window, cx| {
+                    this.open_transcript_text_edit(ix, window, cx);
+                    cx.stop_propagation();
+                },
+            )
+            .tab_index(-1)
+            .tab_stop(false)
+            .accessibility_label(format!("Edit text {}", format_clock(line.start)))
+            .tooltip(format!("Edit text at {spoken_time}"));
+            let split_btn = can_split.then(|| {
+                kit::design_button(
+                    ("line-split", ix),
+                    "Split",
+                    kit::ActionStyle {
+                        variant: kit::ActionVariant::Link,
+                        size: kit::ActionSize::Small,
+                        ..Default::default()
+                    },
+                    cx,
+                    move |this, window, cx| {
+                        this.open_transcript_split_edit(ix, window, cx);
+                        cx.stop_propagation();
+                    },
+                )
+                .tab_index(-1)
+                .tab_stop(false)
+                .accessibility_label(format!("Split line {}", format_clock(line.start)))
+                .tooltip(format!("Split line at {spoken_time}"))
+            });
+            div()
+                .id(("line-edit-actions", ix))
+                .debug_selector(move || format!("line-edit-actions-{ix}"))
+                .flex()
+                .items_center()
+                .gap(kit::SPACE_1)
+                .when(unnamed, |el| el.ml_auto())
+                .when(!show_edit, |el| {
+                    el.opacity(0.)
+                        .group_hover("transcript-line", |style| style.opacity(1.))
+                })
+                .child(edit_btn)
+                .children(split_btn)
+        });
         let highlights = |text: &str| find_highlight(text, &self.find_query, cx);
         let name_text = if found {
             highlights(&label).into_any_element()
@@ -1441,7 +2589,7 @@ impl MeetingView {
         )
         .on_click(
             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                if !event.is_keyboard() {
+                if !event.is_keyboard() && !inline_editor_open {
                     this.play_transcript_row(ix, window, cx);
                 }
             }),
@@ -1551,6 +2699,17 @@ impl MeetingView {
                                     }),
                             )
                         })
+                        .when(line.edited, |el| {
+                            el.child(
+                                div()
+                                    .id(("line-edited", ix))
+                                    .spoken(Role::Label, "edited")
+                                    .child(kit::badge(kit::BadgeTone::Neutral, "edited", cx))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Text edited by you.").build(window, cx)
+                                    }),
+                            )
+                        })
                         .when(
                             line.overlapping_speech && line.line_person.is_some(),
                             |el| {
@@ -1565,15 +2724,26 @@ impl MeetingView {
                                 )
                             },
                         )
-                        .child(actions),
+                        .child(actions)
+                        .children(edit_actions),
                 )
-                .child(div().id(("line-words", ix)).child(words).map(|words| {
-                    #[cfg(test)]
-                    let words = gpui::base::TestSupportExt::test_support(words);
-                    words
-                }))
+                .child(if let Some(edit) = editing_text {
+                    self.render_transcript_text_editor(ix, line, edit, can_play, cx)
+                } else if let Some(edit) = editing_split {
+                    self.render_transcript_split_editor(ix, line, edit, data, can_play, cx)
+                } else {
+                    div()
+                        .id(("line-words", ix))
+                        .child(words)
+                        .map(|words| {
+                            #[cfg(test)]
+                            let words = gpui::base::TestSupportExt::test_support(words);
+                            words
+                        })
+                        .into_any_element()
+                })
                 .children(self.line_live_names(ix, line, cx))
-                .when(session.is_none(), |el| {
+                .when(session.is_none() && !inline_editor_open, |el| {
                     el.children(self.line_refusal(ix, line, cx))
                 }),
         );
@@ -1637,20 +2807,46 @@ impl MeetingView {
                 "Transcript lines"
             })
             .set_size(self.transcript_entries.len())
-            .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N")
+            .aria_keyshortcuts("ArrowUp ArrowDown Home End PageUp PageDown Enter N E S")
             .key_context("Transcript")
             .relative()
             .flex_1()
             .min_h_0()
             .on_action(cx.listener(|this, _: &NameTranscriptLine, window, cx| {
-                if let Some(ix) = this.focused_transcript_row(window) {
+                if this.transcript_text_edit.is_none()
+                    && this.transcript_split_edit.is_none()
+                    && let Some(ix) = this.focused_transcript_row(window)
+                {
                     this.start_line_naming(ix, window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &EditTranscriptLine, window, cx| {
+                if this.transcript_text_edit.is_none()
+                    && this.transcript_split_edit.is_none()
+                    && let Some(ix) = this.focused_transcript_row(window)
+                {
+                    this.open_transcript_text_edit(ix, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SplitTranscriptLine, window, cx| {
+                if this.transcript_text_edit.is_none()
+                    && this.transcript_split_edit.is_none()
+                    && let Some(ix) = this.focused_transcript_row(window)
+                {
+                    this.open_transcript_split_edit(ix, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &PlayTranscriptLine, window, cx| {
-                if let Some(at) = this.focused_playback_position(window) {
+                if this.transcript_text_edit.is_none()
+                    && this.transcript_split_edit.is_none()
+                    && let Some(at) = this.focused_playback_position(window)
+                {
                     this.play_from(at, window, cx);
                 } else {
                     cx.propagate();

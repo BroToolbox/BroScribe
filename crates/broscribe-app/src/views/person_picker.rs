@@ -1597,6 +1597,7 @@ pub(crate) mod fixtures {
         });
         m.segments = (1..=3)
             .map(|n| Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: n,
                 track: "t0".into(),

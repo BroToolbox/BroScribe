@@ -335,6 +335,50 @@ pub(super) fn clear_sample_kept_checks(
     Ok(true)
 }
 
+pub(super) fn rename_sample_kept_checks(
+    tx: &mut WriteTx<'_>,
+    person: &PersonId,
+    renames: &[(String, String)],
+) -> Result<bool> {
+    if renames.is_empty() {
+        return Ok(false);
+    }
+    let lib = tx.library().clone();
+    let Some(mut kept) = read_kept_or_warn(&lib, person) else {
+        return Ok(false);
+    };
+    let mut updated = Vec::new();
+    for (old_id, new_id) in renames {
+        if old_id == new_id {
+            continue;
+        }
+        let keys: Vec<String> = kept
+            .keys()
+            .filter(|k| parse_sample_key(k).is_some_and(|(sid, _)| sid == old_id))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some((_, model)) = parse_sample_key(&key) {
+                let new_key = sample_key(new_id, model);
+                if let Some(val) = kept.remove(&key) {
+                    updated.push((new_key, val));
+                }
+            }
+        }
+    }
+    if updated.is_empty() {
+        return Ok(false);
+    }
+    for (k, v) in updated {
+        kept.insert(k, v);
+    }
+    if let Some(edit) = &mut tx.review_edit {
+        edit.person(&lib, person)?;
+    }
+    write_kept(tx, person, &kept)?;
+    Ok(true)
+}
+
 fn parse_sample_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(SAMPLE_KEY_PREFIX)?;
     rest.split_once('/')

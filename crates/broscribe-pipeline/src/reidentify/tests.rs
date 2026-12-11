@@ -137,6 +137,7 @@ impl Lab {
             .map(|s| {
                 let n = s.id.number();
                 Segment {
+                    original_text: None,
                     speech_overlap: Vec::new(),
                     id: n,
                     track: s.track.clone(),
@@ -181,6 +182,7 @@ impl Lab {
             s.centroid = Some(Centroid::new(&self.model, v, 1));
             t.speakers.push(s);
             t.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id: n,
                 track: "t0".into(),

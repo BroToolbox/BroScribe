@@ -146,6 +146,7 @@ fn recorded_meeting(lib: &Library) -> Meeting {
         },
     ];
     m.segments = vec![Segment {
+        original_text: None,
         speech_overlap: Vec::new(),
         id: 0,
         track: secret("mic-track"),

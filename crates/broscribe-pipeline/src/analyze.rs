@@ -268,6 +268,7 @@ fn push_segment(
         Attribution::Overlap => (None, overlap_in(overlap, start, end).collect()),
     };
     segments.push(Segment {
+        original_text: None,
         speech_overlap,
         id,
         track: TRACK_ID.to_owned(),
@@ -652,9 +653,9 @@ pub(crate) fn build_speakers(
 }
 
 /// A stored meeting's turns, one per run of consecutive segments of the same
-/// speaker on each track (time-ordered; unassigned segments break that track's run).
-/// Used where diarization must not run again (re-embedding, confirmation
-/// samples, the embedding-only pass).
+/// speaker on each track (time-ordered; unassigned or overlapping segments
+/// break that track's run). Used where diarization must not run again
+/// (re-embedding, confirmation samples, the embedding-only pass).
 pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     let mut segs: Vec<&Segment> = meeting.segments.iter().collect();
     segs.sort_by(|a, b| {
@@ -667,6 +668,11 @@ pub fn segment_runs(meeting: &Meeting) -> Vec<Turn> {
     let mut prev: Option<SpeakerId> = None;
     let mut prev_track: Option<&str> = None;
     for s in segs {
+        if !s.speech_overlap.is_empty() {
+            prev = None;
+            prev_track = Some(s.track.as_str());
+            continue;
+        }
         match (s.speaker, out.last_mut()) {
             (Some(sp), Some(last)) if prev == Some(sp) && prev_track == Some(s.track.as_str()) => {
                 last.end = last.end.max(s.end)
@@ -1041,6 +1047,7 @@ mod multitrack_turn_tests {
             (3, "system", 2, 1.2, 1.5),
         ] {
             meeting.segments.push(Segment {
+                original_text: None,
                 speech_overlap: Vec::new(),
                 id,
                 track: track.into(),
@@ -1054,6 +1061,55 @@ mod multitrack_turn_tests {
         assert_eq!(
             stored_clean_turns(&meeting, SpeakerId::new(1).unwrap()),
             vec![(0.0, 1.6)]
+        );
+    }
+
+    #[test]
+    fn overlapping_segments_are_excluded_and_break_stored_clean_turns() {
+        let mut meeting = Meeting::new(
+            broscribe_core::MeetingId::parse("m-000002").unwrap(),
+            broscribe_core::schema::Source::Recording,
+            broscribe_core::schema::now(),
+        );
+        let s1 = SpeakerId::new(1).unwrap();
+        meeting.segments = vec![
+            Segment {
+                id: 0,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 0.0,
+                end: 2.0,
+                text: "Clean first.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+            Segment {
+                id: 1,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 2.0,
+                end: 4.0,
+                text: "Overlapping middle.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: vec![[2.5, 3.5]],
+            },
+            Segment {
+                id: 2,
+                track: "t0".into(),
+                speaker: Some(s1),
+                start: 4.0,
+                end: 6.0,
+                text: "Clean second.".into(),
+                original_text: None,
+                words: Vec::new(),
+                speech_overlap: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            stored_clean_turns(&meeting, s1),
+            vec![(0.0, 2.0), (4.0, 6.0)]
         );
     }
 }
