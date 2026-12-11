@@ -6,7 +6,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use broscribe_core::config::{RELEASE_FEED, UpdateSettings};
+use broscribe_core::config::{NIGHTLY_RELEASE_FEED, RELEASE_FEED, UpdateSettings};
 use broscribe_platform::update::{
     FakeFault, FakeUpdatePlatform, PayloadIdentity, SignerIdentity, SigningFacility, UpdatePlatform,
 };
@@ -659,6 +659,50 @@ fn an_unsigned_latest_github_release_has_no_verified_update() {
         }
     );
     assert_eq!(world.transport.requests(), [RELEASE_FEED]);
+}
+
+#[test]
+fn nightly_channel_uses_nightly_feed_handles_404_and_offers_higher_build_on_same_version() {
+    let world = World::new();
+    let mut settings = UpdateSettings {
+        channel: "nightly".into(),
+        ..UpdateSettings::default()
+    };
+    let mut updater =
+        Updater::open(&world.state, &settings, &world.platform, &world.transport).unwrap();
+    assert_eq!(
+        updater.check(world.now, &Cancel::new()).unwrap(),
+        CheckOutcome::NoVerifiedUpdate {
+            installed: world.installed()
+        }
+    );
+    assert_eq!(world.transport.requests(), [NIGHTLY_RELEASE_FEED]);
+    drop(updater);
+
+    // Serving a signed nightly manifest with the same MAJOR.MINOR.PATCH and a higher build offers an update.
+    settings.trusted_keys = world.settings.trusted_keys.clone();
+    let (bytes, count, installed) = zip_bytes(&payload(&identity("1.0.0", 11), SIGNER));
+    let mut nightly_manifest = manifest(
+        world.now,
+        "1.0.0",
+        11,
+        artifact_for(&bytes, count, installed),
+    );
+    nightly_manifest["channel"] = json!("nightly");
+    world.transport.serve(
+        NIGHTLY_RELEASE_FEED,
+        envelope(&world.key, &nightly_manifest),
+    );
+    let mut updater =
+        Updater::open(&world.state, &settings, &world.platform, &world.transport).unwrap();
+    match updater.check(world.now, &Cancel::new()).unwrap() {
+        CheckOutcome::Available(offer) => {
+            assert_eq!(offer.manifest.channel, "nightly");
+            assert_eq!(offer.manifest.version, "1.0.0");
+            assert_eq!(offer.manifest.build, 11);
+        }
+        other => panic!("expected nightly update offer, got {other:?}"),
+    }
 }
 
 #[test]

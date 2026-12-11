@@ -1,0 +1,282 @@
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: SemVer bump strategy (auto derives from commits since the latest v* tag)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Optional explicit version override (MAJOR.MINOR.PATCH; overrides bump)
+        type: string
+        default: ''
+      dry_run:
+        description: Preview version and changelog in the job summary without opening a PR
+        type: boolean
+        default: false
+      overwrite_existing_branch:
+        description: Reset an existing release/vX.Y.Z branch from main and update its PR
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan release version and changelog
+    if: github.repository == 'BroToolbox/BroScribe' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      branch: ${{ steps.plan.outputs.branch }}
+      release_date: ${{ steps.plan.outputs.release_date }}
+    steps:
+      - name: Check out main with release tag history
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --tags origin main; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach "${GITHUB_SHA}"
+          git log -1 --format='checked out %H'
+
+      - name: Compute release plan and preview changelog
+        id: plan
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          args=(
+            plan
+            --bump "$INPUT_BUMP"
+            --github-output "$GITHUB_OUTPUT"
+            --markdown-summary "$RUNNER_TEMP/release-plan.md"
+          )
+          if [[ -n "$INPUT_VERSION" ]]; then
+            args+=(--version "$INPUT_VERSION")
+          fi
+          python3 scripts/prepare-release.py "${args[@]}"
+          cat "$RUNNER_TEMP/release-plan.md" >> "$GITHUB_STEP_SUMMARY"
+
+  open_pr:
+    name: Open release pull request
+    needs: plan
+    if: github.repository == 'BroToolbox/BroScribe' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-automation
+    permissions:
+      contents: read
+    env:
+      INPUT_BUMP: ${{ inputs.bump }}
+      INPUT_VERSION: ${{ inputs.version }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RELEASE_BRANCH: ${{ needs.plan.outputs.branch }}
+      RELEASE_DATE: ${{ needs.plan.outputs.release_date }}
+      OVERWRITE_EXISTING: ${{ inputs.overwrite_existing_branch }}
+    steps:
+      - name: Check out main with release tag history
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --tags origin main; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach "${GITHUB_SHA}"
+          git log -1 --format='checked out %H'
+
+      - name: Update Cargo.toml, Cargo.lock and CHANGELOG.md
+        run: |
+          set -euo pipefail
+          args=(
+            apply
+            --bump "$INPUT_BUMP"
+            --date "$RELEASE_DATE"
+            --pr-body-out "$RUNNER_TEMP/pr-body.md"
+            --json
+          )
+          if [[ -n "$INPUT_VERSION" ]]; then
+            args+=(--version "$INPUT_VERSION")
+          fi
+          applied_version="$(python3 scripts/prepare-release.py "${args[@]}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
+          if [[ "$applied_version" != "$RELEASE_VERSION" ]]; then
+            echo "Applied version ${applied_version} disagrees with planned version ${RELEASE_VERSION}." >&2
+            exit 1
+          fi
+          changed="$(git status --porcelain | awk '{print $2}' | LC_ALL=C sort)"
+          expected="$(printf 'CHANGELOG.md\nCargo.lock\nCargo.toml')"
+          if [[ "$changed" != "$expected" ]]; then
+            echo "Unexpected modified files:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+          python3 scripts/check-repo-hygiene.py
+          python3 scripts/check-publish-age.py Cargo.lock
+
+      - name: Push release branch and open pull request
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          RELEASE_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/broscribe-release-auth.XXXXXX")"
+          token_file="$work/token"
+          identity_file="$work/identity"
+          token_kind="pat"
+          cleaned=0
+          cleanup() {
+            if [[ "$cleaned" -eq 1 ]]; then
+              return
+            fi
+            cleaned=1
+            if [[ -f "$token_file" && "$token_kind" == "app" ]]; then
+              python3 scripts/release-auth.py revoke --token-file "$token_file" --kind "$token_kind" || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT INT TERM
+
+          token_kind="$(python3 scripts/release-auth.py mint \
+            --token-file "$token_file" \
+            --identity-file "$identity_file" \
+            --permissions "contents:write,pull_requests:write")"
+          unset RELEASE_APP_ID RELEASE_APP_PRIVATE_KEY RELEASE_AUTOMATION_TOKEN
+
+          GH_TOKEN="$(cat "$token_file")"
+          echo "::add-mask::${GH_TOKEN}"
+          export GH_TOKEN
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+
+          git_name="$(sed -n '1p' "$identity_file")"
+          git_email="$(sed -n '2p' "$identity_file")"
+
+          # Check if the release branch already exists on origin to avoid wiping manual edits.
+          remote_head=""
+          for attempt in 1 2 3; do
+            if remote_head="$(GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git ls-remote --heads origin "refs/heads/${RELEASE_BRANCH}")"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          if [[ -n "$remote_head" && "$OVERWRITE_EXISTING" != "true" ]]; then
+            echo "Branch ${RELEASE_BRANCH} already exists on origin. Re-run with overwrite_existing_branch=true to regenerate it from main, or edit the open PR directly." >&2
+            exit 1
+          fi
+
+          git checkout --quiet -B "$RELEASE_BRANCH"
+          git config user.name "$git_name"
+          git config user.email "$git_email"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit --quiet -m "release: prepare BroScribe ${RELEASE_VERSION}"
+
+          push_flags=()
+          if [[ -n "$remote_head" ]]; then
+            remote_sha="${remote_head%%[[:space:]]*}"
+            push_flags=("--force-with-lease=refs/heads/${RELEASE_BRANCH}:${remote_sha}")
+          fi
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git push --quiet "${push_flags[@]}" origin "HEAD:refs/heads/${RELEASE_BRANCH}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
+          title="release: prepare BroScribe ${RELEASE_VERSION}"
+          existing_pr=""
+          for attempt in 1 2 3; do
+            if existing_pr="$(gh pr list --state open --base main --head "$RELEASE_BRANCH" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty')"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
+          pr_url=""
+          if [[ -n "$existing_pr" ]]; then
+            for attempt in 1 2 3; do
+              if gh pr edit "$existing_pr" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md" \
+                && pr_url="$(gh pr view "$existing_pr" --json url --jq .url)"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            echo "Updated existing release PR: ${pr_url}"
+            printf '### Release PR updated\n\n- %s\n' "$pr_url" >> "$GITHUB_STEP_SUMMARY"
+          else
+            for attempt in 1 2 3; do
+              if pr_url="$(gh pr create --base main --head "$RELEASE_BRANCH" --title "$title" --body-file "$RUNNER_TEMP/pr-body.md")"; then
+                break
+              fi
+              existing_pr="$(gh pr list --state open --base main --head "$RELEASE_BRANCH" --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].number // empty' || true)"
+              if [[ -n "$existing_pr" ]]; then
+                pr_url="$(gh pr view "$existing_pr" --json url --jq .url)"
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            echo "Opened release PR: ${pr_url}"
+            printf '### Release PR opened\n\n- %s\n' "$pr_url" >> "$GITHUB_STEP_SUMMARY"
+          fi

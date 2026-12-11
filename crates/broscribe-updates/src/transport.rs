@@ -655,8 +655,17 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn status_error(url: &str, status: u16) -> broscribe_core::Error {
-    if status == 404 && url == broscribe_core::config::RELEASE_FEED {
-        return broscribe_core::Error::NotFound("the latest release has no update envelope".into());
+    if status == 404 {
+        if url == broscribe_core::config::RELEASE_FEED {
+            return broscribe_core::Error::NotFound(
+                "the latest release has no update envelope".into(),
+            );
+        }
+        if url == broscribe_core::config::NIGHTLY_RELEASE_FEED {
+            return broscribe_core::Error::NotFound(
+                "the nightly pre-release has no update envelope".into(),
+            );
+        }
     }
     fail(
         codes::TRANSFER_FAILED,

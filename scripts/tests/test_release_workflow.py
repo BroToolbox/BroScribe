@@ -38,6 +38,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["draft"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["publish_nightly"])
         self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
         self.assertNotIn("private-signer-linux-x86_64", self.workflow)
         self.assertIn("name: release-symbols-${{ matrix.platform }}", self.jobs["build"])
@@ -53,7 +54,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("permissions: {}", self.header)
         self.assertIn("tags: ['v*']", self.header)
         self.assertIn("workflow_dispatch:", self.header)
-        self.assertEqual(["draft"], [name for name, body in self.jobs.items() if "contents: write" in body])
+        self.assertEqual(["draft", "publish_nightly"], [name for name, body in self.jobs.items() if "contents: write" in body])
         self.assertIn("contents: read", self.jobs["preflight"])
         self.assertIn("contents: read", self.jobs["build"])
         self.assertIn("contents: read", self.jobs["verify"])
@@ -70,6 +71,39 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn("secrets.", self.jobs["verify"])
         self.assertNotIn("secrets.UPDATE_SIGNING_KEY", self.jobs["build"])
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", self.jobs["draft"]), ["UPDATE_SIGNING_KEY"])
+
+        nightly = self.jobs["publish_nightly"]
+        self.assertIn(
+            "if: github.event_name == 'workflow_dispatch' && inputs.channel == 'nightly' && "
+            "github.repository == 'BroToolbox/BroScribe' && "
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            nightly,
+        )
+        self.assertIn("needs: [preflight, build, verify]", nightly)
+        self.assertIn("environment: update-signing", nightly)
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", nightly), ["UPDATE_SIGNING_KEY"])
+        self.assertIn("--channel nightly", nightly)
+        self.assertIn("--prerelease", nightly)
+        self.assertIn("Refusing to publish nightly without a notarized macOS package", nightly)
+        self.assertIn("UPDATE_SIGNING_KEY is required to publish the nightly pre-release.", nightly)
+        self.assertIn("Refusing to move nightly backwards", nightly)
+        self.assertIn("Refusing stale nightly publish:", nightly)
+        self.assertIn("Refusing to modify a draft release tagged nightly", nightly)
+        self.assertIn("Refusing to modify a non-prerelease release tagged nightly.", nightly)
+        # Validate release state before moving the rolling nightly tag or mutating assets.
+        self.assertLess(
+            nightly.index("lookup_nightly_release \"$existing_json\" \"$existing_err\""),
+            nightly.index("push_nightly_tag"),
+        )
+        # Upload package assets before replacing broscribe-update.json and deleting stale assets.
+        self.assertLess(
+            nightly.index('gh release upload nightly "${package_assets[@]}" --clobber'),
+            nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
+        )
+        self.assertLess(
+            nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
+            nightly.index('gh release delete-asset nightly "$stale" --yes'),
+        )
 
     def test_draft_signs_and_verifies_only_after_all_packaged_builds(self):
         draft = self.jobs["draft"]

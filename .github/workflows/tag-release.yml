@@ -1,0 +1,218 @@
+name: Tag release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - CHANGELOG.md
+  workflow_dispatch:
+    inputs:
+      allow_non_bump:
+        description: Allow tagging HEAD even when it did not itself bump Cargo.toml (e.g. re-tagging a fix commit after deleting an unpublished tag)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: tag-release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Check if main is an untagged release commit
+    if: github.repository == 'BroToolbox/BroScribe' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      should_tag: ${{ steps.check.outputs.should_tag }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+      - name: Check out the exact main commit and its parent
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=2 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: Verify release readiness against remote tags and GitHub Releases
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ALLOW_NON_BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_non_bump }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          tags_file="$RUNNER_TEMP/remote-tags.txt"
+          releases_json="$RUNNER_TEMP/existing-releases.json"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git ls-remote --tags origin > "$tags_file"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          for attempt in 1 2 3; do
+            if gh api --paginate --slurp "repos/$GH_REPO/releases" > "$releases_json"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 3))
+          done
+          check_args=(
+            check-tag
+            --tags-file "$tags_file"
+            --releases-json "$releases_json"
+            --github-output "$GITHUB_OUTPUT"
+            --fail-on-invalid-bump
+          )
+          if [[ "$ALLOW_NON_BUMP" != "true" ]]; then
+            check_args+=(--require-bump-from-parent)
+          fi
+          python3 scripts/prepare-release.py "${check_args[@]}" | tee "$RUNNER_TEMP/check-tag.txt"
+          printf '### Tag readiness\n\n`%s`\n' "$(cat "$RUNNER_TEMP/check-tag.txt")" >> "$GITHUB_STEP_SUMMARY"
+
+  tag:
+    name: Create and push release tag
+    needs: check
+    if: github.repository == 'BroToolbox/BroScribe' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.check.outputs.should_tag == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release-automation
+    permissions:
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.check.outputs.version }}
+      RELEASE_TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Check out the exact main commit
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$CHECKOUT_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+          git init --quiet .
+          git config core.autocrlf false
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git fetch --quiet --no-tags --depth=1 origin "${GITHUB_SHA}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format='checked out %H'
+
+      - name: Create annotated tag and push to trigger release workflow
+        env:
+          RELEASE_APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          RELEASE_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/broscribe-release-auth.XXXXXX")"
+          token_file="$work/token"
+          identity_file="$work/identity"
+          token_kind="pat"
+          cleaned=0
+          cleanup() {
+            if [[ "$cleaned" -eq 1 ]]; then
+              return
+            fi
+            cleaned=1
+            if [[ -f "$token_file" && "$token_kind" == "app" ]]; then
+              python3 scripts/release-auth.py revoke --token-file "$token_file" --kind "$token_kind" || true
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT INT TERM
+
+          token_kind="$(python3 scripts/release-auth.py mint \
+            --token-file "$token_file" \
+            --identity-file "$identity_file" \
+            --permissions "contents:write")"
+          unset RELEASE_APP_ID RELEASE_APP_PRIVATE_KEY RELEASE_AUTOMATION_TOKEN
+
+          PUSH_TOKEN="$(cat "$token_file")"
+          echo "::add-mask::${PUSH_TOKEN}"
+          auth="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${auth}"
+
+          git_name="$(sed -n '1p' "$identity_file")"
+          git_email="$(sed -n '2p' "$identity_file")"
+
+          # Race-safe re-check immediately before creating and pushing the tag.
+          existing=""
+          for attempt in 1 2 3; do
+            if existing="$(GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          if [[ -n "$existing" ]]; then
+            echo "Tag ${RELEASE_TAG} already exists on origin; skipping."
+            exit 0
+          fi
+
+          git config user.name "$git_name"
+          git config user.email "$git_email"
+          git tag -a "$RELEASE_TAG" -m "BroScribe ${RELEASE_VERSION}" "${GITHUB_SHA}"
+
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+              git push --quiet origin "refs/tags/${RELEASE_TAG}"; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+
+          printf '### Release tag created\n\n- Tag: `%s` at `%s`\n- Triggered `.github/workflows/release.yml`\n' \
+            "$RELEASE_TAG" "${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"

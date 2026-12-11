@@ -29,12 +29,12 @@ Subcommands (all offline; none reads credentials):
       reported by scripts/package-macos-dmg.sh in FILE). The ZIP fields are
       unchanged and the DMG never enters an update manifest.
 
-  assets --tag vMAJOR.MINOR.PATCH [--envelope] FILE ...
+  assets --tag vMAJOR.MINOR.PATCH|nightly [--version MAJOR.MINOR.PATCH] [--envelope] FILE ...
       Check that FILEs (packages/<label…>/<name>, plus broscribe-update.json
       with --envelope) are exactly one release's assets: three files for each
       of the four packages, and the DMG and its .sha256 for a notarized macOS
       package (none for an ad-hoc preview). 12 or 14 assets, 13 or 15 with
-      the envelope.
+      the envelope. `--tag nightly` requires `--version`.
 
   manifest --artifact ZIP --provenance FILE --url URL --channel C
            --expires-days N --out FILE
@@ -42,9 +42,12 @@ Subcommands (all offline; none reads credentials):
       notarized, stapled artifact whose provenance it re-checks: size,
       SHA-256, updater archive layout, entry count and installed size.
 
-  manifest --packages DIR --tag vMAJOR.MINOR.PATCH [--expires-days N] --out FILE
-      Write one stable manifest for the four verified GitHub release packages.
-      Ad-hoc macOS previews are omitted. Expiry defaults to 90 days.
+  manifest --packages DIR --tag vMAJOR.MINOR.PATCH|nightly
+           [--channel stable|nightly] [--expected-version MAJOR.MINOR.PATCH]
+           [--expires-days N] --out FILE
+      Write one combined manifest for the four verified GitHub release packages.
+      Ad-hoc macOS previews are omitted. `--channel nightly` requires `--tag
+      nightly` and `--expected-version`. Expiry defaults to 90 days.
 
   envelope --manifest FILE --signed FILE --trusted-key HEX [...] --out FILE
       Check the output of `broscribe --json update sign-manifest` (which
@@ -442,7 +445,24 @@ DESKTOP_TARGETS = {
 ENVELOPE_ASSET = "broscribe-update.json"
 
 
-def release_layout(tag: str, assets: list[str], envelope: bool | None = None) -> dict[str, tuple[str, ...]]:
+def _resolve_release_version(tag: str, channel: str, version: str | None) -> str:
+    if channel == "stable":
+        if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
+            raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
+        if version is not None and version != tag[1:]:
+            raise MetadataError(f"expected version {version} disagrees with release tag {tag}")
+        return tag[1:]
+    if channel == "nightly":
+        if tag != "nightly":
+            raise MetadataError("nightly packages require --tag nightly")
+        if version is None or not RELEASE_VERSION.fullmatch(version):
+            raise MetadataError("nightly packages require --expected-version MAJOR.MINOR.PATCH")
+        return version
+    raise MetadataError("--packages supports only the stable and nightly channels")
+
+
+def release_layout(tag: str, assets: list[str], envelope: bool | None = None, *,
+                   version: str | None = None) -> dict[str, tuple[str, ...]]:
     """The packages of one release from its flat asset names: {package folder:
     asset names}. Each of the four packages must have its archive, `.sha256`
     and `.provenance.json` (a missing one is refused); a notarized macOS package (`macos-arm64`) also has
@@ -450,8 +470,16 @@ def release_layout(tag: str, assets: list[str], envelope: bool | None = None) ->
     (`macos-arm64-adhoc`) never a disk image. All share one build, and nothing
     else is allowed except `broscribe-update.json` (required when `envelope`
     is True, refused when False, optional when None)."""
-    if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
-        raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
+    if tag == "nightly":
+        if version is None or not RELEASE_VERSION.fullmatch(version):
+            raise MetadataError("a nightly release requires --version MAJOR.MINOR.PATCH")
+        release_ver = version
+    else:
+        if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
+            raise MetadataError("expected a vMAJOR.MINOR.PATCH release")
+        if version is not None and version != tag[1:]:
+            raise MetadataError(f"version {version} disagrees with release tag {tag}")
+        release_ver = tag[1:]
     if len(set(assets)) != len(assets):
         raise MetadataError("release contains duplicate asset names")
     names = set(assets)
@@ -459,7 +487,7 @@ def release_layout(tag: str, assets: list[str], envelope: bool | None = None) ->
         raise MetadataError(f"the release has no {ENVELOPE_ASSET}")
     if envelope is False and ENVELOPE_ASSET in names:
         raise MetadataError(f"unexpected {ENVELOPE_ASSET} in an unsigned release")
-    prefix = f"BroScribe-{tag[1:]}-"
+    prefix = f"BroScribe-{release_ver}-"
     packages, builds = {}, set()
     for label, (_, archive) in {"macos-arm64": ("aarch64-apple-darwin", "zip"), **DESKTOP_TARGETS}.items():
         candidates = []
@@ -500,13 +528,13 @@ def release_layout(tag: str, assets: list[str], envelope: bool | None = None) ->
     return packages
 
 
-def check_draft_assets(tag: str, files: list[Path], envelope: bool) -> list[str]:
+def check_draft_assets(tag: str, files: list[Path], envelope: bool, *, version: str | None = None) -> list[str]:
     """The draft job's gate: `files` are packages/<artifact folder>/<asset>
     (and broscribe-update.json when `envelope`) and form exactly one release
     (release_layout). Each asset sits in its own package's folder, and the
     macOS folder's signing status agrees with its assets. Returns the names."""
     names = [path.name for path in files]
-    layout = release_layout(tag, names, envelope)
+    layout = release_layout(tag, names, envelope, version=version)
     folders = {}
     for path in files:
         if path.name == ENVELOPE_ASSET:
@@ -534,10 +562,11 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                       allow_legacy_layout: bool = False, release_notes: str | None = None,
                       expected_commit: str | None = None,
                       expected_build: int | None = None,
-                      expected_cargo_lock_sha256: str | None = None) -> dict:
-    """Build the stable feed from the four separately verified CI packages."""
-    if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
-        raise MetadataError("the GitHub release tag must be vMAJOR.MINOR.PATCH")
+                      expected_cargo_lock_sha256: str | None = None,
+                      channel: str = "stable",
+                      expected_version: str | None = None) -> dict:
+    """Build the release feed from the four separately verified CI packages."""
+    release_ver = _resolve_release_version(tag, channel, expected_version)
     artifacts, records = [], []
     for label in ("macos-arm64", *DESKTOP_TARGETS):
         folders = [path for path in packages.iterdir()
@@ -555,14 +584,14 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
                                                + ".provenance.json").read_bytes())
         build = record.get("build")
         if (record.get("schema"), record.get("product"), record.get("version"), record.get("target")) != (
-                1, "BroScribe", tag[1:], target) or type(build) is not int or build <= 0:
+                1, "BroScribe", release_ver, target) or type(build) is not int or build <= 0:
             raise MetadataError(f"{artifact.name} provenance disagrees with the release identity")
         git = record.get("git", {})
         if git.get("dirty") is not False or not is_hex(git.get("commit"), 40):
             raise MetadataError(f"{artifact.name} does not identify a clean release commit")
         records.append(record)
         adhoc = mac and folder.name == "macos-arm64-adhoc"
-        expected = f"BroScribe-{tag[1:]}-{build}-{label}" + ("-adhoc" if adhoc else "") + f".{archive}"
+        expected = f"BroScribe-{release_ver}-{build}-{label}" + ("-adhoc" if adhoc else "") + f".{archive}"
         if artifact.name != expected:
             raise MetadataError(f"expected release asset {expected}")
         url = f"{RELEASE_ASSETS}/{tag}/{artifact.name}"
@@ -638,7 +667,7 @@ def combined_manifest(packages: Path, tag: str, now: datetime, expires_days: int
         raise MetadataError(f"verified packages are for build {first['build']}, expected {expected_build}")
     if expected_cargo_lock_sha256 is not None and first["cargo_lock_sha256"] != expected_cargo_lock_sha256:
         raise MetadataError("verified packages disagree with the checked-out Cargo.lock SHA-256")
-    return manifest_document(first, artifacts, "stable", expires_days, now, release_notes=release_notes)
+    return manifest_document(first, artifacts, channel, expires_days, now, release_notes=release_notes)
 
 
 def write_manifest(args) -> None:
@@ -650,14 +679,16 @@ def write_manifest(args) -> None:
         notes = getattr(args, "release_notes", None) or None
     expected_lock = sha256_file(args.expected_cargo_lock) if getattr(args, "expected_cargo_lock", None) else None
     if args.packages is not None:
-        if args.tag is None or args.provenance is not None or args.url is not None or args.channel != "stable":
-            raise MetadataError("--packages requires --tag and the stable channel")
+        if args.tag is None or args.provenance is not None or args.url is not None or args.channel not in ("stable", "nightly"):
+            raise MetadataError("--packages requires --tag and the stable or nightly channel")
         manifest = combined_manifest(
             args.packages, args.tag, now, args.expires_days,
             release_notes=notes,
             expected_commit=getattr(args, "expected_commit", None),
             expected_build=getattr(args, "expected_build", None),
             expected_cargo_lock_sha256=expected_lock,
+            channel=args.channel,
+            expected_version=getattr(args, "expected_version", None),
         )
     else:
         if args.provenance is None or args.url is None or args.tag is not None:
@@ -755,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
 
     assets = sub.add_parser("assets")
     assets.add_argument("--tag", required=True)
+    assets.add_argument("--version")
     assets.add_argument("--envelope", action="store_true")
     assets.add_argument("files", type=Path, nargs="+")
 
@@ -770,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     notes_group = manifest.add_mutually_exclusive_group()
     notes_group.add_argument("--release-notes")
     notes_group.add_argument("--release-notes-file", type=Path)
+    manifest.add_argument("--expected-version")
     manifest.add_argument("--expected-commit")
     manifest.add_argument("--expected-build", type=int)
     manifest.add_argument("--expected-cargo-lock", type=Path)
@@ -798,7 +831,7 @@ def main(argv: list[str] | None = None) -> int:
             args.dist_dir = args.dist_dir or args.artifact.parent
             write_provenance(args)
         elif args.command == "assets":
-            names = check_draft_assets(args.tag, args.files, args.envelope)
+            names = check_draft_assets(args.tag, args.files, args.envelope, version=args.version)
             print(f"{len(names)} release assets: " + ", ".join(sorted(names)))
         elif args.command == "manifest":
             write_manifest(args)

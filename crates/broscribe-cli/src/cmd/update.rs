@@ -69,7 +69,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cli::{AdmissionCmd, ReleaseKeyCmd, UpdateCmd, UpdateSettingsCmd};
+use crate::cli::{AdmissionCmd, ReleaseKeyCmd, UpdateChannelArg, UpdateCmd, UpdateSettingsCmd};
 use crate::{Ctx, LibrarySource};
 
 /// Error code: the agent did not prove it is a new process running the
@@ -164,8 +164,9 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: UpdateCmd) -> Result<()> {
             UpdateSettingsCmd::Set {
                 spec_stdin: _,
                 enabled,
+                channel,
                 expect_revision,
-            } => settings_set(ctx, enabled, expect_revision),
+            } => settings_set(ctx, enabled, channel, expect_revision),
         },
         UpdateCmd::ReleaseKey { action } => match action {
             ReleaseKeyCmd::Generate {
@@ -2220,7 +2221,7 @@ fn settings_value(config: &Config, platform: &dyn UpdatePlatform) -> Value {
         "revision": config.revision(),
         "updates": {
             "enabled": settings.enabled,
-            "feed_url": (feed == broscribe_core::config::RELEASE_FEED).then_some(feed),
+            "feed_url": broscribe_core::config::is_built_in_feed(feed).then_some(feed),
             "channel": settings.channel,
             "trusted_keys": settings.trusted_keys,
             "signer": settings.signer,
@@ -2272,18 +2273,39 @@ fn read_settings(ctx: &Ctx<'_>) -> Result<UpdateSettings> {
 fn settings_set(
     ctx: &mut Ctx<'_>,
     enabled: Option<bool>,
+    channel: Option<UpdateChannelArg>,
     expect_revision: Option<u64>,
 ) -> Result<()> {
-    let spec = enabled.is_none().then(|| read_settings(ctx)).transpose()?;
+    let spec = (enabled.is_none() && channel.is_none())
+        .then(|| read_settings(ctx))
+        .transpose()?;
     let data_dir = ctx.data_dir().to_path_buf();
     let deps = ctx.deps;
     let current = ctx.config()?.updates;
-    let settings = match enabled {
-        Some(enabled) => UpdateSettings {
-            enabled,
-            ..current.clone()
-        },
-        None => spec.expect("clap requires an update settings change"),
+    let settings = match (enabled, channel) {
+        (None, None) => spec.expect("clap requires an update settings change"),
+        (enabled, channel) => {
+            let mut next = current.clone();
+            if let Some(enabled) = enabled {
+                next.enabled = enabled;
+            }
+            if let Some(channel) = channel {
+                if current
+                    .feed_url
+                    .as_deref()
+                    .is_some_and(|url| !broscribe_core::config::is_built_in_feed(url))
+                {
+                    return Err(Error::InvalidInput(
+                        "cannot change the built-in update channel while a custom feed_url is \
+                         configured; replace [updates] with `--spec-stdin` instead"
+                            .into(),
+                    ));
+                }
+                next.feed_url = None;
+                next.channel = channel.as_str().to_owned();
+            }
+            next
+        }
     };
     validate(&settings)?;
     let state = if current.enabled && current != settings {
