@@ -4331,8 +4331,8 @@ impl MeetingView {
                 view.busy = None;
                 let Some(notice) = finish(view, result, window, cx) else {
                     view.undo = previous_undo;
-                    view.voice_review_edit = previous_voice_review_edit;
                     if let Some((speaker, owned)) = previous_voice_review_owned {
+                        view.voice_review_edit = previous_voice_review_edit;
                         if owned {
                             view.voice_review_status.insert(speaker);
                         } else {

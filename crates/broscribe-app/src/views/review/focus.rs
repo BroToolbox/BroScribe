@@ -1468,7 +1468,10 @@ mod tests {
             app.update(visual, |state, cx| {
                 state.library_changed(&other_meeting, cx)
             });
-            view.update(visual, |view, cx| view.load_focus_references(cx));
+            view.update(visual, |view, cx| {
+                view.load_focus_references(cx);
+                assert!(view.naming.as_ref().unwrap().reference_load.is_some());
+            });
             let while_loading = visual.update(draw_and_read);
             assert!(
                 while_loading
