@@ -1440,7 +1440,16 @@ fn forget_person_anonymises() {
         source: schema::ReviewSource::Grouping,
         text: "Voice 1 and Voice 2 may be the same person.".into(),
     });
-    let (_tmp, lib) = setup(vec![(ana, rng.voices(0, 2, 0.03))], vec![m]);
+    let mut stale_only = meeting(MB, 11, vec![spk(1, None)]);
+    stale_only.review_notes.push(schema::ReviewNote {
+        source: schema::ReviewSource::SpeakerIdentity,
+        text: "Voice 1 sounds like Ana Example.".into(),
+    });
+    stale_only.review_notes.push(schema::ReviewNote {
+        source: schema::ReviewSource::Grouping,
+        text: "Voice 1 and Voice 2 may be the same person.".into(),
+    });
+    let (_tmp, lib) = setup(vec![(ana, rng.voices(0, 2, 0.03))], vec![m, stale_only]);
     assert!(md(&lib, MA).contains("Ana Example"));
     let hints = write_hints(&lib);
 
@@ -1457,6 +1466,12 @@ fn forget_person_anonymises() {
     assert!(m.participants[0].person_id.is_none());
     assert_eq!(m.review_notes.len(), 1);
     assert_eq!(m.review_notes[0].source, schema::ReviewSource::Grouping);
+    let stale_after = lib.load_meeting(&mid(MB)).unwrap();
+    assert_eq!(stale_after.review_notes.len(), 1);
+    assert_eq!(
+        stale_after.review_notes[0].source,
+        schema::ReviewSource::Grouping
+    );
     assert!(!md(&lib, MA).contains("Ana Example"));
 
     // The name-keyed hint entry (no person_id) is gone too.

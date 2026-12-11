@@ -4043,7 +4043,11 @@ fn plan_forget(
     for meeting_dir in lib.list_meeting_dirs()? {
         match lib.load_meeting_at(&meeting_dir) {
             Ok(m) => {
-                if meeting_references_person(&m, id) {
+                let has_legacy_identity_note = anonymise
+                    && m.review_notes
+                        .iter()
+                        .any(|note| note.source == schema::ReviewSource::SpeakerIdentity);
+                if meeting_references_person(&m, id) || has_legacy_identity_note {
                     lib.preflight_meeting_record_update(&meeting_dir, &m, &mut removal);
                 }
                 meetings.push(m);
@@ -4285,13 +4289,11 @@ fn forget_records(
                 crate::live_identity::refresh_review_notes(&mut meeting, &remaining_names);
             }
             guard_automatic_names(&mut meeting);
-            if meeting != before {
-                // Drop legacy pre-0.4 conflict notes from rewritten meetings so
-                // none keeps the forgotten person's name on disk.
-                meeting
-                    .review_notes
-                    .retain(|note| note.source != schema::ReviewSource::SpeakerIdentity);
-            }
+            // Drop all legacy pre-0.4 conflict notes so even a stale note whose
+            // conflict was resolved earlier cannot keep a forgotten name on disk.
+            meeting
+                .review_notes
+                .retain(|note| note.source != schema::ReviewSource::SpeakerIdentity);
         }
         out.speakers_changed += before
             .speakers
