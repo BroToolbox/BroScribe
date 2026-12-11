@@ -1417,7 +1417,9 @@ impl PeopleView {
                             .map(|clip| play_clip("occurrence", "Play meeting voice", clip)),
                     )
                     .children(
-                        clip_of(&decision.person_id, &kept.reference_sample)
+                        kept.reference_clip
+                            .clone()
+                            .or_else(|| clip_of(&decision.person_id, &kept.reference_sample))
                             .map(|clip| play_clip("reference", "Play comparison voice", clip)),
                     )
                     .child(
@@ -1512,11 +1514,15 @@ impl PeopleView {
                     .items_center()
                     .gap_2()
                     .children(
-                        clip_of(&kept.person_id, &kept.source)
+                        kept.source_clip
+                            .clone()
+                            .or_else(|| clip_of(&kept.person_id, &kept.source))
                             .map(|clip| play_clip("sample", "Play sample", clip)),
                     )
                     .children(
-                        clip_of(&kept.person_id, &kept.reference_sample)
+                        kept.reference_clip
+                            .clone()
+                            .or_else(|| clip_of(&kept.person_id, &kept.reference_sample))
                             .map(|clip| play_clip("reference", "Play comparison voice", clip)),
                     )
                     .child(

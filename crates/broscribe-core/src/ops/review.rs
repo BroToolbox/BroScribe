@@ -134,19 +134,21 @@ fn voice_lines(meeting: &Meeting, shown: SpeakerId, clean_only: bool) -> Vec<Sam
         .collect();
     // Competing speech: every other line, and the speech diarization saved
     // for other speakers, which can have no transcript line at all.
-    let others: Vec<(f64, f64)> = meeting
-        .segments
-        .iter()
-        .filter(|s| shown_of(s) != Some(shown))
-        .map(|s| (s.start, s.end))
-        .chain(
-            meeting
-                .speakers
-                .iter()
-                .filter(|s| effective_speaker(meeting, s.id) != shown)
-                .flat_map(|s| s.clean_speech.iter().map(|&[a, b]| (a, b))),
-        )
-        .collect();
+    let others = merged(
+        meeting
+            .segments
+            .iter()
+            .filter(|s| shown_of(s) != Some(shown))
+            .map(|s| (s.start, s.end))
+            .chain(
+                meeting
+                    .speakers
+                    .iter()
+                    .filter(|s| effective_speaker(meeting, s.id) != shown)
+                    .flat_map(|s| s.clean_speech.iter().map(|&[a, b]| (a, b))),
+            )
+            .collect(),
+    );
     let clear: Vec<&Segment> = own
         .iter()
         .copied()
@@ -180,24 +182,28 @@ fn capped(segment: &Segment) -> (f64, f64) {
     (segment.start, segment.end.min(segment.start + MAX_SAMPLE_S))
 }
 
-/// Seconds of `[a, b]` that `ranges` cover (their union).
-fn covered(ranges: &[(f64, f64)], a: f64, b: f64) -> f64 {
-    let mut cut: Vec<(f64, f64)> = ranges
-        .iter()
-        .map(|&(c, d)| (c.max(a), d.min(b)))
-        .filter(|(c, d)| d > c)
-        .collect();
-    cut.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut total = 0.0;
-    let mut end = a;
-    for (c, d) in cut {
-        let from = c.max(end);
-        if d > from {
-            total += d - from;
-            end = d;
+/// The union of the valid `ranges`, as disjoint intervals in order.
+fn merged(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    ranges.retain(|&(c, d)| c.is_finite() && d.is_finite() && d > c);
+    ranges.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut union: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+    for (c, d) in ranges {
+        match union.last_mut() {
+            Some(last) if c <= last.1 => last.1 = last.1.max(d),
+            _ => union.push((c, d)),
         }
     }
-    total
+    union
+}
+
+/// Seconds of `[a, b]` that `union` ([`merged`]) covers.
+fn covered(union: &[(f64, f64)], a: f64, b: f64) -> f64 {
+    let first = union.partition_point(|&(_, d)| d <= a);
+    union[first..]
+        .iter()
+        .take_while(|&&(c, _)| c < b)
+        .map(|&(c, d)| d.min(b) - c.max(a))
+        .sum()
 }
 
 // ---- "Can't tell" ----

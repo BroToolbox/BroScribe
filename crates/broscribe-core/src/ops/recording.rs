@@ -557,63 +557,74 @@ pub fn locate_clip(lib: &Library, cache_dir: &Path, source: &ClipSource) -> Resu
                 }
                 Err(e) => return Err(e),
             };
-            let Some(rec) = meeting.recording.as_ref() else {
-                return Ok(ClipFiles::Unavailable(
-                    "This meeting has no recording.".into(),
-                ));
-            };
-            if sha256.as_ref().is_some_and(|s| *s != rec.sha256) {
-                return Ok(ClipFiles::Unavailable(
-                    "The recording this sample came from is no longer in the meeting.".into(),
-                ));
-            }
-            match rec.state {
-                RecordingState::Available => {}
-                RecordingState::Deleted => {
-                    return Ok(ClipFiles::Unavailable("The recording was deleted.".into()));
-                }
-                RecordingState::Missing => {
-                    return Ok(ClipFiles::Unavailable(
-                        "The recording file is missing.".into(),
-                    ));
-                }
-            }
-            let addressed = match rec.sources.first() {
-                Some(source) => Some(source.path.clone()),
-                None => lib.meeting_audio_path(&meeting)?,
-            };
-            let Some(audio) = addressed else {
-                return Ok(ClipFiles::Unavailable(
-                    "This meeting has no recording.".into(),
-                ));
-            };
-            if (rec.sources.is_empty() && !audio.is_file())
-                || rec.sources.iter().any(|source| !source.path.is_file())
-            {
-                return Ok(ClipFiles::Unavailable(
-                    "The recording file is missing.".into(),
-                ));
-            }
-            let ready = ready_playback_cache(lib, cache_dir, meeting_id, &rec.sha256)
-                .ok()
-                .flatten();
-            let exists = ready.is_some();
-            let path = match ready {
-                Some(path) => path,
-                None => playback_cache_candidate(cache_dir, meeting.started_at, &rec.sha256, 1)?,
-            };
-            Ok(ClipFiles::Found {
-                audio,
-                mix_required: !rec.sources.is_empty(),
-                cache: Some(PlaybackCache {
-                    path,
-                    exists,
-                    meeting_id: meeting.id.clone(),
-                    sha256: rec.sha256.clone(),
-                }),
-            })
+            locate_meeting_clip(lib, cache_dir, &meeting, sha256.as_deref())
         }
     }
+}
+
+/// [`locate_clip`] for a meeting already loaded: its recording's files,
+/// when `sha256` (if given) is still its recording.
+fn locate_meeting_clip(
+    lib: &Library,
+    cache_dir: &Path,
+    meeting: &Meeting,
+    sha256: Option<&str>,
+) -> Result<ClipFiles> {
+    let Some(rec) = meeting.recording.as_ref() else {
+        return Ok(ClipFiles::Unavailable(
+            "This meeting has no recording.".into(),
+        ));
+    };
+    if sha256.is_some_and(|s| s != rec.sha256) {
+        return Ok(ClipFiles::Unavailable(
+            "The recording this sample came from is no longer in the meeting.".into(),
+        ));
+    }
+    match rec.state {
+        RecordingState::Available => {}
+        RecordingState::Deleted => {
+            return Ok(ClipFiles::Unavailable("The recording was deleted.".into()));
+        }
+        RecordingState::Missing => {
+            return Ok(ClipFiles::Unavailable(
+                "The recording file is missing.".into(),
+            ));
+        }
+    }
+    let addressed = match rec.sources.first() {
+        Some(source) => Some(source.path.clone()),
+        None => lib.meeting_audio_path(meeting)?,
+    };
+    let Some(audio) = addressed else {
+        return Ok(ClipFiles::Unavailable(
+            "This meeting has no recording.".into(),
+        ));
+    };
+    if (rec.sources.is_empty() && !audio.is_file())
+        || rec.sources.iter().any(|source| !source.path.is_file())
+    {
+        return Ok(ClipFiles::Unavailable(
+            "The recording file is missing.".into(),
+        ));
+    }
+    let ready = ready_playback_cache(lib, cache_dir, &meeting.id, &rec.sha256)
+        .ok()
+        .flatten();
+    let exists = ready.is_some();
+    let path = match ready {
+        Some(path) => path,
+        None => playback_cache_candidate(cache_dir, meeting.started_at, &rec.sha256, 1)?,
+    };
+    Ok(ClipFiles::Found {
+        audio,
+        mix_required: !rec.sources.is_empty(),
+        cache: Some(PlaybackCache {
+            path,
+            exists,
+            meeting_id: meeting.id.clone(),
+            sha256: rec.sha256.clone(),
+        }),
+    })
 }
 
 /// A stored sample with a valid clip for the merge preview, confirmed first.
@@ -634,36 +645,36 @@ pub fn reference_sample(
         .map(|print| print.source.clone())
 }
 
-/// Meetings [`reference_clip`] reads at most, newest first.
+/// Meetings [`reference_clip`] reads at most per lookup, newest first.
 const REFERENCE_MEETINGS: usize = 10;
 
 /// A currently available clip of the person's known voice, skipping
 /// `exclude_meetings`. In order:
 ///
 /// 1. their newest enrollment recording on disk (one person speaking);
-/// 2. else their best clean line in another meeting: of the newest 10
-///    meetings their confirmed voice samples come from, the first with an
+/// 2. else their best clean line in another meeting: of the 10 newest
+///    meetings the index lists with an available recording and a shown
+///    speaker confirmed as them, then (when none gives a clip, or the index
+///    is missing or behind) of the 10 newest others their confirmed voice
+///    samples come from (line corrections aside), the first with an
 ///    available recording where a shown speaker is still confirmed as them
 ///    yields the first of that speaker's
 ///    [`sample_clips`](super::sample_clips) from a transcript line with at
 ///    most 30 % overlap from other speech (any track, as playback mixes them);
 /// 3. else `None`.
 ///
-/// Capped to [`super::MAX_SAMPLE_S`]. Reads the library and audio paths on
-/// disk, so call on a background executor.
+/// Capped to [`super::MAX_SAMPLE_S`]. Reads the library, the index and
+/// audio paths on disk, so call on a background executor.
 pub fn reference_clip(
     lib: &Library,
     cache_dir: &Path,
     person: &PersonId,
     exclude_meetings: &[MeetingId],
 ) -> Option<Clip> {
-    let found = |clip: &Clip| {
-        matches!(
-            locate_clip(lib, cache_dir, &clip.source),
-            Ok(ClipFiles::Found { .. })
-        )
-    };
-    let prints = lib.load_voiceprints(person).ok()?;
+    // No retained sample still leaves the meetings the index knows.
+    let prints = lib
+        .load_voiceprints(person)
+        .unwrap_or_else(|_| schema::Voiceprints::empty(person.clone()));
     // Newest first by when each sample was saved: a profile merge appends
     // the other profile's older samples after the newer ones.
     let mut newest: Vec<&schema::Voiceprint> = prints.embeddings.iter().collect();
@@ -682,20 +693,43 @@ pub fn reference_clip(
         .filter(|print| print.source.kind == VoiceprintKind::Enrollment)
         .filter(outside)
         .filter_map(|print| clip_of(person, &print.source))
-        .find(found);
+        .find(|clip| {
+            matches!(
+                locate_clip(lib, cache_dir, &clip.source),
+                Ok(ClipFiles::Found { .. })
+            )
+        });
     if let Some(clip) = enrollment {
         return Some(Clip {
             end_s: clip.end_s.min(clip.start_s + super::MAX_SAMPLE_S),
             ..clip
         });
     }
+    // Meetings where someone confirmed this voice with the recording kept:
+    // retained samples are chosen by voice spread, not date, so with
+    // retention they can all point at deleted audio. Read-only and never
+    // migrated; a missing or older index falls through to the samples.
+    let indexed = crate::index::Index::open_unmigrated(lib.root())
+        .and_then(|index| {
+            index.confirmed_audio_meetings(person, exclude_meetings, REFERENCE_MEETINGS)
+        })
+        .unwrap_or_default();
+    if let Some(clip) = indexed
+        .iter()
+        .find_map(|id| meeting_reference(lib, cache_dir, person, id))
+    {
+        return Some(clip);
+    }
     // Meetings where someone confirmed this voice, newest sample first: an
-    // automatic name alone never makes a meeting a source.
+    // automatic name alone never makes a meeting a source, and a line
+    // correction names one line, not a speaker.
     let mut meetings: Vec<&MeetingId> = Vec::new();
     for print in &newest {
         if let Some(id) = print.source.meeting_id.as_ref().filter(|id| {
             print.strength == schema::Strength::Confirmed
+                && print.source.line.is_none()
                 && !exclude_meetings.contains(id)
+                && !indexed.contains(id)
                 && !meetings.contains(id)
         }) {
             meetings.push(id);
@@ -704,28 +738,41 @@ pub fn reference_clip(
     meetings
         .into_iter()
         .take(REFERENCE_MEETINGS)
-        .find_map(|id| {
-            let meeting = lib.load_meeting(id).ok()?;
-            let source = ClipSource::Meeting {
-                meeting_id: meeting.id.clone(),
-                sha256: Some(meeting.recording.as_ref()?.sha256.clone()),
-            };
-            let line = super::effective_speakers(&meeting)
-                .filter(|s| {
-                    s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(person)
-                })
-                .find_map(|s| {
-                    super::review::clean_sample_clips(&meeting, s.id)
-                        .into_iter()
-                        .next()
-                })?;
-            let clip = Clip {
-                source,
-                start_s: line.start,
-                end_s: line.end,
-            };
-            found(&clip).then_some(clip)
-        })
+        .find_map(|id| meeting_reference(lib, cache_dir, person, id))
+}
+
+/// The first clean line of a shown speaker confirmed as `person` in meeting
+/// `id`, when its recording is available (checked first, so a deleted
+/// recording costs no overlap work).
+fn meeting_reference(
+    lib: &Library,
+    cache_dir: &Path,
+    person: &PersonId,
+    id: &MeetingId,
+) -> Option<Clip> {
+    let meeting = lib.load_meeting(id).ok()?;
+    let sha256 = meeting.recording.as_ref()?.sha256.clone();
+    if !matches!(
+        locate_meeting_clip(lib, cache_dir, &meeting, Some(&sha256)),
+        Ok(ClipFiles::Found { .. })
+    ) {
+        return None;
+    }
+    let line = super::effective_speakers(&meeting)
+        .filter(|s| s.assignment == Assignment::Confirmed && s.person_id.as_ref() == Some(person))
+        .find_map(|s| {
+            super::review::clean_sample_clips(&meeting, s.id)
+                .into_iter()
+                .next()
+        })?;
+    Some(Clip {
+        source: ClipSource::Meeting {
+            meeting_id: meeting.id.clone(),
+            sha256: Some(sha256),
+        },
+        start_s: line.start,
+        end_s: line.end,
+    })
 }
 
 fn clip_source(person: &PersonId, src: &VoiceprintSource) -> Option<ClipSource> {
@@ -756,6 +803,109 @@ pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
         start_s,
         end_s,
     })
+}
+
+/// Whether [`clip_of_sample_in_meeting`] reads the sample's meeting: a
+/// meeting sample saved without ranges by an earlier version, whose stored
+/// span can hold other voices between its speaker's turns.
+pub fn sample_reads_meeting(src: &VoiceprintSource) -> bool {
+    src.ranges.is_empty()
+        && src.meeting_id.is_some()
+        && src.kind != VoiceprintKind::Enrollment
+        && src.line.is_none()
+}
+
+/// [`clip_of`], with a legacy range-less meeting sample narrowed to one
+/// turn of its speaker. Reads the meeting only for such a sample
+/// ([`sample_reads_meeting`]), so call on a background executor.
+pub fn clip_of_sample(lib: &Library, person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
+    let meeting = sample_reads_meeting(src)
+        .then(|| lib.load_meeting(src.meeting_id.as_ref()?).ok())
+        .flatten();
+    clip_of_sample_in_meeting(meeting.as_ref(), person, src)
+}
+
+/// [`clip_of_sample`] with the sample's meeting already read (`None` when
+/// unreadable). A range-less meeting sample plays the longest stretch of
+/// its speaker inside the stored span: a transcript turn of that speaker
+/// not corrected to someone else, else a saved clean turn. Its speaker is
+/// the recorded one while the meeting keeps that analysis, or the only
+/// speaker named as `person` for a sample that recorded none. Otherwise (a
+/// different meeting or recording, a reanalysis, no single speaker, no
+/// such turn) it plays the stored span, as [`clip_of`].
+pub fn clip_of_sample_in_meeting(
+    meeting: Option<&Meeting>,
+    person: &PersonId,
+    src: &VoiceprintSource,
+) -> Option<Clip> {
+    let stored = clip_of(person, src);
+    if !sample_reads_meeting(src) {
+        return stored;
+    }
+    let Some(meeting) = meeting.filter(|m| {
+        src.meeting_id.as_ref() == Some(&m.id)
+            && src
+                .sha256
+                .as_ref()
+                .is_none_or(|sha| m.recording.as_ref().is_some_and(|rec| rec.sha256 == *sha))
+    }) else {
+        return stored;
+    };
+    let members = match src.speaker_id {
+        Some(id) if meeting.speaker_namespace == src.speaker_namespace => vec![id],
+        Some(_) => return stored,
+        None => {
+            let mut named =
+                super::effective_speakers(meeting).filter(|s| s.named_person() == Some(person));
+            match (named.next(), named.next()) {
+                (Some(shown), None) => super::review::shown_group(meeting, shown.id),
+                _ => return stored,
+            }
+        }
+    };
+    let (from, to) = (src.start, src.end);
+    if !from.is_finite() || !to.is_finite() {
+        return stored;
+    }
+    let within =
+        |(a, b): (f64, f64)| (a.is_finite() && b.is_finite()).then(|| (a.max(from), b.min(to)));
+    let attribution = super::effective_attribution(meeting);
+    let turn = longest(
+        meeting
+            .segments
+            .iter()
+            .zip(&attribution)
+            .filter(|(s, a)| {
+                s.speaker.is_some_and(|id| members.contains(&id))
+                    && a.line_person().is_none_or(|p| p == person)
+            })
+            .filter_map(|(s, _)| within((s.start, s.end))),
+    )
+    .or_else(|| {
+        let evidence = super::UserSpeakerEvidence::of(meeting);
+        longest(members.iter().flat_map(|&id| {
+            let evidence = &evidence;
+            meeting
+                .speaker(id)
+                .and_then(|s| s.centroid.as_ref())
+                .into_iter()
+                .flat_map(move |centroid| {
+                    centroid
+                        .ranges
+                        .iter()
+                        .filter_map(move |&[a, b]| within((f64::from(a), f64::from(b))))
+                        .filter(move |&(a, b)| evidence.allows_sample(id, person, a, b))
+                })
+        }))
+    });
+    match (turn, stored) {
+        (Some((start_s, end_s)), Some(clip)) => Some(Clip {
+            start_s,
+            end_s,
+            ..clip
+        }),
+        (_, stored) => stored,
+    }
 }
 
 /// The longest valid range (ties: the earlier one).

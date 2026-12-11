@@ -980,7 +980,16 @@ pub fn load_detail(lib: &Library, id: &PersonId) -> Result<PersonDetail> {
                 .filter(|id| titles.contains_key(id)),
             meeting_title,
             meeting_date,
-            clip: clip_of(id, &vp.source),
+            clip: match &vp.source.meeting_id {
+                // A sample saved without ranges plays one turn of its speaker.
+                Some(mid) if ops::sample_reads_meeting(&vp.source) => {
+                    let meeting = loaded_meetings
+                        .entry(mid.clone())
+                        .or_insert_with(|| lib.load_meeting(mid).ok());
+                    ops::clip_of_sample_in_meeting(meeting.as_ref(), id, &vp.source)
+                }
+                _ => clip_of(id, &vp.source),
+            },
             outlier: None,
             removable,
         });

@@ -10,7 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ReviewFiles, SpeakerFence, effective_rejections, identity_review::review_revision,
+    Clip, ReviewFiles, SpeakerFence, effective_rejections, identity_review::review_revision,
     is_grouped_member, review_voice_files::CachedIdentityProfile, sample_clips,
 };
 use crate::{
@@ -81,6 +81,9 @@ pub struct IdentityAlert {
     pub recordings_below_floor: usize,
     pub occurrence_sample: Option<VoiceprintSource>,
     pub reference_sample: VoiceprintSource,
+    /// Where `reference_sample` plays ([`super::clip_of_sample`]).
+    #[serde(skip)]
+    pub reference_clip: Option<Clip>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closer_person: Option<CloserPerson>,
 }
@@ -96,11 +99,17 @@ pub struct SampleOutlier {
     pub revision: String,
     pub meeting_title: Option<String>,
     pub source: VoiceprintSource,
+    /// Where `source` plays ([`super::clip_of_sample`]).
+    #[serde(skip)]
+    pub source_clip: Option<Clip>,
     pub score: f32,
     pub similarity_floor: f32,
     pub reference_recordings: usize,
     pub recordings_below_floor: usize,
     pub reference_sample: VoiceprintSource,
+    /// Where `reference_sample` plays ([`super::clip_of_sample`]).
+    #[serde(skip)]
+    pub reference_clip: Option<Clip>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closer_person: Option<CloserPerson>,
 }
@@ -948,6 +957,7 @@ fn evaluate_alert(
         recordings_below_floor: self_stats.recordings_below_floor,
         occurrence_sample: None,
         reference_sample: self_stats.reference.source.clone(),
+        reference_clip: None,
         closer_person,
     };
     Ok(Some((alert, base_revision)))
@@ -1068,11 +1078,13 @@ fn evaluate_sample_outlier(
         revision,
         meeting_title: title,
         source: print.source.clone(),
+        source_clip: None,
         score: self_stats.score,
         similarity_floor: below,
         reference_recordings: self_stats.reference_recordings,
         recordings_below_floor: self_stats.recordings_below_floor,
         reference_sample: self_stats.reference.source.clone(),
+        reference_clip: None,
         closer_person,
     };
     Ok(Some((outlier, base_revision, is_kept)))
@@ -1588,6 +1600,9 @@ fn run_indexed_checks(
     )?;
     checks.unreadable_meetings = unreadable_meeting_ids.len();
     checks.unreadable_profiles = unreadable_profile_ids.len();
+    if include_clips {
+        attach_sample_clips(files, &mut checks);
+    }
     finish_checks(&mut checks);
     Ok(checks)
 }
@@ -1760,8 +1775,26 @@ pub fn identity_checks(
         &mut checks,
     )?;
     checks.unreadable_profiles = unreadable_profile_ids.len();
+    attach_sample_clips(&mut ReviewFiles::new(lib), &mut checks);
     finish_checks(&mut checks);
     Ok(checks)
+}
+
+/// Where each stored sample of `checks` plays ([`super::clip_of_sample`]),
+/// reading the meeting of a sample saved without ranges through `files`.
+fn attach_sample_clips(files: &mut ReviewFiles<'_>, checks: &mut IdentityChecks) {
+    for alert in checks.alerts.iter_mut().chain(&mut checks.kept) {
+        alert.reference_clip =
+            files.sample_clip(&alert.decision.person_id, &alert.reference_sample);
+    }
+    for outlier in checks
+        .sample_outliers
+        .iter_mut()
+        .chain(&mut checks.kept_sample_outliers)
+    {
+        outlier.source_clip = files.sample_clip(&outlier.person_id, &outlier.source);
+        outlier.reference_clip = files.sample_clip(&outlier.person_id, &outlier.reference_sample);
+    }
 }
 
 /// Keep a reviewed name for these exact inputs. The library lock fences

@@ -2086,7 +2086,11 @@ fn sample_voiceprint(
         sha256: meeting.recording.as_ref().map(|r| r.sha256.clone()),
         start: f64::from(s.start),
         end: f64::from(s.end),
-        ranges: Vec::new(),
+        ranges: if s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start {
+            vec![[s.start, s.end]]
+        } else {
+            Vec::new()
+        },
         speaker_id: Some(speaker),
         speaker_namespace: namespace.to_owned(),
         line: None,

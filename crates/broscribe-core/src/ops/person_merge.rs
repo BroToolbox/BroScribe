@@ -10,6 +10,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
+    Clip,
     identity_review::{review_min, review_revision},
     person_names,
 };
@@ -50,6 +51,9 @@ pub struct PersonDuplicate {
     pub pair: PersonPair,
     pub names: [String; 2],
     pub samples: [Option<VoiceprintSource>; 2],
+    /// Where each sample plays ([`super::clip_of_sample`]), read with it.
+    #[serde(skip)]
+    pub sample_clips: [Option<Clip>; 2],
     pub score: f32,
     pub meeting_count: usize,
     pub keep: PersonId,
@@ -63,6 +67,9 @@ pub struct PersonMergePreview {
     pub pair: PersonPair,
     pub names: [String; 2],
     pub samples: [Option<VoiceprintSource>; 2],
+    /// Where each sample plays ([`super::clip_of_sample`]), read with it.
+    #[serde(skip)]
+    pub sample_clips: [Option<Clip>; 2],
     pub keep: PersonId,
     pub keep_locked: bool,
     pub revision: String,
@@ -74,6 +81,7 @@ impl From<&PersonDuplicate> for PersonMergePreview {
             pair: suggestion.pair.clone(),
             names: suggestion.names.clone(),
             samples: suggestion.samples.clone(),
+            sample_clips: suggestion.sample_clips.clone(),
             keep: suggestion.keep.clone(),
             keep_locked: suggestion.keep_locked,
             revision: suggestion.revision.clone(),
@@ -87,6 +95,15 @@ pub fn preview_person_merge(
     lib: &Library,
     pair: &PersonPair,
     model: &str,
+) -> Result<PersonMergePreview> {
+    preview_person_merge_with_clips(lib, pair, model, true)
+}
+
+fn preview_person_merge_with_clips(
+    lib: &Library,
+    pair: &PersonPair,
+    model: &str,
+    resolve_clips: bool,
 ) -> Result<PersonMergePreview> {
     if pending_person_merge(lib)?.is_some() {
         return Err(Error::InvalidInput(
@@ -127,10 +144,16 @@ pub fn preview_person_merge(
         &a
     };
     let revision = review_revision(&(model, a_revision, b_revision))?;
+    let clip = |id: &PersonId, sample: &Option<VoiceprintSource>| {
+        resolve_clips
+            .then(|| super::clip_of_sample(lib, id, sample.as_ref()?))
+            .flatten()
+    };
     Ok(PersonMergePreview {
-        pair,
+        sample_clips: [clip(&pair.0, &a_sample), clip(&pair.1, &b_sample)],
         names: [super::review_person_name(&a), super::review_person_name(&b)],
         samples: [a_sample, b_sample],
+        pair,
         keep: keep.id.clone(),
         keep_locked: a.is_self || b.is_self,
         revision: format!("{MANUAL_REVISION}{revision}"),
@@ -191,17 +214,28 @@ pub fn person_duplicates(
     model: &str,
     thresholds: Option<&Thresholds>,
 ) -> Result<Vec<PersonDuplicate>> {
-    duplicates_using(lib, model, thresholds, |lib, id| {
-        lib.load_voiceprints(id).map(Arc::new)
-    })
+    duplicates_using(
+        lib,
+        model,
+        thresholds,
+        |lib, id| lib.load_voiceprints(id).map(Arc::new),
+        |person, sample| super::clip_of_sample(lib, person, sample),
+    )
 }
 
 pub(super) fn review_person_duplicates(
     lib: &Library,
     model: &str,
     thresholds: Option<&Thresholds>,
+    files: &mut super::ReviewFiles<'_>,
 ) -> Result<Vec<PersonDuplicate>> {
-    duplicates_using(lib, model, thresholds, super::review_voice_files::read)
+    duplicates_using(
+        lib,
+        model,
+        thresholds,
+        super::review_voice_files::read,
+        |person, sample| files.sample_clip(person, sample),
+    )
 }
 
 pub(super) fn review_person_duplicate_count(
@@ -228,9 +262,11 @@ fn duplicates_using(
     model: &str,
     thresholds: Option<&Thresholds>,
     read_prints: impl Fn(&Library, &PersonId) -> Result<Arc<Voiceprints>>,
+    mut clip_of_sample: impl FnMut(&PersonId, &VoiceprintSource) -> Option<Clip>,
 ) -> Result<Vec<PersonDuplicate>> {
     let mut pairs = Vec::new();
     let mut profiles = BTreeMap::new();
+    let mut clips: BTreeMap<PersonId, Option<Clip>> = BTreeMap::new();
     visit_duplicates(
         lib,
         model,
@@ -263,6 +299,12 @@ fn duplicates_using(
                     super::review_person_name(b_person),
                 ],
                 samples: [a_voice.sample.clone(), b_voice.sample.clone()],
+                sample_clips: [(a_person, a_voice), (b_person, b_voice)].map(|(person, voice)| {
+                    clips
+                        .entry(person.id.clone())
+                        .or_insert_with(|| clip_of_sample(&person.id, voice.sample.as_ref()?))
+                        .clone()
+                }),
                 score,
                 meeting_count: a.meetings.union(&b.meetings).count(),
                 keep: keep.clone(),
@@ -528,11 +570,17 @@ pub fn merge_people(
     } else {
         let pair = PersonPair::new(request.keep.clone(), request.source.clone());
         let matches = if request.revision.starts_with(MANUAL_REVISION) {
-            preview_person_merge(&lib, &pair, model)?.revision == request.revision
+            preview_person_merge_with_clips(&lib, &pair, model, false)?.revision == request.revision
         } else {
-            person_duplicates(&lib, model, thresholds)?
-                .iter()
-                .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
+            duplicates_using(
+                &lib,
+                model,
+                thresholds,
+                |lib, id| lib.load_voiceprints(id).map(Arc::new),
+                |_, _| None,
+            )?
+            .iter()
+            .any(|candidate| candidate.pair == pair && candidate.revision == request.revision)
         };
         if !matches {
             return Err(Error::InvalidInput(

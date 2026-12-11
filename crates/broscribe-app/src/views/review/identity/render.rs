@@ -408,9 +408,11 @@ impl ReviewView {
                     .map(|(side, person)| {
                         let at = ix * 2 + side;
                         let name = profile_name(side, person);
-                        let clip = duplicate.samples[side]
-                            .as_ref()
-                            .and_then(|sample| people::clip_of(person, sample));
+                        let clip = duplicate.sample_clips[side].clone().or_else(|| {
+                            duplicate.samples[side]
+                                .as_ref()
+                                .and_then(|sample| people::clip_of(person, sample))
+                        });
                         let about = person.clone();
                         let select = person.clone();
                         let playback = format!("duplicate/{}/{}/{}", pair.0, pair.1, side);
