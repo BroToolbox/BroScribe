@@ -226,6 +226,10 @@ pub(crate) struct Active {
     /// The reader status last published, so a reader going silent shows
     /// without waiting for another state change.
     pub(crate) reader_shown: Option<broscribe_ipc::ReaderStatus>,
+    /// Latest quantized `(at, me_dbfs, others_dbfs)` emitted by capture for
+    /// this session, seeded to new/resynced subscribers so panels don't sit at
+    /// `-120 dBFS` until the next whole-dB crossing.
+    last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
 }
 
 impl Active {
@@ -1091,9 +1095,9 @@ impl Daemon {
         });
     }
 
-    /// What a new subscriber receives first: the state, pending prompts and
+    /// What a new subscriber receives first: the state, pending prompts,
     /// the current reader incarnation (`start_reader`), which never resets a
-    /// reader already running it.
+    /// reader already running it, and the latest cached meter pair (if any).
     pub fn subscription_snapshot(&self) -> Vec<Event> {
         self.shared.reconcile_integration_prompts();
         self.shared.reconcile_meeting_notices();
@@ -1101,10 +1105,16 @@ impl Daemon {
         let notifications = state.pending_notifications.clone();
         let mut events = vec![Event::State(Box::new(state))];
         events.extend(notifications.into_iter().map(Event::Notification));
-        if let Some(active) = lock(&self.shared.session).as_ref()
-            && let Some(event) = crate::readers::event(active)
-        {
-            events.push(event);
+        if let Some(active) = lock(&self.shared.session).as_ref() {
+            if let Some(event) = crate::readers::event(active) {
+                events.push(event);
+            }
+            if let Some((_, me_dbfs, others_dbfs)) = *lock(&active.last_meters) {
+                events.push(Event::Meters {
+                    me_dbfs,
+                    others_dbfs,
+                });
+            }
         }
         events
     }
@@ -3195,6 +3205,18 @@ fn recording_job_conflict() -> Error {
     }
 }
 
+/// Quantizes a meter level to whole dBFS (`[-120, 0]`, non-finite -> `-120`,
+/// `-0.0` normalized to `0.0`) before deduplication, matching the UI meter's
+/// whole-dB display resolution (`PanelModel::meters`).
+pub(crate) fn quantize_meter_dbfs(v: f32) -> f32 {
+    if v.is_finite() {
+        let rounded = v.clamp(-120.0, 0.0).round();
+        if rounded == 0.0 { 0.0 } else { rounded }
+    } else {
+        -120.0
+    }
+}
+
 /// Capture notices → events. Never blocks: meters are throttled and only
 /// sent when they change; health changes are coalesced into one state
 /// publication at a time; a self-stop is handed to an async task.
@@ -3202,7 +3224,7 @@ struct DaemonEvents {
     shared: Weak<Shared>,
     rt: tokio::runtime::Handle,
     session_id: String,
-    last_meter: Mutex<Option<(Instant, f32, f32)>>,
+    last_meter: Arc<Mutex<Option<(Instant, f32, f32)>>>,
     /// A state publication for changed capture health is scheduled and
     /// has not read the state yet: later changes join it.
     health_dirty: Arc<AtomicBool>,
@@ -3240,14 +3262,10 @@ impl CaptureEvents for DaemonEvents {
                 me_dbfs,
                 others_dbfs,
             } => {
-                let clamp = |v: f32| {
-                    if v.is_finite() {
-                        v.clamp(-120.0, 0.0)
-                    } else {
-                        -120.0
-                    }
-                };
-                let (me, others) = (clamp(me_dbfs), clamp(others_dbfs));
+                let (me, others) = (
+                    quantize_meter_dbfs(me_dbfs),
+                    quantize_meter_dbfs(others_dbfs),
+                );
                 {
                     let mut last = lock(&self.last_meter);
                     if let Some((at, m, o)) = *last
@@ -3492,6 +3510,7 @@ fn start_recording(
     }
     let Prepared {
         live_queue,
+        last_meters,
         resolved_in_person,
         binding,
     } = prepared;
@@ -3554,6 +3573,7 @@ fn start_recording(
         reader_health: None,
         reader_refusal: None,
         reader_shown: None,
+        last_meters,
     });
     // The session owns admission now: every admission refuses while it
     // exists, so the slot is released under the same mutex.
@@ -3571,6 +3591,7 @@ fn start_recording(
 /// What an opened session needs at its commit.
 struct Prepared {
     live_queue: Arc<LiveQueue>,
+    last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
     resolved_in_person: bool,
     binding: Option<AutoStopApp>,
 }
@@ -3626,11 +3647,12 @@ fn open_session(
     if let Some(language) = &language {
         live_queue.set_language(0, language);
     }
+    let last_meters = Arc::new(Mutex::new(None));
     let events = Arc::new(DaemonEvents {
         shared: Arc::downgrade(s),
         rt: rt.clone(),
         session_id: session_id.to_owned(),
-        last_meter: Mutex::new(None),
+        last_meter: Arc::clone(&last_meters),
         health_dirty: Arc::new(AtomicBool::new(false)),
     });
     let handle = s
@@ -3661,6 +3683,7 @@ fn open_session(
         handle,
         Prepared {
             live_queue,
+            last_meters,
             resolved_in_person: resolved.in_person_setup.is_some(),
             binding,
         },
@@ -11410,6 +11433,96 @@ pub(crate) mod tests {
         assert!(
             d.shared.is_recording(),
             "recording continues on sidecar conflict"
+        );
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn meters_quantize_to_whole_dbfs_and_drop_sub_db_jitter() {
+        assert_eq!(quantize_meter_dbfs(-18.3), -18.0);
+        assert_eq!(quantize_meter_dbfs(-18.6), -19.0);
+        assert_eq!(quantize_meter_dbfs(-0.2), 0.0);
+        assert!(quantize_meter_dbfs(-0.2).is_sign_positive());
+        assert_eq!(quantize_meter_dbfs(f32::NAN), -120.0);
+        assert_eq!(quantize_meter_dbfs(f32::NEG_INFINITY), -120.0);
+        assert_eq!(quantize_meter_dbfs(-250.0), -120.0);
+        assert_eq!(quantize_meter_dbfs(5.0), 0.0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let mut cfg = DaemonConfig::new(
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            WorkerCommand::new("/bin/false"),
+        );
+        cfg.data_dir_overridden = true;
+        cfg.meter_interval = Duration::ZERO;
+        let d = Daemon::new(
+            cfg,
+            engine.clone(),
+            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+                std::process::id(),
+            )),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        d.finish_startup();
+        let _session = start(&d).await;
+        // Before any meter sample arrives, subscription_snapshot emits no Event::Meters.
+        assert!(
+            !d.subscription_snapshot()
+                .iter()
+                .any(|e| matches!(e, Event::Meters { .. }))
+        );
+        let sub = d.subscribe();
+        let events = lock(&engine.events).clone().unwrap();
+
+        // Noisy sub-dB fluctuations around -24 dB and -42 dB collapse to one event.
+        for (me, others) in [
+            (-24.12_f32, -42.31_f32),
+            (-24.44, -41.72),
+            (-23.68, -42.05),
+            (-24.01, -42.49),
+        ] {
+            events.notice(CaptureNotice::Meters {
+                me_dbfs: me,
+                others_dbfs: others,
+            });
+        }
+        // Moving across a whole-dB boundary emits a second event.
+        events.notice(CaptureNotice::Meters {
+            me_dbfs: -23.1,
+            others_dbfs: -42.0,
+        });
+
+        let emitted: Vec<(f32, f32)> = std::iter::from_fn(|| sub.try_next())
+            .filter_map(|e| match e {
+                Event::Meters {
+                    me_dbfs,
+                    others_dbfs,
+                } => Some((me_dbfs, others_dbfs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, vec![(-24.0, -42.0), (-23.0, -42.0)]);
+
+        // New subscribers and lagged resyncs receive the latest quantized meter
+        // pair immediately instead of waiting for another whole-dB crossing.
+        let seeded = Event::Meters {
+            me_dbfs: -23.0,
+            others_dbfs: -42.0,
+        };
+        assert!(d.subscription_snapshot().contains(&seeded));
+        assert!(
+            d.resync_after(&Event::Lagged { dropped: 1 })
+                .contains(&seeded)
         );
         d.finish().await;
     }

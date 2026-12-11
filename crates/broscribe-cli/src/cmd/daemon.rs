@@ -253,16 +253,19 @@ fn call_with(
     };
     let result = if call.is_mutating() {
         // Once a daemon has answered, never fall back to local execution,
-        // including on a later connect failure. The client reconciles uncertain
-        // writes under the same request ID and never resends them.
-        drop(client);
+        // including on a later connect failure. Reuse the connected client so
+        // mutating commands do not open and discard a probe connection first;
+        // uncertain writes reconcile under the same request ID without resend.
         let window = reconcile_window(&call).unwrap_or(RECONCILE_WINDOW);
-        match cancel {
-            Some(cancel) => {
-                Client::call_mutating_cancellable(&endpoint, call, timeout, window, cancel)
+        let default_cancel;
+        let cancel = match cancel {
+            Some(cancel) => cancel,
+            None => {
+                default_cancel = CancelToken::new();
+                &default_cancel
             }
-            None => Client::call_mutating_within(&endpoint, call, timeout, window),
-        }
+        };
+        client.call_connected_mutating_within(&endpoint, call, window, cancel)
     } else {
         client.call(call)
     };

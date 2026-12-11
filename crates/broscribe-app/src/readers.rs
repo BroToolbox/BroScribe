@@ -1164,16 +1164,23 @@ impl AppReaders {
     /// Applies a snapshot on GPUI's loop (stale ones are ignored by the host).
     fn finish_snapshot(&mut self, job: SnapshotJob, tree: Result<AxTree>, cx: &mut Context<Self>) {
         let id = job.session_id().to_owned();
+        let completed_s = self.clocks.get(&id).map(|clock| {
+            let now = cx.background_executor().now();
+            clock.elapsed_s + now.saturating_duration_since(clock.anchor).as_secs_f64()
+        });
         let polled = match &mut self.hosted {
             // A failed snapshot stops its reader inside the host.
-            Some(Hosted { host, reader }) => reader.releasing(|| host.finish_poll(job, tree)),
+            Some(Hosted { host, reader }) => reader.releasing(|| match completed_s {
+                Some(at) => host.finish_poll_at(job, tree, at),
+                None => host.finish_poll(job, tree),
+            }),
             None => Polled::Stale,
         };
         match polled {
             Polled::Batch(batch) => {
                 let _ = self.outgoing.try_send(batch);
             }
-            Polled::Stale => {}
+            Polled::Stale | Polled::Unchanged => {}
             // The reader stopped: its last (unknown) observation still goes,
             // so the daemon stops trusting earlier evidence at once. Its
             // incarnation is forgotten: the next announcement attaches anew.

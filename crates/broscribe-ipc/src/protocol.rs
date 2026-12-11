@@ -213,13 +213,18 @@ pub enum ParticipantAction {
 #[serde(default)]
 pub struct RecordStartParams {
     /// Meeting title, when known (detected window title or user input).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The meeting app (bundle ID) that triggered the recording, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// BCP 47 tag of the first language span; the configured default when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Audio setup override (`headphones`, `speakers_mic` …); detected when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// `title` is an observed window title, not one the user typed; a matching
     /// calendar event may replace it.
@@ -295,7 +300,7 @@ pub enum Call {
     #[serde(rename = "record.bookmark")]
     RecordBookmark {
         session_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     /// Fenced like [`Call::RecordStop`].
@@ -526,9 +531,9 @@ pub enum Call {
     #[serde(rename = "meeting.tag")]
     MeetingTag {
         meeting_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         add: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         remove: Vec<String>,
     },
     /// `speakers name`: centroid naming now, sample-based confirmation
@@ -545,20 +550,20 @@ pub enum Call {
     SpeakerReject {
         meeting_id: String,
         speaker_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         person: Option<String>,
     },
     /// `people forget` / `people forget-voice`.
     #[serde(rename = "person.forget")]
     PersonForget {
         person: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         voice_only: bool,
     },
     /// Runs retention now for these meetings (all when absent).
     #[serde(rename = "retention.apply")]
     RetentionApply {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         meetings: Option<Vec<String>>,
     },
     /// The app forwards a notification action (Record / Ignore / Open).
@@ -737,13 +742,18 @@ impl Request {
 
     /// The JSON line, without the trailing newline.
     pub fn to_line(&self) -> Result<String, IpcError> {
-        let mut value = to_value(&self.call)?;
-        let Value::Object(map) = &mut value else {
+        let mut line = to_line(&self.call)?;
+        if !line.starts_with('{') || !line.ends_with('}') {
             return Err(IpcError::protocol("request did not serialise to an object"));
-        };
-        map.insert("v".into(), Value::from(PROTOCOL_VERSION));
-        map.insert("id".into(), Value::from(self.id.as_str()));
-        to_line(&value)
+        }
+        let id = to_line(&self.id)?;
+        line.pop();
+        if line.len() > 1 {
+            line.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(line, r#""v":{PROTOCOL_VERSION},"id":{id}}}"#);
+        Ok(line)
     }
 
     pub fn parse(line: &str) -> Result<Self, ParseError> {
@@ -782,15 +792,26 @@ pub struct Response {
     pub outcome: Result<Value, IpcError>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct WireResponse {
     v: u32,
     id: RequestId,
     ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     error: Option<IpcError>,
+}
+
+#[derive(Serialize)]
+struct WireResponseRef<'a> {
+    v: u32,
+    id: &'a RequestId,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a IpcError>,
 }
 
 impl Response {
@@ -810,19 +831,19 @@ impl Response {
 
     pub fn to_line(&self) -> Result<String, IpcError> {
         let wire = match &self.outcome {
-            Ok(result) => WireResponse {
+            Ok(result) => WireResponseRef {
                 v: PROTOCOL_VERSION,
-                id: self.id.clone(),
+                id: &self.id,
                 ok: true,
-                result: Some(result.clone()),
+                result: Some(result),
                 error: None,
             },
-            Err(error) => WireResponse {
+            Err(error) => WireResponseRef {
                 v: PROTOCOL_VERSION,
-                id: self.id.clone(),
+                id: &self.id,
                 ok: false,
                 result: None,
-                error: Some(error.clone()),
+                error: Some(error),
             },
         };
         to_line(&wire)
@@ -887,23 +908,23 @@ pub struct RecordingState {
     /// Detected or chosen audio setup (design §5).
     pub setup: Option<String>,
     /// User-confirmed library person IDs, restored on subscription/reconnect.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
     /// Reader observations, never user confirmations.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_roster: Vec<broscribe_readers::RosterMember>,
     /// Invitees of the calendar event this recording matches: expected
     /// names, never confirmations. Empty without a single matching event.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_roster: Vec<broscribe_readers::RosterMember>,
     /// The session's current tags (journaled).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Recent acknowledged marks, in journal order, for the live transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<RecordingMark>,
     /// Automatic stop of this recording (plan H).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stop: Option<AutoStopStatus>,
     /// Per-track capture state, dropped frames and disk headroom, as the
     /// capture engine last measured them. Diagnostics only: never call
@@ -911,12 +932,12 @@ pub struct RecordingState {
     pub health: crate::capture::CaptureHealth,
     /// The meeting reader of this recording; `None`: it has no meeting app
     /// to read (a manual recording not linked to a call).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<ReaderStatus>,
     /// Diagnostics the current reader incarnation sent with its latest
     /// accepted batch; `None` before its first batch, after a pause and
     /// whenever a new incarnation is issued. Never call evidence.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader_health: Option<broscribe_readers::ReaderHealth>,
 }
 
@@ -1028,7 +1049,7 @@ pub struct AutoStopStatus {
     pub reader_available: bool,
     pub pending: Option<AutoStopPending>,
     /// Meeting apps detected on the microphone now, linkable by `app_id`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<AutoStopApp>,
 }
 
@@ -1099,7 +1120,7 @@ impl StoppedRecordingState {
 pub struct StoppedRecording {
     pub session_id: String,
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     pub stopped_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1308,7 +1329,7 @@ pub struct DiscardReceipt {
     pub title: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: DateTime<FixedOffset>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recording_remains: bool,
 }
 
@@ -1324,7 +1345,7 @@ pub struct DaemonState {
     #[serde(default)]
     pub access: CaptureAccess,
     /// This agent has a meeting detector. Older peers omit the capability.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detection_enabled: bool,
     pub jobs: JobsState,
     pub preview: PreviewState,
@@ -1332,10 +1353,10 @@ pub struct DaemonState {
     #[serde(default)]
     pub pending_notifications: Vec<NotificationRequest>,
     /// Stopped recordings not saved yet, oldest first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped: Vec<StoppedRecording>,
     /// Recordings saved during this daemon run, newest first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<SavedRecording>,
     /// Recent completed discards that left files in place, by session ID.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1346,25 +1367,25 @@ pub struct DaemonState {
     pub discard_receipts: std::collections::BTreeMap<String, DiscardReceipt>,
     /// Journals the last recovery sweep could not recover (IDs and codes
     /// only), oldest session first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub journal_issues: Vec<JournalIssue>,
     /// Whether the library index is known to be current.
     #[serde(default)]
     pub index: IndexState,
     /// The install admission held now, if any: no capture starts.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallHold>,
     /// The running agent's build identity, read once when it started from
     /// the build information its installation carries; `None` when unknown
     /// (an unbundled build, missing or invalid build information, or one
     /// naming another version). `version` alone never proves which build
     /// runs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<AgentBuild>,
     /// True while startup recovery is still scanning journals and rebuilding
     /// `stopped` / `journal_issues`. Clients must not infer that an absent
     /// recording session is gone while this is set.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub startup_pending: bool,
 }
 
@@ -1443,7 +1464,7 @@ pub struct NotificationRequest {
     pub id: String,
     pub title: String,
     pub body: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<NotificationButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_id: Option<String>,
@@ -1570,12 +1591,17 @@ pub struct SetupLevel {
 
 impl Event {
     pub fn to_line(&self) -> Result<String, IpcError> {
-        let mut value = to_value(self)?;
-        let Value::Object(map) = &mut value else {
+        let mut line = to_line(self)?;
+        if !line.starts_with('{') || !line.ends_with('}') {
             return Err(IpcError::protocol("event did not serialise to an object"));
-        };
-        map.insert("v".into(), Value::from(PROTOCOL_VERSION));
-        to_line(&value)
+        }
+        line.pop();
+        if line.len() > 1 {
+            line.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(line, r#""v":{PROTOCOL_VERSION}}}"#);
+        Ok(line)
     }
 }
 
@@ -1621,10 +1647,6 @@ fn unsupported_version(v: u64) -> IpcError {
         IpcError::UNSUPPORTED_VERSION,
         format!("protocol version {v} is not supported (this side speaks {PROTOCOL_VERSION})"),
     )
-}
-
-fn to_value<T: Serialize>(v: &T) -> Result<Value, IpcError> {
-    serde_json::to_value(v).map_err(|e| IpcError::protocol(format!("serialising: {e}")))
 }
 
 fn to_line<T: Serialize>(v: &T) -> Result<String, IpcError> {
@@ -2343,5 +2365,152 @@ mod extension_tests {
             }
             other => panic!("expected stopped session lookup, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn direct_json_serialization_keeps_f32_compact_without_f64_widening() {
+        let meters = Event::Meters {
+            me_dbfs: -18.3,
+            others_dbfs: -24.6,
+        };
+        let line = meters.to_line().unwrap();
+        assert!(
+            line.contains("-18.3") && line.contains("-24.6"),
+            "expected compact f32 formatting, got {line}"
+        );
+        assert!(
+            !line.contains("18.2999") && !line.contains("24.6000"),
+            "f32 was widened to f64: {line}"
+        );
+        assert_eq!(
+            ServerMessage::parse(&line).unwrap(),
+            ServerMessage::Event(meters)
+        );
+
+        let setup = Event::SetupLevels {
+            session: Some("sample-1".into()),
+            me: SetupLevel {
+                peak_dbfs: -18.3,
+                rms_dbfs: -24.6,
+            },
+            others: None,
+        };
+        let setup_line = setup.to_line().unwrap();
+        assert!(
+            setup_line.contains("-18.3") && setup_line.contains("-24.6"),
+            "expected compact f32 SetupLevels, got {setup_line}"
+        );
+        assert!(
+            !setup_line.contains("18.2999") && !setup_line.contains("24.6000"),
+            "SetupLevels f32 was widened to f64: {setup_line}"
+        );
+        assert_eq!(
+            ServerMessage::parse(&setup_line).unwrap(),
+            ServerMessage::Event(setup)
+        );
+    }
+
+    #[test]
+    fn compact_wire_line_sizes_for_state_meters_and_reader_events() {
+        use broscribe_readers::{
+            CallObservation, CallState, ManualAccessibility, ReaderBatch, ReaderHealth,
+        };
+
+        let meters = Event::Meters {
+            me_dbfs: -18.0,
+            others_dbfs: -25.0,
+        };
+        let meters_line = meters.to_line().unwrap();
+        assert_eq!(meters_line.len(), 60);
+        assert_eq!(
+            ServerMessage::parse(&meters_line).unwrap(),
+            ServerMessage::Event(meters)
+        );
+
+        let state = DaemonState {
+            pid: 4242,
+            version: "0.4.0".into(),
+            protocol: PROTOCOL_VERSION,
+            library: "/Users/example/Documents/BroScribe".into(),
+            recording: None,
+            access: CaptureAccess {
+                microphone: CapturePermission::Granted,
+                system_audio: CapturePermission::Granted,
+            },
+            detection_enabled: true,
+            jobs: JobsState::default(),
+            preview: PreviewState::Off,
+            pending_notifications: Vec::new(),
+            stopped: Vec::new(),
+            saved: Vec::new(),
+            discard_left_in_place: Default::default(),
+            discard_receipts: Default::default(),
+            journal_issues: Vec::new(),
+            index: IndexState::Current,
+            install: None,
+            build: None,
+            startup_pending: false,
+        };
+        let state_line = Event::State(Box::new(state.clone())).to_line().unwrap();
+        assert!(state_line.contains("\"pending_notifications\":[]"));
+        for omitted in [
+            "\"stopped\"",
+            "\"saved\"",
+            "\"discard_left_in_place\"",
+            "\"discard_receipts\"",
+            "\"journal_issues\"",
+            "\"install\"",
+            "\"build\"",
+            "\"startup_pending\"",
+        ] {
+            assert!(
+                !state_line.contains(omitted),
+                "should omit {omitted}: {state_line}"
+            );
+        }
+        assert_eq!(state_line.len(), 343);
+        assert_eq!(
+            ServerMessage::parse(&state_line).unwrap(),
+            ServerMessage::Event(Event::State(Box::new(state)))
+        );
+
+        let mk_reader_req = |app: &str, health: ReaderHealth| Request {
+            id: RequestId::parse("r-0123456789abcdef").unwrap(),
+            call: Call::ReaderEvents {
+                session_id: "s-20261211-100000-abcd".into(),
+                batch: ReaderBatch {
+                    session_id: "s-20261211-100000-abcd".into(),
+                    app: app.into(),
+                    pid: 12345,
+                    reader_generation: 2,
+                    call_observation: CallObservation {
+                        sequence: 500,
+                        snapshot_started_at_ms: 1_765_447_200_000,
+                        state: CallState::Active,
+                        complete: true,
+                    },
+                    events: Vec::new(),
+                    health,
+                },
+            },
+        };
+        let native_req = mk_reader_req("zoom", ReaderHealth::default());
+        let native_line = native_req.to_line().unwrap();
+        assert!(!native_line.contains("\"health\""));
+        assert_eq!(native_line.len(), 322);
+        assert_eq!(Request::parse(&native_line).unwrap(), native_req);
+
+        let meet_req = mk_reader_req(
+            "meet-chrome",
+            ReaderHealth {
+                manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                scoped_documents: 1,
+                ..ReaderHealth::default()
+            },
+        );
+        let meet_line = meet_req.to_line().unwrap();
+        assert!(meet_line.contains("\"health\""));
+        assert_eq!(meet_line.len(), 454);
+        assert_eq!(Request::parse(&meet_line).unwrap(), meet_req);
     }
 }

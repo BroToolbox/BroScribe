@@ -5,11 +5,11 @@
 //! event.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::daemon::lock;
 
-use broscribe_ipc::Event;
+use broscribe_ipc::{Event, IpcError};
 use tokio::sync::Notify;
 
 /// Default per-subscriber queue length.
@@ -36,9 +36,53 @@ struct SubQueue {
     notify: Notify,
 }
 
+/// One published event shared across subscribers so large events are cloned
+/// by reference and serialized to JSON at most once across all wire writers.
+pub struct SharedEvent {
+    event: Event,
+    framed: OnceLock<Result<String, IpcError>>,
+}
+
+impl SharedEvent {
+    fn new(event: Event) -> Self {
+        Self {
+            event,
+            framed: OnceLock::new(),
+        }
+    }
+
+    fn framed_line(&self) -> Result<&str, IpcError> {
+        match self.framed.get_or_init(|| {
+            let mut line = self.event.to_line()?;
+            line.push('\n');
+            Ok(line)
+        }) {
+            Ok(line) => Ok(line.as_str()),
+            Err(error) => Err(error.clone()),
+        }
+    }
+}
+
+/// An item delivered to a subscriber: either a shared published event or a
+/// per-subscriber `Lagged` marker.
+#[derive(Clone)]
+pub struct PublishedEvent(Arc<SharedEvent>);
+
+impl PublishedEvent {
+    pub fn event(&self) -> &Event {
+        &self.0.event
+    }
+
+    /// The wire-framed JSON line (terminated with `\n`), serialized once and
+    /// cached across every subscriber sharing this event.
+    pub fn framed_line(&self) -> Result<&str, IpcError> {
+        self.0.framed_line()
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
-    events: VecDeque<Event>,
+    events: VecDeque<Arc<SharedEvent>>,
     dropped: u64,
     closed: bool,
 }
@@ -73,6 +117,10 @@ impl EventBus {
     /// Returns how many subscribers it was queued for.
     pub fn publish(&self, event: Event) -> usize {
         let subscribers = lock(&self.shared.subs);
+        if subscribers.queues.is_empty() {
+            return 0;
+        }
+        let shared = Arc::new(SharedEvent::new(event));
         let mut queued = 0;
         for q in subscribers.queues.values() {
             {
@@ -84,7 +132,7 @@ impl EventBus {
                     st.events.pop_front();
                     st.dropped += 1;
                 }
-                st.events.push_back(event.clone());
+                st.events.push_back(Arc::clone(&shared));
             }
             q.notify.notify_one();
             queued += 1;
@@ -114,29 +162,43 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// The next event without waiting: a `lagged` marker first when events
-    /// were dropped. `None` when the queue is empty.
-    pub fn try_next(&self) -> Option<Event> {
+    /// The next published item without waiting: a `lagged` marker first when
+    /// events were dropped. `None` when the queue is empty.
+    pub fn try_next_published(&self) -> Option<PublishedEvent> {
         let mut st = lock(&self.queue.state);
         if st.dropped > 0 {
             let dropped = std::mem::take(&mut st.dropped);
-            return Some(Event::Lagged { dropped });
+            return Some(PublishedEvent(Arc::new(SharedEvent::new(Event::Lagged {
+                dropped,
+            }))));
         }
-        st.events.pop_front()
+        st.events.pop_front().map(PublishedEvent)
     }
 
-    /// Waits for the next event; `None` once the bus is closed and drained.
-    pub async fn next(&mut self) -> Option<Event> {
+    /// The next event without waiting: a `lagged` marker first when events
+    /// were dropped. `None` when the queue is empty.
+    pub fn try_next(&self) -> Option<Event> {
+        self.try_next_published().map(|item| item.event().clone())
+    }
+
+    /// Waits for the next published item (sharing serialized wire lines across
+    /// subscribers); `None` once the bus is closed and drained.
+    pub async fn next_published(&mut self) -> Option<PublishedEvent> {
         loop {
             let notified = self.queue.notify.notified();
-            if let Some(e) = self.try_next() {
-                return Some(e);
+            if let Some(item) = self.try_next_published() {
+                return Some(item);
             }
             if lock(&self.queue.state).closed {
                 return None;
             }
             notified.await;
         }
+    }
+
+    /// Waits for the next event; `None` once the bus is closed and drained.
+    pub async fn next(&mut self) -> Option<Event> {
+        self.next_published().await.map(|item| item.event().clone())
     }
 }
 
@@ -210,5 +272,26 @@ mod tests {
         assert_eq!(sub.next().await, Some(ev(1)));
         assert_eq!(sub.next().await, None);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn published_event_shares_single_serialized_line_across_subscribers() {
+        let bus = EventBus::new(4);
+        let sub_a = bus.subscribe();
+        let sub_b = bus.subscribe();
+        bus.publish(Event::Meters {
+            me_dbfs: -18.0,
+            others_dbfs: -120.0,
+        });
+        let a = sub_a.try_next_published().unwrap();
+        let b = sub_b.try_next_published().unwrap();
+        let line_a = a.framed_line().unwrap();
+        let line_b = b.framed_line().unwrap();
+        assert_eq!(line_a, line_b);
+        assert!(
+            std::ptr::eq(line_a.as_ptr(), line_b.as_ptr()),
+            "all subscribers should share the same pre-serialized wire buffer"
+        );
+        assert!(line_a.ends_with('\n'));
     }
 }

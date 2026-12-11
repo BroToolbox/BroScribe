@@ -674,10 +674,13 @@ fn read_events(
                 on_preview(session_id, PreviewState::Ready { model });
             }
             LiveEvent::Ack { .. } => {}
-            LiveEvent::Segment(seg) => {
+            LiveEvent::Segment(mut seg) => {
                 if let Some(preview) = preview {
                     preview.on_segment(&seg);
                 }
+                // Word timestamps stay on the daemon's `PreviewBoard` for
+                // diarization alignment; external IPC consumers never read them.
+                seg.words.clear();
                 bus.publish(Event::LiveTranscript {
                     session_id: session_id.to_owned(),
                     segment: seg,

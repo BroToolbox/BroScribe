@@ -67,6 +67,20 @@ struct Running {
     scope: AxScope,
     dirty: Arc<AtomicBool>,
     last_s: Option<f64>,
+    /// Recording second when the last batch emitted to the daemon began
+    /// (`job.elapsed_s`); used by `begin_poll` to gate quiet heartbeats and by
+    /// `finish_poll_inner` so heartbeats due at snapshot start are never
+    /// coalesced.
+    last_sent_start_s: Option<f64>,
+    /// Recording second when the last batch emitted to the daemon completed;
+    /// used by `finish_poll_inner` for completion-time heartbeat coalescing.
+    last_sent_completed_s: Option<f64>,
+    /// Host wall clock (ms) when the last batch was emitted to the daemon.
+    last_sent_wall_ms: Option<u64>,
+    /// Call observation `(state, complete)` of the last emitted batch.
+    last_sent_call: Option<(CallState, bool)>,
+    /// Reader diagnostics of the last emitted batch.
+    last_sent_health: Option<ReaderHealth>,
     /// This incarnation holds a manual-accessibility lease on its pid.
     manual: bool,
     /// This incarnation holds an enhanced-UI lease on its pid.
@@ -277,6 +291,10 @@ fn incomplete_reason(incomplete: AxIncomplete) -> Option<IncompleteReason> {
 pub enum Polled {
     /// The snapshot belonged to a stopped or restarted reader: nothing to send.
     Stale,
+    /// An early dirty-triggered snapshot produced no new events, no call-state
+    /// change, and no health change before [`HEARTBEAT_S`] elapsed since the
+    /// last emitted batch: coalesced, nothing to send until the heartbeat is due.
+    Unchanged,
     /// Send it (its events may be empty; its call observation is the point).
     /// A transient failure is a batch too: incomplete, `Unknown`, and the
     /// reader keeps running.
@@ -290,7 +308,7 @@ impl Polled {
     /// The batch to send, if any.
     pub fn batch(&self) -> Option<&ReaderBatch> {
         match self {
-            Polled::Stale => None,
+            Polled::Stale | Polled::Unchanged => None,
             Polled::Batch(batch) | Polled::Failed { batch, .. } => Some(batch),
         }
     }
@@ -401,6 +419,11 @@ impl ReaderHost {
                 scope,
                 dirty,
                 last_s: None,
+                last_sent_start_s: None,
+                last_sent_completed_s: None,
+                last_sent_wall_ms: None,
+                last_sent_call: None,
+                last_sent_health: None,
                 manual,
                 enhanced,
                 generation: self.generation,
@@ -570,7 +593,10 @@ impl ReaderHost {
             if since < MIN_INTERVAL_S {
                 return Ok(None);
             }
-            if since < HEARTBEAT_S
+            let since_sent = run
+                .last_sent_start_s
+                .map_or(f64::INFINITY, |sent| elapsed_s - sent);
+            if since_sent < HEARTBEAT_S
                 && run.observation.is_some()
                 && !run.dirty.load(Ordering::Relaxed)
             {
@@ -606,6 +632,26 @@ impl ReaderHost {
     /// off; any other failure stops the reader. Both yield an incomplete
     /// `Unknown` observation.
     pub fn finish_poll(&mut self, job: SnapshotJob, tree: Result<AxTree>) -> Polled {
+        self.finish_poll_inner(job, tree, None)
+    }
+    /// Like [`Self::finish_poll`], supplying the recording second at snapshot
+    /// completion (`completed_s`) so heartbeat eligibility uses completion-time
+    /// elapsed time even on monotonic/simulated clocks while `CallObservation`
+    /// keeps the snapshot-start timestamp for freshness validation.
+    pub fn finish_poll_at(
+        &mut self,
+        job: SnapshotJob,
+        tree: Result<AxTree>,
+        completed_s: f64,
+    ) -> Polled {
+        self.finish_poll_inner(job, tree, Some(completed_s))
+    }
+    fn finish_poll_inner(
+        &mut self,
+        job: SnapshotJob,
+        tree: Result<AxTree>,
+        completed_s: Option<f64>,
+    ) -> Polled {
         let Some(run) = self
             .sessions
             .get_mut(&job.session_id)
@@ -614,6 +660,10 @@ impl ReaderHost {
             return Polled::Stale;
         };
         run.in_flight = false;
+        let completed_wall_ms = (self.wall_ms)();
+        let monotonic_completed_s = completed_s
+            .filter(|s| s.is_finite())
+            .map_or(job.elapsed_s, |s| s.max(job.elapsed_s));
         let base = |run: &Running, state: CallState, complete: bool| ReaderBatch {
             session_id: job.session_id.clone(),
             app: run.session.app.clone(),
@@ -639,6 +689,11 @@ impl ReaderHost {
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;
                 let closed = run.engine.close_intervals();
+                run.last_sent_start_s = Some(job.elapsed_s);
+                run.last_sent_completed_s = Some(monotonic_completed_s);
+                run.last_sent_wall_ms = Some(completed_wall_ms);
+                run.last_sent_call = Some((CallState::Unknown, false));
+                run.last_sent_health = Some(run.health.clone());
                 let mut batch = base(run, CallState::Unknown, false);
                 batch.events = closed;
                 return Polled::Batch(batch);
@@ -719,6 +774,28 @@ impl ReaderHost {
                 .apply_with_visual(prepared.extracted, &prepared.visual, job.elapsed_s);
         run.health.silent_selector_warning = run.engine.silent_selector_warning()
             && (run.engine.has_ax_speaking_source() || prepared.visual_available);
+        let start_heartbeat_due = run
+            .last_sent_start_s
+            .is_none_or(|prev| job.elapsed_s - prev >= HEARTBEAT_S);
+        let elapsed_heartbeat_due = run
+            .last_sent_completed_s
+            .is_none_or(|sent| monotonic_completed_s - sent >= HEARTBEAT_S);
+        let wall_heartbeat_due = run.last_sent_wall_ms.is_none_or(|sent_ms| {
+            completed_wall_ms
+                .checked_sub(sent_ms)
+                .is_none_or(|delta_ms| delta_ms as f64 >= HEARTBEAT_S * 1000.0)
+        });
+        let heartbeat_due = start_heartbeat_due || elapsed_heartbeat_due || wall_heartbeat_due;
+        let call_changed = run.last_sent_call != Some((state, complete));
+        let health_changed = run.last_sent_health.as_ref() != Some(&run.health);
+        if !heartbeat_due && events.is_empty() && !call_changed && !health_changed {
+            return Polled::Unchanged;
+        }
+        run.last_sent_start_s = Some(job.elapsed_s);
+        run.last_sent_completed_s = Some(monotonic_completed_s);
+        run.last_sent_wall_ms = Some(completed_wall_ms);
+        run.last_sent_call = Some((state, complete));
+        run.last_sent_health = Some(run.health.clone());
         let mut batch = base(run, state, complete);
         batch.events = events;
         Polled::Batch(batch)

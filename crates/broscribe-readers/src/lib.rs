@@ -31,6 +31,7 @@ pub use rules::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RosterMember {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     pub is_self: bool,
 }
@@ -138,7 +139,7 @@ pub struct ReaderBatch {
     pub events: Vec<ReaderEvent>,
     /// Diagnostics of the reader that took this snapshot. Never call
     /// evidence: only `call_observation` is.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ReaderHealth::is_default")]
     pub health: ReaderHealth,
 }
 
@@ -185,6 +186,12 @@ pub enum ManualAccessibility {
     Failed,
 }
 
+impl ManualAccessibility {
+    fn is_default(&self) -> bool {
+        *self == Self::NotApplicable
+    }
+}
+
 /// Why a reader host could not start the reader incarnation the daemon
 /// announced (NA35). Content-free: the stage that failed, never an error
 /// message, and never inferred from one. Diagnostics only, never call
@@ -214,14 +221,16 @@ pub enum ReaderStartRefusal {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReaderHealth {
     /// Why the latest observation is incomplete; `None` when it is whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<IncompleteReason>,
     /// Failed snapshots in a row, the latest included.
     pub consecutive_failures: u32,
     /// Recording timeline second before which no snapshot is retried.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<f64>,
     pub manual_accessibility: ManualAccessibility,
     /// What the reader did about `AXEnhancedUserInterface` for its app.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ManualAccessibility::is_default")]
     pub enhanced_user_interface: ManualAccessibility,
     /// Web documents read in the latest snapshot.
     pub scoped_documents: u32,
@@ -229,9 +238,224 @@ pub struct ReaderHealth {
     pub skipped_documents: u32,
     /// True when remote participants have been seen on the roster for several
     /// minutes without any speaking/active cue (possible UI selector drift).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent_selector_warning: bool,
     /// True when the non-prompting visual/OCR tile fallback ran on this reader.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visual_fallback_active: bool,
+}
+
+impl ReaderHealth {
+    /// True when every diagnostic field is at its healthy default.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exact pre-compaction protocol-v9 `RosterMember` schema (no `#[serde(default)]`).
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct BaseV9RosterMember {
+        name: String,
+        email: Option<String>,
+        is_self: bool,
+    }
+
+    /// Exact pre-compaction protocol-v9 `ReaderHealth` schema: `consecutive_failures`,
+    /// `manual_accessibility`, `scoped_documents`, and `skipped_documents` were required;
+    /// `incomplete` and `retry_after_s` are `Option` (omissible in serde); the three
+    /// later v9 extensions carried `#[serde(default)]`.
+    #[derive(Debug, Default, PartialEq, Deserialize)]
+    struct BaseV9ReaderHealth {
+        incomplete: Option<IncompleteReason>,
+        consecutive_failures: u32,
+        retry_after_s: Option<f64>,
+        manual_accessibility: ManualAccessibility,
+        #[serde(default)]
+        enhanced_user_interface: ManualAccessibility,
+        scoped_documents: u32,
+        skipped_documents: u32,
+        #[serde(default)]
+        silent_selector_warning: bool,
+        #[serde(default)]
+        visual_fallback_active: bool,
+    }
+
+    /// Exact pre-compaction protocol-v9 `ReaderBatch` schema (`health` had `#[serde(default)]`).
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct BaseV9ReaderBatch {
+        session_id: String,
+        app: String,
+        pid: u32,
+        reader_generation: u64,
+        call_observation: CallObservation,
+        events: Vec<ReaderEvent>,
+        #[serde(default)]
+        health: BaseV9ReaderHealth,
+    }
+
+    #[test]
+    fn reader_health_and_batch_stay_strictly_base_v9_compatible() {
+        // Default ReaderHealth omits optional/defaulted v9 fields while keeping
+        // the 4 fields required by base v9 decoders.
+        let default = ReaderHealth::default();
+        let default_json = serde_json::to_string(&default).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&default_json).unwrap(),
+            serde_json::json!({
+                "consecutive_failures": 0,
+                "manual_accessibility": "not_applicable",
+                "scoped_documents": 0,
+                "skipped_documents": 0,
+            })
+        );
+        assert!(
+            serde_json::from_str::<ReaderHealth>("{}").is_err(),
+            "ReaderHealth must keep required base-v9 fields strict on decode"
+        );
+        assert_eq!(
+            serde_json::from_str::<ReaderHealth>(&default_json).unwrap(),
+            default
+        );
+        assert_eq!(
+            serde_json::from_str::<BaseV9ReaderHealth>(&default_json).unwrap(),
+            BaseV9ReaderHealth::default()
+        );
+
+        // Partial ReaderHealth (common Chrome/Meet active reader state) omits the
+        // 5 safe optional/defaulted fields and decodes cleanly on base v9 peers.
+        let partial = ReaderHealth {
+            manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+            scoped_documents: 1,
+            ..ReaderHealth::default()
+        };
+        let partial_json = serde_json::to_string(&partial).unwrap();
+        assert!(!partial_json.contains("\"incomplete\""));
+        assert!(!partial_json.contains("\"retry_after_s\""));
+        assert!(!partial_json.contains("\"enhanced_user_interface\""));
+        assert!(!partial_json.contains("\"silent_selector_warning\""));
+        assert!(!partial_json.contains("\"visual_fallback_active\""));
+        assert_eq!(
+            serde_json::from_str::<ReaderHealth>(&partial_json).unwrap(),
+            partial
+        );
+        assert_eq!(
+            serde_json::from_str::<BaseV9ReaderHealth>(&partial_json).unwrap(),
+            BaseV9ReaderHealth {
+                manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                scoped_documents: 1,
+                ..BaseV9ReaderHealth::default()
+            }
+        );
+
+        let populated = ReaderHealth {
+            incomplete: Some(IncompleteReason::NodeCap),
+            consecutive_failures: 2,
+            retry_after_s: Some(12.5),
+            manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+            enhanced_user_interface: ManualAccessibility::AlreadyOn,
+            scoped_documents: 1,
+            skipped_documents: 3,
+            silent_selector_warning: true,
+            visual_fallback_active: true,
+        };
+        let populated_json = serde_json::to_string(&populated).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReaderHealth>(&populated_json).unwrap(),
+            populated
+        );
+        assert_eq!(
+            serde_json::from_str::<BaseV9ReaderHealth>(&populated_json).unwrap(),
+            BaseV9ReaderHealth {
+                incomplete: Some(IncompleteReason::NodeCap),
+                consecutive_failures: 2,
+                retry_after_s: Some(12.5),
+                manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                enhanced_user_interface: ManualAccessibility::AlreadyOn,
+                scoped_documents: 1,
+                skipped_documents: 3,
+                silent_selector_warning: true,
+                visual_fallback_active: true,
+            }
+        );
+
+        // ReaderBatch omits default `health` altogether (0 bytes) and base v9
+        // decoders restore ReaderHealth::default() via #[serde(default)].
+        let default_batch = ReaderBatch {
+            session_id: "s-1".into(),
+            app: "meet-chrome".into(),
+            pid: 42,
+            reader_generation: 1,
+            call_observation: CallObservation {
+                sequence: 1,
+                snapshot_started_at_ms: 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            events: Vec::new(),
+            health: ReaderHealth::default(),
+        };
+        let default_batch_json = serde_json::to_string(&default_batch).unwrap();
+        assert!(
+            !default_batch_json.contains("\"health\""),
+            "default ReaderHealth should be omitted from ReaderBatch: {default_batch_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ReaderBatch>(&default_batch_json).unwrap(),
+            default_batch
+        );
+        let decoded_v9 = serde_json::from_str::<BaseV9ReaderBatch>(&default_batch_json).unwrap();
+        assert_eq!(decoded_v9.health, BaseV9ReaderHealth::default());
+
+        // Non-default ReaderBatch health serializes with required v9 fields intact.
+        let non_default_batch = ReaderBatch {
+            health: partial,
+            ..default_batch
+        };
+        let non_default_json = serde_json::to_string(&non_default_batch).unwrap();
+        assert!(non_default_json.contains("\"health\""));
+        let decoded_v9_partial =
+            serde_json::from_str::<BaseV9ReaderBatch>(&non_default_json).unwrap();
+        assert_eq!(
+            decoded_v9_partial.health,
+            BaseV9ReaderHealth {
+                manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                scoped_documents: 1,
+                ..BaseV9ReaderHealth::default()
+            }
+        );
+    }
+
+    #[test]
+    fn roster_member_keeps_is_self_explicit_and_omits_none_email_for_base_v9() {
+        let member = RosterMember {
+            name: "Ana Silva".into(),
+            email: None,
+            is_self: false,
+        };
+        let json = serde_json::to_string(&member).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({
+                "name": "Ana Silva",
+                "is_self": false,
+            })
+        );
+        assert_eq!(serde_json::from_str::<RosterMember>(&json).unwrap(), member);
+        assert_eq!(
+            serde_json::from_str::<BaseV9RosterMember>(&json).unwrap(),
+            BaseV9RosterMember {
+                name: "Ana Silva".into(),
+                email: None,
+                is_self: false,
+            }
+        );
+        assert!(
+            serde_json::from_str::<RosterMember>(r#"{"name":"Ana Silva"}"#).is_err(),
+            "RosterMember must keep is_self required on decode"
+        );
+    }
 }

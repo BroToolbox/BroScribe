@@ -153,13 +153,50 @@ pub(crate) fn agent_failure_text(method: &str, error: &IpcError) -> String {
     agent_error_text(error)
 }
 
+/// Maximum idle read-only IPC connections retained by [`SocketTransport`].
+const MAX_POOLED_CLIENTS: usize = 2;
+
+/// I/O errors that indicate an idle pooled socket went stale (peer restarted or
+/// closed the idle connection) and may be retried once on a fresh connection.
+/// Non-stale errors such as `TimedOut` or `InvalidData` are never retried.
+fn is_stale_pooled_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::WriteZero
+    )
+}
+
 pub struct SocketTransport {
     socket: Endpoint,
+    pool: std::sync::Mutex<Vec<Client>>,
 }
 impl SocketTransport {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             socket: Endpoint::new(&data_dir),
+            pool: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_client(&self) -> Option<Client> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn return_client(&self, client: Client) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < MAX_POOLED_CLIENTS {
+            pool.push(client);
         }
     }
 }
@@ -177,11 +214,45 @@ impl Transport for SocketTransport {
         if call.is_mutating() {
             Client::call_mutating(&self.socket, call, DEFAULT_TIMEOUT).map_err(agent_call_error)
         } else {
-            Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
+            // `Call::Subscribe` switches the socket to an output-only event
+            // stream, so it must never borrow from or be returned to the pool.
+            let poolable = !matches!(call, Call::Subscribe);
+            if poolable && let Some(mut client) = self.take_client() {
+                match client.call(call.clone()) {
+                    Ok(value) => {
+                        self.return_client(client);
+                        return Ok(value);
+                    }
+                    Err(CallError::Remote(error)) => {
+                        self.return_client(client);
+                        return Err(error);
+                    }
+                    // Stale pooled connection (agent restarted or closed idle
+                    // socket): drop it and transparently reconnect once.
+                    Err(CallError::NotSent(ref err)) if is_stale_pooled_io(err) => {}
+                    // Non-stale failure (e.g. TimedOut, InvalidData, Uncertain):
+                    // drop the socket without retrying so slow calls never double.
+                    Err(other) => return Err(agent_call_error(other)),
+                }
+            }
+            let mut client = Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
                 .map_err(|e| IpcError::new(AGENT_UNREACHABLE, e.to_string()))?
-                .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?
-                .call(call)
-                .map_err(agent_call_error)
+                .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?;
+            match client.call(call) {
+                Ok(value) => {
+                    if poolable {
+                        self.return_client(client);
+                    }
+                    Ok(value)
+                }
+                Err(CallError::Remote(error)) => {
+                    if poolable {
+                        self.return_client(client);
+                    }
+                    Err(error)
+                }
+                Err(other) => Err(agent_call_error(other)),
+            }
         }
     }
 }
@@ -1718,5 +1789,35 @@ mod tests {
         cx.run_until_parked();
         assert_eq!((client.get(), levels.get()), (0, 2));
         assert_eq!(meters.read_with(cx, |m, _| m.levels()), [-10, -40]);
+    }
+
+    #[test]
+    fn stale_pooled_io_classifier_excludes_timeouts_and_protocol_errors() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::NotConnected,
+            ErrorKind::WriteZero,
+        ] {
+            assert!(
+                is_stale_pooled_io(&Error::new(kind, "stale")),
+                "{kind:?} should trigger a stale-socket reconnect"
+            );
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::InvalidData,
+            ErrorKind::Interrupted,
+            ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                !is_stale_pooled_io(&Error::new(kind, "not stale")),
+                "{kind:?} must not trigger a pooled retry"
+            );
+        }
     }
 }

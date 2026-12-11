@@ -101,4 +101,10 @@ impl ConnectionWriter {
         self.0.write_all(line.as_bytes()).await?;
         self.0.flush().await
     }
+
+    /// Writes a pre-framed line (already terminated with `\n`) without copying, then flushes.
+    pub async fn write_framed_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_all(bytes).await?;
+        self.0.flush().await
+    }
 }
