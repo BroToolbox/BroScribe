@@ -849,3 +849,179 @@ fn parity_about_exposes_the_same_notices_file_as_the_app() {
     assert_eq!(code, 0);
     assert_eq!(value["third_party_notices_path"], notices.to_str().unwrap());
 }
+
+#[test]
+fn settings_preferred_languages_normalizes_falls_back_and_rejects_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    let deps = fixture(root.path());
+    let data = root.path().join("data");
+
+    let (code, value, err) = command(&deps, &["settings", "preferred-languages"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        value,
+        json!({"preferred_languages": ["en"], "configured": false})
+    );
+
+    assert_eq!(
+        command(&deps, &["settings", "default-language", "pt-br"]).0,
+        0
+    );
+    let (code, value, err) = command(&deps, &["settings", "preferred-languages"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        value,
+        json!({"preferred_languages": ["pt-BR"], "configured": false})
+    );
+
+    let (code, value, err) = command(
+        &deps,
+        &["settings", "preferred-languages", "pt-br", "en", "fr"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        value,
+        json!({"preferred_languages": ["pt-BR", "en", "fr"], "configured": true})
+    );
+    assert_eq!(
+        command(&deps, &["settings", "preferred-languages"]).1,
+        json!({"preferred_languages": ["pt-BR", "en", "fr"], "configured": true})
+    );
+
+    let (code, value, err) = command(
+        &deps,
+        &["settings", "preferred-languages", "FR,PT-br,pt-BR,es"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        value,
+        json!({"preferred_languages": ["fr", "pt-BR", "es"], "configured": true})
+    );
+
+    for bad in ["auto", "und", "und-Latn", "not a lang"] {
+        let (code, err_val, _) = command(&deps, &["settings", "preferred-languages", bad]);
+        assert_ne!(code, 0, "expected error for {bad}");
+        assert_eq!(err_val["error"]["code"], "invalid_input", "{bad}");
+    }
+
+    let too_many: String = (0..=broscribe_core::config::MAX_PREFERRED_LANGUAGES)
+        .map(|i| {
+            let a = (b'a' + (i / 26) as u8) as char;
+            let b = (b'a' + (i % 26) as u8) as char;
+            format!("{a}{b}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (code, err_val, _) = command(&deps, &["settings", "preferred-languages", &too_many]);
+    assert_ne!(code, 0);
+    assert_eq!(err_val["error"]["code"], "invalid_input");
+
+    let repeated_en = vec!["en"; broscribe_core::config::MAX_PREFERRED_LANGUAGES + 1].join(",");
+    let (code, err_val, _) = command(&deps, &["settings", "preferred-languages", &repeated_en]);
+    assert_ne!(code, 0);
+    assert_eq!(err_val["error"]["code"], "invalid_input");
+
+    assert_eq!(
+        broscribe_core::config::Config::load(&data)
+            .unwrap()
+            .preferred_languages(),
+        &["fr", "pt-BR", "es"]
+    );
+}
+
+#[test]
+fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() {
+    let root = tempfile::tempdir().unwrap();
+    let deps = fixture(root.path());
+    let data = root.path().join("data");
+
+    let (code, value, _) = command(
+        &deps,
+        &[
+            "setup",
+            "--non-interactive",
+            "--preferred-languages",
+            "pt,bad tag",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert_eq!(value["error"]["code"], "invalid_input");
+    assert!(!broscribe_core::config::Config::path(&data).exists());
+
+    let (code, setup, err) = command(
+        &deps,
+        &[
+            "setup",
+            "--non-interactive",
+            "--preferred-languages",
+            "pt-pt,en,fr",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(setup["preferred_languages"], json!(["pt-PT", "en", "fr"]));
+    assert_eq!(setup["completed_steps"], json!(["languages"]));
+    let next = setup["next"].as_array().unwrap();
+    assert!(!next.iter().any(|item| item == "--preferred-languages"));
+
+    let cfg = broscribe_core::config::Config::load(&data).unwrap();
+    assert_eq!(cfg.default_language, None);
+    assert_eq!(cfg.preferred_languages(), &["pt-PT", "en", "fr"]);
+
+    let (code, passage, err) = command(&deps, &["setup", "voice", "--show-passage"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(passage["lang"], "pt-PT");
+
+    assert_eq!(
+        command(&deps, &["settings", "default-language", "und"]).0,
+        0
+    );
+    let (code, passage, err) = command(&deps, &["setup", "voice", "--show-passage"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(passage["lang"], "pt-PT");
+
+    assert_eq!(command(&deps, &["settings", "default-language", "en"]).0, 0);
+    let (code, passage, err) = command(&deps, &["setup", "voice", "--show-passage"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(passage["lang"], "en");
+
+    let (code, passage, err) = command(
+        &deps,
+        &["setup", "voice", "--show-passage", "--lang", "pt-BR"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(passage["lang"], "pt-BR");
+
+    let (code, setup, err) = command(
+        &deps,
+        &[
+            "setup",
+            "--non-interactive",
+            "--preferred-languages",
+            "fr,en",
+            "--lang",
+            "en",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(setup["preferred_languages"], json!(["fr", "en"]));
+    assert_eq!(setup["language"], "en");
+    let cfg = broscribe_core::config::Config::load(&data).unwrap();
+    assert_eq!(cfg.default_language.as_deref(), Some("en"));
+    assert_eq!(cfg.preferred_languages(), &["fr", "en"]);
+
+    let root2 = tempfile::tempdir().unwrap();
+    let deps2 = fixture(root2.path());
+    assert_eq!(
+        command(&deps2, &["settings", "preferred-languages", "es,en"]).0,
+        0
+    );
+    let (code, done, err) = command(&deps2, &["setup", "languages"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(done["completed_steps"], json!(["languages"]));
+    assert_eq!(
+        broscribe_core::config::Config::load(&root2.path().join("data"))
+            .unwrap()
+            .preferred_languages(),
+        &["es", "en"]
+    );
+}

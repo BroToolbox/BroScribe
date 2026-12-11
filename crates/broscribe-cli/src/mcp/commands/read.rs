@@ -913,6 +913,21 @@ impl Server {
     }
 
     #[tool(
+        description = "Read ordered preferred languages.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_preferred_languages(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
+        self.command_read(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::PreferredLanguages { languages: None },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Read the saved recognition hint words.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]

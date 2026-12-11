@@ -131,6 +131,29 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                 },
             )
         }
+        SettingsCmd::PreferredLanguages { languages } => {
+            let config = if let Some(languages) = languages {
+                Config::update(ctx.data_dir(), |config| {
+                    ctx.check_request_cancelled()?;
+                    config.set_preferred_languages(languages)
+                })?
+                .0
+            } else {
+                ctx.config()?
+            };
+            let preferred = config.effective_preferred_languages();
+            let configured = !config.preferred_languages().is_empty();
+            ctx.emit(
+                json!({
+                    "preferred_languages": preferred,
+                    "configured": configured,
+                }),
+                |out| {
+                    let suffix = if configured { "" } else { " (default)" };
+                    writeln!(out, "Preferred languages: {}{suffix}", preferred.join(", "))
+                },
+            )
+        }
         SettingsCmd::WordList => {
             let config = ctx.config()?;
             ctx.emit(json!({"words": config.hotwords}), |out| {

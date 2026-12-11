@@ -1404,6 +1404,11 @@ pub(crate) enum SettingsCmd {
     LibraryFolder { path: Option<PathBuf> },
     /// Report or set the default meeting language. Use `auto` for detection.
     DefaultLanguage { value: Option<String> },
+    /// Report or set your ordered preferred languages for model scoring and pickers.
+    PreferredLanguages {
+        #[arg(value_name = "LANG", num_args = 1.., value_delimiter = ',')]
+        languages: Option<Vec<String>>,
+    },
     /// Read the saved recognition words. Add words with `setup --words-file`.
     WordList,
     /// Replace the saved recognition word list in one edit.
@@ -2582,6 +2587,8 @@ pub(crate) enum SetupCmd {
     },
     /// Finish the assistant with the progress recorded so far.
     Finish,
+    /// Continue with your current language settings.
+    Languages,
     /// Enroll your voice: read the supplied text aloud for about 30 s (repeat
     /// it if you finish early), then make a separate confirmation reading
     /// with at least 8 s of detected speech. --mic captures the confirmation
@@ -2778,6 +2785,9 @@ pub(crate) struct SetupArgs {
     /// Detect the language of each new recording or import.
     #[arg(long, conflicts_with = "lang")]
     pub auto_language: bool,
+    /// Your ordered preferred languages (comma-separated BCP 47 tags, e.g. pt,en,fr).
+    #[arg(long, value_name = "LANGS", value_delimiter = ',')]
+    pub preferred_languages: Option<Vec<String>>,
     /// Your name (creates or updates the Me person).
     #[arg(long)]
     pub name: Option<String>,

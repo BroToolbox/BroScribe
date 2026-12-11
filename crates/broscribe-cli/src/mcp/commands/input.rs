@@ -67,6 +67,7 @@ impl AppSetting {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CompletableStep {
+    Languages,
     MeetingApps,
     Summaries,
     Assistant,
@@ -75,6 +76,7 @@ pub(super) enum CompletableStep {
 impl CompletableStep {
     pub(super) fn into_cli(self) -> SetupCmd {
         match self {
+            Self::Languages => SetupCmd::Languages,
             Self::MeetingApps => SetupCmd::MeetingApps {
                 app: None,
                 policy: None,
@@ -751,6 +753,16 @@ pub(super) struct NamingInput {
 pub(super) struct DefaultLanguageInput {
     /// BCP 47 tag or `auto`.
     pub(super) language: String,
+}
+
+const _: () = assert!(broscribe_core::config::MAX_PREFERRED_LANGUAGES == 32);
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PreferredLanguagesInput {
+    /// Ordered BCP 47 language tags (1–32 entries).
+    #[schemars(length(min = 1, max = 32))]
+    pub(super) languages: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]

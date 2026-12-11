@@ -2066,6 +2066,11 @@ fn mcp_command_reads_use_cli_rows_and_error_codes() {
                 empty(),
                 &["settings", "default-language"],
             ),
+            (
+                "get_preferred_languages",
+                empty(),
+                &["settings", "preferred-languages"],
+            ),
             ("get_word_list", empty(), &["settings", "word-list"]),
             ("get_window_settings", empty(), &["settings", "window"]),
             (
@@ -2361,6 +2366,11 @@ fn mcp_writes_share_cli_validation_and_persist_expected_changes() {
                 "set_default_language",
                 json!({"language":"pt-BR"}),
                 vec!["settings", "default-language", "pt-BR"],
+            ),
+            (
+                "set_preferred_languages",
+                json!({"languages":["pt-br","en"]}),
+                vec!["settings", "preferred-languages", "pt-br", "en"],
             ),
             (
                 "set_speaker_grouping",
@@ -4660,6 +4670,88 @@ fn mcp_unconfirm_exact_fenced_retry_resumes_grouped_separation() {
             remaining.iter().all(|e| e.source.speaker_id == Some(s2)),
             "only separated S2's reconciled weak sample may remain: {remaining:?}"
         );
+        client.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn mcp_preferred_languages_validates_strictly_and_separates_setup_completion() {
+    with_parity_client(|client, root, _| async move {
+        let data = root.join("data");
+
+        let initial = ok(&client, "get_preferred_languages", json!({})).await;
+        assert_eq!(
+            initial,
+            json!({"preferred_languages": ["en"], "configured": false})
+        );
+
+        let saved = ok(
+            &client,
+            "set_preferred_languages",
+            json!({"languages": ["PT-br", "en", "pt-br", "fr"]}),
+        )
+        .await;
+        assert_eq!(
+            saved,
+            json!({"preferred_languages": ["pt-BR", "en", "fr"], "configured": true})
+        );
+        assert!(
+            !Config::load(&data)
+                .unwrap()
+                .setup
+                .completed_steps
+                .iter()
+                .any(|s| s == "languages"),
+            "ordinary preference write must not mark setup languages complete"
+        );
+
+        let too_many: Vec<String> = (0..=broscribe_core::config::MAX_PREFERRED_LANGUAGES)
+            .map(|i| {
+                let a = (b'a' + (i / 26) as u8) as char;
+                let b = (b'a' + (i % 26) as u8) as char;
+                format!("{a}{b}")
+            })
+            .collect();
+        for bad in [
+            json!({"languages": []}),
+            json!({"languages": ["und"]}),
+            json!({"languages": ["auto"]}),
+            json!({"languages": ["bad tag"]}),
+            json!({"languages": too_many}),
+            json!({"languages": vec!["en"; broscribe_core::config::MAX_PREFERRED_LANGUAGES + 1]}),
+        ] {
+            let reply = call(&client, "set_preferred_languages", bad.clone()).await;
+            assert_eq!(reply.is_error, Some(true), "expected error for {bad}");
+        }
+        let extra = client
+            .call_tool(
+                CallToolRequestParams::new("set_preferred_languages".to_owned()).with_arguments(
+                    json!({"languages": ["en"], "extra": true})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await;
+        assert!(
+            extra.is_err() || matches!(extra, Ok(ref r) if r.is_error == Some(true)),
+            "expected unknown-field rejection: {extra:?}"
+        );
+        assert_eq!(
+            ok(&client, "get_preferred_languages", json!({})).await,
+            json!({"preferred_languages": ["pt-BR", "en", "fr"], "configured": true})
+        );
+
+        let completed = ok(&client, "complete_setup_step", json!({"step": "languages"})).await;
+        assert!(
+            completed["completed_steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "languages"),
+            "complete_setup_step(languages) should record completion: {completed}"
+        );
+
         client.cancel().await.unwrap();
     });
 }
