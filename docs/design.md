@@ -944,6 +944,18 @@ A move whose files could not be checked spends no processing attempt and waits `
 - Changing the speaker-embedding model needs new embeddings. BroScribe recomputes them from recordings that still exist; for the rest, it keeps the old model's embeddings and matches them only against embeddings from that same model.
 - Forget-voice deletes a person's `voiceprints.json`, their `enrollment/` recordings (in the same library write transaction) and the centroids of their speakers in meetings. Forget-person also deletes `person.md` and turns their speakers anonymous. Forget-person includes cached directory photos in the same removal, under the integration locks that fence concurrent photo publication. A photo that cannot be checked or removed leaves the forget pending. Activity retries that same inventory.
 
+**Dictation Recents.** Each profile keeps dictation history under `<data_dir>/dictation/`.
+`recents.json` stores the text and delivery outcome, `.lock` serializes writes, and
+`audio/d-<16 lowercase hex digits>.wav` holds optional audio. On Unix, directories
+are created with mode `0700` and files with mode `0600`. Reads show the newest
+entries first. Appends and retention sweeps keep the newest 5, 10 (default), 25,
+50, or 100 entries, according to the configured cap. Audio is off by default.
+The retention choices are 3, 14, or 90 days from creation. A sweep immediately
+applies a lower cap or shorter retention, removes expired and orphaned audio,
+and cleans up interrupted atomic writes. Longer retention leaves existing
+expiration dates in effect. `uninstall --remove-data` removes the Recents store,
+including its audio and recognized temporary files.
+
 ### 7.2 Settings
 
 **Recordings (audio and video kept by BroScribe):**

@@ -8,6 +8,8 @@ pub mod cleanup;
 pub mod config;
 pub mod confirmation;
 pub mod detected_apps;
+pub mod dictation;
+pub mod dictation_config;
 pub mod display_units;
 pub mod error;
 pub mod export;
