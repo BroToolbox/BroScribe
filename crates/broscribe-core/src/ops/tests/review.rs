@@ -251,13 +251,15 @@ fn rejected_voice_without_evidence() -> Meeting {
 
 #[test]
 fn identity_conflict_dismissal_stays_hidden_until_restored() {
-    let mut m = rejected_voice_without_evidence();
+    let m = rejected_voice_without_evidence();
     let (_tmp, lib) = setup(
         vec![(Person::new(pid(ANA), "Rina Example"), vec![])],
         vec![],
     );
-    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
-    assert_eq!(m.review_notes.len(), 1);
+    let people = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(m.review_notes.is_empty());
+    let initial_notes: Vec<_> = visible_review_notes(&m, &people).collect();
+    assert_eq!(initial_notes.len(), 1);
     with_index(&lib, |tx, index| {
         tx.create_meeting_dir(&m)?;
         tx.save_meeting(&m)?;
@@ -275,8 +277,9 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
     assert_eq!(review_count(&lib, &config).unwrap(), 1);
 
     dismiss(&lib, 1).unwrap();
-    let mut dismissed = lib.load_meeting(&mid(MA)).unwrap();
-    let notes_after_dismissal = dismissed.review_notes.clone();
+    let dismissed = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(dismissed.review_notes.is_empty());
+    assert!(visible_review_notes(&dismissed, &people).next().is_none());
     assert_eq!(
         dismissed.speakers[0].identity_conflict,
         m.speakers[0].identity_conflict
@@ -285,17 +288,14 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
     assert!(work.queue.entries.is_empty());
     assert_eq!(work.decision_count(), 0);
     assert_eq!(review_count(&lib, &config).unwrap(), 0);
-    refresh_identity_conflict_notes(&lib, &mut dismissed).unwrap();
-    assert!(dismissed.review_notes.is_empty());
-    assert_eq!(notes_after_dismissal, dismissed.review_notes);
 
     restore(&lib, 1).unwrap();
-    let mut restored = lib.load_meeting(&mid(MA)).unwrap();
-    assert_eq!(restored.review_notes, m.review_notes);
+    let restored = lib.load_meeting(&mid(MA)).unwrap();
+    assert!(restored.review_notes.is_empty());
+    let restored_notes: Vec<_> = visible_review_notes(&restored, &people).collect();
+    assert_eq!(restored_notes, initial_notes);
     assert_eq!(pending(&lib), vec![sid(1)]);
     assert_eq!(review_count(&lib, &config).unwrap(), 1);
-    refresh_identity_conflict_notes(&lib, &mut restored).unwrap();
-    assert_eq!(restored.review_notes, m.review_notes);
 }
 
 #[test]

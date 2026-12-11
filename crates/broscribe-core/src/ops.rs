@@ -82,9 +82,8 @@ pub use grouping::{
     mark_not_same, reconcile_auto_groups, sanitize_overlay, speaker_revision, ungroup_speakers,
 };
 pub use identity_conflict::{
-    IdentityConflict, UserSpeakerEvidence, identity_conflict_labels,
-    refresh_identity_conflict_notes, refresh_identity_conflict_notes_with_people,
-    visible_identity_conflict, visible_review_notes,
+    IdentityConflict, UserSpeakerEvidence, identity_conflict_labels, visible_identity_conflict,
+    visible_review_notes,
 };
 pub use identity_review::{
     IdentifyBatch, IdentifyOutcome, IdentityGroup, IdentityOccurrence, identify_batch,
@@ -1604,9 +1603,6 @@ pub fn name_speaker(
     }
 
     meeting.updated_at = schema::now();
-    if regroup.separated.is_empty() {
-        refresh_identity_conflict_notes(&lib, &mut meeting)?;
-    }
     tx.save_meeting(&meeting)?;
     index.upsert_meeting(tx, &meeting)?;
     let changed = created
@@ -1825,9 +1821,7 @@ pub fn reject_suggestion(
         });
     }
     let retention = if changed {
-        if separated.is_empty() {
-            refresh_identity_conflict_notes(&lib, &mut meeting)?;
-        } else {
+        if !separated.is_empty() {
             live_speaker::line_evidence_changed(tx, &mut meeting)?;
         }
         let revision = TranscriptRevision::capture(&meeting)?;
@@ -2946,7 +2940,6 @@ fn unconfirm_speaker_inner(
     let staged_weak = stage_weak_samples_with_base(&lib, &meeting, &changes, &base_overrides)?;
 
     meeting.set_generated_stale();
-    refresh_identity_conflict_notes(&lib, &mut meeting)?;
     let revision = TranscriptRevision::capture(&meeting)?;
     // Record recheck requests before publishing any file changes.
     let learning = learning::request_for_publication(tx, model, &revision)?;
@@ -4292,7 +4285,6 @@ fn forget_records(
                 crate::live_identity::refresh_review_notes(&mut meeting, &remaining_names);
             }
             guard_automatic_names(&mut meeting);
-            refresh_identity_conflict_notes(&lib, &mut meeting)?;
         }
         out.speakers_changed += before
             .speakers

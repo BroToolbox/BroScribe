@@ -46,7 +46,7 @@ pub(crate) fn realign(
 ) -> Result<(usize, Option<PathBuf>)> {
     let mut meeting = tx.library().load_meeting(meeting_id)?;
     let participants = meeting.participants.clone();
-    let before_notes = meeting.review_notes.clone();
+    let before_speakers = meeting.speakers.clone();
     let before = speaker_states(&meeting);
     let mut people = tx.library().list_people()?;
     let mut writes = CaptionWrites::default();
@@ -66,12 +66,11 @@ pub(crate) fn realign(
         return Ok((0, kept));
     }
     let changes = speaker_changes(&meeting, before);
-    ops::refresh_identity_conflict_notes(tx.library(), &mut meeting)?;
     // A caption link to an already correctly named speaker changes no
     // assignment but must persist, so a later rename or forget is honoured.
     if changes.is_empty()
         && meeting.participants == participants
-        && meeting.review_notes == before_notes
+        && meeting.speakers == before_speakers
     {
         return Ok((0, kept));
     }
@@ -1478,13 +1477,21 @@ pub(crate) mod tests {
         })
         .unwrap();
         let saved = fx.lib.load_meeting(&id).unwrap();
+        let people = broscribe_core::render::PeopleLookup::new(fx.lib.list_people().unwrap());
         assert_eq!(
             saved.speaker(speaker_id).unwrap().assignment,
             Assignment::None
         );
-        assert!(saved.review_notes.iter().any(
-            |note| note.text.contains(&caption_person.name) && note.text.contains(&person.name)
-        ));
+        assert!(
+            saved.review_notes.iter().all(|note| {
+                note.source != broscribe_core::schema::ReviewSource::SpeakerIdentity
+            })
+        );
+        assert!(ops::visible_review_notes(&saved, &people).any(|(_, note)| {
+            note.source == broscribe_core::schema::ReviewSource::SpeakerIdentity
+                && note.text.contains(&caption_person.name)
+                && note.text.contains(&person.name)
+        }));
         assert!(
             fx.lib
                 .load_voiceprints(&caption_person.id)
@@ -1500,9 +1507,16 @@ pub(crate) mod tests {
                 .iter()
                 .all(|s| s.named_person() != Some(&caption_person.id))
         );
-        assert!(saved.review_notes.iter().any(
-            |note| note.text.contains(&caption_person.name) && note.text.contains(&person.name)
-        ));
+        assert!(
+            saved.review_notes.iter().all(|note| {
+                note.source != broscribe_core::schema::ReviewSource::SpeakerIdentity
+            })
+        );
+        assert!(ops::visible_review_notes(&saved, &people).any(|(_, note)| {
+            note.source == broscribe_core::schema::ReviewSource::SpeakerIdentity
+                && note.text.contains(&caption_person.name)
+                && note.text.contains(&person.name)
+        }));
     }
 
     #[test]

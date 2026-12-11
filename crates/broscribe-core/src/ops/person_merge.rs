@@ -654,7 +654,6 @@ pub fn merge_people(
         for mut meeting in meetings {
             live_identity::refresh_review_notes(&mut meeting, &names);
             super::guard_automatic_names(&mut meeting);
-            super::refresh_identity_conflict_notes(&lib, &mut meeting)?;
             meeting.updated_at = schema::now();
             tx.save_meeting_keeping_templates(&meeting, Some(&mut kept_templates))?;
             index.upsert_meeting(tx, &meeting)?;

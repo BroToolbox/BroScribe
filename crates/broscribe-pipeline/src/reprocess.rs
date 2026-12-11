@@ -649,7 +649,6 @@ fn reprocess_published(
             crate::live_identity::recheck_meeting(tx.library(), &mut cur)?;
             ops::guard_automatic_names(&mut cur);
             ops::reconcile_live_speakers(tx.library(), &mut cur, &env.config.live)?;
-            ops::refresh_identity_conflict_notes(tx.library(), &mut cur)?;
             ops::sync_weak_samples(
                 tx,
                 &cur,
@@ -893,7 +892,6 @@ fn reprocess_published(
             )?;
             ops::guard_automatic_names(&mut done);
             ops::reconcile_live_speakers(tx.library(), &mut done, &env.config.live)?;
-            ops::refresh_identity_conflict_notes(tx.library(), &mut done)?;
             ops::sync_weak_samples(
                 tx,
                 &done,

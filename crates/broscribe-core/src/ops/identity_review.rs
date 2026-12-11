@@ -470,7 +470,6 @@ pub fn identify_batch(
         let mut meeting = lib.load_meeting(&occurrence.meeting_id)?;
         if let Some(speaker) = meeting.speaker_mut(occurrence.speaker_id) {
             speaker.identity_conflict = Some(conflict.clone());
-            super::refresh_identity_conflict_notes(&lib, &mut meeting)?;
             super::save_and_index(tx, index, &mut meeting)?;
         }
     }

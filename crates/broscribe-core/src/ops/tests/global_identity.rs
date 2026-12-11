@@ -147,11 +147,11 @@ fn batch_skips_the_occurrence_with_a_different_saved_line_name() {
     assert_eq!(out.skipped_conflicts[0].meeting_id, mid(MB));
     let b = lib.load_meeting(&mid(MB)).unwrap();
     assert_eq!(b.speakers[0].assignment, Assignment::None);
-    assert!(
-        b.review_notes
-            .iter()
-            .any(|note| note.text.contains("Ana Example") && note.text.contains("Bia Example"))
-    );
+    assert!(b.review_notes.is_empty());
+    let people = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(visible_review_notes(&b, &people).any(|(_, note)| {
+        note.text.contains("Ana Example") && note.text.contains("Bia Example")
+    }));
     assert!(
         !lib.load_voiceprints(&pid(ANA))
             .unwrap()
@@ -234,13 +234,11 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
         ],
         vec![m.clone()],
     );
-    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
+    let people_before = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(m.review_notes.is_empty());
     assert!(
-        m.review_notes
-            .iter()
-            .any(|note| note.text.contains("Voice 3"))
+        visible_review_notes(&m, &people_before).any(|(_, note)| note.text.contains("Voice 3"))
     );
-    lib.write(|tx| tx.save_meeting(&m)).unwrap();
     let request = MergePeople {
         keep: pid(ANA),
         source: pid(BIA),
@@ -253,7 +251,9 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
     })
     .unwrap();
     let after = lib.load_meeting(&mid(MA)).unwrap();
+    let people_after = crate::render::PeopleLookup::new(lib.list_people().unwrap());
     assert!(after.review_notes.is_empty());
+    assert!(visible_review_notes(&after, &people_after).next().is_none());
     for id in [sid(2), sid(3)] {
         let speaker = after.speaker(id).unwrap();
         assert_eq!(speaker.assignment, Assignment::None);
@@ -272,8 +272,10 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
     })
     .unwrap();
     let split = lib.load_meeting(&mid(MA)).unwrap();
-    assert_eq!(split.review_notes.len(), 1);
-    assert!(split.review_notes[0].text.contains("Review Voice 4."));
+    assert!(split.review_notes.is_empty());
+    let split_notes: Vec<_> = visible_review_notes(&split, &people_after).collect();
+    assert_eq!(split_notes.len(), 1);
+    assert!(split_notes[0].1.text.contains("Review Voice 4."));
 }
 
 #[test]

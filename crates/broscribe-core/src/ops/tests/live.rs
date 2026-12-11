@@ -354,10 +354,15 @@ fn conflicting_live_or_saved_line_names_block_automatic_voice_naming() {
     resolve_meeting(&mut mixed, MODEL, &people, Some(&thresholds()), None).unwrap();
     reconcile_live_speakers(&lib, &mut mixed, &LiveConfig::default()).unwrap();
     assert_eq!(mixed.speakers[0].assignment, Assignment::None);
-    let note = mixed
-        .review_notes
-        .iter()
-        .find(|note| note.source == ReviewSource::SpeakerIdentity)
+    assert!(
+        mixed
+            .review_notes
+            .iter()
+            .all(|note| note.source != ReviewSource::SpeakerIdentity)
+    );
+    let people_lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    let (_, note) = visible_review_notes(&mixed, &people_lookup)
+        .find(|(_, note)| note.source == ReviewSource::SpeakerIdentity)
         .unwrap();
     for word in [ANA_NAME, BIA_NAME, "00:00:01", "00:00:07"] {
         assert!(note.text.contains(word), "{}", note.text);
@@ -406,8 +411,11 @@ fn identity_conflict_messages_distinguish_people_with_the_same_name() {
     let mut m = speaker_lines(&[BIA, BIA]);
     m.speakers[0].identity_conflict =
         UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
-    refresh_identity_conflict_notes(&lib, &mut m).unwrap();
-    let note = &m.review_notes[0].text;
+    assert!(m.review_notes.is_empty());
+    let people_lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    let notes: Vec<_> = visible_review_notes(&m, &people_lookup).collect();
+    assert_eq!(notes.len(), 1);
+    let note = notes[0].1.text.clone();
     assert!(note.contains("Rina Example (rina@example.test)"), "{note}");
     assert!(note.contains("Rina Example (profile b2b2b2)"), "{note}");
     with_index(&lib, |tx, index| {

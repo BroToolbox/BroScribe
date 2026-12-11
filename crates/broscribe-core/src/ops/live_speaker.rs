@@ -191,7 +191,7 @@ pub fn reconcile_live_speakers(
             review::clear_dismissal(meeting, id);
         }
     }
-    super::refresh_identity_conflict_notes(lib, meeting)
+    Ok(())
 }
 
 fn live_person(lib: &Library, person: &PersonId) -> Result<Option<schema::Person>> {
@@ -451,5 +451,5 @@ pub(super) fn line_evidence_changed(tx: &mut WriteTx<'_>, meeting: &mut Meeting)
     if !changes.is_empty() {
         super::sync_weak_samples(tx, meeting, &changes)?;
     }
-    super::refresh_identity_conflict_notes(tx.library(), meeting)
+    Ok(())
 }

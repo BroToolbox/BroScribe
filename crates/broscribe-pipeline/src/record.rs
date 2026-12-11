@@ -1562,7 +1562,6 @@ fn publish_pass(
             ops::guard_automatic_names(&mut meeting);
             ops::reconcile_live_speakers(tx.library(), &mut meeting, &env.config.live)?;
         }
-        ops::refresh_identity_conflict_notes(tx.library(), &mut meeting)?;
         let changes = crate::caption_replay::speaker_changes(&meeting, before);
         ops::sync_weak_samples(tx, &meeting, &changes)?;
         let dir = match existing_dir {
