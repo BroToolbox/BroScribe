@@ -2200,19 +2200,24 @@ impl Index {
         exclude: &[MeetingId],
         limit: usize,
     ) -> Result<Vec<MeetingId>> {
+        let meetings = self.dated_meetings();
+        let sql_limit = i64::try_from(limit.saturating_add(exclude.len())).unwrap_or(i64::MAX);
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT s.meeting_id, m.started_unix
                  FROM speakers s
-                 JOIN meetings m ON m.id = s.meeting_id
+                 JOIN {meetings} m ON m.id = s.meeting_id
                  WHERE s.person_id = ?1
                    AND s.assignment = 'confirmed'
                    AND m.recording_state = 'available'
-                 ORDER BY m.started_unix DESC, m.id ASC",
-            )
+                 ORDER BY m.started_unix DESC, m.id ASC
+                 LIMIT ?2"
+            ))
             .map_err(db)?;
-        let mut rows = stmt.query([person.as_str()]).map_err(db)?;
+        let mut rows = stmt
+            .query(rusqlite::params![person.as_str(), sql_limit])
+            .map_err(db)?;
         let mut ids = Vec::new();
         while ids.len() < limit
             && let Some(row) = rows.next().map_err(db)?

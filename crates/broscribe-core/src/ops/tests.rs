@@ -2627,6 +2627,43 @@ fn reference_clip_finds_a_kept_recording_when_every_retained_sample_lost_its_aud
 }
 
 #[test]
+fn reference_clip_index_exclusions_fallback_and_corrupt_voiceprints() {
+    // 11 meetings with available audio: the newest 10 have no clean line
+    // (overlapping speech) and the 11th (oldest) has a clean line.
+    // Excluding the newest must not consume one of the 10 indexed slots.
+    let mut meetings: Vec<Meeting> = (2..=11)
+        .map(|day| {
+            ana_and_bruno(
+                &format!("m-00e0{day:02x}"),
+                day,
+                &[(0.0, 4.0)],
+                &[(0.0, 4.0)],
+            )
+        })
+        .collect();
+    meetings.push(ana_and_bruno(MA, 1, &[(20.0, 24.0)], &[]));
+    let (tmp, lib) = known_voice_library(meetings);
+
+    // Without exclusion, the 10 indexed meetings have no clean line, so the
+    // lookup falls back to untried retained voiceprints and finds MA.
+    assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 20.0, 24.0)));
+
+    // Remove voiceprints.json (corrupt/missing): index path still runs; without
+    // exclusion the newest 10 have no clean line, and excluding the newest lets
+    // the 11th (MA) enter the 10 indexed slots and succeed.
+    std::fs::write(
+        lib.person_dir(&pid(ANA)).join("voiceprints.json"),
+        b"{not valid json",
+    )
+    .unwrap();
+    assert_eq!(known_voice(&tmp, &lib, &[]), None);
+    assert_eq!(
+        known_voice(&tmp, &lib, &["m-00e00b"]),
+        Some((MA.into(), 20.0, 24.0))
+    );
+}
+
+#[test]
 fn clip_of_sample_narrows_a_range_less_sample_to_one_turn_of_its_speaker() {
     // An earlier version saved Ana's 10–103 s span without ranges: Bruno
     // speaks for most of it. Players narrow it to her longest turn in it.
@@ -2679,6 +2716,17 @@ fn clip_of_sample_narrows_a_range_less_sample_to_one_turn_of_its_speaker() {
     assert_eq!(
         span(clip_of_sample_in_meeting(None, &person, &src)),
         Some((10.0, 103.0))
+    );
+    // Non-finite segment bounds must be ignored rather than clamped to (from, to).
+    let mut non_finite = m.clone();
+    non_finite.segments.push(Segment {
+        start: f64::NAN,
+        end: f64::INFINITY,
+        ..seg(3, 1, 0.0, "corrupt")
+    });
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&non_finite), &person, &src)),
+        Some((100.0, 103.0))
     );
 }
 

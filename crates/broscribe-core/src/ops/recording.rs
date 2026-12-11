@@ -809,7 +809,10 @@ pub fn clip_of(person: &PersonId, src: &VoiceprintSource) -> Option<Clip> {
 /// meeting sample saved without ranges by an earlier version, whose stored
 /// span can hold other voices between its speaker's turns.
 pub fn sample_reads_meeting(src: &VoiceprintSource) -> bool {
-    src.ranges.is_empty() && src.meeting_id.is_some() && src.kind != VoiceprintKind::Enrollment
+    src.ranges.is_empty()
+        && src.meeting_id.is_some()
+        && src.kind != VoiceprintKind::Enrollment
+        && src.line.is_none()
 }
 
 /// [`clip_of`], with a legacy range-less meeting sample narrowed to one
@@ -855,7 +858,7 @@ pub fn clip_of_sample_in_meeting(
             let mut named = meeting
                 .speakers
                 .iter()
-                .filter(|s| s.person_id.as_ref() == Some(person));
+                .filter(|s| s.named_person() == Some(person));
             match (named.next(), named.next()) {
                 (Some(s), None) => s.id,
                 _ => return stored,
@@ -866,7 +869,8 @@ pub fn clip_of_sample_in_meeting(
     if !from.is_finite() || !to.is_finite() {
         return stored;
     }
-    let within = |(a, b): (f64, f64)| (a.max(from), b.min(to));
+    let within =
+        |(a, b): (f64, f64)| (a.is_finite() && b.is_finite()).then(|| (a.max(from), b.min(to)));
     let attribution = super::effective_attribution(meeting);
     let turn = longest(
         meeting
@@ -876,7 +880,7 @@ pub fn clip_of_sample_in_meeting(
             .filter(|(s, a)| {
                 s.speaker == Some(speaker) && a.line_person().is_none_or(|p| p == person)
             })
-            .map(|(s, _)| within((s.start, s.end))),
+            .filter_map(|(s, _)| within((s.start, s.end))),
     )
     .or_else(|| {
         let centroid = meeting.speaker(speaker)?.centroid.as_ref()?;
@@ -884,7 +888,7 @@ pub fn clip_of_sample_in_meeting(
             centroid
                 .ranges
                 .iter()
-                .map(|&[a, b]| within((f64::from(a), f64::from(b)))),
+                .filter_map(|&[a, b]| within((f64::from(a), f64::from(b)))),
         )
     });
     match (turn, stored) {

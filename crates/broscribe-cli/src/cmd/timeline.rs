@@ -188,7 +188,7 @@ fn sample_row<'a>(
             .or_insert_with(|| lib.load_meeting(id).ok())
             .as_ref()
     });
-    // The stretch `person-clip` exports ([`ops::clip_of_sample`]).
+    // The stretch `people clip` exports ([`ops::clip_of_sample`]).
     let clip = ops::clip_of_sample_in_meeting(meeting, person, source);
     let audio_available = match &clip {
         Some(clip) => matches!(
@@ -197,7 +197,7 @@ fn sample_row<'a>(
         ),
         None => false,
     };
-    // The stretch `person-clip` exports, not the stored span across turns.
+    // The stretch `people clip` exports, not the stored span across turns.
     let (from_s, to_s) = clip.map_or((source.start, source.end), |c| (c.start_s, c.end_s));
     Ok(Sample {
         id: &vp.id,
@@ -377,7 +377,7 @@ mod tests {
             created_at: broscribe_core::schema::now(),
         };
         let row = sample_row(&lib, dir.path(), &person, &vp, &mut Meetings::new()).unwrap();
-        // `person-clip` exports `clip_of_sample` of the sample with this ID.
+        // `people clip` exports `clip_of_sample` of the sample with this ID.
         let clip = ops::clip_of_sample(&lib, &person, &vp.source).unwrap();
         assert_eq!((row.from_s, row.to_s), (clip.start_s, clip.end_s));
         assert_eq!(row.duration_s, clip.end_s - clip.start_s);
