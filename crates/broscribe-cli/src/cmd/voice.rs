@@ -664,7 +664,7 @@ pub(super) fn setup_voice(ctx: &mut Ctx<'_>, a: VoiceArgs) -> Result<()> {
             config
                 .default_language
                 .clone()
-                .filter(|t| broscribe_core::config::valid_language_tag(t))
+                .filter(|t| broscribe_core::config::valid_preferred_language_tag(t))
         })
         .or_else(|| config.preferred_languages().first().cloned());
 

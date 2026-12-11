@@ -26,7 +26,7 @@ use broscribe_core::{
         ExportConfig, IdentityCheckConfig, LiveConfig, Locale, McpConfig, PanelConfig, Profile,
         ProviderConfig, ReadingSize, Retention, SetupProgress, SpeakerGrouping,
         SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset, TemplatesConfig, ThemeChoice,
-        Thresholds, UpdateSettings, normalize_language_tag, valid_preferred_language_tag,
+        Thresholds, UpdateSettings, valid_preferred_language_tag,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -127,24 +127,10 @@ fn valid_thresholds_strategy() -> impl Strategy<Value = Thresholds> {
 
 fn preferred_languages_strategy() -> impl Strategy<Value = Vec<String>> {
     prop::collection::vec(
-        "[a-z]{2,3}(-[A-Z]{2})?".prop_filter("exclude und and normalize", |tag| {
-            valid_preferred_language_tag(tag)
-        }),
+        "[a-z]{2,3}(-[A-Z]{2})?"
+            .prop_filter("exclude und", |tag| valid_preferred_language_tag(tag)),
         0..=6,
     )
-    .prop_map(|tags| {
-        let mut out: Vec<String> = Vec::new();
-        for tag in tags {
-            if let Some(norm) = normalize_language_tag(&tag)
-                && !out
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&norm))
-            {
-                out.push(norm);
-            }
-        }
-        out
-    })
 }
 
 fn valid_config_strategy() -> impl Strategy<Value = Config> {
