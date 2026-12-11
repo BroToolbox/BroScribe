@@ -817,9 +817,7 @@ fn download(
                     ),
                 ));
             }
-            if let Some(tag) = strong_etag(response.headers()) {
-                etag = Some(tag);
-            }
+            etag = strong_etag(response.headers());
             if resuming {
                 // Server ignored Range or If-Range mismatched: restart cleanly from byte 0.
                 if let Some(w) = file.as_mut() {
@@ -876,6 +874,13 @@ fn download(
                     break;
                 }
             }
+        }
+
+        if stream_err.is_none() && written < pinned {
+            stream_err = Some(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("download ended early after {written} of {pinned} bytes"),
+            ));
         }
 
         match stream_err {
@@ -2322,38 +2327,97 @@ mod tests {
 
     /// Multi-request mock HTTP server returning scripted raw `(headers, body)`
     /// responses in order and recording every request header block received.
-    fn serve_scripted(
-        path: &str,
-        responses: Vec<(String, Vec<u8>)>,
-    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    /// Uses a non-blocking listener with a bounded accept deadline and explicit
+    /// stop flag so an early client error never hangs `finish()`/`Drop`, while
+    /// keeping the listener open until shutdown to catch unexpected retries.
+    struct ScriptedServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<Vec<String>>>,
+    }
+
+    impl ScriptedServer {
+        fn finish(mut self) -> Vec<String> {
+            self.stop.store(true, Ordering::Release);
+            self.handle
+                .take()
+                .expect("scripted server already joined")
+                .join()
+                .unwrap()
+        }
+
+        fn finish_after(self, linger: Duration) -> Vec<String> {
+            std::thread::sleep(linger);
+            self.finish()
+        }
+    }
+
+    impl Drop for ScriptedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn serve_scripted(path: &str, responses: Vec<(String, Vec<u8>)>) -> ScriptedServer {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for (head, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut req_head = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
+            let mut next = responses.into_iter();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_head = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            req_head.push_str(&line);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        seen.push(req_head);
+                        let _ = stream.set_nodelay(true);
+                        if let Some((head, body)) = next.next() {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 500 Unexpected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
                     }
-                    req_head.push_str(&line);
-                    if line == "\r\n" {
-                        break;
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
+                    Err(_) => break,
                 }
-                seen.push(req_head);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
             }
             seen
         });
-        (format!("http://127.0.0.1:{port}/files/{path}"), handle)
+        ScriptedServer {
+            url: format!("http://127.0.0.1:{port}/files/{path}"),
+            stop,
+            handle: Some(handle),
+        }
     }
 
     #[test]
@@ -2373,9 +2437,9 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let (url, server) = serve_scripted(name, vec![(head, body.clone())]);
+            let server = serve_scripted(name, vec![(head, body.clone())]);
             let mut f = plain(name, &body);
-            f.url = url;
+            f.url = server.url.clone();
             let model = entry("enc-test", vec![f]);
             assert_eq!(
                 pull(
@@ -2389,8 +2453,13 @@ mod tests {
                 PullOutcome::Installed,
                 "{name}"
             );
-            let reqs = server.join().unwrap();
-            assert_eq!(reqs.len(), 1);
+            let reqs = server.finish();
+            assert_eq!(
+                reqs.len(),
+                1,
+                "{name}: expected 1 request, received {}",
+                reqs.len()
+            );
             let lower = reqs[0].to_ascii_lowercase();
             assert!(
                 lower.contains(&format!("accept-encoding: {want_encoding}")),
@@ -2410,7 +2479,7 @@ mod tests {
         let total = payload.len();
         let remaining = total - split;
 
-        let (url, server) = serve_scripted(
+        let server = serve_scripted(
             "weights.bin",
             vec![
                 // First response declares full Content-Length + strong ETag,
@@ -2433,7 +2502,7 @@ mod tests {
         );
 
         let mut f = plain("weights.bin", &payload);
-        f.url = url;
+        f.url = server.url.clone();
         let model = entry("resumed", vec![f]);
         let mut progress_points = Vec::new();
         assert_eq!(
@@ -2448,8 +2517,13 @@ mod tests {
             PullOutcome::Installed
         );
 
-        let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
+        let reqs = server.finish();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected 2 requests, received {}",
+            reqs.len()
+        );
         let req2 = reqs[1].to_ascii_lowercase();
         assert!(req2.contains(&format!("range: bytes={split}-")), "{req2}");
         assert!(req2.contains("if-range: \"v1-strong\""), "{req2}");
@@ -2484,7 +2558,7 @@ mod tests {
         let split = 4_000usize;
         let total = payload.len();
 
-        let (url, server) = serve_scripted(
+        let server = serve_scripted(
             "weights.onnx",
             vec![
                 (
@@ -2504,7 +2578,7 @@ mod tests {
         );
 
         let mut f = plain("weights.onnx", &payload);
-        f.url = url;
+        f.url = server.url.clone();
         let model = entry("fallback200", vec![f]);
         let mut most = 0u64;
         assert_eq!(
@@ -2518,8 +2592,13 @@ mod tests {
             .unwrap(),
             PullOutcome::Installed
         );
-        let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
+        let reqs = server.finish();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected 2 requests, received {}",
+            reqs.len()
+        );
         assert!(
             reqs[1]
                 .to_ascii_lowercase()
@@ -2538,11 +2617,271 @@ mod tests {
     }
 
     #[test]
+    fn download_clears_stale_etag_when_replacement_200_lacks_strong_etag() {
+        let payload: Vec<u8> = (0..12_000u32)
+            .map(|i| ((i * 23 + 11) & 0xff) as u8)
+            .collect();
+        let split1 = 3_000usize;
+        let split2 = 5_000usize;
+        let total = payload.len();
+        let remaining2 = total - split2;
+
+        for (case, replacement_etag_hdr) in [
+            ("missing_etag", ""),
+            ("weak_etag", "ETag: W/\"v2-weak\"\r\n"),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let server = serve_scripted(
+                "weights.bin",
+                vec![
+                    // Attempt 1: 200 OK with strong ETag "v1", drops mid-stream.
+                    (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                        ),
+                        payload[..split1].to_vec(),
+                    ),
+                    // Attempt 2: replacement 200 OK without a strong ETag, also drops mid-stream.
+                    (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n{replacement_etag_hdr}Connection: close\r\n\r\n"
+                        ),
+                        payload[..split2].to_vec(),
+                    ),
+                    // Attempt 3: resumes from split2 without stale If-Range: "v1".
+                    (
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split2}-{}/{total}\r\nContent-Length: {remaining2}\r\nConnection: close\r\n\r\n",
+                            total - 1
+                        ),
+                        payload[split2..].to_vec(),
+                    ),
+                ],
+            );
+
+            let mut f = plain("weights.bin", &payload);
+            f.url = server.url.clone();
+            let model = entry("etag-clear", vec![f]);
+            assert_eq!(
+                pull(
+                    &model,
+                    data.path(),
+                    &PullOptions::default(),
+                    &mut |_, _| {},
+                    &x(),
+                )
+                .unwrap(),
+                PullOutcome::Installed,
+                "{case}"
+            );
+
+            let reqs = server.finish();
+            assert_eq!(
+                reqs.len(),
+                3,
+                "{case}: expected 3 requests, received {}",
+                reqs.len()
+            );
+            let req2 = reqs[1].to_ascii_lowercase();
+            assert!(
+                req2.contains(&format!("range: bytes={split1}-")),
+                "{case}: {req2}"
+            );
+            assert!(req2.contains("if-range: \"v1\""), "{case}: {req2}");
+
+            let req3 = reqs[2].to_ascii_lowercase();
+            assert!(
+                req3.contains(&format!("range: bytes={split2}-")),
+                "{case}: {req3}"
+            );
+            assert!(
+                !req3.contains("if-range:"),
+                "{case}: stale ETag must be cleared on replacement 200 without strong ETag:\n{req3}"
+            );
+
+            let store = ModelStore::new(data.path());
+            assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+            assert_eq!(
+                std::fs::read(store.model_dir("etag-clear").unwrap().join("weights.bin")).unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn download_resumes_close_delimited_short_eof_and_fails_cleanly_on_zero_or_exhausted() {
+        let payload = b"0123456789".to_vec();
+        let total = payload.len();
+
+        // Case 1: Close-delimited 200 (no Content-Length) sends 4 bytes and closes cleanly
+        // with EOF -> resumes via Range: bytes=4- and finishes via 206.
+        let data = tempfile::tempdir().unwrap();
+        let server = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nETag: \"cd-v1\"\r\nConnection: close\r\n\r\n".into(),
+                    payload[..4].to_vec(),
+                ),
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    ),
+                    payload[4..].to_vec(),
+                ),
+            ],
+        );
+        let mut f = plain("weights.bin", &payload);
+        f.url = server.url.clone();
+        let model = entry("close-delimited", vec![f]);
+        assert_eq!(
+            pull(
+                &model,
+                data.path(),
+                &PullOptions::default(),
+                &mut |_, _| {},
+                &x(),
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+        let reqs = server.finish();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected 2 requests, received {}",
+            reqs.len()
+        );
+        let req2 = reqs[1].to_ascii_lowercase();
+        assert!(req2.contains("range: bytes=4-"), "{req2}");
+        assert!(req2.contains("if-range: \"cd-v1\""), "{req2}");
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+        assert_eq!(
+            std::fs::read(
+                store
+                    .model_dir("close-delimited")
+                    .unwrap()
+                    .join("weights.bin")
+            )
+            .unwrap(),
+            payload
+        );
+
+        // Case 2: Close-delimited 200 with 0 bytes fails immediately without Range retry.
+        let data_zero = tempfile::tempdir().unwrap();
+        let server_zero = serve_scripted(
+            "weights.bin",
+            vec![(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
+                Vec::new(),
+            )],
+        );
+        let mut f_zero = plain("weights.bin", &payload);
+        f_zero.url = server_zero.url.clone();
+        let model_zero = entry("close-zero", vec![f_zero]);
+        let err = pull(
+            &model_zero,
+            data_zero.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ended early"), "{err}");
+        let reqs_zero = server_zero.finish_after(Duration::from_millis(80));
+        assert_eq!(
+            reqs_zero.len(),
+            1,
+            "0-byte EOF must not retry, received {} requests",
+            reqs_zero.len()
+        );
+        let store_zero = ModelStore::new(data_zero.path());
+        assert_eq!(
+            store_zero.doctor(&model_zero, false).unwrap(),
+            Health::Missing
+        );
+        assert!(
+            !store_zero
+                .model_dir("close-zero")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+
+        // Case 3: Repeated close-delimited short EOFs fail cleanly once retries exhaust.
+        let data_exhaust = tempfile::tempdir().unwrap();
+        let server_exhaust = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".into(),
+                    payload[..2].to_vec(),
+                ),
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    ),
+                    payload[2..4].to_vec(),
+                ),
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    ),
+                    payload[4..6].to_vec(),
+                ),
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-{}/{total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    ),
+                    payload[6..8].to_vec(),
+                ),
+            ],
+        );
+        let mut f_exhaust = plain("weights.bin", &payload);
+        f_exhaust.url = server_exhaust.url.clone();
+        let model_exhaust = entry("close-exhaust", vec![f_exhaust]);
+        let err = pull(
+            &model_exhaust,
+            data_exhaust.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ended early"), "{err}");
+        let reqs_exhaust = server_exhaust.finish();
+        assert_eq!(
+            reqs_exhaust.len(),
+            1 + MAX_RESUME_RETRIES,
+            "expected {} requests before exhausting retries, received {}",
+            1 + MAX_RESUME_RETRIES,
+            reqs_exhaust.len()
+        );
+        let store_exhaust = ModelStore::new(data_exhaust.path());
+        assert_eq!(
+            store_exhaust.doctor(&model_exhaust, false).unwrap(),
+            Health::Missing
+        );
+        assert!(
+            !store_exhaust
+                .model_dir("close-exhaust")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+    }
+
+    #[test]
     fn download_rejects_mismatched_206_content_range_and_permanent_4xx_without_retry() {
         // Case 1: Bad 206 Content-Range start fails cleanly and deletes .partial/.
         let data = tempfile::tempdir().unwrap();
         let payload = vec![0x5a_u8; 10_000];
-        let (url, server) = serve_scripted(
+        let server = serve_scripted(
             "weights.bin",
             vec![
                 (
@@ -2556,7 +2895,7 @@ mod tests {
             ],
         );
         let mut f = plain("weights.bin", &payload);
-        f.url = url;
+        f.url = server.url.clone();
         let model = entry("bad206", vec![f]);
         let err = pull(
             &model,
@@ -2567,7 +2906,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("Content-Range"), "{err}");
-        assert_eq!(server.join().unwrap().len(), 2);
+        let reqs = server.finish();
+        assert_eq!(
+            reqs.len(),
+            2,
+            "expected 2 requests, received {}",
+            reqs.len()
+        );
         let store = ModelStore::new(data.path());
         assert_eq!(store.doctor(&model, false).unwrap(), Health::Missing);
         assert!(
@@ -2578,9 +2923,10 @@ mod tests {
                 .exists()
         );
 
-        // Case 2: 404 on Range resume fails immediately without further retries.
+        // Case 2: 404 on Range resume preserves status 404 and fails immediately
+        // without triggering a 3rd request even while the listener stays open.
         let data2 = tempfile::tempdir().unwrap();
-        let (url2, server2) = serve_scripted(
+        let server2 = serve_scripted(
             "weights.bin",
             vec![
                 (
@@ -2595,19 +2941,35 @@ mod tests {
             ],
         );
         let mut f2 = plain("weights.bin", &payload);
-        f2.url = url2;
+        f2.url = server2.url.clone();
         let model2 = entry("notfound", vec![f2]);
+        let err = pull(
+            &model2,
+            data2.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
         assert!(
-            pull(
-                &model2,
-                data2.path(),
-                &PullOptions::default(),
-                &mut |_, _| {},
-                &x()
-            )
-            .is_err()
+            err.to_string().contains("404")
+                && matches!(
+                    &err,
+                    Error::Io { source, .. }
+                        if matches!(
+                            source.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+                            Some(ureq::Error::StatusCode(404))
+                        )
+                ),
+            "expected preserved HTTP 404 error, got: {err:?}"
         );
-        assert_eq!(server2.join().unwrap().len(), 2);
+        let reqs2 = server2.finish_after(Duration::from_millis(120));
+        assert_eq!(
+            reqs2.len(),
+            2,
+            "404 must not trigger a 3rd request, received {} requests",
+            reqs2.len()
+        );
         let store2 = ModelStore::new(data2.path());
         assert_eq!(store2.doctor(&model2, false).unwrap(), Health::Missing);
         assert!(
@@ -2656,7 +3018,7 @@ mod tests {
         let untouched = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         untouched.set_nonblocking(true).unwrap();
         let untouched_port = untouched.local_addr().unwrap().port();
-        let (wb_url, wb_server) = serve_scripted(
+        let wb_server = serve_scripted(
             "weights-b.bin",
             vec![(
                 format!(
@@ -2667,7 +3029,7 @@ mod tests {
             )],
         );
         let mut fb = plain("weights-b.bin", &weights_b);
-        fb.url = wb_url;
+        fb.url = wb_server.url.clone();
         let mut f_wav = plain("jfk.wav", &shared_wav);
         f_wav.url = format!("http://127.0.0.1:{untouched_port}/files/jfk.wav");
         let model_b = entry("whisper-b", vec![fb, f_wav]);
@@ -2684,7 +3046,13 @@ mod tests {
             .unwrap(),
             PullOutcome::Installed
         );
-        assert_eq!(wb_server.join().unwrap().len(), 1);
+        let wb_reqs = wb_server.finish();
+        assert_eq!(
+            wb_reqs.len(),
+            1,
+            "expected 1 request, received {}",
+            wb_reqs.len()
+        );
         assert_eq!(
             untouched.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
@@ -2712,7 +3080,7 @@ mod tests {
             &tampered,
         )
         .unwrap();
-        let (wav_url, wav_server) = serve_scripted(
+        let wav_server = serve_scripted(
             "jfk.wav",
             vec![(
                 format!(
@@ -2723,7 +3091,7 @@ mod tests {
             )],
         );
         let mut f_wav_c = plain("jfk.wav", &shared_wav);
-        f_wav_c.url = wav_url;
+        f_wav_c.url = wav_server.url.clone();
         let model_c = entry("whisper-c", vec![f_wav_c]);
         assert_eq!(
             pull(
@@ -2736,10 +3104,12 @@ mod tests {
             .unwrap(),
             PullOutcome::Installed
         );
+        let wav_reqs = wav_server.finish();
         assert_eq!(
-            wav_server.join().unwrap().len(),
+            wav_reqs.len(),
             1,
-            "tampered local copies must be rejected and fetched from network"
+            "tampered local copies must be rejected and fetched from network (received {} requests)",
+            wav_reqs.len()
         );
         assert_eq!(store.doctor(&model_c, true).unwrap(), Health::Installed);
     }

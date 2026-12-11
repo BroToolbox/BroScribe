@@ -147,7 +147,7 @@ fn is_permanent_provider_error(e: &Error) -> bool {
         | Error::NotConfigured(_) => true,
         Error::Service { code, .. } => matches!(*code, "invalid_request" | "invalid_input"),
         Error::Inference(msg) => {
-            if msg.contains("reply too large") {
+            if is_oversize_reply_error(msg) {
                 return true;
             }
             if let Some(status) = parse_http_status(msg) {
@@ -157,6 +157,12 @@ fn is_permanent_provider_error(e: &Error) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_oversize_reply_error(msg: &str) -> bool {
+    msg.contains(super::http::REPLY_TOO_LARGE)
+        || (msg.contains(super::agent_cli::REPLY_FILE_TOO_LARGE) && msg.ends_with(" MiB"))
+        || (msg.contains(super::process::STDOUT_TOO_LARGE) && msg.ends_with(" MiB"))
 }
 
 fn parse_http_status(msg: &str) -> Option<u16> {
@@ -435,6 +441,61 @@ mod tests {
             assert_eq!(a.calls(), 2, "must retry transient error: {label}");
             assert_eq!(b.calls(), 0);
             assert_eq!((out.value, out.provider.as_str()), (20, "a"));
+        }
+    }
+
+    #[test]
+    fn cli_oversize_errors_skip_retry_while_timeouts_and_malformed_replies_retry() {
+        for err in [
+            Error::Inference("the reply file is larger than 32 MiB".into()),
+            Error::Inference("codex wrote more than 32 MiB".into()),
+            Error::Inference("claude wrote more than 32 MiB".into()),
+        ] {
+            let label = err.to_string();
+            let a = FakeLlm::new("a");
+            a.push_error(err);
+            let b = FakeLlm::new("b");
+            b.push_reply(json!({"n": 25}));
+            let out = complete_with_fallback(
+                &[&a, &b],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check,
+            )
+            .unwrap();
+            assert_eq!(a.calls(), 1, "must not retry CLI oversize error: {label}");
+            assert_eq!(b.calls(), 1, "must fall back to next provider: {label}");
+            assert_eq!((out.value, out.provider.as_str()), (25, "b"));
+        }
+
+        for err in [
+            Error::Inference("codex timed out after 60 s and was stopped".into()),
+            Error::Inference("codex failed (exit status: 1; 0 bytes on stderr)".into()),
+            Error::Schema("codex: the reply is not JSON".into()),
+        ] {
+            let label = err.to_string();
+            let a = FakeLlm::new("a");
+            a.push_error(err);
+            a.push_reply(json!({"n": 30}));
+            let b = FakeLlm::new("b");
+            let out = complete_with_fallback(
+                &[&a, &b],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check,
+            )
+            .unwrap();
+            assert_eq!(
+                a.calls(),
+                2,
+                "must retry CLI timeout/malformed error: {label}"
+            );
+            assert_eq!(b.calls(), 0);
+            assert_eq!((out.value, out.provider.as_str()), (30, "a"));
         }
     }
 }

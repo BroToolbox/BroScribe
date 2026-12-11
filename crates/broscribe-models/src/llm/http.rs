@@ -267,12 +267,15 @@ pub(super) fn get_models(
     Ok(ModelsHttpReply::Body { text, etag })
 }
 
+/// Substring of the inference error returned when an HTTP reply exceeds the byte cap.
+pub(super) const REPLY_TOO_LARGE: &str = "reply too large";
+
 fn error_kind(e: &ureq::Error) -> &'static str {
     match e {
         ureq::Error::Timeout(_) => "timed out",
         ureq::Error::Io(_) => "connection error",
         ureq::Error::HostNotFound => "host not found",
-        ureq::Error::BodyExceedsLimit(_) => "reply too large",
+        ureq::Error::BodyExceedsLimit(_) => REPLY_TOO_LARGE,
         _ => "HTTP error",
     }
 }
@@ -358,6 +361,7 @@ impl OpenAiHttpProvider {
     ) -> Result<Completion> {
         let started = std::time::Instant::now();
         let use_structured = !self.json_schema_unsupported.load(Ordering::Relaxed);
+        let mut used_fallback = false;
         let text = match self.post(
             &request_body(&self.model, prompt, schema, use_structured),
             timeout,
@@ -374,13 +378,10 @@ impl OpenAiHttpProvider {
                     scope,
                 )? {
                     Ok(text) => {
-                        self.json_schema_unsupported.store(true, Ordering::Relaxed);
+                        used_fallback = true;
                         text
                     }
                     Err(status) => {
-                        if !matches!(status, 400 | 422) {
-                            self.json_schema_unsupported.store(true, Ordering::Relaxed);
-                        }
                         return Err(Error::Inference(format!("{}: HTTP {status}", self.id)));
                     }
                 }
@@ -390,6 +391,9 @@ impl OpenAiHttpProvider {
         let reply = reply_content(&self.id, &text)?;
         check_schema(&reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
+        if used_fallback {
+            self.json_schema_unsupported.store(true, Ordering::Relaxed);
+        }
         Ok(reply)
     }
 }
@@ -858,6 +862,88 @@ pub(crate) mod tests {
             assert!(requests[3].contains("\"json_object\""));
             assert!(!requests[3].contains("\"json_schema\""));
         }
+    }
+
+    #[test]
+    fn json_schema_fallback_failure_does_not_poison_cache() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}});
+        let ok_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"summary":"ok"}"#}}]
+        })
+        .to_string()
+        .into_bytes();
+
+        for (first_status, fallback_status) in [(400u16, 503u16), (422u16, 429u16)] {
+            let (base, server) = serve_sequence(vec![
+                // Call 1: json_schema gets 400/422, fallback gets transient 503/429.
+                (first_status, String::new(), b"{}".to_vec()),
+                (fallback_status, String::new(), b"{}".to_vec()),
+                // Call 2: must STILL try json_schema because fallback never succeeded.
+                (200, String::new(), ok_reply.clone()),
+            ]);
+            let cfg = ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+            };
+            let p =
+                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                    .unwrap();
+            let err = p
+                .complete_json("synthetic call 1", &schema, Duration::from_secs(10))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("HTTP {fallback_status}")),
+                "{err}"
+            );
+
+            let out = p
+                .complete_json("synthetic call 2", &schema, Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].contains("\"json_schema\""));
+            assert!(requests[1].contains("\"json_object\""));
+            assert!(
+                requests[2].contains("\"json_schema\""),
+                "transient fallback failure ({first_status}->{fallback_status}) poisoned cache"
+            );
+        }
+
+        // A 200 fallback reply that fails parsing/schema validation also must not poison cache.
+        let (base, server) = serve_sequence(vec![
+            (400, String::new(), b"{}".to_vec()),
+            (200, String::new(), b"not-json".to_vec()),
+            (200, String::new(), ok_reply),
+        ]);
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("local-model".into()),
+            base_url: Some(base),
+        };
+        let p = OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+            .unwrap();
+        let err = p
+            .complete_json("synthetic call 1", &schema, Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(err.code(), "schema", "{err}");
+        let out = p
+            .complete_json("synthetic call 2", &schema, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(out.value, json!({"summary": "ok"}));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("\"json_schema\""));
+        assert!(requests[1].contains("\"json_object\""));
+        assert!(
+            requests[2].contains("\"json_schema\""),
+            "malformed 200 fallback reply poisoned cache"
+        );
     }
 
     #[test]

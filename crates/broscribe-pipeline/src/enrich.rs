@@ -1194,14 +1194,16 @@ const TURN_MERGE_MAX_SECS: f64 = 60.0;
 const TURN_MERGE_MAX_CHARS: usize = 4_000;
 
 /// Timestamped transcript, notes and bookmarks in meeting order, and the
-/// line labels used. Adjacent spoken segments from the same effective speaker
-/// and line attribution merge into bounded turns (at most 60 s and 4,000
-/// chars), cutting repeated `[hh:mm:ss] S#: ` prefixes without losing
-/// timestamp accuracy or merging across user notes. User context is kept
-/// separate from spoken content when constructing the prompt. A line the user
-/// attributed to a person is labelled `P1`, `P2`… (one per person, in order of
-/// first appearance) instead of its speaker ID, so the provider never ties it
-/// to the diarized speaker and never sees the person's name.
+/// line labels used. Adjacent spoken segments from the same known effective
+/// speaker or line attribution merge into bounded turns (at most 60 s and
+/// 4,000 chars) when no note or bookmark falls between them, cutting repeated
+/// `[hh:mm:ss] S#: ` prefixes without losing timestamp accuracy or crossing
+/// user context. Segments with unknown speaker identity (`S?`) are never
+/// merged. User context is kept separate from spoken content when constructing
+/// the prompt. A line the user attributed to a person is labelled `P1`, `P2`…
+/// (one per person, in order of first appearance) instead of its speaker ID,
+/// so the provider never ties it to the diarized speaker and never sees the
+/// person's name.
 pub(crate) fn transcript_lines(meeting: &Meeting) -> (Vec<Line>, BTreeMap<String, PersonId>) {
     struct PendingTurn<'a> {
         start: f64,
@@ -1217,6 +1219,23 @@ pub(crate) fn transcript_lines(meeting: &Meeting) -> (Vec<Line>, BTreeMap<String
         let (a, b) = (&meeting.segments[a], &meeting.segments[b]);
         a.start.total_cmp(&b.start).then(a.id.cmp(&b.id))
     });
+    let mut context_times: Vec<f64> = meeting
+        .notes
+        .iter()
+        .filter(|n| !n.text.trim().is_empty())
+        .map(|n| n.at_s)
+        .chain(meeting.bookmarks.iter().map(|b| b.at_s))
+        .collect();
+    context_times.sort_by(f64::total_cmp);
+    let has_intervening_context = |turn_start: f64, seg_start: f64| -> bool {
+        if seg_start <= turn_start {
+            return false;
+        }
+        let idx = context_times.partition_point(|&t| t.total_cmp(&turn_start).is_lt());
+        context_times
+            .get(idx)
+            .is_some_and(|&t| t.total_cmp(&seg_start).is_le())
+    };
     let mut labels: Vec<&PersonId> = Vec::new();
     let mut lines = Vec::new();
     let mut pending: Option<PendingTurn<'_>> = None;
@@ -1230,13 +1249,16 @@ pub(crate) fn transcript_lines(meeting: &Meeting) -> (Vec<Line>, BTreeMap<String
             .speaker
             .map(|id| broscribe_core::ops::effective_speaker(meeting, id));
         let line_person = attribution[i].line_person();
-        let can_merge = pending.as_ref().is_some_and(|turn| {
-            turn.eff_speaker == eff_speaker
-                && turn.line_person == line_person
-                && segment.start >= turn.start
-                && (segment.end.max(segment.start) - turn.start) <= TURN_MERGE_MAX_SECS
-                && turn.text.len() + 1 + text.len() <= TURN_MERGE_MAX_CHARS
-        });
+        let has_identity = eff_speaker.is_some() || line_person.is_some();
+        let can_merge = has_identity
+            && pending.as_ref().is_some_and(|turn| {
+                turn.eff_speaker == eff_speaker
+                    && turn.line_person == line_person
+                    && segment.start >= turn.start
+                    && !has_intervening_context(turn.start, segment.start)
+                    && (segment.end.max(segment.start) - turn.start) <= TURN_MERGE_MAX_SECS
+                    && turn.text.len() + 1 + text.len() <= TURN_MERGE_MAX_CHARS
+            });
         if can_merge {
             if let Some(turn) = &mut pending {
                 turn.text.push(' ');
@@ -4869,7 +4891,7 @@ endpoint = "chat/completions"
             seg(4, 2, 66.0, "Different speaker."),
         ];
         m.notes.push(schema::Note {
-            at_s: 15.0,
+            at_s: 75.0,
             text: "User note".into(),
         });
         let p_a = PersonId::parse("p-aaaaaa").unwrap();
@@ -4918,10 +4940,116 @@ endpoint = "chat/completions"
                 "[00:02:10] S1: Uncorrected S1.",
             ]
         );
-        assert_eq!(notes, vec!["[00:00:15] Note: User note"]);
+        assert_eq!(notes, vec!["[00:01:15] Note: User note"]);
         assert_eq!(line_people.get("P1"), Some(&p_a));
         assert_eq!(line_people.get("P2"), Some(&p_b));
         assert!(spoken.iter().all(|l| !l.contains('\n')));
+    }
+
+    #[test]
+    fn transcript_lines_does_not_merge_across_intervening_notes_or_bookmarks() {
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000100").unwrap(),
+            schema::Source::Import,
+            schema::now(),
+        );
+        m.speakers = vec![schema::Speaker::new(sid(1), "t0")];
+        m.segments = vec![
+            seg(0, 1, 0.0, "Before note."),
+            seg(1, 1, 30.0, "After note, before bookmark."),
+            seg(2, 1, 50.0, "After bookmark."),
+            seg(3, 1, 55.0, "Continues after bookmark."),
+            seg(4, 1, 120.0, "Starts at note timestamp."),
+            seg(5, 1, 125.0, "After boundary note."),
+            seg(6, 1, 130.0, "Aligned with bookmark timestamp."),
+        ];
+        m.notes.push(schema::Note {
+            at_s: 15.0,
+            text: "Key observation".into(),
+        });
+        m.bookmarks.push(schema::Bookmark {
+            at_s: 45.0,
+            label: Some("Marked topic".into()),
+        });
+        // Boundary note at same timestamp as segment 4, and bookmark at same timestamp as segment 6.
+        m.notes.push(schema::Note {
+            at_s: 120.0,
+            text: "Boundary note".into(),
+        });
+        m.bookmarks.push(schema::Bookmark {
+            at_s: 130.0,
+            label: None,
+        });
+
+        let (lines, _) = transcript_lines(&m);
+        let ordered: Vec<(bool, &str)> = lines.iter().map(|l| (l.notes, l.text.as_str())).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (false, "[00:00:00] S1: Before note."),
+                (true, "[00:00:15] Note: Key observation"),
+                (false, "[00:00:30] S1: After note, before bookmark."),
+                (true, "[00:00:45] Bookmark: Marked topic"),
+                (
+                    false,
+                    "[00:00:50] S1: After bookmark. Continues after bookmark."
+                ),
+                (false, "[00:02:00] S1: Starts at note timestamp."),
+                (true, "[00:02:00] Note: Boundary note"),
+                (false, "[00:02:05] S1: After boundary note."),
+                (false, "[00:02:10] S1: Aligned with bookmark timestamp."),
+                (true, "[00:02:10] Bookmark: Marked moment"),
+            ]
+        );
+    }
+
+    #[test]
+    fn transcript_lines_does_not_merge_unknown_speaker_segments() {
+        let mut m = Meeting::new(
+            MeetingId::parse("m-000101").unwrap(),
+            schema::Source::Import,
+            schema::now(),
+        );
+        let unknown_seg = |id: u32, start: f64, text: &str| schema::Segment {
+            id,
+            track: "t0".into(),
+            speaker: None,
+            start,
+            end: start + 4.0,
+            text: text.into(),
+            words: Vec::new(),
+            speech_overlap: Vec::new(),
+        };
+        let p_a = PersonId::parse("p-cccccc").unwrap();
+        let s0 = unknown_seg(0, 0.0, "First unattributed line.");
+        let s1 = unknown_seg(1, 5.0, "Second unattributed line.");
+        let s2 = unknown_seg(2, 10.0, "Attributed line one.");
+        let s3 = unknown_seg(3, 15.0, "Attributed line two.");
+        for s in [&s2, &s3] {
+            let fp = ops::segment_fingerprint(s);
+            m.utterance_people.push(schema::UtterancePerson {
+                track: fp.track,
+                start: fp.start,
+                end: fp.end,
+                text_sha256: fp.text_sha256,
+                person_id: p_a.clone(),
+                at: schema::now(),
+                live_decision: None,
+            });
+        }
+        m.segments = vec![s0, s1, s2, s3];
+
+        let (lines, line_people) = transcript_lines(&m);
+        let spoken: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            spoken,
+            vec![
+                "[00:00:00] S?: First unattributed line.",
+                "[00:00:05] S?: Second unattributed line.",
+                "[00:00:10] P1: Attributed line one. Attributed line two.",
+            ]
+        );
+        assert_eq!(line_people.get("P1"), Some(&p_a));
     }
 
     #[test]

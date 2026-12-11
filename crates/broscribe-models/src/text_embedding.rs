@@ -393,6 +393,7 @@ impl HttpEmbedder {
         let started = Instant::now();
         let try_base64 = !self.base64_unsupported.load(Ordering::Relaxed);
         let first_format = if try_base64 { "base64" } else { "float" };
+        let mut used_fallback = false;
         let text = match self.send_once(texts, first_format, HTTP_TIMEOUT, scope)? {
             Ok(text) => text,
             // Servers without base64 embeddings reject `encoding_format: "base64"`.
@@ -401,13 +402,10 @@ impl HttpEmbedder {
                 let left = HTTP_TIMEOUT.saturating_sub(started.elapsed());
                 match self.send_once(texts, "float", left, scope)? {
                     Ok(text) => {
-                        self.base64_unsupported.store(true, Ordering::Relaxed);
+                        used_fallback = true;
                         text
                     }
                     Err(status) => {
-                        if !matches!(status, 400 | 422) {
-                            self.base64_unsupported.store(true, Ordering::Relaxed);
-                        }
                         return Err(fail(&format!("embedding request returned HTTP {status}")));
                     }
                 }
@@ -442,6 +440,9 @@ impl HttpEmbedder {
                     .ok_or_else(|| fail("the embedding reply has an invalid base64 vector")),
             })
             .collect::<Result<Vec<_>>>()?;
+        if used_fallback {
+            self.base64_unsupported.store(true, Ordering::Relaxed);
+        }
         Ok((vectors, model))
     }
 
@@ -1252,6 +1253,76 @@ mod tests {
                 .collect();
             assert_eq!(formats, ["base64", "float", "float"], "status {status}");
         }
+    }
+
+    #[test]
+    fn http_embedder_fallback_failure_does_not_poison_base64_cache() {
+        let entry = http_entry();
+        let b64_ok = json!({
+            "data": [{"index": 0, "embedding": encode_b64_f32(&[3.0, 4.0, 0.0])}]
+        })
+        .to_string()
+        .into_bytes();
+
+        for (first_status, fallback_status) in [(400u16, 503u16), (422u16, 429u16)] {
+            let (base, server) = serve_recording(vec![
+                // Call 1: base64 gets 400/422, float fallback gets transient 503/429.
+                (first_status, String::new(), b"{}".to_vec()),
+                (fallback_status, String::new(), b"{}".to_vec()),
+                // Call 2: must STILL try base64 because fallback never succeeded.
+                (200, String::new(), b64_ok.clone()),
+            ]);
+            let e = HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx())
+                .unwrap();
+            let err = e.embed(&texts(1)).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("HTTP {fallback_status}")),
+                "{err}"
+            );
+            assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+
+            let requests = server.join().unwrap();
+            let formats: Vec<String> = requests
+                .iter()
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                formats,
+                ["base64", "float", "base64"],
+                "transient fallback failure ({first_status}->{fallback_status}) poisoned cache"
+            );
+        }
+
+        // A 200 fallback reply that fails JSON parsing also must not poison cache.
+        let (base, server) = serve_recording(vec![
+            (400, String::new(), b"{}".to_vec()),
+            (200, String::new(), b"not-json".to_vec()),
+            (200, String::new(), b64_ok),
+        ]);
+        let e =
+            HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
+        assert_eq!(e.embed(&texts(1)).unwrap_err().code(), "inference");
+        assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+        let requests = server.join().unwrap();
+        let formats: Vec<String> = requests
+            .iter()
+            .map(|r| {
+                serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            formats,
+            ["base64", "float", "base64"],
+            "malformed 200 fallback reply poisoned cache"
+        );
     }
 
     #[test]
