@@ -72,7 +72,7 @@ trait AccountService: Send + Sync {
         id: IntegrationId,
         from: chrono::DateTime<chrono::Utc>,
         to: chrono::DateTime<chrono::Utc>,
-    ) -> broscribe_integrations::Result<usize>;
+    ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>;
     fn native_calendar(
         &self,
         provider: CalendarProvider,
@@ -119,8 +119,8 @@ impl AccountService for Integrations {
         id: IntegrationId,
         from: chrono::DateTime<chrono::Utc>,
         to: chrono::DateTime<chrono::Utc>,
-    ) -> broscribe_integrations::Result<usize> {
-        Integrations::sync_calendar(self, id, from, to).map(|cache| cache.events.len())
+    ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
+        Integrations::sync_calendar_fenced(self, id, from, to).map(|cache| cache.events.len())
     }
     fn native_calendar(
         &self,
@@ -445,7 +445,9 @@ impl IntegrationMaintenance for AccountMaintenance {
                 // from durable state before any credential or provider use, as without the
                 // agent; it never reads as an empty success.
                 if selected.is_some() {
-                    let events = service.sync_calendar(id, from, to).map_err(public_error)?;
+                    let events = service
+                        .sync_calendar(id, from, to)
+                        .map_err(|failure| public_error(failure.error))?;
                     results.push(SyncRow::provider(id, events));
                 }
                 continue;
@@ -542,8 +544,9 @@ impl IntegrationMaintenance for AccountMaintenance {
                     SyncContext::Provider(id) => service
                         .sync_calendar(*id, from, to)
                         .map(|events| (SyncRow::provider(*id, events), SyncDisposition::Clear)),
-                    SyncContext::Account(account) => {
-                        service.sync_account(account, from, to).map(|outcome| {
+                    SyncContext::Account(account) => service
+                        .sync_account(account, from, to)
+                        .map(|outcome| {
                             use broscribe_integrations::{
                                 AccountSyncOutcome, CalendarTargetOutcome,
                             };
@@ -579,7 +582,7 @@ impl IntegrationMaintenance for AccountMaintenance {
                             };
                             (SyncRow::Account(outcome), disposition)
                         })
-                    }
+                        .map_err(broscribe_integrations::CalendarSyncFailure::from),
                 };
                 let disposition = match result {
                     Ok((row, disposition)) => {
@@ -588,7 +591,8 @@ impl IntegrationMaintenance for AccountMaintenance {
                         }
                         disposition
                     }
-                    Err(error) => {
+                    Err(failure) => {
+                        let error = failure.error;
                         if report_requested {
                             results.push(match &context {
                                 SyncContext::Account(account) => {
@@ -609,19 +613,14 @@ impl IntegrationMaintenance for AccountMaintenance {
                                 selection_generation,
                             }
                         } else {
-                            // A Google account-wide denial bumps `selection_generation` when
-                            // transitioning to `Denied`; capture the post-denial fence so the
-                            // next minute tick does not treat that bump as a fresh selection.
-                            let (generation, sel_gen) = match (&context, &error) {
-                                (
-                                    SyncContext::Provider(provider_id),
-                                    broscribe_integrations::IntegrationError::Forbidden(_),
-                                ) => service
-                                    .state(*provider_id)
-                                    .map(|s| (s.generation, s.selection_generation))
-                                    .unwrap_or((state.generation, selection_generation)),
-                                _ => (state.generation, selection_generation),
-                            };
+                            // A Google account-wide denial bumps `selection_generation` inside its
+                            // denial transaction. Use the stamp committed by that transaction
+                            // directly (never a later mutable state read) so a concurrent
+                            // reselection always invalidates the old selection's denial cooldown.
+                            let (generation, sel_gen) = failure
+                                .denial_stamp
+                                .map(|stamp| (stamp.generation, stamp.selection_generation))
+                                .unwrap_or((state.generation, selection_generation));
                             SyncDisposition::DailyWait {
                                 generation,
                                 selection_generation: sel_gen,
@@ -1261,7 +1260,7 @@ mod tests {
             id: IntegrationId,
             from: chrono::DateTime<chrono::Utc>,
             to: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             assert_eq!(id, IntegrationId::Google);
             assert_eq!(to - from, chrono::Duration::days(31));
             lock(&self.google).last_sync = Some(from + chrono::Duration::days(1));
@@ -1501,11 +1500,12 @@ mod tests {
             _: IntegrationId,
             _: chrono::DateTime<chrono::Utc>,
             _: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(broscribe_integrations::IntegrationError::Transient(
-                "synthetic outage".into(),
-            ))
+            Err(
+                broscribe_integrations::IntegrationError::Transient("synthetic outage".into())
+                    .into(),
+            )
         }
         fn native_calendar(
             &self,
@@ -1742,7 +1742,7 @@ mod tests {
             id: IntegrationId,
             _: chrono::DateTime<chrono::Utc>,
             _: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             lock(&self.synced).push(id);
             Ok(0)
         }
@@ -2019,7 +2019,7 @@ mod tests {
             id: IntegrationId,
             _: chrono::DateTime<chrono::Utc>,
             to: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             lock(&self.synced).push(id);
             lock(&self.state).last_sync = Some(to - chrono::Duration::days(30));
             Ok(0)
@@ -2431,7 +2431,7 @@ mod tests {
             id: IntegrationId,
             _: chrono::DateTime<chrono::Utc>,
             _: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
             lock(&self.attempts).push(SyncContext::Provider(id));
             Ok(0)
         }
@@ -3438,8 +3438,8 @@ mod tests {
             _: IntegrationId,
             _: chrono::DateTime<chrono::Utc>,
             _: chrono::DateTime<chrono::Utc>,
-        ) -> broscribe_integrations::Result<usize> {
-            Err((self.0)())
+        ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure> {
+            Err((self.0)().into())
         }
         fn native_calendar(
             &self,
@@ -3661,7 +3661,8 @@ mod tests {
                 _: IntegrationId,
                 _: chrono::DateTime<chrono::Utc>,
                 _: chrono::DateTime<chrono::Utc>,
-            ) -> broscribe_integrations::Result<usize> {
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
                 Ok(0)
             }
             fn native_calendar(
@@ -3912,15 +3913,21 @@ mod tests {
                 _: IntegrationId,
                 _: chrono::DateTime<chrono::Utc>,
                 _: chrono::DateTime<chrono::Utc>,
-            ) -> broscribe_integrations::Result<usize> {
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 // First denial transitions to Denied and bumps selection_generation 0 -> 1.
                 if n == 0 {
                     self.selection_generation.store(1, Ordering::SeqCst);
                 }
-                Err(broscribe_integrations::IntegrationError::Forbidden(
-                    "google".into(),
-                ))
+                let stamp = GoogleCalendarStamp {
+                    generation: self.generation.load(Ordering::SeqCst),
+                    selection_generation: self.selection_generation.load(Ordering::SeqCst),
+                };
+                Err(broscribe_integrations::CalendarSyncFailure {
+                    error: broscribe_integrations::IntegrationError::Forbidden("google".into()),
+                    denial_stamp: Some(stamp),
+                })
             }
             fn native_calendar(
                 &self,
@@ -3987,5 +3994,134 @@ mod tests {
         // Explicit forced sync ignores daily wait.
         assert!(maintenance.sync(Some("google"), true).is_err());
         assert_eq!(svc.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn concurrent_google_reselection_after_forbidden_is_not_suppressed_by_old_denial_cooldown() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-11T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        let clock = Arc::new(Mutex::new(start));
+
+        struct ConcurrentReselectGoogle {
+            calls: AtomicUsize,
+            generation: AtomicU64,
+            selection_generation: AtomicU64,
+            last_sync: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+            clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+        }
+        impl AccountService for ConcurrentReselectGoogle {
+            no_remote_accounts!();
+            fn keep_alive(&self, _: IntegrationId) -> broscribe_integrations::Result<()> {
+                Ok(())
+            }
+            fn state(
+                &self,
+                id: IntegrationId,
+            ) -> broscribe_integrations::Result<broscribe_integrations::AccountState> {
+                Ok(broscribe_integrations::AccountState {
+                    status: if id == IntegrationId::Google {
+                        AccountStatus::Active
+                    } else {
+                        AccountStatus::SignedOut
+                    },
+                    generation: self.generation.load(Ordering::SeqCst),
+                    selection_generation: self.selection_generation.load(Ordering::SeqCst),
+                    last_sync: *lock(&self.last_sync),
+                    ..Default::default()
+                })
+            }
+            fn sync_calendar(
+                &self,
+                _: IntegrationId,
+                _: chrono::DateTime<chrono::Utc>,
+                _: chrono::DateTime<chrono::Utc>,
+            ) -> std::result::Result<usize, broscribe_integrations::CalendarSyncFailure>
+            {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Denial transaction commits selection_generation 0 -> 1 and clears last_sync.
+                    let denied_stamp = GoogleCalendarStamp {
+                        generation: self.generation.load(Ordering::SeqCst),
+                        selection_generation: 1,
+                    };
+                    // Before AccountMaintenance records the failure cooldown, a concurrent
+                    // reselection completes and advances selection_generation 1 -> 2.
+                    self.selection_generation.store(2, Ordering::SeqCst);
+                    *lock(&self.last_sync) = None;
+                    return Err(broscribe_integrations::CalendarSyncFailure {
+                        error: broscribe_integrations::IntegrationError::Forbidden("google".into()),
+                        denial_stamp: Some(denied_stamp),
+                    });
+                }
+                // The newly selected calendars (selection_generation == 2) succeed!
+                assert_eq!(self.selection_generation.load(Ordering::SeqCst), 2);
+                *lock(&self.last_sync) = Some(*lock(&self.clock));
+                Ok(3)
+            }
+            fn native_calendar(
+                &self,
+                _: CalendarProvider,
+                _: SystemCalendarAction,
+            ) -> broscribe_integrations::Result<IntegrationStatus> {
+                no_system_calendar()
+            }
+            fn native_generation(
+                &self,
+                _: CalendarProvider,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn calendar_generation(
+                &self,
+                _: IntegrationId,
+            ) -> broscribe_integrations::Result<Option<u64>> {
+                no_system_calendar()
+            }
+            fn google_authority(
+                &self,
+            ) -> broscribe_integrations::Result<Option<GoogleCalendarStamp>> {
+                Ok(None)
+            }
+        }
+
+        let svc = Arc::new(ConcurrentReselectGoogle {
+            calls: AtomicUsize::new(0),
+            generation: AtomicU64::new(1),
+            selection_generation: AtomicU64::new(0),
+            last_sync: Mutex::new(None),
+            clock: clock.clone(),
+        });
+        let mut maintenance = AccountMaintenance::new(
+            tmp.path().to_path_buf(),
+            Arc::new(broscribe_platform::fakes::FakeSecretStore::default()),
+            Arc::new(broscribe_platform::fakes::FakeBrowserLauncher::default()),
+        );
+        *lock(&maintenance.service) = Some(svc.clone());
+        maintenance.now = Arc::new({
+            let clock = clock.clone();
+            move || *lock(&clock)
+        });
+
+        // Tick 0 hits Forbidden for selection 0->1 while reselection concurrently commits 2.
+        *lock(&clock) = start;
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(svc.calls.load(Ordering::SeqCst), 1);
+
+        // Next tick (1 minute later): cooldown was tied to denied stamp (1, 1), NOT live
+        // state (1, 2), so selection 2 is NOT suppressed and syncs immediately!
+        *lock(&clock) = start + chrono::Duration::minutes(1);
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(
+            svc.calls.load(Ordering::SeqCst),
+            2,
+            "concurrently reselected Google calendars must sync on the next tick instead of waiting 24h"
+        );
+        // Once selection 2 synced, subsequent ticks within 24h stay quiet.
+        *lock(&clock) = start + chrono::Duration::minutes(60);
+        maintenance.sync(None, false).unwrap();
+        assert_eq!(svc.calls.load(Ordering::SeqCst), 2);
     }
 }

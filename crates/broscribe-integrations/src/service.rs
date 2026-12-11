@@ -180,6 +180,25 @@ impl StateTx<'_> {
     }
 }
 
+/// Failure from a provider-wide calendar sync, carrying the committed denial stamp when a
+/// Google account-wide denial transaction updated `(generation, selection_generation)`.
+/// Schedulers use `denial_stamp` directly instead of re-reading mutable state afterward so a
+/// concurrent reselection never inherits the old selection's denial cooldown.
+#[derive(Debug)]
+pub struct CalendarSyncFailure {
+    pub error: IntegrationError,
+    pub denial_stamp: Option<GoogleCalendarStamp>,
+}
+
+impl From<IntegrationError> for CalendarSyncFailure {
+    fn from(error: IntegrationError) -> Self {
+        Self {
+            error,
+            denial_stamp: None,
+        }
+    }
+}
+
 /// What one Google request runs under, read in one state transaction: the account
 /// generation, the calendar-selection generation, its credential, the stored grant, the
 /// explicit calendar selection and the calendar denial fence.
@@ -1329,7 +1348,11 @@ impl Integrations {
     /// only to the selection it was read under: after a newer selection, denial or sign-in
     /// it is `superseded` and changes nothing, so it can never mark that selection denied
     /// or remove its copy.
-    fn deny_google_calendar(&self, id: IntegrationId, grant: &Grant) -> Result<()> {
+    fn deny_google_calendar(
+        &self,
+        id: IntegrationId,
+        grant: &Grant,
+    ) -> Result<GoogleCalendarStamp> {
         self.state_tx(id, |tx| {
             Self::fence_google_read(id, grant, &tx.s)?;
             let cache = tx.dir.join(CALENDAR_FILE);
@@ -1340,7 +1363,11 @@ impl Integrations {
             tx.s.capabilities.calendar = Capability::Denied;
             tx.s.last_sync = None;
             tx.persist()?;
-            remove_file_if_exists(&cache)
+            remove_file_if_exists(&cache)?;
+            Ok(GoogleCalendarStamp {
+                generation: tx.s.generation,
+                selection_generation: tx.s.selection_generation,
+            })
         })
     }
 
@@ -1705,14 +1732,29 @@ impl Integrations {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<CalendarCache> {
+        self.sync_calendar_fenced(id, from, to)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::sync_calendar`], but returns the denial transaction's committed
+    /// `(generation, selection_generation)` alongside a Google `Forbidden` error so
+    /// schedulers can tie their denial cooldown to the exact denied selection without
+    /// re-reading mutable state afterward.
+    pub fn sync_calendar_fenced(
+        &self,
+        id: IntegrationId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> std::result::Result<CalendarCache, CalendarSyncFailure> {
         if id.is_graph() {
-            return Err(service_error(
-                "account_required",
-                "sync one explicit Microsoft account",
-            ));
+            return Err(
+                service_error("account_required", "sync one explicit Microsoft account").into(),
+            );
         }
         if let Some(provider) = id.calendar_provider() {
-            return self.sync_native(provider, from, to);
+            return self
+                .sync_native(provider, from, to)
+                .map_err(CalendarSyncFailure::from);
         }
         self.sync_google(id, from, to)
     }
@@ -1736,7 +1778,7 @@ impl Integrations {
         id: IntegrationId,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<CalendarCache> {
+    ) -> std::result::Result<CalendarCache, CalendarSyncFailure> {
         let (selection, status, nothing_selected) = self.state(id, |_, s| {
             Ok((
                 GoogleCalendarStamp {
@@ -1748,9 +1790,11 @@ impl Integrations {
             ))
         })?;
         match status {
-            AccountStatus::SignedOut => return Err(IntegrationError::SignedOut(id.to_string())),
+            AccountStatus::SignedOut => {
+                return Err(IntegrationError::SignedOut(id.to_string()).into());
+            }
             AccountStatus::ReauthRequired => {
-                return Err(IntegrationError::ReauthRequired(id.to_string()));
+                return Err(IntegrationError::ReauthRequired(id.to_string()).into());
             }
             AccountStatus::Active => {}
         }
@@ -1796,7 +1840,7 @@ impl Integrations {
                     Ok(retried) if retried.rejected() => {
                         self.fail_google_read(id, &grant, &retried.lost)?;
                         self.reauth(id, grant.generation)?;
-                        return Err(IntegrationError::ReauthRequired(id.to_string()));
+                        return Err(IntegrationError::ReauthRequired(id.to_string()).into());
                     }
                     retried => retried,
                 }
@@ -1806,17 +1850,20 @@ impl Integrations {
         let read = match result {
             Ok(read) => read,
             Err(e @ IntegrationError::Forbidden(_)) => {
-                self.deny_google_calendar(id, &grant)?;
-                return Err(e);
+                let stamp = self.deny_google_calendar(id, &grant)?;
+                return Err(CalendarSyncFailure {
+                    error: e,
+                    denial_stamp: Some(stamp),
+                });
             }
             Err(e) => {
                 self.fail_google_read(id, &grant, &[])?;
-                return Err(e);
+                return Err(e.into());
             }
         };
         if let Some(error) = read.failure {
             self.fail_google_read(id, &grant, &read.lost)?;
-            return Err(error);
+            return Err(error.into());
         }
         let cutoff = Utc::now() - chrono::Duration::days(30);
         let mut events = Vec::with_capacity(read.events.len());

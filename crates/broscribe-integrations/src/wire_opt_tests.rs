@@ -409,6 +409,84 @@ fn google_people_fields_exact_email_early_stop_and_403_probe_are_narrow() {
 }
 
 #[test]
+fn google_sync_calendar_fenced_returns_exact_denial_stamp_without_rereading_later_reselection() {
+    let id = IntegrationId::Google;
+    let deny_all = Arc::new(AtomicBool::new(true));
+    let deny_srv = deny_all.clone();
+    let server = Server::new(move |r| {
+        if r.target.starts_with("/api/users/me/calendarList?") {
+            if deny_srv.load(Ordering::SeqCst) {
+                return reply(
+                    403,
+                    json!({"error":{"code":403,"errors":[{"reason":"forbidden"}]}}),
+                );
+            }
+            return reply(
+                200,
+                json!({"items":[
+                    {"id":GOOGLE_CALENDAR,"summary":"Primary","primary":true,"accessRole":"owner"},
+                    {"id":"work@example.invalid","summary":"Work","accessRole":"reader"}
+                ]}),
+            );
+        }
+        if r.target.contains("/events?") {
+            if deny_srv.load(Ordering::SeqCst) {
+                return reply(
+                    403,
+                    json!({"error":{"code":403,"errors":[{"reason":"forbidden"}]}}),
+                );
+            }
+            return reply(200, json!({"items":[]}));
+        }
+        panic!("unexpected request: {}", r.target)
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let i = google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]);
+    let before = i.account_state(id).unwrap();
+    let now = Utc::now();
+
+    // First account-wide 403 bumps selection_generation and returns that exact committed stamp.
+    let first = i
+        .sync_calendar_fenced(id, now - Delta::days(1), now + Delta::days(1))
+        .unwrap_err();
+    assert_eq!(first.error.code(), "forbidden");
+    let after_first = i.account_state(id).unwrap();
+    assert_eq!(
+        after_first.selection_generation,
+        before.selection_generation + 1
+    );
+    assert_eq!(
+        first.denial_stamp,
+        Some(GoogleCalendarStamp {
+            generation: after_first.generation,
+            selection_generation: after_first.selection_generation,
+        })
+    );
+
+    // A repeated 403 on the already-denied selection keeps the same stamp and still returns it.
+    let second = i
+        .sync_calendar_fenced(id, now - Delta::days(1), now + Delta::days(1))
+        .unwrap_err();
+    assert_eq!(second.error.code(), "forbidden");
+    assert_eq!(second.denial_stamp, first.denial_stamp);
+
+    // Reselecting after the denial advances selection_generation past the returned denial_stamp.
+    deny_all.store(false, Ordering::SeqCst);
+    let catalog = i.google_calendars().unwrap();
+    i.configure_google_calendars(catalog.authority, &["work@example.invalid".into()])
+        .unwrap();
+    let after_reselect = i.account_state(id).unwrap();
+    assert_ne!(
+        Some(GoogleCalendarStamp {
+            generation: after_reselect.generation,
+            selection_generation: after_reselect.selection_generation,
+        }),
+        first.denial_stamp
+    );
+}
+
+#[test]
 fn microsoft_graph_wire_headers_selects_groups_filter_and_refresh_identity() {
     let fail_group_filter_status = Arc::new(AtomicUsize::new(0));
     let fail_filter = fail_group_filter_status.clone();
@@ -1356,7 +1434,9 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
     };
 
     let base_idle_keep_alive = measure(&mut || {
-        // Pre-NBR: 26 eager refreshes/day for MS (token + full /me + full /organization) + 26 for Google
+        // Simulated idle 24h timeline `[0, 24h]` inclusive of the 24h daily boundary:
+        // Pre-NBR refreshed eagerly every ~55 minutes (floor(1440/55) = 26 refreshes/provider):
+        // MS (token + full /me + full /organization) + Google (token).
         for _ in 0..26 {
             http.post_form(
                 &format!("{}/token", server.base),
@@ -1591,7 +1671,8 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
     .with_endpoints(IntegrationId::MicrosoftGraph, server.endpoints())
     .with_endpoints(IntegrationId::Google, server.endpoints());
 
-    // Setup MS account (Own + Shared + Denied routes) and Google account.
+    // Setup MS account (starting with the same 2 healthy readable routes as baseline)
+    // and Google account.
     let ms = service
         .add_account(IntegrationId::MicrosoftGraph, &LoginAttemptId::generate())
         .unwrap();
@@ -1623,9 +1704,6 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
                 CalendarTarget::RecipientShared {
                     calendar_id: "shared-cal".into(),
                 },
-                CalendarTarget::RecipientShared {
-                    calendar_id: "denied-cal".into(),
-                },
             ],
         )
         .unwrap();
@@ -1637,21 +1715,117 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
         .configure_google_calendars(g_cat.authority, &[GOOGLE_CALENDAR.into()])
         .unwrap();
 
-    // 2a. Idle keep_alive over 24h (with expired access token after 1h -> 0 idle refreshes!).
+    let ms_registry_path =
+        account_dir(tmp.path(), IntegrationId::MicrosoftGraph).join("accounts.json");
+    let google_state_path = account_dir(tmp.path(), IntegrationId::Google).join(STATE_FILE);
+    let set_refresh_age_and_expire = |age: Delta| {
+        let refreshed_at = Utc::now() - age;
+        let mut registry: Value =
+            serde_json::from_slice(&std::fs::read(&ms_registry_path).unwrap()).unwrap();
+        registry["accounts"][0]["view"]["last_refresh_at"] = json!(refreshed_at.to_rfc3339());
+        let ms_secret_key = registry["accounts"][0]["secret_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        write_json_private(&ms_registry_path, &registry).unwrap();
+
+        let mut google_state: AccountState = crate::store::read_json_opt(&google_state_path)
+            .unwrap()
+            .unwrap();
+        google_state.last_refresh_at = Some(refreshed_at);
+        let google_secret_key = google_state
+            .secret_key
+            .clone()
+            .unwrap_or_else(|| tokens_secret_key(IntegrationId::Google));
+        write_json_private(&google_state_path, &google_state).unwrap();
+
+        let mut store = secrets.secrets.lock().unwrap();
+        for key in [&ms_secret_key, &google_secret_key] {
+            let entry = store.get_mut(key).unwrap();
+            let mut token: Value = serde_json::from_str(entry).unwrap();
+            token["expires_at"] = json!(0);
+            *entry = token.to_string();
+        }
+    };
+
+    // 2a. Idle keep_alive across the exact same 24h timeline `[0, 24h]` inclusive of the
+    // 24-hour daily refresh boundary:
+    // - 25 checks before 24h (even with expired access tokens) -> 0 refreshes.
+    // - Crossing the 24h boundary -> 1 real daily refresh per account (MS: /token + narrowed
+    //   $select=id /me & /organization; Google: /token).
+    // - Follow-up check right after -> 0 extra refreshes.
+    set_refresh_age_and_expire(Delta::hours(2));
     let opt_idle_keep_alive = measure(&mut || {
-        // Simulate access tokens expiring while last_refresh_at is < 24h old.
-        for _ in 0..26 {
+        let reqs_start = server.requests.lock().unwrap().len();
+        for _ in 0..25 {
             service.keep_account_alive(&ms.account).unwrap();
             service.keep_alive(IntegrationId::Google).unwrap();
         }
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            reqs_start,
+            "idle keep-alive checks before 24h must send 0 requests even with expired access tokens"
+        );
+
+        // Advance simulated timeline across the 24-hour daily refresh boundary.
+        set_refresh_age_and_expire(Delta::hours(24) + Delta::seconds(1));
+        service.keep_account_alive(&ms.account).unwrap();
+        service.keep_alive(IntegrationId::Google).unwrap();
+        let reqs_after_daily = server.requests.lock().unwrap().len();
+        assert_eq!(
+            reqs_after_daily - reqs_start,
+            4,
+            "daily boundary must perform exactly 1 MS refresh (token + /me + /org) and 1 Google refresh (token)"
+        );
+
+        // A subsequent check within the next 24h must perform 0 additional refreshes.
+        service.keep_account_alive(&ms.account).unwrap();
+        service.keep_alive(IntegrationId::Google).unwrap();
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            reqs_after_daily,
+            "second keep-alive check after daily refresh must send 0 requests"
+        );
     });
 
-    // 2b. MS daily sync (1x/day because Denied route does NOT enter hourly retry loop!).
-    let opt_ms_sync_24h = measure(&mut || {
+    // 2b-healthy. MS healthy 2-route daily sync (exact same 2 readable routes as baseline).
+    let opt_ms_sync_healthy_1x = measure(&mut || {
+        let sync = service
+            .sync_account(&ms.account, now - Delta::days(1), now + Delta::days(30))
+            .unwrap();
+        assert_eq!(sync.outcome, AccountSyncOutcome::Available);
+        assert_eq!(sync.event_count, 240);
+    });
+
+    // Reconfigure MS account to include `denied-cal` (outside measurement) for the
+    // denied-route 24h comparison.
+    let ms = service
+        .configure_calendars(
+            &ms.account,
+            ms.generation,
+            ms.selection_generation,
+            &[
+                CalendarTarget::Own {
+                    calendar_id: "own-cal".into(),
+                },
+                CalendarTarget::RecipientShared {
+                    calendar_id: "shared-cal".into(),
+                },
+                CalendarTarget::RecipientShared {
+                    calendar_id: "denied-cal".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    // 2b-denied. MS daily sync w/ denied route (1x/day because Denied route does NOT enter
+    // the hourly retry loop!).
+    let opt_ms_sync_denied_24h = measure(&mut || {
         let sync = service
             .sync_account(&ms.account, now - Delta::days(1), now + Delta::days(30))
             .unwrap();
         assert_eq!(sync.outcome, AccountSyncOutcome::Partial);
+        assert_eq!(sync.event_count, 240);
     });
 
     // 2c. MS groups (server-filtered), /me/people ($select), and 2x 120x120 thumbnail photos.
@@ -1726,14 +1900,20 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
         + base_ms_sync_healthy_1x
         + base_ms_groups_dir_photos
         + base_google_24h;
-    let opt_total =
-        opt_idle_keep_alive + opt_ms_sync_24h + opt_ms_groups_dir_photos + opt_google_24h;
-    let healthy_reduction_pct =
-        ((baseline_healthy_total - opt_total) as f64 / baseline_healthy_total as f64) * 100.0;
-    let total_reduction_pct = ((baseline_total - opt_total) as f64 / baseline_total as f64) * 100.0;
+    let opt_healthy_total =
+        opt_idle_keep_alive + opt_ms_sync_healthy_1x + opt_ms_groups_dir_photos + opt_google_24h;
+    let opt_denied_total =
+        opt_idle_keep_alive + opt_ms_sync_denied_24h + opt_ms_groups_dir_photos + opt_google_24h;
+    let idle_keep_alive_pct =
+        ((base_idle_keep_alive - opt_idle_keep_alive) as f64 / base_idle_keep_alive as f64) * 100.0;
+    let healthy_reduction_pct = ((baseline_healthy_total - opt_healthy_total) as f64
+        / baseline_healthy_total as f64)
+        * 100.0;
+    let total_reduction_pct =
+        ((baseline_total - opt_denied_total) as f64 / baseline_total as f64) * 100.0;
     let ms_sync_reduction_pct =
-        ((base_ms_sync_24h - opt_ms_sync_24h) as f64 / base_ms_sync_24h as f64) * 100.0;
-    let ms_single_sync_pct = ((base_ms_sync_healthy_1x - opt_ms_sync_24h) as f64
+        ((base_ms_sync_24h - opt_ms_sync_denied_24h) as f64 / base_ms_sync_24h as f64) * 100.0;
+    let ms_single_sync_pct = ((base_ms_sync_healthy_1x - opt_ms_sync_healthy_1x) as f64
         / base_ms_sync_healthy_1x as f64)
         * 100.0;
     let groups_dir_photos_pct = ((base_ms_groups_dir_photos - opt_ms_groups_dir_photos) as f64
@@ -1747,17 +1927,24 @@ fn nbr_24h_cycle_wire_byte_reduction_benchmark() {
 
     eprintln!(
         "\n=== NBR Integrations 24h HTTP Wire Benchmark ===\n\
-         Idle keep-alive (24h):        {base_idle_keep_alive:>9} B -> {opt_idle_keep_alive:>9} B (-100.0%)\n\
-         MS single sync (healthy):     {base_ms_sync_healthy_1x:>9} B -> {opt_ms_sync_24h:>9} B (-{ms_single_sync_pct:.1}%)\n\
-         MS sync w/ denied route (24h):{base_ms_sync_24h:>9} B -> {opt_ms_sync_24h:>9} B (-{ms_sync_reduction_pct:.1}%)\n\
+         Idle keep-alive (24h):        {base_idle_keep_alive:>9} B -> {opt_idle_keep_alive:>9} B (-{idle_keep_alive_pct:.1}%)\n\
+         MS single sync (healthy):     {base_ms_sync_healthy_1x:>9} B -> {opt_ms_sync_healthy_1x:>9} B (-{ms_single_sync_pct:.1}%)\n\
+         MS sync w/ denied route (24h):{base_ms_sync_24h:>9} B -> {opt_ms_sync_denied_24h:>9} B (-{ms_sync_reduction_pct:.1}%)\n\
          MS groups + dir + 2 photos:   {base_ms_groups_dir_photos:>9} B -> {opt_ms_groups_dir_photos:>9} B (-{groups_dir_photos_pct:.1}%)\n\
          Google sync+resync+dir (24h): {base_google_24h:>9} B -> {opt_google_24h:>9} B (-{google_reduction_pct:.1}%)\n\
          Google 304 re-sync RX:        {opt_google_first_rx:>9} B -> {opt_google_resync_304_rx:>9} B (-{google_304_rx_pct:.1}%)\n\
-         TOTAL 24h (healthy accounts): {baseline_healthy_total:>9} B -> {opt_total:>9} B (-{healthy_reduction_pct:.1}%)\n\
-         TOTAL 24h (w/ denied route):  {baseline_total:>9} B -> {opt_total:>9} B (-{total_reduction_pct:.1}%)\n"
+         TOTAL 24h (healthy accounts): {baseline_healthy_total:>9} B -> {opt_healthy_total:>9} B (-{healthy_reduction_pct:.1}%)\n\
+         TOTAL 24h (w/ denied route):  {baseline_total:>9} B -> {opt_denied_total:>9} B (-{total_reduction_pct:.1}%)\n"
     );
 
-    assert_eq!(opt_idle_keep_alive, 0);
+    assert!(
+        opt_idle_keep_alive > 0,
+        "24h benchmark must measure the 1 real daily refresh per provider"
+    );
+    assert!(
+        idle_keep_alive_pct >= 95.0,
+        "expected >=95% idle keep-alive wire reduction, got {idle_keep_alive_pct:.1}%"
+    );
     assert!(
         google_304_rx_pct >= 99.0,
         "expected >=99% Google 304 RX reduction, got {google_304_rx_pct:.1}%"
