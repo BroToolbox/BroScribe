@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Automate BroScribe release preparation and release-tag verification.
 
-Stdlib-only helper used by `.github/workflows/prepare-release.yml`,
+Stdlib-only helper used by `.github/workflows/release.yml`,
 `.github/workflows/tag-release.yml`, and local maintainer runs.
 
 Subcommands:
@@ -797,8 +797,8 @@ def format_pr_body(plan: ReleasePlan) -> str:
         "",
         "**Before merging:** edit `CHANGELOG.md` in this PR if you want to refine any user-facing wording "
         "(these notes appear inside BroScribe's in-app updater). Once **BroScribe CI** is green and you "
-        "**Squash and merge**, `Tag release` automatically creates tag `v"
-        f"{plan.next_version}` and triggers `.github/workflows/release.yml` to build, sign, notarize, and stage the draft release.",
+        "**Squash and merge**, `Auto-tag release` automatically creates tag `v"
+        f"{plan.next_version}` after push CI passes on `main` and triggers `.github/workflows/release.yml` to build, sign, notarize, and stage the draft release.",
     ]
     if plan.skipped:
         lines.extend(["", "<details>", "<summary>Filtered internal commits (not included in changelog)</summary>", ""])
