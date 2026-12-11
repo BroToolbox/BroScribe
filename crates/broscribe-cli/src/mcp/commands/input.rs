@@ -356,7 +356,7 @@ pub(super) struct IntegrationFilter {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Target session ID from get_recording_status (active) or get_daemon_status.state.stopped[].session_id (stopped).
     pub(super) session_id: String,
 }
 
@@ -493,7 +493,7 @@ pub(super) struct ParticipantRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TitleRecordingInput {
-    /// Exact active session ID from recording/daemon status.
+    /// Target session ID from get_recording_status (active) or get_daemon_status.state.stopped[].session_id (stopped).
     pub(super) session_id: String,
     /// Single non-empty line.
     pub(super) title: String,

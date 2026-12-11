@@ -4447,7 +4447,7 @@ mod tests {
             );
             // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
             // Measured after compaction (preserving additionalProperties: false and ID source hints):
-            // tools/list 85,963 B, combined handshake 86,591 B.
+            // tools/list 86,311 B, combined handshake 86,939 B.
             assert!(
                 tools_bytes <= 89_000,
                 "tools/list grew to {tools_bytes} B (budget <= 89,000 B; baseline 120,665 B)"
@@ -4554,6 +4554,15 @@ mod tests {
                     assert!(
                         !theme_desc.contains("config::"),
                         "set_theme leaked Rust path in theme description: {theme_desc:?}"
+                    );
+                }
+                if matches!(name, "retry_recording" | "set_recording_title") {
+                    let session_desc = schema["properties"]["session_id"]["description"]
+                        .as_str()
+                        .unwrap_or("");
+                    assert!(
+                        session_desc.contains("get_daemon_status.state.stopped[].session_id"),
+                        "{name} session_id hint must cover stopped recordings: {session_desc:?}"
                     );
                 }
                 let ann = tool["annotations"].as_object().unwrap();
