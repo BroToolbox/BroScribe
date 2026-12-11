@@ -273,6 +273,10 @@ impl ModelProvider for SherpaProvider {
         Ok(Box::new(SherpaProvider::load_vad(self, model_id)?))
     }
 
+    fn load_asr(&self, model_id: &str) -> Result<Box<dyn Asr + Send>> {
+        self.load_any_asr(model_id)
+    }
+
     fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>> {
         Ok(Box::new(self.load_speaker_embedder(model_id)?))
     }
@@ -727,7 +731,7 @@ mod tests {
                 broscribe_platform_native::NativePlatform::process_tree_control(),
                 broscribe_platform_native::NativePlatform::trust_store(),
             );
-            let whisper = ["whisper-base", "whisper-small"];
+            let whisper = ["whisper-small"];
             let searches = [
                 ("potion-base-8m", 256),
                 ("potion-retrieval-32m", 512),

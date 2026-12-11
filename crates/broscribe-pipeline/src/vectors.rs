@@ -466,7 +466,7 @@ pub(crate) fn refresh_completed_with(
     load_model: impl Fn(&Config) -> Result<TextModel>,
 ) -> Result<()> {
     for completed in &summary.search {
-        let config = Config::load(data_dir)?;
+        let config = Config::load_effective(data_dir)?.0;
         if completed
             .model
             .as_deref()
@@ -497,7 +497,7 @@ pub fn refresh_reprocessed(
     refresh_publication(
         lib,
         publication,
-        &Config::load(data_dir)?,
+        &Config::load_effective(data_dir)?.0,
         confirmation,
         data_dir,
         secrets,

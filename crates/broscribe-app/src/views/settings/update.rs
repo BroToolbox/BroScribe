@@ -1080,7 +1080,7 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
             };
             let config = cx
                 .background_executor()
-                .spawn(async move { Config::load(&data_dir) })
+                .spawn(async move { Config::load_effective(&data_dir).map(|(config, _)| config) })
                 .await;
             let Ok((operation_running, retry_status)) = view.read_with(cx, |view, _| {
                 (
@@ -1668,7 +1668,10 @@ impl UpdateView {
             let status = cli
                 .run_blocking(&Step::Status.args(), ChildKind::Command)
                 .map(|value| parse_status(&value));
-            (Config::load(cli.admission().data_dir()), status)
+            (
+                Config::load_effective(cli.admission().data_dir()).map(|(config, _)| config),
+                status,
+            )
         });
         cx.spawn(async move |this, cx| {
             let (config, status) = task.await;
@@ -1737,7 +1740,10 @@ impl UpdateView {
             let status = cli
                 .run_blocking_cancellable(&Step::Status.args(), ChildKind::Command, reading)
                 .map(|value| parse_status(&value));
-            (Config::load(cli.admission().data_dir()), status)
+            (
+                Config::load_effective(cli.admission().data_dir()).map(|(config, _)| config),
+                status,
+            )
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             let (config, status) = task.await;
@@ -2025,7 +2031,7 @@ impl UpdateView {
         let cli = self.cli.clone();
         let load = cli.spawn(cx.background_executor(), {
             let admission = cli.admission();
-            async move { Config::load(admission.data_dir()) }
+            async move { Config::load_effective(admission.data_dir()).map(|(config, _)| config) }
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             let config = load.await;
@@ -3519,10 +3525,29 @@ mod tests {
         );
 
         // 3. Close the main window: build 12 (> skipped 11) now fires its OS notification.
+        //    Another writer first saves a newer revision that keeps a retired speaker
+        //    model; the notice's disk read must apply it migrated, not raw.
+        Config::update(&data, |cfg| {
+            cfg.profile.speaker_embedding = "nemo-titanet-small".into();
+            Ok(())
+        })
+        .unwrap();
         cx.update(|cx| {
             let _ = window.update(cx, |_, window, _| window.remove_window());
         });
         cx.run_until_parked();
+        let disk_revision = Config::load(&data).unwrap().revision();
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.config().revision(), disk_revision);
+            assert_eq!(
+                state.config().profile.speaker_embedding,
+                "nemo-titanet-large"
+            );
+        });
+        assert_eq!(
+            Config::load(&data).unwrap().profile.speaker_embedding,
+            "nemo-titanet-small"
+        );
         assert!(!cx.update(|cx| crate::ui::main_window_is_open(cx)));
         assert_eq!(notifier.actions.lock().unwrap().len(), 1);
         let posted_id = notifier.actions.lock().unwrap()[0].id.clone();
@@ -7000,5 +7025,54 @@ exec sleep 60
             assert!(snapshot.built_in_source);
         });
         assert_eq!(ran(dir.path(), "update settings set"), 1);
+    }
+
+    #[gpui::test]
+    fn automatic_check_poll_preserves_effective_retired_model_migration(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        let data = state.read_with(cx, |state, _| state.paths().data_dir.clone());
+        Config::update(&data, |config| {
+            config.profile.speaker_embedding = "nemo-titanet-small".into();
+            Ok(())
+        })
+        .unwrap();
+        let effective = Config::load_effective(&data).unwrap().0;
+        assert_eq!(effective.profile.speaker_embedding, "nemo-titanet-large");
+        state.update(cx, |state, cx| state.set_config(effective, cx));
+
+        // Another writer advances the config on disk while keeping the retired ID.
+        Config::update(&data, |config| {
+            config.updates.enabled = false;
+            config.updates.channel = "preview".into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            Config::load(&data).unwrap().profile.speaker_embedding,
+            "nemo-titanet-small"
+        );
+
+        let _checks = cx.update(|cx| {
+            ui_state::install(&data, cx);
+            start_automatic_checks(&state, cx)
+        });
+        cx.executor().advance_clock(FIRST_CHECK_DELAY);
+        cx.run_until_parked();
+
+        state.read_with(cx, |state, _| {
+            assert_eq!(state.config().revision(), 2);
+            assert_eq!(state.config().updates.channel, "preview");
+            assert_eq!(
+                state.config().profile.speaker_embedding,
+                "nemo-titanet-large"
+            );
+        });
+        assert_eq!(
+            Config::load(&data).unwrap().profile.speaker_embedding,
+            "nemo-titanet-small"
+        );
     }
 }

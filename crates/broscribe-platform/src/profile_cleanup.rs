@@ -473,22 +473,48 @@ fn model_entries(path: &Path, id: &str) -> Option<ModelPartialEntries> {
     })
 }
 
+#[derive(Deserialize)]
+struct VerifiedMarkerRecord {
+    id: String,
+    files: Vec<VerifiedFileRecord>,
+    #[serde(default)]
+    sources: Vec<VerifiedSourceRecord>,
+}
+#[derive(Deserialize)]
+struct VerifiedFileRecord {
+    path: String,
+}
+#[derive(Deserialize)]
+struct VerifiedSourceRecord {
+    file: String,
+}
+
+fn verified_marker(root: &Path, id: &str) -> Option<VerifiedMarkerRecord> {
+    read_marker::<VerifiedMarkerRecord>(&root.join(".verified")).filter(|record| {
+        record.id == id
+            && record.files.iter().all(|file| safe(&file.path))
+            && record.sources.iter().all(|source| safe(&source.file))
+    })
+}
+
+/// Whether `root` is a non-symlink directory carrying a valid `.verified`
+/// marker (with at least one listed file) or a valid `.partial/.partial.json`
+/// staging record matching the folder's ID.
+pub fn has_recognised_model_record(root: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return false;
+    };
+    if !meta.is_dir() || is_reparse(&meta) {
+        return false;
+    }
+    let Some(id) = root.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    verified_marker(root, id).is_some_and(|record| !record.files.is_empty())
+        || staging_record(root).is_some()
+}
+
 fn model_shape(root: &Path) -> Option<Shape> {
-    #[derive(Deserialize)]
-    struct Marker {
-        id: String,
-        files: Vec<ModelFile>,
-        #[serde(default)]
-        sources: Vec<ModelSource>,
-    }
-    #[derive(Deserialize)]
-    struct ModelFile {
-        path: String,
-    }
-    #[derive(Deserialize)]
-    struct ModelSource {
-        file: String,
-    }
     fn add(shape: &mut Shape, relative: String, is_dir: bool) {
         shape.dirs.extend(
             relative
@@ -518,11 +544,7 @@ fn model_shape(root: &Path) -> Option<Shape> {
         library_root: false,
         profile_storage: None,
     };
-    if let Some(marker) = read_marker::<Marker>(&root.join(".verified")).filter(|record| {
-        record.id == id
-            && record.files.iter().all(|file| safe(&file.path))
-            && record.sources.iter().all(|source| safe(&source.file))
-    }) {
+    if let Some(marker) = verified_marker(root, id) {
         // The marker lists installed files only. Staging belongs to the
         // download's own record.
         shape.files.push(".verified".into());
@@ -531,7 +553,7 @@ fn model_shape(root: &Path) -> Option<Shape> {
         {
             shape.files.push(MODEL_PARTIAL_RECORD.into());
         }
-        for ModelFile { path } in marker.files {
+        for VerifiedFileRecord { path } in marker.files {
             add(&mut shape, path, false);
         }
     }

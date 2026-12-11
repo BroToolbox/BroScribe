@@ -11,8 +11,8 @@ use broscribe_models::llm::{ProviderPurpose, ProviderRegistry};
 use broscribe_models::preflight::synthetic_fixture;
 use broscribe_models::text_embedding::MODEL2VEC_RUNTIME;
 use broscribe_models::{
-    Health, ModelEntry, ModelStore, PullOptions, PullOutcome, Registry, Role, SherpaProvider,
-    SpeakerEmbedder, pull,
+    Health, ModelEntry, ModelMigration, ModelStore, PullOptions, PullOutcome, Registry, Role,
+    SherpaProvider, SpeakerEmbedder, pull,
 };
 use broscribe_pipeline::reprocess::SpeechProfile;
 use serde_json::{Value, json};
@@ -223,21 +223,59 @@ fn active_roles(config: &Config, live: Option<&str>, entry: &ModelEntry) -> Vec<
     roles
 }
 
+fn write_migration_notes(
+    out: &mut dyn std::io::Write,
+    store: &ModelStore,
+    migrations: &[ModelMigration],
+) -> std::io::Result<()> {
+    for m in migrations {
+        let role = m.role.as_str();
+        let mut actions = Vec::new();
+        if !store.is_installed(&m.to) {
+            actions.push(format!("run `broscribe models pull {}`", m.to));
+        }
+        let save_hint = if role == "speaker_embedding" {
+            format!(
+                "run `broscribe models use {role} {}` to save and re-embed saved voices",
+                m.to
+            )
+        } else {
+            format!("run `broscribe models use {role} {}` to save", m.to)
+        };
+        actions.push(save_hint);
+        writeln!(
+            out,
+            "migrated {role}: {} -> {} ({})",
+            m.from,
+            m.to,
+            actions.join("; ")
+        )?;
+    }
+    Ok(())
+}
+
 fn check_model_removable(config: &Config, registry: &Registry, id: &str) -> Result<()> {
+    let mut effective = config.profile.clone();
+    registry.migrate_profile(&mut effective);
     // Keep protecting a configured dependency even if a user registry edit
     // made the live profile invalid. Win32 also aliases trailing periods.
     let live = registry
-        .get(&config.profile.asr)
+        .get(&effective.asr)
         .filter(|asr| !asr.has_role(Role::Live))
         .and_then(|asr| asr.live_model.as_deref());
     let matches = |active: &str| {
         active == id || (std::env::consts::OS == "windows" && active.trim_end_matches('.') == id)
     };
-    if profile_roles(config)
-        .iter()
-        .any(|(_, candidate)| matches(candidate))
+    if [
+        effective.vad.as_str(),
+        effective.asr.as_str(),
+        effective.diarization.as_str(),
+        effective.speaker_embedding.as_str(),
+        effective.text_embedding.as_str(),
+    ]
+    .into_iter()
+    .any(matches)
         || live.is_some_and(matches)
-        || matches(&config.profile.text_embedding)
     {
         return Err(Error::Service {
             code: "model_in_use",
@@ -490,11 +528,12 @@ fn role_slot(config: &mut Config, role: Role) -> Result<&mut String> {
 
 pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
     let data_dir = ctx.data_dir().to_path_buf();
-    let mut config = ctx.config()?;
+    let mut config = ctx.raw_config()?;
     let registry = Registry::load(&data_dir)?;
     let store = ModelStore::new(&data_dir);
     match action {
         ModelsCmd::List => {
+            let migrations = registry.migrate_profile(&mut config.profile);
             // The models the active profile needs, live preview included
             // (what setup installs); an invalid profile is reported, never
             // replaced by a guessed list.
@@ -511,9 +550,17 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "display_name": e.display_name,
                     "roles": e.roles,
                     "runtime": e.runtime,
+                    "runtime_label": e.runtime_label,
+                    "accuracy": e.accuracy,
+                    "speed": e.speed,
+                    "language_scores": e.language_scores,
+                    "score_proxy_note": e.score_proxy_note,
+                    "is_built_in": e.is_built_in(),
+                    "live_model": e.live_model,
                     "license": e.license,
                     "license_verified": e.license_verified,
                     "bytes": e.total_bytes(),
+                    "disk_bytes": store.disk_bytes(e).ok(),
                     "download_hosts": e.files.iter().filter_map(|file| {
                         let (_, rest) = file.url.split_once("://")?;
                         let host = rest.split(['/', '?', '#']).next()?;
@@ -528,6 +575,10 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "accepts_hotwords": e.accepts_hotwords,
                 }));
             }
+            let (orphaned_models, orphaned_error) = match store.orphaned_models(&registry) {
+                Ok(orphans) => (orphans, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            };
             // Profiles: the speech-model choices of setup step 3; `languages`
             // are the ASR model's registry languages (`*`: any).
             let profiles: Vec<Value> = registry
@@ -547,6 +598,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             let active = SpeechProfile::from(&config.profile);
             let mut value = json!({
                 "models": rows,
+                "orphaned_models": orphaned_models,
+                "migrations": migrations,
                 "profiles": profiles,
                 "search": super::search_preview(ctx, &config).ok(),
                 "active_speech_profile": {
@@ -554,6 +607,9 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "speech_profile_fingerprint": active.fingerprint(),
                 },
             });
+            if let Some(e) = &orphaned_error {
+                value["orphaned_models_error"] = json!(e);
+            }
             let needed = match needed {
                 Ok(needed) => {
                     let ids: Vec<&str> = needed.iter().map(|(e, _)| e.id.as_str()).collect();
@@ -585,6 +641,21 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         row["state"].as_str().unwrap_or("")
                     )?;
                 }
+                for orphan in &orphaned_models {
+                    let size = orphan
+                        .disk_bytes
+                        .map(mib)
+                        .unwrap_or_else(|| "unknown size".into());
+                    writeln!(
+                        out,
+                        "orphaned {}  {size}  (no longer in registry; remove with `broscribe models remove {} --yes`)",
+                        orphan.id, orphan.id
+                    )?;
+                }
+                if let Some(e) = &orphaned_error {
+                    writeln!(out, "orphaned models: {e}")?;
+                }
+                write_migration_notes(out, &store, &migrations)?;
                 for p in &registry.profiles {
                     let active = if p.is_active(&config.profile) {
                         "  active"
@@ -751,7 +822,8 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     options.check_install(&store, entry)?;
                     role_slot(c, role).map(|slot| *slot = id.clone())
                 })?
-                .0;
+                .0
+                .into_effective(&data_dir);
             }
             let reembed = embedder
                 .zip(library)
@@ -830,25 +902,41 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                     "confirm model removal with --yes".into(),
                 ));
             }
-            let entry = registry.require(&id)?;
+            let orphan = registry.get(&id).is_none();
+            if orphan && !store.is_recognised_orphan(&registry, &id) {
+                return Err(registry.require(&id).unwrap_err());
+            }
             check_model_removable(&config, &registry, &id)?;
-            let lock = store.lock_for_removal(entry)?;
+            let lock = store.lock_for_id_removal(&id)?;
             let (_, removed) = Config::update(&data_dir, |current| {
                 check_model_removable(current, &registry, &id)?;
+                if orphan && lock.is_some() && !store.is_recognised_orphan(&registry, &id) {
+                    return Err(registry.require(&id).unwrap_err());
+                }
                 match &lock {
-                    Some(_) => store.remove_model_files(entry),
+                    Some(_) if orphan => store.remove_orphan_files(&id),
+                    Some(_) => store.remove_id_files(&id),
                     None => Ok(false),
                 }
             })?;
-            ctx.emit(json!({ "id": id, "removed": removed }), |out| {
+            let mut value = json!({ "id": id, "removed": removed });
+            if orphan {
+                value["orphan"] = json!(true);
+            }
+            ctx.emit(value, |out| {
                 if removed {
-                    writeln!(out, "Deleted the downloaded files for {id}.")
+                    if orphan {
+                        writeln!(out, "Deleted the orphaned model files for {id}.")
+                    } else {
+                        writeln!(out, "Deleted the downloaded files for {id}.")
+                    }
                 } else {
                     writeln!(out, "{id} has no downloaded files.")
                 }
             })
         }
         ModelsCmd::Doctor { live, profile } => {
+            let migrations = registry.migrate_profile(&mut config.profile);
             // An invalid profile (no valid live model, a model of the wrong
             // role) is a failure of its own.
             let invalid = profile_models(&registry, &config.profile)
@@ -896,7 +984,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
             if let Some(l) = &live {
                 ok &= l["ok"] == json!(true);
             }
-            let mut value = json!({ "ok": ok, "models": rows });
+            let mut value = json!({ "ok": ok, "models": rows, "migrations": migrations });
             if let Some(e) = &invalid {
                 value["profile_models_error"] = json!(e);
             }
@@ -924,6 +1012,7 @@ pub(super) fn models(ctx: &mut Ctx<'_>, action: ModelsCmd) -> Result<()> {
                         r["state"].as_str().unwrap_or("")
                     )?;
                 }
+                write_migration_notes(out, &store, &migrations)?;
                 if let Some(l) = &live {
                     write_live(out, l)?;
                 }
@@ -1243,7 +1332,7 @@ endpoint = "embeddings"
         let tmp = tempfile::tempdir().unwrap();
         let v = use_model(tmp.path(), "asr", "whisper-large-v3-turbo");
         assert_eq!(v["changed"], json!(true), "{v}");
-        let v = use_model(tmp.path(), "speaker_embedding", "nemo-titanet-small");
+        let v = use_model(tmp.path(), "speaker_embedding", "wespeaker-resnet34-lm");
         assert_eq!(v["changed"], json!(true), "{v}");
         assert!(v.get("reembed").is_none(), "{v}");
         assert!(!tmp.path().join("typo").exists());
@@ -1253,7 +1342,7 @@ endpoint = "embeddings"
         let saved = Config::load(&data).unwrap().profile;
         assert_eq!(
             (saved.asr.as_str(), saved.speaker_embedding.as_str()),
-            ("whisper-large-v3-turbo", "nemo-titanet-small")
+            ("whisper-large-v3-turbo", "wespeaker-resnet34-lm")
         );
     }
 }

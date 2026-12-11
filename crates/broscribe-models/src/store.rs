@@ -13,7 +13,7 @@ use broscribe_platform::profile_cleanup::{ModelCleanup, clean_model};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::registry::{ModelEntry, validate_model_id};
+use crate::registry::{ModelEntry, Registry, validate_model_id};
 
 pub const MODELS_DIR: &str = "models";
 pub const VERIFIED_MARKER: &str = ".verified";
@@ -96,6 +96,13 @@ pub(crate) fn safe_model_path(path: &str) -> bool {
     !path
         .split('/')
         .any(|part| part.is_empty() || part.ends_with(['.', ' ']) || part.contains(['\\', ':']))
+}
+
+/// An installed or staged model cache folder no longer listed in [`Registry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanedModel {
+    pub id: String,
+    pub disk_bytes: Option<u64>,
 }
 
 /// Result of [`ModelStore::doctor`].
@@ -186,11 +193,21 @@ impl ModelStore {
     /// Refuses an install in progress. A missing cache needs no lock and
     /// must stay untouched even if a download starts after this probe.
     pub fn lock_for_removal(&self, entry: &ModelEntry) -> Result<Option<ModelLock>> {
-        self.mutable_model_dir(&entry.id)?;
-        if !self.clean_model(entry, false)?.0 && !self.previous_dir(&entry.id).exists() {
+        self.lock_for_id_removal(&entry.id)
+    }
+
+    /// Registry-free lock probe for deleting a model cache directory by ID
+    /// (including orphaned folders left behind after a model was pruned).
+    pub fn lock_for_id_removal(&self, id: &str) -> Result<Option<ModelLock>> {
+        self.mutable_model_dir(id)?;
+        let previous = self.previous_dir(id);
+        let has_previous = previous
+            .parent()
+            .is_some_and(|parent| require_directory(parent).unwrap_or(false))
+            && require_directory(&previous)?;
+        if !self.has_id_files(id) && !has_previous {
             return Ok(None);
         }
-        let id = &entry.id;
         let path = self.lock_path(id)?;
         let file = self.open_lock(id)?;
         match file.try_lock() {
@@ -207,8 +224,128 @@ impl ModelStore {
 
     /// Whether this cache contains known downloadable model files.
     pub fn has_model_files(&self, entry: &ModelEntry) -> bool {
-        self.clean_model(entry, false)
+        self.has_id_files(&entry.id)
+    }
+
+    /// Whether `<root>/<id>` contains recognised downloadable model files or
+    /// staging records (ignores unrelated directories or user files).
+    pub fn has_id_files(&self, id: &str) -> bool {
+        self.clean_id(id, false)
             .is_ok_and(|(has_files, _)| has_files)
+    }
+
+    /// Whether `id` names a recognised BroScribe model folder on disk that is not
+    /// currently listed in `registry`.
+    pub fn is_recognised_orphan(&self, registry: &Registry, id: &str) -> bool {
+        if validate_model_id(id).is_err() || registry.get(id).is_some() {
+            return false;
+        }
+        let in_root = require_directory(&self.root).unwrap_or(false)
+            && broscribe_platform::profile_cleanup::has_recognised_model_record(
+                &self.root.join(id),
+            );
+        let previous = self.previous_dir(id);
+        let in_replacements = previous
+            .parent()
+            .is_some_and(|parent| require_directory(parent).unwrap_or(false))
+            && broscribe_platform::profile_cleanup::has_recognised_model_record(&previous);
+        in_root || in_replacements
+    }
+
+    /// Actual on-disk size in bytes of `entry`'s cache directory (`0` when missing
+    /// or built in).
+    pub fn disk_bytes(&self, entry: &ModelEntry) -> Result<u64> {
+        if entry.is_built_in() {
+            return Ok(0);
+        }
+        let dir = self.model_dir(&entry.id)?;
+        if !require_directory(&self.root)? || !require_directory(&dir)? {
+            return Ok(0);
+        }
+        match broscribe_core::fsutil::directory_bytes(&dir) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(Error::io_at(&dir, e)),
+        }
+    }
+
+    /// Recognised cached model directories whose ID is no longer in `registry`
+    /// (covering both `models/` and interrupted `.model-replacements/` caches).
+    pub fn orphaned_models(&self, registry: &Registry) -> Result<Vec<OrphanedModel>> {
+        let mut ids = BTreeSet::new();
+        let replacements = self.root.with_file_name(REPLACEMENTS_DIR);
+        for parent in [&self.root, &replacements] {
+            if !require_directory(parent)? {
+                continue;
+            }
+            let entries = match fs::read_dir(parent) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io_at(parent, e)),
+            };
+            for dir_entry in entries {
+                let dir_entry = match dir_entry {
+                    Ok(entry) => entry,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io_at(parent, e)),
+                };
+                let path = dir_entry.path();
+                match fs::symlink_metadata(&path) {
+                    Ok(meta)
+                        if meta.is_dir()
+                            && !broscribe_platform::release_layout::is_reparse(&meta) => {}
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(_) => continue,
+                }
+                let Some(id) = dir_entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if validate_model_id(&id).is_ok()
+                    && registry.get(&id).is_none()
+                    && broscribe_platform::profile_cleanup::has_recognised_model_record(&path)
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut bytes = Some(0_u64);
+            let mut found_any = false;
+            for dir in [self.root.join(&id), self.previous_dir(&id)] {
+                match fs::symlink_metadata(&dir) {
+                    Ok(meta)
+                        if meta.is_dir()
+                            && !broscribe_platform::release_layout::is_reparse(&meta)
+                            && broscribe_platform::profile_cleanup::has_recognised_model_record(
+                                &dir,
+                            ) =>
+                    {
+                        found_any = true;
+                        match broscribe_core::fsutil::directory_bytes(&dir) {
+                            Ok(n) => {
+                                if let Some(total) = &mut bytes {
+                                    *total = total.saturating_add(n);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(_) => bytes = None,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => bytes = None,
+                }
+            }
+            if found_any {
+                out.push(OrphanedModel {
+                    id,
+                    disk_bytes: bytes,
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Removes model files only when the install marker or the download's
@@ -216,10 +353,51 @@ impl ModelStore {
     /// Finder and Explorer metadata.
     /// The caller holds the model and config locks.
     pub fn remove_model_files(&self, entry: &ModelEntry) -> Result<bool> {
-        let dir = self.mutable_model_dir(&entry.id)?;
-        let recovered = self.recover_replacement(&dir, &entry.id)?;
-        self.clean_model(entry, true)
+        self.remove_id_files(&entry.id)
+    }
+
+    /// Registry-free counterpart of [`Self::remove_model_files`] for orphaned caches.
+    pub fn remove_id_files(&self, id: &str) -> Result<bool> {
+        let dir = self.mutable_model_dir(id)?;
+        let recovered = self.recover_replacement(&dir, id)?;
+        self.clean_id(id, true)
             .map(|(_, report)| report.changed || recovered)
+    }
+
+    /// Orphan-safe removal under the model lock: removes recognised BroScribe
+    /// caches only from directories carrying a valid `.verified` or `.partial`
+    /// record matching `id`, leaving unrelated directories and bogus markers untouched.
+    pub fn remove_orphan_files(&self, id: &str) -> Result<bool> {
+        let dir = self.mutable_model_dir(id)?;
+        let previous = self.previous_dir(id);
+        let mut removed = false;
+        for (candidate, remove_empty) in [(&previous, true), (&dir, false)] {
+            if !candidate
+                .parent()
+                .is_some_and(|parent| require_directory(parent).unwrap_or(false))
+            {
+                continue;
+            }
+            if !require_directory(candidate)?
+                || !broscribe_platform::profile_cleanup::has_recognised_model_record(candidate)
+            {
+                continue;
+            }
+            let (_, report) = clean_model(candidate, ModelCleanup::Remove)?;
+            removed |= report.changed;
+            if remove_empty {
+                match fs::remove_dir(candidate) {
+                    Ok(()) => removed = true,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(e) => return Err(Error::io_at(candidate, e)),
+                }
+            }
+        }
+        Ok(removed)
     }
 
     pub(crate) fn mutable_model_dir(&self, id: &str) -> Result<PathBuf> {
@@ -232,12 +410,12 @@ impl ModelStore {
         Ok(self.root.join(id))
     }
 
-    fn clean_model(
+    fn clean_id(
         &self,
-        entry: &ModelEntry,
+        id: &str,
         apply: bool,
     ) -> Result<(bool, broscribe_platform::profile_cleanup::Cleanup)> {
-        let dir = self.model_dir(&entry.id)?;
+        let dir = self.model_dir(id)?;
         if !require_directory(&self.root)? || !require_directory(&dir)? {
             return Ok((false, Default::default()));
         }
@@ -491,5 +669,150 @@ mod tests {
             assert!(!s.is_installed(id));
         }
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn orphan_recognition_rejects_malformed_and_mismatched_markers_and_finds_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(dir.path());
+        let reg = Registry::builtin().unwrap();
+
+        // 1. Malformed `.verified` in an unrelated folder must NOT be recognised.
+        let malformed = store.root().join("malformed-dir");
+        std::fs::create_dir_all(&malformed).unwrap();
+        std::fs::write(malformed.join(VERIFIED_MARKER), b"{ not json").unwrap();
+        assert!(!store.is_recognised_orphan(&reg, "malformed-dir"));
+
+        // 2. Valid JSON `.verified` whose `id` does not match folder name must NOT be recognised.
+        let mismatched = store.root().join("wrong-folder");
+        std::fs::create_dir_all(&mismatched).unwrap();
+        std::fs::write(mismatched.join("keep.bin"), b"data").unwrap();
+        let wrong_marker = VerifiedMarker {
+            id: "other-id".into(),
+            sources: Vec::new(),
+            files: vec![InstalledFile {
+                path: "keep.bin".into(),
+                bytes: 4,
+                sha256: String::new(),
+            }],
+        };
+        broscribe_core::fsutil::write_json_atomic(&mismatched.join(VERIFIED_MARKER), &wrong_marker)
+            .unwrap();
+        assert!(!store.is_recognised_orphan(&reg, "wrong-folder"));
+
+        // 3. `.partial/.partial.json` staging record matching the folder ID IS recognised.
+        let staged = store.root().join("staged-orphan");
+        let partial = staged.join(PARTIAL_DIR);
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("chunk.part"), b"12345").unwrap();
+        broscribe_platform::profile_cleanup::ModelPartialEntries {
+            id: "staged-orphan".into(),
+            files: vec!["chunk.part".into()],
+            dirs: Vec::new(),
+            sources: Vec::new(),
+            moved: Vec::new(),
+        }
+        .save(&partial)
+        .unwrap();
+        assert!(store.is_recognised_orphan(&reg, "staged-orphan"));
+
+        // 4. Orphan only inside `.model-replacements/<id>` is discovered and deleted cleanly.
+        let replacement = store.previous_dir("whisper-base");
+        std::fs::create_dir_all(&replacement).unwrap();
+        std::fs::write(replacement.join("ggml-base-q5_1.bin"), b"weights").unwrap();
+        std::fs::write(replacement.join("user-note.txt"), b"keep").unwrap();
+        let rep_marker = VerifiedMarker {
+            id: "whisper-base".into(),
+            sources: Vec::new(),
+            files: vec![InstalledFile {
+                path: "ggml-base-q5_1.bin".into(),
+                bytes: 7,
+                sha256: String::new(),
+            }],
+        };
+        broscribe_core::fsutil::write_json_atomic(&replacement.join(VERIFIED_MARKER), &rep_marker)
+            .unwrap();
+        assert!(store.is_recognised_orphan(&reg, "whisper-base"));
+
+        let list = store.orphaned_models(&reg).unwrap();
+        let ids: Vec<&str> = list.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(ids, ["staged-orphan", "whisper-base"]);
+        assert!(
+            list.iter()
+                .all(|o| o.disk_bytes.is_some_and(|bytes| bytes > 0))
+        );
+
+        let _lock = store.lock_for_id_removal("whisper-base").unwrap();
+        assert!(store.remove_orphan_files("whisper-base").unwrap());
+        assert!(!replacement.join("ggml-base-q5_1.bin").exists());
+        assert!(!replacement.join(VERIFIED_MARKER).exists());
+        assert!(!store.is_recognised_orphan(&reg, "whisper-base"));
+        assert_eq!(
+            std::fs::read(replacement.join("user-note.txt")).unwrap(),
+            b"keep"
+        );
+        // Valid orphan in `.model-replacements/<id>` must not disturb an
+        // unrelated `models/<id>` with a bogus `.verified` file.
+        let bogus_rep = store.previous_dir("bogus-combo");
+        std::fs::create_dir_all(&bogus_rep).unwrap();
+        std::fs::write(bogus_rep.join("w.bin"), b"rep").unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &bogus_rep.join(VERIFIED_MARKER),
+            &VerifiedMarker {
+                id: "bogus-combo".into(),
+                sources: Vec::new(),
+                files: vec![InstalledFile {
+                    path: "w.bin".into(),
+                    bytes: 3,
+                    sha256: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+        let bogus_live = store.root().join("bogus-combo");
+        std::fs::create_dir_all(&bogus_live).unwrap();
+        std::fs::write(bogus_live.join(VERIFIED_MARKER), b"{ bogus").unwrap();
+        let _combo_lock = store.lock_for_id_removal("bogus-combo").unwrap();
+        assert!(store.remove_orphan_files("bogus-combo").unwrap());
+        assert!(!bogus_rep.exists());
+        assert_eq!(
+            std::fs::read(bogus_live.join(VERIFIED_MARKER)).unwrap(),
+            b"{ bogus"
+        );
+        assert!(malformed.join(VERIFIED_MARKER).exists());
+        assert!(mismatched.join("keep.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_scan_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("linked-orphan");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("w.bin"), b"123").unwrap();
+        broscribe_core::fsutil::write_json_atomic(
+            &target.join(VERIFIED_MARKER),
+            &VerifiedMarker {
+                id: "linked-orphan".into(),
+                sources: Vec::new(),
+                files: vec![InstalledFile {
+                    path: "w.bin".into(),
+                    bytes: 3,
+                    sha256: String::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let store = ModelStore::new(dir.path());
+        std::fs::create_dir_all(store.root()).unwrap();
+        symlink(&target, store.root().join("linked-orphan")).unwrap();
+
+        let reg = Registry::builtin().unwrap();
+        assert!(!store.is_recognised_orphan(&reg, "linked-orphan"));
+        assert!(store.orphaned_models(&reg).unwrap().is_empty());
     }
 }

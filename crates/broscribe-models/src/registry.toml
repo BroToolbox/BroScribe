@@ -7,6 +7,7 @@ id = "silero-vad"
 display_name = "Silero VAD"
 roles = ["vad"]
 runtime = "onnx"
+runtime_label = "sherpa-onnx · ONNX"
 platforms = ["macos", "windows", "linux"]
 languages = ["*"]
 license = "MIT"
@@ -35,12 +36,18 @@ id = "parakeet-tdt-0.6b-v3"
 display_name = "Parakeet TDT 0.6B v3"
 roles = ["live", "asr"]
 runtime = "onnx"
+runtime_label = "sherpa-onnx · INT8"
 platforms = ["macos", "windows", "linux"]
 # The 25 European languages of Parakeet TDT 0.6B v3 (automatic language detection).
 languages = [
   "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it",
   "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
 ]
+# Overall `accuracy`/`speed` summary bars (1..=5) are provisional heuristics (*verify* in docs/design.md §8.3).
+accuracy = 4
+speed = 5
+# Mapped from published FLEURS error rates on NVIDIA's model card (CER for zh/ja/ko/th, WER otherwise: ≤5%→5, ≤8%→4, ≤12%→3, ≤20%→2, >20%→1).
+language_scores = { bg = 2, cs = 3, da = 2, de = 4, el = 1, en = 5, es = 5, et = 2, fi = 2, fr = 4, hr = 2, hu = 2, it = 5, lt = 1, lv = 1, mt = 1, nl = 4, pl = 4, pt = 5, ro = 2, ru = 4, sk = 3, sl = 1, sv = 2, uk = 4 }
 license = "CC-BY-4.0"
 license_verified = true
 # Hotwords need modified beam search and a BPE vocabulary the archive lacks (design §6.3).
@@ -67,6 +74,7 @@ id = "pyannote-segmentation-3.0"
 display_name = "Pyannote Segmentation 3.0"
 roles = ["diarization"]
 runtime = "onnx"
+runtime_label = "sherpa-onnx · ONNX"
 platforms = ["macos", "windows", "linux"]
 languages = ["*"]
 license = "MIT"
@@ -99,6 +107,7 @@ id = "nemo-titanet-large"
 display_name = "NeMo TitaNet Large"
 roles = ["speaker_embedding"]
 runtime = "onnx"
+runtime_label = "sherpa-onnx · FP32"
 platforms = ["macos", "windows", "linux"]
 languages = ["*"]
 license = "CC-BY-4.0"
@@ -119,30 +128,6 @@ sha256 = "d51abcf31717ef28162f26acb9d44dd4127c3d44c9b8624f699f3425daca8e77"
 bytes = 101405493
 archive = false
 
-[[model]]
-id = "nemo-titanet-small"
-display_name = "NeMo TitaNet Small"
-roles = ["speaker_embedding"]
-runtime = "onnx"
-platforms = ["macos", "windows", "linux"]
-languages = ["*"]
-# The NGC model card names the NeMo toolkit licence; not confirmed for these weights.
-license = "NeMo toolkit licence (unconfirmed)"
-license_verified = false
-accepts_hotwords = false
-
-[model.params]
-num_threads = 6
-# Same NeMo family as the large model, so a fixed-size mask may cap input
-# length too, but its capacity is unmeasured: no max_input_s is guessed here.
-# Measure it with long synthetic input before relying on it for long turns.
-
-[[model.files]]
-url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx"
-sha256 = "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e"
-bytes = 40257283
-archive = false
-
 # WeSpeaker's VoxCeleb licence and the ResNet34-LM checkpoint card agree on CC BY 4.0.
 # https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md#model-license
 # https://huggingface.co/Wespeaker/wespeaker-resnet34-LM/tree/f0c48c298fd835726c27956a5d617bad7115627e
@@ -152,6 +137,7 @@ id = "wespeaker-resnet34-lm"
 display_name = "WeSpeaker ResNet34-LM"
 roles = ["speaker_embedding"]
 runtime = "onnx"
+runtime_label = "sherpa-onnx · FP32"
 platforms = ["macos", "windows", "linux"]
 languages = ["en"]
 license = "CC-BY-4.0"
@@ -168,10 +154,45 @@ bytes = 26530550
 archive = false
 
 [[model]]
+id = "whisper-large-v3"
+display_name = "Whisper large-v3"
+roles = ["asr"]
+runtime = "whisper"
+runtime_label = "whisper.cpp · GGML q5_0"
+platforms = ["macos", "windows", "linux"]
+languages = ["*"]
+license = "MIT"
+license_verified = true
+accepts_hotwords = true
+live_model = "parakeet-tdt-0.6b-v3"
+accuracy = 5
+speed = 2
+# Mapped from openai/whisper language-breakdown.svg FLEURS panel (CER for zh/ja/ko/th, WER otherwise: ≤5%→5, ≤8%→4, ≤12%→3, ≤20%→2, >20%→1).
+language_scores = { af = 1, ar = 3, az = 2, be = 1, bg = 2, bn = 1, bs = 2, ca = 5, cs = 3, cy = 1, da = 3, de = 5, el = 3, en = 5, es = 5, et = 2, fa = 1, fi = 4, fr = 4, gl = 2, gu = 1, he = 1, hi = 2, hr = 3, hu = 2, hy = 1, id = 4, is = 1, it = 5, ja = 5, kk = 1, kn = 1, ko = 5, lt = 1, lv = 2, mi = 1, mk = 2, mr = 1, ms = 4, ne = 1, nl = 4, no = 4, pa = 1, pl = 5, pt = 5, ro = 3, ru = 5, sk = 3, sl = 2, sr = 3, sv = 4, sw = 1, ta = 2, te = 1, th = 3, tl = 2, tr = 4, uk = 4, ur = 1, vi = 3, zh = 4 }
+
+[model.params]
+model = "ggml-large-v3-q5_0.bin"
+beam_size = 5
+num_threads = 6
+
+[[model.files]]
+url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-q5_0.bin"
+sha256 = "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1"
+bytes = 1081140203
+archive = false
+
+[[model.files]]
+url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav"
+sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
+bytes = 352078
+archive = false
+
+[[model]]
 id = "whisper-large-v3-turbo"
 display_name = "Whisper large-v3 turbo"
 roles = ["asr"]
 runtime = "whisper"
+runtime_label = "whisper.cpp · GGML q5_0"
 platforms = ["macos", "windows", "linux"]
 # Whisper's 99 languages; the pipeline passes the language of each span.
 languages = ["*"]
@@ -183,6 +204,11 @@ accepts_hotwords = true
 # Whisper has no live role: while it is the profile's ASR model the live
 # preview runs this model, installed with the profile.
 live_model = "parakeet-tdt-0.6b-v3"
+accuracy = 4
+speed = 3
+score_proxy_note = "Uses published Whisper large-v2 FLEURS scores."
+# Mapped from Whisper paper Table 13 (large-v2, used as proxy for large-v3-turbo; CER for zh/ja/ko/th, WER otherwise).
+language_scores = { af = 1, am = 1, ar = 2, as = 1, az = 1, be = 1, bg = 2, bn = 1, bs = 2, ca = 4, cs = 2, cy = 1, da = 2, de = 5, el = 2, en = 5, es = 5, et = 1, fa = 1, fi = 3, fr = 3, gl = 2, gu = 1, ha = 1, he = 1, hi = 1, hr = 2, hu = 2, hy = 1, id = 4, is = 1, it = 5, ja = 4, ka = 1, kk = 1, km = 1, kn = 1, ko = 2, lb = 1, ln = 1, lo = 1, lt = 1, lv = 1, mi = 1, mk = 2, ml = 1, mn = 1, mr = 1, ms = 3, mt = 1, my = 1, ne = 1, nl = 4, no = 3, oc = 1, pa = 1, pl = 4, ps = 1, pt = 5, ro = 2, ru = 4, sd = 1, sk = 3, sl = 1, sn = 1, so = 1, sr = 1, sv = 3, sw = 1, ta = 2, te = 1, tg = 1, th = 3, tl = 2, tr = 3, uk = 3, ur = 1, uz = 1, vi = 3, yo = 1, zh = 2 }
 
 # q5_0 quantisation; beam search of width `beam_size` (1 = greedy).
 [model.params]
@@ -209,45 +235,21 @@ bytes = 352078
 archive = false
 
 [[model]]
-id = "whisper-base"
-display_name = "Whisper base"
-roles = ["asr"]
-runtime = "whisper"
-platforms = ["macos", "windows", "linux"]
-languages = ["*"]
-license = "MIT"
-license_verified = true
-accepts_hotwords = true
-live_model = "parakeet-tdt-0.6b-v3"
-
-[model.params]
-model = "ggml-base-q5_1.bin"
-beam_size = 5
-num_threads = 6
-
-[[model.files]]
-url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin"
-sha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
-bytes = 59707625
-archive = false
-
-[[model.files]]
-url = "https://raw.githubusercontent.com/ggml-org/whisper.cpp/b0a11594aec50892a02cd8d129eee2dfe93a8bb8/samples/jfk.wav"
-sha256 = "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e"
-bytes = 352078
-archive = false
-
-[[model]]
 id = "whisper-small"
 display_name = "Whisper small"
 roles = ["asr"]
 runtime = "whisper"
+runtime_label = "whisper.cpp · GGML q5_1"
 platforms = ["macos", "windows", "linux"]
 languages = ["*"]
 license = "MIT"
 license_verified = true
 accepts_hotwords = true
 live_model = "parakeet-tdt-0.6b-v3"
+accuracy = 3
+speed = 4
+# Mapped from Whisper paper Table 13 (small; CER for zh/ja/ko/th, WER otherwise).
+language_scores = { af = 1, am = 1, ar = 1, as = 1, az = 1, be = 1, bg = 1, bn = 1, bs = 1, ca = 2, cs = 1, cy = 1, da = 1, de = 3, el = 1, en = 4, es = 4, et = 1, fa = 1, fi = 1, fr = 2, gl = 1, gu = 1, ha = 1, he = 1, hi = 1, hr = 1, hu = 1, hy = 1, id = 2, is = 1, it = 3, ja = 3, jv = 1, ka = 1, kk = 1, km = 1, kn = 1, ko = 2, lb = 1, ln = 1, lo = 1, lt = 1, lv = 1, mi = 1, mk = 1, ml = 1, mn = 1, mr = 1, ms = 2, mt = 1, my = 1, ne = 1, nl = 2, no = 1, oc = 1, pa = 1, pl = 2, ps = 1, pt = 4, ro = 1, ru = 3, sd = 1, sk = 1, sl = 1, sn = 1, so = 1, sr = 1, sv = 1, sw = 1, ta = 1, te = 1, tg = 1, th = 1, tl = 1, tr = 2, uk = 2, ur = 1, uz = 1, vi = 1, yo = 1, zh = 1 }
 
 [model.params]
 model = "ggml-small-q5_1.bin"
@@ -294,18 +296,18 @@ speaker_embedding = "nemo-titanet-large"
 
 # ---------------------------------------------------------------------------
 [[profile]]
-id = "whisper-base"
-description = "Whisper base"
-vad = "silero-vad"
-asr = "whisper-base"
-diarization = "pyannote-segmentation-3.0"
-speaker_embedding = "nemo-titanet-large"
-
-[[profile]]
 id = "whisper-small"
 description = "Whisper small"
 vad = "silero-vad"
 asr = "whisper-small"
+diarization = "pyannote-segmentation-3.0"
+speaker_embedding = "nemo-titanet-large"
+
+[[profile]]
+id = "whisper-large-v3"
+description = "Whisper large-v3"
+vad = "silero-vad"
+asr = "whisper-large-v3"
 diarization = "pyannote-segmentation-3.0"
 speaker_embedding = "nemo-titanet-large"
 
@@ -669,6 +671,7 @@ id = "ocrs-latin"
 display_name = "Ocrs Tile OCR (Linux)"
 roles = ["ocr"]
 runtime = "ocrs"
+runtime_label = "ocrs · ONNX"
 platforms = ["linux"]
 languages = ["*"]
 license = "CC-BY-SA-4.0"

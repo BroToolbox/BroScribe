@@ -2390,11 +2390,12 @@ fn history_destination_in(route: &Route, locale: Locale) -> &'static str {
 /// process, e.g. `broscribe config`, may have saved them).
 pub fn reload_config(state: &Entity<AppState>, cx: &mut App) {
     let data_dir = state.read(cx).paths().data_dir.clone();
-    let load =
-        state.read(cx).cli().spawn(
-            cx.background_executor(),
-            async move { Config::load(&data_dir) },
-        );
+    let load = state
+        .read(cx)
+        .cli()
+        .spawn(cx.background_executor(), async move {
+            Config::load_effective(&data_dir).map(|(config, _)| config)
+        });
     let state = state.downgrade();
     cx.spawn(async move |cx| match load.await {
         Ok(config) => {

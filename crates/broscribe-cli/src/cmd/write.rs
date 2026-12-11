@@ -1129,7 +1129,8 @@ pub(super) fn speakers(ctx: &mut Ctx<'_>, action: SpeakersCmd) -> Result<()> {
                 let outcome = lib.write_checked(
                     || ctx.check_request_cancelled(),
                     |tx| {
-                        let config = broscribe_core::config::Config::load(ctx.data_dir())?;
+                        let config =
+                            broscribe_core::config::Config::load_effective(ctx.data_dir())?.0;
                         ops::dismiss_short_reviews(tx, &config, &preview)
                             .map(|(outcome, _)| outcome)
                     },

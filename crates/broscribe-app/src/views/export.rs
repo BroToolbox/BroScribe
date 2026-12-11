@@ -304,7 +304,7 @@ pub(super) async fn remember_export_dir(
                 Ok(())
             })
             .ok()
-            .map(|(config, ())| config)
+            .map(|(config, ())| config.into_effective(&data_dir))
         })
         .await
 }

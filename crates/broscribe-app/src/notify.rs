@@ -611,9 +611,11 @@ impl NotificationHost {
         } else if seen.is_none_or(|build| build < release.build) {
             let save = ui_state::claim_update_notice(cx, &scope, release.build);
             let data_dir = self.data_dir.clone();
-            let disk_config = cx
-                .background_executor()
-                .spawn(async move { broscribe_core::config::Config::load(&data_dir).ok() });
+            let disk_config = cx.background_executor().spawn(async move {
+                broscribe_core::config::Config::load_effective(&data_dir)
+                    .ok()
+                    .map(|(config, _)| config)
+            });
             let scope_for_task = scope.clone();
             let build = release.build;
             let task = cx.spawn(async move |this, cx| {

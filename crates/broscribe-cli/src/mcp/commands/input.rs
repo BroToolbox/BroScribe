@@ -867,6 +867,9 @@ pub(super) struct TrySetupInput {
     /// Use bundled example instead of mic.
     #[serde(default)]
     pub(super) model_example: bool,
+    /// Time only the ASR model (needs model_example).
+    #[serde(default)]
+    pub(super) asr_only: bool,
     /// Mic duration in seconds (1–25).
     pub(super) seconds: Option<f64>,
     pub(super) device: Option<String>,
