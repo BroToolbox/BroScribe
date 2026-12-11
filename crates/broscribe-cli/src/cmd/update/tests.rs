@@ -5105,6 +5105,17 @@ fn settings_set_switches_between_built_in_stable_and_nightly_channels() {
     );
     assert_eq!(back["source"], "built_in");
 
+    // Refuses --channel when custom trusted_keys are configured even on the built-in feed.
+    Config::update(&world.data_dir(), |config| {
+        config.updates.feed_url = None;
+        config.updates.trusted_keys = vec!["11".repeat(32)];
+        Ok(())
+    })
+    .unwrap();
+    let (code, refused_keys) = world.run(&["update", "settings", "set", "--channel", "nightly"]);
+    assert_ne!(code, 0, "{refused_keys}");
+    assert_eq!(refused_keys["error"]["code"], "invalid_input");
+
     // Refuses --channel when a custom feed_url is configured.
     Config::update(&world.data_dir(), |config| {
         config.updates.feed_url = Some("https://mirror.example/feed.json".into());

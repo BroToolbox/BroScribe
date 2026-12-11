@@ -95,9 +95,11 @@ class ReleaseWorkflow(unittest.TestCase):
             nightly.index("lookup_nightly_release \"$existing_json\" \"$existing_err\""),
             nightly.index("push_nightly_tag"),
         )
-        # Upload package assets before replacing broscribe-update.json and deleting stale assets.
+        # Upload missing/changed package assets before replacing broscribe-update.json and deleting stale assets.
+        self.assertIn("Refusing to clobber live-referenced nightly package", nightly)
+        self.assertIn("Failed to verify restoration of previous live broscribe-update.json", nightly)
         self.assertLess(
-            nightly.index('gh release upload nightly "${package_assets[@]}" --clobber'),
+            nightly.index('gh release upload nightly "${assets_to_upload[@]}" --clobber'),
             nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
         )
         self.assertLess(

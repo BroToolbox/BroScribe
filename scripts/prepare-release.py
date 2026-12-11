@@ -235,6 +235,8 @@ def list_commits_since(repo: Path, since_tag: str | None) -> list[CommitInfo]:
     res = run_git(
         repo,
         [
+            "-c",
+            "core.quotepath=false",
             "log",
             "--reverse",
             "--no-merges",
@@ -615,7 +617,8 @@ def extract_changelog_section(changelog_text: str, version: Version) -> str | No
     if not match:
         return None
     body = match.group(1).strip()
-    return body or None
+    visible = re.sub(r"(?m)^\[[^\]]+\]:[^\n]*$", "", body).strip()
+    return body if visible else None
 
 
 def has_dated_changelog_section(changelog_text: str, version: Version) -> tuple[bool, str | None]:
@@ -952,7 +955,7 @@ def apply_release_plan(repo: Path, plan: ReleasePlan, *, verify_cargo: bool = Fa
 
     if verify_cargo:
         subprocess.run(
-            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+            ["cargo", "metadata", "--locked", "--format-version", "1"],
             cwd=repo,
             check=True,
             stdout=subprocess.DEVNULL,
@@ -1221,9 +1224,20 @@ def cmd_tag(args: argparse.Namespace) -> int:
 
     tag = str(status["tag"])
     version = str(status["version"])
-    run_git(repo, ["tag", "-a", tag, "-m", f"BroScribe {version}", "HEAD"])
+    head_sha = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+    local_tag_ref = f"refs/tags/{tag}"
+    existing_local = run_git(repo, ["rev-parse", "--verify", "--quiet", local_tag_ref], check=False)
+    if existing_local.returncode == 0:
+        tag_type = run_git(repo, ["cat-file", "-t", local_tag_ref]).stdout.strip()
+        tag_commit = run_git(repo, ["rev-parse", f"{local_tag_ref}^{{commit}}"]).stdout.strip()
+        if tag_type != "tag" or tag_commit != head_sha:
+            raise ValueError(
+                f"Local tag {tag} already exists and does not match an annotated tag on HEAD ({head_sha})."
+            )
+    else:
+        run_git(repo, ["tag", "-a", tag, "-m", f"BroScribe {version}", "HEAD"])
     if not args.no_push:
-        run_git(repo, ["push", "origin", f"refs/tags/{tag}"])
+        run_git(repo, ["push", "origin", local_tag_ref])
 
     if args.json:
         print(json.dumps({**status, "pushed": not args.no_push}, indent=2))

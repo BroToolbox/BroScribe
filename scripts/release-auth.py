@@ -245,11 +245,24 @@ def write_secret_file(path: Path, value: str) -> None:
     try:
         if path.exists():
             path.unlink()
+        data = value.encode("utf-8")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, value.encode("utf-8"))
-        finally:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                count = os.write(fd, view[written:])
+                if count <= 0:
+                    raise OSError(f"Short write to {path} ({written}/{len(data)} bytes).")
+                written += count
+        except BaseException:
             os.close(fd)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        os.close(fd)
     finally:
         os.umask(old_umask)
 
@@ -305,9 +318,23 @@ def cmd_mint(args: argparse.Namespace) -> int:
         permissions=permissions,
         api_url=api_url,
     )
-    write_secret_file(Path(args.token_file), token)
-    if args.identity_file:
-        Path(args.identity_file).write_text(f"{git_name}\n{git_email}\n", encoding="utf-8")
+    token_path = Path(args.token_file)
+    try:
+        write_secret_file(token_path, token)
+        if args.identity_file:
+            Path(args.identity_file).write_text(f"{git_name}\n{git_email}\n", encoding="utf-8")
+    except Exception:
+        if kind == "app":
+            try:
+                revoke_app_installation_token(token, api_url=api_url)
+            except Exception:
+                print("release-auth: failed to revoke minted GitHub App token after handoff error.", file=sys.stderr)
+        try:
+            if token_path.exists():
+                token_path.unlink()
+        except OSError:
+            pass
+        raise
     print(kind)
     return 0
 

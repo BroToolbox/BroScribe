@@ -109,28 +109,42 @@ jobs:
               changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
               pattern = rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[(?:Unreleased|[0-9]+\.[0-9]+\.[0-9]+)\]:|\Z)"
               match = re.search(pattern, changelog)
-              if not match or not match.group(1).strip():
+              body = match.group(1).strip() if match else ""
+              visible = re.sub(r"(?m)^\[[^\]]+\]:[^\n]*$", "", body).strip()
+              if not visible:
                   raise SystemExit(f"CHANGELOG.md has no non-empty ## [{version}] section.")
 
           # Ensure the run-derived build number strictly exceeds every published release
           # (stable and nightly) so stable <-> nightly upgrades never collide or move backwards.
+          # Full reruns of an interrupted nightly build are allowed through when the build equals
+          # nightly's own highest asset and strictly exceeds all other releases, so publish_nightly
+          # can run its provenance-verified retry guard.
           pages = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
           asset_re = re.compile(r"^BroScribe-\d+\.\d+\.\d+-(\d+)-")
-          highest = 0
+          highest_other = 0
+          nightly_build = 0
           for rel in releases:
               if rel.get("draft"):
                   continue
               if is_tag and rel.get("tag_name") == "v" + version:
                   raise SystemExit(f"Published release v{version} already exists.")
+              is_nightly_rel = rel.get("tag_name") == "nightly" and bool(rel.get("prerelease"))
               for asset in rel.get("assets", []):
                   m = asset_re.match(asset.get("name", ""))
                   if m:
-                      highest = max(highest, int(m.group(1)))
+                      b = int(m.group(1))
+                      if is_nightly_rel:
+                          nightly_build = max(nightly_build, b)
+                      else:
+                          highest_other = max(highest_other, b)
+          highest = max(highest_other, nightly_build)
           build = int(os.environ["BUILD_NUMBER_BASE"]) + int(os.environ["GITHUB_RUN_NUMBER"])
           if not 1 <= build <= 999999999:
               raise SystemExit("Build number must be between 1 and 999999999.")
-          if build <= highest:
+          is_nightly_dispatch = os.environ.get("DISPATCH_CHANNEL") == "nightly"
+          same_nightly_rerun = is_nightly_dispatch and build == nightly_build and build > highest_other
+          if build <= highest and not same_nightly_rerun:
               raise SystemExit(
                   f"Build number {build} does not exceed the highest published build {highest}; "
                   "raise repository variable BROSCRIBE_BUILD_NUMBER_BASE."
@@ -856,7 +870,8 @@ jobs:
           version, out_path = sys.argv[1], Path(sys.argv[2])
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           match = re.search(rf"(?ms)^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[(?:Unreleased|[0-9]+\.[0-9]+\.[0-9]+)\]:|\Z)", changelog)
-          notes = match.group(1).strip() if match else ""
+          raw_notes = match.group(1).strip() if match else ""
+          notes = raw_notes if re.sub(r"(?m)^\[[^\]]+\]:[^\n]*$", "", raw_notes).strip() else ""
           out_path.write_text(notes + ("\n" if notes else ""), encoding="utf-8")
           PY
           manifest_args=(
@@ -1403,18 +1418,29 @@ jobs:
           releases = [rel for page in pages for rel in (page if isinstance(page, list) else [page])]
           asset_re = re.compile(r"^BroScribe-\d+\.\d+\.\d+-(\d+)-")
           highest = 0
+          highest_other = 0
           for rel in releases:
               if rel.get("draft"):
                   continue
+              is_nightly_rel = rel.get("tag_name") == "nightly" and bool(rel.get("prerelease"))
               for asset in rel.get("assets", []):
                   m = asset_re.match(asset.get("name", ""))
                   if m:
-                      highest = max(highest, int(m.group(1)))
+                      b = int(m.group(1))
+                      highest = max(highest, b)
+                      if not is_nightly_rel:
+                          highest_other = max(highest_other, b)
 
           matches = [rel for rel in releases if rel.get("tag_name") == "nightly"]
           if not matches:
               out_path.write_text(
-                  json.dumps({"state": "missing", "highest_build": highest, "nightly_build": 0, "assets": []}),
+                  json.dumps({
+                      "state": "missing",
+                      "highest_build": highest,
+                      "highest_other_build": highest_other,
+                      "nightly_build": 0,
+                      "assets": [],
+                  }),
                   encoding="utf-8",
               )
               raise SystemExit(0)
@@ -1438,6 +1464,7 @@ jobs:
               json.dumps({
                   "state": "prerelease",
                   "highest_build": highest,
+                  "highest_other_build": highest_other,
                   "nightly_build": nightly_build,
                   "assets": assets,
               }),
@@ -1475,8 +1502,9 @@ jobs:
           candidate_sha = sys.argv[3]
           old_commit = sys.argv[4]
           highest = int(info["highest_build"])
+          highest_other = int(info.get("highest_other_build", 0))
           nightly_build = int(info["nightly_build"])
-          same_build_retry = (build == nightly_build and build == highest)
+          same_build_retry = (build == nightly_build and build == highest and build > highest_other)
           if build <= highest and not same_build_retry:
               raise SystemExit(
                   f"Refusing stale nightly publish: build {build} does not exceed highest published build {highest}."
@@ -1544,8 +1572,10 @@ jobs:
           fi
 
           # Back up any existing live nightly envelope before replacing it so we can restore on upload failure.
-          prev_envelope="$RUNNER_TEMP/prev-broscribe-update.json"
-          rm -f -- "$prev_envelope"
+          prev_envelope_dir="$RUNNER_TEMP/prev-nightly-envelope"
+          prev_envelope="$prev_envelope_dir/broscribe-update.json"
+          rm -rf -- "$prev_envelope_dir"
+          mkdir -p "$prev_envelope_dir"
           if [[ "$state" == "prerelease" ]] && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json"; then
             for attempt in 1 2 3; do
               if gh release download nightly --pattern broscribe-update.json --output "$prev_envelope" --clobber && [[ -s "$prev_envelope" ]]; then
@@ -1560,31 +1590,91 @@ jobs:
             done
           fi
 
-          # Upload new build-numbered package assets first so existing clients never hit 404s
-          # while switching broscribe-update.json to the new build.
-          for attempt in 1 2 3; do
-            if gh release upload nightly "${package_assets[@]}" --clobber; then
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || exit 1
-            sleep $((attempt * 5))
-          done
+          # Upload only missing or differing package assets so retries never delete/clobber
+          # already-verified live packages, and refuse to clobber a differing file referenced
+          # by the currently live broscribe-update.json.
+          python3 - "$existing_json" "$prev_envelope" "${package_assets[@]}" > "$RUNNER_TEMP/assets-to-upload.txt" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
 
+          info = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          prev_env_path = Path(sys.argv[2])
+          existing = {a["name"]: a.get("digest") for a in info.get("assets", [])}
+          live_referenced: set[str] = set()
+          if prev_env_path.is_file():
+              try:
+                  env_doc = json.loads(prev_env_path.read_text(encoding="utf-8"))
+                  manifest_raw = env_doc.get("manifest")
+                  manifest = json.loads(manifest_raw) if isinstance(manifest_raw, str) else {}
+                  for pkg in (manifest.get("packages") or {}).values():
+                      url = pkg.get("url", "") if isinstance(pkg, dict) else ""
+                      if url:
+                          live_referenced.add(url.rsplit("/", 1)[-1])
+              except Exception:
+                  pass
+
+          for raw_path in sys.argv[3:]:
+              p = Path(raw_path)
+              expected_digest = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+              remote_digest = existing.get(p.name)
+              if remote_digest == expected_digest:
+                  continue
+              if remote_digest is not None and p.name in live_referenced:
+                  raise SystemExit(
+                      f"Refusing to clobber live-referenced nightly package {p.name} with mismatched digest "
+                      f"(remote={remote_digest}, local={expected_digest}); dispatch a fresh nightly build."
+                  )
+              print(raw_path)
+          PY
+          mapfile -t assets_to_upload < "$RUNNER_TEMP/assets-to-upload.txt"
+
+          if [[ "${#assets_to_upload[@]}" -gt 0 ]]; then
+            for attempt in 1 2 3; do
+              if gh release upload nightly "${assets_to_upload[@]}" --clobber; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+          fi
+
+          new_envelope_digest="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RUNNER_TEMP/broscribe-update.json")"
           envelope_uploaded=false
-          for attempt in 1 2 3; do
-            if gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber; then
-              envelope_uploaded=true
-              break
-            fi
-            [[ "$attempt" -lt 3 ]] || break
-            sleep $((attempt * 5))
-          done
+          if [[ "$state" == "prerelease" ]] && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$new_envelope_digest"; then
+            envelope_uploaded=true
+          else
+            for attempt in 1 2 3; do
+              if gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber; then
+                envelope_uploaded=true
+                break
+              fi
+              if lookup_nightly_release "$existing_json" "$existing_err" && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$new_envelope_digest"; then
+                envelope_uploaded=true
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || break
+              sleep $((attempt * 5))
+            done
+          fi
           if [[ "$envelope_uploaded" != "true" ]]; then
             if [[ -s "$prev_envelope" ]]; then
+              prev_digest="sha256:$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$prev_envelope")"
               echo "::warning::Nightly envelope upload failed; restoring previous broscribe-update.json."
-              mv -- "$prev_envelope" "$RUNNER_TEMP/broscribe-update.json.bak"
-              cp -- "$RUNNER_TEMP/broscribe-update.json.bak" "$RUNNER_TEMP/broscribe-update.json"
-              gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber || true
+              restored=false
+              for restore_attempt in 1 2 3; do
+                gh release upload nightly "$prev_envelope" --clobber || true
+                if lookup_nightly_release "$existing_json" "$existing_err" && python3 -c 'import json, sys; raise SystemExit(0 if any(a["name"] == "broscribe-update.json" and a.get("digest") == sys.argv[2] for a in json.load(open(sys.argv[1]))["assets"]) else 1)' "$existing_json" "$prev_digest"; then
+                  restored=true
+                  break
+                fi
+                [[ "$restore_attempt" -lt 3 ]] || break
+                sleep $((restore_attempt * 5))
+              done
+              if [[ "$restored" != "true" ]]; then
+                echo "::error::Failed to verify restoration of previous live broscribe-update.json on nightly; re-run publish_nightly or dispatch a fresh nightly build immediately."
+              fi
             fi
             exit 1
           fi

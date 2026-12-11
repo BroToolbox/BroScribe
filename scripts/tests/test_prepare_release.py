@@ -459,6 +459,7 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("trap cleanup EXIT INT TERM", wf)
         self.assertIn("LC_ALL=C sort", wf)
         self.assertIn("--force-with-lease=", wf)
+        self.assertIn("Refusing to overwrite ${RELEASE_BRANCH} from outdated main commit", wf)
         self.assertIn('--head "$RELEASE_BRANCH" --json number,isCrossRepository --jq \'[.[] | select(.isCrossRepository == false)][0].number // empty\'', wf)
         self.assertIn("scripts/prepare-release.py", wf)
         self.assertIn("scripts/check-repo-hygiene.py", wf)
@@ -477,14 +478,60 @@ class AutomationWorkflowInvariantsTests(unittest.TestCase):
         self.assertIn("trap cleanup EXIT INT TERM", wf)
         self.assertIn('--permissions "contents:write"', wf)
         self.assertIn("scripts/release-auth.py revoke", wf)
+        self.assertIn("workflow_run:", wf)
+        self.assertIn('workflows: ["ci"]', wf)
+        self.assertIn("actions/workflows/ci.yml/runs?head_sha=", wf)
         self.assertIn("--require-bump-from-parent", wf)
         self.assertIn("--fail-on-invalid-bump", wf)
-        self.assertIn("group: tag-release-${{ github.sha }}", wf)
+        self.assertIn("group: tag-release-write", wf)
+        self.assertIn("Refusing to push out-of-order tag", wf)
         # Check job must stay read-only and never touch release-automation secrets.
         check_job, tag_job = wf.split("\n  tag:\n", 1)
         self.assertNotIn("secrets.", check_job)
         self.assertNotIn("release-automation", check_job)
         self.assertIn("git tag -a", tag_job)
+
+    def test_link_definition_only_changelog_section_is_rejected(self):
+        md = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## [1.2.3] - 2026-12-11\n\n"
+            "[guide]: https://example.org/guide\n\n"
+            "[Unreleased]: https://github.com/BroToolbox/BroScribe/compare/v1.2.3...HEAD\n"
+            "[1.2.3]: https://github.com/BroToolbox/BroScribe/releases/tag/v1.2.3\n"
+        )
+        self.assertIsNone(prepare.extract_changelog_section(md, prepare.Version.parse("1.2.3")))
+        ok, _ = prepare.has_dated_changelog_section(md, prepare.Version.parse("1.2.3"))
+        self.assertFalse(ok)
+
+    def test_non_ascii_shipping_path_and_handoff_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _init_synthetic_repo(repo)
+            accented_dir = repo / "crates" / "broscribe-core" / "src"
+            accented_dir.mkdir(parents=True, exist_ok=True)
+            accented = accented_dir / "café.rs"
+            accented.write_text("pub fn cafe() {}\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "Support accented source file")
+            plan = prepare.build_release_plan(repo, bump="auto", release_date="2026-12-11")
+            self.assertEqual(str(plan.next_version), "0.4.1")
+            self.assertEqual(len(plan.included), 1)
+
+            # Verify cmd_mint revokes an App token if identity handoff fails.
+            revoked: list[str] = []
+            with patch.object(
+                auth,
+                "resolve_token",
+                return_value=("app", "ghs_minted_token", ("bot[bot]", "1+bot[bot]@users.noreply.github.com")),
+            ), patch.object(auth, "revoke_app_installation_token", side_effect=lambda t, **_: revoked.append(t)):
+                bad_identity = Path(tmp) / "missing-dir" / "identity"
+                token_file = Path(tmp) / "token"
+                rc = auth.main(["mint", "--token-file", str(token_file), "--identity-file", str(bad_identity)])
+                self.assertEqual(rc, 1)
+                self.assertEqual(revoked, ["ghs_minted_token"])
+                self.assertFalse(token_file.exists())
 
 
 if __name__ == "__main__":

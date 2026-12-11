@@ -2290,14 +2290,11 @@ fn settings_set(
                 next.enabled = enabled;
             }
             if let Some(channel) = channel {
-                if current
-                    .feed_url
-                    .as_deref()
-                    .is_some_and(|url| !broscribe_core::config::is_built_in_feed(url))
-                {
+                if !current.uses_built_in_source() {
                     return Err(Error::InvalidInput(
-                        "cannot change the built-in update channel while a custom feed_url is \
-                         configured; replace [updates] with `--spec-stdin` instead"
+                        "cannot change the built-in update channel while custom update source, \
+                         keys, or signer overrides are configured; replace [updates] with \
+                         `--spec-stdin` instead"
                             .into(),
                     ));
                 }

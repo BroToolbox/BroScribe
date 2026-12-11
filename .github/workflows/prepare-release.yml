@@ -219,6 +219,24 @@ jobs:
             echo "Branch ${RELEASE_BRANCH} already exists on origin. Re-run with overwrite_existing_branch=true to regenerate it from main, or edit the open PR directly." >&2
             exit 1
           fi
+          if [[ -n "$remote_head" ]]; then
+            main_head=""
+            for attempt in 1 2 3; do
+              if main_head="$(GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+                git ls-remote --heads origin refs/heads/main)"; then
+                break
+              fi
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 5))
+            done
+            main_sha="${main_head%%[[:space:]]*}"
+            if [[ -n "$main_sha" && "$main_sha" != "${GITHUB_SHA}" ]]; then
+              echo "Refusing to overwrite ${RELEASE_BRANCH} from outdated main commit ${GITHUB_SHA} (origin/main is ${main_sha}); dispatch a fresh Prepare release run." >&2
+              exit 1
+            fi
+          fi
 
           git checkout --quiet -B "$RELEASE_BRANCH"
           git config user.name "$git_name"
