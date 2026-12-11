@@ -109,7 +109,7 @@ fn list_models_impl(
     let parse_err = |why: String| Error::Schema(format!("{id}: model list: {why}"));
     if listing.format == ModelListFormat::OpenaiModels {
         let started = std::time::Instant::now();
-        let cache_key = models_cache_key(entry, config, api_key.as_deref())?;
+        let cache_key = models_cache_key(entry, config, api_key.as_deref(), execution)?;
         let cached = execution.cached_models(&cache_key);
         let fetch = |if_none_match: Option<&str>, timeout: Duration| -> Result<ModelsHttpReply> {
             match get_models(
@@ -662,7 +662,7 @@ Options:
         let mut cfg = consented();
         cfg.base_url = Some(base);
 
-        // Account A populates cache under its credential hash.
+        // Account A populates cache under its credential fingerprint.
         let a1 = list_models(
             entry_a,
             &cfg,

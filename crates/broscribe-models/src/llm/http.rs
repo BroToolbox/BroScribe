@@ -183,15 +183,16 @@ fn read_reply_with_limit(
     Ok(Ok(text))
 }
 
-/// Privacy-safe cache key `(provider_id, origin, path, sha256(api_key))` for
-/// `GET {base_url}/models`. Never stores raw credentials.
+/// Privacy-safe cache key `(provider_id, origin, path, credential_fingerprint)`
+/// for `GET {base_url}/models`, using the context's ephemeral keyed 128-bit
+/// SipHash fingerprint for any non-empty API key (never raw credentials or
+/// unkeyed hashes).
 pub(super) fn models_cache_key(
     entry: &ProviderEntry,
     config: &ProviderConfig,
     api_key: Option<&str>,
+    execution: &ExecutionContext,
 ) -> Result<crate::execution::ModelsCacheKey> {
-    use sha2::Digest as _;
-
     let base = base_url(entry, config)?;
     let addr = parse_provider_address(base)?;
     let origin = normalized_origin(base)?;
@@ -200,9 +201,7 @@ pub(super) fn models_cache_key(
         Some(idx) => after_scheme[idx..].trim_end_matches('/'),
         None => "",
     };
-    let credential_fingerprint = api_key
-        .filter(|k| !k.is_empty())
-        .map(|key| sha2::Sha256::digest(key.as_bytes()).into());
+    let credential_fingerprint = execution.credential_fingerprint(api_key);
     Ok(crate::execution::ModelsCacheKey {
         provider_id: entry.id.clone(),
         origin,
