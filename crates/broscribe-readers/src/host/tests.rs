@@ -1086,3 +1086,73 @@ fn unchanged_early_dirty_ticks_coalesce_until_heartbeat_while_changes_flush_imme
     let ended = batch(host.poll(SESSION, 3.0).unwrap());
     assert_eq!(ended.call_observation.state, CallState::Ended);
 }
+
+#[test]
+fn slow_snapshot_completing_past_heartbeat_emits_batch_with_start_timestamp() {
+    let reader = Arc::new(FakeAppUiReader::default());
+    let (now, wall) = clock(1_000_000);
+    let mut host = ReaderHost::with_wall_clock(reader.clone(), wall);
+    host.start(session("meet-chrome")).unwrap();
+
+    // Establish an Active call at t=0, then an Ended batch at t=10.
+    reader.set_tree(PID, in_call());
+    let active = batch(host.poll(SESSION, 0.0).unwrap());
+    assert_eq!(active.call_observation.state, CallState::Active);
+
+    now.store(1_010_000, Ordering::SeqCst);
+    reader.set_tree(PID, post_call());
+    let ended = batch(host.poll(SESSION, 10.0).unwrap());
+    assert_eq!(ended.call_observation.state, CallState::Ended);
+    assert_eq!(ended.call_observation.snapshot_started_at_ms, 1_010_000);
+
+    // An unchanged dirty snapshot starts at t=11 (< HEARTBEAT_S after t=10)
+    // but finishes slowly at t=15 (5 s after the t=10 batch). It must still
+    // emit so the daemon refreshes Ended evidence before its 5 s TTL expires,
+    // while keeping snapshot_started_at_ms = t=11 for freshness validation.
+    reader.emit(PID, AxChange::ValueChanged);
+    now.store(1_011_000, Ordering::SeqCst);
+    let job = host.begin_poll(SESSION, 11.0).unwrap().unwrap();
+    assert_eq!(job.snapshot_started_at_ms(), 1_011_000);
+    let tree = job.run();
+    now.store(1_015_000, Ordering::SeqCst);
+    let refreshed = match host.finish_poll(job, tree) {
+        Polled::Batch(batch) => batch,
+        other => panic!("expected slow snapshot completing past heartbeat to emit, got {other:?}"),
+    };
+    assert_eq!(refreshed.call_observation.state, CallState::Ended);
+    assert!(refreshed.call_observation.complete);
+    assert_eq!(refreshed.call_observation.snapshot_started_at_ms, 1_011_000);
+    assert!(refreshed.call_observation.sequence > ended.call_observation.sequence);
+
+    // A fast unchanged dirty snapshot completing well before HEARTBEAT_S still coalesces.
+    now.store(1_020_000, Ordering::SeqCst);
+    let steady = batch(host.poll(SESSION, 20.0).unwrap());
+    assert_eq!(steady.call_observation.state, CallState::Ended);
+    reader.emit(PID, AxChange::ValueChanged);
+    now.store(1_021_000, Ordering::SeqCst);
+    let fast_job = host.begin_poll(SESSION, 21.0).unwrap().unwrap();
+    let fast_tree = fast_job.run();
+    now.store(1_021_100, Ordering::SeqCst);
+    assert!(matches!(
+        host.finish_poll(fast_job, fast_tree),
+        Polled::Unchanged
+    ));
+
+    // Monotonic completion time passed via finish_poll_at (e.g. AppReaders on
+    // GPUI's executor clock) also emits even if the wall clock has not moved.
+    now.store(1_030_000, Ordering::SeqCst);
+    let before_mono = batch(host.poll(SESSION, 30.0).unwrap());
+    assert_eq!(before_mono.call_observation.state, CallState::Ended);
+    reader.emit(PID, AxChange::ValueChanged);
+    let mono_job = host.begin_poll(SESSION, 31.0).unwrap().unwrap();
+    let mono_tree = mono_job.run();
+    let mono_batch = match host.finish_poll_at(mono_job, mono_tree, 35.0) {
+        Polled::Batch(batch) => batch,
+        other => panic!("expected finish_poll_at past heartbeat to emit, got {other:?}"),
+    };
+    assert_eq!(mono_batch.call_observation.state, CallState::Ended);
+    assert_eq!(
+        mono_batch.call_observation.snapshot_started_at_ms,
+        1_030_000
+    );
+}

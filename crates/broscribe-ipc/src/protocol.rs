@@ -2498,11 +2498,25 @@ mod extension_tests {
             startup_pending: false,
         };
         let state_after_line = Event::State(Box::new(state)).to_line().unwrap();
-        // Pre-NBR baseline serialized omitted defaults explicitly (ReaderHealth 9 fields,
-        // RosterMember email/is_self, empty arrays/nulls on RecordingState/DaemonState)
-        // AND fired at 1 Hz (3,600x/hr) due to 384 KB/s disk free_bytes churn.
-        // Optimized DiskGuard fires ~21x/hr (>= 64 MiB delta) + compact skip_serializing_if.
-        let baseline_state_extra_per_line: usize = 520;
+        // Pre-NBR baseline serialized these now-omitted defaultable v9 fields
+        // explicitly AND fired at 1 Hz (3,600x/hr) due to 384 KB/s disk
+        // free_bytes churn. Optimized DiskGuard fires ~21x/hr (>= 64 MiB delta)
+        // + compact skip_serializing_if on strictly base-v9-compatible fields.
+        let baseline_state_extra_per_line: usize = 8 * ",\"email\":null".len()
+            + ",\"participants\":[]".len()
+            + ",\"tags\":[]".len()
+            + ",\"candidates\":[]".len()
+            + ",\"incomplete\":null".len()
+            + ",\"retry_after_s\":null".len()
+            + ",\"enhanced_user_interface\":\"not_applicable\"".len()
+            + ",\"silent_selector_warning\":false".len()
+            + ",\"visual_fallback_active\":false".len()
+            + ",\"stopped\":[]".len()
+            + ",\"saved\":[]".len()
+            + ",\"journal_issues\":[]".len()
+            + ",\"install\":null".len()
+            + ",\"build\":null".len()
+            + ",\"startup_pending\":false".len();
         let state_before_bytes =
             (state_after_line.len() + baseline_state_extra_per_line + 1) * 3_600;
         let state_after_bytes = (state_after_line.len() + 1) * 21;
@@ -2667,12 +2681,12 @@ mod extension_tests {
             .len()
                 + 1;
         // Pre-NBR: 3,600 dirty ticks/hr with full 260 B health + 6 participants * 360 Present/hr (10 s).
-        // Post-NBR: 1,800 coalesced heartbeat ticks/hr with omitted default health + 6 * 60 Present/hr (60 s).
+        // Post-NBR: 1,800 coalesced heartbeat ticks/hr with omitted default health + 6 * 360 Present/hr (10 s).
         let reader_before_bytes = 3_600
             * (compact_batch.len() + legacy_health_len + 1 + reader_resp.len() + 1)
             + (6 * 360) * present_event_len;
         let reader_after_bytes = 1_800 * (compact_batch.len() + 1 + reader_resp.len() + 1)
-            + (6 * 60) * present_event_len;
+            + (6 * 360) * present_event_len;
 
         let total_before =
             state_before_bytes + meters_before_bytes + live_before_bytes + reader_before_bytes;

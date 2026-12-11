@@ -29,10 +29,8 @@ pub const HOLD_PRESENT_S: f64 = 4.5;
 /// (seconds), keeping crash durability without per-tick journal churn.
 pub const SPEAKING_CHECKPOINT_S: f64 = 4.0;
 /// Coarse checkpoint spacing for emitting open presence interval updates
-/// (seconds): initial presence is emitted as soon as [`ROSTER_MIN_CREDIT_S`]
-/// is met and final presence is flushed on leave/stop, so a 60 s checkpoint
-/// preserves crash durability without per-tick IPC and journal churn.
-pub const PRESENT_CHECKPOINT_S: f64 = 60.0;
+/// (seconds), bounded so short calls still persist presence before stop.
+pub const PRESENT_CHECKPOINT_S: f64 = 10.0;
 /// Minimum cumulative readable presence before publishing a participant's
 /// presence intervals (seconds).
 pub const ROSTER_MIN_CREDIT_S: f64 = 2.0;
