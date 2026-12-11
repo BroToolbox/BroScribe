@@ -211,12 +211,23 @@ impl Client {
         call: Call,
         cancel: &CancelToken,
     ) -> Result<Value, CallError> {
+        self.call_connected_mutating_within(endpoint, call, RECONCILE_WINDOW, cancel)
+    }
+
+    /// [`Self::call_connected_mutating`] with an explicit reconciliation window.
+    pub fn call_connected_mutating_within(
+        self,
+        endpoint: &Endpoint,
+        call: Call,
+        reconcile_window: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Value, CallError> {
         let deadline = Instant::now() + self.timeout;
         self.mutate_by(
             endpoint,
             call,
             deadline,
-            RECONCILE_WINDOW,
+            reconcile_window,
             RECONCILE_PAUSE,
             cancel,
         )

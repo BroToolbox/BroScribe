@@ -333,7 +333,8 @@ impl LivePreview {
     }
 
     fn publish_turns(&self, turns: Vec<LiveTurn>) {
-        for turn in turns {
+        for mut turn in turns {
+            turn.words.clear();
             self.bus.publish(Event::LiveTurn(Box::new(turn)));
         }
     }

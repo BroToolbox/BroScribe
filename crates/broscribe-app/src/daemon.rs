@@ -153,13 +153,35 @@ pub(crate) fn agent_failure_text(method: &str, error: &IpcError) -> String {
     agent_error_text(error)
 }
 
+/// Maximum idle read-only IPC connections retained by [`SocketTransport`].
+const MAX_POOLED_CLIENTS: usize = 2;
+
 pub struct SocketTransport {
     socket: Endpoint,
+    pool: std::sync::Mutex<Vec<Client>>,
 }
 impl SocketTransport {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             socket: Endpoint::new(&data_dir),
+            pool: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_client(&self) -> Option<Client> {
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn return_client(&self, client: Client) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < MAX_POOLED_CLIENTS {
+            pool.push(client);
         }
     }
 }
@@ -177,11 +199,35 @@ impl Transport for SocketTransport {
         if call.is_mutating() {
             Client::call_mutating(&self.socket, call, DEFAULT_TIMEOUT).map_err(agent_call_error)
         } else {
-            Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
+            if let Some(mut client) = self.take_client() {
+                match client.call(call.clone()) {
+                    Ok(value) => {
+                        self.return_client(client);
+                        return Ok(value);
+                    }
+                    Err(CallError::Remote(error)) => {
+                        self.return_client(client);
+                        return Err(error);
+                    }
+                    // Stale pooled connection (agent restarted or closed idle
+                    // socket): drop it and transparently reconnect once.
+                    Err(CallError::NotSent(_) | CallError::Uncertain { .. }) => {}
+                }
+            }
+            let mut client = Client::connect_daemon(&self.socket, DEFAULT_TIMEOUT)
                 .map_err(|e| IpcError::new(AGENT_UNREACHABLE, e.to_string()))?
-                .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?
-                .call(call)
-                .map_err(agent_call_error)
+                .ok_or_else(|| IpcError::new(AGENT_UNREACHABLE, "BroScribe Agent isn't running"))?;
+            match client.call(call) {
+                Ok(value) => {
+                    self.return_client(client);
+                    Ok(value)
+                }
+                Err(CallError::Remote(error)) => {
+                    self.return_client(client);
+                    Err(error)
+                }
+                Err(other) => Err(agent_call_error(other)),
+            }
         }
     }
 }

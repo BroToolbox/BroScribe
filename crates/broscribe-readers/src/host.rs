@@ -67,6 +67,12 @@ struct Running {
     scope: AxScope,
     dirty: Arc<AtomicBool>,
     last_s: Option<f64>,
+    /// Recording second of the last batch emitted to the daemon.
+    last_sent_s: Option<f64>,
+    /// Call observation `(state, complete)` of the last emitted batch.
+    last_sent_call: Option<(CallState, bool)>,
+    /// Reader diagnostics of the last emitted batch.
+    last_sent_health: Option<ReaderHealth>,
     /// This incarnation holds a manual-accessibility lease on its pid.
     manual: bool,
     /// This incarnation holds an enhanced-UI lease on its pid.
@@ -277,6 +283,10 @@ fn incomplete_reason(incomplete: AxIncomplete) -> Option<IncompleteReason> {
 pub enum Polled {
     /// The snapshot belonged to a stopped or restarted reader: nothing to send.
     Stale,
+    /// An early dirty-triggered snapshot produced no new events, no call-state
+    /// change, and no health change before [`HEARTBEAT_S`] elapsed since the
+    /// last emitted batch: coalesced, nothing to send until the heartbeat is due.
+    Unchanged,
     /// Send it (its events may be empty; its call observation is the point).
     /// A transient failure is a batch too: incomplete, `Unknown`, and the
     /// reader keeps running.
@@ -290,7 +300,7 @@ impl Polled {
     /// The batch to send, if any.
     pub fn batch(&self) -> Option<&ReaderBatch> {
         match self {
-            Polled::Stale => None,
+            Polled::Stale | Polled::Unchanged => None,
             Polled::Batch(batch) | Polled::Failed { batch, .. } => Some(batch),
         }
     }
@@ -401,6 +411,9 @@ impl ReaderHost {
                 scope,
                 dirty,
                 last_s: None,
+                last_sent_s: None,
+                last_sent_call: None,
+                last_sent_health: None,
                 manual,
                 enhanced,
                 generation: self.generation,
@@ -570,7 +583,10 @@ impl ReaderHost {
             if since < MIN_INTERVAL_S {
                 return Ok(None);
             }
-            if since < HEARTBEAT_S
+            let since_sent = run
+                .last_sent_s
+                .map_or(f64::INFINITY, |sent| elapsed_s - sent);
+            if since_sent < HEARTBEAT_S
                 && run.observation.is_some()
                 && !run.dirty.load(Ordering::Relaxed)
             {
@@ -639,6 +655,9 @@ impl ReaderHost {
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;
                 let closed = run.engine.close_intervals();
+                run.last_sent_s = Some(job.elapsed_s);
+                run.last_sent_call = Some((CallState::Unknown, false));
+                run.last_sent_health = Some(run.health.clone());
                 let mut batch = base(run, CallState::Unknown, false);
                 batch.events = closed;
                 return Polled::Batch(batch);
@@ -719,6 +738,17 @@ impl ReaderHost {
                 .apply_with_visual(prepared.extracted, &prepared.visual, job.elapsed_s);
         run.health.silent_selector_warning = run.engine.silent_selector_warning()
             && (run.engine.has_ax_speaking_source() || prepared.visual_available);
+        let heartbeat_due = run
+            .last_sent_s
+            .is_none_or(|sent| job.elapsed_s - sent >= HEARTBEAT_S);
+        let call_changed = run.last_sent_call != Some((state, complete));
+        let health_changed = run.last_sent_health.as_ref() != Some(&run.health);
+        if !heartbeat_due && events.is_empty() && !call_changed && !health_changed {
+            return Polled::Unchanged;
+        }
+        run.last_sent_s = Some(job.elapsed_s);
+        run.last_sent_call = Some((state, complete));
+        run.last_sent_health = Some(run.health.clone());
         let mut batch = base(run, state, complete);
         batch.events = events;
         Polled::Batch(batch)

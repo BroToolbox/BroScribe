@@ -1054,3 +1054,35 @@ fn enhanced_ui_lease_and_visual_fallback_lifecycle() {
         "stopping a session must clear its visual OCR cache"
     );
 }
+
+#[test]
+fn unchanged_early_dirty_ticks_coalesce_until_heartbeat_while_changes_flush_immediately() {
+    let reader = Arc::new(FakeAppUiReader::default());
+    reader.set_tree(PID, in_call());
+    let mut host = ReaderHost::new(reader.clone());
+    host.start(session("meet-chrome")).unwrap();
+
+    // Initial snapshot always emits a batch.
+    let first = batch(host.poll(SESSION, 0.0).unwrap());
+    assert_eq!(first.call_observation.state, CallState::Active);
+
+    // Noisy AX change at 1.0 s (< HEARTBEAT_S) with unchanged tree: coalesced.
+    reader.emit(PID, AxChange::ValueChanged);
+    let early = host.poll(SESSION, 1.0).unwrap();
+    assert!(
+        matches!(early, Some(Polled::Unchanged)),
+        "expected unchanged early tick to coalesce, got {early:?}"
+    );
+    assert!(early.as_ref().and_then(Polled::batch).is_none());
+
+    // Heartbeat at 2.0 s (>= HEARTBEAT_S since last emitted at 0.0 s) still emits.
+    let hb = batch(host.poll(SESSION, 2.0).unwrap());
+    assert_eq!(hb.call_observation.state, CallState::Active);
+    assert!(hb.call_observation.sequence > first.call_observation.sequence);
+
+    // Real change (call ended) at 3.0 s (< HEARTBEAT_S) flushes immediately.
+    reader.set_tree(PID, post_call());
+    reader.emit(PID, AxChange::ValueChanged);
+    let ended = batch(host.poll(SESSION, 3.0).unwrap());
+    assert_eq!(ended.call_observation.state, CallState::Ended);
+}

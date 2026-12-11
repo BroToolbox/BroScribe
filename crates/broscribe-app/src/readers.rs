@@ -1173,7 +1173,7 @@ impl AppReaders {
             Polled::Batch(batch) => {
                 let _ = self.outgoing.try_send(batch);
             }
-            Polled::Stale => {}
+            Polled::Stale | Polled::Unchanged => {}
             // The reader stopped: its last (unknown) observation still goes,
             // so the daemon stops trusting earlier evidence at once. Its
             // incarnation is forgotten: the next announcement attaches anew.

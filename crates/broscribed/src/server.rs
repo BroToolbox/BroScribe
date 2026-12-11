@@ -196,18 +196,17 @@ async fn serve_connection(daemon: Daemon, connection: Connection) -> io::Result<
                     .write_line(event.to_line().map_err(io::Error::other)?)
                     .await?;
             }
-            while let Some(event) = tokio::select! {
-                event = sub.next() => event,
+            while let Some(published) = tokio::select! {
+                published = sub.next_published() => published,
                 // A subscription is output-only. EOF wakes it even while idle.
                 result = read.read_line() => return result.map(|_| ()),
             } {
-                write
-                    .write_line(event.to_line().map_err(io::Error::other)?)
-                    .await?;
+                let framed = published.framed_line().map_err(io::Error::other)?;
+                write.write_framed_line(framed.as_bytes()).await?;
                 // Events were dropped: the authoritative state, prompts and
                 // the current reader incarnation follow at once, so the
                 // client never keeps acting on what it missed.
-                for event in daemon.resync_after(&event) {
+                for event in daemon.resync_after(published.event()) {
                     write
                         .write_line(event.to_line().map_err(io::Error::other)?)
                         .await?;

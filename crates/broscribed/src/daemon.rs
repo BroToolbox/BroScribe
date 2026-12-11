@@ -3195,6 +3195,18 @@ fn recording_job_conflict() -> Error {
     }
 }
 
+/// Quantizes a meter level to whole dBFS (`[-120, 0]`, non-finite -> `-120`,
+/// `-0.0` normalized to `0.0`) before deduplication, matching the UI meter's
+/// whole-dB display resolution (`PanelModel::meters`).
+pub(crate) fn quantize_meter_dbfs(v: f32) -> f32 {
+    if v.is_finite() {
+        let rounded = v.clamp(-120.0, 0.0).round();
+        if rounded == 0.0 { 0.0 } else { rounded }
+    } else {
+        -120.0
+    }
+}
+
 /// Capture notices → events. Never blocks: meters are throttled and only
 /// sent when they change; health changes are coalesced into one state
 /// publication at a time; a self-stop is handed to an async task.
@@ -3240,14 +3252,10 @@ impl CaptureEvents for DaemonEvents {
                 me_dbfs,
                 others_dbfs,
             } => {
-                let clamp = |v: f32| {
-                    if v.is_finite() {
-                        v.clamp(-120.0, 0.0)
-                    } else {
-                        -120.0
-                    }
-                };
-                let (me, others) = (clamp(me_dbfs), clamp(others_dbfs));
+                let (me, others) = (
+                    quantize_meter_dbfs(me_dbfs),
+                    quantize_meter_dbfs(others_dbfs),
+                );
                 {
                     let mut last = lock(&self.last_meter);
                     if let Some((at, m, o)) = *last
@@ -11411,6 +11419,78 @@ pub(crate) mod tests {
             d.shared.is_recording(),
             "recording continues on sidecar conflict"
         );
+        d.finish().await;
+    }
+
+    #[tokio::test]
+    async fn meters_quantize_to_whole_dbfs_and_drop_sub_db_jitter() {
+        assert_eq!(quantize_meter_dbfs(-18.3), -18.0);
+        assert_eq!(quantize_meter_dbfs(-18.6), -19.0);
+        assert_eq!(quantize_meter_dbfs(-0.2), 0.0);
+        assert!(quantize_meter_dbfs(-0.2).is_sign_positive());
+        assert_eq!(quantize_meter_dbfs(f32::NAN), -120.0);
+        assert_eq!(quantize_meter_dbfs(f32::NEG_INFINITY), -120.0);
+        assert_eq!(quantize_meter_dbfs(-250.0), -120.0);
+        assert_eq!(quantize_meter_dbfs(5.0), 0.0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::default());
+        let mut cfg = DaemonConfig::new(
+            tmp.path().join("library"),
+            tmp.path().join("data"),
+            tmp.path().join("cache"),
+            WorkerCommand::new("/bin/false"),
+        );
+        cfg.data_dir_overridden = true;
+        cfg.meter_interval = Duration::ZERO;
+        let d = Daemon::new(
+            cfg,
+            engine.clone(),
+            Arc::new(broscribe_platform::fakes::FakeProcessProbe::new(
+                std::process::id(),
+            )),
+            Arc::new(
+                broscribe_core::maintenance::ModeLease::acquire(
+                    &tmp.path().join("data"),
+                    broscribe_core::maintenance::ModeLease::DEFAULT_WAIT,
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+        d.finish_startup();
+        let _session = start(&d).await;
+        let sub = d.subscribe();
+        let events = lock(&engine.events).clone().unwrap();
+
+        // Noisy sub-dB fluctuations around -24 dB and -42 dB collapse to one event.
+        for (me, others) in [
+            (-24.12_f32, -42.31_f32),
+            (-24.44, -41.72),
+            (-23.68, -42.05),
+            (-24.01, -42.49),
+        ] {
+            events.notice(CaptureNotice::Meters {
+                me_dbfs: me,
+                others_dbfs: others,
+            });
+        }
+        // Moving across a whole-dB boundary emits a second event.
+        events.notice(CaptureNotice::Meters {
+            me_dbfs: -23.1,
+            others_dbfs: -42.0,
+        });
+
+        let emitted: Vec<(f32, f32)> = std::iter::from_fn(|| sub.try_next())
+            .filter_map(|e| match e {
+                Event::Meters {
+                    me_dbfs,
+                    others_dbfs,
+                } => Some((me_dbfs, others_dbfs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted, vec![(-24.0, -42.0), (-23.0, -42.0)]);
         d.finish().await;
     }
 }

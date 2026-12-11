@@ -31,7 +31,9 @@ pub use rules::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RosterMember {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_self: bool,
 }
 
@@ -138,7 +140,7 @@ pub struct ReaderBatch {
     pub events: Vec<ReaderEvent>,
     /// Diagnostics of the reader that took this snapshot. Never call
     /// evidence: only `call_observation` is.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ReaderHealth::is_default")]
     pub health: ReaderHealth,
 }
 
@@ -185,6 +187,16 @@ pub enum ManualAccessibility {
     Failed,
 }
 
+impl ManualAccessibility {
+    fn is_default(&self) -> bool {
+        *self == Self::NotApplicable
+    }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Why a reader host could not start the reader incarnation the daemon
 /// announced (NA35). Content-free: the stage that failed, never an error
 /// message, and never inferred from one. Diagnostics only, never call
@@ -212,26 +224,110 @@ pub enum ReaderStartRefusal {
 
 /// Reader diagnostics for status displays (RT23), never call evidence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReaderHealth {
     /// Why the latest observation is incomplete; `None` when it is whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<IncompleteReason>,
     /// Failed snapshots in a row, the latest included.
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub consecutive_failures: u32,
     /// Recording timeline second before which no snapshot is retried.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_s: Option<f64>,
+    #[serde(skip_serializing_if = "ManualAccessibility::is_default")]
     pub manual_accessibility: ManualAccessibility,
     /// What the reader did about `AXEnhancedUserInterface` for its app.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "ManualAccessibility::is_default")]
     pub enhanced_user_interface: ManualAccessibility,
     /// Web documents read in the latest snapshot.
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub scoped_documents: u32,
     /// Web documents of other origins whose contents were not read.
+    #[serde(skip_serializing_if = "is_zero_u32")]
     pub skipped_documents: u32,
     /// True when remote participants have been seen on the roster for several
     /// minutes without any speaking/active cue (possible UI selector drift).
-    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub silent_selector_warning: bool,
     /// True when the non-prompting visual/OCR tile fallback ran on this reader.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub visual_fallback_active: bool,
+}
+
+impl ReaderHealth {
+    /// True when every diagnostic field is at its healthy default.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_health_default_serializes_as_empty_object_and_round_trips() {
+        let default = ReaderHealth::default();
+        let json = serde_json::to_string(&default).unwrap();
+        assert_eq!(json, "{}", "default ReaderHealth should be 2 bytes");
+        assert_eq!(
+            serde_json::from_str::<ReaderHealth>(&json).unwrap(),
+            default
+        );
+
+        let populated = ReaderHealth {
+            incomplete: Some(IncompleteReason::NodeCap),
+            consecutive_failures: 2,
+            retry_after_s: Some(12.5),
+            manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+            enhanced_user_interface: ManualAccessibility::AlreadyOn,
+            scoped_documents: 1,
+            skipped_documents: 3,
+            silent_selector_warning: true,
+            visual_fallback_active: true,
+        };
+        let populated_json = serde_json::to_string(&populated).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReaderHealth>(&populated_json).unwrap(),
+            populated
+        );
+
+        // ReaderBatch omits default `health` altogether and round-trips cleanly.
+        let batch = ReaderBatch {
+            session_id: "s-1".into(),
+            app: "meet-chrome".into(),
+            pid: 42,
+            reader_generation: 1,
+            call_observation: CallObservation {
+                sequence: 1,
+                snapshot_started_at_ms: 1_000,
+                state: CallState::Active,
+                complete: true,
+            },
+            events: Vec::new(),
+            health: ReaderHealth::default(),
+        };
+        let batch_json = serde_json::to_string(&batch).unwrap();
+        assert!(
+            !batch_json.contains("\"health\""),
+            "default ReaderHealth should be omitted from ReaderBatch: {batch_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ReaderBatch>(&batch_json).unwrap(),
+            batch
+        );
+    }
+
+    #[test]
+    fn roster_member_omits_default_email_and_is_self() {
+        let member = RosterMember {
+            name: "Ana Silva".into(),
+            email: None,
+            is_self: false,
+        };
+        let json = serde_json::to_string(&member).unwrap();
+        assert_eq!(json, r#"{"name":"Ana Silva"}"#);
+        assert_eq!(serde_json::from_str::<RosterMember>(&json).unwrap(), member);
+    }
 }

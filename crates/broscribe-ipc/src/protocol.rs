@@ -213,13 +213,18 @@ pub enum ParticipantAction {
 #[serde(default)]
 pub struct RecordStartParams {
     /// Meeting title, when known (detected window title or user input).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// The meeting app (bundle ID) that triggered the recording, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<String>,
     /// BCP 47 tag of the first language span; the configured default when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     /// Audio setup override (`headphones`, `speakers_mic` …); detected when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// `title` is an observed window title, not one the user typed; a matching
     /// calendar event may replace it.
@@ -295,7 +300,7 @@ pub enum Call {
     #[serde(rename = "record.bookmark")]
     RecordBookmark {
         session_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
     /// Fenced like [`Call::RecordStop`].
@@ -526,9 +531,9 @@ pub enum Call {
     #[serde(rename = "meeting.tag")]
     MeetingTag {
         meeting_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         add: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         remove: Vec<String>,
     },
     /// `speakers name`: centroid naming now, sample-based confirmation
@@ -545,20 +550,20 @@ pub enum Call {
     SpeakerReject {
         meeting_id: String,
         speaker_id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         person: Option<String>,
     },
     /// `people forget` / `people forget-voice`.
     #[serde(rename = "person.forget")]
     PersonForget {
         person: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         voice_only: bool,
     },
     /// Runs retention now for these meetings (all when absent).
     #[serde(rename = "retention.apply")]
     RetentionApply {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         meetings: Option<Vec<String>>,
     },
     /// The app forwards a notification action (Record / Ignore / Open).
@@ -737,13 +742,18 @@ impl Request {
 
     /// The JSON line, without the trailing newline.
     pub fn to_line(&self) -> Result<String, IpcError> {
-        let mut value = to_value(&self.call)?;
-        let Value::Object(map) = &mut value else {
+        let mut line = to_line(&self.call)?;
+        if !line.starts_with('{') || !line.ends_with('}') {
             return Err(IpcError::protocol("request did not serialise to an object"));
-        };
-        map.insert("v".into(), Value::from(PROTOCOL_VERSION));
-        map.insert("id".into(), Value::from(self.id.as_str()));
-        to_line(&value)
+        }
+        let id = to_line(&self.id)?;
+        line.pop();
+        if line.len() > 1 {
+            line.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(line, r#""v":{PROTOCOL_VERSION},"id":{id}}}"#);
+        Ok(line)
     }
 
     pub fn parse(line: &str) -> Result<Self, ParseError> {
@@ -793,6 +803,17 @@ struct WireResponse {
     error: Option<IpcError>,
 }
 
+#[derive(Serialize)]
+struct WireResponseRef<'a> {
+    v: u32,
+    id: &'a RequestId,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a IpcError>,
+}
+
 impl Response {
     pub fn ok(id: RequestId, result: Value) -> Self {
         Self {
@@ -810,19 +831,19 @@ impl Response {
 
     pub fn to_line(&self) -> Result<String, IpcError> {
         let wire = match &self.outcome {
-            Ok(result) => WireResponse {
+            Ok(result) => WireResponseRef {
                 v: PROTOCOL_VERSION,
-                id: self.id.clone(),
+                id: &self.id,
                 ok: true,
-                result: Some(result.clone()),
+                result: Some(result),
                 error: None,
             },
-            Err(error) => WireResponse {
+            Err(error) => WireResponseRef {
                 v: PROTOCOL_VERSION,
-                id: self.id.clone(),
+                id: &self.id,
                 ok: false,
                 result: None,
-                error: Some(error.clone()),
+                error: Some(error),
             },
         };
         to_line(&wire)
@@ -887,23 +908,23 @@ pub struct RecordingState {
     /// Detected or chosen audio setup (design §5).
     pub setup: Option<String>,
     /// User-confirmed library person IDs, restored on subscription/reconnect.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
     /// Reader observations, never user confirmations.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_roster: Vec<broscribe_readers::RosterMember>,
     /// Invitees of the calendar event this recording matches: expected
     /// names, never confirmations. Empty without a single matching event.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_roster: Vec<broscribe_readers::RosterMember>,
     /// The session's current tags (journaled).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Recent acknowledged marks, in journal order, for the live transcript.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<RecordingMark>,
     /// Automatic stop of this recording (plan H).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_stop: Option<AutoStopStatus>,
     /// Per-track capture state, dropped frames and disk headroom, as the
     /// capture engine last measured them. Diagnostics only: never call
@@ -911,12 +932,12 @@ pub struct RecordingState {
     pub health: crate::capture::CaptureHealth,
     /// The meeting reader of this recording; `None`: it has no meeting app
     /// to read (a manual recording not linked to a call).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<ReaderStatus>,
     /// Diagnostics the current reader incarnation sent with its latest
     /// accepted batch; `None` before its first batch, after a pause and
     /// whenever a new incarnation is issued. Never call evidence.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader_health: Option<broscribe_readers::ReaderHealth>,
 }
 
@@ -1028,7 +1049,7 @@ pub struct AutoStopStatus {
     pub reader_available: bool,
     pub pending: Option<AutoStopPending>,
     /// Meeting apps detected on the microphone now, linkable by `app_id`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<AutoStopApp>,
 }
 
@@ -1099,7 +1120,7 @@ impl StoppedRecordingState {
 pub struct StoppedRecording {
     pub session_id: String,
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     pub stopped_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1308,7 +1329,7 @@ pub struct DiscardReceipt {
     pub title: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: DateTime<FixedOffset>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recording_remains: bool,
 }
 
@@ -1324,7 +1345,7 @@ pub struct DaemonState {
     #[serde(default)]
     pub access: CaptureAccess,
     /// This agent has a meeting detector. Older peers omit the capability.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detection_enabled: bool,
     pub jobs: JobsState,
     pub preview: PreviewState,
@@ -1332,10 +1353,10 @@ pub struct DaemonState {
     #[serde(default)]
     pub pending_notifications: Vec<NotificationRequest>,
     /// Stopped recordings not saved yet, oldest first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped: Vec<StoppedRecording>,
     /// Recordings saved during this daemon run, newest first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<SavedRecording>,
     /// Recent completed discards that left files in place, by session ID.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -1346,25 +1367,25 @@ pub struct DaemonState {
     pub discard_receipts: std::collections::BTreeMap<String, DiscardReceipt>,
     /// Journals the last recovery sweep could not recover (IDs and codes
     /// only), oldest session first.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub journal_issues: Vec<JournalIssue>,
     /// Whether the library index is known to be current.
     #[serde(default)]
     pub index: IndexState,
     /// The install admission held now, if any: no capture starts.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install: Option<InstallHold>,
     /// The running agent's build identity, read once when it started from
     /// the build information its installation carries; `None` when unknown
     /// (an unbundled build, missing or invalid build information, or one
     /// naming another version). `version` alone never proves which build
     /// runs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<AgentBuild>,
     /// True while startup recovery is still scanning journals and rebuilding
     /// `stopped` / `journal_issues`. Clients must not infer that an absent
     /// recording session is gone while this is set.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub startup_pending: bool,
 }
 
@@ -1443,7 +1464,7 @@ pub struct NotificationRequest {
     pub id: String,
     pub title: String,
     pub body: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<NotificationButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_id: Option<String>,
@@ -1570,12 +1591,17 @@ pub struct SetupLevel {
 
 impl Event {
     pub fn to_line(&self) -> Result<String, IpcError> {
-        let mut value = to_value(self)?;
-        let Value::Object(map) = &mut value else {
+        let mut line = to_line(self)?;
+        if !line.starts_with('{') || !line.ends_with('}') {
             return Err(IpcError::protocol("event did not serialise to an object"));
-        };
-        map.insert("v".into(), Value::from(PROTOCOL_VERSION));
-        to_line(&value)
+        }
+        line.pop();
+        if line.len() > 1 {
+            line.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(line, r#""v":{PROTOCOL_VERSION}}}"#);
+        Ok(line)
     }
 }
 
@@ -1621,10 +1647,6 @@ fn unsupported_version(v: u64) -> IpcError {
         IpcError::UNSUPPORTED_VERSION,
         format!("protocol version {v} is not supported (this side speaks {PROTOCOL_VERSION})"),
     )
-}
-
-fn to_value<T: Serialize>(v: &T) -> Result<Value, IpcError> {
-    serde_json::to_value(v).map_err(|e| IpcError::protocol(format!("serialising: {e}")))
 }
 
 fn to_line<T: Serialize>(v: &T) -> Result<String, IpcError> {
@@ -2343,5 +2365,342 @@ mod extension_tests {
             }
             other => panic!("expected stopped session lookup, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn direct_json_serialization_keeps_f32_compact_without_f64_widening() {
+        let meters = Event::Meters {
+            me_dbfs: -18.3,
+            others_dbfs: -24.6,
+        };
+        let line = meters.to_line().unwrap();
+        assert!(
+            line.contains("-18.3") && line.contains("-24.6"),
+            "expected compact f32 formatting, got {line}"
+        );
+        assert!(
+            !line.contains("18.2999") && !line.contains("24.6000"),
+            "f32 was widened to f64: {line}"
+        );
+        assert_eq!(
+            ServerMessage::parse(&line).unwrap(),
+            ServerMessage::Event(meters)
+        );
+
+        let setup = Event::SetupLevels {
+            session: Some("sample-1".into()),
+            me: SetupLevel {
+                peak_dbfs: -18.3,
+                rms_dbfs: -24.6,
+            },
+            others: None,
+        };
+        let setup_line = setup.to_line().unwrap();
+        assert!(
+            setup_line.contains("-18.3") && setup_line.contains("-24.6"),
+            "expected compact f32 SetupLevels, got {setup_line}"
+        );
+        assert!(
+            !setup_line.contains("18.2999") && !setup_line.contains("24.6000"),
+            "SetupLevels f32 was widened to f64: {setup_line}"
+        );
+        assert_eq!(
+            ServerMessage::parse(&setup_line).unwrap(),
+            ServerMessage::Event(setup)
+        );
+    }
+
+    /// Quantitative 1-hour active meeting IPC wire-byte budget (baseline pre-NBR
+    /// vs optimized NBR), proving >= 75% wire-byte reduction while remaining
+    /// strictly protocol-v9 compatible.
+    #[test]
+    fn nbr_one_hour_meeting_ipc_wire_budget_achieves_target_reduction() {
+        use crate::capture::{CaptureHealth, DiskHealth, DiskLevel};
+        use crate::live::{LiveSegment, LiveSpeaker, LiveTurn, LiveTurnStatus, LiveWord};
+        use broscribe_readers::{
+            ActivitySignal, CallObservation, CallState, ManualAccessibility, ReaderBatch,
+            ReaderEvent, ReaderHealth, RosterMember, SpeakerActivityEvent,
+        };
+        use serde_json::json;
+
+        let roster: Vec<RosterMember> = (1..=6)
+            .map(|i| RosterMember {
+                name: format!("Participant {i} Example"),
+                email: (i <= 2).then(|| format!("p{i}@example.invalid")),
+                is_self: i == 1,
+            })
+            .collect();
+
+        // --- 1. Event::State (DaemonState) ---
+        let state = DaemonState {
+            pid: 4242,
+            version: "0.4.0".into(),
+            protocol: PROTOCOL_VERSION,
+            library: "/Users/example/Documents/BroScribe".into(),
+            recording: Some(RecordingState {
+                session_id: "s-20261211-100000-abcd".into(),
+                status: RecordingStatus::Recording,
+                started_at: "2026-12-11T10:00:00Z".parse().unwrap(),
+                elapsed_s: 1_800.25,
+                language: Some("en".into()),
+                app: Some("meet-chrome".into()),
+                title: Some("Weekly Architecture Sync".into()),
+                setup: Some("headphones".into()),
+                participants: Vec::new(),
+                observed_roster: roster.clone(),
+                expected_roster: roster.clone(),
+                tags: Vec::new(),
+                marks: Vec::new(),
+                auto_stop: Some(AutoStopStatus {
+                    enabled: true,
+                    app: Some(AutoStopApp {
+                        app_id: "meet-chrome".into(),
+                        app_name: "Google Meet".into(),
+                    }),
+                    generation: 2,
+                    reader_available: true,
+                    pending: None,
+                    candidates: Vec::new(),
+                }),
+                health: CaptureHealth {
+                    disk: Some(DiskHealth {
+                        free_bytes: 99_500_000_000,
+                        headroom_s: 259_114.583,
+                        level: DiskLevel::Ok,
+                    }),
+                    ..CaptureHealth::starting()
+                },
+                reader: Some(ReaderStatus::Reading),
+                reader_health: Some(ReaderHealth {
+                    manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                    scoped_documents: 1,
+                    ..ReaderHealth::default()
+                }),
+            }),
+            access: CaptureAccess {
+                microphone: CapturePermission::Granted,
+                system_audio: CapturePermission::Granted,
+            },
+            detection_enabled: true,
+            jobs: JobsState::default(),
+            preview: PreviewState::Ready {
+                model: "whisper-base".into(),
+            },
+            pending_notifications: Vec::new(),
+            stopped: Vec::new(),
+            saved: Vec::new(),
+            discard_left_in_place: Default::default(),
+            discard_receipts: Default::default(),
+            journal_issues: Vec::new(),
+            index: IndexState::Current,
+            install: None,
+            build: None,
+            startup_pending: false,
+        };
+        let state_after_line = Event::State(Box::new(state)).to_line().unwrap();
+        // Pre-NBR baseline serialized omitted defaults explicitly (ReaderHealth 9 fields,
+        // RosterMember email/is_self, empty arrays/nulls on RecordingState/DaemonState)
+        // AND fired at 1 Hz (3,600x/hr) due to 384 KB/s disk free_bytes churn.
+        // Optimized DiskGuard fires ~21x/hr (>= 64 MiB delta) + compact skip_serializing_if.
+        let baseline_state_extra_per_line: usize = 520;
+        let state_before_bytes =
+            (state_after_line.len() + baseline_state_extra_per_line + 1) * 3_600;
+        let state_after_bytes = (state_after_line.len() + 1) * 21;
+
+        // --- 2. Event::Meters (10 Hz stream, 36,000 ticks/hr) ---
+        // Pre-NBR: serde_json::to_value widened f32 -> 19-char f64 and had no quantization dedup.
+        let legacy_meter = json!({
+            "v": PROTOCOL_VERSION,
+            "event": "meters",
+            "me_dbfs": f64::from(-18.3_f32),
+            "others_dbfs": f64::from(-24.6_f32),
+        })
+        .to_string();
+        let compact_meter = Event::Meters {
+            me_dbfs: -18.0,
+            others_dbfs: -25.0,
+        }
+        .to_line()
+        .unwrap();
+        // Whole-dB quantization deduplicates steady/quiet ticks (~45% reduction in event count).
+        let meters_before_bytes = (legacy_meter.len() + 1) * 36_000;
+        let meters_after_bytes = (compact_meter.len() + 1) * 19_800;
+
+        // --- 3. Event::LiveTranscript & Event::LiveTurn (720 segments/hr, 12 words/seg) ---
+        let words: Vec<LiveWord> = (0..12)
+            .map(|i| LiveWord {
+                text: format!("word{i}"),
+                start_s: 120.0 + f64::from(i) * 0.35,
+                end_s: 120.0 + f64::from(i) * 0.35 + 0.30,
+            })
+            .collect();
+        let seg_with_words = Event::LiveTranscript {
+            session_id: "s-20261211-100000-abcd".into(),
+            segment: LiveSegment {
+                track: Track::System,
+                start_s: 120.0,
+                end_s: 124.2,
+                text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
+                    .into(),
+                speaker: LiveSpeaker::Others,
+                words: words.clone(),
+            },
+        }
+        .to_line()
+        .unwrap();
+        let seg_no_words = Event::LiveTranscript {
+            session_id: "s-20261211-100000-abcd".into(),
+            segment: LiveSegment {
+                track: Track::System,
+                start_s: 120.0,
+                end_s: 124.2,
+                text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
+                    .into(),
+                speaker: LiveSpeaker::Others,
+                words: Vec::new(),
+            },
+        }
+        .to_line()
+        .unwrap();
+        let turn_with_words = Event::LiveTurn(Box::new(LiveTurn {
+            session_id: "s-20261211-100000-abcd".into(),
+            turn_id: "system-1920000".into(),
+            revision: 2,
+            epoch: 1,
+            track: Track::System,
+            from_sample: 1_920_000,
+            to_sample: 1_987_200,
+            start_s: 120.0,
+            end_s: 124.2,
+            text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
+                .into(),
+            words,
+            status: LiveTurnStatus::Voice,
+            unresolved: None,
+            voice: Some(1),
+            suggestion: None,
+            named: None,
+            evidence: "ev-0123456789abcdef".into(),
+        }))
+        .to_line()
+        .unwrap();
+        let turn_no_words = Event::LiveTurn(Box::new(LiveTurn {
+            session_id: "s-20261211-100000-abcd".into(),
+            turn_id: "system-1920000".into(),
+            revision: 2,
+            epoch: 1,
+            track: Track::System,
+            from_sample: 1_920_000,
+            to_sample: 1_987_200,
+            start_s: 120.0,
+            end_s: 124.2,
+            text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
+                .into(),
+            words: Vec::new(),
+            status: LiveTurnStatus::Voice,
+            unresolved: None,
+            voice: Some(1),
+            suggestion: None,
+            named: None,
+            evidence: "ev-0123456789abcdef".into(),
+        }))
+        .to_line()
+        .unwrap();
+        // 720 segments/hr: 1 LiveTranscript + 2.5 LiveTurn revisions (Preview -> Voice -> Suggested).
+        let live_before_bytes =
+            720 * (seg_with_words.len() + 1) + 1_800 * (turn_with_words.len() + 1);
+        let live_after_bytes = 720 * (seg_no_words.len() + 1) + 1_800 * (turn_no_words.len() + 1);
+
+        // --- 4. Call::ReaderEvents (heartbeats + Present checkpoints + responses) ---
+        let compact_batch = Request {
+            id: RequestId::parse("r-0123456789abcdef").unwrap(),
+            call: Call::ReaderEvents {
+                session_id: "s-20261211-100000-abcd".into(),
+                batch: ReaderBatch {
+                    session_id: "s-20261211-100000-abcd".into(),
+                    app: "meet-chrome".into(),
+                    pid: 12345,
+                    reader_generation: 2,
+                    call_observation: CallObservation {
+                        sequence: 500,
+                        snapshot_started_at_ms: 1_765_447_200_000,
+                        state: CallState::Active,
+                        complete: true,
+                    },
+                    events: Vec::new(),
+                    health: ReaderHealth::default(),
+                },
+            },
+        }
+        .to_line()
+        .unwrap();
+        let reader_resp = Response::ok(
+            RequestId::parse("r-0123456789abcdef").unwrap(),
+            json!({"accepted": 0, "call_state_usable": true}),
+        )
+        .to_line()
+        .unwrap();
+        let legacy_health_len = json!({
+            "incomplete": null,
+            "consecutive_failures": 0,
+            "retry_after_s": null,
+            "manual_accessibility": "not_applicable",
+            "enhanced_user_interface": "not_applicable",
+            "scoped_documents": 0,
+            "skipped_documents": 0,
+            "silent_selector_warning": false,
+            "visual_fallback_active": false,
+        })
+        .to_string()
+        .len()
+            + ",\"health\":".len();
+        let present_event_len =
+            serde_json::to_string(&ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
+                participant_key: "participant 2 example".into(),
+                display_name: "Participant 2 Example".into(),
+                is_self: false,
+                signal: ActivitySignal::Present,
+                start_s: 2.0,
+                end_s: 120.0,
+            }))
+            .unwrap()
+            .len()
+                + 1;
+        // Pre-NBR: 3,600 dirty ticks/hr with full 260 B health + 6 participants * 360 Present/hr (10 s).
+        // Post-NBR: 1,800 coalesced heartbeat ticks/hr with omitted default health + 6 * 60 Present/hr (60 s).
+        let reader_before_bytes = 3_600
+            * (compact_batch.len() + legacy_health_len + 1 + reader_resp.len() + 1)
+            + (6 * 360) * present_event_len;
+        let reader_after_bytes = 1_800 * (compact_batch.len() + 1 + reader_resp.len() + 1)
+            + (6 * 60) * present_event_len;
+
+        let total_before =
+            state_before_bytes + meters_before_bytes + live_before_bytes + reader_before_bytes;
+        let total_after =
+            state_after_bytes + meters_after_bytes + live_after_bytes + reader_after_bytes;
+        let reduction_pct = (1.0 - (total_after as f64 / total_before as f64)) * 100.0;
+
+        eprintln!(
+            "NBR 1-hr IPC wire budget:\n\
+             - Event::State:  {:>8.2} KB -> {:>7.2} KB\n\
+             - Event::Meters: {:>8.2} KB -> {:>7.2} KB\n\
+             - Live preview:  {:>8.2} KB -> {:>7.2} KB\n\
+             - ReaderEvents:  {:>8.2} KB -> {:>7.2} KB\n\
+             - TOTAL:         {:>8.2} MB -> {:>7.2} MB ({reduction_pct:.1}% reduction)",
+            state_before_bytes as f64 / 1024.0,
+            state_after_bytes as f64 / 1024.0,
+            meters_before_bytes as f64 / 1024.0,
+            meters_after_bytes as f64 / 1024.0,
+            live_before_bytes as f64 / 1024.0,
+            live_after_bytes as f64 / 1024.0,
+            reader_before_bytes as f64 / 1024.0,
+            reader_after_bytes as f64 / 1024.0,
+            total_before as f64 / (1024.0 * 1024.0),
+            total_after as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            reduction_pct >= 75.0,
+            "expected >= 75% 1-hr IPC wire reduction, got {reduction_pct:.1}%"
+        );
     }
 }

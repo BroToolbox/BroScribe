@@ -1502,3 +1502,80 @@ fn record_live_worker_windows_drive_board_turns() {
         1
     );
 }
+
+#[test]
+fn wire_turns_and_snapshots_omit_words_while_board_retains_them_for_alignment() {
+    let names = |_: &str| None;
+    let mut board = PreviewBoard::new("s-wire", LiveIdentitySettings::default());
+
+    // Segment with word timestamps spanning two different diarized speakers:
+    // word-level alignment must still classify it as Mixed while every wire
+    // copy omits `words`.
+    let segment = seg(0.0, 2.0, &[(0.0, 0.9), (1.1, 2.0)]);
+    assert_eq!(segment.words.len(), 2);
+    let ingested = board.ingest_segment(&segment, &names);
+    assert!(ingested.words.is_empty(), "wire LiveTurn must omit words");
+    assert_eq!(
+        board.turn(&ingested.turn_id).unwrap().words.len(),
+        2,
+        "PreviewBoard must retain words internally for alignment"
+    );
+
+    let window = SpeakerWindow {
+        epoch: 1,
+        track: Track::System,
+        from_sample: 0,
+        to_sample: sample(2.0),
+        spans: vec![
+            SpeakerSpan {
+                from_sample: 0,
+                to_sample: sample(1.0),
+                voice: 1,
+                overlap: false,
+                from: None,
+                to: None,
+            },
+            SpeakerSpan {
+                from_sample: sample(1.0),
+                to_sample: sample(2.0),
+                voice: 2,
+                overlap: false,
+                from: None,
+                to: None,
+            },
+        ],
+        voices: vec![],
+        evidence: "e1".into(),
+        elapsed_ms: 10,
+        behind: false,
+    };
+    let changed = board.ingest_window(&window, &names);
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].status, LiveTurnStatus::Unresolved);
+    assert_eq!(changed[0].unresolved, Some(UnresolvedReason::Mixed));
+    assert!(changed[0].words.is_empty());
+
+    let snapshot = board.snapshot();
+    assert_eq!(snapshot.turns.len(), 1);
+    assert!(snapshot.turns[0].words.is_empty());
+    let snap_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!snap_json.contains("\"words\""));
+
+    // LivePreview bus publication omits words on the serialized JSON wire line.
+    let bus = EventBus::new(16);
+    let sub = bus.subscribe();
+    let preview = LivePreview::new(
+        "s-wire".into(),
+        std::path::PathBuf::from("/synthetic/journal"),
+        LiveIdentitySettings::default(),
+        bus,
+    );
+    preview.on_segment(&segment);
+    let event = sub.try_next().expect("LiveTurn published");
+    let line = event.to_line().unwrap();
+    assert!(!line.contains("\"words\""), "wire event had words: {line}");
+    let Event::LiveTurn(turn) = event else {
+        panic!("expected LiveTurn, got {event:?}");
+    };
+    assert!(turn.words.is_empty());
+}

@@ -81,6 +81,30 @@ pub struct PreviewBoard {
     identity: LiveIdentityState,
 }
 
+/// Wire projection of a stored [`LiveTurn`]: omits `words`, which remain
+/// internally on [`PreviewBoard`] for word-level diarization alignment.
+fn wire_turn(turn: &LiveTurn) -> LiveTurn {
+    LiveTurn {
+        session_id: turn.session_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        revision: turn.revision,
+        epoch: turn.epoch,
+        track: turn.track,
+        from_sample: turn.from_sample,
+        to_sample: turn.to_sample,
+        start_s: turn.start_s,
+        end_s: turn.end_s,
+        text: turn.text.clone(),
+        words: Vec::new(),
+        status: turn.status,
+        unresolved: turn.unresolved,
+        voice: turn.voice,
+        suggestion: turn.suggestion.clone(),
+        named: turn.named.clone(),
+        evidence: turn.evidence.clone(),
+    }
+}
+
 fn word_units(from: u64, to: u64, words: &[LiveWord]) -> Vec<(u64, u64)> {
     let units: Vec<(u64, u64)> = words
         .iter()
@@ -163,7 +187,7 @@ impl PreviewBoard {
             track_pauses: Vec::new(),
             identity: self.identity.clone(),
             evidence: self.evidence.clone(),
-            turns: self.turns.iter().cloned().collect(),
+            turns: self.turns.iter().map(wire_turn).collect(),
         }
     }
 
@@ -206,7 +230,7 @@ impl PreviewBoard {
         if self.turns[last].revision == 0 {
             self.turns[last].revision = 1;
         }
-        self.turns[last].clone()
+        wire_turn(&self.turns[last])
     }
 
     /// Applies an analysed window; returns the turns whose view changed.
@@ -335,7 +359,7 @@ impl PreviewBoard {
         if self.turns[idx].revision == before {
             self.turns[idx].revision += 1;
         }
-        Some(self.turns[idx].clone())
+        Some(wire_turn(&self.turns[idx]))
     }
 
     fn horizon(&self, track: Track) -> u64 {
@@ -413,7 +437,7 @@ impl PreviewBoard {
         }
         let revision = turn.revision + 1;
         self.turns[idx] = LiveTurn { revision, ..next };
-        Some(self.turns[idx].clone())
+        Some(wire_turn(&self.turns[idx]))
     }
 
     /// Who the turn's words fall on, from the retained spans.

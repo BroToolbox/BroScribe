@@ -53,6 +53,16 @@ const ESTIMATED_RATE: u32 = 48_000;
 /// At most one changed-health notice per interval, unless a track's state
 /// or the disk level changed.
 const HEALTH_EVERY: Duration = Duration::from_secs(1);
+/// Minimum free-space delta before announcing a disk-health update while
+/// disk space is [`DiskLevel::Ok`] (64 MiB — roughly once every ~3 minutes
+/// of dual-track 48 kHz journaling).
+const DISK_OK_NOTIFY_DELTA_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum free-space delta before announcing a disk-health update while
+/// disk space is below [`DiskLevel::Ok`] (warning/low).
+const DISK_WARN_NOTIFY_DELTA_BYTES: u64 = 1024 * 1024;
+/// Minimum headroom delta (seconds) before announcing a disk-health update
+/// while disk space is below [`DiskLevel::Ok`].
+const DISK_WARN_NOTIFY_DELTA_HEADROOM_S: f64 = 5.0;
 
 /// Timings used by [`Recorder`] sessions. Production callers use
 /// [`SessionTimings::default`]; tests may supply shorter intervals.
@@ -618,6 +628,40 @@ impl HealthNotice {
     }
 }
 
+/// Decides whether a new disk measurement merits emitting
+/// [`CaptureNotice::HealthChanged`] (returning `Some(urgent)`) relative to the
+/// last announced `(DiskHealth, [u32; 2])` snapshot.
+///
+/// Continuous 384 KB/s journaling changes exact `free_bytes` every second;
+/// while disk health is [`DiskLevel::Ok`] and device rates are unchanged, only
+/// notify once free space has moved by at least [`DISK_OK_NOTIFY_DELTA_BYTES`]
+/// so `broscribed` does not broadcast full `Event::State` snapshots at 1 Hz.
+/// Level transitions, device rate changes, and low-disk deltas still notify
+/// promptly.
+pub(crate) fn should_notify_disk_change(
+    announced: Option<(DiskHealth, [u32; 2])>,
+    measured: DiskHealth,
+    rates: [u32; 2],
+) -> Option<bool> {
+    let Some((prev, prev_rates)) = announced else {
+        return Some(true);
+    };
+    if prev.level != measured.level {
+        return Some(true);
+    }
+    if prev_rates != rates {
+        return Some(false);
+    }
+    if measured.level != DiskLevel::Ok {
+        let bytes_moved =
+            measured.free_bytes.abs_diff(prev.free_bytes) >= DISK_WARN_NOTIFY_DELTA_BYTES;
+        let headroom_moved = prev.headroom_s.is_finite() != measured.headroom_s.is_finite()
+            || (measured.headroom_s - prev.headroom_s).abs() >= DISK_WARN_NOTIFY_DELTA_HEADROOM_S;
+        return (bytes_moved || headroom_moved).then_some(false);
+    }
+    (measured.free_bytes.abs_diff(prev.free_bytes) >= DISK_OK_NOTIFY_DELTA_BYTES).then_some(false)
+}
+
 /// Restart delay after `failures` consecutive failures.
 fn backoff(failures: u32, first_retry: Duration) -> Duration {
     match failures {
@@ -975,6 +1019,7 @@ impl Job {
         }
         let mut emitted = [None; 2];
         let mut disk_checked = Instant::now();
+        let mut last_announced_disk: Option<(DiskHealth, [u32; 2])> = None;
         let mut disk_warned = false;
         let mut meters_at = Instant::now();
         let mut levels = [0.0f32; 2];
@@ -1073,11 +1118,12 @@ impl Job {
                             headroom_s: disk.headroom_s,
                             level: disk.level,
                         };
-                        let previous = lock(&health).disk.replace(measured);
-                        if previous != Some(measured) {
-                            tracks
-                                .health_notice
-                                .changed(previous.map(|d| d.level) != Some(disk.level));
+                        lock(&health).disk = Some(measured);
+                        if let Some(urgent) =
+                            should_notify_disk_change(last_announced_disk, measured, rates)
+                        {
+                            last_announced_disk = Some((measured, rates));
+                            tracks.health_notice.changed(urgent);
                         }
                         match disk.level {
                             DiskLevel::Low => stopped_reason = Some("disk_low".into()),
@@ -2591,6 +2637,85 @@ mod tests {
         assert!(
             lock(&system.sink).is_none() && lock(&mic.sink).is_none(),
             "no capture outlives the session, including the restart that opened late"
+        );
+    }
+
+    #[test]
+    fn disk_health_notice_throttles_ok_deltas_while_preserving_transitions_and_low_disk() {
+        let guard = DiskGuard::default();
+        let rates = [48_000, 48_000];
+        let bps = journal_bytes_per_second(&rates);
+        assert_eq!(bps, 384_000);
+        let measure = |free: u64, rates: [u32; 2]| {
+            let status = guard.check(free, journal_bytes_per_second(&rates));
+            DiskHealth {
+                free_bytes: status.free_bytes,
+                headroom_s: status.headroom_s,
+                level: status.level,
+            }
+        };
+
+        // 1 hour of continuous 384 KB/s recording while disk stays Ok:
+        // fires once on initial measurement + once every >= 64 MiB (~21x/hr, not 3600x/hr).
+        let mut announced = None;
+        let mut notices = 0usize;
+        let start_free = 100 * GIB;
+        for sec in 0..3_600u64 {
+            let measured = measure(start_free - sec * bps, rates);
+            if let Some(urgent) = should_notify_disk_change(announced, measured, rates) {
+                if sec == 0 {
+                    assert!(urgent, "initial disk measurement is urgent");
+                } else {
+                    assert!(!urgent, "steady Ok delta is non-urgent");
+                }
+                announced = Some((measured, rates));
+                notices += 1;
+            }
+        }
+        assert!(
+            (18..=25).contains(&notices),
+            "expected ~21 Ok disk notices over 1 hour of 384 KB/s capture, got {notices}"
+        );
+
+        // Device rate change notifies even if free_bytes barely moved.
+        let new_rates = [16_000, 16_000];
+        let rate_changed = measure(announced.unwrap().0.free_bytes, new_rates);
+        assert_eq!(
+            should_notify_disk_change(announced, rate_changed, new_rates),
+            Some(false)
+        );
+        announced = Some((rate_changed, new_rates));
+
+        // Level transition Ok -> Warning fires urgently.
+        let warn_1 = measure(900 << 20, rates);
+        assert_eq!(warn_1.level, DiskLevel::Warning);
+        assert_eq!(
+            should_notify_disk_change(announced, warn_1, rates),
+            Some(true)
+        );
+        announced = Some((warn_1, rates));
+
+        // Sub-1 MiB / sub-5 s drop while Warning does not spam.
+        let warn_tiny = measure((900 << 20) - 384_000, rates);
+        assert_eq!(should_notify_disk_change(announced, warn_tiny, rates), None);
+
+        // >= 1 MiB drop while Warning notifies promptly.
+        let warn_2 = measure((900 << 20) - 2 * (1 << 20), rates);
+        assert_eq!(
+            should_notify_disk_change(announced, warn_2, rates),
+            Some(false)
+        );
+        announced = Some((warn_2, rates));
+
+        // Level transition Warning -> Low and Warning -> Ok both fire urgently.
+        let low = measure(400 << 20, rates);
+        assert_eq!(low.level, DiskLevel::Low);
+        assert_eq!(should_notify_disk_change(announced, low, rates), Some(true));
+        let back_ok = measure(100 * GIB, rates);
+        assert_eq!(back_ok.level, DiskLevel::Ok);
+        assert_eq!(
+            should_notify_disk_change(announced, back_ok, rates),
+            Some(true)
         );
     }
 }
