@@ -1660,9 +1660,11 @@ jobs:
 
           live_envelope_matches() {
             local expected="$1"
-            if lookup_nightly_release "$existing_json" "$existing_err"; then
+            local probe_json="$RUNNER_TEMP/probe-existing-nightly.json"
+            local probe_err="$RUNNER_TEMP/probe-existing-nightly.err"
+            if lookup_nightly_release "$probe_json" "$probe_err"; then
               local live_digest
-              live_digest="$(python3 -c 'import json, sys; assets = json.load(open(sys.argv[1]))["assets"]; print(next((a.get("digest") or "" for a in assets if a["name"] == "broscribe-update.json"), ""))' "$existing_json")"
+              live_digest="$(python3 -c 'import json, sys; assets = json.load(open(sys.argv[1]))["assets"]; print(next((a.get("digest") or "" for a in assets if a["name"] == "broscribe-update.json"), ""))' "$probe_json")"
               if [[ -n "$live_digest" ]]; then
                 [[ "$live_digest" == "$expected" ]]
                 return $?
