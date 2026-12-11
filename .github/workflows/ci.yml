@@ -7,10 +7,12 @@
 #   Third-party actions stay forbidden. Checkout stays a plain `git fetch` of the
 #   exact commit so its GIT_CONFIG_* authorization header is confined to that
 #   step (never argv or git config) and is masked.
-# - Cargo caches (registry, git, target) are restored on every run via
-#   actions/cache/restore, and saved via actions/cache/save ONLY on pushes to
-#   main (PRs are restore-only so untrusted PRs cannot poison caches or churn
-#   the 10 GiB repository cache quota).
+# - Cargo caches are split into one cross-OS shared registry cache
+#   (`cargo-registry-v2-*`, index + crate archives populated once by
+#   supply-chain on main pushes) and per-job pruned target caches (`cargo-v2-*`),
+#   restored via actions/cache/restore and saved via actions/cache/save ONLY on
+#   pushes to main (PRs are restore-only so untrusted PRs cannot poison caches
+#   or churn the 10 GiB repository cache quota).
 # - Rust is the pinned toolchain from rust-toolchain.toml (1.100.0, which enforces
 #   `registry.global-min-publish-age`); every Cargo command uses --locked.
 # - Native sherpa-onnx archives come only from third_party/sherpa-onnx/fetch.sh,
@@ -121,6 +123,48 @@ jobs:
           python3 --version
           python3 scripts/check-publish-age.py Cargo.lock
 
+      - name: Check shared Cargo registry cache (main push only)
+        id: registry-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          lookup-only: true
+          enableCrossOsArchive: true
+
+      - name: Populate shared Cargo registry cache (main push only)
+        id: populate-registry-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          reg_home="$RUNNER_TEMP/cargo-registry-home"
+          rm -rf "$reg_home" .ci-cargo-registry
+          mkdir -p "$reg_home"
+          for attempt in 1 2 3; do
+            if CARGO_HOME="$reg_home" cargo fetch --locked; then
+              break
+            fi
+            [[ "$attempt" -lt 3 ]] || exit 1
+            sleep $((attempt * 5))
+          done
+          python3 scripts/ci-cache.py stage-registry "$reg_home" .ci-cargo-registry
+          rm -rf "$reg_home"
+
+      - name: Save shared Cargo registry cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.registry-cache.outputs.cache-hit != 'true' && steps.populate-registry-cache.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@v6
+        with:
+          path: .ci-cargo-registry
+          key: ${{ steps.registry-cache.outputs.cache-primary-key }}
+          enableCrossOsArchive: true
+
   macos:
     name: macOS arm64 (clippy, tests)
     needs: supply-chain
@@ -186,18 +230,27 @@ jobs:
       - name: Fetch and verify sherpa-onnx (osx-arm64)
         run: third_party/sherpa-onnx/fetch.sh --target osx-arm64
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry
+
       - name: Restore Cargo cache
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            target
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          path: target
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-macos-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
 
       - name: Normalize vendored gpui-pre mtimes for cache hits
         env:
@@ -248,11 +301,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            target
+          path: target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   linux:
@@ -306,18 +355,27 @@ jobs:
           [[ "$(uname -m)" == "$EXPECTED_MACHINE" ]] || { echo "expected $EXPECTED_MACHINE, got $(uname -m)" >&2; exit 1; }
           docker version --format '{{.Server.Version}}'
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Unpack shared Cargo registry cache
+        run: python3 scripts/ci-cache.py unpack-registry .ci-cargo-registry "$RUNNER_TEMP/linux-cargo-cache/registry"
+
       - name: Restore Cargo cache
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
-          path: |
-            ${{ runner.temp }}/linux-cargo-cache/registry/index
-            ${{ runner.temp }}/linux-cargo-cache/registry/cache
-            ${{ runner.temp }}/linux-cargo-cache/git
-            ${{ runner.temp }}/linux-cargo-cache/target
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          path: ${{ runner.temp }}/linux-cargo-cache/target
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**', 'scripts/docker-linux-test.sh') }}-
 
       - name: Normalize vendored gpui-pre mtimes for cache hits
         env:
@@ -338,7 +396,6 @@ jobs:
           BROSCRIBE_SCALE_MEETINGS: ${{ github.event_name != 'pull_request' && '500' || '100' }}
           LINUX_BASELINE: ${{ matrix.args }}
           BROSCRIBE_LINUX_CARGO_REGISTRY_DIR: ${{ runner.temp }}/linux-cargo-cache/registry
-          BROSCRIBE_LINUX_CARGO_GIT_DIR: ${{ runner.temp }}/linux-cargo-cache/git
           BROSCRIBE_LINUX_TARGET_DIR: ${{ runner.temp }}/linux-cargo-cache/target
         run: |
           set -euo pipefail
@@ -355,11 +412,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ${{ runner.temp }}/linux-cargo-cache/registry/index
-            ${{ runner.temp }}/linux-cargo-cache/registry/cache
-            ${{ runner.temp }}/linux-cargo-cache/git
-            ${{ runner.temp }}/linux-cargo-cache/target
+          path: ${{ runner.temp }}/linux-cargo-cache/target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Primary Windows lane (runs on PRs, pushes to main, and manual dispatches):
@@ -486,18 +539,27 @@ jobs:
       - name: Fetch and verify sherpa-onnx (win-x64)
         run: third_party/sherpa-onnx/fetch.sh --target win-x64
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Unpack shared Cargo registry cache
+        run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry
+
       - name: Restore Cargo cache
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            ${{ runner.temp }}/bs
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          path: ${{ runner.temp }}/bs
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-clippy-and-tests-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
 
       - name: Normalize vendored gpui-pre mtimes for cache hits
         env:
@@ -560,11 +622,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            ${{ runner.temp }}/bs
+          path: ${{ runner.temp }}/bs
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Windows release build runs on pushes to main and manual dispatches (plus
@@ -683,18 +741,27 @@ jobs:
       - name: Fetch and verify sherpa-onnx (win-x64)
         run: third_party/sherpa-onnx/fetch.sh --target win-x64
 
+      - name: Restore shared Cargo registry cache
+        id: registry-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ci-cargo-registry
+          key: cargo-registry-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-v2-
+          enableCrossOsArchive: true
+
+      - name: Unpack shared Cargo registry cache
+        run: python scripts/ci-cache.py unpack-registry .ci-cargo-registry
+
       - name: Restore Cargo cache
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            ${{ runner.temp }}/bs
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
+          path: ${{ runner.temp }}/bs
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml') }}
           restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-windows-release-${{ hashFiles('rust-toolchain.toml', 'third_party/sherpa-onnx/SHA256SUMS', 'third_party/gpui-pre*/**') }}-
 
       - name: Normalize vendored gpui-pre mtimes for cache hits
         env:
@@ -735,11 +802,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git
-            ${{ runner.temp }}/bs
+          path: ${{ runner.temp }}/bs
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   merge-gate:
