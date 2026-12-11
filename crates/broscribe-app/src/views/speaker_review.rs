@@ -20,8 +20,11 @@ use std::time::Duration;
 
 use crate::ui::format::{format_clock, spoken_position};
 use crate::ui::kit::Button;
+use broscribe_core::index::Index;
 use broscribe_core::ops::{self, DismissOutcome, SampleClip, SpeakerFence};
-use broscribe_core::{Library, MeetingId, Result, SpeakerId};
+use broscribe_core::schema::Meeting;
+use broscribe_core::{Library, MeetingId, Result, SpeakerId, WriteTx};
+use chrono::{DateTime, FixedOffset};
 use gpui::base::TestTextExt as _;
 use gpui::component::button::ButtonVariants as _;
 use gpui::component::{ActiveTheme as _, Disableable as _, Sizable as _};
@@ -468,7 +471,108 @@ impl SampleControls<'_> {
     }
 }
 
+// ---- known-voice comparison ----
+
+/// "Play {name}'s voice" / "Stop" button for comparing a person's known voice.
+pub fn reference_voice_button<V: 'static>(
+    id: impl Into<ElementId>,
+    key: &str,
+    name: &str,
+    variant: kit::ActionVariant,
+    playback: &SamplePlayback,
+    cx: &Context<V>,
+    on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> Button {
+    let active = playback.is_playing(key) || playback.is_pending(key);
+    let label = format!("Play {name}'s voice");
+    kit::design_button(
+        id,
+        if active {
+            "Stop".to_owned()
+        } else {
+            label.clone()
+        },
+        kit::ActionStyle {
+            size: kit::ActionSize::Small,
+            variant,
+            ..Default::default()
+        },
+        cx,
+        on_click,
+    )
+    .accessibility_label(if active {
+        format!("Stop {name}'s voice")
+    } else {
+        format!("{label}, a saved sample of their known voice")
+    })
+}
+
+/// Pending or failed playback status line for `key`, if any.
+pub fn playback_status_line(
+    id: impl Into<ElementId>,
+    key: &str,
+    playback: &SamplePlayback,
+    cx: &gpui::App,
+) -> Option<Stateful<Div>> {
+    let status = playback.status_of(key)?;
+    let kind = if playback.is_pending(key) {
+        StatusKind::Pending
+    } else {
+        StatusKind::Failed
+    };
+    Some(kit::status_line(id, kind, status.to_owned(), cx))
+}
+
 // ---- "Can't tell" ----
+
+/// Saved per-member dismissal timestamps of a shown speaker group.
+pub type DismissalTimes = Vec<(SpeakerId, Option<DateTime<FixedOffset>>)>;
+
+/// Snapshots each member's dismissal timestamp for the group shown as `speaker`.
+pub fn group_dismissal_times(meeting: &Meeting, speaker: SpeakerId) -> DismissalTimes {
+    let shown = ops::effective_speaker(meeting, speaker);
+    meeting
+        .speakers
+        .iter()
+        .filter(|member| ops::effective_speaker(meeting, member.id) == shown)
+        .map(|member| (member.id, member.review_dismissed_at))
+        .collect()
+}
+
+/// A fenced dismissal write applied by [`apply_review_dismissal`].
+pub enum ReviewDismissal<'a> {
+    Dismiss,
+    Restore,
+    Replay(&'a [(SpeakerId, Option<DateTime<FixedOffset>>)]),
+}
+
+/// Applies a dismissal change inside an open library write transaction,
+/// checking the speaker fence and optional speaker revision first.
+/// Returns the meeting loaded before the write and the dismissal outcome.
+pub fn apply_review_dismissal(
+    tx: &mut WriteTx<'_>,
+    index: &mut Index,
+    meeting_id: &MeetingId,
+    speaker: SpeakerId,
+    fence: &SpeakerFence,
+    revision: Option<&str>,
+    op: ReviewDismissal<'_>,
+) -> Result<(Meeting, DismissOutcome)> {
+    let before = tx.load_meeting(meeting_id)?;
+    if let Some(revision) = revision {
+        // The fence first: its refusal names a regrouping or reanalysis.
+        ops::check_speaker_fence(&before, fence)?;
+        ops::check_speaker_revision(&before, speaker, revision)?;
+    }
+    let outcome = match op {
+        ReviewDismissal::Dismiss => ops::dismiss_review(tx, index, meeting_id, speaker, fence),
+        ReviewDismissal::Restore => ops::restore_review(tx, index, meeting_id, speaker, fence),
+        ReviewDismissal::Replay(members) => {
+            ops::restore_review_dismissals(tx, index, meeting_id, speaker, fence, members)
+        }
+    }?;
+    Ok((before, outcome))
+}
 
 /// Dismisses `speaker` (any id of its group) from review without naming it
 /// (`dismissed`), or restores it to the queue; refused when the meeting is
@@ -483,17 +587,20 @@ pub fn set_review_dismissed(
     dismissed: bool,
 ) -> Result<DismissOutcome> {
     ops::with_index(lib, |tx, index| {
-        if let Some(revision) = revision {
-            // The fence first: its refusal names a regrouping or reanalysis.
-            let meeting = tx.load_meeting(meeting_id)?;
-            ops::check_speaker_fence(&meeting, fence)?;
-            ops::check_speaker_revision(&meeting, speaker, revision)?;
-        }
-        if dismissed {
-            ops::dismiss_review(tx, index, meeting_id, speaker, fence)
-        } else {
-            ops::restore_review(tx, index, meeting_id, speaker, fence)
-        }
+        apply_review_dismissal(
+            tx,
+            index,
+            meeting_id,
+            speaker,
+            fence,
+            revision,
+            if dismissed {
+                ReviewDismissal::Dismiss
+            } else {
+                ReviewDismissal::Restore
+            },
+        )
+        .map(|(_, outcome)| outcome)
     })
 }
 

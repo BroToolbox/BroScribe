@@ -3,7 +3,9 @@
 use gpui::assets::IconName;
 
 use super::*;
-use crate::views::speaker_review::{SampleButtons, SampleControls};
+use crate::views::speaker_review::{
+    SampleButtons, SampleControls, playback_status_line, reference_voice_button,
+};
 
 impl MeetingView {
     // ---- rendering ----
@@ -21,43 +23,33 @@ impl MeetingView {
         data: &MeetingData,
         person: &PersonId,
         name: &str,
+        origin: ReferenceVoiceOrigin,
         cx: &Context<Self>,
     ) -> Option<kit::Button> {
         data.reference_voices.get(person)?;
         let key = reference_voice_key(person);
-        let active = self.samples.is_playing(&key) || self.samples.is_pending(&key);
-        let label = format!("Play {name}'s voice");
         let target = person.clone();
-        Some(
-            kit::design_button(
-                id,
-                if active {
-                    "Stop".to_owned()
-                } else {
-                    label.clone()
-                },
-                kit::ActionStyle {
-                    size: kit::ActionSize::Small,
-                    variant: kit::ActionVariant::Ghost,
-                    ..Default::default()
-                },
-                cx,
-                move |this, _, cx| this.toggle_reference_voice(&target, cx),
-            )
-            .accessibility_label(if active {
-                format!("Stop {name}'s voice")
-            } else {
-                format!("{label}, a saved sample of their known voice")
-            }),
-        )
+        Some(reference_voice_button(
+            id,
+            &key,
+            name,
+            kit::ActionVariant::Ghost,
+            &self.samples,
+            cx,
+            move |this, _, cx| this.toggle_reference_voice_at(&target, origin, cx),
+        ))
     }
 
     pub(super) fn reference_voice_status<'a>(
         &self,
         id: impl Into<ElementId>,
+        origin: ReferenceVoiceOrigin,
         people: impl IntoIterator<Item = &'a PersonId>,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
+        if self.reference_voice_origin != Some(origin) {
+            return None;
+        }
         let key = self.samples.active()?;
         if !people
             .into_iter()
@@ -74,13 +66,7 @@ impl MeetingView {
         key: &str,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let status = self.samples.status_of(key)?;
-        let kind = if self.samples.is_pending(key) {
-            StatusKind::Pending
-        } else {
-            StatusKind::Failed
-        };
-        Some(kit::status_line(id, kind, status.to_owned(), cx))
+        playback_status_line(id, key, &self.samples, cx)
     }
 
     /// The names given during the recording that were not applied: each
@@ -284,33 +270,53 @@ impl MeetingView {
             }));
             listen.extend(navigation);
         }
-        let line = disputed_voice_line(conflict);
-        let line_key = voice_review_line_key(speaker);
-        if has_audio && let Some((_, span)) = &line {
-            let active = self.samples.is_playing(&line_key) || self.samples.is_pending(&line_key);
-            let time = broscribe_core::render::format_hms(span.start);
-            let (label, accessible) = if active {
-                ("Stop".to_owned(), format!("Stop the line at {time}"))
-            } else {
-                let label = format!("Play the line at {time}");
-                (label.clone(), label)
-            };
-            listen.push(
-                button(
-                    ("voice-review-play-line", id),
-                    label,
-                    true,
-                    cx,
-                    move |this, _, cx| this.toggle_voice_review_line(speaker, cx),
-                )
-                .small()
-                .ghost()
-                .accessibility_label(format!("{accessible}: {voice} from this meeting")),
-            );
+        let names = identity_conflict_names(conflict, &data.people);
+        let play_lines = disputed_voice_play_lines(conflict);
+        if has_audio {
+            let multiple = play_lines.len() > 1;
+            for (ix, (segment_id, person_id, span)) in play_lines.iter().enumerate() {
+                let segment_id = *segment_id;
+                let line_key = voice_review_line_key(speaker, segment_id);
+                let active =
+                    self.samples.is_playing(&line_key) || self.samples.is_pending(&line_key);
+                let time = broscribe_core::render::format_hms(span.start);
+                let (label, accessible) = if active {
+                    ("Stop".to_owned(), format!("Stop the line at {time}"))
+                } else {
+                    let label = format!("Play the line at {time}");
+                    (label.clone(), label)
+                };
+                let button_id: ElementId = if ix == 0 {
+                    ("voice-review-play-line", id).into()
+                } else {
+                    format!("voice-review-play-line-{id}-{ix}").into()
+                };
+                let aria = if multiple {
+                    format!(
+                        "{accessible}: {}, {voice} from this meeting",
+                        names[*person_id]
+                    )
+                } else {
+                    format!("{accessible}: {voice} from this meeting")
+                };
+                listen.push(
+                    button(button_id, label, true, cx, move |this, _, cx| {
+                        this.toggle_voice_review_line(speaker, segment_id, cx)
+                    })
+                    .small()
+                    .ghost()
+                    .accessibility_label(aria),
+                );
+            }
         }
-        let line = line
-            .or_else(|| disputed_voice_lines(conflict).next())
-            .map(|(segment, span)| (segment, span.start))
+        let line = play_lines
+            .first()
+            .map(|(segment_id, _, span)| (*segment_id, span.start))
+            .or_else(|| {
+                disputed_voice_lines(conflict)
+                    .next()
+                    .map(|(segment, span)| (segment, span.start))
+            })
             .or_else(|| {
                 let line = conflict.lines.first()?;
                 Some((line.segment_id, line.start))
@@ -349,7 +355,7 @@ impl MeetingView {
                 .items_center()
                 .children(listen)
         });
-        let names = identity_conflict_names(conflict, &data.people);
+        let origin = ReferenceVoiceOrigin::Card(speaker);
         let (mut compare, mut no_reference) = (Vec::new(), Vec::new());
         for (ix, person) in conflict.people().enumerate() {
             let name = &names[person];
@@ -358,6 +364,7 @@ impl MeetingView {
                 data,
                 person,
                 name,
+                origin,
                 cx,
             ) {
                 Some(play) => compare.push(play),
@@ -395,16 +402,7 @@ impl MeetingView {
                             },
                             cx,
                             move |this, window, cx| {
-                                if let Some(revision) = this.shown_conflict_revision(speaker) {
-                                    this.confirm_speaker(
-                                        speaker,
-                                        PersonChoice::Existing(person.clone()),
-                                        Some(revision),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                this.name_voice_review_speaker(speaker, person.clone(), window, cx);
                             },
                         )
                         .accessibility_label(format!("Name as {name}: name {voice} as {name}")),
@@ -430,7 +428,7 @@ impl MeetingView {
                     "Can't tell",
                     true,
                     cx,
-                    move |this, window, cx| this.set_dismissed(speaker, true, window, cx),
+                    move |this, window, cx| this.dismiss_voice_review(speaker, window, cx),
                 )
                 .small()
                 .ghost()
@@ -440,7 +438,13 @@ impl MeetingView {
             );
         let message = row.identity_conflict.as_deref().expect("conflict message");
         let playback_status = samples.status(("voice-review-play-status", id), &self.samples, cx);
-        let line_status = self.comparison_status(("voice-review-line-status", id), &line_key, cx);
+        let line_status = play_lines.iter().find_map(|(segment_id, _, _)| {
+            self.comparison_status(
+                ("voice-review-line-status", id),
+                &voice_review_line_key(speaker, *segment_id),
+                cx,
+            )
+        });
         let sample_line = samples.line(("voice-review-sample-line", id), &self.sample_cursor, cx);
         div()
             .id(("voice-review-card", id))
@@ -464,15 +468,18 @@ impl MeetingView {
             .children(no_reference)
             .children(self.reference_voice_status(
                 ("voice-review-reference-status", id),
+                origin,
                 conflict.people(),
                 cx,
             ))
             .child(decisions)
-            .children(self.edit_line(
-                &EditTarget::Speaker(speaker),
-                ("voice-review-status", id),
-                cx,
-            ))
+            .when(self.voice_review_owns_status(speaker), |card| {
+                card.children(self.edit_line(
+                    &EditTarget::Speaker(speaker),
+                    ("voice-review-status", id),
+                    cx,
+                ))
+            })
     }
 
     pub(super) fn overview_review(
@@ -600,7 +607,7 @@ impl MeetingView {
                 }))
                 .children(voices)
                 .children(settled_voice.and_then(|speaker| {
-                    self.edit_line(&EditTarget::Speaker(speaker), "settled-voice-review", cx)
+                    self.naming_edit_line(EditTarget::Speaker(speaker), "settled-voice-review", cx)
                 }))
                 .children(
                     self.undo

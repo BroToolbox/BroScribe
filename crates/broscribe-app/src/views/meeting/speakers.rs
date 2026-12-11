@@ -865,6 +865,7 @@ impl MeetingView {
                 },
             )
         });
+        let reference_origin = ReferenceVoiceOrigin::Speaker(speaker);
         let proposal = row
             .proposal
             .as_ref()
@@ -934,6 +935,7 @@ impl MeetingView {
                         data,
                         &proposal.person_id,
                         &proposal.name,
+                        reference_origin,
                         cx,
                     )
                     .map(|button| button.tab_stop(selected)),
@@ -1232,6 +1234,7 @@ impl MeetingView {
                             data,
                             person,
                             &names[person],
+                            reference_origin,
                             cx,
                         )
                         .map(|button| button.tab_stop(selected))
@@ -1246,6 +1249,7 @@ impl MeetingView {
             .children(
                 self.reference_voice_status(
                     ("speaker-reference-status", id),
+                    reference_origin,
                     conflict
                         .into_iter()
                         .flat_map(|conflict| conflict.people())
@@ -1266,32 +1270,34 @@ impl MeetingView {
             })
             .children(samples.status(("speaker-sample-status", id), &self.samples, cx))
             .children(samples.line(("speaker-sample-line", id), &self.sample_cursor, cx))
-            .children(self.naming_edit_line(
-                EditTarget::Speaker(speaker),
-                ("speaker-status", id),
-                cx,
-            ))
-            .children(
-                self.undo
-                    .as_ref()
-                    .filter(|undo| undo.speaker == speaker)
-                    .map(|undo| {
-                        button(
-                            ("undo-dismiss", id),
-                            "Undo",
-                            true,
-                            cx,
-                            |this, window, cx| this.undo_dismiss(window, cx),
-                        )
-                        .ghost()
-                        .small()
-                        .tab_stop(selected)
-                        .accessibility_label(format!(
-                            "Undo: return {} to the review queue",
-                            undo.label
-                        ))
-                    }),
-            );
+            .when(!self.voice_review_owns_status(speaker), |row| {
+                row.children(self.naming_edit_line(
+                    EditTarget::Speaker(speaker),
+                    ("speaker-status", id),
+                    cx,
+                ))
+                .children(
+                    self.undo
+                        .as_ref()
+                        .filter(|undo| undo.speaker == speaker)
+                        .map(|undo| {
+                            button(
+                                ("undo-dismiss", id),
+                                "Undo",
+                                true,
+                                cx,
+                                |this, window, cx| this.undo_dismiss(window, cx),
+                            )
+                            .ghost()
+                            .small()
+                            .tab_stop(selected)
+                            .accessibility_label(format!(
+                                "Undo: return {} to the review queue",
+                                undo.label
+                            ))
+                        }),
+                )
+            });
         kit::selected_row(base, selected, selection_focused, cx)
     }
 
@@ -1523,15 +1529,16 @@ impl MeetingView {
                         let EditTarget::Speaker(id) = target else {
                             return None;
                         };
-                        (!data.speakers.iter().any(|row| row.id == *id))
-                            .then(|| {
-                                self.edit_line(
-                                    target,
-                                    ("removed-speaker-status", id.number() as usize),
-                                    cx,
-                                )
-                            })
-                            .flatten()
+                        (!data.speakers.iter().any(|row| row.id == *id)
+                            && !self.voice_review_owns_status(*id))
+                        .then(|| {
+                            self.edit_line(
+                                target,
+                                ("removed-speaker-status", id.number() as usize),
+                                cx,
+                            )
+                        })
+                        .flatten()
                     }))
                     .children(self.duplicates_list(data, cx))
                     .when(empty || !data.speakers.is_empty(), |view| {

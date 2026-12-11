@@ -1,12 +1,10 @@
 //! Meeting edits that can be replayed against the same library field.
 
 use super::*;
+use crate::views::speaker_review::{DismissalTimes, group_dismissal_times};
 use broscribe_core::lifecycle::{MeetingTitle, journal_root, restore_meeting_title_checked};
 use broscribe_core::schema::{Action, Recording, RetentionOverride, UtterancePerson};
-use chrono::{DateTime, FixedOffset};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-type Stamp = Option<DateTime<FixedOffset>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Scope {
@@ -29,7 +27,7 @@ pub(super) enum Value {
     Tags(Vec<String>, Vec<String>),
     Action(Box<Action>),
     Line(Vec<UtterancePerson>),
-    Dismiss(Vec<(SpeakerId, Stamp)>),
+    Dismiss(DismissalTimes),
 }
 
 #[derive(Clone)]
@@ -139,15 +137,7 @@ impl Scope {
                 if meeting.speaker(*speaker).is_none() {
                     return Err(changed());
                 }
-                let effective = ops::effective_speaker(meeting, *speaker);
-                Value::Dismiss(
-                    meeting
-                        .speakers
-                        .iter()
-                        .filter(|member| ops::effective_speaker(meeting, member.id) == effective)
-                        .map(|member| (member.id, member.review_dismissed_at))
-                        .collect(),
-                )
+                Value::Dismiss(group_dismissal_times(meeting, *speaker))
             }
         })
     }
@@ -356,6 +346,10 @@ impl MeetingView {
         }
         let id = self.meeting_id.clone();
         let data_dir = self.state.read(cx).paths().data_dir.clone();
+        self.next_write_from_voice_review = matches!(
+            &step.target,
+            EditTarget::Speaker(speaker) if self.voice_review_owns_status(*speaker)
+        );
         self.run_write_then(
             step.target.clone(),
             "Wait until the edit is saved.",
@@ -567,7 +561,7 @@ mod tests {
             (
                 Some("Earlier chosen title".into()),
                 Some(TitleSource::User),
-                Some(DateTime::parse_from_rfc3339("2026-11-01T08:00:00Z").unwrap()),
+                Some(chrono::DateTime::parse_from_rfc3339("2026-11-01T08:00:00Z").unwrap()),
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();

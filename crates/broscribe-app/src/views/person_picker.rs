@@ -913,6 +913,11 @@ impl PersonPicker {
         self.matches.shown.iter().map(|&i| &self.people[i])
     }
 
+    /// Whether closest-voice scores for the current target are still loading.
+    pub(crate) fn voices_loading(&self) -> bool {
+        self.voice_target.is_some() && !self.voices_ready && !self.voice_failed
+    }
+
     /// The `n` registered people whose voices are closest to the target,
     /// best first, with their raw scores, whatever the query (empty until
     /// the voice request is applied).
@@ -1317,11 +1322,7 @@ impl Render for PersonPicker {
                     muted,
                 )];
             }
-        } else if self.voice_target.is_some()
-            && !self.voices_ready
-            && !self.voice_failed
-            && self.query.trim().is_empty()
-        {
+        } else if self.voices_loading() && self.query.trim().is_empty() {
             if !options.is_empty() {
                 options = vec![option_group(
                     "person-picker-others",

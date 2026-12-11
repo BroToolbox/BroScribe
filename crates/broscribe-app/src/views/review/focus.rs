@@ -520,6 +520,48 @@ impl ReviewView {
             .into_iter()
             .map(|option| option.person)
             .collect::<Vec<_>>();
+        let (voices_loading, keep_cached, stop_excluded) = {
+            let Some(naming) = self.naming.as_mut().filter(|naming| naming.key == key) else {
+                return;
+            };
+            let mut excluded_dropped = false;
+            naming.reference_voices.retain(|_, clip| {
+                let is_excluded = matches!(
+                    &clip.source,
+                    crate::views::people::ClipSource::Meeting { meeting_id, .. }
+                        if excluded.contains(meeting_id)
+                );
+                if is_excluded {
+                    excluded_dropped = true;
+                }
+                !is_excluded
+            });
+            if naming.reference_request.3 != excluded {
+                naming.reference_load = None;
+            }
+            let stop_excluded = excluded_dropped
+                && self
+                    .playback
+                    .active()
+                    .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
+                    .is_some_and(|active| {
+                        !naming
+                            .reference_voices
+                            .keys()
+                            .any(|person| person.as_str() == active)
+                    });
+            (
+                naming.picker.read(cx).voices_loading(),
+                !naming.reference_voices.is_empty() || !naming.reference_labels.is_empty(),
+                stop_excluded,
+            )
+        };
+        if stop_excluded {
+            self.stop_focus_reference(cx);
+        }
+        if voices_loading && keep_cached {
+            return;
+        }
         let Some(naming) = self.naming.as_mut().filter(|naming| naming.key == key) else {
             return;
         };
@@ -529,26 +571,25 @@ impl ReviewView {
         if naming.reference_request == request {
             return;
         }
-        let reload_all = naming.reference_request.0 != people_revision
-            || naming.reference_request.3 != request.3;
+        naming
+            .reference_voices
+            .retain(|person, _| request.2.contains(person));
+        naming
+            .reference_labels
+            .retain(|person, _| request.2.contains(person));
         let stop = self
             .playback
             .active()
             .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
             .is_some_and(|active| {
-                reload_all || !request.2.iter().any(|person| person.as_str() == active)
+                !naming
+                    .reference_voices
+                    .keys()
+                    .any(|person| person.as_str() == active)
             });
-        if reload_all {
-            naming.reference_voices.clear();
-        } else {
-            naming
-                .reference_voices
-                .retain(|person, _| request.2.contains(person));
-        }
         let people = request.2.clone();
         let excluded = request.3.clone();
         naming.reference_request = request;
-        naming.reference_labels.clear();
         if people.is_empty() {
             naming.reference_load = None;
             if stop {
@@ -578,7 +619,7 @@ impl ReviewView {
             let (labels, voices) = task.await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(naming) = &mut view.naming {
-                    // A meeting refresh can leave the playing clip unchanged.
+                    // A refresh can leave the playing clip unchanged.
                     let stop = view
                         .playback
                         .active()
@@ -589,6 +630,7 @@ impl ReviewView {
                         });
                     naming.reference_labels = labels;
                     naming.reference_voices = voices;
+                    naming.reference_load = None;
                     if stop {
                         view.stop_focus_reference(cx);
                     }
@@ -1417,7 +1459,7 @@ mod tests {
             fixtures::enroll_replayable(&lib, &s.ana, &fixtures::voice(1.0));
             fixtures::enroll_replayable(&lib, &s.ana_other, &fixtures::voice(0.6));
             app.update(cx, |state, cx| state.open_identify(None, cx));
-            let (_, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
+            let (view, visual) = kit::root_window(cx, 1040., 900., |window, cx| {
                 cx.new(|cx| ReviewView::new(app.clone(), window, cx))
             });
             visual.run_until_parked();
@@ -1450,6 +1492,49 @@ mod tests {
                 tree.read(tree.find("identify-confirm-single"))
                     .1
                     .contains("Ana Silva (ana@example.com)")
+            );
+
+            // A meeting refresh keeps same-name labels while loading, and an
+            // unrelated profile change does not stop a playing reference voice.
+            use broscribe_platform::{PlayerState, fakes::FakeAudioPlayer};
+            app.update(visual, |state, _| {
+                state.set_player(Box::new(FakeAudioPlayer::new(60.0)));
+            });
+            let play = format!("identify-reference/{}", s.ana);
+            click(visual, &play, Role::Button);
+            assert_eq!(
+                app.update(visual, |state, _| state.player_mut().unwrap().poll()),
+                PlayerState::Playing { position_s: 1.0 }
+            );
+            let other_meeting = crate::watch::LibraryPaths::new(lib.root()).classify(&[lib
+                .root()
+                .join("2026/11/2026-11-13-1405-other-000099/meeting.json")]);
+            assert!(other_meeting.affects_meetings());
+            assert!(!other_meeting.affects_people());
+            app.update(visual, |state, cx| {
+                state.library_changed(&other_meeting, cx)
+            });
+            view.update(visual, |view, cx| {
+                assert!(view.naming.as_ref().unwrap().reference_load.is_none());
+                view.load_focus_references(cx);
+                assert!(view.naming.as_ref().unwrap().reference_load.is_some());
+            });
+            let while_loading = visual.update(draw_and_read);
+            assert!(
+                while_loading
+                    .read(while_loading.find("identify-option-0"))
+                    .1
+                    .starts_with("Ana Silva (ana@example.com)")
+            );
+            visual.run_until_parked();
+            let other_person = crate::watch::LibraryPaths::new(lib.root())
+                .classify(&[lib.person_dir(&s.jose).join("person.md")]);
+            assert!(other_person.affects_people());
+            app.update(visual, |state, cx| state.library_changed(&other_person, cx));
+            visual.run_until_parked();
+            assert_eq!(
+                app.update(visual, |state, _| state.player_mut().unwrap().poll()),
+                PlayerState::Playing { position_s: 1.0 }
             );
         }
 
