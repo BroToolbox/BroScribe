@@ -982,6 +982,31 @@ impl Server {
     }
 
     #[tool(
+        description = "Set ordered preferred languages.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn set_preferred_languages(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<PreferredLanguagesInput>,
+    ) -> CallToolResult {
+        self.command_write(
+            &ctx,
+            Command::Settings {
+                action: SettingsCmd::PreferredLanguages {
+                    languages: Some(p.languages),
+                },
+            },
+            None,
+        )
+        .await
+    }
+
+    #[tool(
         description = "Add inline recognition words, one entry per line.",
         annotations(
             read_only_hint = false,
@@ -1524,7 +1549,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Mark the meeting-app, summary or assistant step complete.",
+        description = "Mark the languages, meeting-app, summary or assistant step complete.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

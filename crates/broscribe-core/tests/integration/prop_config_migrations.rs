@@ -25,7 +25,8 @@ use broscribe_core::{
         CONFIG_STALE, Config, DetectConfig, EnrichmentConfig, ExportConfig, IdentityCheckConfig,
         LiveConfig, McpConfig, PanelConfig, Profile, ProviderConfig, ReadingSize, Retention,
         SetupProgress, SpeakerGrouping, SpeakerGroupingPreset, SpeakerNaming, SpeakerNamingPreset,
-        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings,
+        TemplatesConfig, ThemeChoice, Thresholds, UpdateSettings, normalize_language_tag,
+        valid_preferred_language_tag,
     },
     maintenance::{ModeLease, PROFILE_MARKER, profile_id, profile_storage},
     schema::{Handling, Meeting, SCHEMA_VERSION, migrate_meeting},
@@ -124,9 +125,32 @@ fn valid_thresholds_strategy() -> impl Strategy<Value = Thresholds> {
         })
 }
 
+fn preferred_languages_strategy() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(
+        "[a-z]{2,3}(-[A-Z]{2})?".prop_filter("exclude und and normalize", |tag| {
+            valid_preferred_language_tag(tag)
+        }),
+        0..=6,
+    )
+    .prop_map(|tags| {
+        let mut out: Vec<String> = Vec::new();
+        for tag in tags {
+            if let Some(norm) = normalize_language_tag(&tag)
+                && !out
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&norm))
+            {
+                out.push(norm);
+            }
+        }
+        out
+    })
+}
+
 fn valid_config_strategy() -> impl Strategy<Value = Config> {
     let basic = (
         proptest::option::of("[a-z]{2,3}(-[A-Z]{2})?"),
+        preferred_languages_strategy(),
         any::<bool>(),
         handling_strategy(),
         prop::collection::vec("[A-Za-z0-9_-]{1,16}", 0..4),
@@ -161,6 +185,7 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
         |(
             (
                 default_language,
+                preferred_languages,
                 consent_reminder,
                 import_handling,
                 hotwords,
@@ -187,6 +212,9 @@ fn valid_config_strategy() -> impl Strategy<Value = Config> {
             let mut cfg = Config::default();
             cfg.library = Some(PathBuf::from("/synthetic/library"));
             cfg.default_language = default_language;
+            if !preferred_languages.is_empty() {
+                cfg.set_preferred_languages(preferred_languages).unwrap();
+            }
             cfg.consent_reminder = consent_reminder;
             cfg.import_handling = import_handling;
             cfg.hotwords = hotwords;

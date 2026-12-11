@@ -5,7 +5,7 @@
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 
-use broscribe_core::config::Config;
+use broscribe_core::config::{Config, validate_preferred_languages};
 use broscribe_core::index::Index;
 use broscribe_core::publication::TranscriptRevision;
 use broscribe_core::schema::{
@@ -81,12 +81,15 @@ fn ask(ctx: &mut Ctx<'_>, question: &str, default: Option<&str>) -> Result<Optio
 
 fn interview(ctx: &mut Ctx<'_>, a: &mut SetupArgs, config: &Config, lib: &Library) -> Result<()> {
     ctx.note("BroScribe setup. Press Enter to keep the value in brackets or skip a step.");
-    if !a.auto_language && a.lang.is_none() {
-        a.lang = ask(
+    if a.preferred_languages.is_none() && !a.auto_language && a.lang.is_none() {
+        let current = config.effective_preferred_languages().join(", ");
+        if let Some(langs) = ask(
             ctx,
-            "Main meeting language (e.g. en, pt-BR)",
-            config.default_language.as_deref(),
-        )?;
+            "Your languages, in order of use (comma-separated, e.g. pt, en, fr)",
+            Some(current.as_str()),
+        )? {
+            a.preferred_languages = Some(langs.split(',').map(|s| s.trim().to_owned()).collect());
+        }
     }
     let me = lib.self_person()?;
     if a.name.is_none() {
@@ -673,8 +676,11 @@ pub(super) fn recording_access(
 }
 
 pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
-    // A refused name stops setup before the library or the config changes.
+    // A refused name or invalid language list stops setup before the library or config changes.
     admit_me_name(a.name.as_deref())?;
+    if let Some(langs) = &a.preferred_languages {
+        validate_preferred_languages(langs.iter().cloned())?;
+    }
     let data_dir = ctx.data_dir().to_path_buf();
     let mut config = ctx.config()?;
     let lib = if ctx.request_cancel.is_some() {
@@ -698,6 +704,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             .transpose()?,
     };
     let range = a.range.as_deref().map(parse_range).transpose()?;
+    let preferred_languages = a
+        .preferred_languages
+        .as_ref()
+        .map(|langs| validate_preferred_languages(langs.iter().cloned()))
+        .transpose()?;
     // Profiles come from the built-in registry (design §8.3).
     let profile = a
         .profile
@@ -833,9 +844,18 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         None => None,
     };
     let mut words_added = 0;
-    if a.auto_language || lang.is_some() || profile.is_some() || words.is_some() {
+    if a.auto_language
+        || lang.is_some()
+        || preferred_languages.is_some()
+        || profile.is_some()
+        || words.is_some()
+    {
         config = Config::update(&data_dir, |c| {
             // 1. Languages.
+            if let Some(preferred) = &preferred_languages {
+                c.set_preferred_languages(preferred.iter().cloned())?;
+                mark(c, "languages");
+            }
             if a.auto_language || lang.is_some() {
                 c.default_language = lang.clone();
                 mark(c, "languages");
@@ -867,6 +887,9 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     }
     if a.auto_language || lang.is_some() {
         report.insert("language".into(), json!(lang));
+    }
+    if let Some(preferred) = &preferred_languages {
+        report.insert("preferred_languages".into(), json!(preferred));
     }
     if let Some(p) = &profile {
         report.insert("profile".into(), json!(p.id));
@@ -939,7 +962,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         .iter()
         .any(|step| step == "languages")
     {
-        missing.push("--lang");
+        missing.push("--preferred-languages");
     }
     if lib.self_person()?.is_none() {
         missing.push("--name/--email");
