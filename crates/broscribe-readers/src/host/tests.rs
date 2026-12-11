@@ -1207,3 +1207,90 @@ fn slow_snapshot_anchors_next_quiet_heartbeat_to_start_time() {
     now.store(1_011_000, Ordering::SeqCst);
     assert!(host.begin_poll(SESSION, 11.0).unwrap().is_none());
 }
+
+#[test]
+fn fast_quiet_heartbeat_due_at_start_emits_while_fast_early_dirty_tick_coalesces() {
+    let reader = Arc::new(FakeAppUiReader::default());
+    let (now, wall) = clock(1_000_000);
+    let mut host = ReaderHost::with_wall_clock(reader.clone(), wall);
+    host.start(session("meet-chrome")).unwrap();
+
+    // Bind the call as Active so post_call() reports CallState::Ended.
+    reader.set_tree(PID, in_call());
+    let active = batch(host.poll(SESSION, 0.0).unwrap());
+    assert_eq!(active.call_observation.state, CallState::Active);
+
+    // Slow Ended snapshot (2.6 s walk: t=10.0 -> 12.6) emits.
+    reader.set_tree(PID, post_call());
+    now.store(1_010_000, Ordering::SeqCst);
+    let slow_job = host.begin_poll(SESSION, 10.0).unwrap().unwrap();
+    let slow_tree = slow_job.run();
+    now.store(1_012_600, Ordering::SeqCst);
+    let slow_ended = match host.finish_poll_at(slow_job, slow_tree, 12.6) {
+        Polled::Batch(batch) => batch,
+        other => panic!("expected slow Ended snapshot to emit, got {other:?}"),
+    };
+    assert_eq!(slow_ended.call_observation.state, CallState::Ended);
+
+    // Quiet heartbeat scheduled at t=13.0 (3.0 s after start t=10.0 >= HEARTBEAT_S)
+    // completes fast at t=13.3 (only 0.7 s after completion t=12.6 < HEARTBEAT_S)
+    // with unchanged Ended state: MUST emit, not coalesce.
+    now.store(1_013_000, Ordering::SeqCst);
+    let quiet_job = host
+        .begin_poll(SESSION, 13.0)
+        .unwrap()
+        .expect("quiet heartbeat must be due 3.0 s after slow snapshot start");
+    let quiet_tree = quiet_job.run();
+    now.store(1_013_300, Ordering::SeqCst);
+    let quiet_ended = match host.finish_poll_at(quiet_job, quiet_tree, 13.3) {
+        Polled::Batch(batch) => batch,
+        other => {
+            panic!("expected quiet heartbeat due at snapshot start to emit, got {other:?}")
+        }
+    };
+    assert_eq!(quiet_ended.call_observation.state, CallState::Ended);
+    assert!(quiet_ended.call_observation.complete);
+    assert_eq!(
+        quiet_ended.call_observation.snapshot_started_at_ms,
+        1_013_000
+    );
+    assert!(quiet_ended.call_observation.sequence > slow_ended.call_observation.sequence);
+
+    // A fast unchanged dirty tick right after (t=14.0 -> 14.1, < HEARTBEAT_S
+    // from both start t=13.0 and completion t=13.3) still coalesces.
+    reader.emit(PID, AxChange::ValueChanged);
+    now.store(1_014_000, Ordering::SeqCst);
+    let follow_dirty = host.begin_poll(SESSION, 14.0).unwrap().unwrap();
+    let follow_tree = follow_dirty.run();
+    now.store(1_014_100, Ordering::SeqCst);
+    assert!(matches!(
+        host.finish_poll_at(follow_dirty, follow_tree, 14.1),
+        Polled::Unchanged
+    ));
+
+    // Fresh session: fast snapshot 0.0 -> 0.1 s emits, then fast unchanged
+    // dirty tick 0.9 -> 1.0 s still coalesces.
+    let fast_reader = Arc::new(FakeAppUiReader::default());
+    fast_reader.set_tree(PID, in_call());
+    let (fast_now, fast_wall) = clock(2_000_000);
+    let mut fast_host = ReaderHost::with_wall_clock(fast_reader.clone(), fast_wall);
+    fast_host.start(session("meet-chrome")).unwrap();
+
+    let job0 = fast_host.begin_poll(SESSION, 0.0).unwrap().unwrap();
+    let tree0 = job0.run();
+    fast_now.store(2_000_100, Ordering::SeqCst);
+    assert!(matches!(
+        fast_host.finish_poll_at(job0, tree0, 0.1),
+        Polled::Batch(_)
+    ));
+
+    fast_reader.emit(PID, AxChange::ValueChanged);
+    fast_now.store(2_000_900, Ordering::SeqCst);
+    let dirty_job = fast_host.begin_poll(SESSION, 0.9).unwrap().unwrap();
+    let dirty_tree = dirty_job.run();
+    fast_now.store(2_001_000, Ordering::SeqCst);
+    assert!(matches!(
+        fast_host.finish_poll_at(dirty_job, dirty_tree, 1.0),
+        Polled::Unchanged
+    ));
+}

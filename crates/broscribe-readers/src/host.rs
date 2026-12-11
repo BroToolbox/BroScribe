@@ -68,10 +68,12 @@ struct Running {
     dirty: Arc<AtomicBool>,
     last_s: Option<f64>,
     /// Recording second when the last batch emitted to the daemon began
-    /// (`job.elapsed_s`); used only by `begin_poll` to gate quiet heartbeats.
+    /// (`job.elapsed_s`); used by `begin_poll` to gate quiet heartbeats and by
+    /// `finish_poll_inner` so heartbeats due at snapshot start are never
+    /// coalesced.
     last_sent_start_s: Option<f64>,
     /// Recording second when the last batch emitted to the daemon completed;
-    /// used only by `finish_poll_inner` for heartbeat coalescing.
+    /// used by `finish_poll_inner` for completion-time heartbeat coalescing.
     last_sent_completed_s: Option<f64>,
     /// Host wall clock (ms) when the last batch was emitted to the daemon.
     last_sent_wall_ms: Option<u64>,
@@ -772,6 +774,9 @@ impl ReaderHost {
                 .apply_with_visual(prepared.extracted, &prepared.visual, job.elapsed_s);
         run.health.silent_selector_warning = run.engine.silent_selector_warning()
             && (run.engine.has_ax_speaking_source() || prepared.visual_available);
+        let start_heartbeat_due = run
+            .last_sent_start_s
+            .is_none_or(|prev| job.elapsed_s - prev >= HEARTBEAT_S);
         let elapsed_heartbeat_due = run
             .last_sent_completed_s
             .is_none_or(|sent| monotonic_completed_s - sent >= HEARTBEAT_S);
@@ -780,7 +785,7 @@ impl ReaderHost {
                 .checked_sub(sent_ms)
                 .is_none_or(|delta_ms| delta_ms as f64 >= HEARTBEAT_S * 1000.0)
         });
-        let heartbeat_due = elapsed_heartbeat_due || wall_heartbeat_due;
+        let heartbeat_due = start_heartbeat_due || elapsed_heartbeat_due || wall_heartbeat_due;
         let call_changed = run.last_sent_call != Some((state, complete));
         let health_changed = run.last_sent_health.as_ref() != Some(&run.health);
         if !heartbeat_due && events.is_empty() && !call_changed && !health_changed {
