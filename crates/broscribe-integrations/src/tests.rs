@@ -30,6 +30,8 @@ struct Request {
     body: String,
     authorization: Option<String>,
     host: String,
+    headers: BTreeMap<String, String>,
+    wire_bytes: usize,
 }
 impl Request {
     fn form(&self) -> BTreeMap<String, String> {
@@ -40,15 +42,42 @@ impl Request {
             .into_iter()
             .collect()
     }
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
 }
 struct Response {
     status: u16,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+impl Response {
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
 }
 fn reply(status: u16, body: Value) -> Response {
     Response {
         status,
+        headers: Vec::new(),
         body: serde_json::to_vec(&body).unwrap(),
+    }
+}
+fn reply_bytes(status: u16, body: Vec<u8>) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body,
+    }
+}
+fn reply_empty(status: u16) -> Response {
+    Response {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
     }
 }
 
@@ -58,6 +87,8 @@ struct Server {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     requests: Arc<Mutex<Vec<Request>>>,
+    wire_tx_bytes: Arc<AtomicUsize>,
+    wire_rx_bytes: Arc<AtomicUsize>,
 }
 impl Server {
     fn new(handler: impl Fn(&Request) -> Response + Send + 'static) -> Self {
@@ -68,6 +99,10 @@ impl Server {
         let done = stop.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
+        let wire_tx_bytes = Arc::new(AtomicUsize::new(0));
+        let wire_rx_bytes = Arc::new(AtomicUsize::new(0));
+        let tx_counter = wire_tx_bytes.clone();
+        let rx_counter = wire_rx_bytes.clone();
         let thread = thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -79,9 +114,14 @@ impl Server {
                             .set_read_timeout(Some(Duration::from_secs(5)))
                             .unwrap();
                         let r = read_request(&mut stream);
+                        tx_counter.fetch_add(r.wire_bytes, Ordering::SeqCst);
                         recorded.lock().unwrap().push(r.clone());
                         let response = handler(&r);
-                        write_response(&mut stream, &response);
+                        let raw = encode_response(&response);
+                        // Record before writing so the client cannot observe the reply before the counter updates.
+                        rx_counter.fetch_add(raw.len(), Ordering::SeqCst);
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.write_all(&raw);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => panic!("mock listener: {e}"),
@@ -94,7 +134,19 @@ impl Server {
             stop,
             thread: Some(thread),
             requests,
+            wire_tx_bytes,
+            wire_rx_bytes,
         }
+    }
+    fn wire_bytes(&self) -> (usize, usize) {
+        (
+            self.wire_tx_bytes.load(Ordering::SeqCst),
+            self.wire_rx_bytes.load(Ordering::SeqCst),
+        )
+    }
+    fn reset_wire_bytes(&self) {
+        self.wire_tx_bytes.store(0, Ordering::SeqCst);
+        self.wire_rx_bytes.store(0, Ordering::SeqCst);
     }
     fn endpoints(&self) -> Endpoints {
         Endpoints {
@@ -116,55 +168,79 @@ impl Drop for Server {
         }
     }
 }
-fn write_response(stream: &mut TcpStream, response: &Response) {
-    let head = format!(
-        "HTTP/1.1 {} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        response.status,
-        response.body.len()
-    );
+fn encode_response(response: &Response) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {} Reply\r\n", response.status);
+    let has_content_type = response
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    if response.status != 304 && !has_content_type {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in &response.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if response.status != 304 {
+        head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
     let mut buf = Vec::with_capacity(head.len() + response.body.len());
     buf.extend_from_slice(head.as_bytes());
-    buf.extend_from_slice(&response.body);
+    if response.status != 304 {
+        buf.extend_from_slice(&response.body);
+    }
+    buf
+}
+fn write_response(stream: &mut TcpStream, response: &Response) -> usize {
+    let buf = encode_response(response);
     let _ = stream.set_nodelay(true);
-    stream.write_all(&buf).unwrap();
+    let _ = stream.write_all(&buf);
+    buf.len()
 }
 fn read_request(stream: &mut TcpStream) -> Request {
     let mut reader = BufReader::new(stream);
     let mut first_line = String::new();
-    reader.read_line(&mut first_line).unwrap();
+    let mut wire_bytes = reader.read_line(&mut first_line).unwrap();
     let mut first = first_line.split_whitespace();
     let method = first.next().unwrap().to_owned();
     let target = first.next().unwrap().to_owned();
     let mut length = 0;
     let mut authorization = None;
     let mut host = String::new();
+    let mut headers = BTreeMap::new();
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line).unwrap();
+        wire_bytes += n;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            let value = v.trim();
+            headers.insert(k.to_ascii_lowercase(), value.to_owned());
             if k.eq_ignore_ascii_case("Content-Length") {
-                length = v.trim().parse().unwrap();
+                length = value.parse().unwrap();
             }
             if k.eq_ignore_ascii_case("Authorization") {
-                authorization = Some(v.trim().into());
+                authorization = Some(value.into());
             }
             if k.eq_ignore_ascii_case("Host") {
-                host = v.trim().into();
+                host = value.into();
             }
         }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
+    wire_bytes += length;
     Request {
         method,
         target,
         body: String::from_utf8(body).unwrap(),
         authorization,
         host,
+        headers,
+        wire_bytes,
     }
 }
 
@@ -182,14 +258,17 @@ impl BrowserLauncher for CallbackBrowser {
             let query: BTreeMap<_, _> = parse_query(url.split_once('?').unwrap().1)
                 .into_iter()
                 .collect();
-            Http::new().get(&url, None, &[], &[]).unwrap();
+            Http::new().get(&url, None, &[], &[], None).unwrap();
             let wrong = format!(
                 "{}?{}",
                 query["redirect_uri"],
                 build_query(&[("state", "wrong"), ("code", "ignored")])
             );
             status.store(
-                Http::new().get(&wrong, None, &[], &[]).unwrap().status as usize,
+                Http::new()
+                    .get(&wrong, None, &[], &[], None)
+                    .unwrap()
+                    .status as usize,
                 Ordering::SeqCst,
             );
             let valid = format!(
@@ -197,7 +276,7 @@ impl BrowserLauncher for CallbackBrowser {
                 query["redirect_uri"],
                 build_query(&[("state", &query["state"]), ("code", "synthetic-code")])
             );
-            Http::new().get(&valid, None, &[], &[]).unwrap();
+            Http::new().get(&valid, None, &[], &[], None).unwrap();
         });
         Ok(())
     }
@@ -517,7 +596,10 @@ fn google_login_checks_pkce_and_state_then_preserves_calendar_when_directory_den
             .target
             .starts_with("/api/calendars/reader%40example.invalid/events?")
     );
-    assert!(events.query()["fields"].starts_with("items(id,status,summary,start,end"));
+    assert!(
+        events.query()["fields"]
+            .starts_with("etag,items(id,status,summary,start(dateTime,date),end(dateTime,date)")
+    );
     assert!(!events.query()["fields"].contains("description"));
     assert_eq!(
         i.directory(IntegrationId::Google, "Mira")
@@ -734,10 +816,7 @@ fn api_unauthorized_refreshes_and_retries_before_requesting_sign_in() {
                     return reply(401, json!({}));
                 }
                 if operation == "photo" {
-                    return Response {
-                        status: 200,
-                        body: b"new-photo".to_vec(),
-                    };
+                    return reply_bytes(200, b"new-photo".to_vec());
                 }
                 reply(200, json!({"value":[]}))
             });
@@ -1105,11 +1184,8 @@ fn graph_pagination_and_directory_photos_only_for_existing_people() {
         if r.target.starts_with("/authorize") {
             return reply(200, json!({}));
         }
-        if r.target.contains("photo/$value") {
-            return Response {
-                status: 200,
-                body: b"synthetic-photo".to_vec(),
-            };
+        if r.target.contains("photo/$value") || r.target.contains("photos/120x120/$value") {
+            return reply_bytes(200, b"synthetic-photo".to_vec());
         }
         if r.target.starts_with("/directory") {
             return reply(
@@ -1345,10 +1421,7 @@ fn delayed_calendar_and_photo_writes_are_generation_and_person_fenced() {
             entered_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             if photo {
-                Response {
-                    status: 200,
-                    body: b"synthetic-photo".to_vec(),
-                }
+                reply_bytes(200, b"synthetic-photo".to_vec())
             } else {
                 reply(200, json!({"value":[]}))
             }
@@ -1410,10 +1483,7 @@ fn delayed_calendar_and_photo_writes_are_generation_and_person_fenced() {
     let alive = exists.clone();
     let server = Server::new(move |_| {
         alive.store(false, Ordering::SeqCst);
-        Response {
-            status: 200,
-            body: b"synthetic-photo".to_vec(),
-        }
+        reply_bytes(200, b"synthetic-photo".to_vec())
     });
     let tmp = tempfile::tempdir().unwrap();
     let id = IntegrationId::Google;
@@ -1868,6 +1938,9 @@ mod login_tests;
 
 #[path = "signout_tests.rs"]
 mod signout_tests;
+
+#[path = "wire_opt_tests.rs"]
+mod wire_opt_tests;
 
 #[test]
 fn google_single_slot_filters_private_all_day_declined_and_resource_metadata() {
@@ -3225,10 +3298,7 @@ fn google_photos_and_directory_work_survive_calendar_changes_but_not_sign_in_ret
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             }
-            return Response {
-                status: 200,
-                body: b"synthetic-photo".to_vec(),
-            };
+            return reply_bytes(200, b"synthetic-photo".to_vec());
         }
         // Calendar-only refusal: the calendar list and every calendar, not the directory.
         if refused.load(Ordering::SeqCst) {
@@ -3386,10 +3456,7 @@ fn a_google_photo_downloaded_while_workspace_is_turned_off_is_never_committed() 
     let server = Server::new(move |_| {
         entered_tx.send(()).unwrap();
         release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        Response {
-            status: 200,
-            body: b"synthetic-photo".to_vec(),
-        }
+        reply_bytes(200, b"synthetic-photo".to_vec())
     });
     let tmp = tempfile::tempdir().unwrap();
     let i = Arc::new(google_selecting(tmp.path(), &server, &[GOOGLE_CALENDAR]));

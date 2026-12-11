@@ -51,9 +51,9 @@ mod sync_row;
 pub use service::{
     AccountCalendarSync, AccountDirectoryResult, AccountDirectorySource, AccountPermission,
     AccountSyncOutcome, CalendarDescriptor, CalendarListError, CalendarRouteRead,
-    CalendarTargetOutcome, CalendarTargetRemoval, CalendarTargetResult, ClientChange,
-    GoogleCalendarCatalog, GoogleSignOut, IntegrationStatus, Integrations, LegacyMicrosoftStatus,
-    LoginAttemptId, LoginAttemptState, LoginAttemptStatus, MicrosoftAccount,
+    CalendarSyncFailure, CalendarTargetOutcome, CalendarTargetRemoval, CalendarTargetResult,
+    ClientChange, GoogleCalendarCatalog, GoogleSignOut, IntegrationStatus, Integrations,
+    LegacyMicrosoftStatus, LoginAttemptId, LoginAttemptState, LoginAttemptStatus, MicrosoftAccount,
     MicrosoftCalendarCatalog, ReauthNotification, RevocationOutcome, RouteCopy, SetupInstructions,
     SystemCalendarStatus, VerifiedMicrosoftIdentity, integration_id, setup,
 };

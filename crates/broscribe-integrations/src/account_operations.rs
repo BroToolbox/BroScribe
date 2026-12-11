@@ -1,6 +1,20 @@
 //! Account-qualified operations; network calls never hold the registry lock.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountRefreshMode {
+    /// Before an API call: refresh only when the access token is expired or within 5 minutes of expiry.
+    IfStale,
+    /// Background daily keep-alive: refresh only when the last refresh is missing or >= 24h old.
+    Daily,
+    /// After an API 401: force a refresh unless another caller already rotated credentials.
+    Forced,
+}
+
+fn daily_refresh_due(last_refresh_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_refresh_at.is_none_or(|at| now.signed_duration_since(at).num_seconds() >= DAY)
+}
+
 impl Integrations {
     fn account_tokens(&self, account: &AccountRef) -> Result<(StoredAccount, Tokens)> {
         self.registry_read(integration_id(account.integration), |dir, registry| {
@@ -42,12 +56,19 @@ impl Integrations {
     fn account_access(
         &self,
         account: &AccountRef,
-        force: bool,
+        mode: AccountRefreshMode,
         rejected: Option<&Tokens>,
     ) -> Result<(StoredAccount, Tokens)> {
         let (original, tokens) = self.account_tokens(account)?;
-        if !force && tokens.is_fresh(Utc::now().timestamp()) {
-            return Ok((original, tokens));
+        let now = Utc::now();
+        match mode {
+            AccountRefreshMode::IfStale if tokens.is_fresh(now.timestamp()) => {
+                return Ok((original, tokens));
+            }
+            AccountRefreshMode::Daily if !daily_refresh_due(original.view.last_refresh_at, now) => {
+                return Ok((original, tokens));
+            }
+            _ => {}
         }
         let dir = persistence::account_path(&self.data_dir, account);
         let c = coordinator(&dir);
@@ -59,8 +80,11 @@ impl Integrations {
                 integration_id(account.integration).to_string(),
             ));
         }
+        let now = Utc::now();
         if current.secret_key != original.secret_key
-            || (!force && old_tokens.is_fresh(Utc::now().timestamp()))
+            || (mode == AccountRefreshMode::IfStale && old_tokens.is_fresh(now.timestamp()))
+            || (mode == AccountRefreshMode::Daily
+                && !daily_refresh_due(current.view.last_refresh_at, now))
             || rejected.is_some_and(|rejected| rejected != &old_tokens)
         {
             return Ok((current, old_tokens));
@@ -123,11 +147,13 @@ impl Integrations {
             tokens.scope = old_tokens.scope.clone();
         }
         let settings = self.config.settings(id);
-        let identity = self.backend(id, &settings)?.microsoft_identity(
-            &tokens.access_token,
-            &current.view.identity.client_id,
-            &current.view.identity.authority_host,
-        )?;
+        let identity = self
+            .backend(id, &settings)?
+            .microsoft_identity_for_refresh(
+                &tokens.access_token,
+                &current.view.identity.client_id,
+                &current.view.identity.authority_host,
+            )?;
         if !same_identity(&identity, &current.view.identity) {
             return Err(service_error(
                 "account_identity_mismatch",
@@ -235,12 +261,13 @@ impl Integrations {
         account: &AccountRef,
         request: impl Fn(&StoredAccount, &str) -> Result<T>,
     ) -> Result<(StoredAccount, Result<T>)> {
-        let (stored, tokens) = self.account_access(account, false, None)?;
+        let (stored, tokens) = self.account_access(account, AccountRefreshMode::IfStale, None)?;
         let result = request(&stored, &tokens.access_token);
         if !matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             return Ok((stored, result));
         }
-        let (refreshed, tokens) = self.account_access(account, true, Some(&tokens))?;
+        let (refreshed, tokens) =
+            self.account_access(account, AccountRefreshMode::Forced, Some(&tokens))?;
         if refreshed.view.generation != stored.view.generation {
             return Err(IntegrationError::Superseded(
                 integration_id(account.integration).to_string(),
@@ -255,6 +282,9 @@ impl Integrations {
 
     pub fn keep_account_alive(&self, account: &AccountRef) -> Result<()> {
         let stored = self.stored_account(account)?;
+        if stored.view.access_error.as_deref() == Some("conditional_access_blocked") {
+            return Err(IntegrationError::ConditionalAccessBlocked);
+        }
         match stored.view.status {
             AccountStatus::SignedOut => return Ok(()),
             AccountStatus::ReauthRequired => {
@@ -262,11 +292,12 @@ impl Integrations {
             }
             AccountStatus::Active => {}
         }
-        let daily = stored
-            .view
-            .last_refresh_at
-            .is_none_or(|at| Utc::now().signed_duration_since(at).num_seconds() >= DAY);
-        self.account_access(account, daily, None).map(|_| ())
+        self.fence_account(&stored, stored.view.generation)?;
+        if !daily_refresh_due(stored.view.last_refresh_at, Utc::now()) {
+            return Ok(());
+        }
+        self.account_access(account, AccountRefreshMode::Daily, None)
+            .map(|_| ())
     }
 
     fn account_reauth(&self, account: &AccountRef, generation: u64) -> Result<()> {
@@ -904,6 +935,25 @@ impl Integrations {
         account: &AccountRef,
         query: &str,
     ) -> Result<AccountDirectoryResult> {
+        self.account_directory_with(account, query, false)
+    }
+
+    /// Bounded exact-email directory lookup (used for standalone photo caching): uses a
+    /// smaller page size and stops paginating as soon as an exact match is found.
+    pub fn account_directory_for_email(
+        &self,
+        account: &AccountRef,
+        email: &str,
+    ) -> Result<AccountDirectoryResult> {
+        self.account_directory_with(account, email, true)
+    }
+
+    fn account_directory_with(
+        &self,
+        account: &AccountRef,
+        query: &str,
+        exact_email: bool,
+    ) -> Result<AccountDirectoryResult> {
         let id = integration_id(account.integration);
         let settings = self.config.settings(id);
         if !directory_requested(id, &settings) {
@@ -919,7 +969,11 @@ impl Integrations {
         let backend = self.backend(id, &settings)?;
         let (stored, result) = self.account_authenticated(account, |stored, token| {
             if !has_scope(&stored.view.granted_scopes, required) || !has_scope(&stored.authorized_scopes, required) { return Err(service_error("insufficient_grant", "directory permission has not been explicitly requested and granted for this account")); }
-            backend.directory(token, query)
+            if exact_email {
+                backend.directory_for_email(token, query)
+            } else {
+                backend.directory(token, query)
+            }
         })?;
         // Publication rechecks the current configuration and this account's grants: a
         // refresh or retirement that withdrew the directory permission meanwhile wins.

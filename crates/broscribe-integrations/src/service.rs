@@ -21,7 +21,7 @@ use broscribe_platform::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, GoogleCalendar};
+use crate::backend::{Backend, GoogleCalendar, GoogleConditionalCache};
 use crate::config::{
     GOOGLE_DIRECTORY_READONLY, admin_controlled_scopes, directory_requested, edit_client_id, scopes,
 };
@@ -180,6 +180,25 @@ impl StateTx<'_> {
     }
 }
 
+/// Failure from a provider-wide calendar sync, carrying the committed denial stamp when a
+/// Google account-wide denial transaction updated `(generation, selection_generation)`.
+/// Schedulers use `denial_stamp` directly instead of re-reading mutable state afterward so a
+/// concurrent reselection never inherits the old selection's denial cooldown.
+#[derive(Debug)]
+pub struct CalendarSyncFailure {
+    pub error: IntegrationError,
+    pub denial_stamp: Option<GoogleCalendarStamp>,
+}
+
+impl From<IntegrationError> for CalendarSyncFailure {
+    fn from(error: IntegrationError) -> Self {
+        Self {
+            error,
+            denial_stamp: None,
+        }
+    }
+}
+
 /// What one Google request runs under, read in one state transaction: the account
 /// generation, the calendar-selection generation, its credential, the stored grant, the
 /// explicit calendar selection and the calendar denial fence.
@@ -190,6 +209,101 @@ struct Grant {
     scopes: Vec<String>,
     calendars: Vec<String>,
     calendar_fence: u64,
+    last_refresh_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshMode {
+    /// Before an API call: refresh only when the access token is expired or within 5 minutes of expiry.
+    IfStale,
+    /// Background daily keep-alive: refresh only when the last refresh is missing or >= 24h old.
+    Daily,
+    /// After an API 401: force a refresh unless another caller already rotated credentials.
+    Forced,
+}
+
+/// Private on-disk layout of `integrations/google/calendar.json`: `CalendarCache` plus
+/// generation-, selection-, fence- and window-scoped per-calendar ETags for conditional
+/// `If-None-Match` reads. Callers that deserialize `CalendarCache` directly ignore
+/// `google_sync` transparently, and older files without it deserialize with `None`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct GoogleCalendarCacheFile {
+    #[serde(default)]
+    events: Vec<CalendarEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    google_sync: Option<GoogleSyncCache>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GoogleSyncCache {
+    generation: u64,
+    selection_generation: u64,
+    calendar_fence: u64,
+    window_min: DateTime<Utc>,
+    window_max: DateTime<Utc>,
+    /// Per-calendar HTTP `ETag` from single-page `events.list` responses.
+    etags: BTreeMap<String, String>,
+    /// Calendar ID owning each entry in `events` (1:1 by index).
+    event_calendars: Vec<String>,
+    /// Events inside the snapped `[window_min, window_max]` fetch that fell outside the
+    /// caller's exact `[from, to]` interval, retained only so a later `304 Not Modified`
+    /// within the same snapped hour can surface them if `[from, to]` advances over them.
+    /// Never placed in top-level `events` (the published calendar copy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    window_edge_events: Vec<CalendarEvent>,
+    /// Calendar ID owning each entry in `window_edge_events` (1:1 by index).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    window_edge_calendars: Vec<String>,
+}
+
+/// Validates a cached or received HTTP entity-tag before sending it in `If-None-Match`.
+/// Requires RFC 9110 §8.8.3 entity-tag syntax (`"..."` or `W/"..."`, ASCII `etagc` bytes
+/// `0x21` / `0x23..=0x7e`, allowing empty `""` / `W/""`), `<= 512` bytes, never `*`, and a
+/// valid `HeaderValue`.
+pub(crate) fn is_valid_http_etag(etag: &str) -> bool {
+    if etag.is_empty() || etag.len() > 512 || etag == "*" {
+        return false;
+    }
+    let quoted = etag.strip_prefix("W/").unwrap_or(etag);
+    let Some(inner) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    if !inner
+        .bytes()
+        .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    {
+        return false;
+    }
+    ureq::http::HeaderValue::from_str(etag).is_ok()
+}
+
+fn floor_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
+    let secs = t.timestamp().div_euclid(3600) * 3600;
+    DateTime::from_timestamp(secs, 0).unwrap_or(t)
+}
+
+fn ceil_utc_hour(t: DateTime<Utc>) -> DateTime<Utc> {
+    if t.timestamp().rem_euclid(3600) == 0 && t.timestamp_subsec_nanos() == 0 {
+        t
+    } else {
+        floor_utc_hour(t)
+            .checked_add_signed(chrono::Duration::hours(1))
+            .unwrap_or(t)
+    }
+}
+
+/// Snaps a Google calendar sync window `[from, to]` outward to UTC hour boundaries so
+/// repeated syncs within the same hour request identical `timeMin`/`timeMax` URLs and
+/// hit `304 Not Modified` while preserving full coverage of `[from, to]`.
+pub(crate) fn snap_google_window(
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    if to <= from {
+        (from, to)
+    } else {
+        (floor_utc_hour(from), ceil_utc_hour(to))
+    }
 }
 
 impl Grant {
@@ -1264,7 +1378,11 @@ impl Integrations {
     /// only to the selection it was read under: after a newer selection, denial or sign-in
     /// it is `superseded` and changes nothing, so it can never mark that selection denied
     /// or remove its copy.
-    fn deny_google_calendar(&self, id: IntegrationId, grant: &Grant) -> Result<()> {
+    fn deny_google_calendar(
+        &self,
+        id: IntegrationId,
+        grant: &Grant,
+    ) -> Result<GoogleCalendarStamp> {
         self.state_tx(id, |tx| {
             Self::fence_google_read(id, grant, &tx.s)?;
             let cache = tx.dir.join(CALENDAR_FILE);
@@ -1275,7 +1393,11 @@ impl Integrations {
             tx.s.capabilities.calendar = Capability::Denied;
             tx.s.last_sync = None;
             tx.persist()?;
-            remove_file_if_exists(&cache)
+            remove_file_if_exists(&cache)?;
+            Ok(GoogleCalendarStamp {
+                generation: tx.s.generation,
+                selection_generation: tx.s.selection_generation,
+            })
         })
     }
 
@@ -1398,6 +1520,7 @@ impl Integrations {
                 scopes: s.scopes.clone(),
                 calendars: s.native_calendar_ids.clone(),
                 calendar_fence: s.calendar_fence,
+                last_refresh_at: s.last_refresh_at,
             })
         })
     }
@@ -1430,15 +1553,31 @@ impl Integrations {
         Ok(())
     }
 
-    fn access(&self, id: IntegrationId, force: bool) -> Result<Grant> {
+    fn access(&self, id: IntegrationId, mode: RefreshMode) -> Result<Grant> {
         let original = self.snapshot(id)?;
-        if !force && original.tokens.is_fresh(Utc::now().timestamp()) {
-            return Ok(original);
+        let now = Utc::now();
+        match mode {
+            RefreshMode::IfStale if original.tokens.is_fresh(now.timestamp()) => {
+                return Ok(original);
+            }
+            RefreshMode::Daily
+                if original
+                    .last_refresh_at
+                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY) =>
+            {
+                return Ok(original);
+            }
+            _ => {}
         }
-        self.refresh_access(id, force, original)
+        self.refresh_access(id, mode, original)
     }
 
-    fn refresh_access(&self, id: IntegrationId, force: bool, original: Grant) -> Result<Grant> {
+    fn refresh_access(
+        &self,
+        id: IntegrationId,
+        mode: RefreshMode,
+        original: Grant,
+    ) -> Result<Grant> {
         let c = &self.coordinators[&id];
         let _single_flight = c.refresh.lock().unwrap_or_else(|e| e.into_inner());
         let _lease = FileLock::acquire(
@@ -1449,8 +1588,13 @@ impl Integrations {
         if current.generation != original.generation {
             return Err(IntegrationError::Superseded(id.to_string()));
         }
+        let now = Utc::now();
         if current.tokens != original.tokens
-            || (!force && current.tokens.is_fresh(Utc::now().timestamp()))
+            || (mode == RefreshMode::IfStale && current.tokens.is_fresh(now.timestamp()))
+            || (mode == RefreshMode::Daily
+                && current
+                    .last_refresh_at
+                    .is_some_and(|t| now.signed_duration_since(t).num_seconds() < DAY))
         {
             return Ok(current);
         }
@@ -1474,14 +1618,19 @@ impl Integrations {
         };
         match result {
             Ok(tokens) => {
+                let refreshed_at = Utc::now();
                 self.state_tx(id, |tx| {
                     Self::fence(id, current.generation, &tx.s)?;
                     self.replace_credential(tx, &tokens, google_secret_version())?;
-                    tx.s.last_refresh_at = Some(Utc::now());
+                    tx.s.last_refresh_at = Some(refreshed_at);
                     tx.persist()?;
                     self.recover_secrets(tx, false)
                 })?;
-                Ok(Grant { tokens, ..current })
+                Ok(Grant {
+                    tokens,
+                    last_refresh_at: Some(refreshed_at),
+                    ..current
+                })
             }
             Err(IntegrationError::ReauthRequired(_)) => {
                 self.reauth(id, current.generation)?;
@@ -1498,14 +1647,14 @@ impl Integrations {
         id: IntegrationId,
         request: impl Fn(&Grant, &str) -> Result<T>,
     ) -> Result<(Grant, Result<T>)> {
-        let original = self.access(id, false)?;
+        let original = self.access(id, RefreshMode::IfStale)?;
         let result = request(&original, &original.tokens.access_token);
         if !matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             return Ok((original, result));
         }
         // Reuse the rejected snapshot so a concurrent rotation is not refreshed twice,
         // and a replacement account cannot receive a request intended for the old one.
-        let grant = self.refresh_access(id, true, original)?;
+        let grant = self.refresh_access(id, RefreshMode::Forced, original)?;
         let result = request(&grant, &grant.tokens.access_token);
         if matches!(result, Err(IntegrationError::ReauthRequired(_))) {
             self.reauth(id, grant.generation)?;
@@ -1535,8 +1684,10 @@ impl Integrations {
         }
     }
 
-    /// Call from the daemon's timer. Refreshes before expiry and at least daily while active;
-    /// never opens a browser. Delivers pending reauth notifications once; signed-out accounts
+    /// Call from the daemon's timer. Sends at most one quiet daily refresh (when the last
+    /// refresh is missing or at least 24 hours old) while active so sliding refresh-token
+    /// windows survive idle days; API calls still refresh lazily within 5 minutes of expiry.
+    /// Never opens a browser. Delivers pending reauth notifications once; signed-out accounts
     /// stay quiet. Works from the durable state, not the status projection: an account issued
     /// to another client than this facade's (a stale facade, or an edit awaiting retirement)
     /// is never refreshed or retired from here; a legacy account without a recorded client
@@ -1568,7 +1719,10 @@ impl Integrations {
         let daily = state
             .last_refresh_at
             .is_none_or(|t| Utc::now().signed_duration_since(t).num_seconds() >= DAY);
-        self.access(id, daily).map(|_| ())
+        if !daily {
+            return Ok(());
+        }
+        self.access(id, RefreshMode::Daily).map(|_| ())
     }
 
     fn backend<'a>(
@@ -1608,14 +1762,29 @@ impl Integrations {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<CalendarCache> {
+        self.sync_calendar_fenced(id, from, to)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Like [`Self::sync_calendar`], but returns the denial transaction's committed
+    /// `(generation, selection_generation)` alongside a Google `Forbidden` error so
+    /// schedulers can tie their denial cooldown to the exact denied selection without
+    /// re-reading mutable state afterward.
+    pub fn sync_calendar_fenced(
+        &self,
+        id: IntegrationId,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> std::result::Result<CalendarCache, CalendarSyncFailure> {
         if id.is_graph() {
-            return Err(service_error(
-                "account_required",
-                "sync one explicit Microsoft account",
-            ));
+            return Err(
+                service_error("account_required", "sync one explicit Microsoft account").into(),
+            );
         }
         if let Some(provider) = id.calendar_provider() {
-            return self.sync_native(provider, from, to);
+            return self
+                .sync_native(provider, from, to)
+                .map_err(CalendarSyncFailure::from);
         }
         self.sync_google(id, from, to)
     }
@@ -1639,7 +1808,7 @@ impl Integrations {
         id: IntegrationId,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
-    ) -> Result<CalendarCache> {
+    ) -> std::result::Result<CalendarCache, CalendarSyncFailure> {
         let (selection, status, nothing_selected) = self.state(id, |_, s| {
             Ok((
                 GoogleCalendarStamp {
@@ -1651,9 +1820,11 @@ impl Integrations {
             ))
         })?;
         match status {
-            AccountStatus::SignedOut => return Err(IntegrationError::SignedOut(id.to_string())),
+            AccountStatus::SignedOut => {
+                return Err(IntegrationError::SignedOut(id.to_string()).into());
+            }
             AccountStatus::ReauthRequired => {
-                return Err(IntegrationError::ReauthRequired(id.to_string()));
+                return Err(IntegrationError::ReauthRequired(id.to_string()).into());
             }
             AccountStatus::Active => {}
         }
@@ -1670,18 +1841,21 @@ impl Integrations {
             })?;
             return Ok(CalendarCache::default());
         }
+        let (window_min, window_max) = snap_google_window(from, to);
         let settings = self.config.settings(id);
         let backend = self.backend(id, &settings)?;
         let read_selection = |grant: &Grant| {
+            let conditional = self.load_google_conditional_cache(id, grant, window_min, window_max);
             backend.calendar(
                 &grant.tokens.access_token,
                 &grant.calendars,
                 grant.calendar_stamp(),
-                from,
-                to,
+                window_min,
+                window_max,
+                &conditional,
             )
         };
-        let mut grant = self.access(id, false)?;
+        let mut grant = self.access(id, RefreshMode::IfStale)?;
         let result = match read_selection(&grant) {
             // The access token was rejected, not necessarily the refresh token. Losses were
             // answered under an accepted token: they leave the selection before refreshing.
@@ -1691,12 +1865,12 @@ impl Integrations {
                 }
                 // Reuse the rejected snapshot so a concurrent rotation is not refreshed
                 // twice; the refreshed grant carries the selection as it stands now.
-                grant = self.refresh_access(id, true, grant)?;
+                grant = self.refresh_access(id, RefreshMode::Forced, grant)?;
                 match read_selection(&grant) {
                     Ok(retried) if retried.rejected() => {
                         self.fail_google_read(id, &grant, &retried.lost)?;
                         self.reauth(id, grant.generation)?;
-                        return Err(IntegrationError::ReauthRequired(id.to_string()));
+                        return Err(IntegrationError::ReauthRequired(id.to_string()).into());
                     }
                     retried => retried,
                 }
@@ -1706,31 +1880,70 @@ impl Integrations {
         let read = match result {
             Ok(read) => read,
             Err(e @ IntegrationError::Forbidden(_)) => {
-                self.deny_google_calendar(id, &grant)?;
-                return Err(e);
+                let stamp = self.deny_google_calendar(id, &grant)?;
+                return Err(CalendarSyncFailure {
+                    error: e,
+                    denial_stamp: Some(stamp),
+                });
             }
             Err(e) => {
                 self.fail_google_read(id, &grant, &[])?;
-                return Err(e);
+                return Err(e.into());
             }
         };
         if let Some(error) = read.failure {
             self.fail_google_read(id, &grant, &read.lost)?;
-            return Err(error);
+            return Err(error.into());
         }
-        let mut cache = CalendarCache {
-            events: read.events,
-        };
-        cache.prune(Utc::now());
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let mut events = Vec::with_capacity(read.events.len());
+        let mut event_calendars = Vec::with_capacity(read.event_calendars.len());
+        let mut window_edge_events = Vec::new();
+        let mut window_edge_calendars = Vec::new();
+        for (event, calendar_id) in read.events.into_iter().zip(read.event_calendars) {
+            if event.end < cutoff {
+                continue;
+            }
+            // Google's `timeMin`/`timeMax` overlap semantics (`end > from && start < to`):
+            // only events overlapping the caller's exact `[from, to]` interval are published
+            // or returned; snapped-hour edge events stay private to `google_sync` for `304`.
+            if event.end > from && event.start < to {
+                events.push(event);
+                event_calendars.push(calendar_id);
+            } else {
+                window_edge_events.push(event);
+                window_edge_calendars.push(calendar_id);
+            }
+        }
+        let mut etags = read.etags;
         self.state_tx(id, |tx| {
             Self::fence_google_read(id, &grant, &tx.s)?;
-            if !read.lost.is_empty() {
+            let live = if !read.lost.is_empty() {
                 let live = Self::withdraw_google_calendars(tx, &grant, &read.lost)?;
-                for event in &mut cache.events {
+                for event in events.iter_mut().chain(window_edge_events.iter_mut()) {
                     event.google = Some(live);
                 }
-            }
-            write_json_private_if_changed(&tx.dir.join(CALENDAR_FILE), &cache)?;
+                etags.retain(|calendar_id, _| tx.s.native_calendar_ids.contains(calendar_id));
+                live
+            } else {
+                grant.calendar_stamp()
+            };
+            let google_sync = (!etags.is_empty()).then_some(GoogleSyncCache {
+                generation: live.generation,
+                selection_generation: live.selection_generation,
+                calendar_fence: tx.s.calendar_fence,
+                window_min,
+                window_max,
+                etags,
+                event_calendars,
+                window_edge_events,
+                window_edge_calendars,
+            });
+            let cache_file = GoogleCalendarCacheFile {
+                events: events.clone(),
+                google_sync,
+            };
+            write_json_private_if_changed(&tx.dir.join(CALENDAR_FILE), &cache_file)?;
             tx.s.capabilities.calendar = if tx.s.native_calendar_ids.is_empty() {
                 Capability::NotRequested
             } else {
@@ -1739,7 +1952,68 @@ impl Integrations {
             tx.s.last_sync = Some(Utc::now());
             Ok(())
         })?;
-        Ok(cache)
+        Ok(CalendarCache { events })
+    }
+
+    /// Loads per-calendar ETags and cached events from the private Google calendar copy
+    /// only when the account generation, selection generation, denial fence and snapped
+    /// sync window all match `grant` exactly. Unreadable or mismatched copies return empty
+    /// (failing closed to a full unconditional GET).
+    fn load_google_conditional_cache(
+        &self,
+        id: IntegrationId,
+        grant: &Grant,
+        window_min: DateTime<Utc>,
+        window_max: DateTime<Utc>,
+    ) -> GoogleConditionalCache {
+        let path = account_dir(&self.data_dir, id).join(CALENDAR_FILE);
+        let Ok(Some(file)) = read_json_opt::<GoogleCalendarCacheFile>(&path) else {
+            return GoogleConditionalCache::default();
+        };
+        let Some(sync) = file.google_sync else {
+            return GoogleConditionalCache::default();
+        };
+        let stamp = grant.calendar_stamp();
+        if sync.generation != stamp.generation
+            || sync.selection_generation != stamp.selection_generation
+            || sync.calendar_fence != grant.calendar_fence
+            || sync.window_min != window_min
+            || sync.window_max != window_max
+            || sync.event_calendars.len() != file.events.len()
+            || sync.window_edge_calendars.len() != sync.window_edge_events.len()
+        {
+            return GoogleConditionalCache::default();
+        }
+        if file
+            .events
+            .iter()
+            .chain(sync.window_edge_events.iter())
+            .any(|e| e.integration != id || e.google != Some(stamp))
+        {
+            return GoogleConditionalCache::default();
+        }
+        let mut out = GoogleConditionalCache::default();
+        for (calendar_id, etag) in sync.etags {
+            if is_valid_http_etag(&etag) && grant.calendars.contains(&calendar_id) {
+                out.etags.insert(calendar_id, etag);
+            }
+        }
+        if out.etags.is_empty() {
+            return out;
+        }
+        for (event, calendar_id) in file.events.into_iter().zip(sync.event_calendars).chain(
+            sync.window_edge_events
+                .into_iter()
+                .zip(sync.window_edge_calendars),
+        ) {
+            if out.etags.contains_key(&calendar_id) {
+                out.events_by_calendar
+                    .entry(calendar_id)
+                    .or_default()
+                    .push(event);
+            }
+        }
+        out
     }
 
     /// The read under `grant` failed. While its selection and calendar fence still stand,
@@ -1884,6 +2158,25 @@ impl Integrations {
     /// Searches the Google Workspace directory. Requires the directory scope in the stored
     /// grant; publication rechecks the current configuration and grant.
     pub fn directory(&self, id: IntegrationId, query: &str) -> Result<Vec<DirectoryPerson>> {
+        self.directory_with(id, query, false)
+    }
+
+    /// Bounded exact-email Google Workspace directory lookup (used for standalone photo
+    /// caching): smaller page size and stops paginating once an exact match is found.
+    pub fn directory_for_email(
+        &self,
+        id: IntegrationId,
+        email: &str,
+    ) -> Result<Vec<DirectoryPerson>> {
+        self.directory_with(id, email, true)
+    }
+
+    fn directory_with(
+        &self,
+        id: IntegrationId,
+        query: &str,
+        exact_email: bool,
+    ) -> Result<Vec<DirectoryPerson>> {
         if id.is_graph() {
             return Err(service_error(
                 "account_required",
@@ -1902,7 +2195,11 @@ impl Integrations {
                     "directory access was not granted at sign-in; sign in again to grant it",
                 ));
             }
-            backend.directory(token, query)
+            if exact_email {
+                backend.directory_for_email(token, query)
+            } else {
+                backend.directory(token, query)
+            }
         })?;
         let current = IntegrationsConfig::load_settings(&self.data_dir, id)?;
         self.state(id, |_, s| {

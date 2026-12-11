@@ -13,6 +13,7 @@ const BODY_LIMIT: u64 = 16 << 20;
 pub(crate) struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
 }
 
 impl Reply {
@@ -25,31 +26,39 @@ impl Reply {
             .map_err(|_| IntegrationError::Service(format!("{what}: unexpected reply")))
     }
 
-    /// 429 and 5xx: worth one retry.
+    /// 408, 429 and 5xx: worth one retry.
     pub fn is_transient(&self) -> bool {
-        self.status == 429 || self.status >= 500
+        matches!(self.status, 408 | 429) || self.status >= 500
     }
 }
 
-/// A provider transport. A failed availability probe leaves `agent` unavailable
+#[derive(Clone)]
+enum Transport {
+    /// Lazily initializes `DEFAULT_AGENT` on first use so `.with_trust_store()`
+    /// never constructs an unused WebPKI agent.
+    Default,
+    Custom(ureq::Agent),
+    Unavailable,
+}
+
+/// A provider transport. A failed availability probe leaves the transport unavailable
 /// before connection, with no bundled-root fallback. Later native verifier
 /// initialization/evaluation errors remain sanitized transfer failures.
 /// Local calendars, removal and plain sign-out never use this transport; only an
 /// explicit revoking sign-out does, after the local sign-out is done.
 #[derive(Clone)]
 pub(crate) struct Http {
-    agent: Option<ureq::Agent>,
+    transport: Transport,
 }
 
 static DEFAULT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 impl Http {
-    /// Verifies TLS against the bundled public (WebPKI) roots.
+    /// Verifies TLS against the bundled public (WebPKI) roots (initialized lazily on use).
     pub fn new() -> Self {
-        let agent = DEFAULT_AGENT
-            .get_or_init(|| Self::build_agent(ureq::tls::TlsConfig::default()))
-            .clone();
-        Self { agent: Some(agent) }
+        Self {
+            transport: Transport::Default,
+        }
     }
 
     /// Use the platform-selected strategy, or an exact injected root snapshot.
@@ -73,14 +82,18 @@ impl Http {
             }
             Ok(_) => {
                 tracing::warn!("system trust store has no roots; provider connections are off");
-                Self { agent: None }
+                Self {
+                    transport: Transport::Unavailable,
+                }
             }
             Err(error) => {
                 tracing::warn!(
                     code = error.code(),
                     "system trust store unreadable; provider connections are off"
                 );
-                Self { agent: None }
+                Self {
+                    transport: Transport::Unavailable,
+                }
             }
         }
     }
@@ -98,19 +111,23 @@ impl Http {
 
     fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
         Self {
-            agent: Some(Self::build_agent(tls)),
+            transport: Transport::Custom(Self::build_agent(tls)),
         }
     }
 
     /// The transport, or `trust_store_unavailable` when no trust anchors could be read.
     /// Callers check it before user-visible steps (opening a sign-in browser).
     pub fn ready(&self) -> Result<&ureq::Agent> {
-        self.agent.as_ref().ok_or_else(|| {
-            crate::service::service_error(
+        match &self.transport {
+            Transport::Default => Ok(
+                DEFAULT_AGENT.get_or_init(|| Self::build_agent(ureq::tls::TlsConfig::default()))
+            ),
+            Transport::Custom(agent) => Ok(agent),
+            Transport::Unavailable => Err(crate::service::service_error(
                 "trust_store_unavailable",
                 "the system trust store could not be read, so provider connections are off; local calendars and sign-out still work",
-            )
-        })
+            )),
+        }
     }
 
     /// `application/x-www-form-urlencoded` POST (token and device endpoints).
@@ -142,17 +159,21 @@ impl Http {
         read(resp)
     }
 
-    /// GET with an optional bearer token, query pairs and extra headers.
+    /// GET with an optional bearer token, query pairs, extra headers and optional `If-None-Match`.
     pub fn get(
         &self,
         url: &str,
         bearer: Option<&str>,
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
+        if_none_match: Option<&str>,
     ) -> Result<Reply> {
         let mut req = self.ready()?.get(url).query_pairs(query.iter().copied());
         if let Some(token) = bearer {
             req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(etag) = if_none_match {
+            req = req.header("If-None-Match", etag);
         }
         for (k, v) in headers {
             req = req.header(*k, *v);
@@ -162,17 +183,46 @@ impl Http {
 }
 
 fn read(resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Reply> {
+    read_with_limit(resp, BODY_LIMIT)
+}
+
+fn read_with_limit(
+    resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
+) -> Result<Reply> {
+    use std::io::Read as _;
+
     let mut resp = resp.map_err(|e| IntegrationError::Transient(error_kind(&e).into()))?;
     let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .with_config()
-        .limit(BODY_LIMIT)
-        .read_to_vec()
-        .map_err(|e| {
-            IntegrationError::Transient(format!("reading the reply: {}", error_kind(&e)))
-        })?;
-    Ok(Reply { status, body })
+    let etag = resp
+        .headers()
+        .get(ureq::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    // ureq's `.limit(...)` bounds compressed wire bytes inside its gzip decoder;
+    // the outer `.take(limit + 1)` also caps decompressed output against gzip bombs.
+    let cap = limit.saturating_add(1);
+    let mut reader = resp.body_mut().with_config().limit(cap).reader().take(cap);
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).map_err(|e| {
+        let ureq_err: ureq::Error = e.into();
+        IntegrationError::Transient(format!("reading the reply: {}", error_kind(&ureq_err)))
+    })?;
+    if body.len() as u64 > limit {
+        return Err(IntegrationError::Transient(
+            "reading the reply: reply too large".into(),
+        ));
+    }
+    Ok(Reply { status, body, etag })
+}
+
+pub(crate) fn is_reply_too_large(error: &IntegrationError) -> bool {
+    matches!(
+        error,
+        IntegrationError::Transient(msg) if msg.contains("reply too large")
+    )
 }
 
 fn error_kind(e: &ureq::Error) -> &'static str {

@@ -1316,8 +1316,8 @@ pub(super) fn person_photo(
     let cached = per_account(&ids, account.is_some(), |id| {
         for email in &person.emails {
             let people = match &account {
-                Some(account) => service.account_directory(account, email)?.people,
-                None => service.directory(id, email)?,
+                Some(account) => service.account_directory_for_email(account, email)?.people,
+                None => service.directory_for_email(id, email)?,
             };
             for remote in people {
                 if !remote

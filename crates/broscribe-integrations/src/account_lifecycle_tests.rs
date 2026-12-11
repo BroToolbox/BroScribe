@@ -274,7 +274,7 @@ fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_
         .unwrap()
         .clone();
     let old_credentials = credentials(&h, &a.account);
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.grants.lock().unwrap() = BASE_ONLY.into();
     h.service.keep_account_alive(&a.account).unwrap();
     let narrowed = current(&h, &a.account);
@@ -357,7 +357,7 @@ fn narrower_refresh_preserves_own_authority_and_cache_but_revokes_only_optional_
     );
 
     // A broad provider reply to a later base-only refresh is not a new optional opt-in.
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.grants.lock().unwrap() = ALL_GRANTS.into();
     h.service.keep_account_alive(&a.account).unwrap();
     let read = h.sync(&a.account);
@@ -458,7 +458,7 @@ fn optional_refresh_rejection_requires_explicit_base_reconnect_without_hidden_sc
         .join(a.account.account_id.as_str())
         .join(CALENDAR_FILE);
     let private_cache = std::fs::read(&cache_path).unwrap();
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     let before_credentials = credentials(&h, &a.account);
     *h.cloud.oauth_error.lock().unwrap() = Some(json!({"error":"invalid_scope"}));
     let before = h.server.requests.lock().unwrap().len();
@@ -783,6 +783,8 @@ fn concurrent_accounts() -> Accounts {
         stop,
         thread: Some(server_thread),
         requests,
+        wire_tx_bytes: Arc::new(AtomicUsize::new(0)),
+        wire_rx_bytes: Arc::new(AtomicUsize::new(0)),
     };
     let tmp = tempfile::tempdir().unwrap();
     let secrets = Arc::new(FakeSecretStore::default());
@@ -910,7 +912,7 @@ fn reduced_refresh_cannot_publish_an_optional_response_started_under_old_permiss
         service.sync_account(&account, Utc::now(), Utc::now() + Delta::days(1))
     });
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.grants.lock().unwrap() = BASE_ONLY.into();
     h.service.keep_account_alive(&a.account).unwrap();
     release_tx.send(()).unwrap();
@@ -1049,7 +1051,7 @@ fn reduced_refresh_fences_a_group_catalog_fetched_under_the_old_grant() {
     let account = a.account.clone();
     let old_catalog = thread::spawn(move || service.list_calendars(&account));
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.grants.lock().unwrap() = BASE_ONLY.into();
     h.service.keep_account_alive(&a.account).unwrap();
     release_tx.send(()).unwrap();
@@ -1237,7 +1239,7 @@ fn a_narrowing_refresh_stops_claiming_copies_of_the_routes_it_withdrew() {
             .iter()
             .all(|route| route.copy == RouteCopy::Fresh && route.cached_events == 1)
     );
-    h.expire(&a.account);
+    h.age_refresh(&a.account);
     *h.cloud.grants.lock().unwrap() = BASE_ONLY.into();
     h.service.keep_account_alive(&a.account).unwrap();
     let account = current(&h, &a.account);
