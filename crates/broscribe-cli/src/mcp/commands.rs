@@ -69,18 +69,12 @@ impl CommandJob {
                     crate::cmd::dispatch(ctx, command)?;
                     Ok::<_, Error>(ctx.captured_json.take())
                 })?;
-            match (captured, out.is_empty()) {
-                (Some(value), true) => Ok(value),
-                (Some(first), false) => {
-                    let mut combined =
-                        serde_json::to_vec(&first).map_err(|e| Error::Internal(e.to_string()))?;
-                    combined.push(b'\n');
-                    combined.extend_from_slice(&out);
-                    serde_json::from_slice(&combined).map_err(|e| {
-                        Error::Internal(format!("command did not return a JSON result: {e}"))
-                    })
-                }
-                (None, _) => serde_json::from_slice(&out).map_err(|e| {
+            match captured {
+                Some(value) if out.iter().all(u8::is_ascii_whitespace) => Ok(value),
+                Some(_) => Err(Error::Internal(
+                    "command wrote multiple JSON results".into(),
+                )),
+                None => serde_json::from_slice(&out).map_err(|e| {
                     Error::Internal(format!("command did not return a JSON result: {e}"))
                 }),
             }

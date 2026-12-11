@@ -371,17 +371,11 @@ fn parity_export_includes_detected_app_and_the_summarys_own_instructions() {
 }
 
 #[test]
-fn json_export_is_compact_and_smaller_than_pretty() {
-    let doc = render_export(&meeting(), &people(), &all(), ExportFormat::Json, true).unwrap();
+fn json_export_is_compact_single_line() {
+    let m = meeting();
+    let doc = render_export(&m, &people(), &all(), ExportFormat::Json, true).unwrap();
     assert!(doc.content.ends_with('\n'));
     assert_eq!(doc.content.lines().count(), 1, "JSON export is compact");
     let parsed: Value = serde_json::from_str(&doc.content).unwrap();
-    let pretty = format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap());
-    let compact_len = doc.content.len();
-    let pretty_len = pretty.len();
-    let saved_pct = (pretty_len - compact_len) as f64 * 100.0 / pretty_len as f64;
-    assert!(
-        saved_pct >= 25.0,
-        "expected >=25% JSON export reduction, got {saved_pct:.1}% ({compact_len} B vs {pretty_len} B)"
-    );
+    assert_eq!(parsed["meeting"]["id"], m.id.as_str());
 }

@@ -336,12 +336,14 @@ pub(super) struct SpeakerInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderInput {
+    /// Provider ID from list_providers.
     pub(super) id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateInputId {
+    /// Template ID from list_templates.
     pub(super) template_id: String,
 }
 
@@ -354,7 +356,7 @@ pub(super) struct IntegrationFilter {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionInput {
-    /// Exact recording session ID.
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
 }
 
@@ -446,6 +448,7 @@ pub(super) struct StartRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BookmarkRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     pub(super) label: Option<String>,
 }
@@ -453,6 +456,7 @@ pub(super) struct BookmarkRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NoteRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     pub(super) text: String,
 }
@@ -460,6 +464,7 @@ pub(super) struct NoteRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LangRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     /// BCP 47 tag.
     pub(super) language: String,
@@ -468,6 +473,7 @@ pub(super) struct LangRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TagRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     /// `+tag`/`tag` adds, `-tag` removes.
     #[serde(default)]
@@ -477,6 +483,7 @@ pub(super) struct TagRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ParticipantRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     pub(super) action: ParticipantArg,
     /// Person ID/email/name.
@@ -486,6 +493,7 @@ pub(super) struct ParticipantRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TitleRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     /// Single non-empty line.
     pub(super) title: String,
@@ -494,6 +502,7 @@ pub(super) struct TitleRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutoStopRecordingInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
     pub(super) enabled: bool,
     /// Detected app ID (requires `enabled: true`).
@@ -503,6 +512,7 @@ pub(super) struct AutoStopRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordingPromptInput {
+    /// Prompt ID from list_recording_prompts.
     pub(super) prompt_id: String,
     pub(super) action: RecordingAnswer,
 }
@@ -510,7 +520,9 @@ pub(super) struct RecordingPromptInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveAttributeInput {
+    /// Exact active session ID from recording/daemon status.
     pub(super) session_id: String,
+    /// Turn ID from get_live_preview.
     pub(super) turn_id: String,
     pub(super) revision: u64,
     pub(super) epoch: u64,
@@ -528,7 +540,9 @@ pub(super) struct LiveAttributeInput {
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveDismissInput {
     pub(super) meeting_id: String,
+    /// From list_live_speaker_reviews.
     pub(super) decision: u64,
+    /// From list_live_speaker_reviews.
     pub(super) review_key: String,
 }
 
@@ -651,6 +665,7 @@ pub(super) struct MeetingClipInput {
 pub(super) struct PersonClipInput {
     /// Person ID/name/alias/email.
     pub(super) person: String,
+    /// Sample ID from list_person_samples.
     pub(super) sample_id: String,
     /// New `.wav` path outside library/data dir.
     pub(super) out: PathBuf,
@@ -686,6 +701,7 @@ pub(super) struct TextSizeInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThemeInput {
+    /// Theme choice.
     pub(super) theme: ThemeArg,
 }
 
@@ -725,7 +741,7 @@ pub(super) struct ReplaceWordsInput {
     /// New full list (`[]` clears; <=1,000, <=256 B each).
     #[schemars(length(max = 1000))]
     pub(super) words: Vec<String>,
-    /// `true` to confirm replacement.
+    /// `true` to confirm replacement, including any omitted terms.
     #[serde(default)]
     pub(super) confirm: bool,
 }
@@ -733,6 +749,7 @@ pub(super) struct ReplaceWordsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoveWordInput {
+    /// Word from get_word_list.
     pub(super) word: String,
     /// `true` to confirm removal.
     #[serde(default)]
@@ -865,6 +882,7 @@ pub(super) struct NewTemplateInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EditTemplateInput {
+    /// Template ID from list_templates.
     pub(super) template_id: String,
     pub(super) name: Option<String>,
     pub(super) description: Option<String>,
@@ -876,6 +894,7 @@ pub(super) struct EditTemplateInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateAutoInput {
+    /// Template ID from list_templates.
     pub(super) template_id: String,
     pub(super) enabled: bool,
 }
@@ -890,6 +909,7 @@ pub(super) struct InstructionsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfigurationInput {
+    /// Provider ID from list_providers.
     pub(super) id: String,
     /// Base URL (no credentials).
     pub(super) base_url: String,
@@ -1022,6 +1042,7 @@ pub(super) struct UpcomingCalendarArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DismissFailedJobInput {
+    /// Failed job ID from list_activity.
     pub(super) job_id: String,
     /// Optional attempt token to fence newer failures.
     pub(super) attempt: Option<String>,

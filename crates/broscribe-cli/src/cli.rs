@@ -1474,7 +1474,7 @@ pub(crate) enum TextSizeArg {
     Largest,
 }
 
-/// `config::ThemeChoice`.
+// Maps to `config::ThemeChoice`.
 #[derive(Clone, Copy, Debug, ValueEnum, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ThemeArg {

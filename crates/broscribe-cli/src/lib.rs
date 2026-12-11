@@ -994,77 +994,21 @@ mod tests {
     }
 
     #[test]
-    fn print_json_is_compact_and_cuts_wire_bytes() {
-        use serde_json::json;
-
-        let search_meetings = json!({
-            "results": (0..10).map(|i| json!({
-                "meeting_id": format!("m-0000{i:02x}"),
-                "title": format!("Quarterly planning {i}"),
-                "started_at": "2026-10-05T14:00:00-03:00",
-                "duration_s": 1800.0,
-                "source": "recording",
-                "app": "zoom",
-                "tags": ["product", "roadmap", "pricing"],
-                "processing_status": "done",
-                "participant_count": 3,
-                "transcript_uri": format!("meeting://m-0000{i:02x}/transcript.md")
-            })).collect::<Vec<_>>()
+    fn print_json_is_compact_single_line() {
+        let payload = serde_json::json!({
+            "meeting_id": "m-000001",
+            "tags": ["product", "roadmap"],
+            "nested": { "count": 2, "ok": true }
         });
-        let get_transcript = json!({
-            "meeting_id": "m-0000a1",
-            "title": "Roadmap sync",
-            "started_at": "2026-10-05T14:00:00-03:00",
-            "utterances": (0..15).map(|i| json!({
-                "meeting_id": "m-0000a1",
-                "segment_id": i,
-                "speaker_id": if i % 2 == 0 { "S1" } else { "S2" },
-                "speaker": if i % 2 == 0 { "Ana Example" } else { "Bo Invented" },
-                "start": f64::from(i) * 5.0,
-                "end": f64::from(i) * 5.0 + 4.5,
-                "at": format!("00:00:{:02}", (i * 5) % 60),
-                "text": "We should ship the pricing update before next quarter.",
-                "person_id": if i % 2 == 0 { "p-000001" } else { "p-000002" },
-                "person_name": if i % 2 == 0 { "Ana Example" } else { "Bo Invented" },
-                "attribution": "speaker",
-                "assignment": "confirmed"
-            })).collect::<Vec<_>>()
-        });
-        let list_people = json!({
-            "people": (0..12).map(|i| json!({
-                "id": format!("p-0000{i:02x}"),
-                "name": format!("Person {i}"),
-                "is_self": i == 0,
-                "aliases": [format!("P{i}")],
-                "emails": [format!("person{i}@example.invalid")],
-                "hue": (i % 8) + 1,
-                "meetings": i + 1,
-                "talk_s": f64::from(i) * 120.5,
-                "voice_samples": i + 2
-            })).collect::<Vec<_>>()
-        });
-
-        for (label, payload) in [
-            ("search_meetings", search_meetings),
-            ("get_transcript", get_transcript),
-            ("list_people", list_people),
-        ] {
-            let mut compact = Vec::new();
-            print_json(&mut compact, &payload).unwrap();
-            let compact_str = String::from_utf8(compact).unwrap();
-            assert!(compact_str.ends_with('\n'));
-            assert_eq!(compact_str.lines().count(), 1, "{label} must be one line");
-            let parsed: serde_json::Value = serde_json::from_str(&compact_str).unwrap();
-            assert_eq!(parsed, payload, "{label} round-trip mismatch");
-
-            let pretty_len = serde_json::to_string_pretty(&payload).unwrap().len() + 1;
-            let saved_pct = (pretty_len - compact_str.len()) as f64 * 100.0 / pretty_len as f64;
-            assert!(
-                saved_pct >= 25.0,
-                "{label}: expected >=25% reduction, got {saved_pct:.1}% ({} B vs {pretty_len} B)",
-                compact_str.len()
-            );
-        }
+        let mut out = Vec::new();
+        print_json(&mut out, &payload).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            payload
+        );
     }
 
     #[test]

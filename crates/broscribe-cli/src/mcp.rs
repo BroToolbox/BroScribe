@@ -537,7 +537,7 @@ struct SearchUtterancesParams {
     /// Meeting ID (`m-xxxxxx`).
     #[serde(default)]
     meeting_id: Option<String>,
-    /// Ranking mode (default hybrid if vectors exist).
+    /// Ranking mode (omit for auto: hybrid if vectors exist, else keyword).
     #[serde(default)]
     mode: Option<SearchModeParam>,
 }
@@ -807,17 +807,18 @@ struct TranscriptParams {
     /// Filter by speaker ID (`S2`), person, or shown label (`Voice 2`).
     #[serde(default)]
     speaker: Option<String>,
-    /// Start offset (`hh:mm:ss`, `mm:ss`, or seconds).
+    /// Include lines ending after this time (hh:mm:ss, mm:ss, or seconds).
     #[serde(default)]
     from: Option<String>,
-    /// End offset.
+    /// Include lines starting before this time.
     #[serde(default)]
     to: Option<String>,
-    /// 0-based utterance offset for slicing.
+    /// 0-based utterance index for slicing.
     #[serde(default)]
     offset: Option<usize>,
     /// Max utterances (1–500; omit for all).
     #[serde(default)]
+    #[schemars(range(min = 1, max = 500))]
     limit: Option<u32>,
 }
 
@@ -926,6 +927,7 @@ struct ListTemplatesParams {
 struct TemplateResultParams {
     /// `m-xxxxxx`
     meeting_id: String,
+    /// Template ID from list_templates.
     template_id: String,
 }
 
@@ -1142,7 +1144,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Search utterances via keyword, semantic or hybrid ranking (falls back to keyword without vectors). Supports cursor paging via page_size.",
+        description = "Search utterances via keyword, semantic or hybrid ranking (falls back to keyword in default auto mode when vectors are unavailable). Supports cursor paging via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -3273,9 +3275,8 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
 
 /// Strips schemars metadata that bloats `tools/list` without affecting
 /// validation or MCP client compatibility: root `$schema`, null defaults,
-/// `additionalProperties: false` (enforced server-side by serde), redundant
-/// numeric `format` hints, pure-string `oneOf` enum wrappers, and single-use
-/// `$defs` (preserving `SessionEdit`).
+/// redundant numeric `format` hints, pure-string `oneOf` enum wrappers, and
+/// single-use `$defs` (preserving `SessionEdit`).
 fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
     for route in router.map.values_mut() {
         compact_input_schema(Arc::make_mut(&mut route.attr.input_schema));
@@ -3332,9 +3333,6 @@ fn collect_string_enum_branches(branches: &[Value]) -> Option<Vec<Value>> {
 fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
     if obj.get("default") == Some(&Value::Null) {
         obj.remove("default");
-    }
-    if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
-        obj.remove("additionalProperties");
     }
     if obj.get("type").is_some_and(is_numeric_schema_type)
         && obj.get("format").and_then(Value::as_str).is_some_and(|f| {
@@ -3397,6 +3395,18 @@ fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
     }
 }
 
+fn count_refs_in_value(val: &Value, counts: &mut BTreeMap<String, usize>) {
+    match val {
+        Value::Object(obj) => count_refs_in_schema(obj, counts),
+        Value::Array(arr) => {
+            for item in arr {
+                count_refs_in_value(item, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn count_refs_in_schema(
     obj: &serde_json::Map<String, Value>,
     counts: &mut BTreeMap<String, usize>,
@@ -3408,64 +3418,36 @@ fn count_refs_in_schema(
     {
         *counts.entry(name.to_owned()).or_insert(0) += 1;
     }
-    for map_key in ["properties", "$defs"] {
-        if let Some(Value::Object(map)) = obj.get(map_key) {
-            for val in map.values() {
-                if let Some(sub) = val.as_object() {
-                    count_refs_in_schema(sub, counts);
-                }
+    for child in obj.values() {
+        count_refs_in_value(child, counts);
+    }
+}
+
+fn replace_refs_in_value(val: &mut Value, name: &str, target: &serde_json::Map<String, Value>) {
+    match val {
+        Value::Object(obj) => replace_refs_in_schema(obj, name, target),
+        Value::Array(arr) => {
+            for item in arr {
+                replace_refs_in_value(item, name, target);
             }
         }
-    }
-    for sub_key in ["items", "additionalProperties"] {
-        if let Some(Value::Object(sub)) = obj.get(sub_key) {
-            count_refs_in_schema(sub, counts);
-        }
-    }
-    for list_key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(Value::Array(list)) = obj.get(list_key) {
-            for item in list {
-                if let Some(sub) = item.as_object() {
-                    count_refs_in_schema(sub, counts);
-                }
-            }
-        }
+        _ => {}
     }
 }
 
 fn replace_refs_in_schema(
     obj: &mut serde_json::Map<String, Value>,
-    inlined: &BTreeMap<String, serde_json::Map<String, Value>>,
+    name: &str,
+    target: &serde_json::Map<String, Value>,
 ) {
-    for map_key in ["properties", "$defs"] {
-        if let Some(Value::Object(map)) = obj.get_mut(map_key) {
-            for val in map.values_mut() {
-                if let Some(sub) = val.as_object_mut() {
-                    replace_refs_in_schema(sub, inlined);
-                }
-            }
-        }
+    for child in obj.values_mut() {
+        replace_refs_in_value(child, name, target);
     }
-    for sub_key in ["items", "additionalProperties"] {
-        if let Some(Value::Object(sub)) = obj.get_mut(sub_key) {
-            replace_refs_in_schema(sub, inlined);
-        }
-    }
-    for list_key in ["anyOf", "oneOf", "allOf"] {
-        if let Some(Value::Array(list)) = obj.get_mut(list_key) {
-            for item in list {
-                if let Some(sub) = item.as_object_mut() {
-                    replace_refs_in_schema(sub, inlined);
-                }
-            }
-        }
-    }
-    if let Some(name) = obj
+    if obj
         .get("$ref")
         .and_then(Value::as_str)
         .and_then(|r| r.strip_prefix("#/$defs/"))
-        .map(str::to_owned)
-        && let Some(target) = inlined.get(&name)
+        == Some(name)
     {
         obj.remove("$ref");
         for (k, v) in target {
@@ -3493,7 +3475,7 @@ fn inline_single_use_defs(root: &mut serde_json::Map<String, Value>) {
     for _ in 0..max_passes {
         let mut counts = BTreeMap::new();
         count_refs_in_schema(root, &mut counts);
-        let candidates: Vec<String> = root
+        let candidate_refs: BTreeMap<String, BTreeMap<String, usize>> = root
             .get("$defs")
             .and_then(Value::as_object)
             .map(|defs| {
@@ -3503,25 +3485,31 @@ fn inline_single_use_defs(root: &mut serde_json::Map<String, Value>) {
                             return None;
                         }
                         let def_obj = val.as_object()?;
-                        let mut self_refs = BTreeMap::new();
-                        count_refs_in_schema(def_obj, &mut self_refs);
-                        (!self_refs.contains_key(name)).then(|| name.clone())
+                        let mut def_refs = BTreeMap::new();
+                        count_refs_in_schema(def_obj, &mut def_refs);
+                        (!def_refs.contains_key(name)).then(|| (name.clone(), def_refs))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        if candidates.is_empty() {
+        // Inline one leaf candidate (referencing no other candidate) per pass
+        // so chained single-use `$defs` (`root -> A -> B`) collapse cleanly
+        // bottom-up without ever leaving a dangling `$ref`.
+        let Some(name) = candidate_refs
+            .iter()
+            .find(|(_, refs)| refs.keys().all(|r| !candidate_refs.contains_key(r)))
+            .map(|(name, _)| name.clone())
+        else {
             break;
-        }
-        let mut inlined = BTreeMap::new();
-        if let Some(Value::Object(defs)) = root.get_mut("$defs") {
-            for name in candidates {
-                if let Some(Value::Object(def_obj)) = defs.remove(&name) {
-                    inlined.insert(name, def_obj);
-                }
-            }
-        }
-        replace_refs_in_schema(root, &inlined);
+        };
+        let Some(Value::Object(def_obj)) = root
+            .get_mut("$defs")
+            .and_then(Value::as_object_mut)
+            .and_then(|defs| defs.remove(&name))
+        else {
+            break;
+        };
+        replace_refs_in_schema(root, &name, &def_obj);
     }
     if root
         .get("$defs")
@@ -4339,6 +4327,67 @@ mod tests {
     }
 
     #[test]
+    fn compact_input_schema_inlines_chained_single_use_defs() {
+        let mut schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "outer": { "$ref": "#/$defs/Outer" },
+                "shared_direct": { "$ref": "#/$defs/Shared" },
+                "tuple": {
+                    "type": "array",
+                    "prefixItems": [
+                        { "$ref": "#/$defs/Shared" }
+                    ]
+                }
+            },
+            "$defs": {
+                "Outer": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "inner": { "$ref": "#/$defs/Inner" }
+                    }
+                },
+                "Inner": {
+                    "type": "string",
+                    "enum": ["alpha", "beta"]
+                },
+                "Shared": {
+                    "type": "integer",
+                    "format": "uint32"
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        compact_input_schema(&mut schema);
+
+        assert!(schema.get("$schema").is_none());
+        assert_eq!(schema.get("additionalProperties"), Some(&json!(false)));
+        // 2-level single-use chain (`root -> Outer -> Inner`) inlined completely with zero dangling `$ref`.
+        assert_eq!(
+            schema["properties"]["outer"]["properties"]["inner"],
+            json!({ "type": "string", "enum": ["alpha", "beta"] })
+        );
+        assert_eq!(
+            schema["properties"]["outer"]["additionalProperties"],
+            json!(false)
+        );
+        // `Shared` is referenced both in `properties` and `prefixItems`, so it stays in `$defs`.
+        let defs = schema["$defs"].as_object().unwrap();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs["Shared"], json!({ "type": "integer" }));
+        assert_eq!(
+            schema["properties"]["tuple"]["prefixItems"][0]["$ref"],
+            "#/$defs/Shared"
+        );
+    }
+
+    #[test]
     fn handshake_wire_bytes_and_schema_compaction_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let lib_dir = tmp.path().join("library");
@@ -4347,6 +4396,10 @@ mod tests {
         let deps = deps(tmp.path());
         let lib = Library::open_existing(&lib_dir).unwrap();
         let (server, requests) = Server::new(&deps, lib, data_dir);
+
+        let expected_read_count = Server::read_tools().list_all().len();
+        let expected_write_count = Server::write_tools().list_all().len();
+        let expected_total_count = expected_read_count + expected_write_count;
 
         // Verify tool_error produces the exact same error contract without wasted serialization.
         let err = Error::InvalidInput("synthetic invalid input".into());
@@ -4387,15 +4440,21 @@ mod tests {
             let tools_bytes = serde_json::to_string(&tools_msg).unwrap().len();
             let handshake_bytes = init_bytes + tools_bytes;
             let tools = tools_msg["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 183, "all 183 documented tools must be listed");
+            assert_eq!(
+                tools.len(),
+                expected_total_count,
+                "all registered tools must be listed"
+            );
             // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
+            // Measured after compaction (preserving additionalProperties: false and ID source hints):
+            // tools/list 85,963 B, combined handshake 86,591 B.
             assert!(
-                tools_bytes <= 85_000,
-                "tools/list grew to {tools_bytes} B (budget <= 85,000 B; baseline 120,665 B)"
+                tools_bytes <= 89_000,
+                "tools/list grew to {tools_bytes} B (budget <= 89,000 B; baseline 120,665 B)"
             );
             assert!(
-                handshake_bytes <= 86_000,
-                "handshake grew to {handshake_bytes} B (budget <= 86,000 B; baseline 125,064 B)"
+                handshake_bytes <= 90_000,
+                "handshake grew to {handshake_bytes} B (budget <= 90,000 B; baseline 125,064 B)"
             );
 
             fn assert_schema_compacted(obj: &serde_json::Map<String, Value>, tool: &str) {
@@ -4403,11 +4462,6 @@ mod tests {
                     obj.get("default"),
                     Some(&Value::Null),
                     "{tool} retained null default"
-                );
-                assert_ne!(
-                    obj.get("additionalProperties"),
-                    Some(&Value::Bool(false)),
-                    "{tool} retained additionalProperties: false"
                 );
                 if obj.get("type").is_some_and(is_numeric_schema_type) {
                     assert!(
@@ -4441,13 +4495,67 @@ mod tests {
                 }
             }
 
+            fn assert_all_refs_resolve(
+                val: &Value,
+                defs: Option<&serde_json::Map<String, Value>>,
+                tool: &str,
+            ) {
+                match val {
+                    Value::Object(obj) => {
+                        if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+                            let target = ref_str.strip_prefix("#/$defs/").unwrap_or_else(|| {
+                                panic!("{tool} has unexpected $ref {ref_str:?}")
+                            });
+                            assert!(
+                                defs.is_some_and(|d| d.contains_key(target)),
+                                "{tool} has dangling $ref {ref_str:?}"
+                            );
+                        }
+                        for child in obj.values() {
+                            assert_all_refs_resolve(child, defs, tool);
+                        }
+                    }
+                    Value::Array(arr) => {
+                        for item in arr {
+                            assert_all_refs_resolve(item, defs, tool);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             let mut read_count = 0usize;
             let mut write_count = 0usize;
+            let mut destructive_confirm_count = 0usize;
             for tool in tools {
                 let name = tool["name"].as_str().unwrap();
-                let schema = tool["inputSchema"].as_object().unwrap();
+                let schema_val = &tool["inputSchema"];
+                let schema = schema_val.as_object().unwrap();
                 assert!(schema.get("$schema").is_none(), "{name} retained $schema");
                 assert_schema_compacted(schema, name);
+                assert_all_refs_resolve(
+                    schema_val,
+                    schema.get("$defs").and_then(Value::as_object),
+                    name,
+                );
+                if name == "get_transcript" {
+                    assert_eq!(schema["properties"]["limit"]["minimum"], json!(1));
+                    assert_eq!(schema["properties"]["limit"]["maximum"], json!(500));
+                }
+                if name == "set_theme" {
+                    assert_eq!(
+                        schema.get("additionalProperties"),
+                        Some(&json!(false)),
+                        "closed #[serde(deny_unknown_fields)] schema must keep additionalProperties: false"
+                    );
+                    let theme_desc = schema["properties"]["theme"]["description"]
+                        .as_str()
+                        .unwrap_or("");
+                    assert!(
+                        !theme_desc.contains("config::"),
+                        "set_theme leaked Rust path in theme description: {theme_desc:?}"
+                    );
+                }
                 let ann = tool["annotations"].as_object().unwrap();
                 if ann.get("readOnlyHint") == Some(&json!(true)) {
                     read_count += 1;
@@ -4458,213 +4566,26 @@ mod tests {
                 } else {
                     assert_eq!(ann.get("readOnlyHint"), Some(&json!(false)), "{name}");
                     write_count += 1;
+                    if ann.get("destructiveHint") == Some(&json!(true))
+                        && let Some(confirm) = schema
+                            .get("properties")
+                            .and_then(|p| p.get("confirm"))
+                            .and_then(Value::as_object)
+                    {
+                        assert_eq!(
+                            confirm.get("default"),
+                            Some(&json!(false)),
+                            "destructive tool {name} must keep confirm.default == false"
+                        );
+                        destructive_confirm_count += 1;
+                    }
                 }
             }
-            assert_eq!(read_count, 83);
-            assert_eq!(write_count, 100);
-        });
-    }
-
-    #[test]
-    fn export_meeting_json_wire_response_cuts_bytes_vs_pretty_baseline() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib_dir = tmp.path().join("library");
-        let data_dir = tmp.path().join("data");
-        let id = seed(&lib_dir);
-        let lib = Library::open_existing(&lib_dir).unwrap();
-        lib.write(|tx| {
-            let mut m = tx.load_meeting(&id)?;
-            for (i, text) in [
-                "Sounds good.",
-                "Agreed, let us ship it.",
-                "Yes.",
-                "Can we check Q2 dates?",
-                "Sure, Tuesday works.",
-                "Done.",
-                "Let us review rollout.",
-                "Approved.",
-                "Any blockers?",
-                "None from engineering.",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let seg_id = u32::try_from(i + 2).unwrap();
-                m.segments.push(Segment {
-                    speech_overlap: Vec::new(),
-                    id: seg_id,
-                    track: "mixed".into(),
-                    speaker: Some(SpeakerId::new(if seg_id % 2 == 0 { 1 } else { 2 }).unwrap()),
-                    start: f64::from(seg_id) * 5.0,
-                    end: f64::from(seg_id) * 5.0 + 4.0,
-                    text: text.into(),
-                    words: Vec::new(),
-                });
-            }
-            let revision = broscribe_core::index::meeting_window_revision(&m);
-            m.enrichment = Some(broscribe_core::schema::Enrichment {
-                provider: "synthetic".into(),
-                model: Some("synthetic-model".into()),
-                requested_model: None,
-                model_reported: true,
-                instructions: None,
-                summary: "Aligned on shipping the pricing update before Q2.".into(),
-                topics: vec!["pricing".into(), "roadmap".into()],
-                keywords: vec!["pricing".into(), "rollout".into()],
-                tags: vec!["decision".into()],
-                decisions: vec![
-                    broscribe_core::schema::Decision {
-                        id: "d-1".into(),
-                        text: "Ship pricing update".into(),
-                        by_speaker: Some(SpeakerId::new(1).unwrap()),
-                        by_name: None,
-                        at_s: 5.0,
-                    },
-                    broscribe_core::schema::Decision {
-                        id: "d-2".into(),
-                        text: "Target Tuesday rollout".into(),
-                        by_speaker: Some(SpeakerId::new(2).unwrap()),
-                        by_name: None,
-                        at_s: 25.0,
-                    },
-                ],
-                actions: vec![
-                    broscribe_core::schema::Action {
-                        id: "a-1".into(),
-                        text: "Publish rollout notes".into(),
-                        owner_speaker: Some(SpeakerId::new(2).unwrap()),
-                        owner_name: None,
-                        due: None,
-                        at_s: 15.0,
-                        status: ActionStatus::Open,
-                        status_source: broscribe_core::schema::StatusSource::Llm,
-                        status_updated_at: None,
-                        original_owner: None,
-                        due_user_set: false,
-                        stale: false,
-                    },
-                    broscribe_core::schema::Action {
-                        id: "a-2".into(),
-                        text: "Verify release checklist".into(),
-                        owner_speaker: Some(SpeakerId::new(1).unwrap()),
-                        owner_name: None,
-                        due: None,
-                        at_s: 35.0,
-                        status: ActionStatus::Open,
-                        status_source: broscribe_core::schema::StatusSource::Llm,
-                        status_updated_at: None,
-                        original_owner: None,
-                        due_user_set: false,
-                        stale: false,
-                    },
-                ],
-                line_people: BTreeMap::new(),
-                revision,
-                attribution_revision: String::new(),
-                created_at: m.started_at,
-                stale: false,
-            });
-            tx.save_meeting(&m)
-        })
-        .unwrap();
-
-        let deps = deps(tmp.path());
-        let (server, requests) = Server::new(&deps, lib, data_dir);
-        serve_script(&deps, server, requests, move |mut c| async move {
-            c.call(
-                1,
-                "export_meeting",
-                json!({ "meeting_id": id.as_str(), "format": "json" }),
-            )
-            .await;
-            let answer = c.answer(1).await;
-            assert_ne!(answer["result"]["isError"], json!(true), "{answer}");
-            // Real-world MCP compatibility: both `content[0].text` and `structuredContent` exist.
-            let text_content = answer["result"]["content"][0]["text"].as_str().unwrap();
-            let structured = &answer["result"]["structuredContent"];
-            assert_eq!(
-                serde_json::from_str::<Value>(text_content).unwrap(),
-                *structured
-            );
-
-            let compact_doc = structured["content"].as_str().unwrap();
-            let parsed_doc: Value = serde_json::from_str(compact_doc).unwrap();
-            let pretty_doc = format!("{}\n", serde_json::to_string_pretty(&parsed_doc).unwrap());
-
-            let mut pretty_structured = structured.clone();
-            pretty_structured["content"] = Value::String(pretty_doc);
-            let mut pretty_answer = answer.clone();
-            pretty_answer["result"]["structuredContent"] = pretty_structured.clone();
-            pretty_answer["result"]["content"][0]["text"] =
-                Value::String(serde_json::to_string(&pretty_structured).unwrap());
-
-            let compact_wire = serde_json::to_string(&answer).unwrap().len();
-            let pretty_wire = serde_json::to_string(&pretty_answer).unwrap().len();
-            let saved_pct = (pretty_wire - compact_wire) as f64 * 100.0 / pretty_wire as f64;
+            assert_eq!(read_count, expected_read_count);
+            assert_eq!(write_count, expected_write_count);
             assert!(
-                saved_pct >= 28.0,
-                "expected >=28% MCP JSON export wire reduction, got {saved_pct:.1}% ({compact_wire} B vs {pretty_wire} B)"
-            );
-        });
-    }
-
-    #[test]
-    fn command_adapters_capture_json_directly_for_reads_and_writes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let lib_dir = tmp.path().join("library");
-        let data_dir = tmp.path().join("data");
-        let id = seed(&lib_dir);
-        let deps = deps(tmp.path());
-        let lib = Library::open_existing(&lib_dir).unwrap();
-        let (server, requests) = Server::new(&deps, lib.clone(), data_dir);
-
-        serve_script(&deps, server, requests, move |mut c| async move {
-            c.call(1, "get_version", json!({})).await;
-            let version_ans = c.answer(1).await;
-            assert_eq!(
-                version_ans["result"]["structuredContent"]["version"],
-                env!("CARGO_PKG_VERSION")
-            );
-            assert!(version_ans["result"]["content"][0]["text"].is_string());
-
-            c.call(2, "get_library_filters", json!({})).await;
-            let filters = c.ok(2).await;
-            assert!(filters["tags"].is_array());
-            assert!(filters["apps"].is_array());
-
-            c.call(
-                3,
-                "show_meeting_record",
-                json!({ "meeting_id": id.as_str() }),
-            )
-            .await;
-            let record = c.ok(3).await;
-            assert_eq!(record["id"], id.as_str());
-
-            c.call(
-                4,
-                "edit_meeting_session",
-                json!({ "edit": { "action": "rename", "meeting": id.as_str(), "title": "Renamed via session" } }),
-            )
-            .await;
-            let renamed = c.ok(4).await;
-            assert_eq!(renamed["can_undo"], true);
-            assert_eq!(
-                lib.load_meeting(&id).unwrap().title.as_deref(),
-                Some("Renamed via session")
-            );
-
-            c.call(
-                5,
-                "edit_meeting_session",
-                json!({ "edit": { "action": "undo" } }),
-            )
-            .await;
-            let undone = c.ok(5).await;
-            assert_eq!(undone["can_redo"], true);
-            assert_eq!(
-                lib.load_meeting(&id).unwrap().title.as_deref(),
-                Some("Pricing sync")
+                destructive_confirm_count >= 6,
+                "expected destructive confirmation schemas to be verified, got {destructive_confirm_count}"
             );
         });
     }

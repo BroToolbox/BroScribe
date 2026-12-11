@@ -181,7 +181,7 @@ pub(super) fn dispatch(ctx: &mut Ctx<'_>, action: BenchCmd) -> Result<()> {
             )?;
             // A worker always emits JSON, even without the global --json.
             // It is an internal pipe protocol, not human output.
-            crate::print_json(ctx.out, &to_value(&report)?)
+            ctx.emit_json(to_value(&report)?)
         }
     }
 }
