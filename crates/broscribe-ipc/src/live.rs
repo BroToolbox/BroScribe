@@ -39,7 +39,7 @@ pub const FRAME_HEADER_BYTES: usize = 20;
 /// Longest frame: 10 s.
 pub const MAX_FRAME_SAMPLES: usize = LIVE_RATE as usize * 10;
 /// Longest language tag in a language frame.
-pub const MAX_LANGUAGE_BYTES: usize = 64;
+pub use broscribe_core::config::MAX_LANGUAGE_BYTES;
 
 const KIND_AUDIO: u8 = 0;
 const KIND_KEEPALIVE: u8 = 1;
