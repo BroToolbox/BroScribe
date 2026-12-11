@@ -534,17 +534,27 @@ impl ReviewView {
         if naming.reference_request == request {
             return;
         }
+        naming.reference_voices.retain(|person, clip| {
+            request.2.contains(person)
+                && !matches!(
+                    &clip.source,
+                    crate::views::people::ClipSource::Meeting { meeting_id, .. }
+                        if request.3.contains(meeting_id)
+                )
+        });
+        naming
+            .reference_labels
+            .retain(|person, _| request.2.contains(person));
         let stop = self
             .playback
             .active()
             .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
-            .is_some_and(|active| !request.2.iter().any(|person| person.as_str() == active));
-        naming
-            .reference_voices
-            .retain(|person, _| request.2.contains(person));
-        naming
-            .reference_labels
-            .retain(|person, _| request.2.contains(person));
+            .is_some_and(|active| {
+                !naming
+                    .reference_voices
+                    .keys()
+                    .any(|person| person.as_str() == active)
+            });
         let people = request.2.clone();
         let excluded = request.3.clone();
         naming.reference_request = request;
