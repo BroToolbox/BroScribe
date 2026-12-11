@@ -67,8 +67,12 @@ struct Running {
     scope: AxScope,
     dirty: Arc<AtomicBool>,
     last_s: Option<f64>,
-    /// Recording second of the last batch emitted to the daemon.
-    last_sent_s: Option<f64>,
+    /// Recording second when the last batch emitted to the daemon began
+    /// (`job.elapsed_s`); used only by `begin_poll` to gate quiet heartbeats.
+    last_sent_start_s: Option<f64>,
+    /// Recording second when the last batch emitted to the daemon completed;
+    /// used only by `finish_poll_inner` for heartbeat coalescing.
+    last_sent_completed_s: Option<f64>,
     /// Host wall clock (ms) when the last batch was emitted to the daemon.
     last_sent_wall_ms: Option<u64>,
     /// Call observation `(state, complete)` of the last emitted batch.
@@ -413,7 +417,8 @@ impl ReaderHost {
                 scope,
                 dirty,
                 last_s: None,
-                last_sent_s: None,
+                last_sent_start_s: None,
+                last_sent_completed_s: None,
                 last_sent_wall_ms: None,
                 last_sent_call: None,
                 last_sent_health: None,
@@ -587,7 +592,7 @@ impl ReaderHost {
                 return Ok(None);
             }
             let since_sent = run
-                .last_sent_s
+                .last_sent_start_s
                 .map_or(f64::INFINITY, |sent| elapsed_s - sent);
             if since_sent < HEARTBEAT_S
                 && run.observation.is_some()
@@ -682,7 +687,8 @@ impl ReaderHost {
                 run.health.consecutive_failures = run.failures;
                 run.health.retry_after_s = run.retry_at_s;
                 let closed = run.engine.close_intervals();
-                run.last_sent_s = Some(monotonic_completed_s);
+                run.last_sent_start_s = Some(job.elapsed_s);
+                run.last_sent_completed_s = Some(monotonic_completed_s);
                 run.last_sent_wall_ms = Some(completed_wall_ms);
                 run.last_sent_call = Some((CallState::Unknown, false));
                 run.last_sent_health = Some(run.health.clone());
@@ -767,7 +773,7 @@ impl ReaderHost {
         run.health.silent_selector_warning = run.engine.silent_selector_warning()
             && (run.engine.has_ax_speaking_source() || prepared.visual_available);
         let elapsed_heartbeat_due = run
-            .last_sent_s
+            .last_sent_completed_s
             .is_none_or(|sent| monotonic_completed_s - sent >= HEARTBEAT_S);
         let wall_heartbeat_due = run.last_sent_wall_ms.is_none_or(|sent_ms| {
             completed_wall_ms
@@ -780,7 +786,8 @@ impl ReaderHost {
         if !heartbeat_due && events.is_empty() && !call_changed && !health_changed {
             return Polled::Unchanged;
         }
-        run.last_sent_s = Some(monotonic_completed_s);
+        run.last_sent_start_s = Some(job.elapsed_s);
+        run.last_sent_completed_s = Some(monotonic_completed_s);
         run.last_sent_wall_ms = Some(completed_wall_ms);
         run.last_sent_call = Some((state, complete));
         run.last_sent_health = Some(run.health.clone());

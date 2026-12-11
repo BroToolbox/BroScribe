@@ -792,14 +792,14 @@ pub struct Response {
     pub outcome: Result<Value, IpcError>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct WireResponse {
     v: u32,
     id: RequestId,
     ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     error: Option<IpcError>,
 }
 
@@ -2410,82 +2410,36 @@ mod extension_tests {
         );
     }
 
-    /// Quantitative 1-hour active meeting IPC wire-byte budget (baseline pre-NBR
-    /// vs optimized NBR), proving >= 75% wire-byte reduction while remaining
-    /// strictly protocol-v9 compatible.
     #[test]
-    fn nbr_one_hour_meeting_ipc_wire_budget_achieves_target_reduction() {
-        use crate::capture::{CaptureHealth, DiskHealth, DiskLevel};
-        use crate::live::{LiveSegment, LiveSpeaker, LiveTurn, LiveTurnStatus, LiveWord};
+    fn compact_wire_line_sizes_for_state_meters_and_reader_events() {
         use broscribe_readers::{
-            ActivitySignal, CallObservation, CallState, ManualAccessibility, ReaderBatch,
-            ReaderEvent, ReaderHealth, RosterMember, SpeakerActivityEvent,
+            CallObservation, CallState, ManualAccessibility, ReaderBatch, ReaderHealth,
         };
-        use serde_json::json;
 
-        let roster: Vec<RosterMember> = (1..=6)
-            .map(|i| RosterMember {
-                name: format!("Participant {i} Example"),
-                email: (i <= 2).then(|| format!("p{i}@example.invalid")),
-                is_self: i == 1,
-            })
-            .collect();
+        let meters = Event::Meters {
+            me_dbfs: -18.0,
+            others_dbfs: -25.0,
+        };
+        let meters_line = meters.to_line().unwrap();
+        assert_eq!(meters_line.len(), 60);
+        assert_eq!(
+            ServerMessage::parse(&meters_line).unwrap(),
+            ServerMessage::Event(meters)
+        );
 
-        // --- 1. Event::State (DaemonState) ---
         let state = DaemonState {
             pid: 4242,
             version: "0.4.0".into(),
             protocol: PROTOCOL_VERSION,
             library: "/Users/example/Documents/BroScribe".into(),
-            recording: Some(RecordingState {
-                session_id: "s-20261211-100000-abcd".into(),
-                status: RecordingStatus::Recording,
-                started_at: "2026-12-11T10:00:00Z".parse().unwrap(),
-                elapsed_s: 1_800.25,
-                language: Some("en".into()),
-                app: Some("meet-chrome".into()),
-                title: Some("Weekly Architecture Sync".into()),
-                setup: Some("headphones".into()),
-                participants: Vec::new(),
-                observed_roster: roster.clone(),
-                expected_roster: roster.clone(),
-                tags: Vec::new(),
-                marks: Vec::new(),
-                auto_stop: Some(AutoStopStatus {
-                    enabled: true,
-                    app: Some(AutoStopApp {
-                        app_id: "meet-chrome".into(),
-                        app_name: "Google Meet".into(),
-                    }),
-                    generation: 2,
-                    reader_available: true,
-                    pending: None,
-                    candidates: Vec::new(),
-                }),
-                health: CaptureHealth {
-                    disk: Some(DiskHealth {
-                        free_bytes: 99_500_000_000,
-                        headroom_s: 259_114.583,
-                        level: DiskLevel::Ok,
-                    }),
-                    ..CaptureHealth::starting()
-                },
-                reader: Some(ReaderStatus::Reading),
-                reader_health: Some(ReaderHealth {
-                    manual_accessibility: ManualAccessibility::EnabledByBroscribe,
-                    scoped_documents: 1,
-                    ..ReaderHealth::default()
-                }),
-            }),
+            recording: None,
             access: CaptureAccess {
                 microphone: CapturePermission::Granted,
                 system_audio: CapturePermission::Granted,
             },
             detection_enabled: true,
             jobs: JobsState::default(),
-            preview: PreviewState::Ready {
-                model: "whisper-base".into(),
-            },
+            preview: PreviewState::Off,
             pending_notifications: Vec::new(),
             stopped: Vec::new(),
             saved: Vec::new(),
@@ -2497,142 +2451,36 @@ mod extension_tests {
             build: None,
             startup_pending: false,
         };
-        let state_after_line = Event::State(Box::new(state)).to_line().unwrap();
-        // Pre-NBR baseline serialized these now-omitted defaultable v9 fields
-        // explicitly AND fired at 1 Hz (3,600x/hr) due to 384 KB/s disk
-        // free_bytes churn. Optimized DiskGuard fires ~21x/hr (>= 64 MiB delta)
-        // + compact skip_serializing_if on strictly base-v9-compatible fields.
-        let baseline_state_extra_per_line: usize = 8 * ",\"email\":null".len()
-            + ",\"participants\":[]".len()
-            + ",\"tags\":[]".len()
-            + ",\"candidates\":[]".len()
-            + ",\"incomplete\":null".len()
-            + ",\"retry_after_s\":null".len()
-            + ",\"enhanced_user_interface\":\"not_applicable\"".len()
-            + ",\"silent_selector_warning\":false".len()
-            + ",\"visual_fallback_active\":false".len()
-            + ",\"stopped\":[]".len()
-            + ",\"saved\":[]".len()
-            + ",\"journal_issues\":[]".len()
-            + ",\"install\":null".len()
-            + ",\"build\":null".len()
-            + ",\"startup_pending\":false".len();
-        let state_before_bytes =
-            (state_after_line.len() + baseline_state_extra_per_line + 1) * 3_600;
-        let state_after_bytes = (state_after_line.len() + 1) * 21;
-
-        // --- 2. Event::Meters (10 Hz stream, 36,000 ticks/hr) ---
-        // Pre-NBR: serde_json::to_value widened f32 -> 19-char f64 and had no quantization dedup.
-        let legacy_meter = json!({
-            "v": PROTOCOL_VERSION,
-            "event": "meters",
-            "me_dbfs": f64::from(-18.3_f32),
-            "others_dbfs": f64::from(-24.6_f32),
-        })
-        .to_string();
-        let compact_meter = Event::Meters {
-            me_dbfs: -18.0,
-            others_dbfs: -25.0,
+        let state_line = Event::State(Box::new(state.clone())).to_line().unwrap();
+        assert!(state_line.contains("\"pending_notifications\":[]"));
+        for omitted in [
+            "\"stopped\"",
+            "\"saved\"",
+            "\"discard_left_in_place\"",
+            "\"discard_receipts\"",
+            "\"journal_issues\"",
+            "\"install\"",
+            "\"build\"",
+            "\"startup_pending\"",
+        ] {
+            assert!(
+                !state_line.contains(omitted),
+                "should omit {omitted}: {state_line}"
+            );
         }
-        .to_line()
-        .unwrap();
-        // Whole-dB quantization deduplicates steady/quiet ticks (~45% reduction in event count).
-        let meters_before_bytes = (legacy_meter.len() + 1) * 36_000;
-        let meters_after_bytes = (compact_meter.len() + 1) * 19_800;
+        assert_eq!(state_line.len(), 343);
+        assert_eq!(
+            ServerMessage::parse(&state_line).unwrap(),
+            ServerMessage::Event(Event::State(Box::new(state)))
+        );
 
-        // --- 3. Event::LiveTranscript & Event::LiveTurn (720 segments/hr, 12 words/seg) ---
-        let words: Vec<LiveWord> = (0..12)
-            .map(|i| LiveWord {
-                text: format!("word{i}"),
-                start_s: 120.0 + f64::from(i) * 0.35,
-                end_s: 120.0 + f64::from(i) * 0.35 + 0.30,
-            })
-            .collect();
-        let seg_with_words = Event::LiveTranscript {
-            session_id: "s-20261211-100000-abcd".into(),
-            segment: LiveSegment {
-                track: Track::System,
-                start_s: 120.0,
-                end_s: 124.2,
-                text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
-                    .into(),
-                speaker: LiveSpeaker::Others,
-                words: words.clone(),
-            },
-        }
-        .to_line()
-        .unwrap();
-        let seg_no_words = Event::LiveTranscript {
-            session_id: "s-20261211-100000-abcd".into(),
-            segment: LiveSegment {
-                track: Track::System,
-                start_s: 120.0,
-                end_s: 124.2,
-                text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
-                    .into(),
-                speaker: LiveSpeaker::Others,
-                words: Vec::new(),
-            },
-        }
-        .to_line()
-        .unwrap();
-        let turn_with_words = Event::LiveTurn(Box::new(LiveTurn {
-            session_id: "s-20261211-100000-abcd".into(),
-            turn_id: "system-1920000".into(),
-            revision: 2,
-            epoch: 1,
-            track: Track::System,
-            from_sample: 1_920_000,
-            to_sample: 1_987_200,
-            start_s: 120.0,
-            end_s: 124.2,
-            text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
-                .into(),
-            words,
-            status: LiveTurnStatus::Voice,
-            unresolved: None,
-            voice: Some(1),
-            suggestion: None,
-            named: None,
-            evidence: "ev-0123456789abcdef".into(),
-        }))
-        .to_line()
-        .unwrap();
-        let turn_no_words = Event::LiveTurn(Box::new(LiveTurn {
-            session_id: "s-20261211-100000-abcd".into(),
-            turn_id: "system-1920000".into(),
-            revision: 2,
-            epoch: 1,
-            track: Track::System,
-            from_sample: 1_920_000,
-            to_sample: 1_987_200,
-            start_s: 120.0,
-            end_s: 124.2,
-            text: "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11"
-                .into(),
-            words: Vec::new(),
-            status: LiveTurnStatus::Voice,
-            unresolved: None,
-            voice: Some(1),
-            suggestion: None,
-            named: None,
-            evidence: "ev-0123456789abcdef".into(),
-        }))
-        .to_line()
-        .unwrap();
-        // 720 segments/hr: 1 LiveTranscript + 2.5 LiveTurn revisions (Preview -> Voice -> Suggested).
-        let live_before_bytes =
-            720 * (seg_with_words.len() + 1) + 1_800 * (turn_with_words.len() + 1);
-        let live_after_bytes = 720 * (seg_no_words.len() + 1) + 1_800 * (turn_no_words.len() + 1);
-
-        // --- 4. Call::ReaderEvents (heartbeats + Present checkpoints + responses) ---
-        let compact_batch = Request {
+        let mk_reader_req = |app: &str, health: ReaderHealth| Request {
             id: RequestId::parse("r-0123456789abcdef").unwrap(),
             call: Call::ReaderEvents {
                 session_id: "s-20261211-100000-abcd".into(),
                 batch: ReaderBatch {
                     session_id: "s-20261211-100000-abcd".into(),
-                    app: "meet-chrome".into(),
+                    app: app.into(),
                     pid: 12345,
                     reader_generation: 2,
                     call_observation: CallObservation {
@@ -2642,79 +2490,27 @@ mod extension_tests {
                         complete: true,
                     },
                     events: Vec::new(),
-                    health: ReaderHealth::default(),
+                    health,
                 },
             },
-        }
-        .to_line()
-        .unwrap();
-        let reader_resp = Response::ok(
-            RequestId::parse("r-0123456789abcdef").unwrap(),
-            json!({"accepted": 0, "call_state_usable": true}),
-        )
-        .to_line()
-        .unwrap();
-        let legacy_health_len = json!({
-            "incomplete": null,
-            "consecutive_failures": 0,
-            "retry_after_s": null,
-            "manual_accessibility": "not_applicable",
-            "enhanced_user_interface": "not_applicable",
-            "scoped_documents": 0,
-            "skipped_documents": 0,
-            "silent_selector_warning": false,
-            "visual_fallback_active": false,
-        })
-        .to_string()
-        .len()
-            + ",\"health\":".len();
-        let present_event_len =
-            serde_json::to_string(&ReaderEvent::SpeakerActivity(SpeakerActivityEvent {
-                participant_key: "participant 2 example".into(),
-                display_name: "Participant 2 Example".into(),
-                is_self: false,
-                signal: ActivitySignal::Present,
-                start_s: 2.0,
-                end_s: 120.0,
-            }))
-            .unwrap()
-            .len()
-                + 1;
-        // Pre-NBR: 3,600 dirty ticks/hr with full 260 B health + 6 participants * 360 Present/hr (10 s).
-        // Post-NBR: 1,800 coalesced heartbeat ticks/hr with omitted default health + 6 * 360 Present/hr (10 s).
-        let reader_before_bytes = 3_600
-            * (compact_batch.len() + legacy_health_len + 1 + reader_resp.len() + 1)
-            + (6 * 360) * present_event_len;
-        let reader_after_bytes = 1_800 * (compact_batch.len() + 1 + reader_resp.len() + 1)
-            + (6 * 360) * present_event_len;
+        };
+        let native_req = mk_reader_req("zoom", ReaderHealth::default());
+        let native_line = native_req.to_line().unwrap();
+        assert!(!native_line.contains("\"health\""));
+        assert_eq!(native_line.len(), 322);
+        assert_eq!(Request::parse(&native_line).unwrap(), native_req);
 
-        let total_before =
-            state_before_bytes + meters_before_bytes + live_before_bytes + reader_before_bytes;
-        let total_after =
-            state_after_bytes + meters_after_bytes + live_after_bytes + reader_after_bytes;
-        let reduction_pct = (1.0 - (total_after as f64 / total_before as f64)) * 100.0;
-
-        eprintln!(
-            "NBR 1-hr IPC wire budget:\n\
-             - Event::State:  {:>8.2} KB -> {:>7.2} KB\n\
-             - Event::Meters: {:>8.2} KB -> {:>7.2} KB\n\
-             - Live preview:  {:>8.2} KB -> {:>7.2} KB\n\
-             - ReaderEvents:  {:>8.2} KB -> {:>7.2} KB\n\
-             - TOTAL:         {:>8.2} MB -> {:>7.2} MB ({reduction_pct:.1}% reduction)",
-            state_before_bytes as f64 / 1024.0,
-            state_after_bytes as f64 / 1024.0,
-            meters_before_bytes as f64 / 1024.0,
-            meters_after_bytes as f64 / 1024.0,
-            live_before_bytes as f64 / 1024.0,
-            live_after_bytes as f64 / 1024.0,
-            reader_before_bytes as f64 / 1024.0,
-            reader_after_bytes as f64 / 1024.0,
-            total_before as f64 / (1024.0 * 1024.0),
-            total_after as f64 / (1024.0 * 1024.0),
+        let meet_req = mk_reader_req(
+            "meet-chrome",
+            ReaderHealth {
+                manual_accessibility: ManualAccessibility::EnabledByBroscribe,
+                scoped_documents: 1,
+                ..ReaderHealth::default()
+            },
         );
-        assert!(
-            reduction_pct >= 75.0,
-            "expected >= 75% 1-hr IPC wire reduction, got {reduction_pct:.1}%"
-        );
+        let meet_line = meet_req.to_line().unwrap();
+        assert!(meet_line.contains("\"health\""));
+        assert_eq!(meet_line.len(), 454);
+        assert_eq!(Request::parse(&meet_line).unwrap(), meet_req);
     }
 }

@@ -33,7 +33,6 @@ pub struct RosterMember {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    #[serde(default)]
     pub is_self: bool,
 }
 
@@ -220,7 +219,6 @@ pub enum ReaderStartRefusal {
 
 /// Reader diagnostics for status displays (RT23), never call evidence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct ReaderHealth {
     /// Why the latest observation is incomplete; `None` when it is whole.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,7 +230,7 @@ pub struct ReaderHealth {
     pub retry_after_s: Option<f64>,
     pub manual_accessibility: ManualAccessibility,
     /// What the reader did about `AXEnhancedUserInterface` for its app.
-    #[serde(skip_serializing_if = "ManualAccessibility::is_default")]
+    #[serde(default, skip_serializing_if = "ManualAccessibility::is_default")]
     pub enhanced_user_interface: ManualAccessibility,
     /// Web documents read in the latest snapshot.
     pub scoped_documents: u32,
@@ -240,10 +238,10 @@ pub struct ReaderHealth {
     pub skipped_documents: u32,
     /// True when remote participants have been seen on the roster for several
     /// minutes without any speaking/active cue (possible UI selector drift).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent_selector_warning: bool,
     /// True when the non-prompting visual/OCR tile fallback ran on this reader.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visual_fallback_active: bool,
 }
 
@@ -306,8 +304,17 @@ mod tests {
         let default = ReaderHealth::default();
         let default_json = serde_json::to_string(&default).unwrap();
         assert_eq!(
-            default_json,
-            r#"{"consecutive_failures":0,"manual_accessibility":"not_applicable","scoped_documents":0,"skipped_documents":0}"#
+            serde_json::from_str::<serde_json::Value>(&default_json).unwrap(),
+            serde_json::json!({
+                "consecutive_failures": 0,
+                "manual_accessibility": "not_applicable",
+                "scoped_documents": 0,
+                "skipped_documents": 0,
+            })
+        );
+        assert!(
+            serde_json::from_str::<ReaderHealth>("{}").is_err(),
+            "ReaderHealth must keep required base-v9 fields strict on decode"
         );
         assert_eq!(
             serde_json::from_str::<ReaderHealth>(&default_json).unwrap(),
@@ -430,7 +437,13 @@ mod tests {
             is_self: false,
         };
         let json = serde_json::to_string(&member).unwrap();
-        assert_eq!(json, r#"{"name":"Ana Silva","is_self":false}"#);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({
+                "name": "Ana Silva",
+                "is_self": false,
+            })
+        );
         assert_eq!(serde_json::from_str::<RosterMember>(&json).unwrap(), member);
         assert_eq!(
             serde_json::from_str::<BaseV9RosterMember>(&json).unwrap(),
@@ -440,11 +453,9 @@ mod tests {
                 is_self: false,
             }
         );
-
-        // New decoder also tolerates missing `is_self` if an older/custom input omits it.
-        assert_eq!(
-            serde_json::from_str::<RosterMember>(r#"{"name":"Ana Silva"}"#).unwrap(),
-            member
+        assert!(
+            serde_json::from_str::<RosterMember>(r#"{"name":"Ana Silva"}"#).is_err(),
+            "RosterMember must keep is_self required on decode"
         );
     }
 }

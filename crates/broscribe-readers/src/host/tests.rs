@@ -1156,3 +1156,54 @@ fn slow_snapshot_completing_past_heartbeat_emits_batch_with_start_timestamp() {
         1_030_000
     );
 }
+
+#[test]
+fn slow_snapshot_anchors_next_quiet_heartbeat_to_start_time() {
+    let reader = Arc::new(FakeAppUiReader::default());
+    reader.set_tree(PID, in_call());
+    let (now, wall) = clock(1_000_000);
+    let mut host = ReaderHost::with_wall_clock(reader, wall);
+    host.start(session("meet-chrome")).unwrap();
+
+    // Slow snapshot starts at t=0.0 and finishes at t=2.6 (2.6 s walk).
+    let job1 = host.begin_poll(SESSION, 0.0).unwrap().unwrap();
+    assert_eq!(job1.snapshot_started_at_ms(), 1_000_000);
+    let tree1 = job1.run();
+    now.store(1_002_600, Ordering::SeqCst);
+    let first = match host.finish_poll_at(job1, tree1, 2.6) {
+        Polled::Batch(batch) => batch,
+        other => panic!("expected first slow snapshot to emit, got {other:?}"),
+    };
+    assert_eq!(first.call_observation.state, CallState::Active);
+
+    // Next quiet 1 Hz tick at t=3.0 (>= HEARTBEAT_S after start t=0.0) must be
+    // allowed immediately, NOT delayed until t=5.0 (2.6 + HEARTBEAT_S), so
+    // consecutive slow snapshots stay within autostop's 5.0 s EVIDENCE_TTL.
+    now.store(1_003_000, Ordering::SeqCst);
+    let job2 = host
+        .begin_poll(SESSION, 3.0)
+        .unwrap()
+        .expect("quiet heartbeat at t=3.0 must not wait for 2.6 + HEARTBEAT_S");
+    assert_eq!(job2.snapshot_started_at_ms(), 1_003_000);
+    let tree2 = job2.run();
+    now.store(1_005_600, Ordering::SeqCst);
+    let second = match host.finish_poll_at(job2, tree2, 5.6) {
+        Polled::Batch(batch) => batch,
+        other => panic!("expected second slow snapshot to emit, got {other:?}"),
+    };
+    assert_eq!(second.call_observation.state, CallState::Active);
+    assert_eq!(second.call_observation.snapshot_started_at_ms, 1_003_000);
+    assert!(second.call_observation.sequence > first.call_observation.sequence);
+
+    // After a fast snapshot at t=10.0, quiet polling at t=11.0 (< HEARTBEAT_S)
+    // is still gated as usual.
+    now.store(1_010_000, Ordering::SeqCst);
+    let fast_job = host.begin_poll(SESSION, 10.0).unwrap().unwrap();
+    let fast_tree = fast_job.run();
+    assert!(matches!(
+        host.finish_poll_at(fast_job, fast_tree, 10.05),
+        Polled::Batch(_)
+    ));
+    now.store(1_011_000, Ordering::SeqCst);
+    assert!(host.begin_poll(SESSION, 11.0).unwrap().is_none());
+}

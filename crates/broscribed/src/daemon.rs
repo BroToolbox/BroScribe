@@ -226,6 +226,10 @@ pub(crate) struct Active {
     /// The reader status last published, so a reader going silent shows
     /// without waiting for another state change.
     pub(crate) reader_shown: Option<broscribe_ipc::ReaderStatus>,
+    /// Latest quantized `(at, me_dbfs, others_dbfs)` emitted by capture for
+    /// this session, seeded to new/resynced subscribers so panels don't sit at
+    /// `-120 dBFS` until the next whole-dB crossing.
+    last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
 }
 
 impl Active {
@@ -1091,9 +1095,9 @@ impl Daemon {
         });
     }
 
-    /// What a new subscriber receives first: the state, pending prompts and
+    /// What a new subscriber receives first: the state, pending prompts,
     /// the current reader incarnation (`start_reader`), which never resets a
-    /// reader already running it.
+    /// reader already running it, and the latest cached meter pair (if any).
     pub fn subscription_snapshot(&self) -> Vec<Event> {
         self.shared.reconcile_integration_prompts();
         self.shared.reconcile_meeting_notices();
@@ -1101,10 +1105,16 @@ impl Daemon {
         let notifications = state.pending_notifications.clone();
         let mut events = vec![Event::State(Box::new(state))];
         events.extend(notifications.into_iter().map(Event::Notification));
-        if let Some(active) = lock(&self.shared.session).as_ref()
-            && let Some(event) = crate::readers::event(active)
-        {
-            events.push(event);
+        if let Some(active) = lock(&self.shared.session).as_ref() {
+            if let Some(event) = crate::readers::event(active) {
+                events.push(event);
+            }
+            if let Some((_, me_dbfs, others_dbfs)) = *lock(&active.last_meters) {
+                events.push(Event::Meters {
+                    me_dbfs,
+                    others_dbfs,
+                });
+            }
         }
         events
     }
@@ -3214,7 +3224,7 @@ struct DaemonEvents {
     shared: Weak<Shared>,
     rt: tokio::runtime::Handle,
     session_id: String,
-    last_meter: Mutex<Option<(Instant, f32, f32)>>,
+    last_meter: Arc<Mutex<Option<(Instant, f32, f32)>>>,
     /// A state publication for changed capture health is scheduled and
     /// has not read the state yet: later changes join it.
     health_dirty: Arc<AtomicBool>,
@@ -3500,6 +3510,7 @@ fn start_recording(
     }
     let Prepared {
         live_queue,
+        last_meters,
         resolved_in_person,
         binding,
     } = prepared;
@@ -3562,6 +3573,7 @@ fn start_recording(
         reader_health: None,
         reader_refusal: None,
         reader_shown: None,
+        last_meters,
     });
     // The session owns admission now: every admission refuses while it
     // exists, so the slot is released under the same mutex.
@@ -3579,6 +3591,7 @@ fn start_recording(
 /// What an opened session needs at its commit.
 struct Prepared {
     live_queue: Arc<LiveQueue>,
+    last_meters: Arc<Mutex<Option<(Instant, f32, f32)>>>,
     resolved_in_person: bool,
     binding: Option<AutoStopApp>,
 }
@@ -3634,11 +3647,12 @@ fn open_session(
     if let Some(language) = &language {
         live_queue.set_language(0, language);
     }
+    let last_meters = Arc::new(Mutex::new(None));
     let events = Arc::new(DaemonEvents {
         shared: Arc::downgrade(s),
         rt: rt.clone(),
         session_id: session_id.to_owned(),
-        last_meter: Mutex::new(None),
+        last_meter: Arc::clone(&last_meters),
         health_dirty: Arc::new(AtomicBool::new(false)),
     });
     let handle = s
@@ -3669,6 +3683,7 @@ fn open_session(
         handle,
         Prepared {
             live_queue,
+            last_meters,
             resolved_in_person: resolved.in_person_setup.is_some(),
             binding,
         },
@@ -11460,6 +11475,12 @@ pub(crate) mod tests {
         .unwrap();
         d.finish_startup();
         let _session = start(&d).await;
+        // Before any meter sample arrives, subscription_snapshot emits no Event::Meters.
+        assert!(
+            !d.subscription_snapshot()
+                .iter()
+                .any(|e| matches!(e, Event::Meters { .. }))
+        );
         let sub = d.subscribe();
         let events = lock(&engine.events).clone().unwrap();
 
@@ -11491,6 +11512,18 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(emitted, vec![(-24.0, -42.0), (-23.0, -42.0)]);
+
+        // New subscribers and lagged resyncs receive the latest quantized meter
+        // pair immediately instead of waiting for another whole-dB crossing.
+        let seeded = Event::Meters {
+            me_dbfs: -23.0,
+            others_dbfs: -42.0,
+        };
+        assert!(d.subscription_snapshot().contains(&seeded));
+        assert!(
+            d.resync_after(&Event::Lagged { dropped: 1 })
+                .contains(&seeded)
+        );
         d.finish().await;
     }
 }
