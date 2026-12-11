@@ -491,47 +491,41 @@ impl QueryVectors {
 /// Filters shared by both searches.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct SearchFilters {
-    /// Date order for unranked meeting results (default newest).
+    /// Unranked date order (default newest).
     order: Option<crate::cli::MeetingOrderArg>,
-    /// Words to find; every word must match (case and accents ignored).
-    /// Omit to list everything the other filters allow.
+    /// Match all words (case/accent-insensitive); omit to list all.
     #[serde(default)]
     query: Option<String>,
-    /// A person's ID, name, alias or e-mail.
+    /// Person ID, name, alias or email.
     #[serde(default)]
     person: Option<String>,
-    /// A tag.
     #[serde(default)]
     tag: Option<String>,
-    /// An enrichment topic.
+    /// Enrichment topic.
     #[serde(default)]
     topic: Option<String>,
-    /// A detector app ID, such as zoom.
+    /// App ID (e.g. zoom).
     #[serde(default)]
     app: Option<String>,
-    /// Recorded or imported meetings.
     #[serde(default)]
     source: Option<crate::cli::MeetingSourceArg>,
-    /// Restrict to meetings with (true) or without (false) unresolved voices.
+    /// Filter by unresolved voices.
     needs_names: Option<bool>,
-    /// Restrict to meetings with (true) or without (false) a saved summary.
+    /// Filter by saved summary.
     has_summary: Option<bool>,
-    /// Meetings that started at or after this: `30d`, `12h`, `2w`,
-    /// `YYYY-MM-DD` or RFC 3339.
+    /// Start bound: `30d`, `12h`, `2w`, `YYYY-MM-DD`, or RFC 3339.
     #[serde(default)]
     since: Option<String>,
-    /// Meetings that started before this (a date includes that day).
+    /// End bound (date includes that day).
     #[serde(default)]
     until: Option<String>,
-    /// Maximum number of results, 1 to 500 (default 20). Not with `page_size`.
+    /// Max results, 1–500 (default 20); mutually exclusive with `page_size`.
     #[serde(default)]
     limit: Option<u32>,
-    /// Read one page of this many results (1 to 500) instead: the answer
-    /// adds `revision` and, unless it is the last page, `next_cursor`.
+    /// Page size, 1–500; returns `revision` and `next_cursor`.
     #[serde(default)]
     page_size: Option<u32>,
-    /// The `next_cursor` of the previous page, with the same filters.
-    /// `cursor_stale` once the index changed: start again without it.
+    /// `next_cursor` from previous page (requires `page_size`).
     #[serde(default)]
     cursor: Option<String>,
 }
@@ -540,10 +534,10 @@ struct SearchFilters {
 struct SearchUtterancesParams {
     #[serde(flatten)]
     filters: SearchFilters,
-    /// Only utterances of this meeting (`m-xxxxxx`).
+    /// Meeting ID (`m-xxxxxx`).
     #[serde(default)]
     meeting_id: Option<String>,
-    /// keyword, semantic or hybrid; omitted: hybrid when vectors are available.
+    /// Ranking mode (default hybrid if vectors exist).
     #[serde(default)]
     mode: Option<SearchModeParam>,
 }
@@ -586,7 +580,7 @@ impl From<ActionStatusParam> for ActionStatus {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct ActionItemsParams {
-    /// Owner: me, person ID, name, alias or e-mail.
+    /// `me` or person ID/name/alias/email.
     #[serde(default)]
     owner: Option<String>,
     #[serde(default)]
@@ -599,14 +593,13 @@ struct ActionItemsParams {
     meeting_id: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    /// Maximum number of actions, 1 to 500 (default 20). Not with `page_size`.
+    /// Max results, 1–500 (default 20); not with `page_size`.
     #[serde(default)]
     limit: Option<u32>,
-    /// Read one page of this many actions (1 to 500) instead: the answer
-    /// adds `revision` and, unless it is the last page, `next_cursor`.
+    /// Page size, 1–500; returns `revision` and `next_cursor`.
     #[serde(default)]
     page_size: Option<u32>,
-    /// The `next_cursor` of the previous page, with the same filters.
+    /// `next_cursor` from previous page (requires `page_size`).
     #[serde(default)]
     cursor: Option<String>,
 }
@@ -623,7 +616,7 @@ struct DecisionsParams {
     meeting_id: Option<String>,
     #[serde(default)]
     query: Option<String>,
-    /// Maximum number of decisions, 1 to 500 (default 20).
+    /// Max results, 1–500 (default 20).
     #[serde(default)]
     limit: Option<u32>,
 }
@@ -637,28 +630,28 @@ struct ActionStatusParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct MeetingParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct PersonParams {
-    /// Local person's ID, name or e-mail.
+    /// Person ID, name or email.
     person: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ForgetParams {
-    /// Local person's ID, name, alias or e-mail.
+    /// Person ID, name, alias or email.
     person: String,
-    /// Set true to perform the permanent deletion. Omit to preview the plan.
+    /// `true` to permanently delete; omit to preview.
     #[serde(default)]
     confirm: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct IdentityChecksParams {
-    /// Local person's ID, name or e-mail. Omit to check all profiles.
+    /// Person ID/name/email; omit for all profiles.
     person: Option<String>,
 }
 
@@ -667,103 +660,94 @@ struct KeepIdentificationParams {
     meeting_id: String,
     speaker_id: String,
     person_id: String,
-    /// Voice evidence revision from recheck_identifications.
+    /// Evidence revision from `recheck_identifications`.
     revision: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct KeepSampleOutlierParams {
-    /// Local person's ID, name, alias or e-mail.
+    /// Person ID/name/alias/email.
     person: String,
-    /// Voice sample ID from `recheck_identifications`.
+    /// Sample ID from `recheck_identifications`.
     sample_id: String,
-    /// Voice evidence revision from `recheck_identifications`.
+    /// Evidence revision from `recheck_identifications`.
     revision: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReopenIdentificationParams {
-    /// Local person's ID, name, alias or e-mail.
+    /// Person ID/name/alias/email.
     person: String,
-    /// Meeting ID (`m-xxxxxx`). Required with `speaker_id` unless `sample_id` or `all` is set.
+    /// With `speaker_id` (mutually exclusive with `sample_id` / `all`).
     #[serde(default)]
     meeting_id: Option<String>,
-    /// Speaker ID (`S1`, `S2`, …). Required with `meeting_id` unless `sample_id` or `all` is set.
+    /// With `meeting_id` (`S1`, `S2`, …).
     #[serde(default)]
     speaker_id: Option<String>,
-    /// Kept voice sample ID to reopen (mutually exclusive with `meeting_id`/`speaker_id` and `all`).
+    /// Kept sample ID (exclusive with `meeting_id`/`speaker_id` and `all`).
     #[serde(default)]
     sample_id: Option<String>,
-    /// Reopen all kept identifications and kept sample outliers for this person on the active embedding model.
+    /// Reopen all kept checks for this person on active model.
     #[serde(default)]
     all: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RemoveVoiceSampleParams {
-    /// Local person's ID, name, alias or e-mail.
+    /// Person ID/name/alias/email.
     person: String,
-    /// Voice sample ID from `list_person_samples` or `recheck_identifications`.
+    /// Sample ID from `list_person_samples` or `recheck_identifications`.
     sample_id: String,
-    /// Set true to permanently remove the voice sample. Omit to preview what will be removed.
+    /// `true` to delete permanently; omit to preview.
     #[serde(default)]
     confirm: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SpeakerFenceParam {
-    /// Speaker numbering namespace from the meeting or review read.
     speaker_namespace: String,
-    /// Grouping overlay revision from the meeting or review read.
     grouping_revision: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UnconfirmSpeakerParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID in that meeting (`S2`).
+    /// Speaker ID (`S2`).
     speaker_id: String,
-    /// Optional expected person (ID, name, alias or e-mail); refuses if the
-    /// speaker is no longer confirmed as them.
+    /// Expected confirmed person (ID/name/alias/email).
     #[serde(default)]
     person: Option<String>,
-    /// Refuse if the speaker revision from `get_meeting` has changed.
+    /// Speaker revision from `get_meeting`.
     #[serde(default)]
     revision: Option<String>,
-    /// Refuse if the meeting was reanalysed or its speaker grouping changed.
+    /// Grouping fence from meeting/review read.
     #[serde(default)]
     fence: Option<SpeakerFenceParam>,
-    /// Set true to permanently drop the confirmation and its voice samples. Omit to preview.
+    /// `true` to drop confirmation and samples; omit to preview.
     #[serde(default)]
     confirm: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct EditPersonParams {
-    /// Local person's stable ID.
     person_id: String,
-    /// New display name. Omit to keep the current name.
     name: Option<String>,
-    /// Addresses to add.
     #[serde(default)]
     add_emails: Vec<String>,
-    /// Addresses to remove.
     #[serde(default)]
     remove_emails: Vec<String>,
-    /// Replace the whole e-mail list. Omit to apply incremental changes.
+    /// Replace full email list.
     emails: Option<Vec<String>>,
-    /// Replace the whole alias list. Omit to apply incremental changes.
+    /// Replace full alias list.
     aliases: Option<Vec<String>>,
-    /// Aliases to add.
     #[serde(default)]
     add_aliases: Vec<String>,
-    /// Aliases to remove.
     #[serde(default)]
     remove_aliases: Vec<String>,
-    /// Replace the notes. An empty string clears them.
+    /// Replace notes (`""` clears).
     notes: Option<String>,
-    /// Optional field hashes from get_person for a revision-fenced edit.
+    /// Field hashes from `get_person` for revision fencing.
     #[schemars(with = "Option<BTreeMap<String, String>>")]
     expected: Option<ops::PersonRevision>,
 }
@@ -780,9 +764,9 @@ struct AddPersonParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CheckReviewNoteParams {
     meeting_id: String,
-    /// One-based stored position from list_meeting_review_notes or get_meeting.review_note_positions.
+    /// 1-based stored position from review notes.
     position: usize,
-    /// The revision paired with that position in the same response.
+    /// Paired revision from the same response.
     revision: String,
 }
 
@@ -790,11 +774,11 @@ struct CheckReviewNoteParams {
 struct EditActionParams {
     meeting_id: String,
     action_id: String,
-    /// New owner, as a local person ID.
+    /// Local person ID.
     owner: Option<String>,
     #[serde(default)]
     clear_owner: bool,
-    /// New due date (YYYY-MM-DD).
+    /// `YYYY-MM-DD`
     due: Option<String>,
     #[serde(default)]
     clear_due: bool,
@@ -803,120 +787,121 @@ struct EditActionParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CancelGenerationParams {
     job_id: String,
-    /// Run token from the generation's queue receipt or queue status.
+    /// Run token from queue receipt or status.
     run: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RestoreGenerationParams {
     meeting_id: String,
-    /// Omit to restore the summary.
+    /// Omit to restore summary.
     template_id: Option<String>,
-    /// RFC 3339 creation time of the result shown in the meeting or template.
+    /// RFC 3339 `created_at` of displayed result.
     expected: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TranscriptParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Only these lines: a speaker ID (`S2`; a merged member's ID selects
-    /// its own lines), a person (ID, name, alias or e-mail: the lines they
-    /// said) or the name a line shows (`Voice 2`).
+    /// Filter by speaker ID (`S2`), person, or shown label (`Voice 2`).
     #[serde(default)]
     speaker: Option<String>,
-    /// Utterances ending after this offset (`hh:mm:ss`, `mm:ss` or seconds).
+    /// Start offset (`hh:mm:ss`, `mm:ss`, or seconds).
     #[serde(default)]
     from: Option<String>,
-    /// Utterances starting before this offset.
+    /// End offset.
     #[serde(default)]
     to: Option<String>,
+    /// 0-based utterance offset for slicing.
+    #[serde(default)]
+    offset: Option<usize>,
+    /// Max utterances (1–500; omit for all).
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct NameSpeakerParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID in that meeting (`S2`).
+    /// Speaker ID (`S2`).
     speaker_id: String,
-    /// The person: an ID, an e-mail, or a name (a new name creates the person).
+    /// Person ID, email, or name (new name creates person).
     person: String,
-    /// Refuse if the speaker revision from `get_meeting` has changed.
+    /// Speaker revision from `get_meeting`.
     revision: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct RejectSpeakerParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID in that meeting (`S2`).
+    /// Speaker ID (`S2`).
     speaker_id: String,
-    /// The person to stop suggesting, as an ID, name or e-mail. If omitted,
-    /// use the speaker's current suggestion or automatic assignment.
+    /// Person ID/name/email; omit for current suggestion/auto assignment.
     #[serde(default)]
     person: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReviewListParams {
-    /// List dismissed speakers instead of the waiting queue.
+    /// List dismissed speakers instead of waiting queue.
     #[serde(default)]
     dismissed: bool,
     /// List only short voices.
     #[serde(default)]
     too_short: bool,
-    /// Maximum primary rows (or short rows when too_short is true).
+    /// Max rows.
     limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReviewDecisionParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID in that meeting (`S2`).
+    /// Speaker ID (`S2`).
     speaker_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct VoiceMatchesParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Speaker ID in that meeting (`S2`).
+    /// Speaker ID (`S2`).
     speaker_id: String,
-    /// Matches to return, 1 to 10 (default 3).
+    /// Max matches, 1–10 (default 3).
     #[serde(default)]
     limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct DuplicatesParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TagParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Tags to add.
     #[serde(default)]
     add: Vec<String>,
-    /// Tags to remove.
     #[serde(default)]
     remove: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TitleParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// The new title: one line, not empty.
+    /// Single non-empty line.
     title: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 struct LivePreviewParams {
-    /// Recording session ID; the active recording when absent.
+    /// Session ID; omit for active recording.
     #[serde(default)]
     session_id: Option<String>,
 }
@@ -932,21 +917,23 @@ struct ListTemplatesParams {
     /// Also list this meeting's stored results (`m-xxxxxx`).
     #[serde(default)]
     meeting_id: Option<String>,
+    /// Include instruction bodies (default true; false omits `body`).
+    #[serde(default)]
+    include_body: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct TemplateResultParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Template ID (as `list_templates` lists it).
     template_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchTemplatesParams {
-    /// Words to find; every word must match (case and accents ignored).
+    /// Words to match (all required, case/accent-insensitive).
     query: String,
-    /// Maximum number of results, 1 to 500 (default 20).
+    /// Max results, 1–500 (default 20).
     #[serde(default)]
     limit: Option<u32>,
 }
@@ -954,12 +941,9 @@ struct SearchTemplatesParams {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ExportFormatParam {
-    /// Markdown.
     #[default]
     Md,
-    /// Plain text.
     Txt,
-    /// JSON.
     Json,
 }
 
@@ -975,16 +959,15 @@ impl From<ExportFormatParam> for ExportFormat {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExportParams {
-    /// Meeting ID (`m-xxxxxx`).
+    /// `m-xxxxxx`
     meeting_id: String,
-    /// Sections: `transcript`, `summary`, `decisions`, `actions`, `notes`,
-    /// `template:<id>`; omitted: every section the meeting has.
+    /// `transcript`, `summary`, `decisions`, `actions`, `notes`, `template:<id>`; omit for all.
     #[serde(default)]
     include: Vec<String>,
-    /// md (default), txt or json.
+    /// Output format (default `md`).
     #[serde(default)]
     format: ExportFormatParam,
-    /// Timestamps on transcript lines and items (default true).
+    /// Include timestamps (default true).
     #[serde(default)]
     timestamps: Option<bool>,
 }
@@ -1096,11 +1079,11 @@ impl Server {
 
 impl Server {
     fn read_tools() -> ToolRouter<Self> {
-        Self::library_reads() + Self::command_reads() + Self::event_reads()
+        compact_router(Self::library_reads() + Self::command_reads() + Self::event_reads())
     }
 
     fn write_tools() -> ToolRouter<Self> {
-        Self::library_writes() + Self::command_writes() + Self::session_writes()
+        compact_router(Self::library_writes() + Self::command_writes() + Self::session_writes())
     }
 }
 
@@ -1118,7 +1101,7 @@ impl Server {
 #[tool_router(router = library_reads)]
 impl Server {
     #[tool(
-        description = "Find meetings whose title, tags or participants match. Each result has the meeting ID, start time, duration and tags. With page_size, one page: results, revision and next_cursor (absent on the last page).",
+        description = "Find meetings by title, tags, participants or dates. Supports cursor paging via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_meetings(
@@ -1159,7 +1142,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Search what was said using keyword, semantic or hybrid ranking. Results have citable speaker/timestamp references. Omitted mode falls back to keyword when text vectors are unavailable. With page_size, one page: results, revision and next_cursor (absent on the last page).",
+        description = "Search utterances via keyword, semantic or hybrid ranking (falls back to keyword without vectors). Supports cursor paging via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_utterances(
@@ -1171,7 +1154,7 @@ impl Server {
     }
 
     #[tool(
-        description = "A meeting's record: title, start time, duration, tags, languages, participants, speakers (with names and naming state) and processing state.",
+        description = "Read a meeting's metadata, tags, participants, speakers, review notes and processing state.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_meeting(
@@ -1189,7 +1172,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read the summary and template generation jobs of a meeting, their states and queue positions, and the job_id and run values required by cancel_generation.",
+        description = "Read summary/template generation jobs for a meeting, including job_id and run tokens for cancel_generation.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn generation_status(
@@ -1206,7 +1189,7 @@ impl Server {
     }
 
     #[tool(
-        description = "A meeting's transcript as utterances in order: speaker_id (the speaker shown; original_speaker_id when a merged member said it), speaker (its name), who said it (person_id, person_name; attribution is \"line\" when the user corrected that line, else \"speaker\"; assignment of the shown speaker; live_decision when the correction came from a live decision), offset (seconds and hh:mm:ss) and text; optionally one speaker, person or shown name, or a time window.",
+        description = "Read a meeting's utterances in order with speaker/person provenance and timestamps; filter by speaker, time window, or offset/limit.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_transcript(
@@ -1221,7 +1204,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Everyone known, with aliases, e-mails, the number of meetings they are named in, their talk time in seconds and their number of voice samples.",
+        description = "List all known people with aliases, emails, meeting count, talk time and voice sample count.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_people(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -1239,7 +1222,7 @@ impl Server {
     }
 
     #[tool(
-        description = "One person as CLI `people show` shows them: fields, notes and the revision edits are made against, voiceprints (sample counts per model, kind and strength; never the vectors) and the meetings they appear in (speakers named as them with talk time, lines corrected to them, live decisions naming them that await review), newest first. Read only.",
+        description = "Read one person's profile, edit revision, voiceprint sample counts (no vectors) and meetings, newest first.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_person(
@@ -1258,7 +1241,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List action items, optionally filtered by owner (me, ID, name, alias or e-mail), status, meeting or date. Names reflect current speaker assignments. With page_size, one page: actions, revision and next_cursor (absent on the last page).",
+        description = "List action items filtered by owner, status, meeting, date or query. Supports cursor paging via page_size.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_action_items(
@@ -1298,7 +1281,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List decisions, optionally filtered by enrichment topic, meeting, date or text. Names reflect current speaker assignments.",
+        description = "List decisions filtered by topic, meeting, date or text.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_decisions(
@@ -1328,7 +1311,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List speaker reviews across meetings. The waiting queue returns speakers, without_transcript, too_short and the dismissed count. Set dismissed or too_short to filter.",
+        description = "List pending, dismissed or short-voice speaker reviews across meetings.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_speaker_reviews(
@@ -1365,7 +1348,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview the short voices across meetings and which recordings could become eligible for deletion if those reviews were dismissed.",
+        description = "Preview short-voice reviews and any recordings that would become eligible for deletion if dismissed.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn preview_short_speaker_reviews(
@@ -1383,7 +1366,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Review recurring voices and possible duplicate profiles across the local library. Returns identification groups, duplicate profiles ranked by voice similarity, and a pending merge if any. Decisions are made in the app or with the people CLI commands.",
+        description = "List recurring voice groups, candidate duplicate profiles and pending merges (merges stay in CLI/app).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn people_review(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -1401,7 +1384,7 @@ impl Server {
     }
 
     #[tool(
-        description = "The people whose stored voice is closest to one speaker's, best first (at most `limit`, 1 to 10, default 3): person_id, name, score (raw voice similarity, not a probability), likely (only the first match, when it would be named automatically) and current_suggestion. A confirmed speaker is compared without the samples taken from this meeting.",
+        description = "Rank closest stored voices for one meeting speaker (raw similarity score, best first).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn speaker_voice_matches(
@@ -1424,7 +1407,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check confirmed names and stored confirmed voice samples against independent voice samples in the local library. Returns mismatch alerts (with optional closer_person), kept identifications that still sound different, outlier voice samples, groups by person with distinct meeting counts and zero-based indices, and counts of comparable identifications and unreadable meetings.",
+        description = "Check confirmed speaker names and voice samples against independent library evidence; returns mismatch alerts, kept checks and outlier samples.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn recheck_identifications(
@@ -1441,7 +1424,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Pairs of speakers in one meeting that may be the same voice split in two, best first: {meeting_id, model, merge, auto_merge, duplicates: [{a, a_name, b, b_name, score}]} (b sounds like a; a merge would keep a; score is the raw voice similarity, between the calibrated merge and auto_merge thresholds). Empty without a calibrated merge threshold. Merging is left to the user (CLI `speakers merge` or the app).",
+        description = "Find speaker pairs in a meeting that may be the same voice (merges stay in CLI/app).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn speaker_duplicates(
@@ -1463,7 +1446,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Meeting templates (built-in and the user's): id, name, description, body (the instructions), builtin, overridden, auto (runs after each summary). With meeting_id, also that meeting's results: [{template_id, template_name, created_at, stale, defined}] (a result outlives a deleted template). Running a template is left to the user (CLI `templates run` or the app): it sends the transcript to an LLM provider.",
+        description = "List meeting templates and optionally a meeting's stored results (running templates stays in CLI/app).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_templates(
@@ -1479,14 +1462,24 @@ impl Server {
                     .as_deref()
                     .map(|m| lib.load_meeting(&meeting_id(m)?))
                     .transpose()?;
-                query::templates_view(&data_dir, &config, meeting.as_ref())
+                let mut view = query::templates_view(&data_dir, &config, meeting.as_ref())?;
+                if p.include_body == Some(false)
+                    && let Some(rows) = view.get_mut("templates").and_then(Value::as_array_mut)
+                {
+                    for row in rows {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.remove("body");
+                        }
+                    }
+                }
+                Ok(view)
             })
             .await,
         )
     }
 
     #[tool(
-        description = "A meeting's result for one template: markdown (names reflect current speaker assignments), template_name, provider, model, requested_model, model_reported, created_at, instructions_sha256 and stale (true when the transcript or names changed after it was generated).",
+        description = "Read a meeting's stored template result markdown, model metadata and staleness.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_template_result(
@@ -1503,7 +1496,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keyword search in template results (every word must match): [{meeting_id, kind: \"template\", template_id, template_name, snippet}]. Read the whole result with get_template_result.",
+        description = "Keyword search across stored template results. Read full text via get_template_result.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn search_templates(
@@ -1521,7 +1514,7 @@ impl Server {
     }
 
     #[tool(
-        description = "One meeting as a single document (the same text as CLI `export`): transcript, summary, decisions, action items (a table) and template results, names filled in, stale sections marked. Returns {content, format, sections (included), omitted (asked for but absent)}.",
+        description = "Export a meeting as md, txt or json with current names and stale markers.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn export_meeting(
@@ -1550,7 +1543,7 @@ impl Server {
     }
 
     #[tool(
-        description = "The live preview of a recording in progress (the active one when no session is given): provisional turns with track, time, text and status preview, unresolved, voice (a provisional \"Voice N\", not a person), suggested (a person suggestion, from the library or from lines the user named in this recording) or named (the user named exactly that line). Suggestions are not identities. Same result as CLI `record live --json`. Use attribute_live_turn with the displayed turn evidence to name or clear a line.",
+        description = "Read provisional live transcript turns for an active or specified recording; suggestions are not identities. Use attribute_live_turn to edit a turn.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_live_preview(
@@ -1579,7 +1572,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Counts-only technical diagnostics, the same report as CLI `diagnostics --json`: software version, build and protocol; meeting counts by status, source, tracks, models per role (counts, never IDs) and echo handling; index, queue and unsaved recording journal counts (capture gaps, dropped frames); BroScribe Agent's health (capture, preview, reader, jobs, index); and platform capabilities with availability, permission and runtime kept apart. Never names, titles, text, tags, times, identifiers, paths or error text: unreadable parts give their error code, unknown values are marked unknown. Read only; loads no model and opens no device.",
+        description = "Counts-only technical diagnostics (versions, library/queue/journal counts, agent health, platform capabilities); never includes private text, names or paths.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_diagnostics(&self, ctx: RequestContext<RoleServer>) -> CallToolResult {
@@ -1590,7 +1583,7 @@ impl Server {
 #[tool_router(router = library_writes)]
 impl Server {
     #[tool(
-        description = "Edit a saved person's name, aliases, e-mail addresses or notes. Pass the revision from get_person to refuse changes to a field changed since that read. Returns an undo receipt.",
+        description = "Edit a person's name, aliases, emails or notes (optionally fenced by get_person revision). Returns an undo receipt.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1628,7 +1621,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a confirmed name after reviewing a possible mismatch. Pass the decision fields returned by recheck_identifications. New voice evidence or a closer matching person can bring it back for review, and reopen_identification can bring it back explicitly.",
+        description = "Keep a confirmed name after reviewing a mismatch alert (using decision fields from recheck_identifications).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1660,7 +1653,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Keep a flagged voice sample outlier after reviewing it. Pass person, sample_id, and the revision from recheck_identifications. New voice evidence or a closer matching person can bring it back for review, and reopen_identification can bring it back explicitly.",
+        description = "Keep a flagged voice sample outlier (using person, sample_id and revision from recheck_identifications).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1695,7 +1688,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reopen one kept identification (passing meeting_id and speaker_id), one kept sample outlier (passing sample_id), or all kept checks for a person on the active embedding model (passing all: true), returning them to recheck_identifications.",
+        description = "Reopen one kept identification (meeting_id+speaker_id), one kept sample outlier (sample_id), or all kept checks (all: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1757,7 +1750,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or remove one stored voice sample from a local person by its sample_id (from list_person_samples or recheck_identifications). Set confirm to true to permanently delete the sample and queue background reevaluation.",
+        description = "Preview or permanently remove a person's stored voice sample (requires confirm: true to delete).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1774,7 +1767,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Create a name-only local person, with optional email addresses and notes.",
+        description = "Create a local person with optional emails and notes.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1805,7 +1798,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Mark a saved review note as checked by its stored position and revision. For voice conflicts, name the speaker or use dismiss_speaker_review.",
+        description = "Mark a review note checked by stored position and revision.",
         annotations(read_only_hint = false, open_world_hint = false)
     )]
     async fn check_review_note(
@@ -1828,7 +1821,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Correct or clear an action item's owner and due date. The edits carry forward on regeneration.",
+        description = "Set or clear an action item's owner and due date (preserved across regeneration).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1868,7 +1861,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Cancel a queued or running summary or template generation by its job ID and run token.",
+        description = "Cancel a queued or running generation job by job_id and run token.",
         annotations(read_only_hint = false, open_world_hint = false)
     )]
     async fn cancel_generation(
@@ -1891,7 +1884,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Restore the immediate predecessor of the displayed summary or template result.",
+        description = "Restore the previous version of a summary or template result.",
         annotations(read_only_hint = false, open_world_hint = false)
     )]
     async fn restore_generation(
@@ -1911,7 +1904,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview what goes, changes and stays when forgetting a person. Set confirm to true to permanently forget them and purge their voiceprints, names and cached directory photos. Confirmed calls report the background recheck, photo purge and vector refresh.",
+        description = "Preview or permanently forget a person, their voiceprints, names and cached photos (requires confirm: true to delete).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1928,7 +1921,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview what goes, changes and stays when forgetting a voice. Set confirm to true to permanently delete the local voiceprints, kept enrollment audio and learned voice evidence. Confirmed names and transcripts stay.",
+        description = "Preview or permanently delete a person's voiceprints and enrollment audio, keeping names and transcripts (requires confirm: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1945,7 +1938,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reject a local voice suggestion or automatic assignment for a meeting speaker and save the rejection so that person is no longer offered for that speaker. A confirmed speaker can be unconfirmed with unconfirm_speaker or changed with name_speaker.",
+        description = "Reject a voice suggestion or auto-assignment for a speaker so that person is not suggested again.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1962,7 +1955,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Preview or remove a confirmed speaker assignment (not this person). Set confirm to true to permanently drop that speaker's voice samples and kept-check records from the previous person, add the rejection, re-resolve, and queue background reevaluation. Pass revision (from get_meeting) or fence to refuse stale writes.",
+        description = "Preview or remove a confirmed speaker assignment and its learned samples (requires confirm: true; optionally fenced by revision/fence).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1979,7 +1972,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Skip a speaker in the review queue without naming them or changing their voice evidence. Same effect as Can't tell in the app or CLI speakers dismiss.",
+        description = "Dismiss a speaker from the review queue without naming them.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1996,7 +1989,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Clear a speaker's dismissal and return them to the review queue if they still need a decision. Same effect as Restore in the app or CLI speakers restore.",
+        description = "Restore a dismissed speaker to the review queue.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2013,7 +2006,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Confirm who a speaker is. Adds the voice to the person (created when the name is new) and saves the name at once. Other unconfirmed speakers are rechecked in the background, this meeting first, then the rest of the library (`learning`: the queued recheck; `agent_notified` says whether the running agent took it). Nothing else is named by this call. A speaker merged into another names that group's kept speaker (`speaker_id`, with `redirected_from`).",
+        description = "Confirm a speaker's identity, teach their voice (creating the person if new), and queue background recheck for other unconfirmed speakers.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2030,7 +2023,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Undo a speaker name carried over from a recording and remove the voice samples it taught. The recording-time line names remain.",
+        description = "Undo a speaker name carried over from a live recording and remove its taught voice samples.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2061,7 +2054,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Add and remove tags on a meeting; returns the meeting's tags.",
+        description = "Add and remove meeting tags.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2089,7 +2082,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Rename a meeting. The title is the user's: calendar and window titles never replace it. A meeting still being recorded also updates the recording's title (`session_id`; `agent_notified` says whether the running agent took it). Same result as CLI `title --json`.",
+        description = "Rename a meeting (preserved against calendar/window updates; also updates an active recording).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2116,7 +2109,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set an action item's status to open, done or dropped. Records this as a user decision preserved by re-enrichment.",
+        description = "Set an action item's status (preserved across re-enrichment).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2751,17 +2744,6 @@ impl ServerHandler for Server {
     }
 
     fn get_info(&self) -> ServerConfig {
-        let names = |router: ToolRouter<Self>| {
-            let mut names: Vec<_> = router
-                .list_all()
-                .into_iter()
-                .map(|tool| tool.name.into_owned())
-                .collect();
-            names.sort_unstable();
-            names.join(", ")
-        };
-        let read = names(Self::read_tools());
-        let write = names(Self::write_tools());
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -2769,17 +2751,14 @@ impl ServerHandler for Server {
                 .build(),
         )
         .with_server_info(Implementation::new("broscribe", env!("CARGO_PKG_VERSION")))
-        .with_instructions(format!(
-            "BroScribe meeting memory. Read tools include {read}. Write tools include {write}. \
-             search_meetings, search_utterances and list_action_items page with page_size and \
-             the next_cursor of the previous page. If cursor_stale is returned, start again. \
-             Live suggestions are provisional. Technical diagnostics contain only counts and \
-             capability information. Delete meetings, merge speakers and start generation \
-             through the CLI or app. \
-             Long calls report progress when given a progress token and stop when cancelled. \
-             Cite results by meeting ID, offset and speaker. Read the transcript resource at \
-             meeting://<id>/transcript.md."
-        ))
+        .with_instructions(
+            "BroScribe meeting memory. Page search_meetings, search_utterances and \
+             list_action_items with page_size/next_cursor (restart on cursor_stale). \
+             Live suggestions are provisional. Diagnostics expose counts and capabilities only. \
+             Delete meetings, merge speakers and start generation via CLI or app. \
+             Long calls report progress with a progressToken and stop on cancel. \
+             Cite meeting ID, offset and speaker; transcript resource: meeting://<id>/transcript.md.",
+        )
     }
 
     async fn list_resource_templates(
@@ -2946,8 +2925,8 @@ fn reply<T: Serialize>(result: Result<T>) -> CallToolResult {
 /// `<code>: <message>` as text, the CLI error envelope as structured content.
 fn tool_error(e: &Error) -> CallToolResult {
     tracing::debug!(code = e.code(), "tool failed: {e}");
-    let mut result = CallToolResult::structured_error(crate::error_envelope(e));
-    result.content = vec![ContentBlock::text(format!("{}: {e}", e.code()))];
+    let mut result = CallToolResult::error(vec![ContentBlock::text(format!("{}: {e}", e.code()))]);
+    result.structured_content = Some(crate::error_envelope(e));
     result
 }
 
@@ -3230,8 +3209,10 @@ fn meeting_view(m: &Meeting, people: &PeopleLookup) -> Result<Value> {
 
 /// `get_transcript`: core's one transcript projection (order, shown
 /// speaker, label, attribution and filters, as the CLI `transcript` reads
-/// it), in MCP field names.
+/// it), in MCP field names. When `offset` or `limit` is given, returns that
+/// slice along with `total` (and `next_offset` when more utterances follow).
 fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
+    let max_count = p.limit.map(|n| limit(Some(n))).transpose()?;
     let meeting = lib.load_meeting(&meeting_id(&p.meeting_id)?)?;
     let people = lib.people_lookup()?;
     let filter = TranscriptFilter {
@@ -3247,7 +3228,15 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
             .transpose()?,
         to_s: p.to.as_deref().map(crate::args::parse_clock).transpose()?,
     };
-    let utterances: Vec<Value> = transcript::transcript(&meeting, &people, &filter)
+    let all = transcript::transcript(&meeting, &people, &filter);
+    let total = all.len();
+    let sliced = p.offset.is_some() || max_count.is_some();
+    let start = p.offset.unwrap_or(0).min(total);
+    let end = match max_count {
+        Some(n) => start.saturating_add(n).min(total),
+        None => total,
+    };
+    let utterances: Vec<Value> = all[start..end]
         .iter()
         .map(|s| {
             let mut u = json!({
@@ -3267,12 +3256,280 @@ fn transcript(lib: &Library, p: &TranscriptParams) -> Result<Value> {
             u
         })
         .collect();
-    Ok(json!({
+    let mut out = json!({
         "meeting_id": meeting.id,
         "title": meeting.title,
         "started_at": meeting.started_at,
         "utterances": utterances,
-    }))
+    });
+    if sliced {
+        out["total"] = json!(total);
+        if end < total {
+            out["next_offset"] = json!(end);
+        }
+    }
+    Ok(out)
+}
+
+/// Strips schemars metadata that bloats `tools/list` without affecting
+/// validation or MCP client compatibility: root `$schema`, null defaults,
+/// `additionalProperties: false` (enforced server-side by serde), redundant
+/// numeric `format` hints, pure-string `oneOf` enum wrappers, and single-use
+/// `$defs` (preserving `SessionEdit`).
+fn compact_router<S>(mut router: ToolRouter<S>) -> ToolRouter<S> {
+    for route in router.map.values_mut() {
+        compact_input_schema(Arc::make_mut(&mut route.attr.input_schema));
+    }
+    router
+}
+
+fn compact_input_schema(root: &mut rmcp::model::JsonObject) {
+    root.remove("$schema");
+    compact_schema_node(root);
+    inline_single_use_defs(root);
+}
+
+fn is_numeric_schema_type(ty: &Value) -> bool {
+    match ty {
+        Value::String(s) => matches!(s.as_str(), "integer" | "number"),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| matches!(s, "integer" | "number")),
+        _ => false,
+    }
+}
+
+fn collect_string_enum_branches(branches: &[Value]) -> Option<Vec<Value>> {
+    if branches.is_empty() {
+        return None;
+    }
+    let mut values = Vec::new();
+    for branch in branches {
+        let obj = branch.as_object()?;
+        if obj.get("type").and_then(Value::as_str) != Some("string") {
+            return None;
+        }
+        if !obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "const" | "enum" | "description"))
+        {
+            return None;
+        }
+        if let Some(Value::String(s)) = obj.get("const") {
+            values.push(Value::String(s.clone()));
+        } else if let Some(Value::Array(arr)) = obj.get("enum")
+            && arr.iter().all(Value::is_string)
+        {
+            values.extend(arr.iter().cloned());
+        } else {
+            return None;
+        }
+    }
+    Some(values)
+}
+
+fn compact_schema_node(obj: &mut serde_json::Map<String, Value>) {
+    if obj.get("default") == Some(&Value::Null) {
+        obj.remove("default");
+    }
+    if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+        obj.remove("additionalProperties");
+    }
+    if obj.get("type").is_some_and(is_numeric_schema_type)
+        && obj.get("format").and_then(Value::as_str).is_some_and(|f| {
+            matches!(
+                f,
+                "uint"
+                    | "uint8"
+                    | "uint16"
+                    | "uint32"
+                    | "uint64"
+                    | "int"
+                    | "int8"
+                    | "int16"
+                    | "int32"
+                    | "int64"
+                    | "float"
+                    | "double"
+            )
+        })
+    {
+        obj.remove("format");
+    }
+    for map_key in ["properties", "$defs"] {
+        if let Some(Value::Object(map)) = obj.get_mut(map_key) {
+            for val in map.values_mut() {
+                if let Some(sub) = val.as_object_mut() {
+                    compact_schema_node(sub);
+                }
+            }
+        }
+    }
+    for sub_key in ["items", "additionalProperties"] {
+        if let Some(Value::Object(sub)) = obj.get_mut(sub_key) {
+            compact_schema_node(sub);
+        }
+    }
+    for list_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(list)) = obj.get_mut(list_key) {
+            for item in list {
+                if let Some(sub) = item.as_object_mut() {
+                    compact_schema_node(sub);
+                }
+            }
+        }
+    }
+    if !obj.contains_key("properties")
+        && !obj.contains_key("anyOf")
+        && !obj.contains_key("allOf")
+        && !obj.contains_key("type")
+        && !obj.contains_key("enum")
+        && !obj.contains_key("const")
+        && let Some(values) = obj
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .and_then(|branches| collect_string_enum_branches(branches))
+    {
+        obj.remove("oneOf");
+        obj.insert("type".into(), Value::String("string".into()));
+        obj.insert("enum".into(), Value::Array(values));
+    }
+}
+
+fn count_refs_in_schema(
+    obj: &serde_json::Map<String, Value>,
+    counts: &mut BTreeMap<String, usize>,
+) {
+    if let Some(name) = obj
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+    {
+        *counts.entry(name.to_owned()).or_insert(0) += 1;
+    }
+    for map_key in ["properties", "$defs"] {
+        if let Some(Value::Object(map)) = obj.get(map_key) {
+            for val in map.values() {
+                if let Some(sub) = val.as_object() {
+                    count_refs_in_schema(sub, counts);
+                }
+            }
+        }
+    }
+    for sub_key in ["items", "additionalProperties"] {
+        if let Some(Value::Object(sub)) = obj.get(sub_key) {
+            count_refs_in_schema(sub, counts);
+        }
+    }
+    for list_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(list)) = obj.get(list_key) {
+            for item in list {
+                if let Some(sub) = item.as_object() {
+                    count_refs_in_schema(sub, counts);
+                }
+            }
+        }
+    }
+}
+
+fn replace_refs_in_schema(
+    obj: &mut serde_json::Map<String, Value>,
+    inlined: &BTreeMap<String, serde_json::Map<String, Value>>,
+) {
+    for map_key in ["properties", "$defs"] {
+        if let Some(Value::Object(map)) = obj.get_mut(map_key) {
+            for val in map.values_mut() {
+                if let Some(sub) = val.as_object_mut() {
+                    replace_refs_in_schema(sub, inlined);
+                }
+            }
+        }
+    }
+    for sub_key in ["items", "additionalProperties"] {
+        if let Some(Value::Object(sub)) = obj.get_mut(sub_key) {
+            replace_refs_in_schema(sub, inlined);
+        }
+    }
+    for list_key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(list)) = obj.get_mut(list_key) {
+            for item in list {
+                if let Some(sub) = item.as_object_mut() {
+                    replace_refs_in_schema(sub, inlined);
+                }
+            }
+        }
+    }
+    if let Some(name) = obj
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+        .map(str::to_owned)
+        && let Some(target) = inlined.get(&name)
+    {
+        obj.remove("$ref");
+        for (k, v) in target {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    if obj.contains_key("description")
+        && let Some(Value::Array(any_of)) = obj.get_mut("anyOf")
+    {
+        for branch in any_of {
+            if let Some(b) = branch.as_object_mut()
+                && b.contains_key("enum")
+            {
+                b.remove("description");
+            }
+        }
+    }
+}
+
+fn inline_single_use_defs(root: &mut serde_json::Map<String, Value>) {
+    let max_passes = root
+        .get("$defs")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    for _ in 0..max_passes {
+        let mut counts = BTreeMap::new();
+        count_refs_in_schema(root, &mut counts);
+        let candidates: Vec<String> = root
+            .get("$defs")
+            .and_then(Value::as_object)
+            .map(|defs| {
+                defs.iter()
+                    .filter_map(|(name, val)| {
+                        if name == "SessionEdit" || counts.get(name).copied() != Some(1) {
+                            return None;
+                        }
+                        let def_obj = val.as_object()?;
+                        let mut self_refs = BTreeMap::new();
+                        count_refs_in_schema(def_obj, &mut self_refs);
+                        (!self_refs.contains_key(name)).then(|| name.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            break;
+        }
+        let mut inlined = BTreeMap::new();
+        if let Some(Value::Object(defs)) = root.get_mut("$defs") {
+            for name in candidates {
+                if let Some(Value::Object(def_obj)) = defs.remove(&name) {
+                    inlined.insert(name, def_obj);
+                }
+            }
+        }
+        replace_refs_in_schema(root, &inlined);
+    }
+    if root
+        .get("$defs")
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        root.remove("$defs");
+    }
 }
 
 /// The rendered `meeting.md` of a `meeting://<id>/transcript.md` URI.
@@ -4079,5 +4336,433 @@ mod tests {
         );
         let remaining: Vec<_> = photos.iter().filter(|p| p.exists()).collect();
         assert!(remaining.is_empty(), "cached photos remain: {remaining:?}");
+    }
+
+    #[test]
+    fn handshake_wire_bytes_and_schema_compaction_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let _id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+
+        // Verify tool_error produces the exact same error contract without wasted serialization.
+        let err = Error::InvalidInput("synthetic invalid input".into());
+        let tool_err = tool_error(&err);
+        assert_eq!(tool_err.is_error, Some(true));
+        assert_eq!(
+            tool_err.structured_content,
+            Some(crate::error_envelope(&err))
+        );
+        assert_eq!(
+            tool_err.content,
+            vec![ContentBlock::text(format!("{}: {err}", err.code()))]
+        );
+
+        serve_script(&deps, server, requests, move |mut c| async move {
+            // RawClient::connect already completed `initialize` as id 0 and pushed it into `seen`.
+            let init_msg = c.seen.iter().find(|m| m["id"] == 0).unwrap().clone();
+            let init_bytes = serde_json::to_string(&init_msg).unwrap().len();
+            let instructions = init_msg["result"]["instructions"].as_str().unwrap();
+            // Baseline before NBR: 4,219 B instructions, 4,399 B initialize response.
+            assert!(
+                instructions.len() <= 650,
+                "initialize instructions grew to {} B (budget <= 650 B)",
+                instructions.len()
+            );
+            assert!(instructions.contains("page_size"));
+            assert!(instructions.contains("cursor_stale"));
+            assert!(instructions.contains("meeting://<id>/transcript.md"));
+
+            c.send(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .await;
+            let tools_msg = c.answer(1).await;
+            let tools_bytes = serde_json::to_string(&tools_msg).unwrap().len();
+            let handshake_bytes = init_bytes + tools_bytes;
+            let tools = tools_msg["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 183, "all 183 documented tools must be listed");
+            // Baseline before NBR: tools/list 120,665 B, combined handshake 125,064 B.
+            assert!(
+                tools_bytes <= 85_000,
+                "tools/list grew to {tools_bytes} B (budget <= 85,000 B; baseline 120,665 B)"
+            );
+            assert!(
+                handshake_bytes <= 86_000,
+                "handshake grew to {handshake_bytes} B (budget <= 86,000 B; baseline 125,064 B)"
+            );
+
+            fn assert_schema_compacted(obj: &serde_json::Map<String, Value>, tool: &str) {
+                assert_ne!(
+                    obj.get("default"),
+                    Some(&Value::Null),
+                    "{tool} retained null default"
+                );
+                assert_ne!(
+                    obj.get("additionalProperties"),
+                    Some(&Value::Bool(false)),
+                    "{tool} retained additionalProperties: false"
+                );
+                if obj.get("type").is_some_and(is_numeric_schema_type) {
+                    assert!(
+                        obj.get("format").is_none(),
+                        "{tool} retained redundant numeric format {:?}",
+                        obj.get("format")
+                    );
+                }
+                for map_key in ["properties", "$defs"] {
+                    if let Some(Value::Object(map)) = obj.get(map_key) {
+                        for val in map.values() {
+                            if let Some(sub) = val.as_object() {
+                                assert_schema_compacted(sub, tool);
+                            }
+                        }
+                    }
+                }
+                for sub_key in ["items", "additionalProperties"] {
+                    if let Some(Value::Object(sub)) = obj.get(sub_key) {
+                        assert_schema_compacted(sub, tool);
+                    }
+                }
+                for list_key in ["anyOf", "oneOf", "allOf"] {
+                    if let Some(Value::Array(list)) = obj.get(list_key) {
+                        for item in list {
+                            if let Some(sub) = item.as_object() {
+                                assert_schema_compacted(sub, tool);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut read_count = 0usize;
+            let mut write_count = 0usize;
+            for tool in tools {
+                let name = tool["name"].as_str().unwrap();
+                let schema = tool["inputSchema"].as_object().unwrap();
+                assert!(schema.get("$schema").is_none(), "{name} retained $schema");
+                assert_schema_compacted(schema, name);
+                let ann = tool["annotations"].as_object().unwrap();
+                if ann.get("readOnlyHint") == Some(&json!(true)) {
+                    read_count += 1;
+                    assert!(
+                        ann.get("destructiveHint").is_none(),
+                        "read tool {name} should omit destructiveHint"
+                    );
+                } else {
+                    assert_eq!(ann.get("readOnlyHint"), Some(&json!(false)), "{name}");
+                    write_count += 1;
+                }
+            }
+            assert_eq!(read_count, 83);
+            assert_eq!(write_count, 100);
+        });
+    }
+
+    #[test]
+    fn export_meeting_json_wire_response_cuts_bytes_vs_pretty_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&id)?;
+            for (i, text) in [
+                "Sounds good.",
+                "Agreed, let us ship it.",
+                "Yes.",
+                "Can we check Q2 dates?",
+                "Sure, Tuesday works.",
+                "Done.",
+                "Let us review rollout.",
+                "Approved.",
+                "Any blockers?",
+                "None from engineering.",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let seg_id = u32::try_from(i + 2).unwrap();
+                m.segments.push(Segment {
+                    speech_overlap: Vec::new(),
+                    id: seg_id,
+                    track: "mixed".into(),
+                    speaker: Some(SpeakerId::new(if seg_id % 2 == 0 { 1 } else { 2 }).unwrap()),
+                    start: f64::from(seg_id) * 5.0,
+                    end: f64::from(seg_id) * 5.0 + 4.0,
+                    text: text.into(),
+                    words: Vec::new(),
+                });
+            }
+            let revision = broscribe_core::index::meeting_window_revision(&m);
+            m.enrichment = Some(broscribe_core::schema::Enrichment {
+                provider: "synthetic".into(),
+                model: Some("synthetic-model".into()),
+                requested_model: None,
+                model_reported: true,
+                instructions: None,
+                summary: "Aligned on shipping the pricing update before Q2.".into(),
+                topics: vec!["pricing".into(), "roadmap".into()],
+                keywords: vec!["pricing".into(), "rollout".into()],
+                tags: vec!["decision".into()],
+                decisions: vec![
+                    broscribe_core::schema::Decision {
+                        id: "d-1".into(),
+                        text: "Ship pricing update".into(),
+                        by_speaker: Some(SpeakerId::new(1).unwrap()),
+                        by_name: None,
+                        at_s: 5.0,
+                    },
+                    broscribe_core::schema::Decision {
+                        id: "d-2".into(),
+                        text: "Target Tuesday rollout".into(),
+                        by_speaker: Some(SpeakerId::new(2).unwrap()),
+                        by_name: None,
+                        at_s: 25.0,
+                    },
+                ],
+                actions: vec![
+                    broscribe_core::schema::Action {
+                        id: "a-1".into(),
+                        text: "Publish rollout notes".into(),
+                        owner_speaker: Some(SpeakerId::new(2).unwrap()),
+                        owner_name: None,
+                        due: None,
+                        at_s: 15.0,
+                        status: ActionStatus::Open,
+                        status_source: broscribe_core::schema::StatusSource::Llm,
+                        status_updated_at: None,
+                        original_owner: None,
+                        due_user_set: false,
+                        stale: false,
+                    },
+                    broscribe_core::schema::Action {
+                        id: "a-2".into(),
+                        text: "Verify release checklist".into(),
+                        owner_speaker: Some(SpeakerId::new(1).unwrap()),
+                        owner_name: None,
+                        due: None,
+                        at_s: 35.0,
+                        status: ActionStatus::Open,
+                        status_source: broscribe_core::schema::StatusSource::Llm,
+                        status_updated_at: None,
+                        original_owner: None,
+                        due_user_set: false,
+                        stale: false,
+                    },
+                ],
+                line_people: BTreeMap::new(),
+                revision,
+                attribution_revision: String::new(),
+                created_at: m.started_at,
+                stale: false,
+            });
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+        serve_script(&deps, server, requests, move |mut c| async move {
+            c.call(
+                1,
+                "export_meeting",
+                json!({ "meeting_id": id.as_str(), "format": "json" }),
+            )
+            .await;
+            let answer = c.answer(1).await;
+            assert_ne!(answer["result"]["isError"], json!(true), "{answer}");
+            // Real-world MCP compatibility: both `content[0].text` and `structuredContent` exist.
+            let text_content = answer["result"]["content"][0]["text"].as_str().unwrap();
+            let structured = &answer["result"]["structuredContent"];
+            assert_eq!(
+                serde_json::from_str::<Value>(text_content).unwrap(),
+                *structured
+            );
+
+            let compact_doc = structured["content"].as_str().unwrap();
+            let parsed_doc: Value = serde_json::from_str(compact_doc).unwrap();
+            let pretty_doc = format!("{}\n", serde_json::to_string_pretty(&parsed_doc).unwrap());
+
+            let mut pretty_structured = structured.clone();
+            pretty_structured["content"] = Value::String(pretty_doc);
+            let mut pretty_answer = answer.clone();
+            pretty_answer["result"]["structuredContent"] = pretty_structured.clone();
+            pretty_answer["result"]["content"][0]["text"] =
+                Value::String(serde_json::to_string(&pretty_structured).unwrap());
+
+            let compact_wire = serde_json::to_string(&answer).unwrap().len();
+            let pretty_wire = serde_json::to_string(&pretty_answer).unwrap().len();
+            let saved_pct = (pretty_wire - compact_wire) as f64 * 100.0 / pretty_wire as f64;
+            assert!(
+                saved_pct >= 28.0,
+                "expected >=28% MCP JSON export wire reduction, got {saved_pct:.1}% ({compact_wire} B vs {pretty_wire} B)"
+            );
+        });
+    }
+
+    #[test]
+    fn command_adapters_capture_json_directly_for_reads_and_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let deps = deps(tmp.path());
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        let (server, requests) = Server::new(&deps, lib.clone(), data_dir);
+
+        serve_script(&deps, server, requests, move |mut c| async move {
+            c.call(1, "get_version", json!({})).await;
+            let version_ans = c.answer(1).await;
+            assert_eq!(
+                version_ans["result"]["structuredContent"]["version"],
+                env!("CARGO_PKG_VERSION")
+            );
+            assert!(version_ans["result"]["content"][0]["text"].is_string());
+
+            c.call(2, "get_library_filters", json!({})).await;
+            let filters = c.ok(2).await;
+            assert!(filters["tags"].is_array());
+            assert!(filters["apps"].is_array());
+
+            c.call(
+                3,
+                "show_meeting_record",
+                json!({ "meeting_id": id.as_str() }),
+            )
+            .await;
+            let record = c.ok(3).await;
+            assert_eq!(record["id"], id.as_str());
+
+            c.call(
+                4,
+                "edit_meeting_session",
+                json!({ "edit": { "action": "rename", "meeting": id.as_str(), "title": "Renamed via session" } }),
+            )
+            .await;
+            let renamed = c.ok(4).await;
+            assert_eq!(renamed["can_undo"], true);
+            assert_eq!(
+                lib.load_meeting(&id).unwrap().title.as_deref(),
+                Some("Renamed via session")
+            );
+
+            c.call(
+                5,
+                "edit_meeting_session",
+                json!({ "edit": { "action": "undo" } }),
+            )
+            .await;
+            let undone = c.ok(5).await;
+            assert_eq!(undone["can_redo"], true);
+            assert_eq!(
+                lib.load_meeting(&id).unwrap().title.as_deref(),
+                Some("Pricing sync")
+            );
+        });
+    }
+
+    #[test]
+    fn get_transcript_slices_and_list_templates_omits_body_optionally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib_dir = tmp.path().join("library");
+        let data_dir = tmp.path().join("data");
+        let id = seed(&lib_dir);
+        let lib = Library::open_existing(&lib_dir).unwrap();
+        lib.write(|tx| {
+            let mut m = tx.load_meeting(&id)?;
+            for i in 2..6u32 {
+                m.segments.push(Segment {
+                    speech_overlap: Vec::new(),
+                    id: i,
+                    track: "mixed".into(),
+                    speaker: Some(SpeakerId::new(1).unwrap()),
+                    start: f64::from(i) * 5.0,
+                    end: f64::from(i) * 5.0 + 3.0,
+                    text: format!("Utterance {i}"),
+                    words: Vec::new(),
+                });
+            }
+            tx.save_meeting(&m)
+        })
+        .unwrap();
+
+        let deps = deps(tmp.path());
+        let (server, requests) = Server::new(&deps, lib, data_dir);
+        serve_script(&deps, server, requests, move |mut c| async move {
+            // Default get_transcript keeps exact backwards-compatible shape (no total/next_offset).
+            c.call(1, "get_transcript", json!({ "meeting_id": id.as_str() }))
+                .await;
+            let full = c.ok(1).await;
+            assert_eq!(full["utterances"].as_array().unwrap().len(), 6);
+            assert!(full.get("total").is_none());
+            assert!(full.get("next_offset").is_none());
+
+            // Sliced get_transcript returns bounded utterances with total & next_offset.
+            c.call(
+                2,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 1, "limit": 2 }),
+            )
+            .await;
+            let page1 = c.ok(2).await;
+            assert_eq!(page1["total"], 6);
+            assert_eq!(page1["next_offset"], 3);
+            assert_eq!(page1["utterances"].as_array().unwrap().len(), 2);
+            assert_eq!(page1["utterances"][0]["segment_id"], 1);
+            assert_eq!(page1["utterances"][1]["segment_id"], 2);
+
+            // Final slice omits next_offset.
+            c.call(
+                3,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "offset": 4, "limit": 10 }),
+            )
+            .await;
+            let last = c.ok(3).await;
+            assert_eq!(last["total"], 6);
+            assert!(last.get("next_offset").is_none());
+            assert_eq!(last["utterances"].as_array().unwrap().len(), 2);
+
+            // Invalid limit rejected consistently with other tools.
+            c.call(
+                4,
+                "get_transcript",
+                json!({ "meeting_id": id.as_str(), "limit": 0 }),
+            )
+            .await;
+            let bad = c.answer(4).await;
+            assert_eq!(bad["result"]["isError"], true);
+            assert_eq!(
+                bad["result"]["structuredContent"]["error"]["code"],
+                "invalid_input"
+            );
+
+            // list_templates includes body by default, omits body when include_body: false.
+            c.call(5, "list_templates", json!({})).await;
+            let with_body = c.ok(5).await;
+            let templates = with_body["templates"].as_array().unwrap();
+            assert!(!templates.is_empty());
+            assert!(templates.iter().all(|t| t["body"].is_string()));
+
+            c.call(6, "list_templates", json!({ "include_body": false }))
+                .await;
+            let without_body = c.ok(6).await;
+            let compact_templates = without_body["templates"].as_array().unwrap();
+            assert_eq!(compact_templates.len(), templates.len());
+            assert!(compact_templates.iter().all(|t| t.get("body").is_none()));
+            assert!(compact_templates.iter().all(|t| t["id"].is_string()));
+            assert!(
+                serde_json::to_string(&without_body).unwrap().len()
+                    < serde_json::to_string(&with_body).unwrap().len()
+            );
+        });
     }
 }

@@ -247,7 +247,7 @@ pub(super) fn edit_session(ctx: &mut Ctx<'_>) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let value =
             apply_session_command(ctx, &lib, &config, command, &mut history, MCP_UNDO_LIMIT)?;
-        return crate::print_json(ctx.out, &value);
+        return ctx.emit_json(value);
     }
     let mut history = EditHistory::default();
     let input = ctx.request_input.clone();

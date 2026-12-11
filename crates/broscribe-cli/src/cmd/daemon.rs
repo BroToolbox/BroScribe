@@ -302,7 +302,11 @@ pub(crate) fn required_call(ctx: &Ctx<'_>, call: Call) -> Result<Value> {
     })
 }
 pub(crate) fn emit(ctx: &mut Ctx<'_>, value: Value) -> Result<()> {
-    ctx.emit(value.clone(), |out| super::write_value(out, &value, 0))
+    if ctx.json {
+        ctx.emit_json(value)
+    } else {
+        super::write_value(ctx.out, &value, 0).map_err(|e| Error::io("writing output", e))
+    }
 }
 pub(crate) fn installed(ctx: &Ctx<'_>) -> Result<bool> {
     ctx.deps.autostart.is_enabled()

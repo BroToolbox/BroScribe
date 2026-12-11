@@ -91,9 +91,9 @@ pub(super) enum GroupingPreset {
     Standard,
     Conservative,
     Custom {
-        /// Suggest grouping at this percentage (0–100). Omit to disable suggestions.
+        /// Suggest threshold (0–100%); omit to disable.
         suggest_at: Option<f32>,
-        /// Automatically group at this percentage (0–100). Omit to disable automatic grouping.
+        /// Auto-group threshold (0–100%); omit to disable.
         auto_merge_at: Option<f32>,
     },
 }
@@ -120,11 +120,11 @@ pub(super) enum NamingPreset {
     Standard,
     Conservative,
     Custom {
-        /// Automatically name at this percentage (0–100). Omit to disable automatic naming.
+        /// Auto-name threshold (0–100%); omit to disable.
         name_at: Option<f32>,
-        /// Suggest at this percentage (0–100). Omit for no suggestion floor.
+        /// Suggest threshold (0–100%); omit for none.
         suggest_at: Option<f32>,
-        /// Required lead in percentage points (0–100). Omit for no minimum lead.
+        /// Minimum lead in percentage points (0–100).
         minimum_lead: Option<f32>,
     },
 }
@@ -174,39 +174,28 @@ impl From<AudioSetup> for broscribe_dsp::Setup {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Fingerprint {
-    /// Track of the segment from the saved transcript.
     pub(super) track: String,
-    /// Exact start offset in seconds.
     pub(super) start: f64,
-    /// Exact end offset in seconds.
     pub(super) end: f64,
-    /// Lowercase hexadecimal SHA-256 of the segment text.
+    /// Lowercase hex SHA-256 of segment text.
     pub(super) text_sha256: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TranscriptFence {
-    /// Speaker namespace shown in the meeting record.
     pub(super) speaker_namespace: String,
-    /// Grouping revision shown in the meeting record.
     pub(super) grouping_revision: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateBaseline {
-    /// Template ID from the displayed definition.
     pub(super) id: String,
-    /// Displayed name.
     pub(super) name: String,
-    /// Displayed description.
     pub(super) description: String,
-    /// Displayed instructions.
     pub(super) body: String,
-    /// Whether this is a built-in template.
     pub(super) builtin: bool,
-    /// Whether the built-in template has a user override.
     pub(super) overridden: bool,
 }
 
@@ -214,21 +203,17 @@ pub(super) struct TemplateBaseline {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum CalendarRoute {
     Own {
-        /// ID from the account's calendar catalog.
         calendar_id: String,
     },
     RecipientShared {
-        /// Shared calendar ID from the catalog.
         calendar_id: String,
     },
     Delegated {
-        /// Delegating mailbox from the catalog.
         mailbox: String,
-        /// Named calendar, or omit for the mailbox's default calendar.
+        /// Omit for mailbox default.
         calendar_id: Option<String>,
     },
     Group {
-        /// Group ID from the catalog.
         group_id: String,
     },
 }
@@ -236,30 +221,28 @@ pub(super) enum CalendarRoute {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnrollVoiceInput {
-    /// A saved meeting where you speak. Requires speaker_id.
+    /// Saved meeting ID (requires `speaker_id`).
     pub(super) meeting_id: Option<String>,
-    /// Your speaker in the saved meeting.
     pub(super) speaker_id: Option<String>,
-    /// Capture the passage and confirmation from the microphone.
+    /// Capture from microphone.
     #[serde(default)]
     pub(super) microphone: bool,
-    /// Microphone capture duration in seconds (up to 45).
+    /// Capture duration in seconds (1–45).
     pub(super) seconds: Option<f64>,
-    /// Optionally pin the input device ID for this enrollment.
+    /// Input device ID.
     pub(super) device: Option<String>,
-    /// Keep a local copy of the passage reading in the person profile.
+    /// Keep local audio copy of reading.
     #[serde(default)]
     pub(super) keep_reading: bool,
-    /// Fence the write to this setup voice session if the app owns one.
+    /// Setup voice session fence.
     pub(super) session_id: Option<String>,
-    /// Passage language (BCP 47).
+    /// BCP 47 language tag.
     pub(super) language: Option<String>,
-    /// Display name for the Me person.
+    /// Display name for Me.
     pub(super) name: Option<String>,
-    /// E-mail addresses for the Me person.
     #[serde(default)]
     pub(super) emails: Vec<String>,
-    /// Record the enrollment. Without it the tool only returns the plan.
+    /// `true` to enroll; omit to preview plan.
     #[serde(default)]
     pub(super) confirm: bool,
 }
@@ -320,197 +303,173 @@ impl EnrollVoiceInput {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonRevisionInput {
-    /// Revision of the complete profile.
     pub(super) revision: String,
-    /// Name field hash.
     pub(super) name: String,
-    /// Aliases field hash.
     pub(super) aliases: String,
-    /// E-mail addresses field hash.
     pub(super) emails: String,
-    /// Notes field hash.
     pub(super) notes: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MeetingInput {
-    /// Meeting ID (m-…).
+    /// `m-xxxxxx`
     pub(super) meeting_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonInput {
-    /// Person ID, e-mail, alias or name.
+    /// Person ID/name/alias/email.
     pub(super) person: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpeakerInput {
-    /// Meeting ID (m-…).
+    /// `m-xxxxxx`
     pub(super) meeting_id: String,
-    /// Speaker shown in the meeting (S1, S2, …).
+    /// `S1`, `S2`, …
     pub(super) speaker_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderInput {
-    /// Provider ID from list_providers.
     pub(super) id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateInputId {
-    /// Template ID from list_templates.
     pub(super) template_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct IntegrationFilter {
-    /// Limit to this calendar integration.
     pub(super) integration: Option<IntegrationArg>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionInput {
-    /// Exact recording session ID from get_recording_status or get_daemon_status.
+    /// Exact recording session ID.
     pub(super) session_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OptionalMeetingInput {
-    /// Limit to this meeting ID.
     pub(super) meeting_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelHealthInput {
-    /// Also run the live models on a synthetic fixture.
+    /// Also run live models on synthetic audio.
     #[serde(default)]
     pub(super) live: bool,
-    /// Profile for the live check. Defaults to active.
+    /// Profile for live check (requires `live`).
     pub(super) profile: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FindTranscriptInput {
-    /// Meeting ID (m-…).
+    /// `m-xxxxxx`
     pub(super) meeting_id: String,
-    /// Literal text or speaker label to find.
+    /// Literal text or speaker label.
     pub(super) query: String,
-    /// Limit to this speaker or person.
     pub(super) speaker: Option<String>,
-    /// Start time in seconds or HH:MM:SS.
+    /// Start offset (`HH:MM:SS` or seconds).
     pub(super) from: Option<String>,
-    /// End time in seconds or HH:MM:SS.
+    /// End offset (`HH:MM:SS` or seconds).
     pub(super) to: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReaderDumpInput {
-    /// Running app ID. Supply exactly one of app or pid.
+    /// App ID (supply exactly one of `app` or `pid`).
     pub(super) app: Option<String>,
-    /// Running process ID. Supply exactly one of pid or app.
+    /// Process ID (supply exactly one of `app` or `pid`).
     pub(super) pid: Option<u32>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PassageInput {
-    /// Passage language (BCP 47), defaulting to the configured language.
+    /// BCP 47 tag (default: configured language).
     pub(super) language: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CalendarCatalogInput {
-    /// Calendar integration.
     pub(super) integration: IntegrationArg,
-    /// Exact corporate account ID. Required for Microsoft.
+    /// Corporate account ID (required for Microsoft).
     pub(super) account: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoginAttemptInput {
-    /// Calendar integration.
     pub(super) integration: IntegrationArg,
-    /// Caller-chosen attempt ID used when signing in.
     pub(super) attempt: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectoryInput {
-    /// Name or e-mail to look up.
+    /// Name or email.
     pub(super) query: String,
-    /// Limit the search to one integration.
     pub(super) integration: Option<IntegrationArg>,
-    /// Exact qualified corporate account (provider/account ID).
+    /// Qualified account (`provider/account_id`).
     pub(super) account: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppSettingInput {
-    /// Name of the desktop or live setting.
     pub(super) setting: AppSetting,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StartRecordingInput {
-    /// Detected meeting app ID, if applicable.
     pub(super) app: Option<String>,
-    /// User-supplied title.
     pub(super) title: Option<String>,
-    /// Override the detected audio setup.
     pub(super) setup: Option<AudioSetup>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BookmarkRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Optional bookmark label.
     pub(super) label: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NoteRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Note text to save.
     pub(super) text: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LangRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Language tag (BCP 47).
+    /// BCP 47 tag.
     pub(super) language: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TagRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Tag changes (+tag or tag adds, -tag removes).
+    /// `+tag`/`tag` adds, `-tag` removes.
     #[serde(default)]
     pub(super) changes: Vec<String>,
 }
@@ -518,61 +477,49 @@ pub(super) struct TagRecordingInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ParticipantRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Confirm or remove this participant.
     pub(super) action: ParticipantArg,
-    /// Person ID, registered e-mail or name.
+    /// Person ID/email/name.
     pub(super) person: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TitleRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// One nonempty line.
+    /// Single non-empty line.
     pub(super) title: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AutoStopRecordingInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Whether to stop and save automatically.
     pub(super) enabled: bool,
-    /// Freshly detected app ID. Requires enabled.
+    /// Detected app ID (requires `enabled: true`).
     pub(super) app: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordingPromptInput {
-    /// Pending prompt ID from list_recording_prompts.
     pub(super) prompt_id: String,
-    /// Record or ignore the detected meeting.
     pub(super) action: RecordingAnswer,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveAttributeInput {
-    /// Exact session ID from the recording or agent status.
     pub(super) session_id: String,
-    /// Turn from get_live_preview.
     pub(super) turn_id: String,
-    /// The turn revision.
     pub(super) revision: u64,
-    /// The identity epoch of that turn.
     pub(super) epoch: u64,
-    /// The turn’s evidence receipt.
     pub(super) evidence: String,
-    /// Name or person reference for a manual naming.
+    /// Manual person name/ref.
     pub(super) name: Option<String>,
-    /// Person ID of the suggestion to confirm.
+    /// Person ID of suggestion to confirm.
     pub(super) confirm: Option<String>,
-    /// Clear a previously applied live name.
+    /// Clear live name.
     #[serde(default)]
     pub(super) clear: bool,
 }
@@ -580,39 +527,32 @@ pub(super) struct LiveAttributeInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LiveDismissInput {
-    /// Meeting containing the reviewed line.
     pub(super) meeting_id: String,
-    /// Decision from list_live_speaker_reviews.
     pub(super) decision: u64,
-    /// Exact revision key from the same item.
     pub(super) review_key: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TranscriptAttributeInput {
-    /// Meeting containing the segments.
     pub(super) meeting_id: String,
-    /// Fingerprints of the exact segments as reviewed.
     #[serde(default)]
     pub(super) fingerprints: Vec<Fingerprint>,
-    /// Person ID, e-mail or name. Omit when clearing.
+    /// Person ID/email/name; omit when clearing.
     pub(super) person: Option<String>,
-    /// Restore the speaker attribution for these lines.
+    /// Restore speaker attribution.
     #[serde(default)]
     pub(super) clear: bool,
-    /// Optional namespace and grouping revision from the displayed meeting.
     pub(super) fence: Option<TranscriptFence>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReprocessInput {
-    /// Existing meeting ID.
     pub(super) meeting_id: String,
-    /// Model profile. Defaults to active.
+    /// Model profile (default: active).
     pub(super) profile: Option<String>,
-    /// Recognise speech again while preserving speaker diarization.
+    /// Re-run ASR only, keeping diarization.
     #[serde(default)]
     pub(super) asr_only: bool,
 }
@@ -620,22 +560,20 @@ pub(super) struct ReprocessInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImportInput {
-    /// Recording file or folder. Supply either path or manifest.
+    /// File or folder (supply exactly one of `path` or `manifest`).
     pub(super) path: Option<PathBuf>,
     /// Inline BroScribe import manifest JSON object.
     pub(super) manifest: Option<serde_json::Map<String, Value>>,
-    /// Optional title for a recording.
     pub(super) title: Option<String>,
-    /// Start time (local date/time or RFC 3339).
+    /// Local date/time or RFC 3339.
     pub(super) date: Option<String>,
-    /// Participant names and e-mail addresses.
     #[serde(default)]
     pub(super) participants: Vec<String>,
-    /// Copy or reference. An omitted setting uses the configured handling unless it is Move.
+    /// `copy` or `reference` (omitted uses config unless Move).
     pub(super) handling: Option<McpHandling>,
-    /// Language tag (BCP 47), or omit for the configured choice.
+    /// BCP 47 tag.
     pub(super) language: Option<String>,
-    /// Detect the language instead of using the configured default.
+    /// Auto-detect language.
     #[serde(default)]
     pub(super) auto_language: bool,
 }
@@ -699,91 +637,81 @@ impl From<McpHandling> for HandlingArg {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MeetingClipInput {
-    /// Meeting containing the audio.
     pub(super) meeting_id: String,
-    /// Start time in seconds or HH:MM:SS.
+    /// Start (`HH:MM:SS` or seconds).
     pub(super) from: String,
-    /// End time in seconds or HH:MM:SS.
+    /// End (`HH:MM:SS` or seconds).
     pub(super) to: String,
-    /// New destination WAV outside the library.
+    /// New `.wav` path outside library/data dir.
     pub(super) out: PathBuf,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonClipInput {
-    /// Person ID, e-mail, alias or name.
+    /// Person ID/name/alias/email.
     pub(super) person: String,
-    /// Sample ID from list_person_samples.
     pub(super) sample_id: String,
-    /// New destination WAV outside the library.
+    /// New `.wav` path outside library/data dir.
     pub(super) out: PathBuf,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UndoPersonInput {
-    /// Person ID, e-mail, alias or name.
+    /// Person ID/name/alias/email.
     pub(super) person: String,
-    /// Undo ID returned by edit_person.
     pub(super) undo_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AppPermissionInput {
-    /// Native app permission to request.
     pub(super) permission: AppPermissionArg,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetAppSettingInput {
-    /// Name of the desktop or live setting.
     pub(super) setting: AppSetting,
-    /// Whether to enable the setting.
     pub(super) enabled: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextSizeInput {
-    /// Reading size from small through largest.
     pub(super) size: TextSizeArg,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThemeInput {
-    /// `system` (follow the system's appearance, the default), `light` or `dark`.
     pub(super) theme: ThemeArg,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GroupingInput {
-    /// Grouping preset, or custom percentages.
     pub(super) preset: GroupingPreset,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NamingInput {
-    /// Naming preset, or custom percentages.
     pub(super) preset: NamingPreset,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DefaultLanguageInput {
-    /// Language tag (BCP 47) or auto.
+    /// BCP 47 tag or `auto`.
     pub(super) language: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WordsInput {
-    /// Up to 1,000 inline recognition hints, one line each, at most 256 UTF-8 bytes per hint.
+    /// Up to 1,000 single-line hints (<=256 UTF-8 B each).
     #[schemars(length(max = 1000))]
     pub(super) words: Vec<String>,
 }
@@ -791,13 +719,13 @@ pub(super) struct WordsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplaceWordsInput {
-    /// The exact words array returned by get_word_list, in the same order.
+    /// Exact array from `get_word_list`.
     #[schemars(length(max = 1000))]
     pub(super) baseline: Vec<String>,
-    /// The complete edited list. Use an empty array to clear the list.
+    /// New full list (`[]` clears; <=1,000, <=256 B each).
     #[schemars(length(max = 1000))]
     pub(super) words: Vec<String>,
-    /// Confirm replacement of the saved list, including any omitted terms.
+    /// `true` to confirm replacement.
     #[serde(default)]
     pub(super) confirm: bool,
 }
@@ -805,9 +733,8 @@ pub(super) struct ReplaceWordsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoveWordInput {
-    /// The exact saved word or phrase from get_word_list.
     pub(super) word: String,
-    /// Confirm removal of this saved term.
+    /// `true` to confirm removal.
     #[serde(default)]
     pub(super) confirm: bool,
 }
@@ -815,7 +742,6 @@ pub(super) struct RemoveWordInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetHandlingInput {
-    /// Copy or reference.
     pub(super) handling: McpHandling,
 }
 
@@ -826,16 +752,15 @@ pub(super) struct EnableConsentReminderInput {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ToggleInput {
-    /// Whether to enable this setting.
     pub(super) enabled: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PinInput {
-    /// Microphone ID from list_audio_devices.
+    /// Device ID (supply exactly one of `device` or `clear`).
     pub(super) device: Option<String>,
-    /// Restore the system default.
+    /// Restore system default.
     #[serde(default)]
     pub(super) clear: bool,
 }
@@ -843,9 +768,8 @@ pub(super) struct PinInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PullModelInput {
-    /// Registry model ID.
     pub(super) id: String,
-    /// Reinstall and verify even if already installed.
+    /// Reinstall even if present.
     #[serde(default)]
     pub(super) force: bool,
 }
@@ -853,18 +777,17 @@ pub(super) struct PullModelInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UseModelInput {
-    /// Registry model ID.
     pub(super) id: String,
-    /// Model role such as asr or speaker_embedding.
+    /// Role (e.g. `asr`, `speaker_embedding`).
     pub(super) role: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProfileInput {
-    /// Registry profile ID. Omit with pull to use the active profile.
+    /// Profile ID (omit with `pull: true` for active profile).
     pub(super) profile: Option<String>,
-    /// Download the profile’s required models.
+    /// Download required models.
     #[serde(default)]
     pub(super) pull: bool,
 }
@@ -872,7 +795,7 @@ pub(super) struct ProfileInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ContactsInput {
-    /// Up to 1,000 inline contacts. Each line is limited to 256 UTF-8 bytes and each contact to 16 e-mail addresses.
+    /// Up to 1,000 contacts (<=16 emails each, <=256 B/line).
     #[schemars(length(max = 1000))]
     pub(super) contacts: Vec<SetupContact>,
 }
@@ -880,9 +803,7 @@ pub(super) struct ContactsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SelfInput {
-    /// Your display name.
     pub(super) name: Option<String>,
-    /// E-mail addresses to add.
     #[serde(default)]
     pub(super) emails: Vec<String>,
 }
@@ -890,207 +811,172 @@ pub(super) struct SelfInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TrySetupInput {
-    /// Use the model’s bundled example instead.
+    /// Use bundled example instead of mic.
     #[serde(default)]
     pub(super) model_example: bool,
-    /// Microphone capture duration. Maximum 25 seconds.
+    /// Mic duration in seconds (1–25).
     pub(super) seconds: Option<f64>,
-    /// Microphone device ID.
     pub(super) device: Option<String>,
-    /// Language tag for the test.
     pub(super) language: Option<String>,
-    /// Save the test recording as a meeting.
     #[serde(default)]
     pub(super) save_as_meeting: bool,
-    /// Setup session, when the app owns the test.
     pub(super) session_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DeferInput {
-    /// True defers the assistant. False resumes it.
+    /// `true` defers; `false` resumes.
     pub(super) enabled: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordingPermissionInput {
-    /// Native audio permission to request. Omit to check current grants.
+    /// Permission to request; omit to check only.
     pub(super) permission: Option<SetupAudioPermission>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AudioCheckInput {
-    /// Complete the setup step and save any usable result.
+    /// Save result and complete setup step.
     #[serde(default)]
     pub(super) save: bool,
-    /// Override the recommended echo handling when saving.
+    /// Override echo handling (requires `save: true`).
     pub(super) echo_handling: Option<EchoHandlingArg>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SetupStepInput {
-    /// Setup step to mark complete.
     pub(super) step: CompletableStep,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NewTemplateInput {
-    /// Template ID.
     pub(super) template_id: String,
-    /// Display name.
     pub(super) name: String,
-    /// What the template does.
     pub(super) description: Option<String>,
-    /// Instructions to run on the transcript.
     pub(super) body: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EditTemplateInput {
-    /// Template ID.
     pub(super) template_id: String,
-    /// Display name.
     pub(super) name: Option<String>,
-    /// What the template does.
     pub(super) description: Option<String>,
-    /// Instructions to run on the transcript.
     pub(super) body: Option<String>,
-    /// Template definition returned when editing began.
+    /// Displayed definition to fence conflicting edits.
     pub(super) baseline: Option<TemplateBaseline>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TemplateAutoInput {
-    /// Template to configure.
     pub(super) template_id: String,
-    /// Whether to run this template after automatic summaries.
     pub(super) enabled: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstructionsInput {
-    /// Summary instructions, up to 4,000 characters.
+    /// Up to 4,000 chars (`""` clears).
     pub(super) instructions: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderConfigurationInput {
-    /// HTTP provider ID.
     pub(super) id: String,
-    /// Base URL without keys or credentials.
+    /// Base URL (no credentials).
     pub(super) base_url: String,
-    /// Model name accepted by the provider.
     pub(super) model: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PersonPhotoInput {
-    /// Person ID, e-mail, alias or name.
+    /// Person ID/name/alias/email.
     pub(super) person: String,
-    /// Exact qualified Microsoft account. Google is provider-wide.
+    /// Qualified Microsoft account (Google is provider-wide).
     pub(super) account: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CalendarClientInput {
-    /// Public OAuth client ID.
     pub(super) client_id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SystemCalendarsInput {
-    /// Native calendar IDs to read.
     pub(super) calendar_ids: Vec<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SelectCalendarsInput {
-    /// Remote calendar integration.
     pub(super) integration: IntegrationArg,
-    /// Corporate account ID for Microsoft.
+    /// Corporate account ID (Microsoft).
     pub(super) account: Option<String>,
-    /// Exact account generation from list_calendars.
+    /// Account generation from `list_calendars`.
     pub(super) generation: u64,
-    /// Exact selection generation from list_calendars.
+    /// Selection generation from `list_calendars`.
     pub(super) selection_generation: u64,
-    /// Routing-qualified Microsoft targets from the catalog.
+    /// Microsoft routing targets (`[]` clears).
     pub(super) targets: Option<Vec<CalendarRoute>>,
-    /// Google calendar IDs from the catalog.
+    /// Google calendar IDs (`[]` clears).
     pub(super) calendar_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RemoveCalendarInput {
-    /// Corporate account ID.
     pub(super) account: String,
-    /// Account generation returned by list_calendars.
     pub(super) generation: u64,
-    /// Selection generation returned by list_calendars.
     pub(super) selection_generation: u64,
-    /// Exact selected calendar routing target.
     pub(super) target: CalendarRoute,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SyncAccountInput {
-    /// Microsoft corporate account ID.
     pub(super) account: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PeopleQueryInput {
-    /// Name, e-mail, alias or ID to match.
     pub(super) query: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LibraryMeetingsInput {
-    /// Title, participants, tags or transcript text.
     pub(super) query: Option<String>,
-    /// Limit to this person.
     pub(super) person: Option<String>,
-    /// Limit to this tag.
     pub(super) tag: Option<String>,
-    /// Limit to this enrichment topic.
     pub(super) topic: Option<String>,
-    /// Limit to this detected app ID.
     pub(super) app: Option<String>,
-    /// Limit to imported or recorded meetings.
     pub(super) source: Option<MeetingSourceArg>,
-    /// Match meetings with (true) or without (false) unresolved voices.
     pub(super) needs_names: Option<bool>,
-    /// Match meetings with (true) or without (false) a saved summary.
     pub(super) has_summary: Option<bool>,
-    /// Date order for unranked results.
     pub(super) order: Option<MeetingOrderArg>,
-    /// Start of the date range, e.g. 30d or an RFC 3339 timestamp.
+    /// Start bound (`30d`, `YYYY-MM-DD`, RFC 3339).
     pub(super) since: Option<String>,
-    /// End of the date range.
+    /// End bound.
     pub(super) until: Option<String>,
-    /// Maximum rows when not paging. Default 20, maximum 500.
+    /// Max rows, 1–500 (default 20; not with `page_size`).
     pub(super) limit: Option<usize>,
-    /// Page size from 1 to 500. Incompatible with transcript matches.
+    /// Page size, 1–500 (not with `include_transcripts`).
     pub(super) page_size: Option<usize>,
-    /// Continue from the returned cursor. Requires page_size.
+    /// Cursor from previous page (requires `page_size`).
     pub(super) cursor: Option<String>,
-    /// Append the top transcript match per meeting after the metadata hits.
+    /// Include top transcript match per meeting.
     #[serde(default)]
     pub(super) include_transcripts: bool,
 }
@@ -1098,53 +984,45 @@ pub(super) struct LibraryMeetingsInput {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectoryEmailInput {
-    /// Local person to edit.
     pub(super) person: String,
-    /// The directory match e-mail address to add.
     pub(super) email: String,
-    /// Reviewed source generation: google:N or provider/account_id:N.
+    /// `google:N` or `provider/account_id:N`.
     pub(super) account_generation: String,
-    /// Optional exact field revisions returned by get_person.
+    /// Optional field hashes from `get_person`.
     pub(super) expected: Option<PersonRevisionInput>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NoticeInput {
-    /// Pending notice ID from agent status or events.
     pub(super) notice_id: String,
-    /// Action ID shown on that notice.
     pub(super) action: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExportFileInput {
-    /// Meeting to export.
     pub(super) meeting_id: String,
-    /// Export format (md, txt or json).
     pub(super) format: ExportFormatArg,
-    /// Requested sections, or omit for the defaults.
+    /// Sections; omit for all.
     #[serde(default)]
     pub(super) include: Vec<String>,
-    /// Omit timestamps when the format supports them.
     #[serde(default)]
     pub(super) no_timestamps: bool,
-    /// New destination outside the library.
+    /// New path outside library/data dir.
     pub(super) out: PathBuf,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct UpcomingCalendarArgs {
-    /// Maximum events to return (1–100, defaults to 10).
+    /// Max events, 1–100 (default 10).
     pub(super) limit: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DismissFailedJobInput {
-    /// Failed job ID from `list_activity` or `get_queue_status`.
     pub(super) job_id: String,
-    /// Optional exact failure attempt token to prevent dismissing a newer failure.
+    /// Optional attempt token to fence newer failures.
     pub(super) attempt: Option<String>,
 }

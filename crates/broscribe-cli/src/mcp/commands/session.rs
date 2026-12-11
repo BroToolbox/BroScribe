@@ -14,14 +14,12 @@ enum SessionActionStatus {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionActionEdit {
-    /// New local person ID for the owner.
+    /// Local person ID.
     owner: Option<String>,
-    /// Clear the owner assignment.
     #[serde(default)]
     clear_owner: bool,
-    /// New due date (YYYY-MM-DD).
+    /// `YYYY-MM-DD`
     due: Option<String>,
-    /// Clear the due date.
     #[serde(default)]
     clear_due: bool,
 }
@@ -29,24 +27,17 @@ struct SessionActionEdit {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionIdentityCheckDecision {
-    /// Meeting ID (m-…).
     meeting_id: String,
-    /// Speaker ID from the meeting (S1, S2, …).
     speaker_id: String,
-    /// Person ID (p-…).
     person_id: String,
-    /// Evidence revision from `recheck_identifications`.
     revision: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionSampleOutlierDecision {
-    /// Person ID (p-…).
     person_id: String,
-    /// Stored voice sample ID from `recheck_identifications`.
     sample_id: String,
-    /// Evidence revision from `recheck_identifications`.
     revision: String,
 }
 
@@ -54,109 +45,76 @@ struct SessionSampleOutlierDecision {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum SessionEdit {
     Rename {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// New meeting title.
         title: String,
     },
     Tags {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Tags to add.
         #[serde(default)]
         add: Vec<String>,
-        /// Tags to remove.
         #[serde(default)]
         remove: Vec<String>,
     },
     AttributeLines {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Exact fingerprints of the reviewed lines.
         fingerprints: Vec<Fingerprint>,
-        /// Person reference. Omit to restore speaker attribution.
+        /// Person ref; omit to clear.
         person: Option<String>,
     },
     ActionStatus {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Action item ID.
         id: String,
-        /// New action item status.
         status: SessionActionStatus,
     },
     EditAction {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Action item ID.
         id: String,
-        /// New or cleared action item fields.
         edit: SessionActionEdit,
     },
     SpeakerReview {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Speaker ID from the meeting.
         speaker: String,
-        /// True to dismiss the review; false to restore it.
+        /// `true` dismisses; `false` restores.
         dismiss: bool,
-        /// Optional speaker namespace and grouping revision from the displayed meeting.
         fence: Option<TranscriptFence>,
     },
     Name {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Speaker ID from the meeting.
         speaker: String,
-        /// A person ID, name or e-mail.
         person: String,
-        /// Optional speaker namespace and grouping revision from the displayed meeting.
         fence: Option<TranscriptFence>,
     },
     Unconfirm {
-        /// Meeting ID (m-…).
         meeting: String,
-        /// Speaker ID from the meeting.
         speaker: String,
-        /// Optional person ID, name or e-mail the speaker must still be confirmed as.
         person: Option<String>,
-        /// Optional speaker namespace and grouping revision from the displayed meeting.
         fence: Option<TranscriptFence>,
-        /// Optional speaker revision from the displayed meeting.
         revision: Option<String>,
-        /// Set true to unconfirm the speaker and drop its learned samples. Omit or set false for a read-only preview.
+        /// `true` to unconfirm and drop samples; omit/false to preview.
         #[serde(default)]
         confirm: bool,
     },
     RemoveSample {
-        /// A person ID, name or e-mail.
         person: String,
-        /// Stored voice sample ID.
         sample_id: String,
-        /// Set true to remove the voice sample. Omit or set false for a read-only preview.
+        /// `true` to remove sample; omit/false to preview.
         #[serde(default)]
         confirm: bool,
     },
     KeepIdentification {
-        /// Exact alert decision returned by `recheck_identifications`.
         decision: SessionIdentityCheckDecision,
     },
     KeepSample {
-        /// Exact sample-outlier decision returned by `recheck_identifications`.
         decision: SessionSampleOutlierDecision,
     },
     ReopenIdentification {
-        /// A person ID, name or e-mail.
         person: String,
-        /// Optional meeting ID (m-…). Give with speaker to reopen one alert, or omit both to reopen all.
+        /// With `speaker` for one alert; omit both for all.
         meeting: Option<String>,
-        /// Optional speaker ID from the meeting.
         speaker: Option<String>,
     },
     ReopenSample {
-        /// A person ID, name or e-mail.
         person: String,
-        /// Stored voice sample ID.
         sample_id: String,
     },
     Undo,
@@ -166,14 +124,13 @@ enum SessionEdit {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionEditInput {
-    /// Reversible edit, undo or redo in this MCP connection.
     edit: SessionEdit,
 }
 
 #[tool_router(router = session_writes, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
-        description = "Apply, undo or redo an identity or meeting edit in this MCP connection. Destructive actions (`unconfirm`, `remove_sample`) return a read-only preview unless `confirm: true` is set. Returns the CLI edit-session result and whether undo and redo are available.",
+        description = "Apply, undo or redo a meeting/identity edit in this connection's session. `unconfirm` and `remove_sample` preview unless `confirm: true`.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
