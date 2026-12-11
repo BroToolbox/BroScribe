@@ -384,30 +384,35 @@ fn chronological_line_runs(meeting: &Meeting, include_empty: bool) -> Vec<Vec<us
 
 /// Returns fingerprints of every edited segment belonging to the displayed
 /// merged line `segment_ids`, including adjacent segments in the same
-/// chronological turn that were emptied by an earlier edit.
+/// chronological turn that were emptied by an earlier edit (whether or not
+/// the remaining visible segments have explicit line attributions).
 pub fn line_restore_fingerprints(
     meeting: &Meeting,
     segment_ids: &[u32],
 ) -> Vec<SegmentFingerprint> {
-    let wanted: BTreeSet<u32> = segment_ids.iter().copied().collect();
-    let mut out = Vec::new();
-    for run in chronological_line_runs(meeting, true) {
-        if !run
-            .iter()
-            .any(|&i| wanted.contains(&meeting.segments[i].id))
-        {
-            continue;
-        }
-        for i in run {
-            let seg = &meeting.segments[i];
-            if seg.original_text.is_some()
-                && (wanted.contains(&seg.id) || seg.text.trim().is_empty())
-            {
-                out.push(segment_fingerprint(seg));
-            }
+    let mut target_ids: BTreeSet<u32> = segment_ids.iter().copied().collect();
+    let attachments = crate::transcript::emptied_edit_attachments(meeting);
+    for seg_id in segment_ids {
+        if let Some(emptied) = attachments.get(seg_id) {
+            target_ids.extend(emptied.iter().copied());
         }
     }
-    out
+    let mut order: Vec<usize> = (0..meeting.segments.len())
+        .filter(|&i| {
+            let seg = &meeting.segments[i];
+            seg.original_text.is_some() && target_ids.contains(&seg.id)
+        })
+        .collect();
+    order.sort_by(|&a, &b| {
+        meeting.segments[a]
+            .start
+            .total_cmp(&meeting.segments[b].start)
+            .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
+    });
+    order
+        .into_iter()
+        .map(|i| segment_fingerprint(&meeting.segments[i]))
+        .collect()
 }
 
 /// Applies text edits to one or more transcript segments of `meeting_id`.
@@ -465,10 +470,13 @@ pub fn restore_transcript_text(
 }
 
 /// Validates and applies a combined batch of transcript restores and text edits
-/// atomically against a single meeting snapshot.
+/// against a single meeting snapshot.
 ///
-/// Either every entry in `restore` and `edits` validates and commits in one
-/// save, or nothing is written to `meeting.json` or the index.
+/// Every entry in `restore` and `edits` is validated (fingerprints, duplicates,
+/// text bounds, non-empty line checks, and affected voiceprint/forget-fence
+/// preflight) before anything is mutated, so a validation error leaves
+/// `meeting.json` and the index untouched. Publication then writes the
+/// combined result once via the library's normal `meeting.json`-then-index path.
 pub fn apply_transcript_text_edits(
     tx: &mut WriteTx<'_>,
     index: &mut Index,
@@ -613,6 +621,7 @@ fn apply_transcript_text_edits_inner(
     for person in &affected_people {
         let prints = lib.load_voiceprints(person)?;
         validate_voiceprints_owner(person, &prints)?;
+        let _ = live_identity::forget_fence(&lib, person.as_str())?;
         if let Some(capture) = &mut tx.review_edit {
             capture.person(&lib, person)?;
         }
@@ -2869,15 +2878,16 @@ mod tests {
             panic!("expected review edit receipt");
         };
 
-        // Verify the split queued centroid refresh for S2, then simulate the worker
+        // Verify the split queued centroid refresh targeting S2, then simulate the worker
         // populating S2's centroid (computed from S2's turns + moved audio) and auto-naming S2.
         let q = crate::queue::Queue::open(lib.root()).unwrap();
         assert!(
-            q.list(crate::queue::CONFIRM_KIND)
-                .unwrap()
-                .iter()
-                .any(|j| j.key.contains("/centroids/")),
-            "split should queue centroid refresh for S2"
+            q.list(crate::queue::CONFIRM_KIND).unwrap().iter().any(|j| {
+                j.key.contains("/centroids/")
+                    && serde_json::from_value::<SpeakerCentroidsInput>(j.input.clone())
+                        .is_ok_and(|inp| inp.speakers.contains(&sid(2)))
+            }),
+            "split should queue centroid refresh targeting S2"
         );
         lib.write(|tx| {
             let mut loaded = tx.library().load_meeting(&m.id)?;
@@ -2951,11 +2961,267 @@ mod tests {
         })
         .unwrap();
 
+        let jobs_before_redo: BTreeSet<_> = q
+            .list(crate::queue::CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .map(|j| j.key)
+            .collect();
+
         edit.replay(&lib, true).unwrap();
         let after_redo = lib.load_meeting(&m.id).unwrap();
         let sp2_redo = after_redo.speaker(sid(2)).unwrap();
         assert_eq!(sp2_redo.centroid, None);
         assert_eq!(sp2_redo.assignment, Assignment::None);
         assert!(sp2_redo.clean_speech.len() >= 2);
+        let redo_centroid_jobs: Vec<_> = q
+            .list(crate::queue::CONFIRM_KIND)
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.key.contains("/centroids/") && !jobs_before_redo.contains(&j.key))
+            .collect();
+        assert!(
+            redo_centroid_jobs.iter().any(|j| {
+                serde_json::from_value::<SpeakerCentroidsInput>(j.input.clone())
+                    .is_ok_and(|inp| inp.speakers.contains(&sid(2)))
+            }),
+            "Redo must queue a new centroid re-embedding job targeting S2"
+        );
+    }
+
+    #[test]
+    fn deleting_sentence_from_attributed_merged_line_keeps_edited_badge_and_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let ana = schema::Person::new(pid("p-a1a1a1"), "Ana Example");
+        m.segments[0].text = "Thank you for watching.".into();
+        m.segments[0].words.clear();
+        m.segments[1].text = "Let's start.".into();
+        m.segments[1].words.clear();
+        let fp0 = segment_fingerprint(&m.segments[0]);
+        let fp1 = segment_fingerprint(&m.segments[1]);
+        lib.write(|tx| {
+            tx.save_person(&ana)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+        super::super::with_index(&lib, |tx, idx| {
+            super::super::set_utterance_people(
+                tx,
+                idx,
+                &m.id,
+                &[fp0, fp1],
+                Some(ana.id.as_str()),
+                "nemo-titanet-large",
+            )
+        })
+        .unwrap();
+
+        let attributed = lib.load_meeting(&m.id).unwrap();
+        let edits = plan_line_text_edits(&attributed, &[0, 1], "Let's start.").unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].text, "");
+        super::super::with_index(&lib, |tx, idx| {
+            edit_transcript_text(tx, idx, &m.id, &edits, None, Some("nemo-titanet-large"))
+        })
+        .unwrap();
+
+        let after = lib.load_meeting(&m.id).unwrap();
+        // Voice evidence on the emptied segment was dropped, leaving only segment 1 attributed.
+        assert_eq!(after.utterance_people.len(), 1);
+        assert_eq!(after.utterance_people[0].start, after.segments[1].start);
+
+        let people = PeopleLookup::new(vec![ana.clone()]);
+        let mut lines = merge_lines(&transcript(&after, &people, &TranscriptFilter::default()));
+        crate::transcript::annotate_emptied_edits(&after, &mut lines);
+        assert_eq!(lines[0].text, "Let's start.");
+        assert!(
+            lines[0].edited,
+            "attributed line with adjacent emptied segment must stay marked edited"
+        );
+
+        let restore_fps = line_restore_fingerprints(&after, &lines[0].segment_ids);
+        assert_eq!(restore_fps.len(), 1);
+        super::super::with_index(&lib, |tx, idx| {
+            restore_transcript_text(
+                tx,
+                idx,
+                &m.id,
+                &restore_fps,
+                None,
+                Some("nemo-titanet-large"),
+            )
+        })
+        .unwrap();
+        let restored = lib.load_meeting(&m.id).unwrap();
+        assert_eq!(restored.segments[0].text, "Thank you for watching.");
+        assert_eq!(restored.segments[0].original_text, None);
+    }
+
+    #[test]
+    fn undo_split_restores_evicted_pre_split_sample_and_allows_undo_after_undone_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = crate::Library::open(tmp.path()).unwrap();
+        let mut m = test_meeting();
+        let bruno = schema::Person::new(pid("p-b2b2b2"), "Bruno Example");
+        m.speakers[1].person_id = Some(bruno.id.clone());
+        m.speakers[1].assignment = Assignment::Confirmed;
+        let mut orig_vps = schema::Voiceprints::empty(bruno.id.clone());
+        let mut centroid_src = VoiceprintSource {
+            kind: VoiceprintKind::Confirmation,
+            meeting_id: Some(m.id.clone()),
+            sha256: None,
+            start: 15.0,
+            end: 18.0,
+            ranges: Vec::new(),
+            speaker_id: None,
+            speaker_namespace: String::new(),
+            line: None,
+        };
+        centroid_src.set_speaker(&m, sid(2));
+        orig_vps.embeddings.push(Voiceprint {
+            id: "vp-bruno-centroid".into(),
+            model: "nemo-titanet-large".into(),
+            dim: 2,
+            vector_b64: schema::encode_vector(&[0.0, 1.0]),
+            source: centroid_src,
+            device: None,
+            strength: Strength::Confirmed,
+            created_at: schema::now(),
+        });
+        lib.write(|tx| {
+            tx.save_person(&bruno)?;
+            tx.save_voiceprints(&orig_vps)?;
+            tx.create_meeting_dir(&m)?;
+            tx.save_meeting(&m)?;
+            Index::rebuild(tx)?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Part 1: Split into confirmed Bruno; worker adds ranged sample AND evicts old centroid sample.
+        let spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m.segments[0]),
+                word_index: 2,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: Vec::new(),
+            target: SplitSpeakerTarget::Speaker { speaker_id: sid(2) },
+            fence: Some(SpeakerFence::of(&m)),
+        };
+        let (_, Some(mut split_edit)) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap() else {
+            panic!("expected split receipt");
+        };
+        lib.write(|tx| {
+            let loaded = tx.library().load_meeting(&m.id)?;
+            let mut vps = tx.library().load_voiceprints(&bruno.id)?;
+            vps.embeddings.retain(|vp| vp.id != "vp-bruno-centroid");
+            let mut ranged_src = VoiceprintSource {
+                kind: VoiceprintKind::Confirmation,
+                meeting_id: Some(m.id.clone()),
+                sha256: None,
+                start: 3.0,
+                end: 9.0,
+                ranges: vec![[3.0, 9.0]],
+                speaker_id: None,
+                speaker_namespace: String::new(),
+                line: None,
+            };
+            ranged_src.set_speaker(&loaded, sid(2));
+            vps.embeddings.push(Voiceprint {
+                id: "vp-bruno-ranged".into(),
+                model: "nemo-titanet-large".into(),
+                dim: 2,
+                vector_b64: schema::encode_vector(&[1.0, 0.0]),
+                source: ranged_src,
+                device: None,
+                strength: Strength::Confirmed,
+                created_at: schema::now(),
+            });
+            tx.save_voiceprints(&vps)
+        })
+        .unwrap();
+
+        split_edit.replay(&lib, false).unwrap();
+        let after_undo_vps = lib.load_voiceprints(&bruno.id).unwrap();
+        assert_eq!(after_undo_vps.embeddings.len(), 1);
+        assert_eq!(after_undo_vps.embeddings[0].id, "vp-bruno-centroid");
+
+        // Part 2: Split into a new speaker S3, confirm S3, undo confirmation (leaving
+        // `live_speaker_override = true`), enqueue a playback-cache job, then undo split.
+        let m_now = lib.load_meeting(&m.id).unwrap();
+        let new_spec = SplitSegmentSpec {
+            split_segment: Some(SegmentSplitPoint {
+                fingerprint: segment_fingerprint(&m_now.segments[0]),
+                word_index: 2,
+                split_at_s: None,
+            }),
+            trailing_fingerprints: Vec::new(),
+            target: SplitSpeakerTarget::NewSpeaker,
+            fence: Some(SpeakerFence::of(&m_now)),
+        };
+        let (split_out, Some(mut new_split_edit)) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                split_transcript_line(tx, idx, &m.id, &new_spec, "nemo-titanet-large")
+            })
+        })
+        .unwrap() else {
+            panic!("expected new-speaker split receipt");
+        };
+        let (_, Some(mut confirm_edit)) = super::super::with_index(&lib, |tx, idx| {
+            super::super::record_review_edit(tx, idx, "nemo-titanet-large", |tx, idx| {
+                super::super::name_speaker(
+                    tx,
+                    idx,
+                    &m.id,
+                    split_out.new_speaker,
+                    bruno.id.as_str(),
+                    Vec::new(),
+                    "nemo-titanet-large",
+                )
+            })
+        })
+        .unwrap() else {
+            panic!("expected confirmation receipt");
+        };
+        confirm_edit.replay(&lib, false).unwrap();
+        let after_confirm_undo = lib.load_meeting(&m.id).unwrap();
+        assert!(
+            after_confirm_undo
+                .speaker(split_out.new_speaker)
+                .unwrap()
+                .live_speaker_override
+        );
+
+        // An active playback-cache job must not block immediate split Undo.
+        lib.write(|tx| {
+            let q = crate::queue::Queue::open(tx.root())?;
+            q.enqueue(
+                tx,
+                crate::queue::PLAYBACK_KIND,
+                &format!("{}/audio", m.id),
+                serde_json::json!({ "meeting_id": m.id }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        new_split_edit.replay(&lib, false).unwrap();
+        assert!(
+            lib.load_meeting(&m.id)
+                .unwrap()
+                .speaker(split_out.new_speaker)
+                .is_none()
+        );
     }
 }

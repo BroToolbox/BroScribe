@@ -389,10 +389,19 @@ impl MeetingChange {
         for removed in to_remove {
             if let Some(pos) = meeting.speakers.iter().position(|s| s.id == removed.id) {
                 let current = &meeting.speakers[pos];
+                let mut expected_removed = removed.clone();
+                // Undoing a later confirmation preserves `live_speaker_override`;
+                // allow removing an unnamed split speaker when only that flag changed.
+                if current.live_speaker_override
+                    && current.live_promotion.is_none()
+                    && expected_removed.live_promotion.is_none()
+                {
+                    expected_removed.live_speaker_override = true;
+                }
                 let identity_ok = if allow_reidentify {
-                    speaker_matches_allowing_reidentify(current, removed)
+                    speaker_matches_allowing_reidentify(current, &expected_removed)
                 } else {
-                    speaker_identity(current) == speaker_identity(removed)
+                    speaker_identity(current) == speaker_identity(&expected_removed)
                 };
                 if !identity_ok || current.clean_speech != removed.clean_speech {
                     return Err(changed());
@@ -527,7 +536,7 @@ struct ProfileChange {
     details: Option<Change<Option<(Person, String)>>>,
     prints: BTreeMap<String, Change<Option<Voiceprint>>>,
     print_order: Change<Vec<String>>,
-    known_prints: BTreeSet<String>,
+    known_prints: BTreeMap<String, Voiceprint>,
     kept_checks: BTreeMap<String, Change<Option<identity_checks::KeptValue>>>,
 }
 
@@ -549,7 +558,7 @@ impl ProfileChange {
             .into_iter()
             .map(|p| (p.id.clone(), p))
             .collect();
-        let known_prints = new.keys().cloned().collect();
+        let known_prints = new.clone();
         let prints = old
             .into_iter()
             .filter_map(|(id, print)| {
@@ -932,6 +941,7 @@ impl ReviewCapture {
             sample_meetings,
             merge: self.merge,
             model: model.to_owned(),
+            pending_auto_withdrawals: BTreeMap::new(),
             retrying: false,
         }))
     }
@@ -952,6 +962,7 @@ pub struct ReviewEdit {
     sample_meetings: BTreeMap<MeetingId, String>,
     merge: Option<MergeFiles>,
     model: String,
+    pending_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>>,
     retrying: bool,
 }
 
@@ -985,10 +996,28 @@ impl ReviewEdit {
     /// Replay a decision once its complete preflight has passed. If an I/O
     /// error interrupts publication, the receipt can finish that same write.
     pub fn replay(&mut self, lib: &Library, redo: bool) -> Result<()> {
+        if let Some(err) = self.replay_with_followup(lib, redo)? {
+            tracing::warn!(
+                code = err.code(),
+                "replay saved; search vector refresh could not be queued"
+            );
+        }
+        Ok(())
+    }
+
+    /// Replay a decision and return any non-fatal follow-up error (such as
+    /// failing to enqueue the meeting's search-vector refresh) separately from
+    /// replay failure so callers keep their Undo/Redo stacks aligned with disk.
+    pub fn replay_with_followup(&mut self, lib: &Library, redo: bool) -> Result<Option<Error>> {
         with_index(lib, |tx, index| self.replay_locked(tx, index, redo))
     }
 
-    fn replay_locked(&mut self, tx: &mut WriteTx<'_>, index: &mut Index, redo: bool) -> Result<()> {
+    fn replay_locked(
+        &mut self,
+        tx: &mut WriteTx<'_>,
+        index: &mut Index,
+        redo: bool,
+    ) -> Result<Option<Error>> {
         let lib = tx.library().clone();
         if person_merge::pending_person_merge(&lib)?.is_some() {
             return Err(Error::LibraryBusy(
@@ -1016,8 +1045,14 @@ impl ReviewEdit {
         let mut meetings = BTreeMap::new();
         for (id, change) in &self.meetings {
             let mut meeting = lookup.load(id).map_err(missing_as_changed)?;
-            queue
-                .check_meeting_idle_except(&meeting, &[queue::CONFIRM_KIND, queue::VECTORS_KIND])?;
+            queue.check_meeting_idle_except(
+                &meeting,
+                &[
+                    queue::CONFIRM_KIND,
+                    queue::VECTORS_KIND,
+                    queue::PLAYBACK_KIND,
+                ],
+            )?;
             originals.insert(id.clone(), meeting.clone());
             change.apply(&mut meeting, redo, self.retrying)?;
             check_overlay(&meeting, Some(&caption_proven(&lib, &meeting)?))
@@ -1029,7 +1064,11 @@ impl ReviewEdit {
         // Likewise, background `reidentify` after a split may have auto-named
         // a split speaker and written a weak `Auto` sample. Include those in Undo.
         let mut people = self.people.clone();
-        let mut extra_auto_withdrawals: BTreeMap<PersonId, BTreeSet<String>> = BTreeMap::new();
+        let mut extra_auto_withdrawals = if self.retrying {
+            self.pending_auto_withdrawals.clone()
+        } else {
+            BTreeMap::new()
+        };
         if self.merge.is_none() && !self.retrying {
             for (id, change) in &self.meetings {
                 let meeting = &originals[id];
@@ -1054,14 +1093,19 @@ impl ReviewEdit {
                         let Some(profile) = people.get_mut(person) else {
                             continue;
                         };
-                        for print in lib.load_voiceprints(person)?.embeddings {
+                        let current_embeddings = lib.load_voiceprints(person)?.embeddings;
+                        let current_ids: BTreeSet<String> =
+                            current_embeddings.iter().map(|p| p.id.clone()).collect();
+                        let mut added_replacement_sample = false;
+                        for print in current_embeddings {
                             if print.strength == Strength::Confirmed
                                 && print.source.kind == VoiceprintKind::Confirmation
                                 && sample_of_speaker(&print, meeting, sp_change.after.id, None)
                             {
                                 if let Some(sample) = profile.prints.get_mut(&print.id) {
                                     sample.after = Some(print);
-                                } else if !profile.known_prints.contains(&print.id) {
+                                } else if !profile.known_prints.contains_key(&print.id) {
+                                    added_replacement_sample = true;
                                     profile.prints.insert(
                                         print.id.clone(),
                                         Change {
@@ -1070,6 +1114,38 @@ impl ReviewEdit {
                                         },
                                     );
                                 }
+                            }
+                        }
+                        // If the split's background confirmation added new samples and
+                        // evicted an older pre-split confirmation sample (e.g. centroid-only),
+                        // restore that pre-split sample on Undo without resurrecting a
+                        // sample removed by an unrelated `forget-voice`.
+                        if split_confirmed && added_replacement_sample {
+                            let evicted: Vec<(String, Voiceprint)> = profile
+                                .known_prints
+                                .iter()
+                                .filter(|(vp_id, orig)| {
+                                    orig.strength == Strength::Confirmed
+                                        && orig.source.kind == VoiceprintKind::Confirmation
+                                        && sample_of_speaker(
+                                            orig,
+                                            meeting,
+                                            sp_change.after.id,
+                                            None,
+                                        )
+                                        && !current_ids.contains(vp_id.as_str())
+                                        && !profile.prints.contains_key(vp_id.as_str())
+                                })
+                                .map(|(vp_id, orig)| (vp_id.clone(), orig.clone()))
+                                .collect();
+                            for (vp_id, orig) in evicted {
+                                profile.prints.insert(
+                                    vp_id,
+                                    Change {
+                                        before: Some(orig),
+                                        after: None,
+                                    },
+                                );
                             }
                         }
                     }
@@ -1102,7 +1178,7 @@ impl ReviewEdit {
                                 if !redo && let Some(profile) = people.get_mut(person) {
                                     if let Some(sample) = profile.prints.get_mut(&print.id) {
                                         sample.after = Some(print);
-                                    } else if !profile.known_prints.contains(&print.id) {
+                                    } else if !profile.known_prints.contains_key(&print.id) {
                                         profile.prints.insert(
                                             print.id.clone(),
                                             Change {
@@ -1193,6 +1269,7 @@ impl ReviewEdit {
         }
 
         self.people = people;
+        self.pending_auto_withdrawals = extra_auto_withdrawals;
         self.retrying = true;
         for profile in profiles.iter().filter(|p| p.details.is_some()) {
             let (person, notes) = profile.details.as_ref().expect("existing profile");
@@ -1208,7 +1285,7 @@ impl ReviewEdit {
                 identity_checks::write_kept(tx, &person.id, &profile.kept_checks)?;
             }
         }
-        for (person_id, drop_ids) in &extra_auto_withdrawals {
+        for (person_id, drop_ids) in &self.pending_auto_withdrawals {
             let mut vps = lib.load_voiceprints(person_id)?;
             for vp in &vps.embeddings {
                 if drop_ids.contains(&vp.id) {
@@ -1219,8 +1296,9 @@ impl ReviewEdit {
             vps.embeddings.retain(|vp| !drop_ids.contains(&vp.id));
             if vps.embeddings.len() != before {
                 tx.save_voiceprints(&vps)?;
-                identity_checks::clear_sample_kept_checks(tx, person_id, drop_ids)?;
             }
+            // Clear kept checks even if a prior interrupted attempt already removed the print.
+            identity_checks::clear_sample_kept_checks(tx, person_id, drop_ids)?;
         }
         if self.meetings.values().any(MeetingChange::affects_identity) || !models.is_empty() {
             models.insert(self.model.clone());
@@ -1236,6 +1314,7 @@ impl ReviewEdit {
             .is_some()
             .then(|| person_names(&lib))
             .transpose()?;
+        let mut vector_err: Option<Error> = None;
         for mut meeting in meetings.into_values() {
             if let Some(names) = &names {
                 live_identity::refresh_review_notes(&mut meeting, names);
@@ -1260,8 +1339,12 @@ impl ReviewEdit {
             }
             save_and_index(tx, index, &mut meeting)?;
             // Reindex search windows when the shown speaker, line attribution or text changed.
-            if change.groups.is_some() || change.lines.is_some() || !change.segments.is_empty() {
-                queue::request_vectors(tx, &meeting.id, None)?;
+            // Keep vector scheduling errors as a follow-up warning so Undo/Redo stacks stay in
+            // sync with the already-saved meeting.
+            if (change.groups.is_some() || change.lines.is_some() || !change.segments.is_empty())
+                && let Err(err) = queue::request_vectors(tx, &meeting.id, None)
+            {
+                vector_err.get_or_insert(err);
             }
             // Re-embed any newly added or cleared-centroid speakers when audio is available.
             if (!change.speakers_added.is_empty() || !change.speaker_centroids.is_empty())
@@ -1357,8 +1440,9 @@ impl ReviewEdit {
         {
             merge.clean_keep(&lib)?;
         }
+        self.pending_auto_withdrawals.clear();
         self.retrying = false;
-        Ok(())
+        Ok(vector_err)
     }
 }
 

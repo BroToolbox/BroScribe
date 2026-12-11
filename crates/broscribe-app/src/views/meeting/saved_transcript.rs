@@ -600,9 +600,14 @@ impl MeetingView {
                     {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
-                    view.remember_identity(history_target, "Edit Transcript", edit_receipt);
+                    view.remember_identity(history_target.clone(), "Edit Transcript", edit_receipt);
                     if outcome.changed {
-                        view.finish_vector_refresh(vector_err, "Transcript text saved.", cx)
+                        view.finish_vector_refresh(
+                            history_target,
+                            vector_err,
+                            "Transcript text saved.",
+                            cx,
+                        )
                     } else {
                         Notice::Info("No transcript text changed.".to_owned())
                     }
@@ -706,9 +711,14 @@ impl MeetingView {
                     {
                         view.finish_transcript_text_edit(true, window, cx);
                     }
-                    view.remember_identity(history_target, "Restore Original Text", edit_receipt);
+                    view.remember_identity(
+                        history_target.clone(),
+                        "Restore Original Text",
+                        edit_receipt,
+                    );
                     if outcome.changed {
                         view.finish_vector_refresh(
+                            history_target,
                             vector_err,
                             "Original transcript text restored.",
                             cx,
@@ -726,8 +736,9 @@ impl MeetingView {
         );
     }
 
-    fn finish_vector_refresh(
+    pub(super) fn finish_vector_refresh(
         &mut self,
+        target: EditTarget,
         vector_err: Option<Error>,
         saved_message: &str,
         cx: &mut Context<Self>,
@@ -736,14 +747,18 @@ impl MeetingView {
         match vector_err {
             None => {
                 self.vector_refresh_failed = None;
+                self.vector_refresh_notice = None;
                 Notice::Info(saved_message.to_owned())
             }
             Some(err) => {
                 let detail = meeting_user_text(&err);
-                self.vector_refresh_failed = Some(detail.clone());
-                Notice::Error(format!(
+                let notice_text = format!(
                     "{saved_message} Couldn't queue the search index refresh ({detail}). Retry from the transcript bar."
-                ))
+                );
+                self.vector_refresh_failed = Some(detail);
+                self.vector_refresh_notice =
+                    Some((target, saved_message.to_owned(), notice_text.clone()));
+                Notice::Error(notice_text)
             }
         }
     }
@@ -766,6 +781,15 @@ impl MeetingView {
                 match result {
                     Ok(_) => {
                         view.vector_refresh_failed = None;
+                        if let Some((target, saved_msg, err_text)) =
+                            view.vector_refresh_notice.take()
+                            && matches!(
+                                view.edit_status.get(&target),
+                                Some(Notice::Error(current)) if *current == err_text
+                            )
+                        {
+                            view.edit_status.insert(target, Notice::Info(saved_msg));
+                        }
                         view.state.update(cx, |s, cx| s.kick_jobs(cx));
                         Self::emit_write_result(
                             &Notice::Info("Search index refresh queued.".to_owned()),
@@ -1048,16 +1072,30 @@ impl MeetingView {
                         .transcript_split_edit
                         .as_ref()
                         .is_some_and(|e| e.generation == edit_generation);
+                    let had_focus = view
+                        .transcript_split_edit
+                        .as_ref()
+                        .filter(|e| e.generation == edit_generation)
+                        .is_some_and(|e| e.form_focus.contains_focused(window, cx));
                     if closed_same {
                         view.finish_transcript_split_edit(false, window, cx);
                     }
+                    let should_focus = had_focus
+                        && !view.find_open
+                        && view.tab == MeetingTab::Transcript
+                        && view.naming.is_none()
+                        && view.rename.is_none();
                     if closed_same
                         || (view.transcript_text_edit.is_none()
                             && view.transcript_split_edit.is_none())
                     {
-                        view.pending_focus_segment = outcome.right_segment_ids.first().copied();
+                        view.pending_focus_segment = outcome
+                            .right_segment_ids
+                            .first()
+                            .copied()
+                            .map(|seg_id| (seg_id, should_focus));
                     }
-                    view.remember_identity(history_target, "Split Line", edit_receipt);
+                    view.remember_identity(history_target.clone(), "Split Line", edit_receipt);
                     view.state.update(cx, |s, cx| s.refresh_recheck(cx));
                     let voice = view
                         .data
@@ -1074,7 +1112,7 @@ impl MeetingView {
                         "Split line at {} into {voice}.{suffix}",
                         format_clock(outcome.split_at_s)
                     );
-                    view.finish_vector_refresh(vector_err, &msg, cx)
+                    view.finish_vector_refresh(history_target, vector_err, &msg, cx)
                 }
                 Err(e) => Notice::Error(failure_text(
                     "Couldn't split the line.",
@@ -1095,6 +1133,9 @@ impl MeetingView {
     ) -> AnyElement {
         let draft = edit.textarea.read(cx).value();
         let trimmed = draft.trim();
+        let saving = self.busy.as_ref().is_some_and(
+            |(target, _)| matches!(target, EditTarget::Line(ids) if *ids == edit.segment_ids),
+        );
         let can_save =
             !trimmed.is_empty() && trimmed != edit.current_text.trim() && self.busy.is_none();
         let playing = self.samples.is_playing(EDIT_PREVIEW_KEY);
@@ -1121,7 +1162,8 @@ impl MeetingView {
             .child(
                 Textarea::new(&edit.textarea)
                     .h(rems(4.5))
-                    .aria_label("Edit transcript text"),
+                    .aria_label("Edit transcript text")
+                    .disabled(saving),
             )
             .child(
                 text_line(("line-text-edit-note", ix), Role::Note, note)

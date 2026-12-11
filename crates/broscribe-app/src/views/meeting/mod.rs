@@ -2121,8 +2121,13 @@ pub struct MeetingView {
     transcript_split_edit: Option<saved_transcript::TranscriptSplitEdit>,
     transcript_edit_generation: u64,
     vector_refresh_failed: Option<String>,
+    /// Tracks the row/edit notice that reported a vector-refresh scheduling
+    /// failure so a successful retry restores the plain saved notice in place.
+    vector_refresh_notice: Option<(EditTarget, String, String)>,
     vector_refresh_retrying: bool,
-    pending_focus_segment: Option<u32>,
+    /// `(segment_id, should_focus_row)`: maps the split result row for notice
+    /// migration and (only when `should_focus_row` is true) keyboard focus.
+    pending_focus_segment: Option<(u32, bool)>,
     library_match: Option<(u32, Vec<String>)>,
     pending_library_match: Option<bool>,
     pending_library_command: Option<crate::views::library::RowCommand>,
@@ -2387,6 +2392,7 @@ impl MeetingView {
             transcript_split_edit: None,
             transcript_edit_generation: 0,
             vector_refresh_failed: None,
+            vector_refresh_notice: None,
             vector_refresh_retrying: false,
             pending_focus_segment: None,
             detail_focus: cx.focus_handle(),
@@ -3255,14 +3261,19 @@ impl MeetingView {
                     naming: cx.focus_handle(),
                 });
         }
-        if let Some(seg_id) = self.pending_focus_segment
+        if let Some((seg_id, _)) = self.pending_focus_segment
             && let Some(new_line) = data.lines.iter().find(|l| l.segment_ids.contains(&seg_id))
             && let Some(EditTarget::Line(old_ids)) = self.last_edit.clone()
             && old_ids != new_line.segment_ids
-            && let Some(notice) = self.edit_status.remove(&EditTarget::Line(old_ids))
+            && let Some(notice) = self.edit_status.remove(&EditTarget::Line(old_ids.clone()))
         {
             let new_target = EditTarget::Line(new_line.segment_ids.clone());
             self.edit_status.insert(new_target.clone(), notice);
+            if let Some((notice_target, _, _)) = &mut self.vector_refresh_notice
+                && *notice_target == EditTarget::Line(old_ids)
+            {
+                *notice_target = new_target.clone();
+            }
             self.last_edit = Some(new_target);
         }
         self.edit_status.retain(|target, _| match target {
@@ -3319,7 +3330,14 @@ impl MeetingView {
         if self.find_open {
             self.update_find(cx);
         }
-        if let Some(seg_id) = self.pending_focus_segment.take()
+        if let Some((seg_id, focus_row)) = self.pending_focus_segment.take()
+            && focus_row
+            && self.tab == MeetingTab::Transcript
+            && !self.find_open
+            && self.transcript_text_edit.is_none()
+            && self.transcript_split_edit.is_none()
+            && self.naming.is_none()
+            && self.rename.is_none()
             && let Some(ix) = self
                 .data
                 .as_ref()
@@ -14373,7 +14391,30 @@ mod lane_tests {
             ));
         });
 
-        // Clear the blocker and retry search refresh; undo receipt must remain intact.
+        // Undo while the vector blocker is STILL in place must revert the text,
+        // move the receipt from Undo to Redo, and keep the follow-up retry banner.
+        meeting.update_in(visual, |view, window, cx| {
+            view.replay_edit(false, window, cx);
+        });
+        visual.run_until_parked();
+        draw(visual);
+        assert_eq!(
+            lib.load_meeting(&synthetic.meeting).unwrap().segments[0].text,
+            original
+        );
+        meeting.read_with(visual, |view, _| {
+            assert!(view.undo_edits.is_empty());
+            assert_eq!(view.redo_edits.len(), 1);
+            assert!(view.vector_refresh_failed.is_some());
+            assert!(matches!(
+                view.last_notice(),
+                Some(Notice::Error(text))
+                    if text.contains("Undone.") && text.contains("search index refresh")
+            ));
+        });
+
+        // Clear the blocker and retry search refresh; both the banner and the row
+        // error notice clear while Redo remains intact.
         std::fs::remove_file(&blocker).unwrap();
         meeting.update_in(visual, |view, window, cx| {
             view.retry_vector_refresh(window, cx);
@@ -14384,21 +14425,25 @@ mod lane_tests {
         meeting.read_with(visual, |view, _| {
             assert!(view.vector_refresh_failed.is_none());
             assert!(!view.vector_refresh_retrying);
-            assert_eq!(view.undo_edits.len(), 1);
+            assert_eq!(view.redo_edits.len(), 1);
+            assert_eq!(
+                view.last_notice(),
+                Some(&Notice::Info("Undone.".to_owned()))
+            );
         });
         assert!(
             q.get(&vector_job_id).is_ok(),
             "retry should enqueue the meeting's vector refresh job"
         );
 
-        // Undo still restores the original transcript text cleanly.
+        // Redo still reapplies the edit cleanly.
         meeting.update_in(visual, |view, window, cx| {
-            view.replay_edit(false, window, cx);
+            view.replay_edit(true, window, cx);
         });
         visual.run_until_parked();
         assert_eq!(
             lib.load_meeting(&synthetic.meeting).unwrap().segments[0].text,
-            original
+            "Corrected even without vectors"
         );
     }
 

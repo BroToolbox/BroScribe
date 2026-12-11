@@ -395,16 +395,24 @@ pub fn merge_lines(segments: &[TranscriptSegment<'_>]) -> Vec<TranscriptLine> {
     lines
 }
 
-/// Marks merged lines as `edited` when an adjacent segment of the same turn
-/// (same shown speaker, line attribution, and overlap state) was emptied by an
-/// edit (`text` empty, `original_text` present).
-pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
+/// Maps each non-empty segment ID that borders one or more emptied edited
+/// segments (`text` empty, `original_text` present) in the same
+/// `(effective_speaker, overlapping_speech)` chronological turn to those
+/// emptied segment IDs (in chronological order).
+///
+/// This keeps deleted sentences from both attributed and unattributed merged
+/// lines attached to their visible turn for `edited` badges and Restore
+/// without retaining active `utterance_people` voice evidence on empty text.
+pub(crate) fn emptied_edit_attachments(
+    meeting: &Meeting,
+) -> std::collections::BTreeMap<u32, Vec<u32>> {
+    let mut attachments = std::collections::BTreeMap::<u32, Vec<u32>>::new();
     if !meeting
         .segments
         .iter()
         .any(|s| s.text.trim().is_empty() && s.original_text.is_some())
     {
-        return;
+        return attachments;
     }
     let attribution = ops::effective_attribution(meeting);
     let mut all_order: Vec<usize> = (0..meeting.segments.len()).collect();
@@ -414,39 +422,89 @@ pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
             .total_cmp(&meeting.segments[b].start)
             .then(meeting.segments[a].id.cmp(&meeting.segments[b].id))
     });
-    let key_of = |i: usize| {
+    let turn_key = |i: usize| {
         let seg = &meeting.segments[i];
         (
             seg.speaker.map(|id| ops::effective_speaker(meeting, id)),
-            attribution[i].line_person().cloned(),
             !seg.speech_overlap.is_empty(),
         )
     };
-    let mut id_to_run_has_emptied_edit = std::collections::BTreeMap::<u32, bool>::new();
-    let mut start = 0;
-    while start < all_order.len() {
-        let key = key_of(all_order[start]);
-        let mut end = start + 1;
-        while end < all_order.len() && key_of(all_order[end]) == key {
-            end += 1;
+    let mut run_start = 0;
+    while run_start < all_order.len() {
+        let key = turn_key(all_order[run_start]);
+        let mut run_end = run_start + 1;
+        while run_end < all_order.len() && turn_key(all_order[run_end]) == key {
+            run_end += 1;
         }
-        let has_emptied_edit = all_order[start..end].iter().any(|&i| {
-            let seg = &meeting.segments[i];
-            seg.text.trim().is_empty() && seg.original_text.is_some()
-        });
-        if has_emptied_edit {
-            for &i in &all_order[start..end] {
-                id_to_run_has_emptied_edit.insert(meeting.segments[i].id, true);
+        let run = &all_order[run_start..run_end];
+        let mut pos = 0;
+        while pos < run.len() {
+            let seg = &meeting.segments[run[pos]];
+            if !seg.text.trim().is_empty() || seg.original_text.is_none() {
+                pos += 1;
+                continue;
+            }
+            let gap_start = pos;
+            let mut emptied_ids = Vec::new();
+            while pos < run.len() && meeting.segments[run[pos]].text.trim().is_empty() {
+                if meeting.segments[run[pos]].original_text.is_some() {
+                    emptied_ids.push(meeting.segments[run[pos]].id);
+                }
+                pos += 1;
+            }
+            let gap_end = pos;
+            if emptied_ids.is_empty() {
+                continue;
+            }
+            let left = (0..gap_start)
+                .rev()
+                .map(|k| run[k])
+                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let right = (gap_end..run.len())
+                .map(|k| run[k])
+                .find(|&idx| !meeting.segments[idx].text.trim().is_empty());
+            let mut targets = Vec::new();
+            match (left, right) {
+                (Some(l), Some(r))
+                    if attribution[l].line_person() == attribution[r].line_person() =>
+                {
+                    targets.push(meeting.segments[l].id);
+                }
+                (Some(l), Some(r)) => {
+                    targets.push(meeting.segments[l].id);
+                    targets.push(meeting.segments[r].id);
+                }
+                (Some(l), None) => targets.push(meeting.segments[l].id),
+                (None, Some(r)) => targets.push(meeting.segments[r].id),
+                (None, None) => {}
+            }
+            for target_id in targets {
+                let entry = attachments.entry(target_id).or_default();
+                for &empty_id in &emptied_ids {
+                    if !entry.contains(&empty_id) {
+                        entry.push(empty_id);
+                    }
+                }
             }
         }
-        start = end;
+        run_start = run_end;
+    }
+    attachments
+}
+
+/// Marks merged lines as `edited` when an adjacent segment of the same turn
+/// was emptied by an edit (`text` empty, `original_text` present).
+pub fn annotate_emptied_edits(meeting: &Meeting, lines: &mut [TranscriptLine]) {
+    let attachments = emptied_edit_attachments(meeting);
+    if attachments.is_empty() {
+        return;
     }
     for line in lines {
         if !line.edited
             && line
                 .segment_ids
                 .iter()
-                .any(|id| id_to_run_has_emptied_edit.contains_key(id))
+                .any(|id| attachments.contains_key(id))
         {
             line.edited = true;
         }
