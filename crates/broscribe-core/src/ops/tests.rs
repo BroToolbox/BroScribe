@@ -1432,6 +1432,14 @@ fn forget_person_anonymises() {
         person_id: Some(pid(ANA)),
         ..Participant::default()
     });
+    m.review_notes.push(schema::ReviewNote {
+        source: schema::ReviewSource::SpeakerIdentity,
+        text: "Voice 1 sounds like Ana Example.".into(),
+    });
+    m.review_notes.push(schema::ReviewNote {
+        source: schema::ReviewSource::Grouping,
+        text: "Voice 1 and Voice 2 may be the same person.".into(),
+    });
     let (_tmp, lib) = setup(vec![(ana, rng.voices(0, 2, 0.03))], vec![m]);
     assert!(md(&lib, MA).contains("Ana Example"));
     let hints = write_hints(&lib);
@@ -1447,6 +1455,8 @@ fn forget_person_anonymises() {
     assert!(s1.person_id.is_none() && s1.centroid.is_none() && s1.suggestion.is_none());
     assert!(m.speaker(sid(2)).unwrap().rejected_person_ids.is_empty());
     assert!(m.participants[0].person_id.is_none());
+    assert_eq!(m.review_notes.len(), 1);
+    assert_eq!(m.review_notes[0].source, schema::ReviewSource::Grouping);
     assert!(!md(&lib, MA).contains("Ana Example"));
 
     // The name-keyed hint entry (no person_id) is gone too.

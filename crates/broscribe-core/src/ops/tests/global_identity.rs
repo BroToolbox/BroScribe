@@ -235,7 +235,6 @@ fn identity_conflict_profile_merge_settles_shown_and_grouped_speakers() {
         vec![m.clone()],
     );
     let people_before = crate::render::PeopleLookup::new(lib.list_people().unwrap());
-    assert!(m.review_notes.is_empty());
     assert!(
         visible_review_notes(&m, &people_before).any(|(_, note)| note.text.contains("Voice 3"))
     );

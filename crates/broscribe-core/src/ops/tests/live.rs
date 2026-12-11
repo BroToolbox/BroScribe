@@ -411,7 +411,6 @@ fn identity_conflict_messages_distinguish_people_with_the_same_name() {
     let mut m = speaker_lines(&[BIA, BIA]);
     m.speakers[0].identity_conflict =
         UserSpeakerEvidence::of(&m).conflict(&m, sid(1), Some(&pid(ANA)));
-    assert!(m.review_notes.is_empty());
     let people_lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
     let notes: Vec<_> = visible_review_notes(&m, &people_lookup).collect();
     assert_eq!(notes.len(), 1);

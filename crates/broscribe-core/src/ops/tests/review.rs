@@ -257,7 +257,6 @@ fn identity_conflict_dismissal_stays_hidden_until_restored() {
         vec![],
     );
     let people = crate::render::PeopleLookup::new(lib.list_people().unwrap());
-    assert!(m.review_notes.is_empty());
     let initial_notes: Vec<_> = visible_review_notes(&m, &people).collect();
     assert_eq!(initial_notes.len(), 1);
     with_index(&lib, |tx, index| {

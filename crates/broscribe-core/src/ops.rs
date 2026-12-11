@@ -4285,6 +4285,13 @@ fn forget_records(
                 crate::live_identity::refresh_review_notes(&mut meeting, &remaining_names);
             }
             guard_automatic_names(&mut meeting);
+            if meeting != before {
+                // Drop legacy pre-0.4 conflict notes from rewritten meetings so
+                // none keeps the forgotten person's name on disk.
+                meeting
+                    .review_notes
+                    .retain(|note| note.source != schema::ReviewSource::SpeakerIdentity);
+            }
         }
         out.speakers_changed += before
             .speakers
