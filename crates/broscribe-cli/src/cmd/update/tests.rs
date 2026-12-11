@@ -1233,8 +1233,9 @@ fn race_at(at: Pause, competitor: impl FnOnce() -> Vec<(i32, Value)> + 'static) 
 
 fn settings_value(settings: &UpdateSettings) -> Value {
     let mut public = serde_json::to_value(settings).unwrap();
-    public["feed_url"] = if settings.effective_feed() == broscribe_core::config::RELEASE_FEED {
-        json!(broscribe_core::config::RELEASE_FEED)
+    let feed = settings.effective_feed();
+    public["feed_url"] = if broscribe_core::config::is_built_in_feed(feed) {
+        json!(feed)
     } else {
         Value::Null
     };
@@ -5052,4 +5053,77 @@ while (![IO.File]::Exists((Join-Path $dir 'finish'))) {
         .expect("CLI stdout kept open by its long-lived helper")
         .unwrap();
     assert!(String::from_utf8_lossy(&output).contains("1 passed"));
+}
+
+#[test]
+fn settings_set_switches_between_built_in_stable_and_nightly_channels() {
+    let world = World::new();
+
+    let (code, shown) = world.run(&["update", "settings", "show"]);
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown["updates"]["channel"], "stable");
+    assert_eq!(
+        shown["updates"]["feed_url"],
+        broscribe_core::config::RELEASE_FEED
+    );
+    assert_eq!(shown["source"], "built_in");
+    let rev = shown["revision"].as_u64().unwrap().to_string();
+
+    let (code, switched) = world.run(&[
+        "update",
+        "settings",
+        "set",
+        "--channel",
+        "nightly",
+        "--expect-revision",
+        &rev,
+    ]);
+    assert_eq!(code, 0, "{switched}");
+    assert_eq!(switched["updates"]["channel"], "nightly");
+    assert_eq!(
+        switched["updates"]["feed_url"],
+        broscribe_core::config::NIGHTLY_RELEASE_FEED
+    );
+    assert_eq!(switched["source"], "built_in");
+    assert!(switched["effective_trusted_keys"].as_u64().unwrap() > 0);
+
+    let rev2 = switched["revision"].as_u64().unwrap().to_string();
+    let (code, back) = world.run(&[
+        "update",
+        "settings",
+        "set",
+        "--channel",
+        "stable",
+        "--expect-revision",
+        &rev2,
+    ]);
+    assert_eq!(code, 0, "{back}");
+    assert_eq!(back["updates"]["channel"], "stable");
+    assert_eq!(
+        back["updates"]["feed_url"],
+        broscribe_core::config::RELEASE_FEED
+    );
+    assert_eq!(back["source"], "built_in");
+
+    // Refuses --channel when custom trusted_keys are configured even on the built-in feed.
+    Config::update(&world.data_dir(), |config| {
+        config.updates.feed_url = None;
+        config.updates.trusted_keys = vec!["11".repeat(32)];
+        Ok(())
+    })
+    .unwrap();
+    let (code, refused_keys) = world.run(&["update", "settings", "set", "--channel", "nightly"]);
+    assert_ne!(code, 0, "{refused_keys}");
+    assert_eq!(refused_keys["error"]["code"], "invalid_input");
+
+    // Refuses --channel when a custom feed_url is configured.
+    Config::update(&world.data_dir(), |config| {
+        config.updates.feed_url = Some("https://mirror.example/feed.json".into());
+        config.updates.trusted_keys = vec!["11".repeat(32)];
+        Ok(())
+    })
+    .unwrap();
+    let (code, refused) = world.run(&["update", "settings", "set", "--channel", "nightly"]);
+    assert_ne!(code, 0, "{refused}");
+    assert_eq!(refused["error"]["code"], "invalid_input");
 }

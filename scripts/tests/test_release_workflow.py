@@ -1,6 +1,7 @@
 """Validate the release workflow's pinning and privilege boundaries offline."""
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["build"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["verify"])
         self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["draft"])
+        self.assertIn('[[ "$channel" == "$RUST_TOOLCHAIN" ]]', self.jobs["publish_nightly"])
         self.assertIn('command -v gh >/dev/null 2>&1 ||', self.jobs["preflight"])
         self.assertNotIn("private-signer-linux-x86_64", self.workflow)
         self.assertIn("name: release-symbols-${{ matrix.platform }}", self.jobs["build"])
@@ -53,7 +55,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("permissions: {}", self.header)
         self.assertIn("tags: ['v*']", self.header)
         self.assertIn("workflow_dispatch:", self.header)
-        self.assertEqual(["draft"], [name for name, body in self.jobs.items() if "contents: write" in body])
+        self.assertEqual(["draft", "publish_nightly"], [name for name, body in self.jobs.items() if "contents: write" in body])
         self.assertIn("contents: read", self.jobs["preflight"])
         self.assertIn("contents: read", self.jobs["build"])
         self.assertIn("contents: read", self.jobs["verify"])
@@ -70,6 +72,85 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertNotIn("secrets.", self.jobs["verify"])
         self.assertNotIn("secrets.UPDATE_SIGNING_KEY", self.jobs["build"])
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", self.jobs["draft"]), ["UPDATE_SIGNING_KEY"])
+
+        nightly = self.jobs["publish_nightly"]
+        self.assertIn(
+            "if: github.event_name == 'workflow_dispatch' && inputs.channel == 'nightly' && "
+            "github.repository == 'BroToolbox/BroScribe' && "
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            nightly,
+        )
+        self.assertIn("needs: [preflight, build, verify]", nightly)
+        self.assertIn("environment: update-signing", nightly)
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", nightly), ["UPDATE_SIGNING_KEY"])
+        self.assertIn("--channel nightly", nightly)
+        self.assertIn("--prerelease", nightly)
+        self.assertIn("Refusing to publish nightly without a notarized macOS package", nightly)
+        self.assertIn("UPDATE_SIGNING_KEY is required to publish the nightly pre-release.", nightly)
+        self.assertIn("Refusing to move nightly backwards", nightly)
+        self.assertIn("Refusing stale nightly publish:", nightly)
+        self.assertIn("Refusing to modify a draft release tagged nightly", nightly)
+        self.assertIn("Refusing to modify a non-prerelease release tagged nightly.", nightly)
+        # Validate release state before moving the rolling nightly tag or mutating assets.
+        self.assertLess(
+            nightly.index("lookup_nightly_release \"$existing_json\" \"$existing_err\""),
+            nightly.index("push_nightly_tag"),
+        )
+        # Upload missing/changed package assets before replacing broscribe-update.json and deleting stale assets.
+        self.assertIn("Refusing to clobber live-referenced nightly package", nightly)
+        self.assertIn("Failed to verify restoration of previous live broscribe-update.json", nightly)
+        self.assertIn("verify-manifest --envelope-stdin --allow-expired", nightly)
+        self.assertIn("live_envelope_matches", nightly)
+        self.assertLess(
+            nightly.index('gh release upload nightly "${assets_to_upload[@]}" --clobber'),
+            nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
+        )
+
+        # Exercise the embedded nightly asset-selector directly against an artifacts[] envelope fixture.
+        selector_block = nightly.split('"$existing_json" "$prev_envelope" "${package_assets[@]}" > "$RUNNER_TEMP/assets-to-upload.txt" <<\'PY\'\n', 1)[1]
+        selector_py = textwrap.dedent(selector_block.split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            same_pkg = root / "BroScribe-0.5.0-300000010-macos-arm64.zip"
+            same_pkg.write_bytes(b"same-bytes")
+            new_pkg = root / "BroScribe-0.5.0-300000010-windows-x64.zip"
+            new_pkg.write_bytes(b"new-bytes")
+            same_digest = "sha256:" + hashlib.sha256(b"same-bytes").hexdigest()
+            env_path = root / "prev-env.json"
+            manifest_str = json.dumps({
+                "artifacts": [
+                    {"url": f"https://github.com/BroToolbox/BroScribe/releases/download/nightly/{same_pkg.name}"},
+                ]
+            })
+            env_path.write_text(json.dumps({"manifest": manifest_str}), encoding="utf-8")
+            existing_path = root / "existing.json"
+            existing_path.write_text(
+                json.dumps({"assets": [{"name": same_pkg.name, "digest": same_digest}]}),
+                encoding="utf-8",
+            )
+            ok = subprocess.run(
+                [sys.executable, "-c", selector_py, str(existing_path), str(env_path), str(same_pkg), str(new_pkg)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip().splitlines(), [str(new_pkg)])
+
+            # Mutate the local package so its digest differs from the live-referenced asset: must refuse.
+            same_pkg.write_bytes(b"rebuilt-different-bytes")
+            blocked = subprocess.run(
+                [sys.executable, "-c", selector_py, str(existing_path), str(env_path), str(same_pkg)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("Refusing to clobber live-referenced nightly package", blocked.stderr)
+        self.assertLess(
+            nightly.index('gh release upload nightly "$RUNNER_TEMP/broscribe-update.json" --clobber'),
+            nightly.index('gh release delete-asset nightly "$stale" --yes'),
+        )
 
     def test_draft_signs_and_verifies_only_after_all_packaged_builds(self):
         draft = self.jobs["draft"]

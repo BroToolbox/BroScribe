@@ -485,6 +485,23 @@ impl ReadingSize {
 pub const RELEASE_FEED: &str =
     "https://github.com/BroToolbox/BroScribe/releases/latest/download/broscribe-update.json";
 
+/// The built-in nightly pre-release envelope on GitHub Releases.
+pub const NIGHTLY_RELEASE_FEED: &str =
+    "https://github.com/BroToolbox/BroScribe/releases/download/nightly/broscribe-update.json";
+
+/// Built-in GitHub Releases update feed for `channel`.
+pub fn built_in_feed_for_channel(channel: &str) -> &'static str {
+    match channel {
+        "nightly" => NIGHTLY_RELEASE_FEED,
+        _ => RELEASE_FEED,
+    }
+}
+
+/// Whether `url` is one of BroScribe's built-in GitHub Releases update feeds.
+pub fn is_built_in_feed(url: &str) -> bool {
+    url == RELEASE_FEED || url == NIGHTLY_RELEASE_FEED
+}
+
 /// Overrides for the signed updater. Checks are on by default. A custom
 /// feed must explicitly pin its release keys. The native backend supplies
 /// its built-in signer pin, if any. `enabled = false` turns checks off.
@@ -520,7 +537,9 @@ impl Default for UpdateSettings {
 
 impl UpdateSettings {
     pub fn effective_feed(&self) -> &str {
-        self.feed_url.as_deref().unwrap_or(RELEASE_FEED)
+        self.feed_url
+            .as_deref()
+            .unwrap_or_else(|| built_in_feed_for_channel(&self.channel))
     }
 
     pub fn effective_keys(&self) -> impl Iterator<Item = &str> {
@@ -528,19 +547,22 @@ impl UpdateSettings {
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'));
-        let use_built_in = self.trusted_keys.is_empty() && self.effective_feed() == RELEASE_FEED;
+        let use_built_in = self.trusted_keys.is_empty() && is_built_in_feed(self.effective_feed());
         built_in
             .filter(move |_| use_built_in)
             .chain(self.trusted_keys.iter().map(String::as_str))
     }
 
-    /// Whether source and trust follow the compiled defaults. The check
-    /// preference is independent of the source.
+    /// Whether source and trust follow a built-in channel (`stable` or
+    /// `nightly`) with compiled release keys and default signer pinning.
+    /// The check preference is independent of the source.
     pub fn uses_built_in_source(&self) -> bool {
-        self.effective_feed() == RELEASE_FEED
-            && self.channel == "stable"
-            && self.trusted_keys.is_empty()
-            && self.signer.is_none()
+        let matches_built_in_channel = match self.channel.as_str() {
+            "stable" => self.effective_feed() == RELEASE_FEED,
+            "nightly" => self.effective_feed() == NIGHTLY_RELEASE_FEED,
+            _ => false,
+        };
+        matches_built_in_channel && self.trusted_keys.is_empty() && self.signer.is_none()
     }
 
     fn is_unset(&self) -> bool {
@@ -2284,5 +2306,26 @@ mod tests {
             assert_eq!(saved.appearance.reading_size, ReadingSize::Largest);
             assert!(saved.allow_uncalibrated_me_suggestions(), "{name}");
         }
+    }
+
+    #[test]
+    fn nightly_channel_uses_built_in_nightly_feed_and_compiled_keys() {
+        let mut updates = UpdateSettings {
+            channel: "nightly".into(),
+            ..UpdateSettings::default()
+        };
+        assert!(updates.uses_built_in_source());
+        assert_eq!(updates.effective_feed(), NIGHTLY_RELEASE_FEED);
+        assert!(is_built_in_feed(updates.effective_feed()));
+        assert!(updates.effective_keys().next().is_some());
+
+        // Mismatched built-in feed and channel is treated as overridden.
+        updates.feed_url = Some(RELEASE_FEED.into());
+        assert!(!updates.uses_built_in_source());
+
+        // Custom feed never falls back to built-in compiled keys.
+        updates.feed_url = Some("https://mirror.example/update.json".into());
+        assert!(!updates.uses_built_in_source());
+        assert!(updates.effective_keys().next().is_none());
     }
 }

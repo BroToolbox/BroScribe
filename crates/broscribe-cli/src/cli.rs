@@ -710,20 +710,39 @@ pub(crate) enum ReleaseKeyCmd {
 pub(crate) enum UpdateSettingsCmd {
     /// Print the `[updates]` settings and the configuration revision.
     Show,
-    /// Change the check preference or replace the whole `[updates]` table.
-    #[command(group(ArgGroup::new("settings_change").required(true).args(["spec_stdin", "enabled"])))]
+    /// Change the check preference, built-in release channel, or replace the whole `[updates]` table.
+    #[command(group(ArgGroup::new("settings_change").required(true).multiple(true).args(["spec_stdin", "enabled", "channel"])))]
     Set {
         /// Read the validated settings from stdin.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["enabled", "channel"])]
         spec_stdin: bool,
-        /// Change only automatic checks, preserving source and trust overrides.
+        /// Change automatic checks, preserving source and trust overrides.
         #[arg(long, value_name = "BOOL")]
         enabled: Option<bool>,
+        /// Change the built-in release channel (`stable` or `nightly`). Refused when a custom
+        /// `feed_url` is configured unless replaced through `--spec-stdin`.
+        #[arg(long, value_enum)]
+        channel: Option<UpdateChannelArg>,
         /// Save only while the configuration is still at this revision (as
         /// `show` returned it); `config_stale` otherwise.
         #[arg(long, value_name = "REVISION")]
         expect_revision: Option<u64>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum UpdateChannelArg {
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannelArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
 }
 
 #[derive(Debug, Default, Args)]

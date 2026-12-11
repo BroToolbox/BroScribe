@@ -405,7 +405,7 @@ impl<'a> Updater<'a> {
             self.state.write_seen(&seen, self.platform)?;
         }
         let Some(artifact) = artifact else {
-            if self.config.feed_url == broscribe_core::config::RELEASE_FEED {
+            if broscribe_core::config::is_built_in_feed(&self.config.feed_url) {
                 return Ok(no_update());
             }
             return Err(fail(
@@ -558,7 +558,7 @@ impl<'a> Updater<'a> {
                 ));
             }
             Err(Error::NotFound(_))
-                if self.config.feed_url == broscribe_core::config::RELEASE_FEED =>
+                if broscribe_core::config::is_built_in_feed(&self.config.feed_url) =>
             {
                 let _ = self.state.clear_feed_cache(self.platform);
                 return Ok(None);

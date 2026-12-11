@@ -62,7 +62,7 @@ use serde_json::Value;
 
 use crate::jobs::{ChildKind, CliError, CliRunner, failure_text};
 use crate::state::AppState;
-use crate::ui::kit::{self, ConfirmSpec, StatusKind, confirm_line};
+use crate::ui::kit::{self, ChoiceGroup, ConfirmSpec, StatusKind, confirm_line};
 use crate::ui::type_scale::{TextRole, TextRoleExt as _};
 use crate::ui::{text_line, title};
 use crate::ui_state::{self, SavedUpdateOffer, UpdateCheckAttempt};
@@ -73,6 +73,45 @@ const ADMIN_COMMAND: &str = "broscribe update settings set --spec-stdin";
 const AUTO_LABEL: &str = "Check for updates automatically";
 const RECOVERY_AGENT_STOPPED: &str = "Start BroScribe Agent to finish recovery.";
 const AUTO_HELP: &str = "Checks shortly after BroScribe starts if due, then every 6 hours. Downloading and installing always wait for you.";
+const CHANNEL_LABEL: &str = "Release channel";
+const CHANNEL_HELP: &str =
+    "Stable receives tested releases. Nightly receives early pre-releases from main.";
+const CHANNEL_PENDING_HELP: &str =
+    "Finish or discard the current update before changing the release channel.";
+const CHANNEL_CUSTOM_HELP: &str =
+    "A custom update source is configured. Change the channel with the CLI.";
+
+/// Built-in update release channels selectable in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Nightly];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Stable => "updates-channel-stable",
+            Self::Nightly => "updates-channel-nightly",
+        }
+    }
+}
 
 /// A release as the CLI reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +189,9 @@ pub enum UpdateState {
 pub struct UpdateSnapshot {
     pub state: UpdateState,
     pub enabled: bool,
+    pub channel: String,
+    pub built_in_source: bool,
+    source_reported: bool,
     settings_revision: Option<u64>,
     /// A feed and at least one trusted key are set.
     pub configured: bool,
@@ -199,9 +241,15 @@ pub fn parse_status(value: &Value) -> UpdateSnapshot {
     let agent = &value["agent"];
     let agent_running = agent["running"].as_bool();
     let install = agent.get("install");
+    let channel = settings["channel"].as_str().unwrap_or("stable").to_owned();
+    let source_reported = settings["source"].is_string();
+    let built_in_source = settings["source"].as_str() == Some("built_in");
     UpdateSnapshot {
         state,
         enabled: settings["enabled"].as_bool().unwrap_or(false),
+        channel,
+        built_in_source,
+        source_reported,
         settings_revision: settings["revision"].as_u64(),
         configured: settings["feed_configured"].as_bool().unwrap_or(false)
             && settings["trusted_keys"].as_u64().unwrap_or(0) > 0,
@@ -305,7 +353,14 @@ pub enum Step {
     Confirm,
     Rollback,
     Recover,
-    SettingsSet { enabled: bool, expect_revision: u64 },
+    SettingsSet {
+        enabled: bool,
+        expect_revision: u64,
+    },
+    ChannelSet {
+        channel: UpdateChannel,
+        expect_revision: u64,
+    },
 }
 
 impl Step {
@@ -337,6 +392,23 @@ impl Step {
                 args.push(expect_revision.to_string().into());
                 return args;
             }
+            Step::ChannelSet {
+                channel,
+                expect_revision,
+            } => {
+                let mut args: Vec<OsString> = [
+                    "update",
+                    "settings",
+                    "set",
+                    "--channel",
+                    channel.as_str(),
+                    "--expect-revision",
+                ]
+                .map(OsString::from)
+                .into();
+                args.push(expect_revision.to_string().into());
+                return args;
+            }
         };
         words.iter().map(OsString::from).collect()
     }
@@ -358,7 +430,7 @@ impl Step {
             Step::Confirm => "Keeping this version…",
             Step::Rollback => "Restoring the previous version…",
             Step::Recover => "Recovering…",
-            Step::SettingsSet { .. } => "Saving…",
+            Step::SettingsSet { .. } | Step::ChannelSet { .. } => "Saving…",
         }
     }
 }
@@ -1026,8 +1098,16 @@ pub fn start_automatic_checks(state: &Entity<AppState>, cx: &mut App) -> Task<()
                     let preferences_changed = config.as_ref().is_ok_and(|config| {
                         let enabled = config.updates.enabled;
                         let configured = config.updates.effective_keys().next().is_some();
+                        let channel = config.updates.channel.as_str();
+                        let built_in_source = config.updates.uses_built_in_source();
                         view.snapshot.as_ref().is_some_and(|snapshot| {
-                            (snapshot.enabled, snapshot.configured) != (enabled, configured)
+                            (
+                                snapshot.enabled,
+                                snapshot.configured,
+                                snapshot.channel.as_str(),
+                            ) != (enabled, configured, channel)
+                                || (snapshot.source_reported
+                                    && snapshot.built_in_source != built_in_source)
                         })
                     });
                     if retry_status || preferences_changed {
@@ -1846,6 +1926,20 @@ impl UpdateView {
                         });
                     }
                 }
+                Step::ChannelSet { channel, .. } => {
+                    self.message = Some((false, "Release channel saved.".into()));
+                    let enabled = self.snapshot.as_ref().is_none_or(|s| s.enabled);
+                    self.notices.update(cx, |notices, cx| {
+                        notices.set_preferences(
+                            &UpdateSettings {
+                                enabled,
+                                channel: channel.as_str().into(),
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    });
+                }
                 Step::Status | Step::Check => {}
             },
             Err(e) => {
@@ -2171,6 +2265,32 @@ impl UpdateView {
             cx,
         );
     }
+
+    /// Saves the built-in release channel (`stable` or `nightly`) only if the
+    /// shown revision still applies and no update is pending.
+    pub fn set_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        if !snapshot.built_in_source
+            || snapshot.channel == channel.as_str()
+            || !matches!(snapshot.state, UpdateState::Idle | UpdateState::Off)
+            || self.notices.read(cx).holding()
+        {
+            return;
+        }
+        let Some(expect_revision) = snapshot.settings_revision else {
+            return;
+        };
+        self.run(
+            Step::ChannelSet {
+                channel,
+                expect_revision,
+            },
+            None,
+            cx,
+        );
+    }
 }
 
 impl Drop for UpdateView {
@@ -2321,6 +2441,45 @@ impl UpdateView {
                             .text_role(TextRole::Caption),
                     ),
             ),
+            Part::control({
+                let pending_update =
+                    !matches!(snapshot.state, UpdateState::Idle | UpdateState::Off)
+                        || notices.holding();
+                let can_change_channel = snapshot.configured
+                    && snapshot.built_in_source
+                    && snapshot.settings_revision.is_some()
+                    && idle
+                    && !pending_update;
+                let mut group = ChoiceGroup::new(
+                    kit::choice_row().debug_selector(|| "updates-channel".into()),
+                    "updates-channel",
+                    CHANNEL_LABEL,
+                );
+                for choice in UpdateChannel::ALL {
+                    group = group.option(kit::radio_option(
+                        choice.id(),
+                        choice.label(),
+                        snapshot.channel == choice.as_str(),
+                        can_change_channel,
+                        cx,
+                        move |this, _, cx| this.set_channel(choice, cx),
+                    ));
+                }
+                let note = if !snapshot.built_in_source {
+                    CHANNEL_CUSTOM_HELP
+                } else if pending_update {
+                    CHANNEL_PENDING_HELP
+                } else {
+                    CHANNEL_HELP
+                };
+                kit::field_heading(
+                    "updates-channel-title",
+                    CHANNEL_LABEL,
+                    Some(("updates-channel-help".into(), note.into())),
+                    |_| group,
+                    cx,
+                )
+            }),
         ];
         if let Some(AutoCheck::Failed(error)) = notices.latest() {
             parts.push(Part::Node(kit::status_line(
@@ -4701,6 +4860,7 @@ mod tests {
         let path = dir.path().join("status.json");
         let mut status: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         status["settings"]["trusted_keys"] = json!(0);
+        status["settings"]["source"] = json!("overridden");
         status["update"] = json!({"state": "unavailable", "code": "not_configured"});
         std::fs::write(&path, status.to_string()).unwrap();
         let (view, _checks) = cx.update(|cx| {
@@ -5493,7 +5653,11 @@ mod tests {
             } else if joined.contains("update confirm") {
                 run_step_reply(&dir, "confirm")
             } else if joined.contains("settings set") {
-                Ok(json!({"revision": 4}))
+                if read_step_reply(&dir, "settings").is_some() {
+                    run_step_reply(&dir, "settings")
+                } else {
+                    Ok(json!({"revision": 4}))
+                }
             } else if joined.contains("update download") {
                 run_step_reply(&dir, "download")
             } else if joined.contains("update recover") {
@@ -5574,6 +5738,7 @@ exec sleep 60
     fn set_pending(dir: &Path, update: Value, build: &str) {
         let status = json!({
             "settings": { "enabled": update["state"] != "off", "feed_configured": true,
+                          "source": "built_in", "channel": "stable",
                           "revision": 3, "trusted_keys": 1, "signer": "TEAMID1234" },
             "update": update,
             "agent": { "running": true, "install": null }, "handed_off": null, "runner": null,
@@ -6544,5 +6709,81 @@ exec sleep 60
         );
         assert!(cx.debug_bounds("main-update-dismiss").is_none());
         assert!(view.read_with(cx, |this, cx| this.banner_state(cx).is_none()));
+    }
+
+    #[gpui::test]
+    fn channel_selector_switches_between_stable_and_nightly(cx: &mut gpui::TestAppContext) {
+        // Missing `source` (legacy CLI reply) or `source: "overridden"` fails closed for built_in_source.
+        let legacy = parse_status(&json!({
+            "settings": { "enabled": true, "feed_configured": true, "channel": "stable", "trusted_keys": 1 },
+            "update": { "state": "idle" },
+            "agent": { "running": true, "install": null }
+        }));
+        assert!(!legacy.built_in_source);
+        let overridden = parse_status(&json!({
+            "settings": { "enabled": true, "feed_configured": true, "source": "overridden", "channel": "stable", "trusted_keys": 1 },
+            "update": { "state": "idle" },
+            "agent": { "running": true, "install": null }
+        }));
+        assert!(!overridden.built_in_source);
+
+        assert_eq!(
+            Step::ChannelSet {
+                channel: UpdateChannel::Nightly,
+                expect_revision: 7,
+            }
+            .args(),
+            [
+                "update",
+                "settings",
+                "set",
+                "--channel",
+                "nightly",
+                "--expect-revision",
+                "7"
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = state_with_synthetic_cli(cx, dir.path());
+        let status_path = dir.path().join("status.json");
+        let mut nightly_status: Value =
+            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
+        nightly_status["settings"]["channel"] = json!("nightly");
+        nightly_status["settings"]["revision"] = json!(2);
+        std::fs::write(dir.path().join("nightly.json"), nightly_status.to_string()).unwrap();
+        set_step_reply(
+            dir.path(),
+            "settings",
+            &FakeStepReply {
+                stdout: json!({"revision": 2, "updates": {"channel": "nightly"}}).to_string(),
+                copies: vec![(dir.path().join("nightly.json"), status_path.clone())],
+                ..FakeStepReply::default()
+            },
+        );
+
+        let view = cx.update(|cx| UpdateView::shared(&state, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            let snapshot = this.snapshot().unwrap();
+            assert_eq!(snapshot.channel, "stable");
+            assert!(snapshot.built_in_source);
+        });
+
+        view.update(cx, |this, cx| {
+            this.set_channel(UpdateChannel::Nightly, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.phase(), &Phase::Ready);
+            assert_eq!(
+                this.message(),
+                Some(&(false, "Release channel saved.".to_owned()))
+            );
+            let snapshot = this.snapshot().unwrap();
+            assert_eq!(snapshot.channel, "nightly");
+            assert!(snapshot.built_in_source);
+        });
+        assert_eq!(ran(dir.path(), "update settings set"), 1);
     }
 }
