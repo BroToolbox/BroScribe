@@ -851,16 +851,14 @@ pub fn clip_of_sample_in_meeting(
     }) else {
         return stored;
     };
-    let speaker = match src.speaker_id {
-        Some(id) if meeting.speaker_namespace == src.speaker_namespace => id,
+    let members = match src.speaker_id {
+        Some(id) if meeting.speaker_namespace == src.speaker_namespace => vec![id],
         Some(_) => return stored,
         None => {
-            let mut named = meeting
-                .speakers
-                .iter()
-                .filter(|s| s.named_person() == Some(person));
+            let mut named =
+                super::effective_speakers(meeting).filter(|s| s.named_person() == Some(person));
             match (named.next(), named.next()) {
-                (Some(s), None) => s.id,
+                (Some(shown), None) => super::review::shown_group(meeting, shown.id),
                 _ => return stored,
             }
         }
@@ -878,18 +876,27 @@ pub fn clip_of_sample_in_meeting(
             .iter()
             .zip(&attribution)
             .filter(|(s, a)| {
-                s.speaker == Some(speaker) && a.line_person().is_none_or(|p| p == person)
+                s.speaker.is_some_and(|id| members.contains(&id))
+                    && a.line_person().is_none_or(|p| p == person)
             })
             .filter_map(|(s, _)| within((s.start, s.end))),
     )
     .or_else(|| {
-        let centroid = meeting.speaker(speaker)?.centroid.as_ref()?;
-        longest(
-            centroid
-                .ranges
-                .iter()
-                .filter_map(|&[a, b]| within((f64::from(a), f64::from(b)))),
-        )
+        let evidence = super::UserSpeakerEvidence::of(meeting);
+        longest(members.iter().flat_map(|&id| {
+            let evidence = &evidence;
+            meeting
+                .speaker(id)
+                .and_then(|s| s.centroid.as_ref())
+                .into_iter()
+                .flat_map(move |centroid| {
+                    centroid
+                        .ranges
+                        .iter()
+                        .filter_map(move |&[a, b]| within((f64::from(a), f64::from(b))))
+                        .filter(move |&(a, b)| evidence.allows_sample(id, person, a, b))
+                })
+        }))
     });
     match (turn, stored) {
         (Some((start_s, end_s)), Some(clip)) => Some(Clip {

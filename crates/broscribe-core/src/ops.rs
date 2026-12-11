@@ -1477,6 +1477,9 @@ pub fn name_speaker(
                 VoiceprintKind::Confirmation,
                 Strength::Confirmed,
             );
+            if s.start.is_finite() && s.end.is_finite() && s.start >= 0.0 && s.end > s.start {
+                print.source.ranges = vec![[s.start, s.end]];
+            }
             print.source.set_speaker(&meeting, speaker_id);
             prints.push(print);
         }

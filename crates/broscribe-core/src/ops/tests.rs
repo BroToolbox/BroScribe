@@ -2648,9 +2648,9 @@ fn reference_clip_index_exclusions_fallback_and_corrupt_voiceprints() {
     // lookup falls back to untried retained voiceprints and finds MA.
     assert_eq!(known_voice(&tmp, &lib, &[]), Some((MA.into(), 20.0, 24.0)));
 
-    // Remove voiceprints.json (corrupt/missing): index path still runs; without
-    // exclusion the newest 10 have no clean line, and excluding the newest lets
-    // the 11th (MA) enter the 10 indexed slots and succeed.
+    // Corrupt voiceprints.json: only the index remains; without exclusion the
+    // newest 10 have no clean line, and excluding the newest lets MA enter the
+    // 10 indexed slots and succeed.
     std::fs::write(
         lib.person_dir(&pid(ANA)).join("voiceprints.json"),
         b"{not valid json",
@@ -2728,6 +2728,82 @@ fn clip_of_sample_narrows_a_range_less_sample_to_one_turn_of_its_speaker() {
         span(clip_of_sample_in_meeting(Some(&non_finite), &person, &src)),
         Some((100.0, 103.0))
     );
+    // Grouping two speakers confirmed as Ana still narrows an ID-less legacy sample.
+    let mut grouped = named.clone();
+    grouped.speakers[1].person_id = Some(person.clone());
+    grouped.speakers[1].assignment = Assignment::Confirmed;
+    grouped.speaker_groups.push(schema::SpeakerGroup::new(
+        sid(1),
+        [sid(2)],
+        schema::GroupOrigin::User,
+    ));
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&grouped), &person, &unnamed)),
+        Some((12.0, 100.0))
+    );
+    // Centroid fallback rejects a turn whose line was reassigned to someone else.
+    let mut reassigned = m.clone();
+    reassigned.segments = vec![Segment {
+        end: 50.0,
+        ..seg(0, 1, 10.0, "actually Bruno")
+    }];
+    let line = segment_fingerprint(&reassigned.segments[0]);
+    reassigned.utterance_people.push(schema::UtterancePerson {
+        track: line.track,
+        start: line.start,
+        end: line.end,
+        text_sha256: line.text_sha256,
+        person_id: pid(BIA),
+        at: schema::now(),
+        live_decision: None,
+    });
+    reassigned.speakers[0].centroid.as_mut().unwrap().ranges = vec![[10.0, 50.0], [60.0, 64.0]];
+    assert_eq!(
+        span(clip_of_sample_in_meeting(Some(&reassigned), &person, &src)),
+        Some((60.0, 64.0))
+    );
+}
+
+#[test]
+fn confirmation_sample_saves_its_range_so_players_keep_the_full_turn() {
+    let mut m = ana_around_bruno();
+    m.segments = vec![
+        Segment {
+            end: 12.0,
+            ..seg(0, 1, 10.0, "first half")
+        },
+        Segment {
+            end: 14.0,
+            ..seg(1, 1, 12.0, "second half")
+        },
+    ];
+    let (_tmp, lib) = setup(Vec::new(), vec![m]);
+    let sample = ConfirmationSample {
+        vector: basis(0),
+        start: 10.0,
+        end: 14.0,
+        namespace: Some(String::new()),
+    };
+    let out = with_index(&lib, |tx, idx| {
+        name_speaker(
+            tx,
+            idx,
+            &mid(MA),
+            sid(1),
+            "Ana Example",
+            vec![sample],
+            MODEL,
+        )
+    })
+    .unwrap();
+    let prints = lib.load_voiceprints(&out.person_id).unwrap();
+    let [print] = prints.embeddings.as_slice() else {
+        panic!("one confirmed sample: {prints:?}");
+    };
+    assert_eq!(print.source.ranges, vec![[10.0, 14.0]]);
+    assert!(!sample_reads_meeting(&print.source));
+    let clip = clip_of_sample(&lib, &out.person_id, &print.source).unwrap();
+    assert_eq!((clip.start_s, clip.end_s), (10.0, 14.0));
 }
 
 #[test]
