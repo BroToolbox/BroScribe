@@ -65,7 +65,6 @@ use broscribe_core::ops::{
 use broscribe_core::queue::{JobId, JobState};
 use broscribe_core::schema::{Assignment, Meeting, RecordingState};
 use broscribe_core::{Library, MeetingId, PersonId, Result, SpeakerId};
-use chrono::{DateTime, FixedOffset};
 use gpui::component::{
     ActiveTheme as _, Sizable as _,
     button::ButtonVariants as _,
@@ -89,7 +88,10 @@ use crate::views::meeting::speakers::speech_length;
 use crate::views::meeting::{Naming, name_with_history, regrouped_refusal};
 use crate::views::people::{ClipSource, SamplePlayback};
 use crate::views::person_picker::{PersonChoice, PersonPicker, PersonPickerEvent, VoiceTarget};
-use crate::views::speaker_review::{SampleControls, SampleCursor, SampleKeyboard, clip_of};
+use crate::views::speaker_review::{
+    DismissalTimes, ReviewDismissal, SampleControls, SampleCursor, SampleKeyboard,
+    apply_review_dismissal, clip_of, group_dismissal_times,
+};
 
 // Keep this shorter than the core retention grace so Undo can still restore.
 const REVIEW_UNDO_WINDOW: std::time::Duration = std::time::Duration::from_secs(
@@ -577,21 +579,10 @@ enum Done {
     Dismissed(DismissOutcome, Option<DismissalSnapshot>),
 }
 
-type DismissalTimes = Vec<(SpeakerId, Option<DateTime<FixedOffset>>)>;
-
 #[derive(Clone)]
 struct DismissalSnapshot {
     revision: String,
     previous: DismissalTimes,
-}
-
-fn previous_dismissals(before: &Meeting, outcome: &DismissOutcome) -> DismissalTimes {
-    before
-        .speakers
-        .iter()
-        .filter(|member| outcome.speakers.contains(&member.id))
-        .map(|member| (member.id, member.review_dismissed_at))
-        .collect()
 }
 
 /// "Dismissed — Undo" after "Can't tell": restores the previous dismissals.
@@ -1922,16 +1913,21 @@ impl ReviewView {
                     Ok(Done::Rejected)
                 }
                 Action::Dismiss(_) | Action::UndoDismiss(_) => ops::with_index(&lib, |tx, index| {
-                    let before = tx.load_meeting(&meeting_id)?;
-                    ops::check_speaker_fence(&before, &shown)?;
-                    ops::check_speaker_revision(&before, speaker_id, &revision)?;
-                    let outcome = match &action {
-                        Action::UndoDismiss(previous) => ops::restore_review_dismissals(
-                            tx, index, &meeting_id, speaker_id, &shown, previous,
-                        ),
-                        Action::Dismiss(true) => ops::dismiss_review(tx, index, &meeting_id, speaker_id, &shown),
-                        _ => ops::restore_review(tx, index, &meeting_id, speaker_id, &shown),
-                    }?;
+                    let op = match &action {
+                        Action::UndoDismiss(previous) => ReviewDismissal::Replay(previous),
+                        Action::Dismiss(true) => ReviewDismissal::Dismiss,
+                        _ => ReviewDismissal::Restore,
+                    };
+                    let (before, outcome) = apply_review_dismissal(
+                        tx,
+                        index,
+                        &meeting_id,
+                        speaker_id,
+                        &shown,
+                        Some(&revision),
+                        op,
+                    )?;
+                    let before = before.expect("revision checked");
                     let dismissal = if outcome.dismissed && outcome.changed {
                         let after = tx.load_meeting(&meeting_id)?;
                         let saved = after.speaker(speaker_id).ok_or_else(|| {
@@ -1939,7 +1935,7 @@ impl ReviewView {
                         })?;
                         Some(DismissalSnapshot {
                             revision: ops::speaker_revision(&after, saved),
-                            previous: previous_dismissals(&before, &outcome),
+                            previous: group_dismissal_times(&before, outcome.speaker_id),
                         })
                     } else {
                         None

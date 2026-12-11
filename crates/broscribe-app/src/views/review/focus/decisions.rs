@@ -174,17 +174,16 @@ impl ReviewView {
                 let mut batch = RestoreResult::default();
                 for receipt in receipts {
                     let (meeting, speaker) = (&receipt.key.0, receipt.key.1);
-                    let result = tx.load_meeting(meeting).and_then(|current| {
-                        ops::check_speaker_revision(&current, speaker, &receipt.revision)?;
-                        ops::restore_review_dismissals(
-                            tx,
-                            index,
-                            meeting,
-                            speaker,
-                            &receipt.fence,
-                            &receipt.previous,
-                        )
-                    });
+                    let result = apply_review_dismissal(
+                        tx,
+                        index,
+                        meeting,
+                        speaker,
+                        &receipt.fence,
+                        Some(&receipt.revision),
+                        ReviewDismissal::Replay(&receipt.previous),
+                    )
+                    .map(|(_, outcome)| outcome);
                     match result {
                         Ok(outcome) => batch.restored += usize::from(outcome.changed),
                         Err(error)
@@ -328,7 +327,7 @@ fn apply_group(
                     Vec::new()
                 } else {
                     let outcome = ops::dismiss_review(tx, index, meeting, speaker, &fence)?;
-                    previous_dismissals(&before, &outcome)
+                    group_dismissal_times(&before, outcome.speaker_id)
                 };
                 let after = tx.library().load_meeting(meeting)?;
                 if person.is_some() && after == before {

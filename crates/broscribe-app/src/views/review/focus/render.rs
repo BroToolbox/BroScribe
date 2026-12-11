@@ -3,7 +3,9 @@ use gpui::{Refineable as _, base::Disableable as _};
 
 use super::*;
 use crate::views::review::render::VIRTUAL_QUEUE_MIN;
-use crate::views::speaker_review::{SampleButtons, SamplePresentation};
+use crate::views::speaker_review::{
+    SampleButtons, SamplePresentation, playback_status_line, reference_voice_button,
+};
 
 #[derive(Clone, Copy)]
 enum ListKind {
@@ -28,20 +30,12 @@ impl ReviewView {
         let generation = naming.generation;
         let key = SharedString::from(format!("{REFERENCE_PREFIX}{person}"));
         let play_key = key.clone();
-        let active = self.playback.is_playing(&key) || self.playback.is_pending(&key);
-        let name = &option.name;
-        let label = format!("Play {name}'s voice");
-        let play = kit::design_button(
+        let play = reference_voice_button(
             key.clone(),
-            if active {
-                "Stop".to_owned()
-            } else {
-                label.clone()
-            },
-            kit::ActionStyle {
-                size: kit::ActionSize::Small,
-                ..Default::default()
-            },
+            &key,
+            &option.name,
+            kit::ActionVariant::default(),
+            &self.playback,
             cx,
             move |this: &mut Self, _, cx| {
                 if let Some(clip) = this
@@ -57,26 +51,18 @@ impl ReviewView {
                 }
             },
         )
-        .tab_stop(true)
-        .accessibility_label(if active {
-            format!("Stop {name}'s voice")
-        } else {
-            format!("{label}, a saved sample of their known voice")
-        });
-        Some(div().min_w_0().child(kit::focus_target(play)).children(
-            self.playback.status_of(&key).map(|status| {
-                kit::status_line(
+        .tab_stop(true);
+        Some(
+            div()
+                .min_w_0()
+                .child(kit::focus_target(play))
+                .children(playback_status_line(
                     SharedString::from(format!("{key}/status")),
-                    if self.playback.is_pending(&key) {
-                        StatusKind::Pending
-                    } else {
-                        StatusKind::Failed
-                    },
-                    status.to_owned(),
+                    &key,
+                    &self.playback,
                     cx,
-                )
-            }),
-        ))
+                )),
+        )
     }
 
     fn identify_progress(
