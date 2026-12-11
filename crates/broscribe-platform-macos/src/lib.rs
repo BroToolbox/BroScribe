@@ -9,6 +9,7 @@ mod browser;
 mod calendar;
 mod decoder;
 mod devices;
+mod dictation;
 mod display;
 mod encoder;
 mod follow_up;
@@ -50,6 +51,7 @@ pub use calendar::{
 };
 pub use decoder::MacMediaDecoder;
 pub use devices::MacDeviceInfo;
+pub use dictation::{MacDictationOutput, MacGlobalHotkeyMonitor, MacSystemAudioMuter};
 pub use display::MacDisplayAccessibility;
 pub use encoder::MacAudioEncoder;
 pub use follow_up::MacFollowUpLauncher;
