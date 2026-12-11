@@ -3102,6 +3102,9 @@ fn query_bearing_manifest_artifact_urls_are_not_persisted_in_feed_cache() {
         !cache_path.exists(),
         "query-bearing manifest must clear and skip feed-cache.json"
     );
+    // Drop the updater before scanning the state directory so its exclusive state
+    // lock is released on Windows (mandatory file locking).
+    drop(updater);
     for entry in std::fs::read_dir(&world.state).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
@@ -3115,6 +3118,7 @@ fn query_bearing_manifest_artifact_urls_are_not_persisted_in_feed_cache() {
     }
 
     // Because nothing was cached, the follow-up check fetches unconditionally.
+    let mut updater = world.updater();
     let before = world.transport.recorded_requests().len();
     let third = offer(&mut updater, world.now);
     assert_eq!(third.manifest.build, 12);
