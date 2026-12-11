@@ -1,22 +1,24 @@
 //! Daemon ↔ `broscribe-worker live <session>` (plan §12.1, §13.1).
 //!
-//! The daemon writes binary frames of 16 kHz mono f32 PCM per track to the
-//! live worker's stdin; the worker answers with JSON lines ([`LiveEvent`]) on
+//! The daemon writes binary frames of 16 kHz mono PCM per track to the live
+//! worker's stdin; the worker answers with JSON lines ([`LiveEvent`]) on
 //! stdout. It acknowledges every frame (at most once per second), keepalive
 //! frames included, so a worker that stops answering for 30 s is known to be
 //! stuck and is killed and restarted by the daemon.
 //!
-//! Frame layout (little endian), 20-byte header then the samples:
+//! Frame layout (little endian), 20-byte header then optional payload:
 //!
 //! | bytes | field                                         |
 //! |-------|-----------------------------------------------|
 //! | 0–3   | magic `BSF1`                                  |
 //! | 4     | track: 0 mic, 1 system                        |
-//! | 5     | kind: 0 audio, 1 keepalive (no samples)       |
+//! | 5     | kind: 0 audio f32, 1 keepalive, 2 language,   |
+//! |       | 3 audio i16, 4 audio silence                  |
 //! | 6–7   | reserved, 0                                   |
 //! | 8–15  | start sample (recording time × 16 kHz), u64   |
-//! | 16–19 | sample count n, u32 (≤ [`MAX_FRAME_SAMPLES`]) |
-//! | 20–   | n × f32                                       |
+//! | 16–19 | count n, u32 (≤ [`MAX_FRAME_SAMPLES`])        |
+//! | 20–   | kind 0: n × f32; kind 3: n × i16;             |
+//! |       | kind 4: no payload (n zero samples)           |
 //!
 //! A language frame (kind 2) carries the start sample of a session language
 //! span and its BCP 47 tag as n UTF-8 bytes (≤ [`MAX_LANGUAGE_BYTES`]) in
@@ -42,6 +44,14 @@ pub const MAX_LANGUAGE_BYTES: usize = 64;
 const KIND_AUDIO: u8 = 0;
 const KIND_KEEPALIVE: u8 = 1;
 const KIND_LANGUAGE: u8 = 2;
+const KIND_AUDIO_I16: u8 = 3;
+const KIND_AUDIO_SILENCE: u8 = 4;
+
+/// Symmetric full-scale factor for 16-bit compact PCM so `-1.0`, `0.0` and
+/// `1.0` round-trip exactly with ≤ 0.5 LSB (≈ 1.53e-5, ~−96 dB) error.
+const PCM_I16_SCALE: f32 = 32_767.0;
+/// Samples with magnitude strictly below half an i16 LSB quantize to zero.
+const PCM_I16_SILENCE_THRESHOLD: f32 = 0.5 / PCM_I16_SCALE;
 
 /// One of the two never-mixed capture tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -122,9 +132,49 @@ pub enum Frame {
     },
 }
 
-/// Writes one frame with a single `write_all`.
-pub fn write_frame(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
-    let (track, kind, start, samples): (u8, u8, u64, &[f32]) = match frame {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioEncoding {
+    Silence,
+    I16,
+    F32,
+}
+
+fn classify_compact_audio(samples: &[f32]) -> AudioEncoding {
+    let mut all_silent = true;
+    for &s in samples {
+        if !s.is_finite() || s.abs() > 1.0 {
+            return AudioEncoding::F32;
+        }
+        if all_silent && s.abs() >= PCM_I16_SILENCE_THRESHOLD {
+            all_silent = false;
+        }
+    }
+    if all_silent {
+        AudioEncoding::Silence
+    } else {
+        AudioEncoding::I16
+    }
+}
+
+#[inline]
+fn quantize_sample_i16(s: f32) -> i16 {
+    (s * PCM_I16_SCALE)
+        .round()
+        .clamp(-PCM_I16_SCALE, PCM_I16_SCALE) as i16
+}
+
+fn write_header(buf: &mut Vec<u8>, track: u8, kind: u8, start: u64, count: u32) {
+    buf.extend_from_slice(&FRAME_MAGIC);
+    buf.push(track);
+    buf.push(kind);
+    buf.extend_from_slice(&[0, 0]);
+    buf.extend_from_slice(&start.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+}
+
+fn encode_frame_into(frame: &Frame, compact: bool, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.clear();
+    match frame {
         Frame::Audio(f) => {
             if f.samples.len() > MAX_FRAME_SAMPLES {
                 return Err(io::Error::new(
@@ -132,14 +182,38 @@ pub fn write_frame(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
                     format!("live frame of {} samples is too long", f.samples.len()),
                 ));
             }
-            (
-                f.track.index() as u8,
-                KIND_AUDIO,
-                f.start_sample,
-                f.samples.as_slice(),
-            )
+            let track = f.track.index() as u8;
+            let count = f.samples.len() as u32;
+            let encoding = if compact {
+                classify_compact_audio(&f.samples)
+            } else {
+                AudioEncoding::F32
+            };
+            match encoding {
+                AudioEncoding::Silence => {
+                    buf.reserve(FRAME_HEADER_BYTES);
+                    write_header(buf, track, KIND_AUDIO_SILENCE, f.start_sample, count);
+                }
+                AudioEncoding::I16 => {
+                    buf.reserve(FRAME_HEADER_BYTES + f.samples.len() * 2);
+                    write_header(buf, track, KIND_AUDIO_I16, f.start_sample, count);
+                    for &s in &f.samples {
+                        buf.extend_from_slice(&quantize_sample_i16(s).to_le_bytes());
+                    }
+                }
+                AudioEncoding::F32 => {
+                    buf.reserve(FRAME_HEADER_BYTES + f.samples.len() * 4);
+                    write_header(buf, track, KIND_AUDIO, f.start_sample, count);
+                    for &s in &f.samples {
+                        buf.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
         }
-        Frame::Keepalive => (0, KIND_KEEPALIVE, 0, &[]),
+        Frame::Keepalive => {
+            buf.reserve(FRAME_HEADER_BYTES);
+            write_header(buf, 0, KIND_KEEPALIVE, 0, 0);
+        }
         Frame::Language {
             start_sample,
             language,
@@ -150,26 +224,42 @@ pub fn write_frame(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
                     format!("live language tag of {} bytes is too long", language.len()),
                 ));
             }
-            let mut buf = Vec::with_capacity(FRAME_HEADER_BYTES + language.len());
-            buf.extend_from_slice(&FRAME_MAGIC);
-            buf.extend_from_slice(&[0, KIND_LANGUAGE, 0, 0]);
-            buf.extend_from_slice(&start_sample.to_le_bytes());
-            buf.extend_from_slice(&(language.len() as u32).to_le_bytes());
+            buf.reserve(FRAME_HEADER_BYTES + language.len());
+            write_header(buf, 0, KIND_LANGUAGE, *start_sample, language.len() as u32);
             buf.extend_from_slice(language.as_bytes());
-            return w.write_all(&buf);
         }
-    };
-    let mut buf = Vec::with_capacity(FRAME_HEADER_BYTES + samples.len() * 4);
-    buf.extend_from_slice(&FRAME_MAGIC);
-    buf.push(track);
-    buf.push(kind);
-    buf.extend_from_slice(&[0, 0]);
-    buf.extend_from_slice(&start.to_le_bytes());
-    buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
-    for s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
     }
+    Ok(())
+}
+
+/// Writes one frame with a single `write_all` using lossless `f32` audio.
+pub fn write_frame(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
+    let mut buf = Vec::new();
+    encode_frame_into(frame, false, &mut buf)?;
     w.write_all(&buf)
+}
+
+/// Writes one frame with a single `write_all` in compact wire format, reusing
+/// `buf` across calls to avoid per-frame heap allocations.
+///
+/// Audio frames whose samples are all finite and within `[-1.0, 1.0]` are
+/// encoded as zero-payload silence (`KIND_AUDIO_SILENCE`) when every sample
+/// quantizes to zero, or as 16-bit little-endian PCM (`KIND_AUDIO_I16`)
+/// otherwise. Frames containing any non-finite or out-of-range sample fall
+/// back automatically to lossless `f32` (`KIND_AUDIO`).
+pub fn write_frame_compact_into(
+    w: &mut dyn Write,
+    frame: &Frame,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    encode_frame_into(frame, true, buf)?;
+    w.write_all(buf)
+}
+
+/// Writes one frame in compact wire format (see [`write_frame_compact_into`]).
+pub fn write_frame_compact(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
+    let mut buf = Vec::new();
+    write_frame_compact_into(w, frame, &mut buf)
 }
 
 /// Reads one frame; `None` at a clean end of stream (between frames).
@@ -219,6 +309,32 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
                 track,
                 start_sample: u64::from_le_bytes(start),
                 samples,
+            })))
+        }
+        KIND_AUDIO_I16 => {
+            let track = Track::from_index(header[4])
+                .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+            let mut bytes = vec![0u8; n * 2];
+            r.read_exact(&mut bytes)?;
+            let samples = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from(i16::from_le_bytes(*c)) / PCM_I16_SCALE)
+                .collect();
+            Ok(Some(Frame::Audio(LiveFrame {
+                track,
+                start_sample: u64::from_le_bytes(start),
+                samples,
+            })))
+        }
+        KIND_AUDIO_SILENCE => {
+            let track = Track::from_index(header[4])
+                .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+            Ok(Some(Frame::Audio(LiveFrame {
+                track,
+                start_sample: u64::from_le_bytes(start),
+                samples: vec![0.0; n],
             })))
         }
         KIND_LANGUAGE => {
@@ -449,7 +565,7 @@ pub enum SpeakersInput {
     SessionSample {
         turn_id: String,
         decision: u64,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         forget_fence: Option<String>,
         track: Track,
         from_sample: u64,
@@ -961,5 +1077,359 @@ mod tests {
         for hop_s in [MIN_HOP_S, 1.0, 5.0] {
             assert!(with_hop(hop_s).validate().is_ok(), "{hop_s}");
         }
+    }
+
+    #[test]
+    fn compact_i16_audio_round_trips_and_halves_wire_bytes() {
+        let mut samples = vec![0.0_f32, 1.0, -1.0, 0.5, -0.5];
+        for i in 0..1600 {
+            let t = i as f32 / LIVE_RATE as f32;
+            let s = 0.6 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.35 * (2.0 * std::f32::consts::PI * 1230.0 * t).cos();
+            samples.push(s);
+        }
+        let frame = Frame::Audio(LiveFrame {
+            track: Track::System,
+            start_sample: 96_000,
+            samples: samples.clone(),
+        });
+
+        let mut f32_wire = Vec::new();
+        write_frame(&mut f32_wire, &frame).unwrap();
+        let mut compact_wire = Vec::new();
+        write_frame_compact(&mut compact_wire, &frame).unwrap();
+
+        assert_eq!(f32_wire.len(), FRAME_HEADER_BYTES + samples.len() * 4);
+        assert_eq!(compact_wire.len(), FRAME_HEADER_BYTES + samples.len() * 2);
+        assert_eq!(compact_wire[5], KIND_AUDIO_I16);
+
+        let mut r = compact_wire.as_slice();
+        let decoded = read_frame(&mut r).unwrap().unwrap();
+        assert_eq!(read_frame(&mut r).unwrap(), None);
+        match decoded {
+            Frame::Audio(got) => {
+                assert_eq!(got.track, Track::System);
+                assert_eq!(got.start_sample, 96_000);
+                assert_eq!(got.samples.len(), samples.len());
+                // Exact round-trip at 0.0, 1.0, -1.0.
+                assert_eq!(got.samples[0], 0.0);
+                assert_eq!(got.samples[1], 1.0);
+                assert_eq!(got.samples[2], -1.0);
+                let max_err = got
+                    .samples
+                    .iter()
+                    .zip(&samples)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(max_err <= 1.6e-5, "max quantization error {max_err}");
+            }
+            other => panic!("expected audio frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compact_silence_frames_elide_payload_and_enforce_bounds() {
+        // 5-second muted/silent chunk shrinks from 320,020 B to 20 B.
+        let silent = Frame::Audio(LiveFrame {
+            track: Track::Mic,
+            start_sample: 160_000,
+            samples: vec![0.0; 80_000],
+        });
+        let mut wire = Vec::new();
+        write_frame_compact(&mut wire, &silent).unwrap();
+        assert_eq!(wire.len(), FRAME_HEADER_BYTES);
+        assert_eq!(wire[5], KIND_AUDIO_SILENCE);
+        let decoded = read_frame(&mut wire.as_slice()).unwrap().unwrap();
+        assert_eq!(decoded, silent);
+
+        // Sub-LSB noise (< 0.5 / 32767) and -0.0 also encode as silence.
+        let sub_lsb = Frame::Audio(LiveFrame {
+            track: Track::System,
+            start_sample: 32_000,
+            samples: vec![
+                -0.0,
+                1e-6,
+                -1e-6,
+                0.49 / PCM_I16_SCALE,
+                -0.49 / PCM_I16_SCALE,
+            ],
+        });
+        wire.clear();
+        write_frame_compact(&mut wire, &sub_lsb).unwrap();
+        assert_eq!(wire.len(), FRAME_HEADER_BYTES);
+        assert_eq!(wire[5], KIND_AUDIO_SILENCE);
+        assert_eq!(
+            read_frame(&mut wire.as_slice()).unwrap(),
+            Some(Frame::Audio(LiveFrame {
+                track: Track::System,
+                start_sample: 32_000,
+                samples: vec![0.0; 5],
+            }))
+        );
+
+        // Empty audio frame round-trips cleanly.
+        let empty = Frame::Audio(LiveFrame {
+            track: Track::Mic,
+            start_sample: 0,
+            samples: Vec::new(),
+        });
+        wire.clear();
+        write_frame_compact(&mut wire, &empty).unwrap();
+        assert_eq!(wire.len(), FRAME_HEADER_BYTES);
+        assert_eq!(read_frame(&mut wire.as_slice()).unwrap(), Some(empty));
+
+        // Forged oversize silence counts must be rejected without allocating.
+        for bad_n in [(MAX_FRAME_SAMPLES + 1) as u32, u32::MAX] {
+            let mut forged = Vec::new();
+            write_header(&mut forged, 0, KIND_AUDIO_SILENCE, 0, bad_n);
+            let err = read_frame(&mut forged.as_slice()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+
+        // Forged invalid track byte on silence frame must fail.
+        let mut bad_track = Vec::new();
+        write_header(&mut bad_track, 2, KIND_AUDIO_SILENCE, 0, 100);
+        let err = read_frame(&mut bad_track.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn compact_out_of_range_and_non_finite_fall_back_to_lossless_f32() {
+        let cases: &[(&str, Vec<f32>)] = &[
+            ("positive peak", vec![0.0, 0.5, 1.25]),
+            ("negative peak", vec![0.0, -1.5, 0.25]),
+            ("infinity", vec![0.0, f32::INFINITY, f32::NEG_INFINITY]),
+            ("nan", vec![0.0, f32::NAN, 0.25]),
+        ];
+        for (label, samples) in cases {
+            let frame = Frame::Audio(LiveFrame {
+                track: Track::Mic,
+                start_sample: 1024,
+                samples: samples.clone(),
+            });
+            let mut wire = Vec::new();
+            write_frame_compact(&mut wire, &frame).unwrap();
+            assert_eq!(wire[5], KIND_AUDIO, "{label} must fall back to f32");
+            assert_eq!(
+                wire.len(),
+                FRAME_HEADER_BYTES + samples.len() * 4,
+                "{label}"
+            );
+            let Frame::Audio(got) = read_frame(&mut wire.as_slice()).unwrap().unwrap() else {
+                panic!("expected audio frame for {label}");
+            };
+            assert_eq!(got.track, Track::Mic);
+            assert_eq!(got.start_sample, 1024);
+            assert_eq!(got.samples.len(), samples.len());
+            for (a, b) in got.samples.iter().zip(samples) {
+                if b.is_nan() {
+                    assert!(a.is_nan(), "{label}");
+                } else {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_error_handling_and_buffer_reuse() {
+        // Truncated i16 frame fails with UnexpectedEof.
+        let audio = Frame::Audio(LiveFrame {
+            track: Track::Mic,
+            start_sample: 0,
+            samples: vec![0.25; 16],
+        });
+        let mut wire = Vec::new();
+        write_frame_compact(&mut wire, &audio).unwrap();
+        let err = read_frame(&mut &wire[..wire.len() - 1]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        // Unknown frame kind fails with InvalidData.
+        let mut unknown = Vec::new();
+        write_header(&mut unknown, 0, 5, 0, 0);
+        let err = read_frame(&mut unknown.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // Oversize i16 frame fails with InvalidData before reading payload.
+        let mut oversize = Vec::new();
+        write_header(
+            &mut oversize,
+            0,
+            KIND_AUDIO_I16,
+            0,
+            (MAX_FRAME_SAMPLES + 1) as u32,
+        );
+        let err = read_frame(&mut oversize.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // Invalid track on i16 frame fails with InvalidData.
+        let mut bad_track = Vec::new();
+        write_header(&mut bad_track, 9, KIND_AUDIO_I16, 0, 4);
+        bad_track.extend_from_slice(&[0u8; 8]);
+        let err = read_frame(&mut bad_track.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // Reusable scratch buffer allocates once and never reallocates across
+        // equal-or-smaller frames of any kind.
+        let mut scratch = Vec::new();
+        let mut sink = Vec::new();
+        let big = Frame::Audio(LiveFrame {
+            track: Track::System,
+            start_sample: 0,
+            samples: vec![0.25; 80_000],
+        });
+        write_frame_compact_into(&mut sink, &big, &mut scratch).unwrap();
+        let cap_after_first = scratch.capacity();
+        let ptr_after_first = scratch.as_ptr();
+        assert!(cap_after_first >= FRAME_HEADER_BYTES + 80_000 * 2);
+
+        for frame in [
+            big,
+            Frame::Audio(LiveFrame {
+                track: Track::Mic,
+                start_sample: 80_000,
+                samples: vec![0.0; 80_000],
+            }),
+            Frame::Keepalive,
+            Frame::Language {
+                start_sample: 80_000,
+                language: "en-US".into(),
+            },
+        ] {
+            sink.clear();
+            write_frame_compact_into(&mut sink, &frame, &mut scratch).unwrap();
+            assert_eq!(scratch.capacity(), cap_after_first);
+            assert_eq!(scratch.as_ptr(), ptr_after_first);
+        }
+
+        // SpeakersInput::SessionSample omits forget_fence when None and round-trips.
+        let sample_none = SpeakersInput::SessionSample {
+            turn_id: "mic-0".into(),
+            decision: 1,
+            forget_fence: None,
+            track: Track::Mic,
+            from_sample: 0,
+            to_sample: 16_000,
+            person_id: "p1".into(),
+        };
+        let line = serde_json::to_string(&sample_none).unwrap();
+        assert!(!line.contains("forget_fence"), "unexpected field in {line}");
+        assert_eq!(
+            serde_json::from_str::<SpeakersInput>(&line).unwrap(),
+            sample_none
+        );
+    }
+
+    #[test]
+    fn one_hour_meeting_wire_byte_reduction() {
+        struct CountingWriter(usize);
+        impl Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Measure one repeating 100 s period (20 × 5 s chunks per track = 40
+        // chunks, 1/36 of a 1-hour meeting) with real 80,000-sample frames so
+        // debug tests stay fast while verifying exact 1-hour byte totals.
+        const PERIOD_CHUNKS_PER_TRACK: usize = 20; // 100 s
+        const PERIODS_PER_HOUR: usize = 36; // 36 × 100 s = 3,600 s (720 chunks/track)
+        const CHUNK_SAMPLES: usize = LIVE_RATE as usize * 5; // 80,000 samples
+
+        let mut active_frame = LiveFrame {
+            track: Track::System,
+            start_sample: 0,
+            samples: (0..CHUNK_SAMPLES)
+                .map(|i| 0.3 * (i as f32 * 0.05).sin())
+                .collect(),
+        };
+        let mut silent_frame = LiveFrame {
+            track: Track::Mic,
+            start_sample: 0,
+            samples: vec![0.0_f32; CHUNK_SAMPLES],
+        };
+
+        // 1. Continuous 100% dual-track speech: exact 50.0% payload reduction.
+        let mut baseline_period = CountingWriter(0);
+        let mut compact_period = CountingWriter(0);
+        let mut wire_buf = Vec::new();
+        let mut stable_cap = 0usize;
+        let mut stable_ptr = std::ptr::null();
+        for chunk in 0..PERIOD_CHUNKS_PER_TRACK {
+            let start = (chunk * CHUNK_SAMPLES) as u64;
+            for track in Track::ALL {
+                active_frame.track = track;
+                active_frame.start_sample = start;
+                let frame = Frame::Audio(LiveFrame {
+                    track: active_frame.track,
+                    start_sample: active_frame.start_sample,
+                    samples: std::mem::take(&mut active_frame.samples),
+                });
+                write_frame(&mut baseline_period, &frame).unwrap();
+                write_frame_compact_into(&mut compact_period, &frame, &mut wire_buf).unwrap();
+                let Frame::Audio(returned) = frame else {
+                    unreachable!()
+                };
+                active_frame = returned;
+                if stable_cap == 0 {
+                    stable_cap = wire_buf.capacity();
+                    stable_ptr = wire_buf.as_ptr();
+                } else {
+                    assert_eq!(wire_buf.capacity(), stable_cap);
+                    assert_eq!(wire_buf.as_ptr(), stable_ptr);
+                }
+            }
+        }
+        let baseline_continuous_hr = baseline_period.0 * PERIODS_PER_HOUR;
+        let compact_continuous_hr = compact_period.0 * PERIODS_PER_HOUR;
+        assert_eq!(baseline_continuous_hr, 460_828_800);
+        assert_eq!(compact_continuous_hr, 230_428_800);
+        let continuous_reduction =
+            (baseline_continuous_hr - compact_continuous_hr) as f64 / baseline_continuous_hr as f64;
+        assert!(continuous_reduction >= 0.4999, "{continuous_reduction}");
+
+        // 2. Realistic 1-hour meeting: system active 80% (16/20 = 576/720),
+        // mic active 25% (5/20 = 180/720).
+        let mut baseline_realistic_period = CountingWriter(0);
+        let mut compact_realistic_period = CountingWriter(0);
+        for chunk in 0..PERIOD_CHUNKS_PER_TRACK {
+            let start = (chunk * CHUNK_SAMPLES) as u64;
+            let system_active = chunk % 5 != 0; // 4/5 = 80%
+            let mic_active = chunk % 4 == 0; // 1/4 = 25%
+            for (track, active) in [(Track::System, system_active), (Track::Mic, mic_active)] {
+                let src = if active {
+                    &mut active_frame
+                } else {
+                    &mut silent_frame
+                };
+                src.track = track;
+                src.start_sample = start;
+                let frame = Frame::Audio(LiveFrame {
+                    track: src.track,
+                    start_sample: src.start_sample,
+                    samples: std::mem::take(&mut src.samples),
+                });
+                write_frame(&mut baseline_realistic_period, &frame).unwrap();
+                write_frame_compact_into(&mut compact_realistic_period, &frame, &mut wire_buf)
+                    .unwrap();
+                let Frame::Audio(returned) = frame else {
+                    unreachable!()
+                };
+                *src = returned;
+                assert_eq!(wire_buf.capacity(), stable_cap);
+                assert_eq!(wire_buf.as_ptr(), stable_ptr);
+            }
+        }
+        let baseline_realistic_hr = baseline_realistic_period.0 * PERIODS_PER_HOUR;
+        let compact_realistic_hr = compact_realistic_period.0 * PERIODS_PER_HOUR;
+        assert_eq!(baseline_realistic_hr, 460_828_800);
+        assert_eq!(compact_realistic_hr, 120_988_800);
+        let realistic_reduction =
+            (baseline_realistic_hr - compact_realistic_hr) as f64 / baseline_realistic_hr as f64;
+        assert!(realistic_reduction > 0.737, "{realistic_reduction}");
     }
 }

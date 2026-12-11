@@ -32,6 +32,7 @@ pub use capture::{
 pub use jobs::{RecordJobInput, WorkerLine};
 pub use live::{
     Frame, LiveEvent, LiveFrame, LiveSegment, LiveSpeaker, Track, read_frame, write_frame,
+    write_frame_compact, write_frame_compact_into,
 };
 pub use protocol::{
     AgentBuild, AutoStopApp, AutoStopPending, AutoStopReason, AutoStopStatus, Call, CaptureAccess,

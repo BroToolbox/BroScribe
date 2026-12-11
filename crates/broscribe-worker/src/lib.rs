@@ -820,4 +820,156 @@ mod tests {
             .collect();
         assert_eq!(starts, [0.0, 1.0, 2.0]);
     }
+
+    #[test]
+    fn live_worker_consumes_compact_i16_and_silence_frames_identically_to_f32() {
+        /// Energy-threshold VAD so silence frames close speech regions and
+        /// never trigger false transcriptions.
+        struct EnergyVad;
+        impl Vad for EnergyVad {
+            fn segments(&mut self, samples: &[f32]) -> Result<Vec<SpeechSegment>> {
+                const WINDOW: usize = 1_600; // 100 ms
+                let mut regions = Vec::new();
+                let mut active_start: Option<usize> = None;
+                for (idx, chunk) in samples.chunks(WINDOW).enumerate() {
+                    let peak = chunk.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+                    let pos = idx * WINDOW;
+                    if peak > 0.05 {
+                        if active_start.is_none() {
+                            active_start = Some(pos);
+                        }
+                    } else if let Some(start) = active_start.take() {
+                        regions.push(SpeechSegment {
+                            start_s: start as f64 / f64::from(LIVE_RATE),
+                            end_s: pos as f64 / f64::from(LIVE_RATE),
+                        });
+                    }
+                }
+                if let Some(start) = active_start {
+                    regions.push(SpeechSegment {
+                        start_s: start as f64 / f64::from(LIVE_RATE),
+                        end_s: samples.len() as f64 / f64::from(LIVE_RATE),
+                    });
+                }
+                Ok(regions)
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingAsr(std::cell::RefCell<Vec<Vec<f32>>>);
+        impl Asr for RecordingAsr {
+            fn transcribe(&self, s: &[f32]) -> Result<AsrOutput> {
+                self.0.borrow_mut().push(s.to_vec());
+                Ok(AsrOutput {
+                    text: format!("utterance {}", self.0.borrow().len()),
+                    tokens: Vec::new(),
+                })
+            }
+            fn accepts_hotwords(&self) -> bool {
+                false
+            }
+        }
+
+        let speech: Vec<f32> = (0..16_000)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let silence = vec![0.0_f32; 16_000];
+        let frames = [
+            Frame::Language {
+                start_sample: 0,
+                language: "en".into(),
+            },
+            Frame::Audio(broscribe_ipc::LiveFrame {
+                track: Track::Mic,
+                start_sample: 0,
+                samples: speech.clone(),
+            }),
+            // Trailing silence closes the mic speech segment.
+            Frame::Audio(broscribe_ipc::LiveFrame {
+                track: Track::Mic,
+                start_sample: 16_000,
+                samples: silence.clone(),
+            }),
+            // Muted system track silence produces no speech.
+            Frame::Audio(broscribe_ipc::LiveFrame {
+                track: Track::System,
+                start_sample: 0,
+                samples: silence.clone(),
+            }),
+            Frame::Keepalive,
+            Frame::Audio(broscribe_ipc::LiveFrame {
+                track: Track::System,
+                start_sample: 16_000,
+                samples: speech,
+            }),
+            Frame::Audio(broscribe_ipc::LiveFrame {
+                track: Track::System,
+                start_sample: 32_000,
+                samples: silence,
+            }),
+        ];
+
+        let mut f32_wire = Vec::new();
+        let mut compact_wire = Vec::new();
+        let mut scratch = Vec::new();
+        for frame in &frames {
+            broscribe_ipc::write_frame(&mut f32_wire, frame).unwrap();
+            broscribe_ipc::write_frame_compact_into(&mut compact_wire, frame, &mut scratch)
+                .unwrap();
+        }
+        // 2 speech + 3 silence chunks: f32 is ~320 KB, compact is ~64 KB.
+        assert!(
+            compact_wire.len() * 4 < f32_wire.len(),
+            "compact {} vs f32 {}",
+            compact_wire.len(),
+            f32_wire.len()
+        );
+
+        let f32_asr = RecordingAsr::default();
+        let mut f32_out = Vec::new();
+        live(
+            &mut f32_wire.as_slice(),
+            &mut f32_out,
+            &mut EnergyVad,
+            &f32_asr,
+            "synthetic",
+        )
+        .unwrap();
+
+        let compact_asr = RecordingAsr::default();
+        let mut compact_out = Vec::new();
+        live(
+            &mut compact_wire.as_slice(),
+            &mut compact_out,
+            &mut EnergyVad,
+            &compact_asr,
+            "synthetic",
+        )
+        .unwrap();
+
+        let parse = |raw: Vec<u8>| -> Vec<LiveEvent> {
+            String::from_utf8(raw)
+                .unwrap()
+                .lines()
+                .map(|l| LiveEvent::parse(l).unwrap())
+                .collect()
+        };
+        let f32_events = parse(f32_out);
+        let compact_events = parse(compact_out);
+        assert_eq!(compact_events, f32_events);
+
+        let f32_calls = f32_asr.0.borrow();
+        let compact_calls = compact_asr.0.borrow();
+        assert_eq!(f32_calls.len(), 2);
+        assert_eq!(compact_calls.len(), 2);
+        for (a, b) in f32_calls.iter().zip(compact_calls.iter()) {
+            assert_eq!(a.len(), b.len());
+            let max_err = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_err <= 1.6e-5, "max ASR input diff {max_err}");
+        }
+    }
 }

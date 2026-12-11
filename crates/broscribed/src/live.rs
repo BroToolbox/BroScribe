@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use broscribe_ipc::live::{Frame, LIVE_RATE, LiveIdentitySettings, write_frame};
+use broscribe_ipc::live::{Frame, LIVE_RATE, LiveIdentitySettings, write_frame_compact_into};
 use broscribe_ipc::{Event, LiveEvent, LiveFrame, LiveSink, PreviewState, Track, WorkerProblem};
 use broscribe_platform_native::ipc::NonBlockingStdin;
 
@@ -573,6 +573,7 @@ fn send_frames(
     stopped: &AtomicBool,
 ) {
     let mut stdin = PipeWriter::new(stdin, queue, stopped);
+    let mut wire_buf = Vec::new();
     // Spans this worker has; sent before any later audio frame.
     let mut languages_sent = 0;
     loop {
@@ -582,7 +583,7 @@ fn send_frames(
                 start_sample,
                 language,
             };
-            if write_frame(&mut stdin, &frame).is_err() {
+            if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf).is_err() {
                 if let Popped::Frame(f, _) = &popped {
                     queue.note_lost(f);
                 }
@@ -596,7 +597,7 @@ fn send_frames(
                     bus.publish(g.event(session_id));
                 }
                 let frame = Frame::Audio(frame);
-                if write_frame(&mut stdin, &frame)
+                if write_frame_compact_into(&mut stdin, &frame, &mut wire_buf)
                     .and_then(|()| stdin.flush())
                     .is_err()
                 {
@@ -615,7 +616,7 @@ fn send_frames(
                 }
             }
             Popped::Timeout => {
-                if write_frame(&mut stdin, &Frame::Keepalive)
+                if write_frame_compact_into(&mut stdin, &Frame::Keepalive, &mut wire_buf)
                     .and_then(|()| stdin.flush())
                     .is_err()
                 {
@@ -952,19 +953,88 @@ mod tests {
             start_sample,
             language: language.into(),
         };
-        assert_eq!(
-            received("first"),
-            [
-                language(0, "en"),
-                language(320, "pt"),
-                Frame::Audio(frame(Track::Mic, 0, 160)),
-                Frame::Audio(frame(Track::Mic, 320, 160)),
-            ]
-        );
+        let first = received("first");
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0], language(0, "en"));
+        assert_eq!(first[1], language(320, "pt"));
+        for (got, expected_start) in [(&first[2], 0u64), (&first[3], 320u64)] {
+            match got {
+                Frame::Audio(f) => {
+                    assert_eq!(f.track, Track::Mic);
+                    assert_eq!(f.start_sample, expected_start);
+                    assert_eq!(f.samples.len(), 160);
+                    assert!(
+                        f.samples.iter().all(|&s| (s - 0.1).abs() <= 1.6e-5),
+                        "compact PCM sample drifted past 16-bit quantization tolerance"
+                    );
+                }
+                other => panic!("expected audio frame, got {other:?}"),
+            }
+        }
         // A restarted worker (the queue is drained) still gets both spans.
         assert_eq!(
             received("restarted"),
             [language(0, "en"), language(320, "pt")]
+        );
+    }
+
+    #[test]
+    fn record_live_sender_uses_compact_i16_and_silence_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue = LiveQueue::new(LIVE_RATE as usize * 10);
+        queue.push(LiveFrame {
+            track: Track::System,
+            start_sample: 0,
+            samples: vec![0.25; 1600],
+        });
+        queue.push(LiveFrame {
+            track: Track::Mic,
+            start_sample: 1600,
+            samples: vec![0.0; 1600],
+        });
+        queue.close();
+
+        let path = tmp.path().join("compact-wire");
+        let worker = TimingWorker::new().command(&["save-stdin", "0", path.to_str().unwrap()]);
+        let mut child = worker
+            .std_command(tmp.path(), &[])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = NonBlockingStdin::new(child.stdin.take().unwrap()).unwrap();
+        send_frames(
+            stdin,
+            "synthetic-live",
+            &queue,
+            &EventBus::new(8),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(child.wait().unwrap().success());
+
+        let bytes = std::fs::read(path).unwrap();
+        // 1600-sample i16 frame (20 + 3200 B) + 1600-sample silence frame (20 B).
+        assert_eq!(bytes.len(), (20 + 1600 * 2) + 20);
+        let mut r = bytes.as_slice();
+        let frames: Vec<_> =
+            std::iter::from_fn(|| broscribe_ipc::live::read_frame(&mut r).unwrap()).collect();
+        assert_eq!(frames.len(), 2);
+        match &frames[0] {
+            Frame::Audio(f) => {
+                assert_eq!(f.track, Track::System);
+                assert_eq!(f.start_sample, 0);
+                assert_eq!(f.samples.len(), 1600);
+                assert!(f.samples.iter().all(|&s| (s - 0.25).abs() <= 1.6e-5));
+            }
+            other => panic!("expected system audio frame, got {other:?}"),
+        }
+        assert_eq!(
+            frames[1],
+            Frame::Audio(LiveFrame {
+                track: Track::Mic,
+                start_sample: 1600,
+                samples: vec![0.0; 1600],
+            })
         );
     }
 
