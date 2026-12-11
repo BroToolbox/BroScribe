@@ -916,6 +916,11 @@ fn settings_preferred_languages_normalizes_falls_back_and_rejects_invalid() {
     assert_ne!(code, 0);
     assert_eq!(err_val["error"]["code"], "invalid_input");
 
+    let repeated_en = vec!["en"; broscribe_core::config::MAX_PREFERRED_LANGUAGES + 1].join(",");
+    let (code, err_val, _) = command(&deps, &["settings", "preferred-languages", &repeated_en]);
+    assert_ne!(code, 0);
+    assert_eq!(err_val["error"]["code"], "invalid_input");
+
     assert_eq!(
         broscribe_core::config::Config::load(&data)
             .unwrap()
@@ -962,6 +967,14 @@ fn setup_preferred_languages_completes_languages_step_and_feeds_voice_passage() 
     assert_eq!(cfg.default_language, None);
     assert_eq!(cfg.preferred_languages(), &["pt-PT", "en", "fr"]);
 
+    let (code, passage, err) = command(&deps, &["setup", "voice", "--show-passage"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(passage["lang"], "pt-PT");
+
+    assert_eq!(
+        command(&deps, &["settings", "default-language", "und"]).0,
+        0
+    );
     let (code, passage, err) = command(&deps, &["setup", "voice", "--show-passage"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(passage["lang"], "pt-PT");

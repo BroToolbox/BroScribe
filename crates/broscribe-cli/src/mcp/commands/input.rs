@@ -755,6 +755,8 @@ pub(super) struct DefaultLanguageInput {
     pub(super) language: String,
 }
 
+const _: () = assert!(broscribe_core::config::MAX_PREFERRED_LANGUAGES == 32);
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreferredLanguagesInput {

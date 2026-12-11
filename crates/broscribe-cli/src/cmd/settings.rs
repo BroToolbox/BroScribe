@@ -148,7 +148,10 @@ pub(super) fn run(ctx: &mut Ctx<'_>, action: SettingsCmd) -> Result<()> {
                     "preferred_languages": preferred,
                     "configured": configured,
                 }),
-                |out| writeln!(out, "Preferred languages: {}", preferred.join(", ")),
+                |out| {
+                    let suffix = if configured { "" } else { " (default)" };
+                    writeln!(out, "Preferred languages: {}{suffix}", preferred.join(", "))
+                },
             )
         }
         SettingsCmd::WordList => {

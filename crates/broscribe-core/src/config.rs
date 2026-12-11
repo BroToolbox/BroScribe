@@ -43,7 +43,7 @@ pub const CONFIRM_TARGET_CAPTURE_S: u64 = 15;
 pub const CONFIRM_MAX_CAPTURE_S: u64 = 25;
 /// Longest language tag in bytes (live language frames and preferred-language config).
 pub const MAX_LANGUAGE_BYTES: usize = 64;
-/// Maximum number of entries in `[preferred_languages]`.
+/// Maximum number of entries in `preferred_languages`.
 pub const MAX_PREFERRED_LANGUAGES: usize = 32;
 /// Default minimum talk time for unnamed voices in the main Review queue.
 pub const REVIEW_MIN_SPEECH_S: f64 = 3.0;
@@ -69,8 +69,12 @@ pub struct Config {
     pub library: Option<PathBuf>,
     /// BCP 47 tag used when an import names no language.
     pub default_language: Option<String>,
-    /// Ordered preferred languages for model scoring and pickers (design §4 / E2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Ordered preferred languages for model scoring and pickers (design §4).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_preferred_languages"
+    )]
     preferred_languages: Vec<String>,
     /// Show a consent reminder in the recording panel; no effect on recording policy.
     pub consent_reminder: bool,
@@ -928,31 +932,31 @@ pub fn valid_preferred_language_tag(tag: &str) -> bool {
 }
 
 /// Validates, normalizes, and deduplicates an ordered preferred-language list.
-pub fn validate_preferred_languages(
-    languages: impl IntoIterator<Item = String>,
-) -> Result<Vec<String>> {
+pub fn validate_preferred_languages<I, S>(languages: I) -> Result<Vec<String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut out: Vec<String> = Vec::new();
-    for raw in languages {
-        let Some(norm) = normalize_preferred_language_tag(&raw) else {
+    for (count, raw) in languages.into_iter().enumerate() {
+        if count >= MAX_PREFERRED_LANGUAGES {
+            return Err(Error::InvalidInput(format!(
+                "Choose at most {MAX_PREFERRED_LANGUAGES} languages."
+            )));
+        }
+        let raw = raw.as_ref();
+        let Some(norm) = normalize_preferred_language_tag(raw) else {
             return Err(Error::InvalidInput(format!(
                 "\"{}\" is not a language tag. Use language tags such as en or pt-BR.",
                 raw.trim()
             )));
         };
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&norm))
-        {
+        if !out.contains(&norm) {
             out.push(norm);
         }
     }
     if out.is_empty() {
         return Err(Error::InvalidInput("Choose at least one language.".into()));
-    }
-    if out.len() > MAX_PREFERRED_LANGUAGES {
-        return Err(Error::InvalidInput(format!(
-            "Choose at most {MAX_PREFERRED_LANGUAGES} languages."
-        )));
     }
     Ok(out)
 }
@@ -963,10 +967,7 @@ fn sanitize_preferred_languages(languages: Vec<String>) -> Vec<String> {
         let Some(norm) = normalize_preferred_language_tag(&raw) else {
             continue;
         };
-        if !out
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&norm))
-        {
+        if !out.contains(&norm) {
             out.push(norm);
             if out.len() >= MAX_PREFERRED_LANGUAGES {
                 break;
@@ -974,6 +975,39 @@ fn sanitize_preferred_languages(languages: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrIgnore {
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PreferredLanguagesField {
+    List(Vec<StringOrIgnore>),
+    Other(serde::de::IgnoredAny),
+}
+
+fn deserialize_preferred_languages<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items = match PreferredLanguagesField::deserialize(deserializer)? {
+        PreferredLanguagesField::List(items) => items
+            .into_iter()
+            .filter_map(|item| match item {
+                StringOrIgnore::Str(s) => Some(s),
+                StringOrIgnore::Other(_) => None,
+            })
+            .collect(),
+        PreferredLanguagesField::Other(_) => Vec::new(),
+    };
+    Ok(sanitize_preferred_languages(items))
 }
 
 /// Longest per-run or configured model name accepted.
@@ -1274,10 +1308,11 @@ impl Config {
     }
 
     /// Validates, normalizes, deduplicates, and stores `preferred_languages`.
-    pub fn set_preferred_languages(
-        &mut self,
-        languages: impl IntoIterator<Item = String>,
-    ) -> Result<()> {
+    pub fn set_preferred_languages<I, S>(&mut self, languages: I) -> Result<()>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         self.preferred_languages = validate_preferred_languages(languages)?;
         Ok(())
     }
@@ -1307,8 +1342,6 @@ impl Config {
             }
         }
         config.strip_named_naming_values();
-        config.preferred_languages =
-            sanitize_preferred_languages(std::mem::take(&mut config.preferred_languages));
         config.validate(&path)?;
         Ok(config)
     }
@@ -2488,9 +2521,13 @@ mod tests {
         assert!(!valid_preferred_language_tag("auto"));
         assert!(!valid_preferred_language_tag("und"));
         assert!(!valid_preferred_language_tag("UND-Latn"));
-        assert!(!valid_preferred_language_tag(
-            &"a".repeat(MAX_LANGUAGE_BYTES + 1)
-        ));
+        // Exercises MAX_LANGUAGE_BYTES (>64 bytes) on a valid BCP 47 shape, plus within-cap acceptance.
+        let valid_62 = format!("en{}", "-abcd".repeat(12));
+        assert_eq!(valid_62.len(), 62);
+        assert!(valid_preferred_language_tag(&valid_62));
+        let over_64 = format!("en{}", "-abcd".repeat(13));
+        assert_eq!(over_64.len(), 67);
+        assert!(!valid_preferred_language_tag(&over_64));
 
         // Validation deduplicates case-insensitively while preserving order and normalizing.
         let mut cfg = Config::default();
@@ -2503,7 +2540,7 @@ mod tests {
         cfg.default_language = Some("auto".into());
         assert_eq!(cfg.effective_preferred_languages(), vec!["en"]);
 
-        cfg.set_preferred_languages([" PT-br ".into(), "en".into(), "pt-BR".into(), "FR".into()])
+        cfg.set_preferred_languages([" PT-br ", "en", "pt-BR", "FR"])
             .unwrap();
         assert_eq!(cfg.preferred_languages(), &["pt-BR", "en", "fr"]);
         assert_eq!(
@@ -2519,9 +2556,7 @@ mod tests {
         );
         for bad in ["auto", "und", "und-Latn", "not a lang", ""] {
             assert_eq!(
-                cfg.set_preferred_languages([bad.to_owned()])
-                    .unwrap_err()
-                    .code(),
+                cfg.set_preferred_languages([bad]).unwrap_err().code(),
                 "invalid_input",
                 "{bad}"
             );
@@ -2535,8 +2570,21 @@ mod tests {
             cfg.set_preferred_languages(too_many).unwrap_err().code(),
             "invalid_input"
         );
+        assert_eq!(
+            cfg.set_preferred_languages(vec!["en"; MAX_PREFERRED_LANGUAGES + 1])
+                .unwrap_err()
+                .code(),
+            "invalid_input"
+        );
 
-        // Legacy TOML without preferred_languages still loads, and default omits the key.
+        // Default config omits preferred_languages on serialization.
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert!(
+            !default_toml.contains("preferred_languages"),
+            "{default_toml}"
+        );
+
+        // Legacy TOML without preferred_languages still loads.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             Config::path(dir.path()),
@@ -2576,5 +2624,38 @@ mod tests {
         assert_eq!(loaded.preferred_languages().len(), MAX_PREFERRED_LANGUAGES);
         assert_eq!(loaded.preferred_languages()[0], "pt-BR");
         assert!(!loaded.preferred_languages().iter().any(|t| t == "und"));
+
+        // Resilient load across wrong-type hand edits (scalar, mixed array, TOML table).
+        for (raw, expected) in [
+            (
+                "library = \"/tmp/kept-lib\"\n\
+                 default_language = \"es\"\n\
+                 preferred_languages = \"en\"\n",
+                &[][..],
+            ),
+            (
+                "library = \"/tmp/kept-lib\"\n\
+                 default_language = \"es\"\n\
+                 preferred_languages = [\"pt-br\", 42, true, { a = 1 }, \"EN\", \"und\"]\n",
+                &["pt-BR", "en"][..],
+            ),
+            (
+                "library = \"/tmp/kept-lib\"\n\
+                 default_language = \"es\"\n\
+                 [preferred_languages]\n\
+                 foo = \"bar\"\n",
+                &[][..],
+            ),
+        ] {
+            std::fs::write(Config::path(dir.path()), raw).unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            assert_eq!(
+                loaded.library.as_deref(),
+                Some(Path::new("/tmp/kept-lib")),
+                "{raw}"
+            );
+            assert_eq!(loaded.default_language.as_deref(), Some("es"), "{raw}");
+            assert_eq!(loaded.preferred_languages(), expected, "{raw}");
+        }
     }
 }

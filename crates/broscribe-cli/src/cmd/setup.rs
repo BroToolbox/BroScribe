@@ -82,13 +82,20 @@ fn ask(ctx: &mut Ctx<'_>, question: &str, default: Option<&str>) -> Result<Optio
 fn interview(ctx: &mut Ctx<'_>, a: &mut SetupArgs, config: &Config, lib: &Library) -> Result<()> {
     ctx.note("BroScribe setup. Press Enter to keep the value in brackets or skip a step.");
     if a.preferred_languages.is_none() && !a.auto_language && a.lang.is_none() {
-        let current = config.effective_preferred_languages().join(", ");
+        let current = (!config.preferred_languages().is_empty())
+            .then(|| config.preferred_languages().join(", "));
         if let Some(langs) = ask(
             ctx,
             "Your languages, in order of use (comma-separated, e.g. pt, en, fr)",
-            Some(current.as_str()),
+            current.as_deref(),
         )? {
-            a.preferred_languages = Some(langs.split(',').map(|s| s.trim().to_owned()).collect());
+            a.preferred_languages = Some(
+                langs
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            );
         }
     }
     let me = lib.self_person()?;
@@ -678,9 +685,11 @@ pub(super) fn recording_access(
 pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     // A refused name or invalid language list stops setup before the library or config changes.
     admit_me_name(a.name.as_deref())?;
-    if let Some(langs) = &a.preferred_languages {
-        validate_preferred_languages(langs.iter().cloned())?;
-    }
+    let mut preferred_languages = a
+        .preferred_languages
+        .as_deref()
+        .map(validate_preferred_languages)
+        .transpose()?;
     let data_dir = ctx.data_dir().to_path_buf();
     let mut config = ctx.config()?;
     let lib = if ctx.request_cancel.is_some() {
@@ -704,11 +713,11 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             .transpose()?,
     };
     let range = a.range.as_deref().map(parse_range).transpose()?;
-    let preferred_languages = a
-        .preferred_languages
-        .as_ref()
-        .map(|langs| validate_preferred_languages(langs.iter().cloned()))
-        .transpose()?;
+    if preferred_languages.is_none()
+        && let Some(langs) = a.preferred_languages.as_deref()
+    {
+        preferred_languages = Some(validate_preferred_languages(langs)?);
+    }
     // Profiles come from the built-in registry (design §8.3).
     let profile = a
         .profile
@@ -853,7 +862,7 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
         config = Config::update(&data_dir, |c| {
             // 1. Languages.
             if let Some(preferred) = &preferred_languages {
-                c.set_preferred_languages(preferred.iter().cloned())?;
+                c.set_preferred_languages(preferred)?;
                 mark(c, "languages");
             }
             if a.auto_language || lang.is_some() {

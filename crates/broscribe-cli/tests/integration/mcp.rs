@@ -4718,6 +4718,7 @@ fn mcp_preferred_languages_validates_strictly_and_separates_setup_completion() {
             json!({"languages": ["auto"]}),
             json!({"languages": ["bad tag"]}),
             json!({"languages": too_many}),
+            json!({"languages": vec!["en"; broscribe_core::config::MAX_PREFERRED_LANGUAGES + 1]}),
         ] {
             let reply = call(&client, "set_preferred_languages", bad.clone()).await;
             assert_eq!(reply.is_error, Some(true), "expected error for {bad}");
