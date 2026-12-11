@@ -14,7 +14,10 @@
 //! Agent CLIs, loopback HTTP, mirror pulls and local inference keep working.
 //! Certificate verification is never disabled.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use broscribe_core::{Error, Result};
 use broscribe_platform::{ProcessTreeControl, TlsTrust, TrustStore};
@@ -33,10 +36,36 @@ pub struct ExecutionContext {
     inner: Arc<Inner>,
 }
 
+const MAX_MODELS_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ModelsCacheKey {
+    pub(crate) provider_id: String,
+    pub(crate) origin: String,
+    pub(crate) path: String,
+    /// Ephemeral per-context keyed 128-bit SipHash fingerprint of the non-empty
+    /// Bearer API key (never the raw secret or an unkeyed hash).
+    pub(crate) credential_fingerprint: Option<[u64; 2]>,
+}
+
+#[derive(Default)]
+struct ModelsEtagCache {
+    entries: HashMap<ModelsCacheKey, (String, Vec<crate::llm::ListedModel>)>,
+    order: VecDeque<ModelsCacheKey>,
+}
+
 struct Inner {
     process: Arc<dyn ProcessTreeControl>,
     trust: Arc<dyn TrustStore>,
     http: OnceLock<Http>,
+    /// Ephemeral CSPRNG-seeded SipHash key pair used to partition in-process
+    /// cache entries by credential without storing raw keys or unkeyed hashes.
+    cache_hashers: [RandomState; 2],
+    /// In-process ETag cache for `GET /models`, keyed by `(provider_id, origin,
+    /// path, credential_fingerprint)` where `credential_fingerprint` is an
+    /// ephemeral per-context keyed 128-bit SipHash fingerprint of the non-empty
+    /// API key. Never stores raw API keys, auth headers, or unkeyed hashes.
+    models_etag_cache: Mutex<ModelsEtagCache>,
 }
 
 /// The trust choice, made once.
@@ -75,7 +104,65 @@ impl ExecutionContext {
                 process,
                 trust,
                 http: OnceLock::new(),
+                cache_hashers: [RandomState::new(), RandomState::new()],
+                models_etag_cache: Mutex::new(ModelsEtagCache::default()),
             }),
+        }
+    }
+
+    pub(crate) fn credential_fingerprint(&self, api_key: Option<&str>) -> Option<[u64; 2]> {
+        let bytes = api_key.filter(|k| !k.is_empty())?.as_bytes();
+        Some([
+            self.inner.cache_hashers[0].hash_one(bytes),
+            self.inner.cache_hashers[1].hash_one(bytes),
+        ])
+    }
+
+    pub(crate) fn cached_models(
+        &self,
+        key: &ModelsCacheKey,
+    ) -> Option<(String, Vec<crate::llm::ListedModel>)> {
+        self.inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn cache_models(
+        &self,
+        key: ModelsCacheKey,
+        etag: String,
+        models: Vec<crate::llm::ListedModel>,
+    ) {
+        let mut cache = self
+            .inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.entries.contains_key(&key) {
+            while cache.entries.len() >= MAX_MODELS_CACHE_ENTRIES {
+                if let Some(oldest) = cache.order.pop_front() {
+                    cache.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            cache.order.push_back(key.clone());
+        }
+        cache.entries.insert(key, (etag, models));
+    }
+
+    pub(crate) fn evict_cached_models(&self, key: &ModelsCacheKey) {
+        let mut cache = self
+            .inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.entries.remove(key).is_some() {
+            cache.order.retain(|k| k != key);
         }
     }
 
@@ -241,5 +328,27 @@ mod tests {
             );
             assert_eq!(trust.reads.load(Ordering::SeqCst), 1, "read once");
         }
+    }
+
+    #[test]
+    fn credential_fingerprint_is_keyed_per_context_and_ignores_empty_keys() {
+        let (_, ctx_a) = test_context();
+        let (_, ctx_b) = test_context();
+
+        assert_eq!(ctx_a.credential_fingerprint(None), None);
+        assert_eq!(ctx_a.credential_fingerprint(Some("")), None);
+
+        let fp_a1 = ctx_a.credential_fingerprint(Some("sk-synthetic-a"));
+        let fp_a1_clone = ctx_a.clone().credential_fingerprint(Some("sk-synthetic-a"));
+        let fp_a2 = ctx_a.credential_fingerprint(Some("sk-synthetic-b"));
+        let fp_b1 = ctx_b.credential_fingerprint(Some("sk-synthetic-a"));
+
+        assert!(fp_a1.is_some());
+        assert_eq!(fp_a1, fp_a1_clone, "clones share the same keying material");
+        assert_ne!(fp_a1, fp_a2, "distinct keys produce distinct fingerprints");
+        assert_ne!(
+            fp_a1, fp_b1,
+            "fresh contexts use independent CSPRNG-seeded hashers"
+        );
     }
 }

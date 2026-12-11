@@ -1155,6 +1155,7 @@ dependencies = [
 name = "broscribe-models"
 version = "0.4.0"
 dependencies = [
+ "base64 0.23.1",
  "broscribe-core",
  "broscribe-platform",
  "broscribe-platform-native",

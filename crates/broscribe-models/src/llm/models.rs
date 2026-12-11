@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::agent_cli::check_consent;
 use super::detect::{SearchPaths, probe_with_approval};
-use super::http::get_models;
+use super::http::{ModelsHttpReply, get_models, models_cache_key};
 use super::process::PromptApproval;
 use super::registry::{ModelListFormat, ProviderEntry};
 use crate::execution::ExecutionContext;
@@ -108,15 +108,84 @@ fn list_models_impl(
     let id = &entry.id;
     let parse_err = |why: String| Error::Schema(format!("{id}: model list: {why}"));
     if listing.format == ModelListFormat::OpenaiModels {
-        let text = get_models(
-            entry,
-            config,
-            api_key,
+        let started = std::time::Instant::now();
+        let cache_key = models_cache_key(entry, config, api_key.as_deref(), execution)?;
+        let cached = execution.cached_models(&cache_key);
+        let fetch = |if_none_match: Option<&str>, timeout: Duration| -> Result<ModelsHttpReply> {
+            match get_models(
+                entry,
+                config,
+                api_key.as_deref(),
+                if_none_match,
+                timeout,
+                execution,
+                &approval,
+            ) {
+                Ok(reply) => Ok(reply),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                        execution.evict_cached_models(&cache_key);
+                    }
+                    Err(err)
+                }
+            }
+        };
+        let store_body =
+            |text: String, etag: Option<String>, no_store: bool| -> Result<Vec<ListedModel>> {
+                let models = parse_openai_models(&text).map_err(parse_err)?;
+                match (no_store, etag) {
+                    (false, Some(etag)) => {
+                        execution.cache_models(cache_key.clone(), etag, models.clone())
+                    }
+                    _ => execution.evict_cached_models(&cache_key),
+                }
+                Ok(models)
+            };
+        let reply = fetch(
+            cached.as_ref().map(|(etag, _)| etag.as_str()),
             HTTP_LIST_TIMEOUT,
-            execution,
-            &approval,
         )?;
-        let models = parse_openai_models(&text).map_err(parse_err)?;
+        let models = match reply {
+            ModelsHttpReply::NotModified {
+                validator_matches: true,
+                no_store,
+            } => {
+                let (_, models) = cached.ok_or_else(|| {
+                    Error::Inference(format!("{id}: unexpected HTTP 304 without cached ETag"))
+                })?;
+                if no_store {
+                    execution.evict_cached_models(&cache_key);
+                }
+                models
+            }
+            ModelsHttpReply::NotModified {
+                validator_matches: false,
+                ..
+            } => {
+                // Ambiguous 304 validator: drop stale cache entry and fall back
+                // cleanly to an unconditional GET (still routed through approval).
+                execution.evict_cached_models(&cache_key);
+                let remaining = HTTP_LIST_TIMEOUT.saturating_sub(started.elapsed());
+                match fetch(None, remaining)? {
+                    ModelsHttpReply::Body {
+                        text,
+                        etag,
+                        no_store,
+                    } => store_body(text, etag, no_store)?,
+                    ModelsHttpReply::NotModified { .. } => {
+                        return Err(Error::Inference(format!(
+                            "{id}: unexpected HTTP 304 to unconditional request"
+                        )));
+                    }
+                }
+            }
+            ModelsHttpReply::Body {
+                text,
+                etag,
+                no_store,
+            } => store_body(text, etag, no_store)?,
+        };
         return Ok(ModelList {
             source: ModelSource::Api,
             models,
@@ -431,6 +500,333 @@ Options:
         )
         .unwrap_err();
         assert_eq!(err.code(), crate::TRUST_STORE_UNAVAILABLE, "{err}");
+    }
+
+    #[test]
+    fn openai_models_uses_etag_and_304_not_modified() {
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+
+        let many_models: Vec<serde_json::Value> = (0..120)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("synthetic-model-{i:03}"),
+                    "object": "model",
+                    "owned_by": "synthetic-vendor",
+                    "created": 1731542400 + i
+                })
+            })
+            .collect();
+        let body_v1 = serde_json::json!({"object": "list", "data": many_models}).to_string();
+        let body_v2 = r#"{"data":[{"id":"synthetic-model-new"}]}"#.to_owned();
+        let full_body_bytes = body_v1.len();
+
+        let (base, server) = crate::llm::http::tests::serve_sequence(vec![
+            (200, "ETag: \"models-v1\"\r\n".into(), body_v1.into_bytes()),
+            (304, "ETag: \"models-v1\"\r\n".into(), Vec::new()),
+            (401, String::new(), b"{}".to_vec()),
+            (200, "ETag: \"models-v2\"\r\n".into(), body_v2.into_bytes()),
+        ]);
+
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+        let (_, execution) = crate::execution::test_context();
+
+        let profile = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut cfg = consented();
+        cfg.base_url = Some(base);
+        config.providers.insert(entry.id.clone(), cfg.clone());
+        config.save(profile.path()).unwrap();
+        let outbound =
+            OutboundProvider::capture(profile.path(), &config, entry, Selection::Explicit, None)
+                .unwrap();
+
+        // 1. Initial fetch: 200 OK with ETag.
+        let list1 = list_models_scoped(
+            entry,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-synthetic".into()),
+            &execution,
+            &outbound,
+        )
+        .unwrap();
+        assert_eq!(list1.source, ModelSource::Api);
+        assert_eq!(list1.models.len(), 120);
+        assert!(full_body_bytes > 8_000);
+
+        // 2. Unchanged refresh: sends If-None-Match + Authorization, gets 304 (0 body bytes).
+        let list2 = list_models_scoped(
+            entry,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-synthetic".into()),
+            &execution,
+            &outbound,
+        )
+        .unwrap();
+        assert_eq!(list2, list1);
+
+        // 3. Live auth failure (401) for the cached key is never masked and evicts its ETag.
+        let err = list_models_scoped(
+            entry,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-synthetic".into()),
+            &execution,
+            &outbound,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HTTP 401"), "{err}");
+
+        // 4. Subsequent fetch sends no stale If-None-Match and updates cache on 200.
+        let list4 = list_models_scoped(
+            entry,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-synthetic".into()),
+            &execution,
+            &outbound,
+        )
+        .unwrap();
+        assert_eq!(ids(&list4.models), ["synthetic-model-new"]);
+
+        // 5. Consent revocation blocks even when cache is warm.
+        Config::update(profile.path(), |current| {
+            current.providers.get_mut(&entry.id).unwrap().enabled = false;
+            Ok(())
+        })
+        .unwrap();
+        let denied = list_models_scoped(
+            entry,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-synthetic".into()),
+            &execution,
+            &outbound,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code(), "consent_required");
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(!requests[0].to_ascii_lowercase().contains("if-none-match:"));
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"models-v1\""),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-synthetic")
+        );
+        assert!(
+            !requests[3].to_ascii_lowercase().contains("if-none-match:"),
+            "401 must have evicted cached ETag: {}",
+            requests[3]
+        );
+    }
+
+    #[test]
+    fn openai_models_cache_isolates_credentials_and_providers() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry_a = reg.get("openai-http").unwrap();
+        let mut entry_b = entry_a.clone();
+        entry_b.id = "openai-http-alt".into();
+
+        let (base, server) = crate::llm::http::tests::serve_sequence(vec![
+            (
+                200,
+                "ETag: \"acct-a-v1\"\r\n".into(),
+                br#"{"data":[{"id":"model-account-a"}]}"#.to_vec(),
+            ),
+            (
+                200,
+                "ETag: \"acct-b-v1\"\r\n".into(),
+                br#"{"data":[{"id":"model-account-b"}]}"#.to_vec(),
+            ),
+            (
+                200,
+                "ETag: \"prov-b-v1\"\r\n".into(),
+                br#"{"data":[{"id":"model-provider-b"}]}"#.to_vec(),
+            ),
+            (304, "ETag: \"acct-a-v1\"\r\n".into(), Vec::new()),
+            (304, "ETag: \"acct-b-v1\"\r\n".into(), Vec::new()),
+        ]);
+
+        let (_, execution) = crate::execution::test_context();
+        let mut cfg = consented();
+        cfg.base_url = Some(base);
+
+        // Account A populates cache under its credential fingerprint.
+        let a1 = list_models(
+            entry_a,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-account-a".into()),
+            &execution,
+        )
+        .unwrap();
+        assert_eq!(ids(&a1.models), ["model-account-a"]);
+
+        // Switching to Account B on the same origin/path MUST NOT reuse Account A's ETag/cache.
+        let b1 = list_models(
+            entry_a,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-account-b".into()),
+            &execution,
+        )
+        .unwrap();
+        assert_eq!(ids(&b1.models), ["model-account-b"]);
+
+        // A different provider ID sharing the same origin/path + key MUST NOT reuse entry_a's cache.
+        let pb = list_models(
+            &entry_b,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-account-a".into()),
+            &execution,
+        )
+        .unwrap();
+        assert_eq!(ids(&pb.models), ["model-provider-b"]);
+
+        // Each credential gets its own isolated 304 cache hit.
+        let a2 = list_models(
+            entry_a,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-account-a".into()),
+            &execution,
+        )
+        .unwrap();
+        assert_eq!(ids(&a2.models), ["model-account-a"]);
+        let b2 = list_models(
+            entry_a,
+            &cfg,
+            &SearchPaths::default(),
+            Some("sk-account-b".into()),
+            &execution,
+        )
+        .unwrap();
+        assert_eq!(ids(&b2.models), ["model-account-b"]);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(!requests[1].to_ascii_lowercase().contains("if-none-match:"));
+        assert!(!requests[2].to_ascii_lowercase().contains("if-none-match:"));
+        assert!(
+            requests[3]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"acct-a-v1\""),
+            "{}",
+            requests[3]
+        );
+        assert!(
+            requests[4]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"acct-b-v1\""),
+            "{}",
+            requests[4]
+        );
+    }
+
+    #[test]
+    fn openai_models_cache_honors_no_store_rejects_wildcard_and_refetches_mismatched_304() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let entry = reg.get("openai-http").unwrap();
+
+        // 1. Cache-Control: no-store prevents caching even with a valid ETag.
+        let (base, server) = crate::llm::http::tests::serve_sequence(vec![
+            (
+                200,
+                "ETag: \"v1\"\r\nCache-Control: private, NO-STORE, max-age=0\r\n".into(),
+                br#"{"data":[{"id":"m-1"}]}"#.to_vec(),
+            ),
+            (
+                200,
+                "ETag: \"v2\"\r\n".into(),
+                br#"{"data":[{"id":"m-2"}]}"#.to_vec(),
+            ),
+        ]);
+        let (_, execution) = crate::execution::test_context();
+        let mut cfg = consented();
+        cfg.base_url = Some(base);
+        let first = list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        assert_eq!(ids(&first.models), ["m-1"]);
+        let second = list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        assert_eq!(ids(&second.models), ["m-2"]);
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            !reqs[1].to_ascii_lowercase().contains("if-none-match:"),
+            "Cache-Control: no-store must not cache ETag: {}",
+            reqs[1]
+        );
+
+        // 2. Wildcard ETag `*` is rejected and never cached or sent in If-None-Match.
+        let (base, server) = crate::llm::http::tests::serve_sequence(vec![
+            (
+                200,
+                "ETag: *\r\n".into(),
+                br#"{"data":[{"id":"m-star"}]}"#.to_vec(),
+            ),
+            (
+                200,
+                "ETag: \"good-v1\"\r\n".into(),
+                br#"{"data":[{"id":"m-good"}]}"#.to_vec(),
+            ),
+        ]);
+        let (_, execution) = crate::execution::test_context();
+        cfg.base_url = Some(base);
+        list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            !reqs[1].to_ascii_lowercase().contains("if-none-match:"),
+            "ETag: * must be rejected: {}",
+            reqs[1]
+        );
+
+        // 3. Ambiguous 304 carrying a mismatched ETag evicts stale cache and falls back
+        //    cleanly to an unconditional GET.
+        let (base, server) = crate::llm::http::tests::serve_sequence(vec![
+            (
+                200,
+                "ETag: \"models-v1\"\r\n".into(),
+                br#"{"data":[{"id":"m-stale"}]}"#.to_vec(),
+            ),
+            (304, "ETag: \"models-v2\"\r\n".into(), Vec::new()),
+            (
+                200,
+                "ETag: \"models-v2\"\r\n".into(),
+                br#"{"data":[{"id":"m-fresh"}]}"#.to_vec(),
+            ),
+        ]);
+        let (_, execution) = crate::execution::test_context();
+        cfg.base_url = Some(base);
+        let initial = list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        assert_eq!(ids(&initial.models), ["m-stale"]);
+        let refreshed =
+            list_models(entry, &cfg, &SearchPaths::default(), None, &execution).unwrap();
+        assert_eq!(ids(&refreshed.models), ["m-fresh"]);
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"models-v1\"")
+        );
+        assert!(
+            !reqs[2].to_ascii_lowercase().contains("if-none-match:"),
+            "fallback GET after mismatched 304 must be unconditional: {}",
+            reqs[2]
+        );
     }
 
     #[test]

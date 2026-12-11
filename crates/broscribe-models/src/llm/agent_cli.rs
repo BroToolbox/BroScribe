@@ -328,17 +328,15 @@ struct CallFiles {
     output: PathBuf,
 }
 
+/// Prefix of the inference error returned when a CLI reply file exceeds [`MAX_STDOUT`].
+pub(super) const REPLY_FILE_TOO_LARGE: &str = "the reply file is larger than ";
+
 /// Reads the reply file, refusing one over the stdout cap rather than
 /// truncating it.
 fn read_capped(path: &Path) -> Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|e| Error::io_at(path, e))?;
-    let too_big = || {
-        Error::Inference(format!(
-            "the reply file is larger than {} MiB",
-            MAX_STDOUT >> 20
-        ))
-    };
+    let too_big = || Error::Inference(format!("{REPLY_FILE_TOO_LARGE}{} MiB", MAX_STDOUT >> 20));
     let len = file.metadata().map_err(|e| Error::io_at(path, e))?.len();
     if len > MAX_STDOUT as u64 {
         return Err(too_big());

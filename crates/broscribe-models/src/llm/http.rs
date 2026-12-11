@@ -3,6 +3,7 @@
 //! `SecretStore` (the caller reads it under [`api_key_secret`]) and is never
 //! logged.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use broscribe_core::config::{ProviderConfig, validate_model_name};
@@ -18,6 +19,9 @@ use super::registry::{ProviderEntry, ProviderRuntime};
 use super::{Completion, LlmProvider};
 use crate::outbound::{OutboundProvider, RequestScope, provider_dispatch};
 
+/// Maximum compressed and decompressed bytes accepted from an LLM HTTP reply.
+const MAX_REPLY_BYTES: u64 = 32 << 20;
+
 /// `SecretStore` key of a provider's API key (shared with remote text embeddings).
 pub fn api_key_secret(provider_id: &str) -> String {
     format!("provider/{provider_id}/api_key")
@@ -32,6 +36,12 @@ pub struct OpenAiHttpProvider {
     /// socket-I/O budgets; synchronous OS verification can outlive those timers.
     agent: ureq::Agent,
     outbound: Option<OutboundProvider>,
+    /// Set after the server rejects `response_format: json_schema` with 400/422
+    /// and falls back to `json_object`, so subsequent chunks/retries skip the
+    /// failed `json_schema` upload.
+    json_schema_unsupported: AtomicBool,
+    /// Maximum compressed and decompressed reply size in bytes.
+    reply_limit: u64,
 }
 
 impl std::fmt::Debug for OpenAiHttpProvider {
@@ -104,6 +114,8 @@ impl OpenAiHttpProvider {
             api_key: api_key.filter(|k| !k.is_empty()),
             agent,
             outbound: None,
+            json_schema_unsupported: AtomicBool::new(false),
+            reply_limit: MAX_REPLY_BYTES,
         })
     }
 
@@ -125,6 +137,7 @@ impl OpenAiHttpProvider {
             .post(&self.url)
             .config()
             .max_redirects(0)
+            .https_only(crate::http::is_https(&self.url))
             .timeout_global(Some(timeout))
             .build()
             .header("Content-Type", "application/json");
@@ -134,7 +147,7 @@ impl OpenAiHttpProvider {
         let sent = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
             Ok(req.send(body))
         })?;
-        read_reply(&self.id, sent)
+        read_reply_with_limit(&self.id, sent, self.reply_limit)
     }
 }
 
@@ -147,11 +160,13 @@ fn base_url<'c>(entry: &ProviderEntry, config: &'c ProviderConfig) -> Result<&'c
         .ok_or_else(|| Error::InvalidInput(format!("provider {} needs base_url", entry.id)))
 }
 
-/// The body of a 2xx reply (at most 32 MiB), or the status of another one.
-/// Transport errors name the provider only: ureq messages may carry the URL.
-fn read_reply(
+/// The body of a 2xx reply (bounding both compressed and decompressed bytes to
+/// `limit`), or the status of another one. Transport errors name the provider
+/// only: ureq messages may carry the URL.
+fn read_reply_with_limit(
     id: &str,
     sent: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
 ) -> Result<std::result::Result<String, u16>> {
     let mut resp =
         sent.map_err(|e| Error::Inference(format!("{id}: request failed ({})", error_kind(&e))))?;
@@ -159,54 +174,170 @@ fn read_reply(
     if !(200..300).contains(&status) {
         return Ok(Err(status));
     }
-    let text = resp
-        .body_mut()
-        .with_config()
-        .limit(32 << 20)
-        .read_to_string()
-        .map_err(|e| {
-            Error::Inference(format!(
-                "{id}: reading the reply failed ({})",
-                error_kind(&e)
-            ))
-        })?;
+    let text = crate::http::read_bounded_utf8(resp.body_mut(), limit).map_err(|e| {
+        Error::Inference(format!(
+            "{id}: reading the reply failed ({})",
+            error_kind(&e)
+        ))
+    })?;
     Ok(Ok(text))
 }
 
+/// Privacy-safe cache key `(provider_id, origin, path, credential_fingerprint)`
+/// for `GET {base_url}/models`, using the context's ephemeral keyed 128-bit
+/// SipHash fingerprint for any non-empty API key (never raw credentials or
+/// unkeyed hashes).
+pub(super) fn models_cache_key(
+    entry: &ProviderEntry,
+    config: &ProviderConfig,
+    api_key: Option<&str>,
+    execution: &ExecutionContext,
+) -> Result<crate::execution::ModelsCacheKey> {
+    let base = base_url(entry, config)?;
+    let addr = parse_provider_address(base)?;
+    let origin = normalized_origin(base)?;
+    let after_scheme = addr.trimmed.split_once("://").map_or("", |(_, rest)| rest);
+    let base_path = match after_scheme.find('/') {
+        Some(idx) => after_scheme[idx..].trim_end_matches('/'),
+        None => "",
+    };
+    let credential_fingerprint = execution.credential_fingerprint(api_key);
+    Ok(crate::execution::ModelsCacheKey {
+        provider_id: entry.id.clone(),
+        origin,
+        path: format!("{base_path}/models"),
+        credential_fingerprint,
+    })
+}
+
+/// Result of a live `GET {base_url}/models` call.
+pub(super) enum ModelsHttpReply {
+    Body {
+        text: String,
+        etag: Option<String>,
+        no_store: bool,
+    },
+    NotModified {
+        /// `true` when the `304` omitted `ETag` or echoed the exact cached
+        /// validator; `false` when it carried a mismatched or malformed `ETag`.
+        validator_matches: bool,
+        no_store: bool,
+    },
+}
+
+/// Parses a single RFC 9110 entity-tag (`"..."` or `W/"..."`), rejecting
+/// wildcards (`*`), whitespace/CTLs, internal `"`, and duplicate `ETag` headers.
+fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let mut iter = headers.get_all("etag").iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.len() > 512 {
+        return None;
+    }
+    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
+    if opaque.len() >= 2
+        && opaque.starts_with('"')
+        && opaque.ends_with('"')
+        && opaque[1..opaque.len() - 1]
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Whether any `Cache-Control` response header contains the `no-store`
+/// directive (or is non-UTF-8, failing closed against caching).
+fn has_cache_control_no_store(headers: &ureq::http::HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().any(|value| {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        raw.split(',').any(|directive| {
+            directive
+                .split('=')
+                .next()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("no-store"))
+        })
+    })
+}
+
 /// `GET {base_url}/models` of an OpenAI-compatible provider with its stored
-/// key: the reply text. The caller checked consent; nothing about meetings
-/// is sent.
+/// key. When `if_none_match` is given, sends `If-None-Match` so unchanged
+/// listings answer `304 Not Modified` without re-sending the JSON body.
+/// Always goes through `approval.handoff` and live server authentication.
 pub(super) fn get_models(
     entry: &ProviderEntry,
     config: &ProviderConfig,
-    api_key: Option<String>,
+    api_key: Option<&str>,
+    if_none_match: Option<&str>,
     timeout: Duration,
     execution: &ExecutionContext,
     approval: &super::process::PromptApproval<'_>,
-) -> Result<String> {
+) -> Result<ModelsHttpReply> {
     let url = endpoint_url(base_url(entry, config)?, "models")?;
     let mut req = execution
         .http_agent(&url)?
         .get(&url)
         .config()
         .max_redirects(0)
+        .https_only(crate::http::is_https(&url))
         .timeout_global(Some(timeout))
         .build();
     if let Some(key) = api_key.filter(|k| !k.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
-    match read_reply(&entry.id, approval.handoff(|| Ok(req.call()))?)? {
-        Ok(text) => Ok(text),
-        Err(status) => Err(Error::Inference(format!("{}: HTTP {status}", entry.id))),
+    if let Some(etag) = if_none_match {
+        req = req.header("If-None-Match", etag);
     }
+    let sent = approval.handoff(|| Ok(req.call()))?;
+    let mut resp = sent.map_err(|e| {
+        Error::Inference(format!("{}: request failed ({})", entry.id, error_kind(&e)))
+    })?;
+    let status = resp.status().as_u16();
+    let etag_present = resp.headers().contains_key("etag");
+    let etag = header_etag(resp.headers());
+    let no_store = has_cache_control_no_store(resp.headers());
+    if status == 304
+        && let Some(sent_etag) = if_none_match
+    {
+        let validator_matches = !etag_present || etag.as_deref() == Some(sent_etag);
+        return Ok(ModelsHttpReply::NotModified {
+            validator_matches,
+            no_store,
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Err(Error::Inference(format!("{}: HTTP {status}", entry.id)));
+    }
+    let text = crate::http::read_bounded_utf8(resp.body_mut(), MAX_REPLY_BYTES).map_err(|e| {
+        Error::Inference(format!(
+            "{}: reading the reply failed ({})",
+            entry.id,
+            error_kind(&e)
+        ))
+    })?;
+    Ok(ModelsHttpReply::Body {
+        text,
+        etag,
+        no_store,
+    })
 }
+
+/// Substring of the inference error returned when an HTTP reply exceeds the byte cap.
+pub(super) const REPLY_TOO_LARGE: &str = "reply too large";
 
 fn error_kind(e: &ureq::Error) -> &'static str {
     match e {
         ureq::Error::Timeout(_) => "timed out",
         ureq::Error::Io(_) => "connection error",
         ureq::Error::HostNotFound => "host not found",
-        ureq::Error::BodyExceedsLimit(_) => "reply too large",
+        ureq::Error::BodyExceedsLimit(_) => REPLY_TOO_LARGE,
         _ => "HTTP error",
     }
 }
@@ -291,21 +422,27 @@ impl OpenAiHttpProvider {
         scope: Option<&RequestScope<'_>>,
     ) -> Result<Completion> {
         let started = std::time::Instant::now();
+        let use_structured = !self.json_schema_unsupported.load(Ordering::Relaxed);
+        let mut used_fallback = false;
         let text = match self.post(
-            &request_body(&self.model, prompt, schema, true),
+            &request_body(&self.model, prompt, schema, use_structured),
             timeout,
             scope,
         )? {
             Ok(text) => text,
             // Servers without structured outputs reject `json_schema`.
-            Err(400 | 422) => {
+            // Re-run `provider_dispatch` inside `self.post` before retrying.
+            Err(400 | 422) if use_structured => {
                 let left = timeout.saturating_sub(started.elapsed());
                 match self.post(
                     &request_body(&self.model, prompt, schema, false),
                     left,
                     scope,
                 )? {
-                    Ok(text) => text,
+                    Ok(text) => {
+                        used_fallback = true;
+                        text
+                    }
                     Err(status) => {
                         return Err(Error::Inference(format!("{}: HTTP {status}", self.id)));
                     }
@@ -316,6 +453,9 @@ impl OpenAiHttpProvider {
         let reply = reply_content(&self.id, &text)?;
         check_schema(&reply.value, schema)
             .map_err(|e| Error::Schema(format!("{}: {e}", self.id)))?;
+        if used_fallback {
+            self.json_schema_unsupported.store(true, Ordering::Relaxed);
+        }
         Ok(reply)
     }
 }
@@ -692,5 +832,225 @@ pub(crate) mod tests {
             let out = reply_content("t", &body(bad.clone())).unwrap();
             assert_eq!(out.reported_model, None, "{bad}");
         }
+    }
+
+    /// Multi-request loopback server recording every raw HTTP request (headers + body).
+    pub(crate) fn serve_sequence(
+        responses: Vec<(u16, String, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, extra_headers, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut req_body = vec![0u8; len];
+                reader.read_exact(&mut req_body).unwrap();
+                seen.push(head + &String::from_utf8(req_body).unwrap());
+                let reply_head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(reply_head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    #[test]
+    fn json_schema_rejection_is_cached_across_subsequent_calls() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}});
+        let ok_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"summary":"ok"}"#}}]
+        })
+        .to_string()
+        .into_bytes();
+
+        for reject_status in [400u16, 422u16] {
+            let (base, server) = serve_sequence(vec![
+                // Call 1: json_schema rejected -> fallback json_object succeeds
+                (reject_status, String::new(), b"{}".to_vec()),
+                (200, String::new(), ok_reply.clone()),
+                // Call 2 & Call 3 (e.g. map chunk 2 + reduce): must skip json_schema
+                (200, String::new(), ok_reply.clone()),
+                (200, String::new(), ok_reply.clone()),
+            ]);
+            let cfg = ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+            };
+            let p =
+                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                    .unwrap();
+            for chunk in 0..3 {
+                let out = p
+                    .complete_json(
+                        &format!("synthetic chunk {chunk}"),
+                        &schema,
+                        Duration::from_secs(10),
+                    )
+                    .unwrap();
+                assert_eq!(out.value, json!({"summary": "ok"}));
+            }
+            let requests = server.join().unwrap();
+            assert_eq!(
+                requests.len(),
+                4,
+                "status {reject_status}: 2 + 1 + 1 requests"
+            );
+            assert!(requests[0].contains("\"json_schema\""));
+            assert!(requests[1].contains("\"json_object\""));
+            assert!(requests[2].contains("\"json_object\""));
+            assert!(!requests[2].contains("\"json_schema\""));
+            assert!(requests[3].contains("\"json_object\""));
+            assert!(!requests[3].contains("\"json_schema\""));
+        }
+    }
+
+    #[test]
+    fn json_schema_fallback_failure_does_not_poison_cache() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let schema = json!({"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}});
+        let ok_reply = json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"summary":"ok"}"#}}]
+        })
+        .to_string()
+        .into_bytes();
+
+        for (first_status, fallback_status) in [(400u16, 503u16), (422u16, 429u16)] {
+            let (base, server) = serve_sequence(vec![
+                // Call 1: json_schema gets 400/422, fallback gets transient 503/429.
+                (first_status, String::new(), b"{}".to_vec()),
+                (fallback_status, String::new(), b"{}".to_vec()),
+                // Call 2: must STILL try json_schema because fallback never succeeded.
+                (200, String::new(), ok_reply.clone()),
+            ]);
+            let cfg = ProviderConfig {
+                enabled: true,
+                consented_at: Some(broscribe_core::schema::now()),
+                model: Some("local-model".into()),
+                base_url: Some(base),
+            };
+            let p =
+                OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                    .unwrap();
+            let err = p
+                .complete_json("synthetic call 1", &schema, Duration::from_secs(10))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("HTTP {fallback_status}")),
+                "{err}"
+            );
+
+            let out = p
+                .complete_json("synthetic call 2", &schema, Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(out.value, json!({"summary": "ok"}));
+
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].contains("\"json_schema\""));
+            assert!(requests[1].contains("\"json_object\""));
+            assert!(
+                requests[2].contains("\"json_schema\""),
+                "transient fallback failure ({first_status}->{fallback_status}) poisoned cache"
+            );
+        }
+
+        // A 200 fallback reply that fails parsing/schema validation also must not poison cache.
+        let (base, server) = serve_sequence(vec![
+            (400, String::new(), b"{}".to_vec()),
+            (200, String::new(), b"not-json".to_vec()),
+            (200, String::new(), ok_reply),
+        ]);
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("local-model".into()),
+            base_url: Some(base),
+        };
+        let p = OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+            .unwrap();
+        let err = p
+            .complete_json("synthetic call 1", &schema, Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(err.code(), "schema", "{err}");
+        let out = p
+            .complete_json("synthetic call 2", &schema, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(out.value, json!({"summary": "ok"}));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("\"json_schema\""));
+        assert!(requests[1].contains("\"json_object\""));
+        assert!(
+            requests[2].contains("\"json_schema\""),
+            "malformed 200 fallback reply poisoned cache"
+        );
+    }
+
+    #[test]
+    fn decompressed_reply_exceeding_limit_reports_reply_too_large() {
+        let reg = ProviderRegistry::builtin().unwrap();
+        let bomb = crate::http::test_gzip::gzip_repeated_ascii(b' ', 65_536);
+        assert!(bomb.len() < 1024);
+        let (base, server) = serve_sequence(vec![(200, "Content-Encoding: gzip\r\n".into(), bomb)]);
+        let cfg = ProviderConfig {
+            enabled: true,
+            consented_at: Some(broscribe_core::schema::now()),
+            model: Some("local-model".into()),
+            base_url: Some(base),
+        };
+        let mut p =
+            OpenAiHttpProvider::new(reg.get("openai-http").unwrap(), &cfg, None, None, &ctx())
+                .unwrap();
+        p.reply_limit = 4096;
+        let err = p
+            .complete_json("synthetic prompt", &json!({}), Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(err.to_string().contains("reply too large"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn header_etag_enforces_rfc9110_syntax() {
+        for (raw, want) in [
+            ("\"models-v1\"", Some("\"models-v1\"")),
+            ("W/\"models-v1\"", Some("W/\"models-v1\"")),
+            ("*", None),
+            ("W/*", None),
+            ("w/\"models-v1\"", None),
+            ("\"has space\"", None),
+            ("\"inner\"quote\"", None),
+            ("unquoted", None),
+        ] {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("etag", raw.parse().unwrap());
+            assert_eq!(header_etag(&headers).as_deref(), want, "etag={raw}");
+        }
+        let mut dup = ureq::http::HeaderMap::new();
+        dup.append("etag", "\"v1\"".parse().unwrap());
+        dup.append("etag", "\"v2\"".parse().unwrap());
+        assert_eq!(header_etag(&dup), None);
     }
 }

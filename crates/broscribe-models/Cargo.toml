@@ -13,6 +13,7 @@ publish.workspace = true
 metal = ["whisper-rs/metal"]
 
 [dependencies]
+base64.workspace = true
 broscribe-core.workspace = true
 broscribe-platform.workspace = true
 bzip2.workspace = true
