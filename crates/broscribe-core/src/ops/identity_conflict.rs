@@ -10,7 +10,7 @@ use super::{
 };
 use crate::schema::{Voiceprint, VoiceprintKind};
 use crate::{
-    Library, PersonId, Result, SpeakerId,
+    PersonId, SpeakerId,
     render::{PeopleLookup, voice_label},
     schema::{Meeting, Person, ReviewNote, ReviewSource, Speaker},
 };
@@ -328,30 +328,4 @@ impl UserSpeakerEvidence {
         }
         true
     }
-}
-
-pub fn refresh_identity_conflict_notes(lib: &Library, meeting: &mut Meeting) -> Result<()> {
-    refresh_identity_conflict_notes_with_people(lib, meeting, &[])
-}
-
-/// Include people planned by caption replay when refreshing notes before
-/// their profiles are saved.
-pub fn refresh_identity_conflict_notes_with_people(
-    lib: &Library,
-    meeting: &mut Meeting,
-    people: &[Person],
-) -> Result<()> {
-    let notes = {
-        let mut conflicts = identity_conflicts(meeting).peekable();
-        if conflicts.peek().is_some() {
-            let people = PeopleLookup::new(people.iter().cloned().chain(lib.list_people()?));
-            conflicts
-                .map(|(speaker, conflict)| conflict.message_with_people(speaker, &people))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        }
-    };
-    meeting.set_review_notes(ReviewSource::SpeakerIdentity, notes);
-    Ok(())
 }

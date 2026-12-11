@@ -458,7 +458,6 @@ pub(crate) fn finish_meeting(
     }
     let conflicted = ops::guard_automatic_names(&mut meeting);
     ops::merge_changes(&mut out.changes, conflicted);
-    ops::refresh_identity_conflict_notes(&lib, &mut meeting)?;
     meeting.processing.status = ProcessingStatus::Done;
     meeting.processing.error = None;
     meeting.updated_at = broscribe_core::schema::now();

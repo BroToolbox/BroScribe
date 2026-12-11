@@ -345,7 +345,6 @@ fn set_dismissed(
         }
     }
     if changed {
-        super::refresh_identity_conflict_notes(tx.library(), &mut meeting)?;
         save_and_index(tx, index, &mut meeting)?;
     }
     Ok(DismissOutcome {

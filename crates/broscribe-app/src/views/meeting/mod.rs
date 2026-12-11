@@ -9725,9 +9725,20 @@ mod tests {
             meeting.speaker(sid(3)).unwrap().review_dismissed_at,
             Some(earlier)
         );
-        assert!(meeting.review_notes.iter().any(|note| {
-            note.source == ReviewSource::SpeakerIdentity && note.text.starts_with("Review Voice 1")
-        }));
+        assert!(
+            meeting
+                .review_notes
+                .iter()
+                .all(|note| !note.text.starts_with("Review Voice 1"))
+        );
+        let people = broscribe_core::render::PeopleLookup::new(lib.list_people().unwrap());
+        assert!(
+            broscribe_core::ops::visible_review_notes(&meeting, &people).any(|(pos, note)| {
+                pos.is_none()
+                    && note.source == ReviewSource::SpeakerIdentity
+                    && note.text.starts_with("Review Voice 1")
+            })
+        );
     }
 
     #[gpui::test]

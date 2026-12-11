@@ -333,7 +333,7 @@ fn plan_meeting(
     thresholds: Option<&Thresholds>,
     live: &broscribe_core::config::LiveConfig,
     activity_mode: UiSpeakerNaming,
-    mut caption_people: Option<&mut Vec<Person>>,
+    caption_people: Option<&mut Vec<Person>>,
     kept_captions: &mut Option<PathBuf>,
 ) -> Result<Option<Planned>> {
     let mut meeting = base.clone();
@@ -343,7 +343,7 @@ fn plan_meeting(
     let mut captions = CaptionWrites::default();
     if broscribe_core::cleanup::present_or_unknown(&dir.join("captions.jsonl")) {
         let mut stored;
-        let known = if let Some(people) = caption_people.as_deref_mut() {
+        let known = if let Some(people) = caption_people {
             people
         } else {
             stored = lib.list_people()?;
@@ -367,10 +367,6 @@ fn plan_meeting(
     }
     ops::guard_automatic_names(&mut meeting);
     ops::reconcile_live_speakers(lib, &mut meeting, live)?;
-    let planned_people = caption_people
-        .as_deref()
-        .map_or(captions.created.as_slice(), Vec::as_slice);
-    ops::refresh_identity_conflict_notes_with_people(lib, &mut meeting, planned_people)?;
     // Do not rewrite pre-upgrade meetings solely to backfill `auto_source`
     // when a speaker kept the exact same assignment and person.
     for speaker in &mut meeting.speakers {

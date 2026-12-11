@@ -72,8 +72,10 @@ fn identity_conflict_group_hides_member_note_and_restores_its_state() {
     let (_tmp, lib) = setup(people(), vec![m]);
     let group = merge(&lib, 1, &[2]).unwrap().group;
     let read = || lib.load_meeting(&mid(MA)).unwrap();
+    let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
     assert_eq!(group.kept, sid(1));
     assert!(read().review_notes.is_empty());
+    assert!(visible_review_notes(&read(), &lookup).next().is_none());
     assert_eq!(read().speaker(sid(2)).unwrap(), &member);
     let rows = review_queue(&lib, None).unwrap();
     assert_eq!(rows.len(), 1);
@@ -81,9 +83,12 @@ fn identity_conflict_group_hides_member_note_and_restores_its_state() {
     assert!(rows[0].identity_conflict.is_none());
 
     unmerge(&lib, &group.id).unwrap();
-    assert_eq!(read().speaker(sid(2)).unwrap(), &member);
-    assert_eq!(read().review_notes.len(), 1);
-    assert!(read().review_notes[0].text.contains("Voice 2"));
+    let unmerged = read();
+    assert_eq!(unmerged.speaker(sid(2)).unwrap(), &member);
+    assert!(unmerged.review_notes.is_empty());
+    let notes: Vec<_> = visible_review_notes(&unmerged, &lookup).collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].1.text.contains("Voice 2"));
 }
 
 #[test]
@@ -105,7 +110,9 @@ fn identity_conflict_ungroup_rechecks_a_members_automatic_name() {
     let conflict = member.identity_conflict.as_ref().unwrap();
     assert_eq!(conflict.candidate, Some(pid(ANA)));
     assert_eq!(conflict.lines[0].person_id, pid(BIA));
-    assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 2")));
+    assert!(m.review_notes.is_empty());
+    let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(visible_review_notes(&m, &lookup).any(|(_, n)| n.text.contains("Voice 2")));
 }
 
 #[test]
@@ -134,6 +141,8 @@ fn identity_conflict_ungroup_clears_a_members_settled_conflict() {
     assert_eq!(member.assignment, Assignment::None);
     assert!(member.identity_conflict.is_none());
     assert!(m.review_notes.is_empty());
+    let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(visible_review_notes(&m, &lookup).next().is_none());
 }
 
 #[test]
@@ -166,7 +175,9 @@ fn identity_conflict_grouping_checks_the_members_lines() {
         let conflict = kept.identity_conflict.as_ref().unwrap();
         assert_eq!(conflict.candidate, Some(pid(ANA)));
         assert_eq!(conflict.lines[0].person_id, pid(BIA));
-        assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 1")));
+        assert!(m.review_notes.is_empty());
+        let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+        assert!(visible_review_notes(&m, &lookup).any(|(_, n)| n.text.contains("Voice 1")));
     }
 }
 
@@ -203,7 +214,9 @@ fn check_separated_members_conflict(rejecting: bool) {
     let conflict = member.identity_conflict.as_ref().unwrap();
     assert_eq!(conflict.candidate, Some(pid(ANA)));
     assert_eq!(conflict.lines[0].person_id, pid(BIA));
-    assert!(m.review_notes.iter().any(|n| n.text.contains("Voice 2")));
+    assert!(m.review_notes.is_empty());
+    let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(visible_review_notes(&m, &lookup).any(|(_, n)| n.text.contains("Voice 2")));
 }
 
 #[test]
@@ -237,6 +250,8 @@ fn identity_conflict_group_naming_leaves_no_note_for_hidden_members() {
     assert!(is_grouped_member(&named, sid(2)));
     assert!(named.speaker(sid(2)).unwrap().identity_conflict.is_some());
     assert!(named.review_notes.is_empty());
+    let lookup = crate::render::PeopleLookup::new(lib.list_people().unwrap());
+    assert!(visible_review_notes(&named, &lookup).next().is_none());
 }
 
 fn auto_thresholds() -> Thresholds {

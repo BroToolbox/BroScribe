@@ -991,7 +991,6 @@ impl ReviewEdit {
             }
             let change = &self.meetings[&meeting.id];
             if change.affects_identity() {
-                refresh_identity_conflict_notes(&lib, &mut meeting)?;
                 meeting.set_generated_stale();
             }
             if change.lines.is_some() && self.merge.is_none() {

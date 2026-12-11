@@ -934,13 +934,19 @@ pub fn auto_group_meeting(
         Err(e) => return Err(e),
     };
     out.speakers_before = count_shown(&meeting);
-    let before = (meeting.speaker_groups.clone(), meeting.review_notes.clone());
+    let before = (
+        meeting.speaker_groups.clone(),
+        meeting.speakers.clone(),
+        meeting.review_notes.clone(),
+    );
     let proven = caption_proven(&lib, &meeting)?;
     let change = apply_auto_groups(&mut meeting, model, thresholds, &proven)?;
     out.groups_added = change.groups_added;
     out.speakers_after = count_shown(&meeting);
     let renamed = resolve_kept_against_members(&lib, &mut meeting, model, thresholds)?;
-    if (meeting.speaker_groups.clone(), meeting.review_notes.clone()) != before
+    if meeting.speaker_groups != before.0
+        || meeting.speakers != before.1
+        || meeting.review_notes != before.2
         || !renamed.is_empty()
     {
         super::live_speaker::line_evidence_changed(tx, &mut meeting)?;
