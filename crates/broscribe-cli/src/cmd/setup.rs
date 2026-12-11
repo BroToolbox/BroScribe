@@ -828,7 +828,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
     };
     let reembed_with = match &target {
         Some(next) => {
-            super::models::speaker_switch_embedder(ctx, next, &config.profile.speaker_embedding)?
+            let raw_speaker = ctx.raw_config()?.profile.speaker_embedding;
+            super::models::speaker_switch_embedder(ctx, next, &raw_speaker)?
         }
         None => None,
     };
@@ -846,7 +847,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
                 c.setup.completed_steps.retain(|step| step != "models");
                 if let Some(registry) = &registry {
                     let store = ModelStore::new(&data_dir);
-                    if profile_models(registry, &c.profile)?
+                    let effective_profile = c.effective_profile(&data_dir);
+                    if profile_models(registry, &effective_profile)?
                         .iter()
                         .all(|(entry, _)| {
                             matches!(store.doctor(entry, false), Ok(Health::Installed))
@@ -863,7 +865,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             }
             Ok(())
         })?
-        .0;
+        .0
+        .into_effective(&data_dir);
     }
     if a.auto_language || lang.is_some() {
         report.insert("language".into(), json!(lang));
@@ -888,7 +891,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             mark(c, "models");
             Ok(())
         })?
-        .0;
+        .0
+        .into_effective(&data_dir);
         report.insert("models".into(), json!(pulled));
     }
 
@@ -901,7 +905,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             mark(c, "me");
             Ok(())
         })?
-        .0;
+        .0
+        .into_effective(&data_dir);
         report.insert(
             "me".into(),
             json!({ "person_id": me.id, "name": me.name, "emails": me.emails, "created": created }),
@@ -915,7 +920,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             mark(c, "people");
             Ok(())
         })?
-        .0;
+        .0
+        .into_effective(&data_dir);
         report.insert(
             "people".into(),
             json!({ "contacts": contacts.len(), "created": created, "updated": updated }),
@@ -928,7 +934,8 @@ pub(super) fn setup(ctx: &mut Ctx<'_>, mut a: SetupArgs) -> Result<()> {
             mark(c, "voice");
             Ok(())
         })?
-        .0;
+        .0
+        .into_effective(&data_dir);
         report.insert("enrollment".into(), enrolled);
     }
 

@@ -211,6 +211,10 @@ where
         self.get()?.load_vad(model_id)
     }
 
+    fn load_asr(&self, model_id: &str) -> Result<Box<dyn broscribe_models::Asr + Send>> {
+        self.get()?.load_asr(model_id)
+    }
+
     fn load_embedder(&self, model_id: &str) -> Result<Box<dyn SpeakerEmbedder + Send>> {
         self.get()?.load_embedder(model_id)
     }
@@ -592,7 +596,15 @@ impl Ctx<'_> {
         &self.paths.data_dir
     }
 
+    /// Effective configuration with any retired built-in model IDs migrated in
+    /// memory (respecting user `models.toml` overrides).
     pub fn config(&self) -> Result<Config> {
+        Config::load_effective(self.data_dir()).map(|(config, _)| config)
+    }
+
+    /// Raw on-disk configuration before in-memory model migrations (used by
+    /// commands that report or persist retired-model transitions).
+    pub fn raw_config(&self) -> Result<Config> {
         Config::load(self.data_dir())
     }
 

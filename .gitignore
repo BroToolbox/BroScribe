@@ -31,6 +31,8 @@ __pycache__/
 *.tar.bz2
 # synthetic or openly licensed test fixtures are allowed
 !**/tests/fixtures/**
+# public-domain bundled 5 s sample clip for `setup try --model-example --asr-only` (17 U.S.C. §105)
+!/crates/broscribe-models/assets/jfk-5s.wav
 # private notes and secrets must never be committed, fixtures included
 *.private.*
 .env*

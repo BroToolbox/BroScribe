@@ -5800,7 +5800,7 @@ mod model_switch_tests {
     /// current model, which `reembed` gave its centroids.
     #[test]
     fn resume_after_a_model_switch_resolves_with_the_current_model() {
-        const SMALL: &str = "nemo-titanet-small";
+        const SMALL: &str = "wespeaker-resnet34-lm";
         let mut fx = Fixture::new();
         let path = fx.wav("switched.wav", &[(Some(0), 4.0), (Some(1), 4.0)]);
         crate::batch::FAIL_AT.set(Some(crate::batch::FailPoint::ImportAfterSave));

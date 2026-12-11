@@ -159,9 +159,11 @@ impl NormalStartup {
             located,
         } = self;
         let normal = (|| {
-            let config = Config::load(&paths.data_dir).map_err(|_| {
-                StartupFailure::new(StartupStage::Config, Some(Config::path(&paths.data_dir)))
-            })?;
+            let config = Config::load_effective(&paths.data_dir)
+                .map(|(config, _)| config)
+                .map_err(|_| {
+                    StartupFailure::new(StartupStage::Config, Some(Config::path(&paths.data_dir)))
+                })?;
             let library_dir = std::path::absolute(
                 paths.library(args.library.as_deref(), config.library.as_deref()),
             )

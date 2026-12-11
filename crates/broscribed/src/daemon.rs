@@ -169,10 +169,12 @@ pub fn agent_build(
 /// `config.toml`, or the defaults when it does not load: capture (daemon
 /// start-up, recording) must never depend on a readable config.
 pub fn config_or_default(data_dir: &std::path::Path) -> Config {
-    Config::load(data_dir).unwrap_or_else(|error| {
-        tracing::warn!(%error, "config.toml does not load; using the defaults");
-        Config::default()
-    })
+    Config::load_effective(data_dir)
+        .map(|(config, _)| config)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "config.toml does not load; using the defaults");
+            Config::default()
+        })
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1718,7 +1720,7 @@ where
 {
     let s2 = Arc::clone(&s);
     let out = tokio::task::spawn_blocking(move || {
-        let config = Config::load(&s2.cfg.data_dir)?;
+        let config = Config::load_effective(&s2.cfg.data_dir)?.0;
         f(&s2.lib, &config)
     })
     .await

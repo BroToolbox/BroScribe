@@ -444,17 +444,37 @@ pub fn sweep_orphan_temps(
 }
 
 /// Total bytes of regular files under a directory, without following symlinks.
+/// Vanished entries or subdirectories beneath `path` are skipped so concurrent
+/// changes do not fail the walk.
 pub fn directory_bytes(path: &Path) -> std::io::Result<u64> {
     let mut total = 0_u64;
-    let mut dirs = vec![path.to_owned()];
-    while let Some(path) = dirs.pop() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+    let mut dirs = vec![(path.to_owned(), true)];
+    while let Some((dir, is_root)) = dirs.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if !is_root && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if kind.is_dir() {
-                dirs.push(entry.path());
+                dirs.push((entry.path(), false));
             } else if kind.is_file() {
-                total = total.saturating_add(entry.metadata()?.len());
+                let meta = match entry.metadata() {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                total = total.saturating_add(meta.len());
             }
         }
     }

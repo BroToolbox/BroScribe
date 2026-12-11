@@ -1414,7 +1414,8 @@ impl Server {
         ctx: RequestContext<RoleServer>,
         Parameters(p): Parameters<TrySetupInput>,
     ) -> CallToolResult {
-        if (p.model_example && (p.device.is_some() || p.save_as_meeting || p.seconds.is_some()))
+        if (p.asr_only && (!p.model_example || p.session_id.is_some()))
+            || (p.model_example && (p.device.is_some() || p.save_as_meeting || p.seconds.is_some()))
             || p.seconds.is_some_and(|v| !(1.0..=25.0).contains(&v))
         {
             return reply::<Value>(Err(Error::InvalidInput(
@@ -1432,6 +1433,7 @@ impl Server {
                     save_as_meeting: p.save_as_meeting,
                     session: p.session_id,
                     model_example: p.model_example,
+                    asr_only: p.asr_only,
                 }))),
                 args: SetupArgs::default(),
             },

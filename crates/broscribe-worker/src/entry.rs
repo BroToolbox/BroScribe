@@ -117,7 +117,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         broscribe_core::maintenance::profile_storage(&paths.data_dir, &paths.cache_dir);
     let _ = NativePlatform::process_priority()
         .set_current_process(broscribe_platform::PriorityClass::Utility);
-    let config = load_config(&args.command, &paths.data_dir, &mut std::io::stdout())?;
+    let mut config = load_config(&args.command, &paths.data_dir, &mut std::io::stdout())?;
     let root = paths.library(args.library.as_deref(), config.library.as_deref());
     let lib = Library::open(root)?
         .with_cleanup_profile(&paths.data_dir)
@@ -132,7 +132,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
     match args.command {
         Command::Live { session_id: _ } => {
             let mut out = std::io::stdout();
-            let (provider, live) = live_settings(&mut out, &paths.data_dir, &config.profile)?;
+            let (provider, live) = live_settings(&mut out, &paths.data_dir, &mut config.profile)?;
             let (mut vad, asr) = crate::load_live_models(&mut out, &live, || {
                 Ok((
                     provider.load_vad(&config.profile.vad)?,
@@ -157,7 +157,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 ));
             }
             let mut out = std::io::stdout();
-            let provider = live_speakers_settings(&mut out, &paths.data_dir, &config.profile)?;
+            let provider = live_speakers_settings(&mut out, &paths.data_dir, &mut config.profile)?;
             let (diarizer, embedder) = crate::speakers::load_models(
                 &mut out,
                 &config.profile.diarization,
@@ -216,6 +216,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
                 }
             };
             let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
+            provider.registry().migrate_profile(&mut config.profile);
             let diarizer = provider.load_diarizer(
                 &config.profile.diarization,
                 &config.profile.speaker_embedding,
@@ -249,6 +250,7 @@ fn run(args: Args) -> broscribe_core::Result<()> {
         }
         Command::RunOne { job_id } => {
             let provider = SherpaProvider::from_data_dir(&paths.data_dir)?;
+            provider.registry().migrate_profile(&mut config.profile);
             let decoders = NativePlatform::decoder_chain();
             let execution = ExecutionContext::new(
                 NativePlatform::process_tree_control(),
@@ -430,14 +432,15 @@ fn require_sherpa_model(registry: &broscribe_models::Registry, id: &str, role: R
 fn live_settings(
     out: &mut dyn Write,
     data_dir: &Path,
-    profile: &Profile,
+    profile: &mut Profile,
 ) -> Result<(SherpaProvider, String)> {
     resolve_live(data_dir, profile).map_err(|e| live_failed(out, LiveStage::Settings, e))
 }
 
-fn resolve_live(data_dir: &Path, profile: &Profile) -> Result<(SherpaProvider, String)> {
+fn resolve_live(data_dir: &Path, profile: &mut Profile) -> Result<(SherpaProvider, String)> {
     let provider = SherpaProvider::from_data_dir(data_dir)?;
     let registry = provider.registry();
+    registry.migrate_profile(profile);
     require_sherpa_model(registry, &profile.vad, Role::Vad)?;
     let live = registry.live_model(profile)?.id.clone();
     Ok((provider, live))
@@ -448,15 +451,16 @@ fn resolve_live(data_dir: &Path, profile: &Profile) -> Result<(SherpaProvider, S
 fn live_speakers_settings(
     out: &mut dyn Write,
     data_dir: &Path,
-    profile: &Profile,
+    profile: &mut Profile,
 ) -> Result<SherpaProvider> {
     resolve_live_speakers(data_dir, profile)
         .map_err(|e| live_speakers_failed(out, LiveStage::Settings, e))
 }
 
-fn resolve_live_speakers(data_dir: &Path, profile: &Profile) -> Result<SherpaProvider> {
+fn resolve_live_speakers(data_dir: &Path, profile: &mut Profile) -> Result<SherpaProvider> {
     let provider = SherpaProvider::from_data_dir(data_dir)?;
     let registry = provider.registry();
+    registry.migrate_profile(profile);
     require_sherpa_model(registry, &profile.diarization, Role::Diarization)?;
     require_sherpa_model(registry, &profile.speaker_embedding, Role::SpeakerEmbedding)?;
     Ok(provider)
@@ -482,7 +486,8 @@ mod tests {
     /// error code and the last line the worker wrote.
     fn settings(data_dir: &Path, profile: &Profile) -> (&'static str, Option<LiveEvent>) {
         let mut out = Vec::new();
-        let err = live_settings(&mut out, data_dir, profile)
+        let mut profile = profile.clone();
+        let err = live_settings(&mut out, data_dir, &mut profile)
             .map(|_| ())
             .unwrap_err();
         (err.code(), events(&out).pop())
@@ -551,7 +556,8 @@ mod tests {
             ("model_missing", unavailable(WorkerProblem::ModelMissing))
         );
         let mut out = Vec::new();
-        let (_, live) = live_settings(&mut out, tmp.path(), &default).unwrap();
+        let mut ok_profile = default.clone();
+        let (_, live) = live_settings(&mut out, tmp.path(), &mut ok_profile).unwrap();
         assert!(!live.is_empty());
         assert!(out.is_empty());
     }
@@ -625,12 +631,12 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let default = Config::default().profile;
-        let wrong_role = Profile {
+        let mut wrong_role = Profile {
             diarization: default.vad.clone(),
             ..default.clone()
         };
         let mut out = Vec::new();
-        let err = live_speakers_settings(&mut out, tmp.path(), &wrong_role)
+        let err = live_speakers_settings(&mut out, tmp.path(), &mut wrong_role)
             .map(|_| ())
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
@@ -641,12 +647,12 @@ mod tests {
             })
         );
 
-        let unlisted = Profile {
+        let mut unlisted = Profile {
             speaker_embedding: "not-a-model".into(),
             ..default
         };
         let mut out = Vec::new();
-        let err = live_speakers_settings(&mut out, tmp.path(), &unlisted)
+        let err = live_speakers_settings(&mut out, tmp.path(), &mut unlisted)
             .map(|_| ())
             .unwrap_err();
         assert_eq!(err.code(), "model_missing");

@@ -1485,6 +1485,51 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
     // Example clips are checks of the installed model, independent of onboarding.
     let finish_setup = a.session.is_none() && !a.model_example;
     let config = ctx.config()?;
+    let deps = ctx.deps;
+    if a.asr_only && a.model_example {
+        let samples = broscribe_models::sample_clip_5s_pcm16k();
+        let duration_s = samples.len() as f64 / f64::from(TARGET_RATE);
+        let load_started = Instant::now();
+        let mut asr = deps.models.load_asr(&config.profile.asr)?;
+        let load_ms = load_started.elapsed().as_millis() as u64;
+        let lib = match ctx.library_existing(&config) {
+            Ok(lib) => Some(lib),
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        if asr.accepts_hotwords() {
+            let terms =
+                broscribe_pipeline::reprocess::library_hotwords(lib.as_ref(), &config.hotwords)?;
+            asr.set_hotwords(&terms)?;
+        }
+        let transcribe_started = Instant::now();
+        let recognized = asr.transcribe_with(&samples, a.lang.as_deref())?;
+        let transcribe_ms = transcribe_started.elapsed().as_millis() as u64;
+        let text = recognized.text.trim().to_owned();
+        let value = json!({
+            "model": config.profile.asr,
+            "transcript": if text.is_empty() { String::new() } else { format!("{text}\n") },
+            "text": text,
+            "recognised_me": false,
+            "me": TryMe::None,
+            "duration_s": duration_s,
+            "load_ms": load_ms,
+            "transcribe_ms": transcribe_ms,
+            "meeting_id": null,
+        });
+        return ctx.emit(value, |out| {
+            if text.is_empty() {
+                writeln!(out, "No speech recognised.")?;
+            } else {
+                writeln!(out, "{text}")?;
+            }
+            writeln!(
+                out,
+                "{} transcribed {duration_s:.1} s in {transcribe_ms} ms (loaded in {load_ms} ms).",
+                config.profile.asr
+            )
+        });
+    }
     let example = if a.model_example {
         let store = broscribe_models::ModelStore::new(ctx.data_dir());
         Some(
@@ -1526,7 +1571,6 @@ pub(super) fn setup_try(ctx: &mut Ctx<'_>, a: TryArgs) -> Result<()> {
             (p, Some("Setup test recording".to_owned()))
         }
     };
-    let deps = ctx.deps;
     let mut models = deps.models.load(&config.profile)?;
     let mut names = std::collections::BTreeMap::new();
     let mut me_result = TryMe::None;

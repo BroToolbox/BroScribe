@@ -255,7 +255,7 @@ mod tests {
                 "bench",
                 "run",
                 "active",
-                "nemo-titanet-small",
+                "wespeaker-resnet34-lm",
                 "--set",
                 "synthetic",
                 "--manifest",

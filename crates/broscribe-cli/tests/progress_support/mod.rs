@@ -145,6 +145,13 @@ impl ModelProvider for GatedModels {
         fake_models().load_vad(model_id)
     }
 
+    fn load_asr(
+        &self,
+        model_id: &str,
+    ) -> broscribe_core::Result<Box<dyn broscribe_models::Asr + Send>> {
+        fake_models().load_asr(model_id)
+    }
+
     fn load_embedder(
         &self,
         model_id: &str,
