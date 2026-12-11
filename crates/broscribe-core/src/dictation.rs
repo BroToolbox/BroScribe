@@ -4,12 +4,14 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization as _;
 use unicode_normalization::char::is_combining_mark;
 
 use crate::cleanup::StoreRoot;
@@ -19,7 +21,18 @@ use crate::{Error, Result, fsutil};
 const RECENTS: &str = "recents.json";
 const AUDIO: &str = "audio";
 const PRIVATE_FILE_MODE: u32 = 0o600;
+const DICTATION_BUSY: &str = "dictation_busy";
+const LOCK_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const LOCK_POLL: StdDuration = StdDuration::from_millis(15);
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+struct DictationLock(File);
+
+impl Drop for DictationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// A dictation ID consists of `d-` followed by 16 lowercase hex digits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,7 +166,7 @@ impl DictationStore {
         let Some(file) = open_regular(&path, OpenOptions::new().read(true))? else {
             return Ok(Vec::new());
         };
-        let mut entries: Vec<DictationEntry> = serde_json::from_reader(io::BufReader::new(file))
+        let entries: Vec<DictationEntry> = serde_json::from_reader(io::BufReader::new(file))
             .map_err(|error| Error::Schema(format!("{}: {error}", path.display())))?;
         let mut ids = HashSet::new();
         for entry in &entries {
@@ -162,7 +175,6 @@ impl DictationStore {
                 return Err(Error::Schema("Duplicate dictation ID in Recents".into()));
             }
         }
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at));
         Ok(entries)
     }
 
@@ -203,7 +215,6 @@ impl DictationStore {
             return Err(Error::AlreadyExists(entry.id.to_string()));
         }
         entries.insert(0, entry.clone());
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at));
         self.apply_retention(&mut entries, now, history_max, keep_audio)?;
 
         let mut audio_to_write = None;
@@ -253,10 +264,13 @@ impl DictationStore {
             return Ok(0);
         }
         let _lock = self.lock()?;
-        let count = self.list()?.len();
-        let mut cleanup = self.audio_files(|_| true)?;
-        cleanup.extend(self.recents_temps()?);
-        if count != 0 {
+        let (count, must_reset) = match self.list() {
+            Ok(entries) => (entries.len(), !entries.is_empty()),
+            Err(Error::Schema(_)) => (0, true),
+            Err(error) => return Err(error),
+        };
+        let cleanup = self.sweep_files(&[])?;
+        if must_reset {
             self.save(&[])?;
         }
         self.delete_files(cleanup)?;
@@ -275,7 +289,17 @@ impl DictationStore {
             return Ok(0);
         }
         let _lock = self.lock()?;
-        let mut entries = self.list()?;
+        let mut entries = match self.list() {
+            Ok(entries) => entries,
+            Err(error @ Error::Schema(_)) => {
+                if keep_audio == DictationAudioRetention::Never {
+                    let cleanup = self.sweep_files(&[])?;
+                    self.delete_files(cleanup)?;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let changed = self.apply_retention(&mut entries, now, history_max, keep_audio)?;
         let cleanup = self.sweep_files(&entries)?;
         if changed {
@@ -322,19 +346,29 @@ impl DictationStore {
         } else {
             data
         };
-        Ok(
-            check_path(data, fs::Metadata::is_dir)?
-                && check_path(&self.root, fs::Metadata::is_dir)?,
-        )
+        match fs::metadata(data) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::InvalidInput(format!(
+                    "Unexpected file type at {}",
+                    data.display()
+                )));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(Error::io_at(data, error)),
+        }
+        check_path(&self.root, fs::Metadata::is_dir)
     }
 
-    fn lock(&self) -> Result<File> {
-        if !self.root_exists()? {
-            if let Some(data) = self.root.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fsutil::create_dir_durable(data)?;
-            }
-            create_private_dir(&self.root)?;
+    fn lock(&self) -> Result<DictationLock> {
+        self.lock_with_timeout(LOCK_TIMEOUT)
+    }
+
+    fn lock_with_timeout(&self, timeout: StdDuration) -> Result<DictationLock> {
+        if let Some(data) = self.root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fsutil::create_dir_durable(data)?;
         }
+        create_private_dir(&self.root)?;
         let path = self.root.join(".lock");
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
@@ -345,8 +379,32 @@ impl DictationStore {
         }
         let file = open_regular(&path, &mut options)?
             .ok_or_else(|| Error::NotFound(path.display().to_string()))?;
-        file.lock().map_err(|error| Error::io_at(&path, error))?;
-        Ok(file)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+                .map_err(|error| Error::io_at(&path, error))?;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(DictationLock(file)),
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(Error::Service {
+                            code: DICTATION_BUSY,
+                            message: format!(
+                                "Another dictation operation is updating {}",
+                                self.root.display()
+                            ),
+                        });
+                    }
+                    std::thread::sleep(LOCK_POLL.min(deadline - now));
+                }
+                Err(TryLockError::Error(error)) => return Err(Error::io_at(&path, error)),
+            }
+        }
     }
 
     fn save(&self, entries: &[DictationEntry]) -> Result<()> {
@@ -428,9 +486,33 @@ fn create_private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     match builder.create(path) {
-        Ok(()) => fsutil::sync_dir(path.parent().expect("private directory has a parent")),
+        Ok(()) => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fsutil::sync_dir(parent)
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             check_path(path, fs::Metadata::is_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+                let dir = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .map_err(|e| Error::io_at(path, e))?;
+                let meta = dir.metadata().map_err(|e| Error::io_at(path, e))?;
+                if !meta.is_dir() {
+                    return Err(Error::InvalidInput(format!(
+                        "Unexpected file type at {}",
+                        path.display()
+                    )));
+                }
+                dir.set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(|e| Error::io_at(path, e))?;
+            }
             Ok(())
         }
         Err(error) => Err(Error::io_at(path, error)),
@@ -509,14 +591,38 @@ fn matching_files(dir: &Path, matches: impl Fn(&OsStr) -> bool) -> Result<Vec<Pa
     Ok(paths)
 }
 
+fn strip_pause_markers(mut suffix: &str) -> &str {
+    loop {
+        if let Some(rest) = suffix.strip_prefix("...") {
+            suffix = rest;
+        } else if let Some(rest) = suffix.strip_prefix(['…', ',', ';', ':', '-', '–', '—']) {
+            suffix = rest;
+        } else {
+            return suffix;
+        }
+    }
+}
+
+fn ends_sentence(text: &str) -> bool {
+    let end = text.trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»']);
+    end.ends_with(['!', '?']) || (end.ends_with('.') && !end.ends_with("..."))
+}
+
 /// Remove unambiguous spoken fillers and immediate single-word stutters.
 pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
     let language = language
         .and_then(|tag| tag.split('-').next())
         .map(str::to_ascii_lowercase);
+    text.split('\n')
+        .map(|line| clean_dictation_line(line, language.as_deref()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clean_dictation_line(text: &str, language: Option<&str>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || is_combining_mark(c);
     let mut cleaned = String::with_capacity(text.len());
-    let mut previous = None;
+    let mut previous: Option<(String, bool)> = None;
     let mut capitalize = true;
 
     for chunk in text.split_whitespace() {
@@ -524,23 +630,60 @@ pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
         let word = rest.trim_end_matches(|c| !is_word(c));
         let prefix = &chunk[..chunk.len() - rest.len()];
         let suffix = &rest[word.len()..];
-        let lower = word.to_lowercase();
-        let filler = match language.as_deref() {
+        if word.is_empty() {
+            if cleaned.is_empty()
+                && matches!(chunk, "," | ";" | ":" | "-" | "–" | "—" | "..." | "…")
+            {
+                continue;
+            }
+            if chunk == "," && cleaned.ends_with(',') {
+                continue;
+            }
+        }
+
+        let lower = word.nfc().collect::<String>().to_lowercase();
+        let filler = match language {
             Some("en") => matches!(lower.as_str(), "uh" | "um" | "erm" | "hmm"),
             Some("pt") => {
                 matches!(lower.as_str(), "hum" | "ãh")
                     || (lower == "é" && (suffix.starts_with("...") || suffix.starts_with('…')))
             }
             Some("fr") => matches!(lower.as_str(), "euh" | "hum"),
-            _ => matches!(lower.as_str(), "uh" | "um" | "erm" | "euh" | "hum" | "ãh"),
+            None => matches!(lower.as_str(), "uh" | "erm" | "euh" | "ãh"),
+            Some(_) => false,
         };
         if filler && prefix.is_empty() {
+            if !cleaned.is_empty() {
+                let kept_suffix = strip_pause_markers(suffix);
+                if !kept_suffix.is_empty() {
+                    if kept_suffix.starts_with(['.', '!', '?']) {
+                        while cleaned.ends_with([',', ';']) {
+                            cleaned.pop();
+                        }
+                    }
+                    cleaned.push_str(kept_suffix);
+                    if ends_sentence(&cleaned) {
+                        capitalize = true;
+                    }
+                }
+            }
             continue;
         }
 
         let single_word =
             !word.is_empty() && word.chars().all(is_word) && !word.chars().any(char::is_numeric);
-        if single_word && prefix.is_empty() && previous.as_ref() == Some(&lower) {
+        let is_title_case = word.chars().next().is_some_and(char::is_uppercase)
+            && word.chars().skip(1).any(char::is_lowercase);
+        let repeatable = match language {
+            Some("en") => matches!(lower.as_str(), "that" | "had"),
+            Some("fr") => matches!(lower.as_str(), "nous" | "vous"),
+            None => matches!(lower.as_str(), "that" | "had" | "nous" | "vous"),
+            Some(_) => false,
+        };
+        let same_word = previous
+            .as_ref()
+            .is_some_and(|(prev, prev_title)| prev == &lower && !(is_title_case && *prev_title));
+        if single_word && prefix.is_empty() && !repeatable && same_word {
             cleaned.push_str(suffix);
         } else {
             if !cleaned.is_empty()
@@ -550,7 +693,10 @@ pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
                 cleaned.push(' ');
             }
             cleaned.push_str(prefix);
-            if capitalize && let Some(first) = word.chars().next() {
+            if capitalize
+                && !word.chars().any(char::is_uppercase)
+                && let Some(first) = word.chars().next()
+            {
                 cleaned.extend(first.to_uppercase());
                 cleaned.push_str(&word[first.len_utf8()..]);
             } else {
@@ -561,11 +707,11 @@ pub fn clean_dictation_text(text: &str, language: Option<&str>) -> String {
         if !word.is_empty() {
             capitalize = false;
         }
-        let end = cleaned.trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»']);
-        if end.ends_with(['!', '?']) || (end.ends_with('.') && !end.ends_with("...")) {
+        if ends_sentence(&cleaned) {
             capitalize = true;
         }
-        previous = (single_word && prefix.is_empty() && suffix.is_empty()).then_some(lower);
+        previous = (single_word && prefix.is_empty() && suffix.is_empty())
+            .then_some((lower, is_title_case));
     }
     cleaned
 }
@@ -747,11 +893,143 @@ mod tests {
         assert!(store.remove(&kept.id).unwrap());
         assert!(!store.remove(&kept.id).unwrap());
         assert!(!audio.exists());
-        let stray = store.root.join(AUDIO).join("stray.wav");
-        fs::write(&stray, b"test").unwrap();
+        let orphan_in_clear = store
+            .root
+            .join(AUDIO)
+            .join(DictationId::generate().audio_name());
+        fs::write(&orphan_in_clear, b"test").unwrap();
+        let unrelated_file = store.root.join(AUDIO).join("stray.wav");
+        let unrelated_dir = store.root.join(AUDIO).join("notes");
+        fs::write(&unrelated_file, b"keep").unwrap();
+        fs::create_dir(&unrelated_dir).unwrap();
         assert_eq!(store.clear().unwrap(), 6);
-        assert!(!stray.exists());
+        assert!(!orphan_in_clear.exists());
+        assert_eq!(fs::read(&unrelated_file).unwrap(), b"keep");
+        assert!(unrelated_dir.is_dir());
         assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn corrupt_recents_blocks_reads_and_allows_explicit_clear_and_never_purge() {
+        for (name, bytes) in [
+            ("truncated", b"[{" as &[u8]),
+            (
+                "future_schema",
+                br#"[{"schema_version":99,"id":"d-0123456789abcdef","created_at":"2026-12-01T12:00:00+01:00","target_app":null,"text":"Future.","original_text":null,"source_language":"en","target_language":null,"ai_rewritten":false,"audio_file":"d-0123456789abcdef.wav","audio_expires_at":null,"outcome":{"kind":"pasted"}}]"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = DictationStore::new(dir.path());
+            let saved = store
+                .append(
+                    entry(now()),
+                    Some(b"synthetic audio"),
+                    10,
+                    DictationAudioRetention::Days3,
+                    now(),
+                )
+                .unwrap();
+            let audio = store.audio_path(&saved).unwrap().unwrap();
+            let recents = store.root.join(RECENTS);
+            fs::write(&recents, bytes).unwrap();
+
+            assert!(matches!(store.list(), Err(Error::Schema(_))), "{name}");
+            assert!(
+                matches!(
+                    store.append(
+                        entry(now()),
+                        None,
+                        10,
+                        DictationAudioRetention::Never,
+                        now()
+                    ),
+                    Err(Error::Schema(_))
+                ),
+                "{name}"
+            );
+            assert!(matches!(store.remove(&saved.id), Err(Error::Schema(_))), "{name}");
+
+            assert!(
+                matches!(
+                    store.sweep(now(), 10, DictationAudioRetention::Never),
+                    Err(Error::Schema(_))
+                ),
+                "{name}"
+            );
+            assert!(!audio.exists(), "{name}: Never sweep purges owned audio");
+            assert_eq!(
+                fs::read(&recents).unwrap(),
+                bytes,
+                "{name}: sweep keeps corrupt file intact"
+            );
+
+            let second_audio = store.root.join(AUDIO).join(DictationId::generate().audio_name());
+            fs::write(&second_audio, b"orphan").unwrap();
+            let stray = store.root.join(AUDIO).join("keep.txt");
+            fs::write(&stray, b"keep").unwrap();
+
+            assert_eq!(store.clear().unwrap(), 0, "{name}");
+            assert!(!second_audio.exists(), "{name}");
+            assert_eq!(fs::read(&stray).unwrap(), b"keep");
+            assert!(store.list().unwrap().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn clock_rollback_preserves_newly_appended_entry_at_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let base = now();
+        let mut future_entries = Vec::new();
+        for minute in 1..=5 {
+            let created = base + Duration::minutes(minute);
+            future_entries.push(
+                store
+                    .append(
+                        entry(created),
+                        Some(b"synthetic audio"),
+                        5,
+                        DictationAudioRetention::Days3,
+                        created,
+                    )
+                    .unwrap(),
+            );
+        }
+
+        let older = base - Duration::minutes(10);
+        let rolled_back = store
+            .append(
+                entry(older),
+                Some(b"rollback audio"),
+                5,
+                DictationAudioRetention::Days3,
+                older,
+            )
+            .unwrap();
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0], rolled_back);
+        assert!(store.audio_path(&rolled_back).unwrap().is_some());
+        assert!(store.get(&future_entries[0].id).unwrap().is_none());
+        assert!(store.audio_path(&future_entries[0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn lock_timeout_returns_dictation_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DictationStore::new(dir.path());
+        let _guard = store.lock().unwrap();
+        let err = match store.lock_with_timeout(StdDuration::from_millis(30)) {
+            Ok(_) => panic!("lock should time out while already held"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Service {
+                code: DICTATION_BUSY,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -871,6 +1149,52 @@ mod tests {
         assert!(store.audio_path(&saved).is_err());
         assert!(store.clear().is_err());
         assert_eq!(fs::read(&foreign).unwrap(), b"keep");
+
+        let linked_root_dir = tempfile::tempdir().unwrap();
+        let symlinked_data = linked_root_dir.path().join("data-link");
+        symlink(outside.path(), &symlinked_data).unwrap();
+        let linked_store = DictationStore::new(&symlinked_data);
+        let linked_entry = linked_store
+            .append(
+                entry(now()),
+                Some(b"linked"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        assert_eq!(linked_store.list().unwrap(), vec![linked_entry.clone()]);
+        assert!(linked_store.remove(&linked_entry.id).unwrap());
+
+        let permissive_dir = tempfile::tempdir().unwrap();
+        let permissive_store = DictationStore::new(permissive_dir.path());
+        fs::create_dir(&permissive_store.root).unwrap();
+        fs::set_permissions(&permissive_store.root, fs::Permissions::from_mode(0o755)).unwrap();
+        let permissive_lock = permissive_store.root.join(".lock");
+        fs::write(&permissive_lock, b"").unwrap();
+        fs::set_permissions(&permissive_lock, fs::Permissions::from_mode(0o644)).unwrap();
+        let audio_dir = permissive_store.root.join(AUDIO);
+        fs::create_dir(&audio_dir).unwrap();
+        fs::set_permissions(&audio_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        permissive_store
+            .append(
+                entry(now()),
+                Some(b"tightened"),
+                10,
+                DictationAudioRetention::Days3,
+                now(),
+            )
+            .unwrap();
+        for (path, mode) in [
+            (permissive_store.root.as_path(), 0o700),
+            (audio_dir.as_path(), 0o700),
+            (permissive_lock.as_path(), 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
     }
 
     #[test]
@@ -887,12 +1211,54 @@ mod tests {
                 "Eu sei que é isso. Sim, é.",
             ),
             ("eu é... eu falo. é isso", Some("pt"), "Eu falo. É isso"),
+            ("e\u{0301}... a\u{0303}h teste", Some("pt"), "Teste"),
             (
                 "euh, je je pense que ben oui ! hum, d’accord.",
                 Some("fr-FR"),
                 "Je pense que ben oui! D’accord.",
             ),
-            ("uh um erm euh hum ãh é isso", None, "É isso"),
+            (
+                "Nous nous sommes levés. Vous vous trompez.",
+                Some("fr"),
+                "Nous nous sommes levés. Vous vous trompez.",
+            ),
+            (
+                "I know that that works. He had had enough.",
+                Some("en"),
+                "I know that that works. He had had enough.",
+            ),
+            (
+                "Welcome to Bora Bora. I I think.",
+                Some("en"),
+                "Welcome to Bora Bora. I think.",
+            ),
+            ("uh erm euh ãh é isso", None, "É isso"),
+            (
+                "Tenho um plano e um café.",
+                None,
+                "Tenho um plano e um café.",
+            ),
+            (
+                "Wir treffen uns um 10 Uhr.",
+                None,
+                "Wir treffen uns um 10 Uhr.",
+            ),
+            ("Ich komme um 5 Uhr.", Some("de"), "Ich komme um 5 Uhr."),
+            ("I hear a low hum.", None, "I hear a low hum."),
+            ("It works uh. next step", Some("en"), "It works. Next step"),
+            ("I went home, um.", Some("en"), "I went home."),
+            ("Are you sure uh?", Some("en"), "Are you sure?"),
+            ("Great um! Thanks", Some("en"), "Great! Thanks"),
+            ("He said (well um) yes.", Some("en"), "He said (well) yes."),
+            ("um , hello", Some("en"), "Hello"),
+            ("Hello, um , world", Some("en"), "Hello, world"),
+            ("iPhone and eBay work.", Some("en"), "iPhone and eBay work."),
+            ("uh, iPhone works.", Some("en"), "iPhone works."),
+            (
+                "First line.\n\nuh, second line.",
+                Some("en"),
+                "First line.\n\nSecond line.",
+            ),
             (
                 "hmm! well ( this ) works.",
                 Some("en"),

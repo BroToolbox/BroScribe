@@ -213,9 +213,11 @@ impl DictationConfig {
             return Err(invalid_unload_policy());
         }
         for (name, _, key) in self.shortcuts() {
-            if key.is_some_and(|key| key.trim().is_empty() || key.chars().any(char::is_control)) {
+            if let Some(key) = key
+                && normalize_chord(key).is_none()
+            {
                 return Err(Error::InvalidInput(format!(
-                    "Dictation {name}_key must be nonempty and contain no control characters"
+                    "Dictation {name}_key must be a valid key combination without duplicate keys or control characters"
                 )));
             }
         }
@@ -232,23 +234,28 @@ impl DictationConfig {
                 ))
             })
         };
+        let validate_translate_tag = |name, tag: &str| {
+            let normalized = validate_tag(name, tag)?;
+            if matches!(normalized.as_str(), "off" | "last") {
+                return Err(Error::InvalidInput(
+                    "Dictation translation language is reserved".into(),
+                ));
+            }
+            Ok(normalized)
+        };
         if let Some(tag) = &self.language {
             validate_tag("language", tag)?;
         }
         if let Some(tag) = &self.last_translate_language {
-            validate_tag("last_translate_language", tag)?;
+            validate_translate_tag("last_translate_language", tag)?;
         }
-        if let DictationTranslateMode::Language(tag) = &self.translate
-            && matches!(validate_tag("translate", tag)?.as_str(), "off" | "last")
-        {
-            return Err(Error::InvalidInput(
-                "Dictation translation language is reserved".into(),
-            ));
+        if let DictationTranslateMode::Language(tag) = &self.translate {
+            validate_translate_tag("translate", tag)?;
         }
 
         let mut recent = HashSet::new();
         for tag in &self.recent_translate_languages {
-            let normalized = validate_tag("recent_translate_languages", tag)?;
+            let normalized = validate_translate_tag("recent_translate_languages", tag)?;
             if !recent.insert(normalized) || recent.len() > 3 {
                 return Err(Error::InvalidInput(
                     "Dictation recent_translate_languages must contain at most three distinct languages".into(),
@@ -276,7 +283,9 @@ impl DictationConfig {
         ] {
             let chords = std::array::from_fn::<_, 3, _>(|i| {
                 let (_, enabled, key) = shortcuts[i];
-                enabled.then(|| normalize_chord(key.unwrap_or(defaults[i])))
+                enabled
+                    .then_some(key.unwrap_or(defaults[i]))
+                    .and_then(normalize_chord)
             });
             for (i, chord) in chords.iter().enumerate() {
                 let Some(chord) = chord else { continue };
@@ -295,7 +304,7 @@ impl DictationConfig {
 
     /// Record a valid language as the most recently used translation target.
     pub fn record_recent_translate(&mut self, lang: &str) {
-        let Some(lang) = normalize_language_tag(lang.trim()) else {
+        let Some(lang) = normalize_translate_language(lang.trim()) else {
             return;
         };
         self.last_translate_language = Some(lang.clone());
@@ -304,7 +313,7 @@ impl DictationConfig {
             if recent.len() == 3 {
                 break;
             }
-            if let Some(tag) = normalize_language_tag(tag)
+            if let Some(tag) = normalize_translate_language(tag)
                 && !recent.contains(&tag)
             {
                 recent.push(tag);
@@ -314,57 +323,55 @@ impl DictationConfig {
     }
 }
 
-fn normalize_chord(chord: &str) -> String {
-    let lower = chord.to_lowercase();
-    let mut parts: Vec<_> = lower
-        .split('+')
-        .map(|part| match part.trim() {
-            "option" => "alt",
-            "control" => "ctrl",
-            "rightcontrol" => "rightctrl",
-            "leftcontrol" => "leftctrl",
-            "command" => "cmd",
-            key => key,
-        })
-        .collect();
+fn normalize_chord(chord: &str) -> Option<String> {
+    if chord
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in chord.split('+') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let collapsed: String = trimmed
+            .split_ascii_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let part = match collapsed.as_str() {
+            "rightctrl" | "rightcontrol" => "rightctrl".to_owned(),
+            "leftctrl" | "leftcontrol" => "leftctrl".to_owned(),
+            "rightalt" => "rightalt".to_owned(),
+            "leftalt" => "leftalt".to_owned(),
+            "rightshift" => "rightshift".to_owned(),
+            "leftshift" => "leftshift".to_owned(),
+            "option" => "alt".to_owned(),
+            "control" => "ctrl".to_owned(),
+            "command" => "cmd".to_owned(),
+            _ => trimmed.to_lowercase(),
+        };
+        if !seen.insert(part.clone()) {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
     parts.sort_unstable();
-    parts.join("+")
+    Some(parts.join("+"))
+}
+
+fn normalize_translate_language(tag: &str) -> Option<String> {
+    normalize_language_tag(tag).filter(|tag| !matches!(tag.as_str(), "off" | "last"))
 }
 
 /// Validate RFC 5646 syntax and normalize case without looking up registry assignments.
 fn normalize_language_tag(tag: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "art-lojban"
-            | "cel-gaulish"
-            | "en-gb-oed"
-            | "i-ami"
-            | "i-bnn"
-            | "i-default"
-            | "i-enochian"
-            | "i-hak"
-            | "i-klingon"
-            | "i-lux"
-            | "i-mingo"
-            | "i-navajo"
-            | "i-pwn"
-            | "i-tao"
-            | "i-tay"
-            | "i-tsu"
-            | "no-bok"
-            | "no-nyn"
-            | "sgn-be-fr"
-            | "sgn-be-nl"
-            | "sgn-ch-de"
-            | "zh-guoyu"
-            | "zh-hakka"
-            | "zh-min"
-            | "zh-min-nan"
-            | "zh-xiang"
-    ) {
-        return Some(lower);
-    }
 
     let alpha = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
     let valid = |part: &str| {
@@ -474,6 +481,13 @@ mod tests {
         config.dictation.history_max = 7;
         assert!(config.save(dir.path()).is_err());
         assert_eq!(Config::load(dir.path()).unwrap().dictation.history_max, 10);
+
+        let custom_toml = dir.path().join("legacy-nondefault.toml");
+        std::fs::write(&custom_toml, "hotwords = [\"BroScribe\"]\n").unwrap();
+        let legacy: Config =
+            toml::from_str(&std::fs::read_to_string(&custom_toml).unwrap()).unwrap();
+        assert_eq!(legacy.hotwords, ["BroScribe"]);
+        assert!(legacy.dictation.is_default());
     }
 
     #[test]
@@ -491,6 +505,32 @@ mod tests {
         assert!(config.validate().is_ok());
         config.ai_key = Some("Alt+Space\n".into());
         assert!(config.validate().is_err());
+
+        config.ai_key = None;
+        for bad in [
+            "+",
+            "Ctrl+",
+            "Ctrl++Space",
+            "Ctrl+Ctrl+Space",
+            "Control+Ctrl+Space",
+        ] {
+            config.hold_key = Some(bad.into());
+            assert!(config.validate().is_err(), "{bad}");
+        }
+
+        let mut alias_conflict = DictationConfig {
+            hold_key: None,
+            toggle_key: Some("Right Ctrl".into()),
+            ..DictationConfig::default()
+        };
+        assert!(alias_conflict.shortcut_conflicts().contains(&(
+            "hold",
+            "toggle",
+            "rightctrl".into()
+        )));
+        assert!(alias_conflict.validate().is_err());
+        alias_conflict.hold_enabled = false;
+        assert!(alias_conflict.validate().is_ok());
     }
 
     #[test]
@@ -505,6 +545,8 @@ mod tests {
             "pt_BR",
             "en-u",
             "zh-BR-Hant",
+            "off",
+            "LAST",
         ] {
             config.record_recent_translate(tag);
         }
@@ -523,6 +565,12 @@ mod tests {
         assert!(config.validate().is_err());
         config.recent_translate_languages.pop();
         config.translate = DictationTranslateMode::Language("en--US".into());
+        assert!(config.validate().is_err());
+        config.translate = DictationTranslateMode::Off;
+        config.last_translate_language = Some("off".into());
+        assert!(config.validate().is_err());
+        config.last_translate_language = None;
+        config.recent_translate_languages.push("last".into());
         assert!(config.validate().is_err());
     }
 
