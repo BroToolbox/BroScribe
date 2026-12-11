@@ -445,28 +445,75 @@ class ReleaseMetadataNightlyTests(unittest.TestCase):
 
 
 class AutomationWorkflowInvariantsTests(unittest.TestCase):
-    def test_prepare_release_workflow_invariants(self):
-        wf = (REPO / ".github/workflows/prepare-release.yml").read_text(encoding="utf-8")
+    def test_prepare_release_jobs_in_unified_release_workflow_invariants(self):
+        self.assertFalse((REPO / ".github/workflows/prepare-release.yml").exists())
+        wf = (REPO / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Release", wf)
         self.assertIn("permissions: {}", wf)
-        self.assertNotIn("uses:", wf)
         self.assertNotIn("pull_request_target", wf)
-        self.assertIn("environment: release-automation", wf)
-        self.assertIn("github.repository == 'BroToolbox/BroScribe'", wf)
-        self.assertIn("umask 077", wf)
-        self.assertIn("::add-mask::", wf)
-        self.assertIn("scripts/release-auth.py mint", wf)
-        self.assertIn("scripts/release-auth.py revoke", wf)
-        self.assertIn("trap cleanup EXIT INT TERM", wf)
-        self.assertIn("LC_ALL=C sort", wf)
-        self.assertIn("--force-with-lease=", wf)
-        self.assertIn("Refusing to publish ${RELEASE_BRANCH} from outdated main commit", wf)
-        self.assertIn('--head "$RELEASE_BRANCH" --json number,isCrossRepository --jq \'[.[] | select(.isCrossRepository == false)][0].number // empty\'', wf)
-        self.assertIn("scripts/prepare-release.py", wf)
-        self.assertIn("scripts/check-repo-hygiene.py", wf)
-        self.assertIn("scripts/check-publish-age.py Cargo.lock", wf)
+        header, jobs_body = wf.split("\njobs:\n", 1)
+        job_parts = re.split(r"^  ([a-z_]+):\n", jobs_body, flags=re.MULTILINE)
+        jobs = dict(zip(job_parts[1::2], job_parts[2::2], strict=True))
+
+        self.assertIn("- dry-run", header)
+        self.assertIn("- stable", header)
+        self.assertIn("- stable-preview", header)
+        self.assertIn("- nightly", header)
+        self.assertIn(
+            "group: release-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.channel == 'stable' || inputs.channel == 'stable-preview') && 'prepare' || 'build' }}",
+            header,
+        )
+
+        plan_job = jobs["prepare_plan"]
+        pr_job = jobs["prepare_pr"]
+        self.assertIn(
+            "if: github.event_name == 'workflow_dispatch' && (inputs.channel == 'stable' || inputs.channel == 'stable-preview')",
+            plan_job,
+        )
+        self.assertNotIn("uses:", plan_job)
+        self.assertNotIn("uses:", pr_job)
+        self.assertNotIn("secrets.", plan_job)
+        self.assertNotIn("environment:", plan_job)
+        self.assertIn("overwrite_existing_branch only applies to channel=stable", plan_job)
+        self.assertIn("Stable release preparation is only allowed on BroToolbox/BroScribe.", plan_job)
+        self.assertIn("Stable release preparation must be dispatched on the default branch", plan_job)
+
+        self.assertIn("environment: release-automation", pr_job)
+        self.assertIn("inputs.channel == 'stable'", pr_job)
+        self.assertIn("github.repository == 'BroToolbox/BroScribe'", pr_job)
+        self.assertIn("umask 077", pr_job)
+        self.assertIn("::add-mask::", pr_job)
+        self.assertIn("scripts/release-auth.py mint", pr_job)
+        self.assertIn("scripts/release-auth.py revoke", pr_job)
+        self.assertIn("trap cleanup EXIT INT TERM", pr_job)
+        self.assertIn("LC_ALL=C sort", pr_job)
+        self.assertIn("--force-with-lease=", pr_job)
+        self.assertIn("Refusing to publish ${RELEASE_BRANCH} from outdated main commit", pr_job)
+        self.assertIn(
+            '--head "$RELEASE_BRANCH" --json number,isCrossRepository --jq \'[.[] | select(.isCrossRepository == false)][0].number // empty\'',
+            pr_job,
+        )
+        self.assertIn("scripts/prepare-release.py", pr_job)
+        self.assertIn("scripts/check-repo-hygiene.py", pr_job)
+        self.assertIn("scripts/check-publish-age.py Cargo.lock", pr_job)
+        # Preparation jobs must never touch signing secrets; build/publish jobs must never touch release-automation secrets.
+        self.assertEqual(
+            re.findall(r"secrets\.([A-Z_]+)", pr_job),
+            ["RELEASE_APP_ID", "RELEASE_APP_PRIVATE_KEY", "RELEASE_AUTOMATION_TOKEN"],
+        )
+        for name in ("preflight", "build", "verify", "draft", "publish_nightly"):
+            self.assertNotIn("RELEASE_APP_", jobs[name])
+            self.assertNotIn("RELEASE_AUTOMATION_TOKEN", jobs[name])
+            self.assertNotIn("release-automation", jobs[name])
+        self.assertIn(
+            "if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.channel == 'dry-run' || inputs.channel == 'nightly'))",
+            jobs["preflight"],
+        )
+        self.assertIn("Inputs bump/version/overwrite_existing_branch only apply to channel=stable", jobs["preflight"])
 
     def test_tag_release_workflow_invariants(self):
         wf = (REPO / ".github/workflows/tag-release.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Auto-tag release", wf)
         self.assertIn("permissions: {}", wf)
         self.assertNotIn("uses:", wf)
         self.assertNotIn("pull_request_target", wf)
