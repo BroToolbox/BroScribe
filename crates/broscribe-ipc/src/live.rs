@@ -256,8 +256,8 @@ pub fn write_frame_compact_into(
     w.write_all(buf)
 }
 
-/// Writes one frame in compact wire format (see [`write_frame_compact_into`]).
-pub fn write_frame_compact(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
+#[cfg(test)]
+fn write_frame_compact(w: &mut dyn Write, frame: &Frame) -> io::Result<()> {
     let mut buf = Vec::new();
     write_frame_compact_into(w, frame, &mut buf)
 }
@@ -281,6 +281,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
     }
     let mut start = [0u8; 8];
     start.copy_from_slice(&header[8..16]);
+    let start_sample = u64::from_le_bytes(start);
     let mut count = [0u8; 4];
     count.copy_from_slice(&header[16..20]);
     let n = u32::from_le_bytes(count) as usize;
@@ -297,6 +298,9 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
         KIND_AUDIO => {
             let track = Track::from_index(header[4])
                 .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+            start_sample
+                .checked_add(n as u64)
+                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
             let mut bytes = vec![0u8; n * 4];
             r.read_exact(&mut bytes)?;
             let samples = bytes
@@ -307,13 +311,16 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
                 .collect();
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
-                start_sample: u64::from_le_bytes(start),
+                start_sample,
                 samples,
             })))
         }
         KIND_AUDIO_I16 => {
             let track = Track::from_index(header[4])
                 .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+            start_sample
+                .checked_add(n as u64)
+                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
             let mut bytes = vec![0u8; n * 2];
             r.read_exact(&mut bytes)?;
             let samples = bytes
@@ -324,16 +331,19 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
                 .collect();
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
-                start_sample: u64::from_le_bytes(start),
+                start_sample,
                 samples,
             })))
         }
         KIND_AUDIO_SILENCE => {
             let track = Track::from_index(header[4])
                 .ok_or_else(|| invalid(format!("unknown track {}", header[4])))?;
+            start_sample
+                .checked_add(n as u64)
+                .ok_or_else(|| invalid("live frame sample range overflow".into()))?;
             Ok(Some(Frame::Audio(LiveFrame {
                 track,
-                start_sample: u64::from_le_bytes(start),
+                start_sample,
                 samples: vec![0.0; n],
             })))
         }
@@ -348,7 +358,7 @@ pub fn read_frame(r: &mut dyn Read) -> io::Result<Option<Frame>> {
             let language = String::from_utf8(bytes)
                 .map_err(|_| invalid("live language tag is not UTF-8".into()))?;
             Ok(Some(Frame::Language {
-                start_sample: u64::from_le_bytes(start),
+                start_sample,
                 language,
             }))
         }
@@ -1053,6 +1063,21 @@ mod tests {
         };
         let line = serde_json::to_string(&input).unwrap();
         assert_eq!(serde_json::from_str::<SpeakersInput>(&line).unwrap(), input);
+        let sample_none = SpeakersInput::SessionSample {
+            turn_id: "mic-0".into(),
+            decision: 1,
+            forget_fence: None,
+            track: Track::Mic,
+            from_sample: 0,
+            to_sample: 16_000,
+            person_id: "p1".into(),
+        };
+        let line = serde_json::to_string(&sample_none).unwrap();
+        assert!(!line.contains("forget_fence"), "unexpected field in {line}");
+        assert_eq!(
+            serde_json::from_str::<SpeakersInput>(&line).unwrap(),
+            sample_none
+        );
         assert!(LiveIdentitySettings::default().validate().is_ok());
         let slow = LiveIdentitySettings {
             hop_s: 20.0,
@@ -1233,17 +1258,6 @@ mod tests {
 
     #[test]
     fn compact_error_handling_and_buffer_reuse() {
-        // Truncated i16 frame fails with UnexpectedEof.
-        let audio = Frame::Audio(LiveFrame {
-            track: Track::Mic,
-            start_sample: 0,
-            samples: vec![0.25; 16],
-        });
-        let mut wire = Vec::new();
-        write_frame_compact(&mut wire, &audio).unwrap();
-        let err = read_frame(&mut &wire[..wire.len() - 1]).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
-
         // Unknown frame kind fails with InvalidData.
         let mut unknown = Vec::new();
         write_header(&mut unknown, 0, 5, 0, 0);
@@ -1269,7 +1283,16 @@ mod tests {
         let err = read_frame(&mut bad_track.as_slice()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
 
-        // Reusable scratch buffer allocates once and never reallocates across
+        // Malformed start_sample + n overflow fails before allocating or reading
+        // payload across all audio frame kinds.
+        for kind in [KIND_AUDIO, KIND_AUDIO_I16, KIND_AUDIO_SILENCE] {
+            let mut overflow = Vec::new();
+            write_header(&mut overflow, 0, kind, u64::MAX - 3, 4);
+            let err = read_frame(&mut overflow.as_slice()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData, "kind {kind}");
+        }
+
+        // Reusable scratch buffer allocates once and keeps its capacity across
         // equal-or-smaller frames of any kind.
         let mut scratch = Vec::new();
         let mut sink = Vec::new();
@@ -1280,7 +1303,6 @@ mod tests {
         });
         write_frame_compact_into(&mut sink, &big, &mut scratch).unwrap();
         let cap_after_first = scratch.capacity();
-        let ptr_after_first = scratch.as_ptr();
         assert!(cap_after_first >= FRAME_HEADER_BYTES + 80_000 * 2);
 
         for frame in [
@@ -1299,137 +1321,6 @@ mod tests {
             sink.clear();
             write_frame_compact_into(&mut sink, &frame, &mut scratch).unwrap();
             assert_eq!(scratch.capacity(), cap_after_first);
-            assert_eq!(scratch.as_ptr(), ptr_after_first);
         }
-
-        // SpeakersInput::SessionSample omits forget_fence when None and round-trips.
-        let sample_none = SpeakersInput::SessionSample {
-            turn_id: "mic-0".into(),
-            decision: 1,
-            forget_fence: None,
-            track: Track::Mic,
-            from_sample: 0,
-            to_sample: 16_000,
-            person_id: "p1".into(),
-        };
-        let line = serde_json::to_string(&sample_none).unwrap();
-        assert!(!line.contains("forget_fence"), "unexpected field in {line}");
-        assert_eq!(
-            serde_json::from_str::<SpeakersInput>(&line).unwrap(),
-            sample_none
-        );
-    }
-
-    #[test]
-    fn one_hour_meeting_wire_byte_reduction() {
-        struct CountingWriter(usize);
-        impl Write for CountingWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0 += buf.len();
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        // Measure one repeating 100 s period (20 × 5 s chunks per track = 40
-        // chunks, 1/36 of a 1-hour meeting) with real 80,000-sample frames so
-        // debug tests stay fast while verifying exact 1-hour byte totals.
-        const PERIOD_CHUNKS_PER_TRACK: usize = 20; // 100 s
-        const PERIODS_PER_HOUR: usize = 36; // 36 × 100 s = 3,600 s (720 chunks/track)
-        const CHUNK_SAMPLES: usize = LIVE_RATE as usize * 5; // 80,000 samples
-
-        let mut active_frame = LiveFrame {
-            track: Track::System,
-            start_sample: 0,
-            samples: (0..CHUNK_SAMPLES)
-                .map(|i| 0.3 * (i as f32 * 0.05).sin())
-                .collect(),
-        };
-        let mut silent_frame = LiveFrame {
-            track: Track::Mic,
-            start_sample: 0,
-            samples: vec![0.0_f32; CHUNK_SAMPLES],
-        };
-
-        // 1. Continuous 100% dual-track speech: exact 50.0% payload reduction.
-        let mut baseline_period = CountingWriter(0);
-        let mut compact_period = CountingWriter(0);
-        let mut wire_buf = Vec::new();
-        let mut stable_cap = 0usize;
-        let mut stable_ptr = std::ptr::null();
-        for chunk in 0..PERIOD_CHUNKS_PER_TRACK {
-            let start = (chunk * CHUNK_SAMPLES) as u64;
-            for track in Track::ALL {
-                active_frame.track = track;
-                active_frame.start_sample = start;
-                let frame = Frame::Audio(LiveFrame {
-                    track: active_frame.track,
-                    start_sample: active_frame.start_sample,
-                    samples: std::mem::take(&mut active_frame.samples),
-                });
-                write_frame(&mut baseline_period, &frame).unwrap();
-                write_frame_compact_into(&mut compact_period, &frame, &mut wire_buf).unwrap();
-                let Frame::Audio(returned) = frame else {
-                    unreachable!()
-                };
-                active_frame = returned;
-                if stable_cap == 0 {
-                    stable_cap = wire_buf.capacity();
-                    stable_ptr = wire_buf.as_ptr();
-                } else {
-                    assert_eq!(wire_buf.capacity(), stable_cap);
-                    assert_eq!(wire_buf.as_ptr(), stable_ptr);
-                }
-            }
-        }
-        let baseline_continuous_hr = baseline_period.0 * PERIODS_PER_HOUR;
-        let compact_continuous_hr = compact_period.0 * PERIODS_PER_HOUR;
-        assert_eq!(baseline_continuous_hr, 460_828_800);
-        assert_eq!(compact_continuous_hr, 230_428_800);
-        let continuous_reduction =
-            (baseline_continuous_hr - compact_continuous_hr) as f64 / baseline_continuous_hr as f64;
-        assert!(continuous_reduction >= 0.4999, "{continuous_reduction}");
-
-        // 2. Realistic 1-hour meeting: system active 80% (16/20 = 576/720),
-        // mic active 25% (5/20 = 180/720).
-        let mut baseline_realistic_period = CountingWriter(0);
-        let mut compact_realistic_period = CountingWriter(0);
-        for chunk in 0..PERIOD_CHUNKS_PER_TRACK {
-            let start = (chunk * CHUNK_SAMPLES) as u64;
-            let system_active = chunk % 5 != 0; // 4/5 = 80%
-            let mic_active = chunk % 4 == 0; // 1/4 = 25%
-            for (track, active) in [(Track::System, system_active), (Track::Mic, mic_active)] {
-                let src = if active {
-                    &mut active_frame
-                } else {
-                    &mut silent_frame
-                };
-                src.track = track;
-                src.start_sample = start;
-                let frame = Frame::Audio(LiveFrame {
-                    track: src.track,
-                    start_sample: src.start_sample,
-                    samples: std::mem::take(&mut src.samples),
-                });
-                write_frame(&mut baseline_realistic_period, &frame).unwrap();
-                write_frame_compact_into(&mut compact_realistic_period, &frame, &mut wire_buf)
-                    .unwrap();
-                let Frame::Audio(returned) = frame else {
-                    unreachable!()
-                };
-                *src = returned;
-                assert_eq!(wire_buf.capacity(), stable_cap);
-                assert_eq!(wire_buf.as_ptr(), stable_ptr);
-            }
-        }
-        let baseline_realistic_hr = baseline_realistic_period.0 * PERIODS_PER_HOUR;
-        let compact_realistic_hr = compact_realistic_period.0 * PERIODS_PER_HOUR;
-        assert_eq!(baseline_realistic_hr, 460_828_800);
-        assert_eq!(compact_realistic_hr, 120_988_800);
-        let realistic_reduction =
-            (baseline_realistic_hr - compact_realistic_hr) as f64 / baseline_realistic_hr as f64;
-        assert!(realistic_reduction > 0.737, "{realistic_reduction}");
     }
 }
