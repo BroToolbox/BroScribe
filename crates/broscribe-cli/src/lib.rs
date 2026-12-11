@@ -444,6 +444,10 @@ pub(crate) struct Ctx<'a> {
     pub(crate) request_progress: Option<tokio::sync::watch::Sender<Option<(f64, f64)>>>,
     pub(crate) request_edit_history:
         Option<std::sync::Arc<std::sync::Mutex<cmd::identity_review::EditHistory>>>,
+    /// When `true`, [`Self::emit_json`] captures the JSON value directly
+    /// instead of serialising it to `out` (MCP command adapters).
+    pub(crate) capture_json: bool,
+    pub(crate) captured_json: Option<serde_json::Value>,
     notes: Notes<'a>,
 }
 
@@ -492,6 +496,8 @@ impl Ctx<'_> {
                 request_cancel: None,
                 request_progress: None,
                 request_edit_history: None,
+                capture_json: false,
+                captured_json: None,
                 notes: Notes {
                     queue: &stream.notes,
                     start_pump: &start_pump,
@@ -661,6 +667,18 @@ impl Ctx<'_> {
         })
     }
 
+    /// Emits `value` as JSON: captures it directly when `capture_json` is
+    /// enabled (avoiding a serialise/parse round-trip), else writes compact
+    /// JSON to `out`.
+    pub(crate) fn emit_json(&mut self, value: serde_json::Value) -> Result<()> {
+        if self.capture_json && self.captured_json.is_none() {
+            self.captured_json = Some(value);
+            Ok(())
+        } else {
+            print_json(self.out, &value)
+        }
+    }
+
     /// Prints `value` under `--json`, else runs `human` on the output stream.
     pub fn emit(
         &mut self,
@@ -668,7 +686,7 @@ impl Ctx<'_> {
         human: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<()> {
         if self.json {
-            print_json(self.out, &value)
+            self.emit_json(value)
         } else {
             human(self.out).map_err(|e| Error::io("writing output", e))
         }
@@ -859,9 +877,9 @@ impl Drop for CloseNotes<'_, '_> {
     }
 }
 
-/// Writes `value` as one JSON document and a newline.
+/// Writes `value` as one compact JSON document and a newline.
 pub fn print_json(out: &mut dyn Write, value: &serde_json::Value) -> Result<()> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| Error::Internal(e.to_string()))?;
+    let text = serde_json::to_string(value).map_err(|e| Error::Internal(e.to_string()))?;
     writeln!(out, "{text}").map_err(|e| Error::io("writing output", e))
 }
 
@@ -973,5 +991,45 @@ mod tests {
         let v = error_envelope(&Error::LibraryBusy("/lib".into()));
         assert_eq!(v["error"]["code"], "library_busy");
         assert!(v["error"]["message"].as_str().unwrap().contains("/lib"));
+    }
+
+    #[test]
+    fn print_json_is_compact_single_line() {
+        let payload = serde_json::json!({
+            "meeting_id": "m-000001",
+            "tags": ["product", "roadmap"],
+            "nested": { "count": 2, "ok": true }
+        });
+        let mut out = Vec::new();
+        print_json(&mut out, &payload).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn ctx_emit_json_captures_directly_without_writing_out() {
+        let root = tempfile::tempdir().unwrap();
+        let mut deps = deps();
+        deps.paths = Box::new(FakePaths::new(root.path()));
+        let paths =
+            broscribe_platform::paths::resolve_paths_from(deps.paths.as_ref(), |_| None).unwrap();
+        let expected = serde_json::json!({"ok": true, "items": [1, 2, 3]});
+        let mut out = Vec::new();
+        let mut err = std::io::sink();
+        let captured = Ctx::scoped(&deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+            ctx.capture_json = true;
+            ctx.emit(expected.clone(), |_| Ok(())).unwrap();
+            ctx.captured_json.take()
+        });
+        assert_eq!(captured, Some(expected));
+        assert!(
+            out.is_empty(),
+            "captured JSON must not serialize into `out`"
+        );
     }
 }

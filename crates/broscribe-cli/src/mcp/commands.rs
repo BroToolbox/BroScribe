@@ -56,18 +56,28 @@ impl CommandJob {
             paths.data_dir = data_dir;
             let mut out = Vec::new();
             let mut err = std::io::sink();
-            crate::Ctx::scoped(deps, true, None, paths, None, &mut out, &mut err, |ctx| {
-                ctx.env_selectors = runtime_mode.env_selectors();
-                ctx.request_input = input;
-                ctx.request_library = Some(library);
-                ctx.request_cancel = Some(cancel_flag);
-                ctx.request_progress = Some(progress);
-                ctx.request_edit_history = Some(edit_history);
-                cancel.check()?;
-                crate::cmd::dispatch(ctx, command)
-            })?;
-            serde_json::from_slice(&out)
-                .map_err(|e| Error::Internal(format!("command did not return a JSON result: {e}")))
+            let captured =
+                crate::Ctx::scoped(deps, true, None, paths, None, &mut out, &mut err, |ctx| {
+                    ctx.env_selectors = runtime_mode.env_selectors();
+                    ctx.request_input = input;
+                    ctx.request_library = Some(library);
+                    ctx.request_cancel = Some(cancel_flag);
+                    ctx.request_progress = Some(progress);
+                    ctx.request_edit_history = Some(edit_history);
+                    ctx.capture_json = true;
+                    cancel.check()?;
+                    crate::cmd::dispatch(ctx, command)?;
+                    Ok::<_, Error>(ctx.captured_json.take())
+                })?;
+            match captured {
+                Some(value) if out.iter().all(u8::is_ascii_whitespace) => Ok(value),
+                Some(_) => Err(Error::Internal(
+                    "command wrote multiple JSON results".into(),
+                )),
+                None => serde_json::from_slice(&out).map_err(|e| {
+                    Error::Internal(format!("command did not return a JSON result: {e}"))
+                }),
+            }
         })();
         let _ = reply.send(result);
     }

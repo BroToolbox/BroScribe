@@ -2395,8 +2395,7 @@ fn sign(ctx: &mut Ctx<'_>, keys: &[String], key_file: Option<&Path>) -> Result<(
         sign_manifest(ctx.deps.secrets.as_ref(), &labels, &manifest, now, &cancel)?
     };
     if ctx.json {
-        let value = crate::to_value(&signed)?;
-        return crate::print_json(ctx.out, &value);
+        return ctx.emit_json(crate::to_value(&signed)?);
     }
     for signer in &signed.signers {
         ctx.note(format!(

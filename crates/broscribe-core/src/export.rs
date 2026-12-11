@@ -179,7 +179,7 @@ pub fn render_export(
         ExportFormat::Text => text(meeting, people, &included, timestamps),
         ExportFormat::Json => {
             let v = json_value(meeting, people, &included, timestamps);
-            let mut s = serde_json::to_string_pretty(&v)
+            let mut s = serde_json::to_string(&v)
                 .map_err(|e| Error::Internal(format!("serialising export: {e}")))?;
             s.push('\n');
             s

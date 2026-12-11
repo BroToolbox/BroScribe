@@ -369,3 +369,13 @@ fn parity_export_includes_detected_app_and_the_summarys_own_instructions() {
     .unwrap();
     assert!(!md.content.contains("Include only synthetic examples"));
 }
+
+#[test]
+fn json_export_is_compact_single_line() {
+    let m = meeting();
+    let doc = render_export(&m, &people(), &all(), ExportFormat::Json, true).unwrap();
+    assert!(doc.content.ends_with('\n'));
+    assert_eq!(doc.content.lines().count(), 1, "JSON export is compact");
+    let parsed: Value = serde_json::from_str(&doc.content).unwrap();
+    assert_eq!(parsed["meeting"]["id"], m.id.as_str());
+}

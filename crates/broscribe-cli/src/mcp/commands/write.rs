@@ -6,7 +6,7 @@ use super::*;
 #[tool_router(router = command_writes, vis = "pub(in crate::mcp)")]
 impl Server {
     #[tool(
-        description = "Start a new recording through the background agent.",
+        description = "Start a recording via the agent.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -33,7 +33,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Pause capture. Requires the exact session.",
+        description = "Pause an active recording session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -58,7 +58,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Resume the paused recording. Requires the exact session.",
+        description = "Resume a paused recording session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -83,7 +83,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Stop capture and queue saving and final processing. Requires the exact session.",
+        description = "Stop recording and queue final processing.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -108,7 +108,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Transcribe the recording so far while capture continues. Requires the exact session.",
+        description = "Transcribe the recording so far while capture continues.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -133,7 +133,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Optional bookmark label. Applies only to the named recording session.",
+        description = "Add a bookmark to a recording session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -159,7 +159,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Note text to save. Applies only to the named recording session.",
+        description = "Save a timestamped note in a recording session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -185,7 +185,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Language tag (BCP 47). Applies only to the named recording session.",
+        description = "Set a recording session's language (BCP 47).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -211,7 +211,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Tag changes (+tag or tag adds, -tag removes). Applies only to the named recording session.",
+        description = "Add or remove tags on a recording session.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -264,7 +264,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Rename the exact active or stopped recording before it is published.",
+        description = "Rename an active or stopped recording before publish.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -291,7 +291,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set automatic stop for this session or link it to a detected call. Automatic stop saves the recording.",
+        description = "Toggle auto-stop for a recording or link it to a detected call.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -373,7 +373,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Name, confirm or clear one live turn using the exact evidence shown in the live preview.",
+        description = "Name, confirm or clear a live turn using its preview evidence.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -500,7 +500,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Import media from a file, folder or inline manifest using Copy or Reference and the configured processing policy.",
+        description = "Import media from a path or inline manifest (Copy or Reference only).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -519,7 +519,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Reconcile or rebuild the derived search index, using library files as the source.",
+        description = "Reconcile or rebuild the derived search index from library files.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -594,7 +594,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Save an available meeting audio range as a WAV at a new visible .wav file outside the library and data folder.",
+        description = "Export a meeting audio range to a new .wav outside the library/data dir.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -622,7 +622,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Save a listed voice sample as a WAV at a new visible .wav file outside the library and data folder.",
+        description = "Export a voice sample to a new .wav outside the library/data dir.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -799,7 +799,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Make BroScribe's windows light, dark, or follow the system's appearance.",
+        description = "Set window theme (`system`, `light` or `dark`).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -933,7 +933,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Replace the saved recognition word list if it still matches the given baseline. Requires confirmation.",
+        description = "Replace saved word list matching baseline (requires confirm: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -969,7 +969,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Remove a saved recognition word or phrase by its exact text.",
+        description = "Remove a saved recognition word (requires confirm: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1132,7 +1132,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Select a model for one role. Changing the speaker embedding model can re-embed the library.",
+        description = "Select a model for a role (changing speaker_embedding may re-embed).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1270,7 +1270,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Enroll your voice from microphone capture or a saved meeting. Without confirm: true it only returns the plan (source and what is kept).",
+        description = "Enroll your voice from mic or meeting (previews plan unless confirm: true).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1320,7 +1320,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Transcribe a short test from a microphone or model example. Optionally save it as a meeting.",
+        description = "Run a short test transcription from mic or bundled example.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1387,7 +1387,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Check and record the setup permission step. Optionally request one native audio permission.",
+        description = "Check/record setup audio permissions; optionally request one.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1413,7 +1413,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Play a synthetic test signal and measure echo. Optionally save the result and echo handling.",
+        description = "Run synthetic echo check; optionally save result and echo handling.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1466,7 +1466,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Create a reusable template, or duplicate one by supplying its definition under a new ID.",
+        description = "Create a reusable template under a new ID.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1494,7 +1494,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Change a template. Pass the displayed definition as a baseline to refuse conflicting edits.",
+        description = "Edit a template (optionally fenced by displayed baseline).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1709,7 +1709,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Set the public Google calendar OAuth client ID. Set the client secret through the desktop app or CLI.",
+        description = "Set public Google OAuth client ID (secret stays in CLI/app).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1771,7 +1771,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Replace the remote calendar selection using both generation fences from the catalog.",
+        description = "Replace remote calendar selection fenced by catalog generations.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2020,7 +2020,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Export requested meeting sections to a new visible file outside the library and data folder, with the format’s .md, .txt or .json extension.",
+        description = "Export meeting sections to a new .md/.txt/.json file outside library/data dir.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2048,7 +2048,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Durably dismiss a permanently failed background job from Activity without deleting its files or recordings.",
+        description = "Dismiss a permanently failed job from Activity without deleting files.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

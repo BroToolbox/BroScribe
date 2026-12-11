@@ -387,13 +387,10 @@ fn preview(ctx: &mut Ctx<'_>, a: &ImportArgs) -> Result<()> {
     };
     let count = recordings.len();
     if mcp {
-        return crate::print_json(
-            ctx.out,
-            &json!({
-                "dry_run": true, "kind": kind, "count": count, "recordings": recordings,
-                "skipped_count": skipped.len(), "issues": issues,
-            }),
-        );
+        return ctx.emit_json(json!({
+            "dry_run": true, "kind": kind, "count": count, "recordings": recordings,
+            "skipped_count": skipped.len(), "issues": issues,
+        }));
     }
     let value = json!({"dry_run": true, "kind": kind, "count": count, "recordings": recordings, "skipped": skipped, "issues": issues});
     ctx.emit(value, |out| {
