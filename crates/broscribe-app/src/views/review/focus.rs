@@ -520,28 +520,60 @@ impl ReviewView {
             .into_iter()
             .map(|option| option.person)
             .collect::<Vec<_>>();
+        let (voices_loading, keep_cached, stop_excluded) = {
+            let Some(naming) = self.naming.as_mut().filter(|naming| naming.key == key) else {
+                return;
+            };
+            let mut excluded_dropped = false;
+            naming.reference_voices.retain(|_, clip| {
+                let is_excluded = matches!(
+                    &clip.source,
+                    crate::views::people::ClipSource::Meeting { meeting_id, .. }
+                        if excluded.contains(meeting_id)
+                );
+                if is_excluded {
+                    excluded_dropped = true;
+                }
+                !is_excluded
+            });
+            if naming.reference_request.3 != excluded {
+                naming.reference_load = None;
+            }
+            let stop_excluded = excluded_dropped
+                && self
+                    .playback
+                    .active()
+                    .and_then(|key| key.strip_prefix(REFERENCE_PREFIX))
+                    .is_some_and(|active| {
+                        !naming
+                            .reference_voices
+                            .keys()
+                            .any(|person| person.as_str() == active)
+                    });
+            (
+                naming.picker.read(cx).voices_loading(),
+                !naming.reference_voices.is_empty() || !naming.reference_labels.is_empty(),
+                stop_excluded,
+            )
+        };
+        if stop_excluded {
+            self.stop_focus_reference(cx);
+        }
+        if voices_loading && keep_cached {
+            return;
+        }
         let Some(naming) = self.naming.as_mut().filter(|naming| naming.key == key) else {
             return;
         };
-        if naming.picker.read(cx).voices_loading()
-            && (!naming.reference_voices.is_empty() || !naming.reference_labels.is_empty())
-        {
-            return;
-        }
         let state = self.state.read(cx);
         let people_revision = state.people_revision();
         let request = (people_revision, state.meetings_revision(), people, excluded);
         if naming.reference_request == request {
             return;
         }
-        naming.reference_voices.retain(|person, clip| {
-            request.2.contains(person)
-                && !matches!(
-                    &clip.source,
-                    crate::views::people::ClipSource::Meeting { meeting_id, .. }
-                        if request.3.contains(meeting_id)
-                )
-        });
+        naming
+            .reference_voices
+            .retain(|person, _| request.2.contains(person));
         naming
             .reference_labels
             .retain(|person, _| request.2.contains(person));

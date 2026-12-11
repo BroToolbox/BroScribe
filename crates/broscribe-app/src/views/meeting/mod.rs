@@ -3031,17 +3031,40 @@ impl MeetingView {
             }
         }
         if let Some(origin) = self.reference_voice_origin {
-            self.reference_voice_origin = match origin {
-                ReferenceVoiceOrigin::Card(speaker) if review_voices.contains(&speaker) => {
-                    Some(ReferenceVoiceOrigin::Card(speaker))
+            let active_person = self
+                .samples
+                .active()
+                .and_then(|key| key.strip_prefix(REFERENCE_VOICE_PREFIX))
+                .and_then(|id| PersonId::parse(id).ok());
+            self.reference_voice_origin = active_person.and_then(|person| {
+                let card_offers = |speaker| {
+                    voice_review_rows(&data).any(|(row, conflict)| {
+                        row.id == speaker && conflict.people().any(|id| id == &person)
+                    })
+                };
+                let row_offers = |speaker| {
+                    data.speakers.iter().any(|row| {
+                        row.id == speaker
+                            && ((!row.review_dismissed
+                                && row.proposal.as_ref().is_some_and(|p| p.person_id == person))
+                                || visible_conflict(&data.meeting, row.id).is_some_and(
+                                    |conflict| conflict.people().any(|id| id == &person),
+                                ))
+                    })
+                };
+                match origin {
+                    ReferenceVoiceOrigin::Card(speaker) if card_offers(speaker) => {
+                        Some(ReferenceVoiceOrigin::Card(speaker))
+                    }
+                    ReferenceVoiceOrigin::Card(speaker)
+                    | ReferenceVoiceOrigin::Speaker(speaker)
+                        if row_offers(speaker) =>
+                    {
+                        Some(ReferenceVoiceOrigin::Speaker(speaker))
+                    }
+                    _ => Self::reference_voice_origin_in(&data, &person),
                 }
-                ReferenceVoiceOrigin::Card(speaker) | ReferenceVoiceOrigin::Speaker(speaker)
-                    if data.speakers.iter().any(|row| row.id == speaker) =>
-                {
-                    Some(ReferenceVoiceOrigin::Speaker(speaker))
-                }
-                _ => None,
-            };
+            });
         }
         // The current sample follows its clip; a clip that is no longer a
         // candidate stops (its text would describe another clip).
@@ -3848,9 +3871,10 @@ impl MeetingView {
         self.samples.is_playing(&key) || self.samples.is_pending(&key)
     }
 
-    #[cfg(test)]
-    fn default_reference_voice_origin(&self, person: &PersonId) -> Option<ReferenceVoiceOrigin> {
-        let data = self.data.as_ref()?;
+    fn reference_voice_origin_in(
+        data: &MeetingData,
+        person: &PersonId,
+    ) -> Option<ReferenceVoiceOrigin> {
         voice_review_rows(data)
             .find(|(_, conflict)| conflict.people().any(|id| id == person))
             .map(|(row, _)| ReferenceVoiceOrigin::Card(row.id))
@@ -3868,6 +3892,12 @@ impl MeetingView {
                     })
                     .map(|row| ReferenceVoiceOrigin::Speaker(row.id))
             })
+    }
+
+    #[cfg(test)]
+    fn default_reference_voice_origin(&self, person: &PersonId) -> Option<ReferenceVoiceOrigin> {
+        let data = self.data.as_ref()?;
+        Self::reference_voice_origin_in(data, person)
     }
 
     /// Plays (or stops) `person`'s known voice from a specific card or Who spoke
