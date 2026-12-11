@@ -836,7 +836,7 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
     );
     let p2 = frame.document_prompt(
         "[00:10:00] S2: Part two.",
-        "",
+        "[00:10:05] Note: Priority.",
         Some(Part {
             index: 2,
             count: 2,
@@ -844,11 +844,17 @@ fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
             to_s: 1200.0,
         }),
     );
-    let idx1 = p1.find("This is part 1 of 2").unwrap();
-    let idx2 = p2.find("This is part 2 of 2").unwrap();
-    assert_eq!(idx1, idx2);
-    assert_eq!(&p1[..idx1], &p2[..idx2]);
-    assert!(p1[..idx1].contains("</instructions>"));
+    let prefix_end1 = p1.find("This is part 1 of 2").unwrap();
+    let prefix_end2 = p2.find("The ## Notes block contains").unwrap();
+    assert_eq!(prefix_end1, prefix_end2);
+    assert_eq!(
+        &p1[..prefix_end1],
+        &p2[..prefix_end2],
+        "chunks with and without notes must share an identical static prefix through ## Participants"
+    );
+    assert!(p1[..prefix_end1].contains("</instructions>"));
+    assert!(p1[..prefix_end1].contains("## Participants"));
+    assert!(prefix_end2 < p2.find("This is part 2 of 2").unwrap());
 
     let reduced = frame.reduce_prompt(
         &[Spanned {

@@ -61,9 +61,8 @@ pub const ENV_ALLOW_WINDOWS: [&str; 18] = [
     "OS",
 ];
 
-/// Largest stdout accepted from a child (also the cap on a reply file).
-/// Maximum stdout collected from one child process; anything larger fails
-/// the call cleanly instead of growing unbounded.
+/// Largest stdout accepted from a child (also the cap on a reply file);
+/// anything larger fails the call cleanly instead of growing unbounded.
 pub(super) const MAX_STDOUT: usize = 32 << 20;
 /// Substring of the inference error returned when child stdout exceeds [`MAX_STDOUT`].
 pub(super) const STDOUT_TOO_LARGE: &str = "wrote more than ";

@@ -183,12 +183,15 @@ fn read_reply_with_limit(
     Ok(Ok(text))
 }
 
-/// Privacy-safe cache key `(normalized_origin, normalized_path)` for
-/// `GET {base_url}/models`. Never contains credentials.
+/// Privacy-safe cache key `(provider_id, origin, path, sha256(api_key))` for
+/// `GET {base_url}/models`. Never stores raw credentials.
 pub(super) fn models_cache_key(
     entry: &ProviderEntry,
     config: &ProviderConfig,
-) -> Result<(String, String)> {
+    api_key: Option<&str>,
+) -> Result<crate::execution::ModelsCacheKey> {
+    use sha2::Digest as _;
+
     let base = base_url(entry, config)?;
     let addr = parse_provider_address(base)?;
     let origin = normalized_origin(base)?;
@@ -197,24 +200,72 @@ pub(super) fn models_cache_key(
         Some(idx) => after_scheme[idx..].trim_end_matches('/'),
         None => "",
     };
-    Ok((origin, format!("{base_path}/models")))
+    let credential_fingerprint = api_key
+        .filter(|k| !k.is_empty())
+        .map(|key| sha2::Sha256::digest(key.as_bytes()).into());
+    Ok(crate::execution::ModelsCacheKey {
+        provider_id: entry.id.clone(),
+        origin,
+        path: format!("{base_path}/models"),
+        credential_fingerprint,
+    })
 }
 
 /// Result of a live `GET {base_url}/models` call.
 pub(super) enum ModelsHttpReply {
-    Body { text: String, etag: Option<String> },
-    NotModified { etag: Option<String> },
+    Body {
+        text: String,
+        etag: Option<String>,
+        no_store: bool,
+    },
+    NotModified {
+        /// `true` when the `304` omitted `ETag` or echoed the exact cached
+        /// validator; `false` when it carried a mismatched or malformed `ETag`.
+        validator_matches: bool,
+        no_store: bool,
+    },
 }
 
+/// Parses a single RFC 9110 entity-tag (`"..."` or `W/"..."`), rejecting
+/// wildcards (`*`), whitespace/CTLs, internal `"`, and duplicate `ETag` headers.
 fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
-    headers
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty() && s.len() <= 512 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    let mut iter = headers.get_all("etag").iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.len() > 512 {
+        return None;
+    }
+    let opaque = raw.strip_prefix("W/").unwrap_or(raw);
+    if opaque.len() >= 2
+        && opaque.starts_with('"')
+        && opaque.ends_with('"')
+        && opaque[1..opaque.len() - 1]
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Whether any `Cache-Control` response header contains the `no-store`
+/// directive (or is non-UTF-8, failing closed against caching).
+fn has_cache_control_no_store(headers: &ureq::http::HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().any(|value| {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        raw.split(',').any(|directive| {
+            directive
+                .split('=')
+                .next()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("no-store"))
         })
-        .map(str::to_owned)
+    })
 }
 
 /// `GET {base_url}/models` of an OpenAI-compatible provider with its stored
@@ -224,7 +275,7 @@ fn header_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
 pub(super) fn get_models(
     entry: &ProviderEntry,
     config: &ProviderConfig,
-    api_key: Option<String>,
+    api_key: Option<&str>,
     if_none_match: Option<&str>,
     timeout: Duration,
     execution: &ExecutionContext,
@@ -250,9 +301,17 @@ pub(super) fn get_models(
         Error::Inference(format!("{}: request failed ({})", entry.id, error_kind(&e)))
     })?;
     let status = resp.status().as_u16();
+    let etag_present = resp.headers().contains_key("etag");
     let etag = header_etag(resp.headers());
-    if status == 304 && if_none_match.is_some() {
-        return Ok(ModelsHttpReply::NotModified { etag });
+    let no_store = has_cache_control_no_store(resp.headers());
+    if status == 304
+        && let Some(sent_etag) = if_none_match
+    {
+        let validator_matches = !etag_present || etag.as_deref() == Some(sent_etag);
+        return Ok(ModelsHttpReply::NotModified {
+            validator_matches,
+            no_store,
+        });
     }
     if !(200..300).contains(&status) {
         return Err(Error::Inference(format!("{}: HTTP {status}", entry.id)));
@@ -264,7 +323,11 @@ pub(super) fn get_models(
             error_kind(&e)
         ))
     })?;
-    Ok(ModelsHttpReply::Body { text, etag })
+    Ok(ModelsHttpReply::Body {
+        text,
+        etag,
+        no_store,
+    })
 }
 
 /// Substring of the inference error returned when an HTTP reply exceeds the byte cap.
@@ -968,5 +1031,27 @@ pub(crate) mod tests {
         assert_eq!(err.code(), "inference");
         assert!(err.to_string().contains("reply too large"), "{err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn header_etag_enforces_rfc9110_syntax() {
+        for (raw, want) in [
+            ("\"models-v1\"", Some("\"models-v1\"")),
+            ("W/\"models-v1\"", Some("W/\"models-v1\"")),
+            ("*", None),
+            ("W/*", None),
+            ("w/\"models-v1\"", None),
+            ("\"has space\"", None),
+            ("\"inner\"quote\"", None),
+            ("unquoted", None),
+        ] {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("etag", raw.parse().unwrap());
+            assert_eq!(header_etag(&headers).as_deref(), want, "etag={raw}");
+        }
+        let mut dup = ureq::http::HeaderMap::new();
+        dup.append("etag", "\"v1\"".parse().unwrap());
+        dup.append("etag", "\"v2\"".parse().unwrap());
+        assert_eq!(header_etag(&dup), None);
     }
 }

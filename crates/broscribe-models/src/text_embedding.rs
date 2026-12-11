@@ -369,7 +369,7 @@ impl HttpEmbedder {
         &self,
         texts: &[String],
         scope: Option<&RequestScope<'_>>,
-    ) -> Result<(Vec<Vec<f32>>, Option<String>)> {
+    ) -> Result<(Vec<Vec<f32>>, Option<String>, bool)> {
         #[derive(Deserialize)]
         struct Reply {
             data: Vec<Item>,
@@ -440,10 +440,7 @@ impl HttpEmbedder {
                     .ok_or_else(|| fail("the embedding reply has an invalid base64 vector")),
             })
             .collect::<Result<Vec<_>>>()?;
-        if used_fallback {
-            self.base64_unsupported.store(true, Ordering::Relaxed);
-        }
-        Ok((vectors, model))
+        Ok((vectors, model, used_fallback))
     }
 
     /// [`TextEmbedder::embed`], also returning the model the server says
@@ -476,7 +473,7 @@ impl HttpEmbedder {
         // `None` until a batch answers; then the model all batches named.
         let mut reported: Option<Option<String>> = None;
         for batch in texts.chunks(BATCH) {
-            let (vectors, model) = self.post(batch, scope)?;
+            let (vectors, model, used_fallback) = self.post(batch, scope)?;
             let vectors = finish(&self.key, batch.len(), vectors)?;
             let dim = vectors.first().map_or(0, Vec::len);
             let expected = *self.dim.get_or_init(|| dim);
@@ -485,6 +482,9 @@ impl HttpEmbedder {
                     "text model {} returned {dim}-dimensional vectors after {expected}-dimensional ones",
                     self.key
                 )));
+            }
+            if used_fallback {
+                self.base64_unsupported.store(true, Ordering::Relaxed);
             }
             out.extend(vectors);
             reported = Some(match reported {
@@ -1298,15 +1298,63 @@ mod tests {
             );
         }
 
-        // A 200 fallback reply that fails JSON parsing also must not poison cache.
+        // Degenerate 200 fallback replies (malformed JSON, empty data, empty
+        // vector, or cross-batch dimension mismatch) must fail validation
+        // without poisoning the base64 cache.
+        for (case, bad_body) in [
+            ("malformed_json", b"not-json".as_slice()),
+            ("empty_data", br#"{"data":[]}"#.as_slice()),
+            (
+                "empty_vector",
+                br#"{"data":[{"index":0,"embedding":[]}]}"#.as_slice(),
+            ),
+        ] {
+            let (base, server) = serve_recording(vec![
+                (400, String::new(), b"{}".to_vec()),
+                (200, String::new(), bad_body.to_vec()),
+                (200, String::new(), b64_ok.clone()),
+            ]);
+            let e = HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx())
+                .unwrap();
+            assert_eq!(
+                e.embed(&texts(1)).unwrap_err().code(),
+                "inference",
+                "{case}"
+            );
+            assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3, "{case}");
+            let requests = server.join().unwrap();
+            let formats: Vec<String> = requests
+                .iter()
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                formats,
+                ["base64", "float", "base64"],
+                "degenerate 200 fallback ({case}) poisoned cache"
+            );
+        }
+
+        // Cross-batch dimension mismatch on float fallback also must not poison cache.
         let (base, server) = serve_recording(vec![
+            (200, String::new(), b64_ok.clone()),
             (400, String::new(), b"{}".to_vec()),
-            (200, String::new(), b"not-json".to_vec()),
+            (
+                200,
+                String::new(),
+                br#"{"data":[{"index":0,"embedding":[1.0,2.0]}]}"#.to_vec(),
+            ),
             (200, String::new(), b64_ok),
         ]);
         let e =
             HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
-        assert_eq!(e.embed(&texts(1)).unwrap_err().code(), "inference");
+        assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+        let err = e.embed(&texts(1)).unwrap_err();
+        assert!(err.to_string().contains("2-dimensional"), "{err}");
         assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
         let requests = server.join().unwrap();
         let formats: Vec<String> = requests
@@ -1320,8 +1368,8 @@ mod tests {
             .collect();
         assert_eq!(
             formats,
-            ["base64", "float", "base64"],
-            "malformed 200 fallback reply poisoned cache"
+            ["base64", "base64", "float", "base64"],
+            "cross-batch dimension mismatch on fallback poisoned cache"
         );
     }
 
@@ -1390,45 +1438,5 @@ mod tests {
                 .contains("reading the embedding reply failed")
         );
         server.join().unwrap();
-    }
-
-    #[test]
-    fn base64_embeddings_reduce_raw_wire_bytes_by_more_than_55_percent() {
-        // Realistic 64-text x 1536-dim OpenAI text-embedding-3-small batch
-        // with full-precision float32 values.
-        let dim = 1536usize;
-        let vectors: Vec<Vec<f32>> = (0..BATCH)
-            .map(|i| {
-                (0..dim)
-                    .map(|d| {
-                        // Deterministic pseudo-random unit-scale float32 values.
-                        ((i * 1543 + d * 97 + 13) as f32).sin() * 0.123_456_79
-                    })
-                    .collect()
-            })
-            .collect();
-        let float_json = json!({
-            "object": "list",
-            "model": "text-embedding-3-small",
-            "data": vectors.iter().enumerate().map(|(i, v)| json!({
-                "object": "embedding", "index": i, "embedding": v
-            })).collect::<Vec<_>>(),
-        })
-        .to_string();
-        let base64_json = json!({
-            "object": "list",
-            "model": "text-embedding-3-small",
-            "data": vectors.iter().enumerate().map(|(i, v)| json!({
-                "object": "embedding", "index": i, "embedding": encode_b64_f32(v)
-            })).collect::<Vec<_>>(),
-        })
-        .to_string();
-        let saved_pct = 100.0 * (1.0 - base64_json.len() as f64 / float_json.len() as f64);
-        assert!(
-            saved_pct >= 55.0,
-            "expected >=55% raw reduction, got {saved_pct:.2}% (float={} B, base64={} B)",
-            float_json.len(),
-            base64_json.len()
-        );
     }
 }

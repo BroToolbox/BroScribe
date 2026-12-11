@@ -468,6 +468,58 @@ fn copy_file(
     Ok(out)
 }
 
+/// Maximum size accepted when reading a sibling model's `.verified` marker for
+/// cross-model file reuse.
+const MAX_SIBLING_MARKER_BYTES: u64 = 64 * 1024;
+
+/// Reads and parses a sibling model's `.verified` marker without following
+/// symlinks/reparse points, blocking on special files, or reading unbounded bytes.
+fn read_sibling_verified_marker(marker_path: &Path) -> Option<VerifiedMarker> {
+    let meta = fs::symlink_metadata(marker_path).ok()?;
+    if !meta.is_file()
+        || broscribe_platform::release_layout::is_reparse(&meta)
+        || meta.len() > MAX_SIBLING_MARKER_BYTES
+    {
+        return None;
+    }
+    let file =
+        broscribe_platform::open_regular_nofollow(File::options().read(true), marker_path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_SIBLING_MARKER_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_SIBLING_MARKER_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Resolves a `/`-separated relative path inside `root` while verifying that
+/// every intermediate component is a non-reparse directory and the leaf is a
+/// non-reparse regular file matching `expected_bytes`.
+fn resolve_regular_under_dir(root: &Path, rel: &str, expected_bytes: u64) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            return None;
+        }
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if broscribe_platform::release_layout::is_reparse(&meta) {
+            return None;
+        }
+        if parts.peek().is_some() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() || meta.len() != expected_bytes {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
 /// Looks for a verified copy of `f` (same filename, exact byte length, and
 /// matching SHA-256) in another already-installed model inside `store`. When
 /// found, copies it locally into `dest` while re-hashing every byte; if the
@@ -508,9 +560,12 @@ fn try_reuse_installed_file(
             continue;
         }
         let marker_path = other_dir.join(VERIFIED_MARKER);
-        let Ok(marker) = broscribe_core::fsutil::read_json::<VerifiedMarker>(&marker_path) else {
+        let Some(marker) = read_sibling_verified_marker(&marker_path) else {
             continue;
         };
+        if marker.id != other_id {
+            continue;
+        }
         for installed in &marker.files {
             if !safe_model_path(&installed.path)
                 || installed.bytes != f.bytes
@@ -524,21 +579,18 @@ fn try_reuse_installed_file(
             if file_name != Some(target_name) {
                 continue;
             }
-            let candidate = other_dir.join(&installed.path);
-            let Ok(file_meta) = fs::symlink_metadata(&candidate) else {
+            let Some(candidate) = resolve_regular_under_dir(&other_dir, &installed.path, f.bytes)
+            else {
                 continue;
             };
-            if !file_meta.is_file()
-                || broscribe_platform::release_layout::is_reparse(&file_meta)
-                || file_meta.len() != f.bytes
-            {
-                continue;
-            }
             let Ok(src_file) =
                 broscribe_platform::open_regular_nofollow(File::options().read(true), &candidate)
             else {
                 continue;
             };
+            if !src_file.metadata().is_ok_and(|m| m.len() == f.bytes) {
+                continue;
+            }
             let reader = Bounded {
                 inner: Stopping {
                     inner: src_file,
@@ -603,19 +655,39 @@ fn prefers_identity_encoding(url: &str) -> bool {
     .any(|ext| name.ends_with(ext))
 }
 
-/// Strong entity-tag suitable for RFC 9110 `If-Range` (never weak `W/` tags).
+/// Strong RFC 9110 entity-tag suitable for `If-Range` (never weak `W/` tags,
+/// no whitespace/CTLs, no internal `"`, no `*`).
 fn strong_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
-    let raw = headers.get("etag")?.to_str().ok()?.trim();
+    let mut iter = headers.get_all("etag").iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
     if raw.len() >= 2
         && raw.len() <= 512
         && raw.starts_with('"')
         && raw.ends_with('"')
-        && raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && raw[1..raw.len() - 1]
+            .bytes()
+            .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
     {
         Some(raw.to_owned())
     } else {
         None
     }
+}
+
+/// Whether any `Content-Encoding` header is non-UTF-8, empty, or names a
+/// coding other than `identity` (failing closed).
+fn has_non_identity_content_encoding(headers: &ureq::http::HeaderMap) -> bool {
+    headers.get_all("content-encoding").iter().any(|value| {
+        let Ok(raw) = value.to_str() else {
+            return true;
+        };
+        raw.split(',')
+            .any(|tok| !tok.trim().eq_ignore_ascii_case("identity"))
+    })
 }
 
 /// Strictly parses `Content-Range: bytes <start>-<end>/<total>`.
@@ -741,13 +813,9 @@ fn download(
         };
 
         let status = response.status().as_u16();
-        let expected_left = if resuming && status == 206 {
-            if response
-                .headers()
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
-            {
+        let is_partial = resuming && status == 206;
+        let expected_left = if is_partial {
+            if has_non_identity_content_encoding(response.headers()) {
                 return Err(Error::io(
                     context(),
                     std::io::Error::new(
@@ -791,29 +859,41 @@ fn download(
                 ));
             }
             let left = pinned - written;
+            match response.body().content_length() {
+                Some(announced) if announced == left => {}
+                Some(announced) => {
+                    return Err(Error::io(
+                        context(),
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "size mismatch: the server announces {announced} remaining bytes; {left} are pinned"
+                            ),
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(Error::io(
+                        context(),
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "206 Partial Content reply missing uncompressed Content-Length header",
+                        ),
+                    ));
+                }
+            }
+            left
+        } else if status == 200 {
             if let Some(announced) = response.body().content_length()
-                && announced > left
+                && announced != pinned
             {
                 return Err(Error::io(
                     context(),
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
-                            "the server announces {announced} remaining bytes; {left} are pinned"
+                            "size mismatch: the server announces {announced} bytes; {pinned} are pinned"
                         ),
-                    ),
-                ));
-            }
-            left
-        } else if status == 200 {
-            if let Some(announced) = response.body().content_length()
-                && announced > pinned
-            {
-                return Err(Error::io(
-                    context(),
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("the server announces {announced} bytes; {pinned} are pinned"),
                     ),
                 ));
             }
@@ -846,9 +926,18 @@ fn download(
             file = Some(create(dest)?);
         }
         let w = file.as_mut().expect("partial file opened");
+        let body_reader = if is_partial {
+            response
+                .into_body()
+                .into_with_config()
+                .limit(expected_left.saturating_add(1))
+                .reader()
+        } else {
+            response.into_body().into_reader()
+        };
         let mut reader = Bounded {
             inner: Stopping {
-                inner: response.into_body().into_reader(),
+                inner: body_reader,
                 stop,
             },
             left: expected_left,
@@ -2725,8 +2814,9 @@ mod tests {
                 ),
                 (
                     format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nConnection: close\r\n\r\n",
-                        total - 1
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - 4
                     ),
                     payload[4..].to_vec(),
                 ),
@@ -2821,22 +2911,25 @@ mod tests {
                 ),
                 (
                     format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-{}/{total}\r\nConnection: close\r\n\r\n",
-                        total - 1
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - 2
                     ),
                     payload[2..4].to_vec(),
                 ),
                 (
                     format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nConnection: close\r\n\r\n",
-                        total - 1
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - 4
                     ),
                     payload[4..6].to_vec(),
                 ),
                 (
                     format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-{}/{total}\r\nConnection: close\r\n\r\n",
-                        total - 1
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - 6
                     ),
                     payload[6..8].to_vec(),
                 ),
@@ -2853,7 +2946,10 @@ mod tests {
             &x(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("ended early"), "{err}");
+        assert!(
+            matches!(&err, Error::Io { source, .. } if is_transient_read_error(source)),
+            "expected transient read error after exhausting retries, got: {err:?}"
+        );
         let reqs_exhaust = server_exhaust.finish();
         assert_eq!(
             reqs_exhaust.len(),
@@ -3112,5 +3208,225 @@ mod tests {
             wav_reqs.len()
         );
         assert_eq!(store.doctor(&model_c, true).unwrap(), Health::Installed);
+    }
+
+    #[test]
+    fn download_rejects_short_uncompressed_content_length_upfront_without_range_retries() {
+        let payload = vec![0x42_u8; 10_000];
+
+        // Case 1: 200 OK with Content-Length: 5000 (pinned = 10000) fails immediately on attempt 1.
+        let data = tempfile::tempdir().unwrap();
+        let server = serve_scripted(
+            "weights.bin",
+            vec![(
+                "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n".into(),
+                payload[..5_000].to_vec(),
+            )],
+        );
+        let mut f = plain("weights.bin", &payload);
+        f.url = server.url.clone();
+        let model = entry("short200", vec![f]);
+        let mut most = 0u64;
+        let err = pull(
+            &model,
+            data.path(),
+            &PullOptions::default(),
+            &mut |done, _| most = most.max(done),
+            &x(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("size mismatch") && err.to_string().contains("pinned"),
+            "{err}"
+        );
+        assert_eq!(most, 0, "short 200 must fail before reading body");
+        let reqs = server.finish_after(Duration::from_millis(80));
+        assert_eq!(
+            reqs.len(),
+            1,
+            "short 200 must not issue Range retries, received {} requests",
+            reqs.len()
+        );
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model, false).unwrap(), Health::Missing);
+        assert!(
+            !store
+                .model_dir("short200")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+
+        // Case 2: 206 Partial Content with Content-Length != expected_left fails upfront.
+        let data2 = tempfile::tempdir().unwrap();
+        let server2 = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n".into(),
+                    payload[..4_000].to_vec(),
+                ),
+                (
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4000-9999/10000\r\nContent-Length: 3000\r\nConnection: close\r\n\r\n".into(),
+                    payload[4_000..7_000].to_vec(),
+                ),
+            ],
+        );
+        let mut f2 = plain("weights.bin", &payload);
+        f2.url = server2.url.clone();
+        let model2 = entry("short206", vec![f2]);
+        let err = pull(
+            &model2,
+            data2.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("size mismatch") && err.to_string().contains("remaining"),
+            "{err}"
+        );
+        assert_eq!(server2.finish().len(), 2);
+
+        // Case 3: 206 Partial Content compressed with gzip (ureq strips Content-Encoding & Content-Length)
+        // is rejected rather than stitching decoded bytes onto a range offset.
+        let data3 = tempfile::tempdir().unwrap();
+        let gz_tail = crate::http::test_gzip::gzip_repeated_ascii(0x42, 6_000);
+        let server3 = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n".into(),
+                    payload[..4_000].to_vec(),
+                ),
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4000-9999/10000\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        gz_tail.len()
+                    ),
+                    gz_tail,
+                ),
+            ],
+        );
+        let mut f3 = plain("weights.bin", &payload);
+        f3.url = server3.url.clone();
+        let model3 = entry("gzip206", vec![f3]);
+        let err = pull(
+            &model3,
+            data3.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("206 Partial Content"),
+            "compressed 206 must be rejected: {err}"
+        );
+        assert_eq!(server3.finish().len(), 2);
+
+        // Case 4: strong_etag rejects weak tags, wildcards, spaces, and internal quotes.
+        for (raw, want) in [
+            ("\"v1-strong\"", Some("\"v1-strong\"")),
+            ("W/\"v1-weak\"", None),
+            ("*", None),
+            ("\"has space\"", None),
+            ("\"inner\"quote\"", None),
+            ("unquoted", None),
+        ] {
+            let mut headers = ureq::http::HeaderMap::new();
+            headers.insert("etag", raw.parse().unwrap());
+            assert_eq!(strong_etag(&headers).as_deref(), want, "etag={raw}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_skips_unsafe_sibling_markers_and_symlinked_intermediate_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let shared = b"synthetic shared audio bytes".to_vec();
+        let outside_file = outside.path().join("jfk.wav");
+        std::fs::write(&outside_file, &shared).unwrap();
+
+        let store = ModelStore::new(data.path());
+        let sha = plain("jfk.wav", &shared).sha256;
+
+        // Sibling 1: .verified is a symlink to an external JSON file.
+        let sib1 = store.root().join("sibling-symlink-marker");
+        std::fs::create_dir_all(&sib1).unwrap();
+        std::fs::write(sib1.join("jfk.wav"), &shared).unwrap();
+        let ext_marker = outside.path().join("marker.json");
+        let marker_json = serde_json::to_vec(&VerifiedMarker {
+            id: "sibling-symlink-marker".into(),
+            sources: Vec::new(),
+            files: vec![InstalledFile {
+                path: "jfk.wav".into(),
+                bytes: shared.len() as u64,
+                sha256: sha.clone(),
+            }],
+        })
+        .unwrap();
+        std::fs::write(&ext_marker, &marker_json).unwrap();
+        symlink(&ext_marker, sib1.join(VERIFIED_MARKER)).unwrap();
+
+        // Sibling 2: .verified exceeds MAX_SIBLING_MARKER_BYTES.
+        let sib2 = store.root().join("sibling-oversized-marker");
+        std::fs::create_dir_all(&sib2).unwrap();
+        std::fs::write(sib2.join("jfk.wav"), &shared).unwrap();
+        let mut huge = vec![b' '; (MAX_SIBLING_MARKER_BYTES as usize) + 128];
+        huge[..marker_json.len()].copy_from_slice(&marker_json);
+        std::fs::write(sib2.join(VERIFIED_MARKER), &huge).unwrap();
+
+        // Sibling 3: intermediate path component is a symlink outside the model dir.
+        let sib3 = store.root().join("sibling-symlink-dir");
+        std::fs::create_dir_all(&sib3).unwrap();
+        symlink(outside.path(), sib3.join("nested")).unwrap();
+        let sib3_marker = serde_json::to_vec(&VerifiedMarker {
+            id: "sibling-symlink-dir".into(),
+            sources: Vec::new(),
+            files: vec![InstalledFile {
+                path: "nested/jfk.wav".into(),
+                bytes: shared.len() as u64,
+                sha256: sha,
+            }],
+        })
+        .unwrap();
+        std::fs::write(sib3.join(VERIFIED_MARKER), &sib3_marker).unwrap();
+
+        // All 3 siblings must be skipped cleanly; pull downloads from HTTP instead.
+        let server = serve_scripted(
+            "jfk.wav",
+            vec![(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    shared.len()
+                ),
+                shared.clone(),
+            )],
+        );
+        let mut f = plain("jfk.wav", &shared);
+        f.url = server.url.clone();
+        let target = entry("target-model", vec![f]);
+        assert_eq!(
+            pull(
+                &target,
+                data.path(),
+                &PullOptions::default(),
+                &mut |_, _| {},
+                &x()
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+        assert_eq!(
+            server.finish().len(),
+            1,
+            "all unsafe siblings must be skipped and fetched via HTTP"
+        );
+        assert_eq!(store.doctor(&target, true).unwrap(), Health::Installed);
     }
 }

@@ -587,21 +587,17 @@ Rules:
 - The reply is one JSON object {\"markdown\": \"…\"} whose value is the whole document as Markdown. Reply with the JSON object only.";
 
 const NOTES_RULE: &str = "\
-- The ## Notes block contains timestamped user notes and bookmarks, not spoken transcript. Use them as context and never claim someone said a note.";
+The ## Notes block contains timestamped user notes and bookmarks, not spoken transcript. Use them as context and never claim someone said a note.";
 
 const LINE_LABEL_RULE: &str = "\
 - Some transcript lines are `[hh:mm:ss] P#: text` instead: P# (for example P1) is a person the user identified for that line, not a speaker. When the document refers to them, write the placeholder {{P#}} (for example {{P1}}), never {{S#}}.";
 
 impl Frame<'_> {
-    fn common(&self, p: &mut String, include_notes_rule: bool) {
+    fn common(&self, p: &mut String) {
         p.push_str(RULES);
         p.push('\n');
         if !self.labels.is_empty() {
             p.push_str(LINE_LABEL_RULE);
-            p.push('\n');
-        }
-        if include_notes_rule {
-            p.push_str(NOTES_RULE);
             p.push('\n');
         }
         p.push_str(&language_line(self.language).replace(
@@ -647,7 +643,12 @@ impl Frame<'_> {
                  were given.\n\n",
             ),
         }
-        self.common(&mut p, !notes.is_empty());
+        self.common(&mut p);
+        if !notes.is_empty() {
+            p.push('\n');
+            p.push_str(NOTES_RULE);
+            p.push('\n');
+        }
         if let Some(part) = part {
             p.push_str(&format!(
                 "\nThis is part {} of {}, from {} to {}.\n",
@@ -698,7 +699,7 @@ impl Frame<'_> {
                 format_hms(to_s)
             )),
         }
-        self.common(&mut p, false);
+        self.common(&mut p);
         p.push_str("\n<parts>\n");
         for (i, part) in parts.iter().enumerate() {
             p.push_str(&format!(

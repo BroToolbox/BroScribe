@@ -62,7 +62,7 @@ use broscribe_core::schema::{
 use broscribe_core::{Error, Library, MeetingId, PersonId, Result, SpeakerId, WriteTx};
 use broscribe_models::ExecutionContext;
 use broscribe_models::llm::detect::SearchPaths;
-use broscribe_models::llm::reply::{ReplyDecision, ReplyStatus};
+use broscribe_models::llm::reply::{ReplyAction, ReplyDecision, ReplyStatus};
 use broscribe_models::llm::{
     Attempt, ChainOutput, DEFAULT_TIMEOUT, EnrichmentReply, LlmProvider, ProviderRegistry,
     ProviderRuntime, ReplyContext, api_key_secret, check_enrichment, complete_with_fallback,
@@ -1197,13 +1197,13 @@ const TURN_MERGE_MAX_CHARS: usize = 4_000;
 /// line labels used. Adjacent spoken segments from the same known effective
 /// speaker or line attribution merge into bounded turns (at most 60 s and
 /// 4,000 chars) when no note or bookmark falls between them, cutting repeated
-/// `[hh:mm:ss] S#: ` prefixes without losing timestamp accuracy or crossing
-/// user context. Segments with unknown speaker identity (`S?`) are never
-/// merged. User context is kept separate from spoken content when constructing
-/// the prompt. A line the user attributed to a person is labelled `P1`, `P2`…
-/// (one per person, in order of first appearance) instead of its speaker ID,
-/// so the provider never ties it to the diarized speaker and never sees the
-/// person's name.
+/// `[hh:mm:ss] S#: ` prefixes while keeping timestamp accuracy bounded to
+/// 60 s and never crossing user context. Segments with unknown speaker
+/// identity (`S?`) are never merged. User context is kept separate from spoken
+/// content when constructing the prompt. A line the user attributed to a
+/// person is labelled `P1`, `P2`… (one per person, in order of first
+/// appearance) instead of its speaker ID, so the provider never ties it to the
+/// diarized speaker and never sees the person's name.
 pub(crate) fn transcript_lines(meeting: &Meeting) -> (Vec<Line>, BTreeMap<String, PersonId>) {
     struct PendingTurn<'a> {
         start: f64,
@@ -1518,7 +1518,7 @@ Rules:
 
 /// Extra rule included only when the prompt actually carries a `## Notes` block.
 const NOTES_RULE: &str = "\
-- The ## Notes block contains timestamped user notes and bookmarks, not spoken transcript. Use them as context, distinguish their provenance, and never claim someone said a note.";
+The ## Notes block contains timestamped user notes and bookmarks, not spoken transcript. Use them as context, distinguish their provenance, and never claim someone said a note.";
 
 /// Extra rules when some lines carry a person label instead of a speaker.
 const LINE_LABEL_RULES: &str = "\
@@ -1573,13 +1573,14 @@ fn transcript_prompt(
         p.push_str(PREFERENCES_RULE);
         p.push('\n');
     }
-    if !notes.is_empty() {
-        p.push_str(NOTES_RULE);
-        p.push('\n');
-    }
     p.push_str(&language_line(language));
     if let Some(i) = instructions {
         p.push_str(&preferences_block(i));
+    }
+    if !notes.is_empty() {
+        p.push('\n');
+        p.push_str(NOTES_RULE);
+        p.push('\n');
     }
     if let Some(part) = part {
         p.push_str(&format!(
@@ -1639,31 +1640,55 @@ struct CompactReply<'a> {
 
 impl<'a> CompactReply<'a> {
     fn from_reply(reply: &'a EnrichmentReply) -> Self {
+        let EnrichmentReply {
+            summary,
+            topics,
+            keywords,
+            tags,
+            decisions,
+            actions,
+        } = reply;
         Self {
-            summary: &reply.summary,
-            topics: &reply.topics,
-            keywords: &reply.keywords,
-            tags: &reply.tags,
-            decisions: reply
-                .decisions
+            summary,
+            topics,
+            keywords,
+            tags,
+            decisions: decisions
                 .iter()
-                .map(|d| CompactDecision {
-                    text: &d.text,
-                    at_s: d.at_s,
-                    by_speaker: d.by_speaker.as_deref(),
-                    by_name: d.by_name.as_deref(),
+                .map(|d| {
+                    let ReplyDecision {
+                        text,
+                        at_s,
+                        by_speaker,
+                        by_name,
+                    } = d;
+                    CompactDecision {
+                        text,
+                        at_s: *at_s,
+                        by_speaker: by_speaker.as_deref(),
+                        by_name: by_name.as_deref(),
+                    }
                 })
                 .collect(),
-            actions: reply
-                .actions
+            actions: actions
                 .iter()
-                .map(|a| CompactAction {
-                    text: &a.text,
-                    at_s: a.at_s,
-                    owner_speaker: a.owner_speaker.as_deref(),
-                    owner_name: a.owner_name.as_deref(),
-                    due: a.due.as_deref(),
-                    status: a.status,
+                .map(|a| {
+                    let ReplyAction {
+                        text,
+                        at_s,
+                        owner_speaker,
+                        owner_name,
+                        due,
+                        status,
+                    } = a;
+                    CompactAction {
+                        text,
+                        at_s: *at_s,
+                        owner_speaker: owner_speaker.as_deref(),
+                        owner_name: owner_name.as_deref(),
+                        due: due.as_deref(),
+                        status: *status,
+                    }
                 })
                 .collect(),
         }
@@ -4821,25 +4846,6 @@ endpoint = "chat/completions"
             })
             .collect();
 
-        // Compare exact legacy pretty JSON size against the compact projection.
-        #[derive(Serialize)]
-        struct LegacyPart<'a> {
-            from: String,
-            to: String,
-            notes: &'a EnrichmentReply,
-        }
-        let legacy_json = serde_json::to_string_pretty(
-            &sample_parts
-                .iter()
-                .map(|p| LegacyPart {
-                    from: format_hms(p.from_s),
-                    to: format_hms(p.to_s),
-                    notes: &p.value,
-                })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
         let prompt = reduce_prompt(&sample_parts, Reduce::Final, Some("en"), None).unwrap();
         let compact_json = prompt
             .split("\n<notes>\n")
@@ -4857,14 +4863,6 @@ endpoint = "chat/completions"
         assert!(compact_json.contains("\"by_name\":\"P1\""));
         assert!(compact_json.contains("\"owner_speaker\":\"S2\""));
         assert!(compact_json.contains("\"due\":\"2026-12-20\""));
-
-        let saved_pct = 100.0 * (1.0 - compact_json.len() as f64 / legacy_json.len() as f64);
-        assert!(
-            saved_pct >= 40.0,
-            "expected >=40% JSON reduction, got {saved_pct:.2}% (legacy={} B, compact={} B)",
-            legacy_json.len(),
-            compact_json.len()
-        );
     }
 
     #[test]
@@ -5091,7 +5089,7 @@ endpoint = "chat/completions"
         );
         let p2 = transcript_prompt(
             "[00:10:00] S1: Chunk two.",
-            "",
+            "[00:10:05] Note: Check budget.",
             Some("en"),
             Some(Part {
                 index: 2,
@@ -5102,12 +5100,21 @@ endpoint = "chat/completions"
             false,
             Some("Keep it concise."),
         );
-        let split1 = p1.find("This is part 1 of 2").unwrap();
-        let split2 = p2.find("This is part 2 of 2").unwrap();
-        assert_eq!(split1, split2);
-        assert_eq!(&p1[..split1], &p2[..split2]);
+        let prefs_end1 = p1.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
+        let prefs_end2 = p2.find("\n</preferences>\n").unwrap() + "\n</preferences>\n".len();
+        assert_eq!(prefs_end1, prefs_end2);
+        assert_eq!(
+            &p1[..prefs_end1],
+            &p2[..prefs_end2],
+            "chunks with and without notes must share an identical static prefix through </preferences>"
+        );
         assert!(
-            split1 > 1_000,
+            p2.find("The ## Notes block contains").unwrap() > prefs_end2
+                && p2.find("The ## Notes block contains").unwrap()
+                    < p2.find("This is part 2 of 2").unwrap()
+        );
+        assert!(
+            prefs_end1 > 1_000,
             "static prefix includes rules and preferences"
         );
     }

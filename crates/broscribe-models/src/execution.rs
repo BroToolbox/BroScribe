@@ -36,18 +36,27 @@ pub struct ExecutionContext {
 
 const MAX_MODELS_CACHE_ENTRIES: usize = 64;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ModelsCacheKey {
+    pub(crate) provider_id: String,
+    pub(crate) origin: String,
+    pub(crate) path: String,
+    /// SHA-256 digest of the non-empty Bearer API key (never the raw secret).
+    pub(crate) credential_fingerprint: Option<[u8; 32]>,
+}
+
 #[derive(Default)]
 struct ModelsEtagCache {
-    entries: HashMap<(String, String), (String, Vec<crate::llm::ListedModel>)>,
-    order: VecDeque<(String, String)>,
+    entries: HashMap<ModelsCacheKey, (String, Vec<crate::llm::ListedModel>)>,
+    order: VecDeque<ModelsCacheKey>,
 }
 
 struct Inner {
     process: Arc<dyn ProcessTreeControl>,
     trust: Arc<dyn TrustStore>,
     http: OnceLock<Http>,
-    /// Privacy-safe ETag cache for `GET /models`, keyed only by normalized
-    /// `(origin, path)`. Never stores API keys or auth headers.
+    /// In-process ETag cache for `GET /models`, keyed by `(provider_id, origin,
+    /// path, sha256(api_key))`. Never stores raw API keys or auth headers.
     models_etag_cache: Mutex<ModelsEtagCache>,
 }
 
@@ -94,7 +103,7 @@ impl ExecutionContext {
 
     pub(crate) fn cached_models(
         &self,
-        key: &(String, String),
+        key: &ModelsCacheKey,
     ) -> Option<(String, Vec<crate::llm::ListedModel>)> {
         self.inner
             .models_etag_cache
@@ -107,7 +116,7 @@ impl ExecutionContext {
 
     pub(crate) fn cache_models(
         &self,
-        key: (String, String),
+        key: ModelsCacheKey,
         etag: String,
         models: Vec<crate::llm::ListedModel>,
     ) {
@@ -129,7 +138,7 @@ impl ExecutionContext {
         cache.entries.insert(key, (etag, models));
     }
 
-    pub(crate) fn evict_cached_models(&self, key: &(String, String)) {
+    pub(crate) fn evict_cached_models(&self, key: &ModelsCacheKey) {
         let mut cache = self
             .inner
             .models_etag_cache

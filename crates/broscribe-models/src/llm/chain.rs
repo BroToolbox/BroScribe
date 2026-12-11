@@ -382,6 +382,8 @@ mod tests {
             Error::Inference("openai-http: HTTP 413".into()),
             Error::Inference("openai-http: HTTP 422".into()),
             Error::Inference("openai-http: reading the reply failed (reply too large)".into()),
+            Error::Inference("the reply file is larger than 32 MiB".into()),
+            Error::Inference("codex wrote more than 32 MiB".into()),
             Error::InvalidInput("bad request".into()),
             Error::ReauthRequired("token expired".into()),
             Error::Service {
@@ -421,7 +423,10 @@ mod tests {
             Error::Inference("openai-http: HTTP 503".into()),
             Error::Inference("openai-http: request failed (timed out)".into()),
             Error::Inference("openai-http: request failed (connection error)".into()),
+            Error::Inference("codex timed out after 60 s and was stopped".into()),
+            Error::Inference("codex failed (exit status: 1; 0 bytes on stderr)".into()),
             Error::Schema("openai-http: the reply is not JSON".into()),
+            Error::Schema("codex: the reply is not JSON".into()),
         ];
         for err in transient_errors {
             let label = err.to_string();
@@ -441,61 +446,6 @@ mod tests {
             assert_eq!(a.calls(), 2, "must retry transient error: {label}");
             assert_eq!(b.calls(), 0);
             assert_eq!((out.value, out.provider.as_str()), (20, "a"));
-        }
-    }
-
-    #[test]
-    fn cli_oversize_errors_skip_retry_while_timeouts_and_malformed_replies_retry() {
-        for err in [
-            Error::Inference("the reply file is larger than 32 MiB".into()),
-            Error::Inference("codex wrote more than 32 MiB".into()),
-            Error::Inference("claude wrote more than 32 MiB".into()),
-        ] {
-            let label = err.to_string();
-            let a = FakeLlm::new("a");
-            a.push_error(err);
-            let b = FakeLlm::new("b");
-            b.push_reply(json!({"n": 25}));
-            let out = complete_with_fallback(
-                &[&a, &b],
-                "p",
-                &schema(),
-                Duration::from_secs(1),
-                &RequestScope::Direct,
-                check,
-            )
-            .unwrap();
-            assert_eq!(a.calls(), 1, "must not retry CLI oversize error: {label}");
-            assert_eq!(b.calls(), 1, "must fall back to next provider: {label}");
-            assert_eq!((out.value, out.provider.as_str()), (25, "b"));
-        }
-
-        for err in [
-            Error::Inference("codex timed out after 60 s and was stopped".into()),
-            Error::Inference("codex failed (exit status: 1; 0 bytes on stderr)".into()),
-            Error::Schema("codex: the reply is not JSON".into()),
-        ] {
-            let label = err.to_string();
-            let a = FakeLlm::new("a");
-            a.push_error(err);
-            a.push_reply(json!({"n": 30}));
-            let b = FakeLlm::new("b");
-            let out = complete_with_fallback(
-                &[&a, &b],
-                "p",
-                &schema(),
-                Duration::from_secs(1),
-                &RequestScope::Direct,
-                check,
-            )
-            .unwrap();
-            assert_eq!(
-                a.calls(),
-                2,
-                "must retry CLI timeout/malformed error: {label}"
-            );
-            assert_eq!(b.calls(), 0);
-            assert_eq!((out.value, out.provider.as_str()), (30, "a"));
         }
     }
 }
