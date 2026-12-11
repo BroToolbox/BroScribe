@@ -155,12 +155,13 @@ pub fn pull(
     create_dir_durable(&partial)?;
 
     // The last stop check: `install` replaces the earlier install.
-    let staged =
-        stage(entry, &partial, opts, stop, progress, execution).and_then(|(files, record)| {
+    let staged = stage(&store, entry, &partial, opts, stop, progress, execution).and_then(
+        |(files, record)| {
             prepare_install(entry, &dir, &partial, files, record)?;
             stop.check()
                 .map_err(|e| Error::io(format!("installing model {}", entry.id), e))
-        });
+        },
+    );
     if let Err(e) = staged {
         let _ = clean_download(&dir, ModelCleanup::RestartDownload);
         return Err(e);
@@ -256,6 +257,7 @@ impl<R: Read> Read for Bounded<R> {
 /// Fetches, verifies and extracts every file into `partial`; returns the
 /// installed files relative to `partial` and the staging record.
 fn stage(
+    store: &ModelStore,
     entry: &ModelEntry,
     partial: &Path,
     opts: &PullOptions,
@@ -296,14 +298,17 @@ fn stage(
         };
         let (bytes, sha) = match opts.mirror.as_deref().map(|m| m.join(name)) {
             Some(src) if src.is_file() => copy_file(&src, &dest, f.bytes, stop, &mut on_bytes)?,
-            _ => download(
-                execution.http_agent(&f.url)?,
-                &f.url,
-                &dest,
-                f.bytes,
-                stop,
-                &mut on_bytes,
-            )?,
+            _ => match try_reuse_installed_file(store, &entry.id, f, &dest, stop, &mut on_bytes)? {
+                Some(reused) => reused,
+                None => download(
+                    execution.http_agent(&f.url)?,
+                    &f.url,
+                    &dest,
+                    f.bytes,
+                    stop,
+                    &mut on_bytes,
+                )?,
+            },
         };
         if !sha.eq_ignore_ascii_case(&f.sha256) {
             let _ = std::fs::remove_file(&dest);
@@ -463,13 +468,212 @@ fn copy_file(
     Ok(out)
 }
 
+/// Looks for a verified copy of `f` (same filename, exact byte length, and
+/// matching SHA-256) in another already-installed model inside `store`. When
+/// found, copies it locally into `dest` while re-hashing every byte; if the
+/// candidate vanishes or fails verification, removes `dest` and falls back to
+/// downloading over the network.
+fn try_reuse_installed_file(
+    store: &ModelStore,
+    current_id: &str,
+    f: &ModelFile,
+    dest: &Path,
+    stop: Stop<'_>,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<Option<(u64, String)>> {
+    if f.archive {
+        return Ok(None);
+    }
+    let Ok(entries) = fs::read_dir(store.root()) else {
+        return Ok(None);
+    };
+    let target_name = f.file_name();
+    for dir_entry in entries.flatten() {
+        stop.check()
+            .map_err(|e| Error::io(format!("checking installed models for {target_name}"), e))?;
+        let Ok(other_id) = dir_entry.file_name().into_string() else {
+            continue;
+        };
+        if other_id == current_id
+            || other_id.starts_with('.')
+            || crate::registry::validate_model_id(&other_id).is_err()
+        {
+            continue;
+        }
+        let other_dir = dir_entry.path();
+        let Ok(dir_meta) = fs::symlink_metadata(&other_dir) else {
+            continue;
+        };
+        if !dir_meta.is_dir() || broscribe_platform::release_layout::is_reparse(&dir_meta) {
+            continue;
+        }
+        let marker_path = other_dir.join(VERIFIED_MARKER);
+        let Ok(marker) = broscribe_core::fsutil::read_json::<VerifiedMarker>(&marker_path) else {
+            continue;
+        };
+        for installed in &marker.files {
+            if !safe_model_path(&installed.path)
+                || installed.bytes != f.bytes
+                || !installed.sha256.eq_ignore_ascii_case(&f.sha256)
+            {
+                continue;
+            }
+            let file_name = Path::new(&installed.path)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str);
+            if file_name != Some(target_name) {
+                continue;
+            }
+            let candidate = other_dir.join(&installed.path);
+            let Ok(file_meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if !file_meta.is_file()
+                || broscribe_platform::release_layout::is_reparse(&file_meta)
+                || file_meta.len() != f.bytes
+            {
+                continue;
+            }
+            let Ok(src_file) =
+                broscribe_platform::open_regular_nofollow(File::options().read(true), &candidate)
+            else {
+                continue;
+            };
+            let reader = Bounded {
+                inner: Stopping {
+                    inner: src_file,
+                    stop,
+                },
+                left: f.bytes,
+            };
+            let mut w = create(dest)?;
+            let copied = copy_hashing(reader, &mut w, |_| {});
+            if let Err(stop_err) = stop.check() {
+                drop(w);
+                let _ = fs::remove_file(dest);
+                return Err(Error::io(
+                    format!("reusing {target_name} for model {current_id}"),
+                    stop_err,
+                ));
+            }
+            match copied {
+                Ok((bytes, sha)) if bytes == f.bytes && sha.eq_ignore_ascii_case(&f.sha256) => {
+                    finish(w, dest)?;
+                    on_bytes(bytes);
+                    return Ok(Some((bytes, sha)));
+                }
+                _ => {
+                    drop(w);
+                    let _ = fs::remove_file(dest);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Connect and per-read limits of a download (the pull's deadline bounds the
 /// whole request).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded in-call HTTP `Range` resume attempts after transient mid-stream errors.
+const MAX_RESUME_RETRIES: usize = 3;
+const RESUME_BASE_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Whether `url` points to a binary or already-compressed file where sending
+/// `Accept-Encoding: identity` avoids useless server compression, preserves
+/// `Content-Length` oversize pre-checks, and matches raw byte offsets.
+fn prefers_identity_encoding(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    [
+        ".tar.bz2",
+        ".bz2",
+        ".gz",
+        ".tgz",
+        ".xz",
+        ".zst",
+        ".zip",
+        ".bin",
+        ".safetensors",
+        ".onnx",
+        ".gguf",
+    ]
+    .iter()
+    .any(|ext| name.ends_with(ext))
+}
+
+/// Strong entity-tag suitable for RFC 9110 `If-Range` (never weak `W/` tags).
+fn strong_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let raw = headers.get("etag")?.to_str().ok()?.trim();
+    if raw.len() >= 2
+        && raw.len() <= 512
+        && raw.starts_with('"')
+        && raw.ends_with('"')
+        && raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Strictly parses `Content-Range: bytes <start>-<end>/<total>`.
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let (range, total) = trimmed[6..].split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    let total: u64 = total.parse().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+fn is_transient_ureq_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Timeout(t) => !matches!(t, ureq::Timeout::Global),
+        _ => false,
+    }
+}
+
+fn is_transient_read_error(err: &std::io::Error) -> bool {
+    if let Some(ue) = err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
+        return is_transient_ureq_error(ue);
+    }
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn sleep_with_stop(duration: Duration, stop: Stop<'_>) -> std::io::Result<()> {
+    let until = Instant::now() + duration;
+    loop {
+        stop.check()?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(LOCK_POLL).min(stop.remaining()));
+    }
+}
 
 /// One download through the context's shared agent (connections reused
-/// across the pull's files); an HTTP error status fails it.
+/// across the pull's files); an HTTP error status fails it. On transient
+/// mid-stream network/read errors after progress has been written, resumes
+/// in-call with `Range: bytes=<written>-` (and `If-Range: <etag>` when
+/// available) while enforcing strict `Content-Range`, pinned-size, HTTPS-only
+/// redirect, and full-file SHA-256 verification invariants.
 fn download(
     agent: &ureq::Agent,
     url: &str,
@@ -478,42 +682,225 @@ fn download(
     stop: Stop<'_>,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<(u64, String)> {
+    use sha2::Digest as _;
+    use std::io::{Seek as _, SeekFrom};
+
     let context = || format!("downloading {url}");
-    stop.check().map_err(|e| Error::io(context(), e))?;
-    // The whole request, body included, ends by the pull's deadline.
-    let request = agent
-        .get(url)
-        .config()
-        .http_status_as_error(true)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_per_read(Some(READ_TIMEOUT))
-        .timeout_global(Some(stop.remaining()))
-        .build();
-    let response = request
-        .call()
-        .map_err(|e| Error::io(context(), e.into_io()))?;
-    if let Some(announced) = response.body().content_length()
-        && announced > pinned
-    {
-        return Err(Error::io(
-            context(),
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("the server announces {announced} bytes; {pinned} are pinned"),
-            ),
-        ));
+    let https_only = crate::http::is_https(url);
+    let mut file: Option<BufWriter<File>> = None;
+    let mut hasher = sha2::Sha256::new();
+    let mut written = 0u64;
+    let mut reported = 0u64;
+    let mut etag: Option<String> = None;
+    let mut retries = 0usize;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    loop {
+        stop.check().map_err(|e| Error::io(context(), e))?;
+        let resuming = written > 0;
+        // The whole request, body included, ends by the pull's deadline.
+        let mut request = agent
+            .get(url)
+            .config()
+            .http_status_as_error(true)
+            .https_only(https_only)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_per_read(Some(READ_TIMEOUT))
+            .timeout_global(Some(stop.remaining()))
+            .build();
+        if resuming {
+            request = request
+                .header("Accept-Encoding", "identity")
+                .header("Range", &format!("bytes={written}-"));
+            if let Some(tag) = etag.as_deref() {
+                request = request.header("If-Range", tag);
+            }
+        } else if prefers_identity_encoding(url) {
+            request = request.header("Accept-Encoding", "identity");
+        } else {
+            request = request.header("Accept-Encoding", "gzip");
+        }
+
+        let response = match request.call() {
+            Ok(resp) => resp,
+            Err(err) => {
+                if resuming
+                    && written < pinned
+                    && retries < MAX_RESUME_RETRIES
+                    && is_transient_ureq_error(&err)
+                    && stop.check().is_ok()
+                    && !stop.remaining().is_zero()
+                {
+                    retries += 1;
+                    let backoff = RESUME_BASE_BACKOFF.saturating_mul(retries as u32);
+                    sleep_with_stop(backoff, stop).map_err(|e| Error::io(context(), e))?;
+                    continue;
+                }
+                return Err(Error::io(context(), err.into_io()));
+            }
+        };
+
+        let status = response.status().as_u16();
+        let expected_left = if resuming && status == 206 {
+            if response
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|enc| !enc.trim().eq_ignore_ascii_case("identity"))
+            {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "the server returned a compressed 206 Partial Content reply",
+                    ),
+                ));
+            }
+            let range_hdr = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    Error::io(
+                        context(),
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "206 Partial Content reply missing Content-Range header",
+                        ),
+                    )
+                })?;
+            let Some((start, end, total)) = parse_content_range(range_hdr) else {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "206 Partial Content reply has invalid Content-Range header",
+                    ),
+                ));
+            };
+            if start != written || total != pinned || end.checked_add(1) != Some(pinned) {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "206 Content-Range bytes {start}-{end}/{total} does not match expected {written}-{}/{pinned}",
+                            pinned.saturating_sub(1)
+                        ),
+                    ),
+                ));
+            }
+            let left = pinned - written;
+            if let Some(announced) = response.body().content_length()
+                && announced > left
+            {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "the server announces {announced} remaining bytes; {left} are pinned"
+                        ),
+                    ),
+                ));
+            }
+            left
+        } else if status == 200 {
+            if let Some(announced) = response.body().content_length()
+                && announced > pinned
+            {
+                return Err(Error::io(
+                    context(),
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("the server announces {announced} bytes; {pinned} are pinned"),
+                    ),
+                ));
+            }
+            if let Some(tag) = strong_etag(response.headers()) {
+                etag = Some(tag);
+            }
+            if resuming {
+                // Server ignored Range or If-Range mismatched: restart cleanly from byte 0.
+                if let Some(w) = file.as_mut() {
+                    w.flush().map_err(|e| Error::io_at(dest, e))?;
+                    let inner = w.get_mut();
+                    inner.set_len(0).map_err(|e| Error::io_at(dest, e))?;
+                    inner
+                        .seek(SeekFrom::Start(0))
+                        .map_err(|e| Error::io_at(dest, e))?;
+                }
+                hasher = sha2::Sha256::new();
+                written = 0;
+            }
+            pinned
+        } else {
+            return Err(Error::io(
+                context(),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unexpected HTTP {status} during model download"),
+                ),
+            ));
+        };
+
+        if file.is_none() {
+            file = Some(create(dest)?);
+        }
+        let w = file.as_mut().expect("partial file opened");
+        let mut reader = Bounded {
+            inner: Stopping {
+                inner: response.into_body().into_reader(),
+                stop,
+            },
+            left: expected_left,
+        };
+
+        let mut stream_err: Option<std::io::Error> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    w.write_all(&buf[..n]).map_err(|e| Error::io_at(dest, e))?;
+                    written += n as u64;
+                    if written > reported {
+                        let delta = written - reported;
+                        reported = written;
+                        on_bytes(delta);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        match stream_err {
+            None => {
+                let w = file.take().expect("partial file opened");
+                finish(w, dest)?;
+                return Ok((written, crate::store::hex(&hasher.finalize())));
+            }
+            Some(err) => {
+                if written > 0
+                    && written < pinned
+                    && retries < MAX_RESUME_RETRIES
+                    && is_transient_read_error(&err)
+                    && stop.check().is_ok()
+                    && !stop.remaining().is_zero()
+                {
+                    retries += 1;
+                    let backoff = RESUME_BASE_BACKOFF.saturating_mul(retries as u32);
+                    sleep_with_stop(backoff, stop).map_err(|e| Error::io(context(), e))?;
+                    continue;
+                }
+                return Err(Error::io(context(), err));
+            }
+        }
     }
-    let reader = Bounded {
-        inner: Stopping {
-            inner: response.into_body().into_reader(),
-            stop,
-        },
-        left: pinned,
-    };
-    let mut w = create(dest)?;
-    let out = copy_hashing(reader, &mut w, on_bytes).map_err(|e| Error::io(context(), e))?;
-    finish(w, dest)?;
-    Ok(out)
 }
 
 /// Extracts the regular files of a `.tar.bz2` into `dest`, hashing
@@ -1931,5 +2318,429 @@ mod tests {
             std::fs::read(dir.join("tiny-root/a.txt")).unwrap(),
             b"alpha"
         );
+    }
+
+    /// Multi-request mock HTTP server returning scripted raw `(headers, body)`
+    /// responses in order and recording every request header block received.
+    fn serve_scripted(
+        path: &str,
+        responses: Vec<(String, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (head, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    req_head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                seen.push(req_head);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{port}/files/{path}"), handle)
+    }
+
+    #[test]
+    fn download_selects_accept_encoding_by_file_type() {
+        for (name, want_encoding) in [
+            ("weights.bin", "identity"),
+            ("archive.tar.bz2", "identity"),
+            ("model.onnx", "identity"),
+            ("model.safetensors", "identity"),
+            ("tokenizer.json", "gzip"),
+            ("tokens.txt", "gzip"),
+            ("jfk.wav", "gzip"),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let body = b"synthetic file payload".to_vec();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let (url, server) = serve_scripted(name, vec![(head, body.clone())]);
+            let mut f = plain(name, &body);
+            f.url = url;
+            let model = entry("enc-test", vec![f]);
+            assert_eq!(
+                pull(
+                    &model,
+                    data.path(),
+                    &PullOptions::default(),
+                    &mut |_, _| {},
+                    &x()
+                )
+                .unwrap(),
+                PullOutcome::Installed,
+                "{name}"
+            );
+            let reqs = server.join().unwrap();
+            assert_eq!(reqs.len(), 1);
+            let lower = reqs[0].to_ascii_lowercase();
+            assert!(
+                lower.contains(&format!("accept-encoding: {want_encoding}")),
+                "{name}: expected Accept-Encoding: {want_encoding}, got:\n{}",
+                reqs[0]
+            );
+        }
+    }
+
+    #[test]
+    fn download_resumes_with_range_and_if_range_without_redownloading_bytes() {
+        let data = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..65_536u32)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let split = 28_672usize;
+        let total = payload.len();
+        let remaining = total - split;
+
+        let (url, server) = serve_scripted(
+            "weights.bin",
+            vec![
+                // First response declares full Content-Length + strong ETag,
+                // writes `split` bytes, then drops TCP connection mid-stream.
+                (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"v1-strong\"\r\nConnection: close\r\n\r\n"
+                    ),
+                    payload[..split].to_vec(),
+                ),
+                // Second response serves only the remaining tail as 206 Partial Content.
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split}-{}/{total}\r\nContent-Length: {remaining}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    ),
+                    payload[split..].to_vec(),
+                ),
+            ],
+        );
+
+        let mut f = plain("weights.bin", &payload);
+        f.url = url;
+        let model = entry("resumed", vec![f]);
+        let mut progress_points = Vec::new();
+        assert_eq!(
+            pull(
+                &model,
+                data.path(),
+                &PullOptions::default(),
+                &mut |done, tot| progress_points.push((done, tot)),
+                &x(),
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let req2 = reqs[1].to_ascii_lowercase();
+        assert!(req2.contains(&format!("range: bytes={split}-")), "{req2}");
+        assert!(req2.contains("if-range: \"v1-strong\""), "{req2}");
+        assert!(req2.contains("accept-encoding: identity"), "{req2}");
+
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+        assert_eq!(
+            std::fs::read(store.model_dir("resumed").unwrap().join("weights.bin")).unwrap(),
+            payload
+        );
+        assert!(
+            !store
+                .model_dir("resumed")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+        assert_eq!(
+            progress_points.last().copied(),
+            Some((total as u64, total as u64))
+        );
+        assert!(progress_points.iter().all(|(d, t)| d <= t));
+    }
+
+    #[test]
+    fn download_falls_back_cleanly_to_200_when_server_ignores_range() {
+        let data = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..10_000u32)
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+        let split = 4_000usize;
+        let total = payload.len();
+
+        let (url, server) = serve_scripted(
+            "weights.onnx",
+            vec![
+                (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"old-tag\"\r\nConnection: close\r\n\r\n"
+                    ),
+                    payload[..split].to_vec(),
+                ),
+                // Server ignores Range / If-Range mismatched and sends full 200 OK.
+                (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: \"new-tag\"\r\nConnection: close\r\n\r\n"
+                    ),
+                    payload.clone(),
+                ),
+            ],
+        );
+
+        let mut f = plain("weights.onnx", &payload);
+        f.url = url;
+        let model = entry("fallback200", vec![f]);
+        let mut most = 0u64;
+        assert_eq!(
+            pull(
+                &model,
+                data.path(),
+                &PullOptions::default(),
+                &mut |done, _| most = most.max(done),
+                &x(),
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains(&format!("range: bytes={split}-"))
+        );
+        assert_eq!(
+            most, total as u64,
+            "progress must not double-count on 200 fallback"
+        );
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model, true).unwrap(), Health::Installed);
+        assert_eq!(
+            std::fs::read(store.model_dir("fallback200").unwrap().join("weights.onnx")).unwrap(),
+            payload
+        );
+    }
+
+    #[test]
+    fn download_rejects_mismatched_206_content_range_and_permanent_4xx_without_retry() {
+        // Case 1: Bad 206 Content-Range start fails cleanly and deletes .partial/.
+        let data = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a_u8; 10_000];
+        let (url, server) = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n".into(),
+                    payload[..4_000].to_vec(),
+                ),
+                (
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9999/10000\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n".into(),
+                    payload.clone(),
+                ),
+            ],
+        );
+        let mut f = plain("weights.bin", &payload);
+        f.url = url;
+        let model = entry("bad206", vec![f]);
+        let err = pull(
+            &model,
+            data.path(),
+            &PullOptions::default(),
+            &mut |_, _| {},
+            &x(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Content-Range"), "{err}");
+        assert_eq!(server.join().unwrap().len(), 2);
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model, false).unwrap(), Health::Missing);
+        assert!(
+            !store
+                .model_dir("bad206")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+
+        // Case 2: 404 on Range resume fails immediately without further retries.
+        let data2 = tempfile::tempdir().unwrap();
+        let (url2, server2) = serve_scripted(
+            "weights.bin",
+            vec![
+                (
+                    "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n".into(),
+                    payload[..4_000].to_vec(),
+                ),
+                (
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into(),
+                    Vec::new(),
+                ),
+            ],
+        );
+        let mut f2 = plain("weights.bin", &payload);
+        f2.url = url2;
+        let model2 = entry("notfound", vec![f2]);
+        assert!(
+            pull(
+                &model2,
+                data2.path(),
+                &PullOptions::default(),
+                &mut |_, _| {},
+                &x()
+            )
+            .is_err()
+        );
+        assert_eq!(server2.join().unwrap().len(), 2);
+        let store2 = ModelStore::new(data2.path());
+        assert_eq!(store2.doctor(&model2, false).unwrap(), Health::Missing);
+        assert!(
+            !store2
+                .model_dir("notfound")
+                .unwrap()
+                .join(PARTIAL_DIR)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn pull_reuses_verified_shared_file_from_another_installed_model() {
+        let data = tempfile::tempdir().unwrap();
+        let mirror = tempfile::tempdir().unwrap();
+        let shared_wav: Vec<u8> = (0..16_384u32)
+            .map(|i| ((i * 13 + 5) & 0xff) as u8)
+            .collect();
+        let weights_a = b"whisper base synthetic weights".to_vec();
+        let weights_b = b"whisper small synthetic weights".to_vec();
+
+        // Install model A (whisper-base equivalent) with weights-a.bin + jfk.wav.
+        std::fs::write(mirror.path().join("weights-a.bin"), &weights_a).unwrap();
+        std::fs::write(mirror.path().join("jfk.wav"), &shared_wav).unwrap();
+        let model_a = entry(
+            "whisper-a",
+            vec![
+                plain("weights-a.bin", &weights_a),
+                plain("jfk.wav", &shared_wav),
+            ],
+        );
+        assert_eq!(
+            pull(
+                &model_a,
+                data.path(),
+                &opts(mirror.path()),
+                &mut |_, _| {},
+                &x()
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+
+        // Model B shares the exact pinned jfk.wav. Point jfk.wav at a listener
+        // that MUST receive zero connections, and serve only weights-b.bin.
+        let untouched = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        untouched.set_nonblocking(true).unwrap();
+        let untouched_port = untouched.local_addr().unwrap().port();
+        let (wb_url, wb_server) = serve_scripted(
+            "weights-b.bin",
+            vec![(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    weights_b.len()
+                ),
+                weights_b.clone(),
+            )],
+        );
+        let mut fb = plain("weights-b.bin", &weights_b);
+        fb.url = wb_url;
+        let mut f_wav = plain("jfk.wav", &shared_wav);
+        f_wav.url = format!("http://127.0.0.1:{untouched_port}/files/jfk.wav");
+        let model_b = entry("whisper-b", vec![fb, f_wav]);
+
+        let mut final_done = 0u64;
+        assert_eq!(
+            pull(
+                &model_b,
+                data.path(),
+                &PullOptions::default(),
+                &mut |done, _| final_done = done,
+                &x(),
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+        assert_eq!(wb_server.join().unwrap().len(), 1);
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "shared jfk.wav must be reused locally without any HTTP request"
+        );
+        assert_eq!(final_done, model_b.total_bytes());
+        let store = ModelStore::new(data.path());
+        assert_eq!(store.doctor(&model_b, true).unwrap(), Health::Installed);
+        assert_eq!(
+            std::fs::read(store.model_dir("whisper-b").unwrap().join("jfk.wav")).unwrap(),
+            shared_wav
+        );
+
+        // Tamper with both installed copies of jfk.wav (same byte length, wrong
+        // hash): model C must detect the hash mismatch and fall back to HTTP.
+        let mut tampered = shared_wav.clone();
+        tampered[0] ^= 0xff;
+        std::fs::write(
+            store.model_dir("whisper-a").unwrap().join("jfk.wav"),
+            &tampered,
+        )
+        .unwrap();
+        std::fs::write(
+            store.model_dir("whisper-b").unwrap().join("jfk.wav"),
+            &tampered,
+        )
+        .unwrap();
+        let (wav_url, wav_server) = serve_scripted(
+            "jfk.wav",
+            vec![(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    shared_wav.len()
+                ),
+                shared_wav.clone(),
+            )],
+        );
+        let mut f_wav_c = plain("jfk.wav", &shared_wav);
+        f_wav_c.url = wav_url;
+        let model_c = entry("whisper-c", vec![f_wav_c]);
+        assert_eq!(
+            pull(
+                &model_c,
+                data.path(),
+                &PullOptions::default(),
+                &mut |_, _| {},
+                &x()
+            )
+            .unwrap(),
+            PullOutcome::Installed
+        );
+        assert_eq!(
+            wav_server.join().unwrap().len(),
+            1,
+            "tampered local copies must be rejected and fetched from network"
+        );
+        assert_eq!(store.doctor(&model_c, true).unwrap(), Health::Installed);
     }
 }

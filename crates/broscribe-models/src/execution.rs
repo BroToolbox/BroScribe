@@ -14,7 +14,8 @@
 //! Agent CLIs, loopback HTTP, mirror pulls and local inference keep working.
 //! Certificate verification is never disabled.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use broscribe_core::{Error, Result};
 use broscribe_platform::{ProcessTreeControl, TlsTrust, TrustStore};
@@ -33,10 +34,21 @@ pub struct ExecutionContext {
     inner: Arc<Inner>,
 }
 
+const MAX_MODELS_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct ModelsEtagCache {
+    entries: HashMap<(String, String), (String, Vec<crate::llm::ListedModel>)>,
+    order: VecDeque<(String, String)>,
+}
+
 struct Inner {
     process: Arc<dyn ProcessTreeControl>,
     trust: Arc<dyn TrustStore>,
     http: OnceLock<Http>,
+    /// Privacy-safe ETag cache for `GET /models`, keyed only by normalized
+    /// `(origin, path)`. Never stores API keys or auth headers.
+    models_etag_cache: Mutex<ModelsEtagCache>,
 }
 
 /// The trust choice, made once.
@@ -75,7 +87,56 @@ impl ExecutionContext {
                 process,
                 trust,
                 http: OnceLock::new(),
+                models_etag_cache: Mutex::new(ModelsEtagCache::default()),
             }),
+        }
+    }
+
+    pub(crate) fn cached_models(
+        &self,
+        key: &(String, String),
+    ) -> Option<(String, Vec<crate::llm::ListedModel>)> {
+        self.inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn cache_models(
+        &self,
+        key: (String, String),
+        etag: String,
+        models: Vec<crate::llm::ListedModel>,
+    ) {
+        let mut cache = self
+            .inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.entries.contains_key(&key) {
+            while cache.entries.len() >= MAX_MODELS_CACHE_ENTRIES {
+                if let Some(oldest) = cache.order.pop_front() {
+                    cache.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            cache.order.push_back(key.clone());
+        }
+        cache.entries.insert(key, (etag, models));
+    }
+
+    pub(crate) fn evict_cached_models(&self, key: &(String, String)) {
+        let mut cache = self
+            .inner
+            .models_etag_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.entries.remove(key).is_some() {
+            cache.order.retain(|k| k != key);
         }
     }
 

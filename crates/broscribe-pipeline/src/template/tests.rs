@@ -807,3 +807,58 @@ fn an_interruption_during_a_template_span_reduce_publishes_nothing() {
             .is_empty()
     );
 }
+
+#[test]
+fn template_prompts_omit_notes_rule_when_unused_and_share_map_prefix() {
+    let speakers = vec!["S1".to_owned(), "S2".to_owned()];
+    let frame = Frame {
+        instructions: "Write structured notes covering goals and risks.",
+        language: Some("en"),
+        speakers: &speakers,
+        labels: &[],
+    };
+    let no_notes = frame.document_prompt("[00:00:00] S1: Hello.", "", None);
+    assert!(!no_notes.contains("The ## Notes block contains"));
+
+    let with_notes =
+        frame.document_prompt("[00:00:00] S1: Hello.", "[00:00:05] Note: Priority.", None);
+    assert!(with_notes.contains("The ## Notes block contains"));
+
+    let p1 = frame.document_prompt(
+        "[00:00:00] S1: Part one.",
+        "",
+        Some(Part {
+            index: 1,
+            count: 2,
+            from_s: 0.0,
+            to_s: 600.0,
+        }),
+    );
+    let p2 = frame.document_prompt(
+        "[00:10:00] S2: Part two.",
+        "",
+        Some(Part {
+            index: 2,
+            count: 2,
+            from_s: 600.0,
+            to_s: 1200.0,
+        }),
+    );
+    let idx1 = p1.find("This is part 1 of 2").unwrap();
+    let idx2 = p2.find("This is part 2 of 2").unwrap();
+    assert_eq!(idx1, idx2);
+    assert_eq!(&p1[..idx1], &p2[..idx2]);
+    assert!(p1[..idx1].contains("</instructions>"));
+
+    let reduced = frame.reduce_prompt(
+        &[Spanned {
+            from_s: 0.0,
+            to_s: 600.0,
+            value: TemplateReply {
+                markdown: "- Goal".into(),
+            },
+        }],
+        Reduce::Final,
+    );
+    assert!(!reduced.contains("The ## Notes block contains"));
+}

@@ -64,46 +64,53 @@ pub fn complete_with_fallback<T>(
     for provider in providers {
         let mut flawed: Option<(T, Vec<String>, Option<String>)> = None;
         for _ in 0..2 {
-            let outcome = match provider.complete_scoped(prompt, schema, timeout, scope) {
-                Err(e)
-                    if matches!(
-                        e.code(),
-                        "interrupted"
-                            | "lease_lost"
-                            | "consent_required"
-                            | broscribe_core::publication::STALE_TRANSCRIPT
-                    ) =>
-                {
-                    return Err(e);
-                }
-                Err(e) => e.to_string(),
-                Ok(reply) => match check(&reply.value) {
-                    Verdict::Accept(value) => {
-                        attempts.push(Attempt {
-                            provider: provider.id().to_string(),
-                            outcome: "ok".into(),
-                        });
-                        return Ok(ChainOutput {
-                            value,
-                            provider: provider.id().to_string(),
-                            requested_model: provider.model().map(str::to_string),
-                            reported_model: reply.reported_model,
-                            attempts,
-                            issues: Vec::new(),
-                        });
+            let (outcome, permanent) =
+                match provider.complete_scoped(prompt, schema, timeout, scope) {
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            "interrupted"
+                                | "lease_lost"
+                                | "consent_required"
+                                | broscribe_core::publication::STALE_TRANSCRIPT
+                        ) =>
+                    {
+                        return Err(e);
                     }
-                    Verdict::Flawed { value, issues } => {
-                        let outcome = format!("flawed: {}", issues.join("; "));
-                        flawed = Some((value, issues, reply.reported_model));
-                        outcome
+                    Err(e) => {
+                        let permanent = is_permanent_provider_error(&e);
+                        (e.to_string(), permanent)
                     }
-                    Verdict::Reject(why) => format!("rejected: {why}"),
-                },
-            };
+                    Ok(reply) => match check(&reply.value) {
+                        Verdict::Accept(value) => {
+                            attempts.push(Attempt {
+                                provider: provider.id().to_string(),
+                                outcome: "ok".into(),
+                            });
+                            return Ok(ChainOutput {
+                                value,
+                                provider: provider.id().to_string(),
+                                requested_model: provider.model().map(str::to_string),
+                                reported_model: reply.reported_model,
+                                attempts,
+                                issues: Vec::new(),
+                            });
+                        }
+                        Verdict::Flawed { value, issues } => {
+                            let outcome = format!("flawed: {}", issues.join("; "));
+                            flawed = Some((value, issues, reply.reported_model));
+                            (outcome, false)
+                        }
+                        Verdict::Reject(why) => (format!("rejected: {why}"), false),
+                    },
+                };
             attempts.push(Attempt {
                 provider: provider.id().to_string(),
                 outcome,
             });
+            if permanent {
+                break;
+            }
         }
         if let Some((value, issues, reported_model)) = flawed {
             return Ok(ChainOutput {
@@ -124,6 +131,44 @@ pub fn complete_with_fallback<T>(
         "no provider produced a usable reply ({})",
         summary.join("; ")
     )))
+}
+
+/// Errors that will not succeed on an immediate identical retry against the
+/// same provider (permanent 4xx client/auth errors, oversize replies, invalid
+/// requests), so the chain falls back to the next provider without re-uploading
+/// the prompt. Transient errors (timeouts, connection errors, 408, 429, 5xx,
+/// malformed/schema replies) are retried once.
+fn is_permanent_provider_error(e: &Error) -> bool {
+    match e {
+        Error::InvalidInput(_)
+        | Error::NotFound(_)
+        | Error::Unsupported(_)
+        | Error::ReauthRequired(_)
+        | Error::NotConfigured(_) => true,
+        Error::Service { code, .. } => matches!(*code, "invalid_request" | "invalid_input"),
+        Error::Inference(msg) => {
+            if msg.contains("reply too large") {
+                return true;
+            }
+            if let Some(status) = parse_http_status(msg) {
+                return (400..500).contains(&status) && !matches!(status, 408 | 429);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn parse_http_status(msg: &str) -> Option<u16> {
+    let tail = msg.rsplit_once("HTTP ")?.1;
+    let digits = tail.get(..3)?;
+    if digits.bytes().all(|b| b.is_ascii_digit())
+        && tail.as_bytes().get(3).is_none_or(|b| !b.is_ascii_digit())
+    {
+        digits.parse().ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -319,5 +364,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!((out.requested_model, out.reported_model), (None, None));
+    }
+
+    #[test]
+    fn permanent_client_errors_skip_duplicate_retry_and_fall_back() {
+        let permanent_errors = [
+            Error::Inference("openai-http: HTTP 400".into()),
+            Error::Inference("openai-http: HTTP 401".into()),
+            Error::Inference("openai-http: HTTP 403".into()),
+            Error::Inference("openai-http: HTTP 404".into()),
+            Error::Inference("openai-http: HTTP 413".into()),
+            Error::Inference("openai-http: HTTP 422".into()),
+            Error::Inference("openai-http: reading the reply failed (reply too large)".into()),
+            Error::InvalidInput("bad request".into()),
+            Error::ReauthRequired("token expired".into()),
+            Error::Service {
+                code: "invalid_request",
+                message: "invalid prompt".into(),
+            },
+        ];
+        for err in permanent_errors {
+            let label = err.to_string();
+            let a = FakeLlm::new("a");
+            a.push_error(err);
+            let b = FakeLlm::new("b");
+            b.push_reply(json!({"n": 15}));
+            let out = complete_with_fallback(
+                &[&a, &b],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check,
+            )
+            .unwrap();
+            assert_eq!(a.calls(), 1, "must not retry permanent error: {label}");
+            assert_eq!(b.calls(), 1, "must fall back to next provider: {label}");
+            assert_eq!((out.value, out.provider.as_str()), (15, "b"));
+            assert_eq!(out.attempts.len(), 2);
+        }
+    }
+
+    #[test]
+    fn transient_errors_still_retry_once_before_fallback() {
+        let transient_errors = [
+            Error::Inference("openai-http: HTTP 408".into()),
+            Error::Inference("openai-http: HTTP 429".into()),
+            Error::Inference("openai-http: HTTP 500".into()),
+            Error::Inference("openai-http: HTTP 502".into()),
+            Error::Inference("openai-http: HTTP 503".into()),
+            Error::Inference("openai-http: request failed (timed out)".into()),
+            Error::Inference("openai-http: request failed (connection error)".into()),
+            Error::Schema("openai-http: the reply is not JSON".into()),
+        ];
+        for err in transient_errors {
+            let label = err.to_string();
+            let a = FakeLlm::new("a");
+            a.push_error(err);
+            a.push_reply(json!({"n": 20}));
+            let b = FakeLlm::new("b");
+            let out = complete_with_fallback(
+                &[&a, &b],
+                "p",
+                &schema(),
+                Duration::from_secs(1),
+                &RequestScope::Direct,
+                check,
+            )
+            .unwrap();
+            assert_eq!(a.calls(), 2, "must retry transient error: {label}");
+            assert_eq!(b.calls(), 0);
+            assert_eq!((out.value, out.provider.as_str()), (20, "a"));
+        }
     }
 }

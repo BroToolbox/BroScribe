@@ -11,10 +11,11 @@
 //! Texts are never logged.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use broscribe_core::config::{ProviderConfig, validate_model_name};
 use broscribe_core::{Error, Result};
 use model2vec_rs::model::StaticModel;
@@ -40,6 +41,8 @@ const BATCH: usize = 64;
 /// Endpoint appended to an HTTP provider's base URL (which includes `/v1`).
 pub const EMBEDDINGS_ENDPOINT: &str = "embeddings";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum compressed and decompressed bytes accepted from an embedding reply.
+const MAX_EMBEDDING_REPLY_BYTES: u64 = 64 << 20;
 
 /// A text-embedding model.
 pub trait TextEmbedder: Send + Sync {
@@ -54,6 +57,19 @@ pub trait TextEmbedder: Send + Sync {
     fn embed_scoped(&self, texts: &[String], scope: &RequestScope<'_>) -> Result<Vec<Vec<f32>>> {
         dispatch(None, None, scope, || self.embed(texts))
     }
+}
+
+/// Decodes a little-endian IEEE 754 `f32` embedding vector from standard base64.
+/// Returns `None` on invalid base64, empty output, or a non-multiple-of-4 byte length.
+fn decode_base64_embedding(encoded: &str) -> Option<Vec<f32>> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if chunks.is_empty() || !remainder.is_empty() {
+        return None;
+    }
+    Some(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 /// Checks a model's output: one non-empty, finite vector per text, all of
@@ -201,6 +217,11 @@ pub struct HttpEmbedder {
     /// The context's shared agent (connections and TLS configuration).
     agent: ureq::Agent,
     outbound: Option<OutboundProvider>,
+    /// Set after the server rejects `encoding_format: "base64"` with 400/422,
+    /// so later batches and calls go straight to `"float"`.
+    base64_unsupported: AtomicBool,
+    /// Maximum compressed and decompressed reply size in bytes.
+    reply_limit: u64,
     /// The vector size of everything this embedder returned: later replies
     /// of another size are refused, never mixed in.
     dim: OnceLock<usize>,
@@ -290,6 +311,8 @@ impl HttpEmbedder {
             api_key: api_key.filter(|k| !k.is_empty()),
             agent,
             outbound: None,
+            base64_unsupported: AtomicBool::new(false),
+            reply_limit: MAX_EMBEDDING_REPLY_BYTES,
             dim: OnceLock::new(),
         })
     }
@@ -297,6 +320,47 @@ impl HttpEmbedder {
     fn with_outbound(mut self, outbound: OutboundProvider) -> Self {
         self.outbound = Some(outbound);
         self
+    }
+
+    /// Sends one `/embeddings` request with `encoding_format`, passing through
+    /// the outbound gate and capping both compressed and decompressed reply
+    /// bytes. Returns `Ok(Err(status))` for non-2xx HTTP statuses so callers
+    /// can handle compatibility fallback.
+    fn send_once(
+        &self,
+        texts: &[String],
+        encoding_format: &str,
+        timeout: Duration,
+        scope: Option<&RequestScope<'_>>,
+    ) -> Result<std::result::Result<String, u16>> {
+        let body =
+            json!({ "model": self.model, "input": texts, "encoding_format": encoding_format });
+        let body = serde_json::to_string(&body)
+            .map_err(|e| Error::Internal(format!("serialising the request: {e}")))?;
+        let mut req = self
+            .agent
+            .post(&self.url)
+            .config()
+            .max_redirects(0)
+            .https_only(crate::http::is_https(&self.url))
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        // Errors name the provider only: ureq messages may carry the URL.
+        let fail = |what: &str| Error::Inference(format!("{}: {what}", self.provider));
+        let mut resp = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
+            req.send(body).map_err(|_| fail("embedding request failed"))
+        })?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Ok(Err(status));
+        }
+        let text = crate::http::read_bounded_utf8(resp.body_mut(), self.reply_limit)
+            .map_err(|_| fail("reading the embedding reply failed"))?;
+        Ok(Ok(text))
     }
 
     /// One request's vectors, and the reply's top-level `model` when it is a
@@ -313,41 +377,43 @@ impl HttpEmbedder {
             model: Option<serde_json::Value>,
         }
         #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum EmbeddingPayload {
+            Float(Vec<f32>),
+            Base64(String),
+        }
+        #[derive(Deserialize)]
         struct Item {
             #[serde(default)]
             index: Option<usize>,
-            embedding: Vec<f32>,
+            embedding: EmbeddingPayload,
         }
 
-        let body = json!({ "model": self.model, "input": texts, "encoding_format": "float" });
-        let body = serde_json::to_string(&body)
-            .map_err(|e| Error::Internal(format!("serialising the request: {e}")))?;
-        let mut req = self
-            .agent
-            .post(&self.url)
-            .config()
-            .max_redirects(0)
-            .timeout_global(Some(HTTP_TIMEOUT))
-            .build()
-            .header("Content-Type", "application/json");
-        if let Some(key) = &self.api_key {
-            req = req.header("Authorization", &format!("Bearer {key}"));
-        }
-        // Errors name the provider only: ureq messages may carry the URL.
         let fail = |what: &str| Error::Inference(format!("{}: {what}", self.provider));
-        let mut resp = provider_dispatch(self.outbound.as_ref(), Some(&self.model), scope, || {
-            req.send(body).map_err(|_| fail("embedding request failed"))
-        })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(fail(&format!("embedding request returned HTTP {status}")));
-        }
-        let text = resp
-            .body_mut()
-            .with_config()
-            .limit(64 << 20)
-            .read_to_string()
-            .map_err(|_| fail("reading the embedding reply failed"))?;
+        let started = Instant::now();
+        let try_base64 = !self.base64_unsupported.load(Ordering::Relaxed);
+        let first_format = if try_base64 { "base64" } else { "float" };
+        let text = match self.send_once(texts, first_format, HTTP_TIMEOUT, scope)? {
+            Ok(text) => text,
+            // Servers without base64 embeddings reject `encoding_format: "base64"`.
+            // Re-run `provider_dispatch` inside `send_once` before retrying.
+            Err(400 | 422) if try_base64 => {
+                let left = HTTP_TIMEOUT.saturating_sub(started.elapsed());
+                match self.send_once(texts, "float", left, scope)? {
+                    Ok(text) => {
+                        self.base64_unsupported.store(true, Ordering::Relaxed);
+                        text
+                    }
+                    Err(status) => {
+                        if !matches!(status, 400 | 422) {
+                            self.base64_unsupported.store(true, Ordering::Relaxed);
+                        }
+                        return Err(fail(&format!("embedding request returned HTTP {status}")));
+                    }
+                }
+            }
+            Err(status) => return Err(fail(&format!("embedding request returned HTTP {status}"))),
+        };
         let reply: Reply =
             serde_json::from_str(&text).map_err(|_| fail("the embedding reply is not valid"))?;
         let model = reply
@@ -368,7 +434,15 @@ impl HttpEmbedder {
         } else if indexed > 0 {
             return Err(fail("the embedding reply indexes only some of its vectors"));
         }
-        Ok((items.into_iter().map(|i| i.embedding).collect(), model))
+        let vectors = items
+            .into_iter()
+            .map(|i| match i.embedding {
+                EmbeddingPayload::Float(v) => Ok(v),
+                EmbeddingPayload::Base64(s) => decode_base64_embedding(&s)
+                    .ok_or_else(|| fail("the embedding reply has an invalid base64 vector")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((vectors, model))
     }
 
     /// [`TextEmbedder::embed`], also returning the model the server says
@@ -1040,5 +1114,250 @@ mod tests {
         let cell: OnceLock<usize> = OnceLock::new();
         assert!(load_once(&cell, &gate, || Err(Error::Inference("x".into()))).is_err());
         assert_eq!(*load_once(&cell, &gate, || Ok(9)).unwrap(), 9);
+    }
+
+    fn encode_b64_f32(values: &[f32]) -> String {
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    fn serve_recording(
+        responses: Vec<(u16, String, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, extra_headers, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut request = vec![0u8; len];
+                reader.read_exact(&mut request).unwrap();
+                seen.push(String::from_utf8(request).unwrap());
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            seen
+        });
+        (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    #[test]
+    fn http_embedder_requests_base64_by_default_and_decodes_le_f32() {
+        let entry = http_entry();
+        let raw_v0 = [3.0_f32, 4.0, 0.0];
+        let raw_v1 = [0.0_f32, -5.0, 12.0];
+        let reply = json!({
+            "model": "text-embedding-3-small",
+            "data": [
+                {"index": 1, "embedding": encode_b64_f32(&raw_v1)},
+                {"index": 0, "embedding": encode_b64_f32(&raw_v0)},
+            ]
+        })
+        .to_string();
+        let (base, server) = serve_recording(vec![(200, String::new(), reply.into_bytes())]);
+        let e =
+            HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
+        let (vecs, model) = e.embed_reporting_model(&texts(2)).unwrap();
+        assert_eq!(model.as_deref(), Some("text-embedding-3-small"));
+        assert_eq!(vecs.len(), 2);
+        // Normalized [3, 4, 0] -> [0.6, 0.8, 0.0], [0, -5, 12] -> [0, -5/13, 12/13]
+        assert!((vecs[0][0] - 0.6).abs() < 1e-6);
+        assert!((vecs[0][1] - 0.8).abs() < 1e-6);
+        assert!((vecs[1][1] + 5.0 / 13.0).abs() < 1e-6);
+        assert!((vecs[1][2] - 12.0 / 13.0).abs() < 1e-6);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let req_json: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+        assert_eq!(req_json["encoding_format"], "base64");
+    }
+
+    #[test]
+    fn http_embedder_rejects_malformed_or_non_finite_base64() {
+        let entry = http_entry();
+        let bad_replies = [
+            // Invalid base64
+            json!({"data": [{"index": 0, "embedding": "!!!not-base64!!!"}]}).to_string(),
+            // Empty bytes
+            json!({"data": [{"index": 0, "embedding": ""}]}).to_string(),
+            // Byte length not a multiple of 4 (3 bytes)
+            json!({"data": [{"index": 0, "embedding": base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3])}]}).to_string(),
+            // NaN float
+            json!({"data": [{"index": 0, "embedding": encode_b64_f32(&[1.0, f32::NAN, 0.0])}]}).to_string(),
+            // Infinite float
+            json!({"data": [{"index": 0, "embedding": encode_b64_f32(&[f32::INFINITY, 1.0])}]}).to_string(),
+        ];
+        for reply in bad_replies {
+            let (base, server) = serve_recording(vec![(200, String::new(), reply.into_bytes())]);
+            let e = HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx())
+                .unwrap();
+            let err = e.embed(&texts(1)).unwrap_err();
+            assert_eq!(err.code(), "inference", "{err}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn http_embedder_falls_back_to_float_on_400_or_422_and_caches_it() {
+        let entry = http_entry();
+        for status in [400u16, 422u16] {
+            let (base, server) = serve_recording(vec![
+                (status, String::new(), b"{}".to_vec()),
+                (
+                    200,
+                    String::new(),
+                    vectors_reply(1, 3, |_| true).into_bytes(),
+                ),
+                (
+                    200,
+                    String::new(),
+                    vectors_reply(1, 3, |_| true).into_bytes(),
+                ),
+            ]);
+            let e = HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx())
+                .unwrap();
+            assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+            // Second call must skip base64 and send float directly.
+            assert_eq!(e.embed(&texts(1)).unwrap()[0].len(), 3);
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3, "status {status}");
+            let formats: Vec<String> = requests
+                .iter()
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(r).unwrap()["encoding_format"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(formats, ["base64", "float", "float"], "status {status}");
+        }
+    }
+
+    #[test]
+    fn http_embedder_compatibility_retry_rechecks_consent_before_float_fallback() {
+        use crate::llm::http::tests::serve_once_with;
+        use crate::outbound::Selection;
+        use broscribe_core::config::Config;
+
+        let profile = tempfile::tempdir().unwrap();
+        let data = profile.path().to_owned();
+        let entry = http_entry();
+        let id = entry.id.clone();
+        let (base, first) = serve_once_with(400, "{}".into(), String::new(), move || {
+            Config::update(&data, |current| {
+                current.providers.get_mut(&id).unwrap().enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        });
+        let mut config = Config::default();
+        config.profile.text_embedding = entry.id.clone();
+        config
+            .providers
+            .insert(entry.id.clone(), embeddings_config(&base, "sample"));
+        config.save(profile.path()).unwrap();
+        let model = HttpEmbedder::new(
+            &entry,
+            config.provider(&entry.id).unwrap(),
+            None,
+            &system_ctx(),
+        )
+        .unwrap()
+        .with_outbound(
+            OutboundProvider::capture(
+                profile.path(),
+                &config,
+                &entry,
+                Selection::Search,
+                Some("sample"),
+            )
+            .unwrap(),
+        );
+        let error = model
+            .embed_scoped(&texts(1), &RequestScope::Direct)
+            .unwrap_err();
+        assert_eq!(error.code(), "consent_required");
+        let req = first.join().unwrap();
+        assert!(req.contains("\"base64\""), "{req}");
+    }
+
+    #[test]
+    fn http_embedder_caps_decompressed_reply_size() {
+        let entry = http_entry();
+        let bomb = crate::http::test_gzip::gzip_repeated_ascii(b' ', 65_536);
+        assert!(bomb.len() < 1024);
+        let (base, server) =
+            serve_recording(vec![(200, "Content-Encoding: gzip\r\n".into(), bomb)]);
+        let mut e =
+            HttpEmbedder::new(&entry, &embeddings_config(&base, "m"), None, &system_ctx()).unwrap();
+        e.reply_limit = 4096;
+        let err = e.embed(&texts(1)).unwrap_err();
+        assert_eq!(err.code(), "inference");
+        assert!(
+            err.to_string()
+                .contains("reading the embedding reply failed")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn base64_embeddings_reduce_raw_wire_bytes_by_more_than_55_percent() {
+        // Realistic 64-text x 1536-dim OpenAI text-embedding-3-small batch
+        // with full-precision float32 values.
+        let dim = 1536usize;
+        let vectors: Vec<Vec<f32>> = (0..BATCH)
+            .map(|i| {
+                (0..dim)
+                    .map(|d| {
+                        // Deterministic pseudo-random unit-scale float32 values.
+                        ((i * 1543 + d * 97 + 13) as f32).sin() * 0.123_456_79
+                    })
+                    .collect()
+            })
+            .collect();
+        let float_json = json!({
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": vectors.iter().enumerate().map(|(i, v)| json!({
+                "object": "embedding", "index": i, "embedding": v
+            })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let base64_json = json!({
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": vectors.iter().enumerate().map(|(i, v)| json!({
+                "object": "embedding", "index": i, "embedding": encode_b64_f32(v)
+            })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let saved_pct = 100.0 * (1.0 - base64_json.len() as f64 / float_json.len() as f64);
+        assert!(
+            saved_pct >= 55.0,
+            "expected >=55% raw reduction, got {saved_pct:.2}% (float={} B, base64={} B)",
+            float_json.len(),
+            base64_json.len()
+        );
     }
 }
